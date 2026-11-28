@@ -339,6 +339,7 @@ export function createLangfuse(sql: Sql, key: string, send: typeof fetch = fetch
     });
     const snapshot = await sql.query<LangfuseSandboxContext & { turns: TurnTokenUsage[] | null }>(
       `select s.usage_turns->'turns' as turns, s.org_id as "orgId", s.owner_id as "ownerId",
+        lower(nullif(btrim(u.email), '')) as "ownerEmail",
         s.provider::text, s.harness::text, s.reasoning_effort as "reasoningEffort",
         s.repository_dir as "repositoryDir", s.external_ref as "externalRef",
         s.resource_project as "resourceProject", s.pull_requests as "pullRequests",
@@ -351,6 +352,7 @@ export function createLangfuse(sql: Sql, key: string, send: typeof fetch = fetch
           join public.launch_templates lt on lt.id=tlr.template_id
           where tlr.sandbox_id=s.id order by tlr.created_at desc limit 1) as "templateName"
       from public.sandboxes s left join public.goldens g on g.id=s.golden_id
+      left join auth.users u on u.id=s.owner_id
       where s.id=$1 and s.org_id=$2`,
       [job.sandbox_id, job.org_id, job.prompt_id],
     );

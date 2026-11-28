@@ -1358,3 +1358,153 @@ test("PUT /langfuse with enabled=true runs bounded best-effort model sync and su
   ]);
   expect([logs[0]?.includes("reason=LangfuseModelsError"), logs.join("\n").includes("secret")]).toEqual([true, false]);
 });
+
+test("generation spans propagate user email and breakdown metadata while preserving contentWithheld", () => {
+  const turnEvents: AgentEvent[] = [
+    { id: "s", at: 1000, promptId: "p1", kind: "prompt", status: "running", text: "go" },
+    { id: "e", at: 1200, promptId: "p1", kind: "prompt", status: "finished", text: "go" },
+  ];
+  const usage = [{ promptId: "p1", model: "claude-sonnet-4-6", inputTokens: 10, outputTokens: 20, cachedTokens: null }];
+  const ctx = {
+    orgId: "org-1",
+    ownerId: "user-1",
+    ownerEmail: " Stan@Example.COM ",
+    provider: "modal",
+    harness: "antigravity",
+    templateName: "pr-fixer",
+    pullRequests: [prFix("The-Vibe-Company/armada", 123, "open", "feat/lf")],
+  };
+  const genOf = (spans: OtlpSpan[]) => spans.find((s) => attr(s, "langfuse.observation.type") === "generation")!;
+
+  const trustedGen = genOf(langfuseSpans("sb-1", turnEvents, usage, false, {}, ctx));
+  expect([
+    attr(trustedGen, "langfuse.user.id"),
+    attr(trustedGen, "langfuse.trace.metadata.owner_id"),
+    attr(trustedGen, "langfuse.trace.metadata.user_email"),
+    attr(trustedGen, "langfuse.trace.metadata.owner_email"),
+    attr(trustedGen, "langfuse.observation.metadata.harness"),
+    attr(trustedGen, "langfuse.observation.metadata.provider"),
+    attr(trustedGen, "langfuse.observation.metadata.org_id"),
+    attr(trustedGen, "langfuse.observation.metadata.owner_id"),
+    attr(trustedGen, "langfuse.observation.metadata.user_email"),
+    attr(trustedGen, "langfuse.observation.metadata.repo"),
+    attr(trustedGen, "langfuse.observation.metadata.template_name"),
+    attr(trustedGen, "langfuse.observation.model.name"),
+    Boolean(attr(trustedGen, "langfuse.observation.metadata.usage")),
+  ]).toEqual([
+    "stan@example.com",
+    "user-1",
+    "stan@example.com",
+    undefined,
+    "antigravity",
+    "modal",
+    "org-1",
+    "user-1",
+    "stan@example.com",
+    "The-Vibe-Company/armada",
+    "pr-fixer",
+    "claude-sonnet-4-6",
+    true,
+  ]);
+
+  const withheldGen = genOf(
+    langfuseSpans("sb-1", turnEvents, usage, false, { contentWithheld: "application_secret_bindings" }, ctx),
+  );
+  expect([
+    attr(withheldGen, "langfuse.user.id"),
+    attr(withheldGen, "langfuse.trace.metadata.owner_id"),
+    attr(withheldGen, "langfuse.trace.metadata.user_email"),
+    attr(withheldGen, "langfuse.observation.metadata.harness"),
+    attr(withheldGen, "langfuse.observation.metadata.provider"),
+    attr(withheldGen, "langfuse.observation.metadata.org_id"),
+    attr(withheldGen, "langfuse.observation.metadata.owner_id"),
+    attr(withheldGen, "langfuse.observation.metadata.user_email"),
+    attr(withheldGen, "langfuse.observation.metadata.repo"),
+    attr(withheldGen, "langfuse.observation.metadata.template_name"),
+    attr(withheldGen, "langfuse.observation.metadata.usage"),
+    attr(withheldGen, "langfuse.observation.model.name"),
+  ]).toEqual([
+    "stan@example.com",
+    "user-1",
+    "stan@example.com",
+    "antigravity",
+    "modal",
+    "org-1",
+    "user-1",
+    "stan@example.com",
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+  ]);
+
+  const fallbackGen = genOf(langfuseSpans("sb-1", turnEvents, usage, false, {}, { ...ctx, ownerEmail: "   " }));
+  expect([
+    attr(fallbackGen, "langfuse.user.id"),
+    attr(fallbackGen, "langfuse.trace.metadata.owner_id"),
+    attr(fallbackGen, "langfuse.trace.metadata.user_email"),
+    attr(fallbackGen, "langfuse.observation.metadata.owner_id"),
+    attr(fallbackGen, "langfuse.observation.metadata.user_email"),
+  ]).toEqual(["user-1", "user-1", undefined, "user-1", undefined]);
+});
+
+test("exportTurn resolves auth.users.email for langfuse.user.id and generation metadata with owner_id fallback", async () => {
+  const { db, people } = await database();
+  await db.query("insert into org_langfuse(org_id,enabled,content_mode,config_enc) values($1,true,'metadata',$2)", [
+    people.org,
+    await encryptConfig(),
+  ]);
+  const traceBodies: { resourceSpans: { scopeSpans: { spans: OtlpSpan[] }[] }[] }[] = [];
+  const exporter = createLangfuse(db, key, (async (url, init) => {
+    if (String(url).endsWith("/traces")) traceBodies.push(JSON.parse(String(init?.body ?? "{}")));
+    return new Response(null, { status: 200 });
+  }) as typeof fetch);
+
+  await db.query("update auth.users set email=' Stan@Example.COM ' where id=$1", [people.owner]);
+  await enqueueUsageTurn(db, people.owner, "p-email", "claude-sonnet-4-6", true);
+  expect(await runExport(db, exporter)).toBe(true);
+  const emailGen = traceBodies[0]!.resourceSpans[0]!.scopeSpans[0]!.spans.find(
+    (s) => attr(s, "langfuse.observation.type") === "generation",
+  )!;
+  expect([
+    attr(emailGen, "langfuse.user.id"),
+    attr(emailGen, "langfuse.trace.metadata.user_email"),
+    attr(emailGen, "langfuse.trace.metadata.owner_id"),
+    attr(emailGen, "langfuse.trace.metadata.owner_email"),
+    attr(emailGen, "langfuse.observation.metadata.user_email"),
+    attr(emailGen, "langfuse.observation.metadata.owner_id"),
+    attr(emailGen, "langfuse.observation.metadata.org_id"),
+    attr(emailGen, "langfuse.observation.metadata.harness"),
+    attr(emailGen, "langfuse.observation.metadata.provider"),
+  ]).toEqual([
+    "stan@example.com",
+    "stan@example.com",
+    people.owner,
+    undefined,
+    "stan@example.com",
+    people.owner,
+    people.org,
+    "codex",
+    "boat",
+  ]);
+
+  for (const [promptId, email] of [
+    ["p-null", null],
+    ["p-blank", "   "],
+  ] as const) {
+    traceBodies.length = 0;
+    await db.query("update auth.users set email=$2 where id=$1", [people.owner, email]);
+    await enqueueUsageTurn(db, people.owner, promptId, "claude-sonnet-4-6", true);
+    expect(await runExport(db, exporter)).toBe(true);
+    const gen = traceBodies[0]!.resourceSpans[0]!.scopeSpans[0]!.spans.find(
+      (s) => attr(s, "langfuse.observation.type") === "generation",
+    )!;
+    expect([
+      attr(gen, "langfuse.user.id"),
+      attr(gen, "langfuse.trace.metadata.owner_id"),
+      attr(gen, "langfuse.trace.metadata.user_email"),
+      attr(gen, "langfuse.observation.metadata.owner_id"),
+      attr(gen, "langfuse.observation.metadata.user_email"),
+    ]).toEqual([people.owner, people.owner, undefined, people.owner, undefined]);
+  }
+});
