@@ -14,6 +14,7 @@ import { redactCredentials } from "./log.ts";
 export interface LangfuseSandboxContext {
   orgId?: string | null | undefined;
   ownerId?: string | null | undefined;
+  ownerEmail?: string | null | undefined;
   provider?: string | null | undefined;
   harness?: string | null | undefined;
   requestedModel?: string | null | undefined;
@@ -62,6 +63,7 @@ type Resolved = PrInfo &
       | "provider"
       | "harness"
       | "ownerId"
+      | "ownerEmail"
       | "orgId"
       | "requestedModel"
       | "reasoningEffort",
@@ -124,6 +126,10 @@ const scrub: Scrubber = (v) => {
 const realModel = (m: string | null | undefined) => {
   const s = typeof m === "string" ? m.trim() : "";
   return s && s.toLowerCase() !== "default" ? s : undefined;
+};
+const normalizeEmail = (e: string | null | undefined) => {
+  const s = typeof e === "string" ? e.trim().toLowerCase() : "";
+  return s || undefined;
 };
 const validRepo = (r: string | undefined) => {
   const [a, b] = r && REPO_NAME.test(r) ? r.split("/") : [];
@@ -264,6 +270,7 @@ export function resolveLangfuseContext(
     provider: ctx.provider || undefined,
     harness: ctx.harness || undefined,
     ownerId: ctx.ownerId || undefined,
+    ownerEmail: normalizeEmail(ctx.ownerEmail),
     orgId: ctx.orgId || undefined,
     requestedModel: trusted ? realModel(ctx.requestedModel) : undefined,
     reasoningEffort: trusted ? ctx.reasoningEffort || undefined : undefined,
@@ -416,13 +423,15 @@ export function langfuseSpans(
     const traceAttrs: Record<string, unknown> = {
       "langfuse.trace.name": traceName,
       "langfuse.session.id": sandboxId,
-      "langfuse.user.id": r.ownerId,
+      "langfuse.user.id": r.ownerEmail ?? r.ownerId,
       "langfuse.release": VERSION,
       ...Object.fromEntries(
         Object.entries(r)
-          .filter(([k]) => k !== "ownerId")
+          .filter(([k]) => k !== "ownerId" && k !== "ownerEmail")
           .map(([k, v]) => [`langfuse.trace.metadata.${snake(k)}`, v]),
       ),
+      "langfuse.trace.metadata.owner_id": r.ownerId,
+      "langfuse.trace.metadata.user_email": r.ownerEmail,
       "langfuse.trace.metadata.prompt_id": trusted ? f.promptId : undefined,
       "langfuse.trace.metadata.executed_models": executedModels.length ? executedModels : undefined,
       "langfuse.trace.metadata.status": end.status,
@@ -504,6 +513,13 @@ export function langfuseSpans(
             usage_details: Object.keys(usageDetails).length ? usageDetails : undefined,
             cost_details: costDetails,
             completion_start_time: f.completionStartTime,
+            "metadata.harness": r.harness,
+            "metadata.provider": r.provider,
+            "metadata.org_id": r.orgId,
+            "metadata.owner_id": r.ownerId,
+            "metadata.user_email": r.ownerEmail,
+            "metadata.repo": trusted ? r.repo : undefined,
+            "metadata.template_name": trusted ? r.templateName : undefined,
             "metadata.usage": trusted ? g.rows : undefined,
           },
         ),

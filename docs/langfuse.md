@@ -72,16 +72,18 @@ Each sandbox is one Langfuse session (`langfuse.session.id = sandboxId`). Each
 completed turn has a stable `traceId` with trace attributes propagated onto
 every span: `langfuse.trace.name` (e.g. `antigravity · owner/repo #123`, or
 fixed `Armada sandbox` when withheld), `langfuse.session.id`, `langfuse.user.id`
-(`owner_id`), `langfuse.release`, `langfuse.trace.tags` (OTLP `arrayValue`:
+(normalized `auth.users.email` when available, falling back to `owner_id`),
+`langfuse.release`, `langfuse.trace.tags` (OTLP `arrayValue`:
 provider, harness, status, plus repo, `pr_linked`, template, golden, and models
 when trusted, or `content_withheld`), and `langfuse.trace.metadata.*` (`org_id`,
-`provider`, `harness`, `prompt_id`, `pr_url`, `pr_number`, `pr_repo`,
-`pr_state`, `branch`, `head_sha`, `repo`, `template_name`, `golden_name`,
-`requested_model`, `executed_models`, `reasoning_effort`, `external_ref`,
-`status`, `tool_count`, `tool_error_count`, `duration_ms`, `ttft_ms`).
+`owner_id`, `user_email`, `provider`, `harness`, `prompt_id`, `pr_url`,
+`pr_number`, `pr_repo`, `pr_state`, `branch`, `head_sha`, `repo`,
+`template_name`, `golden_name`, `requested_model`, `executed_models`,
+`reasoning_effort`, `external_ref`, `status`, `tool_count`, `tool_error_count`,
+`duration_ms`, `ttft_ms`).
 
 - **Root `agent` span**: turn timing, `langfuse.observation.level` (`ERROR` on failed turns, `WARNING` on interrupted turns or tool errors, `DEFAULT` otherwise), 64 KiB scrubbed input/output caps in full mode, and turn status metadata.
-- **Child `generation` spans**: one child per distinct model row in turn usage (never comma-joined; literal `"default"` is filtered out), emitting all five non-null token dimensions (`input`, `output`, `cache_read_input_tokens`, `cache_creation_input_tokens`, `reasoning`), `cost_details`, and `langfuse.observation.completion_start_time` (first assistant message timestamp for TTFT).
+- **Child `generation` spans**: one child per distinct model row in turn usage (never comma-joined; literal `"default"` is filtered out), emitting all five non-null token dimensions (`input`, `output`, `cache_read_input_tokens`, `cache_creation_input_tokens`, `reasoning`), `cost_details`, `langfuse.observation.completion_start_time` (first assistant message timestamp for TTFT), and `langfuse.observation.metadata.*` breakdown dimensions (`harness`, `provider`, `org_id`, `owner_id`, `user_email`, plus `repo` and `template_name` when content is not withheld) for cost-by-user and cost-by-harness analytics on `observations`.
 - **Child `tool` spans**: `mcp_server`, `duration_ms`, `level=ERROR` on error, and 32 KiB scrubbed caps on `input`/`output` with `input_truncated`/`output_truncated` flags.
 
 PR, repository, branch, head SHA, template, golden, and `external_ref` linking
