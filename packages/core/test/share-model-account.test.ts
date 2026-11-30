@@ -1,5 +1,12 @@
 import { afterAll, afterEach, beforeAll, beforeEach, expect, test } from "bun:test";
 import { applyMigrations, openDatabase } from "../../../scripts/db/apply.ts";
+import {
+  createSqlVaultStore,
+  listCredentials,
+  type Sql,
+  setCredentialAccountVisibility,
+  VaultError,
+} from "../src/server.ts";
 
 const db = await openDatabase();
 const owner = crypto.randomUUID();
@@ -130,16 +137,23 @@ test("a destination administrator cannot share another user's account", async ()
   await expect(share(member)).rejects.toMatchObject({ code: "P0002" });
 });
 
-test("a same-kind destination conflict leaves the original account in place", async () => {
+test("sharing succeeds with is_default=false when destination already has a same-kind account", async () => {
+  const existing = crypto.randomUUID();
   await db.query(
-    "insert into public.credentials(scope,owner_id,kind,value_enc) values('org',$1,'openai',decode('12','hex'))",
-    [org],
+    "insert into public.credentials(id,scope,owner_id,kind,value_enc,is_default,name) values($1,'org',$2,'openai',decode('12','hex'),true,'Existing')",
+    [existing, org],
   );
-  await db.exec("savepoint attempt");
-  await expect(share()).rejects.toMatchObject({ code: "23505", message: expect.stringContaining("already has") });
-  await db.exec("rollback to savepoint attempt");
-  expect((await db.query("select scope,is_default from public.credentials where id=$1", [account])).rows).toEqual([
-    { scope: "user", is_default: true },
+  expect((await share()).rows).toEqual([{ id: account }]);
+  expect(
+    (
+      await db.query("select id,scope,owner_id,is_default from public.credentials where id in ($1,$2) order by name", [
+        existing,
+        account,
+      ])
+    ).rows,
+  ).toEqual([
+    { id: existing, scope: "org", owner_id: org, is_default: true },
+    { id: account, scope: "org", owner_id: org, is_default: false },
   ]);
 });
 
@@ -236,20 +250,34 @@ test("an organization admin cannot make another creator's account private", asyn
   await expect(makePrivate(member)).rejects.toMatchObject({ code: "P0002" });
 });
 
-test("unknown provenance cannot authorize privatization", async () => {
+test("a legacy org account with null created_by can be made private by an org admin and sets created_by", async () => {
   await db.query("update public.credentials set created_by=null where id=$1", [orgAccount]);
-  await expect(makePrivate()).rejects.toMatchObject({ code: "P0002" });
+  await db.query("update public.members set role='admin' where org_id=$1 and user_id=$2", [org, member]);
+  expect((await makePrivate(member)).rows).toEqual([{ id: orgAccount }]);
+  expect(
+    (await db.query("select scope,owner_id,created_by,is_default from public.credentials where id=$1", [orgAccount]))
+      .rows,
+  ).toEqual([{ scope: "user", owner_id: member, created_by: member, is_default: false }]);
 });
 
-test("a live same-kind personal account prevents privatization with an actionable conflict", async () => {
+test("privatization succeeds with is_default=false when the actor already has a same-kind personal account", async () => {
+  const existing = crypto.randomUUID();
   await db.query(
-    "insert into public.credentials(scope,owner_id,kind,value_enc) values('user',$1,'claude_oauth',decode('12','hex'))",
-    [owner],
+    "insert into public.credentials(id,scope,owner_id,kind,value_enc,is_default,name) values($1,'user',$2,'claude_oauth',decode('12','hex'),true,'Existing')",
+    [existing, owner],
   );
-  await expect(makePrivate()).rejects.toMatchObject({
-    code: "23505",
-    message: expect.stringContaining("Remove the conflicting account"),
-  });
+  expect((await makePrivate()).rows).toEqual([{ id: orgAccount }]);
+  expect(
+    (
+      await db.query("select id,scope,owner_id,is_default from public.credentials where id in ($1,$2) order by name", [
+        existing,
+        orgAccount,
+      ])
+    ).rows,
+  ).toEqual([
+    { id: existing, scope: "user", owner_id: owner, is_default: true },
+    { id: orgAccount, scope: "user", owner_id: owner, is_default: false },
+  ]);
 });
 
 test("another member's stopped sandbox prevents privatization", async () => {
@@ -281,4 +309,133 @@ test("the service role cannot bypass privatization by updating the table", async
   await expect(
     db.query("update public.credentials set scope='user', owner_id=$2 where id=$1", [orgAccount, owner]),
   ).rejects.toMatchObject({ code: "23514" });
+});
+
+function transactionalStore() {
+  let savepoint = 0;
+  const sql: Sql = {
+    query: (text, params) => db.query(text, params),
+    async transaction(fn) {
+      const name = `sp_${++savepoint}`;
+      await db.exec(`savepoint ${name}`);
+      try {
+        const result = await fn({ query: (text, params) => db.query(text, params) });
+        await db.exec(`release savepoint ${name}`);
+        return result;
+      } catch (error) {
+        await db.exec(`rollback to savepoint ${name}`);
+        throw error;
+      }
+    },
+  };
+  return createSqlVaultStore(sql);
+}
+
+test("setCredentialAccountVisibility round-trips personal -> org -> personal and computes canMakePrivate", async () => {
+  const store = transactionalStore();
+  await db.query("update public.credentials set created_by=$2 where id=$1", [account, owner]);
+  const legacyId = crypto.randomUUID();
+  await db.query(
+    "insert into public.credentials(id,scope,owner_id,created_by,kind,value_enc,name) values($1,'org',$2,null,'openai',decode('99','hex'),'Legacy')",
+    [legacyId, org],
+  );
+  await db.query("update public.members set role='admin' where org_id=$1 and user_id=$2", [org, member]);
+
+  const shared = await setCredentialAccountVisibility(store, owner, {
+    id: account,
+    visibility: "org",
+    org: "Destination",
+  });
+  expect(shared.scope).toBe("org");
+  expect(shared.orgId).toBe(org);
+  expect(shared.account).toMatchObject({ id: account, isDefault: false, canMakePrivate: true });
+  expect("created_by" in shared.account || "createdBy" in shared.account).toBe(false);
+
+  const ownerList = await listCredentials(store, owner, org);
+  const memberAdminList = await listCredentials(store, member, org);
+  expect(ownerList.orgs[0]?.credentials.find((c) => c.id === account)?.canMakePrivate).toBe(true);
+  expect(ownerList.orgs[0]?.credentials.find((c) => c.id === legacyId)?.canMakePrivate).toBe(true);
+  expect(memberAdminList.orgs[0]?.credentials.find((c) => c.id === account)?.canMakePrivate).toBe(false);
+  expect(memberAdminList.orgs[0]?.credentials.find((c) => c.id === legacyId)?.canMakePrivate).toBe(true);
+  expect(JSON.stringify(ownerList)).not.toContain("created_by");
+
+  await db.query("update public.members set role='member' where org_id=$1 and user_id=$2", [org, member]);
+  const regularMemberList = await listCredentials(store, member, org);
+  expect(regularMemberList.orgs[0]?.credentials.find((c) => c.id === legacyId)?.canMakePrivate).toBeUndefined();
+
+  const privatized = await setCredentialAccountVisibility(store, owner, {
+    id: account,
+    visibility: "personal",
+    org,
+  });
+  expect(privatized.scope).toBe("user");
+  expect(privatized.orgId).toBeUndefined();
+  expect(privatized.account).toMatchObject({ id: account, isDefault: false, canMakePrivate: false });
+});
+
+test("setCredentialAccountVisibility maps validation, forbidden, not_found, and conflict errors cleanly", async () => {
+  const store = transactionalStore();
+
+  await expect(
+    setCredentialAccountVisibility(store, owner, { id: "not-a-uuid", visibility: "org", org }),
+  ).rejects.toMatchObject({ code: "invalid" });
+  await expect(
+    setCredentialAccountVisibility(store, owner, {
+      id: account,
+      visibility: "team" as "org",
+      org,
+    }),
+  ).rejects.toMatchObject({ code: "invalid" });
+
+  await expect(
+    setCredentialAccountVisibility(store, member, { id: account, visibility: "org", org }),
+  ).rejects.toMatchObject({
+    code: "forbidden",
+    message: "Organization admin role required to change account visibility.",
+  });
+
+  await expect(store.setAccountVisibility!(member, { id: account, visibility: "org", org })).rejects.toMatchObject({
+    code: "forbidden",
+    message: "Organization admin role required to change account visibility.",
+  });
+
+  await db.query("update public.members set role='admin' where org_id=$1 and user_id=$2", [org, member]);
+  await expect(
+    setCredentialAccountVisibility(store, member, { id: orgAccount, visibility: "personal", org }),
+  ).rejects.toMatchObject({
+    code: "not_found",
+    message: "Organization account not found, or only its creator can make it personal.",
+  });
+  await expect(
+    setCredentialAccountVisibility(store, owner, { id: crypto.randomUUID(), visibility: "org", org }),
+  ).rejects.toMatchObject({ code: "not_found", message: "Personal model account not found." });
+
+  await bindSandbox(otherOrg);
+  await expect(
+    setCredentialAccountVisibility(store, owner, { id: account, visibility: "org", org }),
+  ).rejects.toMatchObject({ code: "conflict", message: expect.stringContaining("destination organization") });
+
+  await db.query("delete from sandboxes where id=$1", [sandbox]);
+  await db.query("delete from goldens where boat_snapshot_id='snapshot'");
+  await bindSandbox(org, { sandboxOwner: member, credential: orgAccount, stopped: true });
+  const conflict = await setCredentialAccountVisibility(store, owner, {
+    id: orgAccount,
+    visibility: "personal",
+    org,
+  }).catch((error: unknown) => error);
+  expect(conflict).toBeInstanceOf(VaultError);
+  expect(conflict).toMatchObject({ code: "conflict", message: expect.stringContaining("Another sandbox owner") });
+
+  const bunErrorStore = createSqlVaultStore({
+    query: async () => ({ rows: [] }),
+    transaction: async () => {
+      throw Object.assign(new Error("raw internal sql text"), { code: "ERR_POSTGRES_SERVER_ERROR", errno: "55000" });
+    },
+  });
+  const mapped = await bunErrorStore.setAccountVisibility!(owner, { id: account, visibility: "org", org }).catch(
+    (error: unknown) => error,
+  );
+  expect(mapped).toBeInstanceOf(VaultError);
+  expect(mapped).toMatchObject({ code: "conflict" });
+  expect(String(mapped)).not.toContain("raw internal sql text");
 });
