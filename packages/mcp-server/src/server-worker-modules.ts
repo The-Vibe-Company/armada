@@ -114,7 +114,10 @@ const jobsLane: LaneFactory = ({
         : {}),
       golden_build: createGoldenBuildJob(goldenBuilds),
       langfuse_export: langfuse.exportJob,
-      maintenance: retentionMaintenanceJob(sql, control.applicationVault, options.logError),
+      maintenance: retentionMaintenanceJob(sql, control.applicationVault, options.logError, undefined, {
+        eventRetentionHours: config.eventRetentionHours,
+        jobRetentionDays: config.jobRetentionDays,
+      }),
       webhook: { concurrency: 1, run: webhooks.run },
       ...(prScan ? { pr_scan: prScan } : {}),
       ...(config.encryptionKey ? { [OUTPUTS_CAPTURE]: outputs.captureJob } : {}),

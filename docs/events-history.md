@@ -79,3 +79,37 @@ Follow switches from the initial backward page to forward polling at its newest 
 The #814 synthetic delta-only coalescing measurement no longer describes the
 safe contract: delta-only windows coalesce adjacent text-only deltas in `delta`
 mode rather than collapsing them into a synthetic partial snapshot.
+
+## Retention
+
+The shared 10-minute `maintenance` job prunes expired Postgres history, outputs, and completed job rows in `ctid`-bounded batches with partial-failure isolation:
+
+- `ARMADA_EVENT_RETENTION_HOURS` (positive integer `1..8760`, default `72`): retains terminal sandbox runtime history (`runtime_events`, `runtime_commands`, and `event_log` rows with `kind = 'runtime_event'`) and terminal sandbox outputs (`sandbox_outputs`, `sandbox_output_transfers`, cascading `sandbox_output_chunks`). Lifecycle `transition` rows in `event_log` and `sandboxes` rows remain intact; `sandboxes.events_pruned_at` is stamped only after all three history tables are drained for that sandbox.
+- `ARMADA_JOB_RETENTION_DAYS` (positive integer `1..365`, default `7`): prunes terminal rows in `jobs` (excluding `maintenance` and `launch` rows, and keeping `trigger` jobs referenced by `trigger_deliveries`), scrubs `launch.payload_enc` to `NULL` on old terminal sandboxes while preserving `idem_key`, and prunes completed `docker_host_jobs` and delivered/exhausted `outbound_webhook_deliveries`.
+- **Resumability and Langfuse export safety**: active sandboxes, resumable `stopped` sandboxes (`expires_at > now`), unstopped `failed` sandboxes (`stopped_at IS NULL`), and any sandbox with a queued or leased lifecycle (`launch`, `stop`, `resume`, `delete`), `outputs_capture`, or `langfuse_export` job are never pruned.
+- **Deleted sandboxes**: `sandbox_outputs` and `sandbox_output_transfers` (with cascading chunks) for `deleted` sandboxes are purged on the next maintenance sweep without waiting for `ARMADA_EVENT_RETENTION_HOURS`, reclaiming the org output reservation quota once no lifecycle or `outputs_capture` job is in flight.
+
+## Reclaiming Physical Disk Space (Postgres / Neon)
+
+Regular `DELETE` marks tuples dead; inspect per-table, index, and TOAST sizes with:
+
+```sql
+select
+  c.relname as table_name,
+  pg_size_pretty(pg_relation_size(c.oid)) as heap,
+  pg_size_pretty(coalesce(pg_total_relation_size(nullif(c.reltoastrelid, 0)), 0)) as toast,
+  pg_size_pretty(pg_indexes_size(c.oid)) as indexes,
+  pg_size_pretty(pg_total_relation_size(c.oid)) as total
+from pg_class c
+join pg_namespace n on n.oid = c.relnamespace
+where n.nspname = 'public'
+  and c.relname in (
+    'runtime_events', 'runtime_commands', 'event_log', 'sandbox_output_chunks',
+    'jobs', 'docker_host_jobs', 'outbound_webhook_deliveries'
+  )
+order by pg_total_relation_size(c.oid) desc;
+```
+
+- **Online reuse**: run `VACUUM (VERBOSE, ANALYZE) public.<table_name>;` to mark dead tuples reusable for future writes and refresh planner stats without taking an `ACCESS EXCLUSIVE` lock.
+- **Shrinking physical files**: after draining a large historical backlog, `VACUUM FULL public.<table_name>;` reclaims disk blocks immediately under an `ACCESS EXCLUSIVE` lock (schedule a maintenance window). Use `pg_repack` when online physical compaction is required.
+- **Neon PITR history**: Neon retains pre-vacuum pages until the project's point-in-time recovery (`history_retention_seconds`) window expires; reported Neon storage drops only after that history window elapses (or is shortened).

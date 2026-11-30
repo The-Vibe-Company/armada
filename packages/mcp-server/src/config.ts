@@ -20,6 +20,8 @@ export interface ServerConfig {
   /** Privileged Postgres connection (the Supabase `postgres` role), shared with the control API. */
   databaseUrl: string;
   databasePoolMax: number;
+  eventRetentionHours: number;
+  jobRetentionDays: number;
 }
 
 export function boatDeploymentId(override: string | undefined, publicUrl: string) {
@@ -59,7 +61,11 @@ const REQUIRED = [
 ] as const;
 
 export const DEFAULT_PORT = 8080;
+export const DEFAULT_EVENT_RETENTION_HOURS = 72;
+export const DEFAULT_JOB_RETENTION_DAYS = 7;
 
+const MAX_EVENT_RETENTION_HOURS = 8760;
+const MAX_JOB_RETENTION_DAYS = 365;
 const KEY_BYTES = 32;
 
 /** Throws when the key is not 32 bytes of base64. The message never holds the key. */
@@ -81,6 +87,16 @@ export function databasePoolMax(value: string | undefined): number {
   if (!Number.isSafeInteger(max) || max < 2)
     throw new ServerConfigError("ARMADA_DATABASE_POOL_MAX must be an integer >= 2.");
   return max;
+}
+
+function parseBoundedPositiveInt(name: string, value: string | undefined, fallback: number, max: number) {
+  if (value === undefined) return fallback;
+  const trimmed = value.trim();
+  if (!/^[0-9]+$/.test(trimmed)) throw new ServerConfigError(`${name} must be an integer between 1 and ${max}.`);
+  const parsed = Number(trimmed);
+  if (!Number.isSafeInteger(parsed) || parsed < 1 || parsed > max)
+    throw new ServerConfigError(`${name} must be an integer between 1 and ${max}.`);
+  return parsed;
 }
 
 /** Reads and checks the server's environment. Messages name a variable, never its value. */
@@ -154,5 +170,17 @@ export function configFromEnv(env: Record<string, string | undefined>): ServerCo
     encryptionKey: value("ARMADA_ENCRYPTION_KEY"),
     databaseUrl,
     databasePoolMax: databasePoolMax(env.ARMADA_DATABASE_POOL_MAX),
+    eventRetentionHours: parseBoundedPositiveInt(
+      "ARMADA_EVENT_RETENTION_HOURS",
+      env.ARMADA_EVENT_RETENTION_HOURS,
+      DEFAULT_EVENT_RETENTION_HOURS,
+      MAX_EVENT_RETENTION_HOURS,
+    ),
+    jobRetentionDays: parseBoundedPositiveInt(
+      "ARMADA_JOB_RETENTION_DAYS",
+      env.ARMADA_JOB_RETENTION_DAYS,
+      DEFAULT_JOB_RETENTION_DAYS,
+      MAX_JOB_RETENTION_DAYS,
+    ),
   };
 }
