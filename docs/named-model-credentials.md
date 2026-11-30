@@ -7,13 +7,14 @@ Boat and Modal remain canonical singleton provider credentials. Model accounts u
 
 All control routes are authenticated POSTs under `/api/v1/`:
 
-- `creds/list`: optional `org`; returns `{user, orgs}` with safe metadata.
+- `creds/list`: optional `org`; returns `{user, orgs}` with safe metadata. Org model credentials include `canMakePrivate` (boolean for org admins: true when the admin created the account or it is a legacy row with `created_by IS NULL`; never exposes `created_by`).
 - `creds/accounts/set`: `scope`, optional `org`, `kind`, `value`, optional `id`, `name`, `expiresAt`, `maxAgents`. Existing-ID writes require `expectedVersion`; stale revisions return conflict before publication.
   Without ID creates an account; with ID rotates that account's secret. Kind is immutable.
 - `creds/accounts/rename`: `scope`, optional `org`, `id`, `name`.
 - `creds/accounts/default`: `scope`, optional `org`, `id`.
 - `creds/accounts/limits`: `scope`, optional `org`, `id`, `maxAgents` (positive integer or null for unlimited).
 - `creds/accounts/remove`: `scope`, optional `org`, `id`; retains a deleted tombstone.
+- `creds/accounts/visibility`: `id`, `visibility` (`"org"` or `"personal"`), optional `org` (required unless scoped by token); moves a model account between personal and org scope and returns `{account, scope, orgId?}`. Requires org admin role, clears `isDefault` and affected `agent_defaults`, allows same-kind coexistence, restricts privatization to the creator (or legacy rows with `created_by IS NULL`, returning 404 for other admins), and returns 409 if active/stopped sandboxes in another org or owned by another member or pending reservations depend on the account.
 
 Mutations return `{account}`. Org writes require a fresh admin check inside the
 mutation transaction. Personal writes address only the caller's rows.

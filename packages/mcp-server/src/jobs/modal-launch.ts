@@ -358,6 +358,7 @@ export async function admitModalLaunch(
           { credentialId: plannedAccount, credentialVersion: plannedVersion },
           sandboxId,
           plannedSandbox.model,
+          { ownerId, orgId },
         );
       childAdmissionPhase = "parent_authority_lock";
       const childDigest = child && (await lockChildLaunchAdmission(tx, child));
@@ -428,7 +429,10 @@ export async function admitModalLaunch(
       const actor = { userId: ownerId, orgId };
       const { credentialId, credentialVersion } = sandbox;
       if (!child && !input.accountPool && credentialId != null && credentialVersion != null)
-        await lockAndCheckStartingLaunchAccount(tx, { credentialId, credentialVersion }, sandboxId, sandbox.model);
+        await lockAndCheckStartingLaunchAccount(tx, { credentialId, credentialVersion }, sandboxId, sandbox.model, {
+          ownerId,
+          orgId,
+        });
       await input.revalidateTemplate?.(tx);
       await insertStartingModalSandbox(
         tx,

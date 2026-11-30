@@ -7,6 +7,7 @@ import {
   resolveModelChoice,
   resolveOrg,
   setCredential,
+  setCredentialAccountVisibility,
   VaultError,
 } from "@armada/core/server";
 import { validateAzureModelAccount } from "./azure-model-account.ts";
@@ -76,6 +77,17 @@ export const credentialRoutes = defineRoutes("credential-control", {
   "creds/accounts/rename": mutateAccount,
   "creds/accounts/default": mutateAccount,
   "creds/accounts/remove": mutateAccount,
+  "creds/accounts/visibility": ({ caller, body, options }) => {
+    const id = required(body, "id");
+    if (!UUID.test(id)) throw new VaultError("invalid", "Account id must be a UUID.");
+    const visibility = required(body, "visibility");
+    if (visibility !== "org" && visibility !== "personal") {
+      throw new VaultError("invalid", 'Visibility must be "org" or "personal".');
+    }
+    const org = scopedOrg(caller, optional(body, "org"))?.trim();
+    if (!org) throw new VaultError("invalid", "org is required.");
+    return setCredentialAccountVisibility(options.store, caller.userId, { id, visibility, org });
+  },
   "creds/set": async ({ caller, body, options }) => {
     const { store, encryptionKey } = options;
     const { userId } = caller;

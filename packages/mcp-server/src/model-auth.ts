@@ -1,6 +1,11 @@
 import type { CredentialBinding, GoldenActor, Harness, Sql } from "@armada/core/server";
 import { VaultError } from "@armada/core/server";
-import { admitAccountCapacity, admitLaunchAccount, releaseAccountCapacity } from "./account-capacity.ts";
+import {
+  admitAccountCapacity,
+  admitLaunchAccount,
+  type LaunchAccountAuthorization,
+  releaseAccountCapacity,
+} from "./account-capacity.ts";
 import { chooseLaunchPoolAccount, type LaunchAccountDefault, readLaunchAccountDefault } from "./launch-account-pool.ts";
 import { createNativeStateStore } from "./model-auth-state.ts";
 import { createSubscriptionBroker } from "./subscription-broker.ts";
@@ -45,8 +50,13 @@ export function createModelAuthOwnership(
     async admitCapacity(accountId: string, sandboxId: string, model?: string) {
       await sql.transaction!((tx) => admitAccountCapacity(tx, accountId, sandboxId, model));
     },
-    async admitLaunch(binding: CredentialBinding, sandboxId: string, model?: string) {
-      await sql.transaction!((tx) => admitLaunchAccount(tx, binding, sandboxId, model, now));
+    async admitLaunch(
+      binding: CredentialBinding,
+      sandboxId: string,
+      model?: string,
+      authorization?: LaunchAccountAuthorization,
+    ) {
+      await sql.transaction!((tx) => admitLaunchAccount(tx, binding, sandboxId, model, now, authorization));
     },
     async admitSandboxCapacity(sandboxId: string) {
       await sql.transaction!(async (tx) => {

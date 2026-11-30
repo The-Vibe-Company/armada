@@ -46,7 +46,7 @@ const sql = { query: (q: string, values?: unknown[]) => database().query(q, valu
 beforeAll(async () => {
   connection = new PGlite();
   await database().exec(`create role anon; create role authenticated; create role service_role;
-    create table credentials(id uuid primary key,name text,max_agents integer,version integer not null default 2);
+    create table credentials(id uuid primary key,name text,max_agents integer,version integer not null default 2,status text not null default 'active',expires_at timestamptz,scope text not null default 'org',owner_id uuid);
     create table account_exhaustion(account_id uuid primary key,account_version integer,resets_at timestamptz);
     create table sandboxes(id uuid primary key,org_id uuid,credential_id uuid,deleted_at timestamptz,stopped_at timestamptz,
       status text,activity_lease_id uuid,task_prompt_id text,lifecycle_generation bigint default 1);
