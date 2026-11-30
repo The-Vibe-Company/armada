@@ -326,6 +326,93 @@ export async function rescheduleRecurringJob(tx: Sql, job: Job, after: Date) {
   await tx.query("update public.jobs set attempts=0,run_after=$2 where id=$1", [job.id, after]);
 }
 
+const PERMANENTLY_TERMINAL_SANDBOX_SQL = `(
+  s.id is null
+  or s.status = 'deleted'
+  or (s.status = 'failed' and s.stopped_at is not null)
+  or (s.status = 'stopped' and s.expires_at <= $2::timestamptz)
+) and not exists (
+  select 1 from public.jobs le
+  where le.sandbox_id = j.sandbox_id
+    and le.kind = 'langfuse_export'
+    and le.state in ('queued', 'leased')
+)`;
+
+export async function pruneCompletedJobs(sql: Sql, cutoff: Date, now: Date = new Date(), batchLimit = 5000) {
+  if (!Number.isFinite(cutoff.getTime()) || !Number.isFinite(now.getTime())) {
+    throw new Error("Invalid retention timestamp.");
+  }
+  if (!Number.isInteger(batchLimit) || batchLimit <= 0) {
+    throw new Error("Invalid retention batch limit.");
+  }
+  const cutoffIso = cutoff.toISOString();
+  const nowIso = now.toISOString();
+  const { rows: deleted } = await sql.query<{ count: number }>(
+    `with batch as (
+       select j.ctid
+       from public.jobs j
+       left join public.sandboxes s on s.id = j.sandbox_id
+       where j.state in ('done', 'failed')
+         and j.created_at < $1::timestamptz
+         and (
+           (
+             j.kind in (
+               'outputs_capture',
+               'pr_scan',
+               'webhook',
+               'turn_dispatch',
+               'delete',
+               'snapshot_retirement',
+               'golden_build',
+               'trigger'
+             )
+             and not exists (select 1 from public.trigger_deliveries td where td.job_id = j.id)
+           )
+           or (
+             j.kind in ('stop', 'resume', 'modal_initial_turn', 'langfuse_export')
+             and (j.sandbox_id is null or (${PERMANENTLY_TERMINAL_SANDBOX_SQL}))
+           )
+         )
+       limit $3
+       for update of j skip locked
+     ), removed as (
+       delete from public.jobs j
+       using batch
+       where j.ctid = batch.ctid
+       returning 1
+     )
+     select count(*)::int as count from removed`,
+    [cutoffIso, nowIso, batchLimit],
+  );
+  const { rows: scrubbed } = await sql.query<{ count: number }>(
+    `with batch as (
+       select j.ctid
+       from public.jobs j
+       left join public.sandboxes s on s.id = j.sandbox_id
+       where j.kind = 'launch'
+         and j.state in ('done', 'failed')
+         and j.payload_enc is not null
+         and j.created_at < $1::timestamptz
+         and ${PERMANENTLY_TERMINAL_SANDBOX_SQL}
+       limit $3
+       for update of j skip locked
+     ), cleared as (
+       update public.jobs j
+       set payload_enc = null
+       from batch
+       where j.ctid = batch.ctid
+         and j.payload_enc is not null
+       returning 1
+     )
+     select count(*)::int as count from cleared`,
+    [cutoffIso, nowIso, batchLimit],
+  );
+  return {
+    jobsDeleted: deleted[0]?.count ?? 0,
+    launchPayloadsCleared: scrubbed[0]?.count ?? 0,
+  };
+}
+
 interface EnqueueOptions {
   orgId: string;
   maxAttempts: number;

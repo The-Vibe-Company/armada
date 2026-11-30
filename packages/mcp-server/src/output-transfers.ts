@@ -356,3 +356,64 @@ async function hashTransfer(sql: Sql, id: string, size: number, key: string, sig
   }
   return hash.digest("hex");
 }
+
+export async function pruneExpiredSandboxOutputs(sql: Sql, cutoff: Date, now: Date = new Date(), batchLimit = 100) {
+  if (!Number.isFinite(cutoff.getTime()) || !Number.isFinite(now.getTime())) {
+    throw new Error("Invalid retention timestamp.");
+  }
+  if (!Number.isInteger(batchLimit) || batchLimit <= 0) {
+    throw new Error("Invalid retention batch limit.");
+  }
+  const cutoffIso = cutoff.toISOString();
+  const nowIso = now.toISOString();
+  const run = async (db: Sql) => {
+    const { rows: eligible } = await db.query<{ id: string }>(
+      `select s.id
+       from public.sandboxes s
+       where (
+         s.status = 'deleted'
+         or (s.status = 'failed' and s.stopped_at is not null and s.stopped_at < $1::timestamptz)
+         or (
+           s.status = 'stopped'
+           and s.expires_at <= $2::timestamptz
+           and greatest(coalesce(s.stopped_at, s.created_at), s.expires_at) < $1::timestamptz
+         )
+       )
+         and (
+           exists (select 1 from public.sandbox_outputs o where o.sandbox_id = s.id)
+           or exists (select 1 from public.sandbox_output_transfers t where t.sandbox_id = s.id)
+         )
+         and not exists (
+           select 1 from public.jobs j
+           where j.sandbox_id = s.id
+             and j.state in ('queued', 'leased')
+             and j.kind in ('launch', 'stop', 'resume', 'delete', 'outputs_capture')
+         )
+       order by s.id
+       limit $3
+       for update of s skip locked`,
+      [cutoffIso, nowIso, batchLimit],
+    );
+    if (!eligible.length) return { outputsDeleted: 0, transfersDeleted: 0 };
+    const sandboxIds = eligible.map((row) => row.id);
+    const { rows: outputs } = await db.query<{ count: number }>(
+      `with deleted as (
+         delete from public.sandbox_outputs where sandbox_id = any($1::uuid[]) returning 1
+       )
+       select count(*)::int as count from deleted`,
+      [sandboxIds],
+    );
+    const { rows: transfers } = await db.query<{ count: number }>(
+      `with deleted as (
+         delete from public.sandbox_output_transfers where sandbox_id = any($1::uuid[]) returning 1
+       )
+       select count(*)::int as count from deleted`,
+      [sandboxIds],
+    );
+    return {
+      outputsDeleted: outputs[0]?.count ?? 0,
+      transfersDeleted: transfers[0]?.count ?? 0,
+    };
+  };
+  return sql.transaction ? sql.transaction(run) : run(sql);
+}
