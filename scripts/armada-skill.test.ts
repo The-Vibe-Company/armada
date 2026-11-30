@@ -88,7 +88,10 @@ async function liveContract() {
   for (const prefix of [
     [],
     ["prompt"],
-    ...["ls", "add", "login", "import", "default", "limits", "rm", "test"].map((action) => ["account", action]),
+    ...["ls", "add", "login", "import", "default", "limits", "visibility", "rm", "test"].map((action) => [
+      "account",
+      action,
+    ]),
     ["template"],
     ...["list", "get", "launch"].map((action) => ["template", action]),
     ["skill"],

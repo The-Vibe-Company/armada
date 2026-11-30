@@ -16,7 +16,7 @@ import {
 } from "@armada/core";
 import { antigravityLoginOperations, antigravityLoginPath, controlRouteKey, orgProvider } from "@armada/core/contract";
 import { ArmadaApiError } from "./api-responses.ts";
-import { acceptedOptions, flag, parseArgs, single } from "./args.ts";
+import { acceptedOptions, flag, parseArgs, single, uuid } from "./args.ts";
 import { type AuthIo, resolveOrgReference } from "./auth-commands.ts";
 import { authorizationUrl } from "./connection-authorization.ts";
 import { control } from "./control.ts";
@@ -25,6 +25,7 @@ import { nativeCodexLogin } from "./native-model-login.ts";
 import type { Deps } from "./run.ts";
 import { createSdkCommandClient, resolveArmadaOrigin } from "./sdk-session.ts";
 import { promptSecret } from "./secret-input.ts";
+import { stripControl } from "./table.ts";
 
 export interface VaultIo {
   auth: AuthIo;
@@ -36,6 +37,20 @@ type ListedCredential = CredentialInfo & {
   exhaustedUntil?: string;
   monthlySpend?: { periodStart: string; usd: string; unpricedTurns: number };
 };
+
+interface AccountVisibilityResponse {
+  account: {
+    id: string;
+    name: string;
+    kind: string;
+    isDefault: boolean;
+    status: string;
+    version: number;
+    canMakePrivate?: boolean;
+  };
+  scope: "user" | "org";
+  orgId?: string;
+}
 
 export function vaultIo(auth: AuthIo, deps: Pick<Deps, "readFile" | "readStdin">) {
   return {
@@ -406,6 +421,48 @@ export async function modelAccountCommand(
         ...(model ? { model } : {}),
       });
       io.auth.out(`${JSON.stringify(result)}\n`);
+      return 0;
+    }
+    case sub === "visibility": {
+      acceptedOptions(args, "account visibility", ["--org", "--json"]);
+      const [id, visibility] = expect(
+        args.positionals,
+        2,
+        "armada account visibility <account-id> org|personal [--org NAME|UUID] [--json]",
+      );
+      uuid(id, "Account ID");
+      if (visibility !== "org" && visibility !== "personal") throw usage("Visibility must be 'org' or 'personal'.");
+      const targetOrg = org?.trim();
+      if (!targetOrg)
+        throw usage(
+          "Visibility changes require an organization. Pass --org <name|uuid> or run armada org use <name|uuid>.",
+        );
+      const result = await control<AccountVisibilityResponse>(io.auth, "creds/accounts/visibility", {
+        id,
+        visibility,
+        org: targetOrg,
+      });
+      if (
+        !result ||
+        typeof result !== "object" ||
+        !result.account ||
+        typeof result.account.id !== "string" ||
+        typeof result.account.name !== "string" ||
+        (result.scope !== "org" && result.scope !== "user")
+      ) {
+        throw new VaultError("unavailable", "The server returned an invalid account visibility response.");
+      }
+      if (flag(args, "--json")) {
+        io.auth.out(`${JSON.stringify(result)}\n`);
+        return 0;
+      }
+      const name = stripControl(result.account.name);
+      const accountId = stripControl(result.account.id);
+      io.auth.out(
+        result.scope === "org"
+          ? `Account ${name} (${accountId}) is now shared with organization.\n`
+          : `Account ${name} (${accountId}) is now personal. Default selection was cleared.\n`,
+      );
       return 0;
     }
     case sub === "default":

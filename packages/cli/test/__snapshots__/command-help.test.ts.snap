@@ -82,7 +82,7 @@ Templates & Snapshots:
                                            Manage provider-scoped snapshots (see snapshot --help)
 
 Hosts & Accounts:
-  armada account --help                    Manage encrypted model accounts (ls|add|login|import|default|limits|rm|test)
+  armada account --help                    Manage encrypted model accounts (ls|add|login|import|default|limits|visibility|rm|test)
   armada account ls|add|login|rm github    Manage GitHub connection and installations
   armada account status|logout             Show server account status or revoke login session
   armada org list                          List your organizations, roles and IDs
@@ -354,6 +354,7 @@ Manage model credentials, GitHub access or your personal Armada session.
   import        Import native Claude, Codex or Antigravity credentials securely.
   default       Select a default model account by ID.
   limits        Set an account or model concurrency cap.
+  visibility    Share a personal model account with an org or make it personal.
   rm            Remove a named account by ID or a credential with --kind.
   test          Check a sandbox's bound API-key connection.
 Supply API keys and imported credentials through hidden input, stdin or a private file.

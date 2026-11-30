@@ -47,7 +47,7 @@ export default {
   name: "account",
   summary: "Manage model credentials, GitHub access and your Armada session",
   usage: {
-    hosts: `  armada account --help                    Manage encrypted model accounts (ls|add|login|import|default|limits|rm|test)
+    hosts: `  armada account --help                    Manage encrypted model accounts (ls|add|login|import|default|limits|visibility|rm|test)
   armada account ls|add|login|rm github    Manage GitHub connection and installations
   armada account status|logout             Show server account status or revoke login session`,
   },
@@ -59,6 +59,7 @@ Manage model credentials, GitHub access or your personal Armada session.
   import        Import native Claude, Codex or Antigravity credentials securely.
   default       Select a default model account by ID.
   limits        Set an account or model concurrency cap.
+  visibility    Share a personal model account with an org or make it personal.
   rm            Remove a named account by ID or a credential with --kind.
   test          Check a sandbox's bound API-key connection.
 Supply API keys and imported credentials through hidden input, stdin or a private file.
@@ -110,6 +111,12 @@ account ls --json exposes modelLimits and modelCounts.
 Stopped and idle-paused sandboxes do not count. New starts beyond the cap are refused before allocation.
 Existing running agents are not stopped when lowering the cap.
 `,
+    "account visibility": `Usage: armada account visibility <account-id> org|personal [--org NAME|UUID] [--json]
+Share a personal model account with an organization, or move an organization account back to personal scope.
+Requires an organization via --org or your selected default organization (armada org use).
+Moving an account between personal and org clears default selection.
+Example: armada account visibility ACCOUNT_UUID org --org my-team
+`,
     "account test": `Usage: armada account test <sandbox-id> --model <deployment-model> [--org <name>] [--json]
 Test a bound API-key connection on a running Modal or runtime-backed Boat sandbox.
 Supports Claude Code, Codex and custom OpenCode connections. Requires sandbox ownership.
@@ -159,7 +166,8 @@ Example: armada account logout
   helpWhenBare: true,
   useSelectedOrg(argv) {
     const args = parseAccountArgs(argv);
-    return args.positionals[0] === "ls" && args.positionals.length === 1;
+    const sub = args.positionals[0];
+    return (sub === "ls" && args.positionals.length === 1) || sub === "visibility";
   },
   async run(argv, { auth, deps }) {
     return accountCommand(argv, vaultIo(auth, deps));
