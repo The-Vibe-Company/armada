@@ -1,5 +1,15 @@
 # Changelog
 
+## [14.11.0](https://github.com/The-Vibe-Company/armada/compare/v14.10.0...v14.11.0) (2026-11-30)
+
+
+### Features
+
+* **cli:** add armada account visibility command ([#4447](https://github.com/The-Vibe-Company/armada/issues/4447)) ([f828f35](https://github.com/The-Vibe-Company/armada/commit/f828f35cbb7d86b997946cf852ca32c200c07970))
+* **core:** update model account visibility rules and vault API ([#4448](https://github.com/The-Vibe-Company/armada/issues/4448)) ([a09b177](https://github.com/The-Vibe-Company/armada/commit/a09b177dad5dd40dce18f0c946a81fc1118add32))
+* **dashboard:** add model account visibility switching ([#4449](https://github.com/The-Vibe-Company/armada/issues/4449)) ([4e6f875](https://github.com/The-Vibe-Company/armada/commit/4e6f8758b566e9881c57f3784702c22d87415f42))
+* **mcp-server:** export user email and breakdown metadata on Langfuse spans ([#4445](https://github.com/The-Vibe-Company/armada/issues/4445)) ([55c1910](https://github.com/The-Vibe-Company/armada/commit/55c1910f5e0ba20f1dd1c6df78271f1b48838167))
+
 ## [14.10.0](https://github.com/The-Vibe-Company/armada/compare/v14.9.1...v14.10.0) (2026-11-28)
 
 
