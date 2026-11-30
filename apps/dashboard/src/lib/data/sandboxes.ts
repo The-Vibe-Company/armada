@@ -48,6 +48,7 @@ export type SandboxDetail = Omit<
   | "boat_id"
   | "harness"
   | "docker_retention_deadline"
+  | "events_pruned_at"
   | "external_ref"
   | "outputs_attempt_count"
   | "outputs_checked_at"
