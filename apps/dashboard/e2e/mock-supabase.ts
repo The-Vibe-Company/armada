@@ -2965,12 +2965,19 @@ function accounts(route: string, body: Row, request: Request): Response {
   const model = (row: Row) => String(row.kind) in MODEL_KINDS;
   if (route === "creds/list") {
     const org = state.orgs.find((row) => row.id === body.org && isMember(row.id, userId));
+    const admin = org ? isAdmin(org.id, userId) : false;
     // As the server: every kind of the scope, the Skillpack key (#957) as kind and dates only.
     const listed = (row: Row) => model(row) || row.kind === "skillpack";
     const rows = (scope: string, owner: unknown) =>
       state.credentials
         .filter((row) => row.scope === scope && row.owner_id === owner && listed(row) && row.status !== "deleted")
-        .map((row) => (model(row) ? accountDto(row) : skillpackDto(row)));
+        .map((row) => {
+          if (!model(row)) return skillpackDto(row);
+          if (scope === "org") {
+            return { ...accountDto(row), canMakePrivate: admin && (!row.created_by || row.created_by === userId) };
+          }
+          return accountDto(row);
+        });
     return json({
       defaults: state.agentDefaults[userId] ?? [],
       user: rows("user", userId),
@@ -3007,6 +3014,41 @@ function accounts(route: string, body: Row, request: Request): Response {
   }
   if (route === "creds/accounts/models") return json({ connections: [] });
   if (route === "creds/accounts/usage") return controlFail(404, "unknown_route", "Unknown route.");
+  if (route === "creds/accounts/visibility") {
+    const visibility = body.visibility === "org" || body.visibility === "personal" ? body.visibility : null;
+    if (typeof body.id !== "string" || !visibility || typeof body.org !== "string")
+      return controlFail(400, "invalid", "Account id, visibility and org are required.");
+    if (!isAdmin(body.org, userId)) return controlFail(403, "forbidden", "Only an org admin can do that.");
+    const row = state.credentials.find(
+      (item) =>
+        item.id === body.id &&
+        model(item) &&
+        item.status !== "deleted" &&
+        ((item.scope === "user" && item.owner_id === userId) || (item.scope === "org" && item.owner_id === body.org)),
+    );
+    if (!row) return controlFail(404, "not_found", "No such account.");
+    if (visibility === "personal" && row.scope === "org" && row.created_by && row.created_by !== userId)
+      return controlFail(403, "forbidden", "Only the admin who added this account can make it personal.");
+    const nextScope = visibility === "org" ? "org" : "user";
+    const nextOwner = visibility === "org" ? body.org : userId;
+    const now = new Date().toISOString();
+    if (row.scope !== nextScope || row.owner_id !== nextOwner) {
+      Object.assign(row, { scope: nextScope, owner_id: nextOwner, is_default: false, updated_at: now });
+      for (const key of Object.keys(state.agentDefaults)) {
+        state.agentDefaults[key] = (state.agentDefaults[key] ?? []).map((entry) =>
+          entry.credentialId === row.id ? { ...entry, credentialId: null } : entry,
+        );
+      }
+    }
+    return json({
+      account: {
+        ...accountDto(row),
+        ...(nextScope === "org" ? { canMakePrivate: !row.created_by || row.created_by === userId } : {}),
+      },
+      scope: nextScope,
+      ...(nextScope === "org" ? { orgId: body.org } : {}),
+    });
+  }
   const scope = body.scope === "org" ? "org" : body.scope === "user" ? "user" : null;
   if (!scope) return controlFail(400, "invalid", "Scope is user or org.");
   if (scope === "org" && !isAdmin(body.org, userId))
@@ -3038,6 +3080,7 @@ function accounts(route: string, body: Row, request: Request): Response {
       id: crypto.randomUUID(),
       scope,
       owner_id: owner,
+      created_by: userId,
       kind: body.kind,
       value_enc: sealed,
       created_at: now,

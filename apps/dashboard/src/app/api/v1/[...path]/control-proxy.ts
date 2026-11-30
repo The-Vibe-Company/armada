@@ -70,6 +70,7 @@ const PRIVATE_POST_PATHS: ReadonlySet<string> = new Set([
   "creds/accounts/limits",
   "creds/accounts/default",
   "creds/accounts/remove",
+  "creds/accounts/visibility",
   "creds/accounts/usage",
   "creds/accounts/auth-capabilities",
   "golden/size-policy",

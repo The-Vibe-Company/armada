@@ -12,6 +12,7 @@ import {
   isRecord as isRow,
   MODEL_CREDENTIAL_KINDS,
 } from "@armada/core";
+import type { ControlError } from "./control.ts";
 
 export const ACCOUNT_KINDS = MODEL_CREDENTIAL_KINDS;
 /** #603's account statuses; any other value reads as `unknown` rather than as working. */
@@ -46,6 +47,7 @@ export interface ModelAccount {
   version: number;
   /** The models a custom connection declares (#1483), read separately; absent for every other account. */
   models?: ConnectionModelInfo[];
+  canMakePrivate?: boolean;
 }
 
 type KindInfo = {
@@ -215,6 +217,7 @@ export function parseAccount(value: unknown): ModelAccount | null {
     runningAgents: typeof value.runningAgents === "number" ? value.runningAgents : 0,
     ...(typeof value.waitingAgents === "number" ? { waitingAgents: value.waitingAgents } : {}),
     ...(typeof value.rateLimited === "boolean" ? { rateLimited: value.rateLimited } : {}),
+    ...(typeof value.canMakePrivate === "boolean" ? { canMakePrivate: value.canMakePrivate } : {}),
   };
 }
 
@@ -837,4 +840,15 @@ export function launchAccounts(list: AccountList, now: number): LaunchAccounts {
           ? "Create or join an organization first."
           : "Account setup is not ready here. Ask an Armada administrator to finish setup, then reload Models.",
   };
+}
+
+export function visibilityChangeFailure(error: ControlError) {
+  if (error.status === 404 && error.code === "unknown_route") {
+    return "This Armada server does not support changing account visibility yet.";
+  }
+  const message = error.message.trim();
+  if (message && (error.status === 409 || error.status === 403 || error.status === 404 || error.code === "conflict")) {
+    return message;
+  }
+  return modelAccountFailure(error.status, error.code);
 }

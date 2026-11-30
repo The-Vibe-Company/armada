@@ -33,6 +33,7 @@ import { type ReactNode, useCallback, useEffect, useId, useRef, useState, useTra
 import {
   addAccount,
   cancelGoogleSignIn,
+  changeModelAccountVisibility,
   makeDefaultAccount,
   pollModelAccounts,
   removeAccount,
@@ -424,7 +425,7 @@ function UsagePanel({
 
 /* ---------------------------------------------------------------- one account */
 
-type RowDialog = "limits" | "rename" | "replace" | "remove" | "test" | null;
+type RowDialog = "limits" | "rename" | "replace" | "remove" | "test" | "visibility" | null;
 
 const STATE_ICON = { ok: CircleCheckIcon, warn: CircleHelpIcon, error: CircleAlertIcon } as const;
 
@@ -434,6 +435,7 @@ export function AccountRow({
   previousDefault,
   orgId,
   orgName,
+  isAdmin,
   canManage,
   usage,
   now,
@@ -443,6 +445,7 @@ export function AccountRow({
   previousDefault?: ModelAccount | undefined;
   orgId: string;
   orgName: string;
+  isAdmin: boolean;
   canManage: boolean;
   testChoices: ConnectionTestChoices;
   /** The account's usage report, or null when this server does not report usage. */
@@ -455,9 +458,13 @@ export function AccountRow({
   const [dialog, setDialog] = useState<RowDialog>(null);
   const menuTrigger = useRef<HTMLButtonElement>(null);
   const rowAction = useRef<HTMLButtonElement>(null);
+  const visibilityAction = useRef<HTMLButtonElement>(null);
   const defaultActions = useRef<HTMLDivElement>(null);
   /** Which control opened the dialog, so closing it gives focus back there. */
-  const opener = useRef<"menu" | "row">("menu");
+  const opener = useRef<"menu" | "row" | "visibility">("menu");
+  const canShare = account.scope === "user" && isAdmin;
+  const canMakePrivate = account.scope === "org" && isAdmin && account.canMakePrivate !== false;
+  const canChangeVisibility = canShare || canMakePrivate;
   const info = KIND_INFO[account.kind];
   const spendLabel = monthlyApiSpendLabel(account);
   const spokenSpendLabel = spendLabel?.replace("—", "unknown");
@@ -479,8 +486,12 @@ export function AccountRow({
   }, []);
   const restoreFocus = useCallback((event: Event) => {
     event.preventDefault();
-    // A successful reconnect removes the row's button: the menu is then the next control.
-    (opener.current === "row" && rowAction.current?.isConnected ? rowAction.current : menuTrigger.current)?.focus();
+    // A successful reconnect or visibility change may remove its trigger: fall back to the menu.
+    let focusTarget = menuTrigger.current;
+    if (opener.current === "row" && rowAction.current?.isConnected) focusTarget = rowAction.current;
+    else if (opener.current === "visibility" && visibilityAction.current?.isConnected)
+      focusTarget = visibilityAction.current;
+    focusTarget?.focus();
     opener.current = "menu";
   }, []);
 
@@ -588,6 +599,34 @@ export function AccountRow({
             </p>
           </div>
           {exhaustion && <p className="text-sm text-foreground">{exhaustion}</p>}
+          <div className="space-y-1.5">
+            <p className="text-xs text-muted-foreground">Visibility</p>
+            <div className="flex flex-wrap items-center justify-between gap-2 text-sm">
+              <span className="inline-flex min-w-0 items-center gap-1.5">
+                {account.scope === "user" ? (
+                  <UserIcon className="size-4 shrink-0 text-muted-foreground" aria-hidden />
+                ) : (
+                  <UsersIcon className="size-4 shrink-0 text-muted-foreground" aria-hidden />
+                )}
+                <span className="min-w-0 break-words">{account.scope === "user" ? "Personal" : orgName}</span>
+              </span>
+              {canManage && canChangeVisibility && (
+                <Button
+                  ref={visibilityAction}
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  className="max-w-full"
+                  onClick={() => {
+                    opener.current = "visibility";
+                    setDialog("visibility");
+                  }}
+                >
+                  <span className="truncate">{canShare ? `Share with ${orgName}` : "Make personal"}</span>
+                </Button>
+              )}
+            </div>
+          </div>
           {canManage && <InlineDisplayName account={account} orgId={orgId} onResult={setResult} />}
           <div className="text-sm">
             <span className="text-muted-foreground">Works with: </span>
@@ -666,6 +705,17 @@ export function AccountRow({
                     <DropdownMenuItem onSelect={() => setDialog("rename")}>
                       <PencilIcon /> Rename
                     </DropdownMenuItem>
+                    {canChangeVisibility && (
+                      <DropdownMenuItem
+                        onSelect={() => {
+                          opener.current = "menu";
+                          setDialog("visibility");
+                        }}
+                      >
+                        {canShare ? <UsersIcon /> : <UserIcon />}
+                        {canShare ? "Share with organization" : "Make personal"}
+                      </DropdownMenuItem>
+                    )}
                     {!state.needsAction && (
                       <DropdownMenuItem onSelect={() => setDialog("replace")}>
                         <KeyRoundIcon />{" "}
@@ -723,6 +773,15 @@ export function AccountRow({
                   account={account}
                   orgId={orgId}
                   open={dialog === "remove"}
+                  onOpenChange={closeDialog}
+                  onCloseAutoFocus={restoreFocus}
+                />
+                <VisibilityDialog
+                  account={account}
+                  orgId={orgId}
+                  orgName={orgName}
+                  onResult={setResult}
+                  open={dialog === "visibility" && canChangeVisibility}
                   onOpenChange={closeDialog}
                   onCloseAutoFocus={restoreFocus}
                 />
@@ -1137,6 +1196,61 @@ function RemoveDialog({
           <form action={formAction}>
             <TargetFields account={account} orgId={orgId} />
             <SubmitButton variant="destructive">Remove account</SubmitButton>
+          </form>
+        </AlertDialogFooter>
+      </AlertDialogContent>
+    </AlertDialog>
+  );
+}
+
+function VisibilityDialog({
+  account,
+  orgId,
+  orgName,
+  onResult,
+  open,
+  onOpenChange,
+  onCloseAutoFocus,
+}: {
+  account: ModelAccount;
+  orgId: string;
+  orgName: string;
+  onResult: (result: ActionResult) => void;
+} & Controlled) {
+  const { state, formAction } = useDialogAction(changeModelAccountVisibility, onResult, onOpenChange);
+  const [dismissed, setDismissed] = useState<ActionResult | null>(null);
+  const sharing = account.scope === "user";
+  const error = state && !state.ok && state !== dismissed ? state : null;
+  const handleOpenChange = useCallback(
+    (next: boolean) => {
+      if (!next) setDismissed(state);
+      onOpenChange(next);
+    },
+    [onOpenChange, state],
+  );
+  return (
+    <AlertDialog open={open} onOpenChange={handleOpenChange}>
+      <AlertDialogContent onCloseAutoFocus={onCloseAutoFocus}>
+        <AlertDialogHeader>
+          <AlertDialogTitle>
+            {sharing ? `Share ${account.name} with ${orgName}?` : `Make ${account.name} personal?`}
+          </AlertDialogTitle>
+          <AlertDialogDescription>
+            {sharing
+              ? `Every member of ${orgName} will be able to launch sandboxes with this account. Default selections for it will be cleared.`
+              : "Only you will be able to use this account. Default selections and organization templates referencing it will stop using it. This is blocked if another member has an active or stopped sandbox using it."}
+          </AlertDialogDescription>
+        </AlertDialogHeader>
+        {error && <ResultLine result={error} />}
+        <AlertDialogFooter>
+          <AlertDialogCancel>Cancel</AlertDialogCancel>
+          <form action={formAction} className="w-full sm:w-auto">
+            <input type="hidden" name="id" value={account.id} />
+            <input type="hidden" name="org" value={orgId} />
+            <input type="hidden" name="visibility" value={sharing ? "org" : "personal"} />
+            <SubmitButton className="w-full sm:w-auto">
+              {sharing ? "Share with organization" : "Make personal"}
+            </SubmitButton>
           </form>
         </AlertDialogFooter>
       </AlertDialogContent>
@@ -2203,6 +2317,7 @@ export function ModelsOverview({
                 )}
                 orgId={orgId}
                 orgName={orgName}
+                isAdmin={isAdmin}
                 canManage={account.scope === "user" || isAdmin}
                 usage={usage[account.id] ?? null}
                 now={now}
