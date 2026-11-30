@@ -31,6 +31,23 @@ for (const session of ["alice", "large"]) {
     await screen.getByRole("dialog").getByRole("button", "Save name", { exact: true }).tap();
     const renamed = browser.locator('[data-account="Journey renamed connection"]');
     await expect(renamed).toBeVisible();
+    if (session === "alice") {
+      await expect(renamed.getByText("Personal", { exact: true })).toBeVisible();
+      await screen.getByRole("dialog").getByRole("button", "Share with Acme", { exact: true }).tap();
+      await expect(screen.getByRole("alertdialog")).toBeVisible();
+      await screen.getByRole("alertdialog").getByRole("button", "Share with organization", { exact: true }).tap();
+      await expect(screen.getByRole("alertdialog")).toBeHidden();
+      await expect(browser.locator('[role="dialog"] [data-account-scope="org"]')).toBeVisible();
+      await expect(renamed.getByText("Acme", { exact: true })).toBeVisible();
+      await screen.getByRole("dialog").getByRole("button", "Make personal", { exact: true }).tap();
+      await expect(screen.getByRole("alertdialog")).toBeVisible();
+      await screen.getByRole("alertdialog").getByRole("button", "Make personal", { exact: true }).tap();
+      await expect(screen.getByRole("alertdialog")).toBeHidden();
+      await expect(browser.locator('[role="dialog"] [data-account-scope="user"]')).toBeVisible();
+      await expect(renamed.getByText("Personal", { exact: true })).toBeVisible();
+    } else {
+      await expect(screen.getByRole("dialog").getByRole("button", /^Share with/)).toHaveCount(0);
+    }
     await screen
       .getByRole("dialog")
       .getByRole("button", /^More actions for/)
@@ -72,15 +89,23 @@ test("long account names and subscription fallback fit a phone", { session: "ali
   await expect(dialog).toBeHidden();
   const row = browser.locator(`[data-account="${name}"]`);
   await row.getByRole("button", new RegExp(`^${name}`)).tap();
-  for (const action of ["Agent limit", "Rename", "Test connection", "Replace key", "Remove"]) {
+  for (const action of [
+    "Agent limit",
+    "Rename",
+    "Test connection",
+    "Replace key",
+    "Share with organization",
+    "Remove",
+  ]) {
     await screen
       .getByRole("dialog")
       .getByRole("button", /^More actions for/)
       .tap();
     await screen.getByRole("menuitem", action, { exact: true }).tap();
-    await expect(screen.getByRole(action === "Remove" ? "alertdialog" : "dialog")).toBeVisible();
+    const isAlert = action === "Remove" || action === "Share with organization";
+    await expect(screen.getByRole(isAlert ? "alertdialog" : "dialog")).toBeVisible();
     await fits();
-    if (action === "Remove") await screen.getByRole("button", "Cancel", { exact: true }).tap();
+    if (isAlert) await screen.getByRole("button", "Cancel", { exact: true }).tap();
     else await screen.getByRole("button", "Close", { exact: true }).tap();
   }
   await screen.getByRole("button", "Close details", { exact: true }).tap();

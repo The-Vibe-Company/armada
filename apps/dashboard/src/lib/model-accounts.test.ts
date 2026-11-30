@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import producer from "../../test/fixtures/model-usage-v3.json";
 import { createAccountControl } from "./account-control.ts";
+import { ControlError } from "./control.ts";
 import {
   ACCOUNT_KINDS,
   type AccountUsage,
@@ -20,6 +21,7 @@ import {
   parseAccountAgentLimit,
   parseUsage,
   usageView,
+  visibilityChangeFailure,
 } from "./model-accounts.ts";
 
 const NOW = Date.parse("2026-11-09T12:00:00.000Z");
@@ -230,6 +232,31 @@ describe("creds/list as accounts", () => {
         legacy: true,
       },
     );
+  });
+
+  test("parses canMakePrivate only when boolean", () => {
+    const { accounts } = accountsFromList(
+      {
+        user: [row(1)],
+        orgs: [
+          {
+            id: uuid(10),
+            credentials: [
+              row(2, { canMakePrivate: true }),
+              row(3, { canMakePrivate: false }),
+              row(4, { canMakePrivate: "yes" }),
+            ],
+          },
+        ],
+      },
+      uuid(10),
+    );
+    expect(accounts.map((item) => [item.id, item.canMakePrivate])).toEqual([
+      [uuid(1), undefined],
+      [uuid(2), true],
+      [uuid(3), false],
+      [uuid(4), undefined],
+    ]);
   });
 });
 
@@ -489,4 +516,55 @@ test("an agent limit must fit the database integer before an account can be save
   expect(parseAccountAgentLimit("")).toBeNull();
   expect(parseAccountAgentLimit("2147483647")).toBe(2_147_483_647);
   expect(parseAccountAgentLimit("2147483648")).toBeUndefined();
+});
+
+test("visibilityChangeFailure preserves actionable server conflict, access and not-found messages", () => {
+  expect(
+    visibilityChangeFailure(
+      new ControlError("Another member has an active sandbox using this account.", 409, "conflict"),
+    ),
+  ).toBe("Another member has an active sandbox using this account.");
+  expect(
+    visibilityChangeFailure(new ControlError("Only the account creator can make it personal.", 403, "forbidden")),
+  ).toBe("Only the account creator can make it personal.");
+  expect(visibilityChangeFailure(new ControlError("Account not found.", 404, "not_found"))).toBe("Account not found.");
+  expect(visibilityChangeFailure(new ControlError("Unknown route.", 404, "unknown_route"))).toContain(
+    "does not support changing account visibility",
+  );
+  expect(visibilityChangeFailure(new ControlError("   ", 409, "conflict"))).toContain("changed elsewhere");
+  expect(visibilityChangeFailure(new ControlError("upstream 502 traceback", 502))).toContain("could not be confirmed");
+  expect(visibilityChangeFailure(new ControlError("bad session", 401))).toContain("Sign in again");
+});
+
+test("setVisibility sends visibility payload and applies response scope", async () => {
+  let seenPath = "";
+  let seenBody: unknown;
+  const control = createAccountControl({
+    serverUrl: "https://armada.test/mcp",
+    token: "session",
+    fetch: (async (url: URL, init?: RequestInit) => {
+      seenPath = url.pathname;
+      seenBody = JSON.parse(String(init?.body));
+      return Response.json({
+        account: {
+          id: uuid(1),
+          kind: "openai",
+          name: "Shared key",
+          isDefault: false,
+          status: "active",
+          expiresAt: null,
+          updatedAt: "2026-11-09T12:00:00.000Z",
+          version: 1,
+          canMakePrivate: true,
+        },
+        scope: "org",
+        orgId: uuid(10),
+      });
+    }) as unknown as typeof fetch,
+  });
+  const saved = await control.setVisibility({ id: uuid(1), visibility: "org", org: uuid(10) });
+  expect(seenPath).toBe("/api/v1/creds/accounts/visibility");
+  expect(seenBody).toEqual({ id: uuid(1), visibility: "org", org: uuid(10) });
+  expect(saved.scope).toBe("org");
+  expect(saved.canMakePrivate).toBe(true);
 });

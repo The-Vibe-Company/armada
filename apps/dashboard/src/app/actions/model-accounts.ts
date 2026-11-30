@@ -19,6 +19,7 @@ import {
   KIND_INFO,
   modelAccountFailure,
   parseAccountAgentLimit,
+  visibilityChangeFailure,
 } from "@/lib/model-accounts";
 import { connectionTestOutcome, matchesConnectionTestSandbox } from "@/lib/model-connection-check";
 import {
@@ -392,5 +393,29 @@ export async function setPersonalAgentDefault(_previous: ActionResult | null, da
     if (error instanceof ControlError) return explain(error);
     if (error instanceof Error && error.name === "LaunchError") return fail("Choose a valid model for this agent.");
     throw error;
+  }
+}
+
+export async function changeModelAccountVisibility(_previous: ActionResult | null, data: FormData) {
+  const id = formString(data, "id");
+  const visibility = formString(data, "visibility");
+  if (!isUuid(id) || (visibility !== "org" && visibility !== "personal")) return fail("That request is not valid.");
+  const selected = await selectedOrganization();
+  if (!selected) return fail("Create an organization first.");
+  if (formString(data, "org") !== selected.org.id) return fail("Switch to that organization first.");
+  if (selected.role !== "admin") return fail("Only organization admins can change account visibility.");
+  const control = await viewerAccountControl();
+  if (!control) return fail("The Armada server is not configured for this dashboard.");
+  try {
+    const saved = await control.setVisibility({ id, visibility, org: selected.org.id });
+    refresh();
+    return done(
+      visibility === "org"
+        ? `${saved.name} is now shared with ${selected.org.name}.`
+        : `${saved.name} is now personal.`,
+    );
+  } catch (error) {
+    if (!(error instanceof ControlError)) throw error;
+    return fail(visibilityChangeFailure(error));
   }
 }

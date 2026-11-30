@@ -25,6 +25,7 @@ const ACCOUNT_ROUTES = {
   limits: "creds/accounts/limits",
   default: "creds/accounts/default",
   remove: "creds/accounts/remove",
+  visibility: "creds/accounts/visibility",
   /** #604's proposed read, relayed by root and not yet final: `{id, sandboxId?}` to `{accountId, version, ...}`. */
   usage: "creds/accounts/usage",
   /** #1483: the models each visible custom connection declares; never a key or an address. */
@@ -151,6 +152,16 @@ export function createAccountControl(options: ArmadaApiOptions) {
       const named = typeof report === "object" && report !== null && (report as { accountId?: unknown }).accountId;
       if (!parsed && named === id) return unreadableUsage(id);
       throw new ControlError("The Armada server sent unexpected usage.");
+    },
+    async setVisibility(input: { id: string; visibility: "org" | "personal"; org: string }) {
+      const payload = await post(ACCOUNT_ROUTES.visibility, input);
+      const rawAccount =
+        typeof payload.account === "object" && payload.account !== null && !Array.isArray(payload.account)
+          ? { ...payload.account, scope: payload.scope }
+          : null;
+      const parsed = parseAccount(rawAccount);
+      if (!parsed) throw new ControlError("The Armada server sent an unexpected account.");
+      return parsed;
     },
   };
 }
