@@ -20,7 +20,9 @@ Claude/native imports use `armada account import claude --name ACCOUNT_NAME --fi
 API credentials use `armada account add openai --file KEY_FILE`.
 Values arrive only via stdin or files, never argv. Files should be locally secured;
 do not read them into agent output. Org credential mutation needs appropriate
-admin rights. Skillpack is a credential kind:
+admin rights. Change a model account's visibility between personal and organization
+scope with `armada account visibility <id> org|personal [--org ORG]` (requires `--org`
+or a selected default org via `armada org use`). Skillpack is a credential kind:
 `armada account add skillpack --file KEY_FILE`. Use the credential with access to
 the exact private skill versions you intend to pin.
 

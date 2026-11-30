@@ -82,7 +82,8 @@ any receipt UUID returned. On success, pass `sandbox.id` to subsequent tools.
 - If a runtime launch returns `credential_binding_required`, add the model account
   in Models → Add account or run `armada account add KIND --name NAME --file PATH`.
   Use `armada account ls` to find the account ID, then retry the launch with
-  `--credential-id ACCOUNT`.
+  `--credential-id ACCOUNT`. Change a model account's scope between personal and
+  organization with `armada account visibility <id> org|personal [--org ORG]`.
 - Bound TTL, size and concurrency to the task. Start small unless evidence calls
   for more. `armada api sandbox/advice '{"id":"SANDBOX"}'` provides bounded historical resource
   evidence; unknown evidence is not a recommendation to upscale.
