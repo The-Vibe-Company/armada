@@ -216,7 +216,11 @@ export function createDockerSandboxService(sql: Sql) {
           ).rows[0] ?? deny();
         if (host.draining) throw new DockerHostDraining();
         await admitLaunchPlan(
-          () => admitLaunchAccount(tx, request, request.requestId, request.model),
+          () =>
+            admitLaunchAccount(tx, request, request.requestId, request.model, Date.now, {
+              ownerId: actor.userId,
+              orgId: actor.orgId,
+            }),
           async () => {
             await admitDockerDisk(tx, request.hostId);
             await admitDockerCapacity(tx, request.hostId);

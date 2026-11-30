@@ -13,6 +13,11 @@ export interface CapacityAccount {
   model_limits: Record<string, number>;
 }
 
+export interface LaunchAccountAuthorization {
+  ownerId: string;
+  orgId: string;
+}
+
 /** New allocations check quota health before reserving capacity for the resolved binding. */
 export async function admitLaunchAccount(
   tx: Sql,
@@ -20,8 +25,9 @@ export async function admitLaunchAccount(
   sandboxId: string,
   model?: string,
   now: () => number = Date.now,
+  authorization?: LaunchAccountAuthorization,
 ) {
-  const account = await lockLaunchAccount(tx, binding, now);
+  const account = await lockLaunchAccount(tx, binding, now, authorization);
   await reserveAccountCapacity(tx, account, binding.credentialId, sandboxId, model);
 }
 
@@ -30,23 +36,42 @@ export async function lockAndCheckStartingLaunchAccount(
   binding: CredentialBinding,
   sandboxId: string,
   model: string,
+  authorization?: LaunchAccountAuthorization,
+  now: () => number = Date.now,
 ) {
-  const account = await lockLaunchAccount(tx, binding, Date.now);
+  const account = await lockLaunchAccount(tx, binding, now, authorization);
   await checkAccountLimits(tx, account, binding.credentialId, sandboxId, model);
 }
 
-async function lockLaunchAccount(tx: Sql, binding: CredentialBinding, now: () => number) {
+async function lockLaunchAccount(
+  tx: Sql,
+  binding: CredentialBinding,
+  now: () => number,
+  authorization?: LaunchAccountAuthorization,
+) {
+  const currentNow = now();
   const account = (
     await tx.query<CapacityAccount & { resets_at: Date | string | null }>(
       `select c.name,c.max_agents,c.model_limits,e.resets_at from public.credentials c
        left join public.account_exhaustion e on e.account_id=c.id and e.account_version=c.version
-       where c.id=$1 and c.version=$2 for update of c`,
-      [binding.credentialId, binding.credentialVersion],
+       where c.id=$1 and c.version=$2 and c.status='active'
+         and (c.expires_at is null or c.expires_at > $3::timestamptz)
+         and ($4::uuid is null or (c.scope='user' and c.owner_id=$4::uuid) or (c.scope='org' and c.owner_id=$5::uuid))
+       for update of c`,
+      [
+        binding.credentialId,
+        binding.credentialVersion,
+        new Date(currentNow).toISOString(),
+        authorization?.ownerId ?? null,
+        authorization?.orgId ?? null,
+      ],
     )
   ).rows[0];
-  if (!account) throw new VaultError("credential_refused", "The selected credential changed before launch.");
+  if (!account) {
+    throw new VaultError("credential_refused", "The selected credential is no longer available for this launch.");
+  }
   const reset = account.resets_at == null ? undefined : new Date(account.resets_at);
-  if (reset && reset.getTime() > now())
+  if (reset && reset.getTime() > currentNow)
     throw new VaultError("conflict", `Account ${account.name} is exhausted until ${reset.toISOString()}.`);
   return account;
 }

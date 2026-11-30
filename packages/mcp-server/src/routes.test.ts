@@ -36,6 +36,7 @@ test("registered command routes preserve their HTTP methods and names", () => {
       "POST /creds/accounts/rename",
       "POST /creds/accounts/set",
       "POST /creds/accounts/usage",
+      "POST /creds/accounts/visibility",
       "POST /creds/defaults/set",
       "POST /creds/list",
       "POST /creds/rm",

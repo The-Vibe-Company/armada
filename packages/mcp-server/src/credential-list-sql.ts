@@ -1,3 +1,4 @@
+import { MODEL_CREDENTIAL_KINDS } from "@armada/core";
 import {
   type AgentDefault,
   accountModelCountsSql,
@@ -11,6 +12,7 @@ import {
 } from "@armada/core/server";
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const MODEL_KIND_SET: ReadonlySet<string> = new Set(MODEL_CREDENTIAL_KINDS);
 type MonthlySpend = { periodStart: string; usd: string; unpricedTurns: number };
 type Row = {
   exhausted_until: string | null;
@@ -29,6 +31,7 @@ type Row = {
   rate_limited: boolean;
   waiting_agents: string;
   is_default: boolean;
+  created_by: string | null;
   status: string;
   expires_at: string | Date | null;
   updated_at: string | Date;
@@ -51,11 +54,11 @@ export function createSqlCredentialList(sql: Sql, store: VaultStore) {
        ), entries as (
          select 'user'::text as result_scope, null::uuid as org_id, null::text as org_name,
            null::text as org_role, null::boolean as boat_present,
-           c.id,c.name,c.max_agents,c.model_limits,${accountModelCountsSql("c.id", "c.model_limits")} as model_counts,${accountWorkingCountSql("c.id")} as running_agents,${accountWaitingCountSql("c.id", "c.max_agents")} as waiting_agents,exists(select 1 from public.sandboxes s join public.sandbox_turn_models t on t.sandbox_id=s.id where s.credential_id=c.id and s.deleted_at is null and s.stopped_at is null and s.status='running' and t.rate_limit_retry_at > now() and t.evidence->'terminalOutcome' is null) as rate_limited,c.is_default,c.status,c.expires_at,c.updated_at,c.version,c.kind::text as kind,c.created_at
+           c.id,c.name,c.max_agents,c.model_limits,${accountModelCountsSql("c.id", "c.model_limits")} as model_counts,${accountWorkingCountSql("c.id")} as running_agents,${accountWaitingCountSql("c.id", "c.max_agents")} as waiting_agents,exists(select 1 from public.sandboxes s join public.sandbox_turn_models t on t.sandbox_id=s.id where s.credential_id=c.id and s.deleted_at is null and s.stopped_at is null and s.status='running' and t.rate_limit_retry_at > now() and t.evidence->'terminalOutcome' is null) as rate_limited,c.is_default,null::uuid as created_by,c.status,c.expires_at,c.updated_at,c.version,c.kind::text as kind,c.created_at
          from public.credentials c where c.scope='user' and c.owner_id=$1::uuid and c.status is distinct from 'deleted'
          union all
          select 'org'::text, m.org_id,m.org_name,m.org_role,m.boat_present,
-           c.id,c.name,c.max_agents,c.model_limits,${accountModelCountsSql("c.id", "c.model_limits")} as model_counts,${accountWorkingCountSql("c.id")} as running_agents,${accountWaitingCountSql("c.id", "c.max_agents")} as waiting_agents,exists(select 1 from public.sandboxes s join public.sandbox_turn_models t on t.sandbox_id=s.id where s.credential_id=c.id and s.deleted_at is null and s.stopped_at is null and s.status='running' and t.rate_limit_retry_at > now() and t.evidence->'terminalOutcome' is null) as rate_limited,c.is_default,c.status,c.expires_at,c.updated_at,c.version,c.kind::text,c.created_at
+           c.id,c.name,c.max_agents,c.model_limits,${accountModelCountsSql("c.id", "c.model_limits")} as model_counts,${accountWorkingCountSql("c.id")} as running_agents,${accountWaitingCountSql("c.id", "c.max_agents")} as waiting_agents,exists(select 1 from public.sandboxes s join public.sandbox_turn_models t on t.sandbox_id=s.id where s.credential_id=c.id and s.deleted_at is null and s.stopped_at is null and s.status='running' and t.rate_limit_retry_at > now() and t.evidence->'terminalOutcome' is null) as rate_limited,c.is_default,c.created_by,c.status,c.expires_at,c.updated_at,c.version,c.kind::text,c.created_at
          from memberships m left join public.credentials c
            on c.scope='org' and c.owner_id=m.org_id and c.status is distinct from 'deleted'
        ), with_account_status as (
@@ -92,28 +95,35 @@ export function createSqlCredentialList(sql: Sql, store: VaultStore) {
         ...store,
         agentDefaults: async () => result.rows[0]?.defaults ?? [],
         memberships: async () => [...orgs.values()],
-        listCredentials: async (scope, ownerId) => {
+        listCredentials: async (scope, ownerId, viewerId) => {
           const rows = scope === "user" ? (ownerId === userId ? user : []) : (credentials.get(ownerId) ?? []);
           // Core resolves authority first; format only the metadata it actually requests.
-          return rows.map((row): CredentialInfo & { monthlySpend?: MonthlySpend; exhaustedUntil?: string } => ({
-            id: row.id!,
-            ...(row.monthly_spend ? { monthlySpend: row.monthly_spend } : {}),
-            ...(row.exhausted_until ? { exhaustedUntil: instant(row.exhausted_until) } : {}),
-            name: row.name,
-            maxAgents: row.max_agents,
-            modelLimits: row.model_limits ?? {},
-            modelCounts: row.model_counts ?? {},
-            runningAgents: Number(row.running_agents ?? 0),
-            ...(row.rate_limited ? { rateLimited: true } : {}),
-            waitingAgents: Number(row.waiting_agents ?? 0),
-            isDefault: row.is_default,
-            status: row.status,
-            expiresAt: row.expires_at ? instant(row.expires_at) : null,
-            updatedAt: instant(row.updated_at),
-            version: row.version,
-            kind: row.kind,
-            createdAt: instant(row.created_at),
-          }));
+          return rows.map((row): CredentialInfo & { monthlySpend?: MonthlySpend; exhaustedUntil?: string } => {
+            const canMakePrivate =
+              scope === "org" && viewerId !== undefined && row.org_role === "admin" && MODEL_KIND_SET.has(row.kind)
+                ? row.created_by === null || row.created_by === viewerId
+                : undefined;
+            return {
+              id: row.id!,
+              ...(row.monthly_spend ? { monthlySpend: row.monthly_spend } : {}),
+              ...(row.exhausted_until ? { exhaustedUntil: instant(row.exhausted_until) } : {}),
+              name: row.name,
+              maxAgents: row.max_agents,
+              modelLimits: row.model_limits ?? {},
+              modelCounts: row.model_counts ?? {},
+              runningAgents: Number(row.running_agents ?? 0),
+              ...(row.rate_limited ? { rateLimited: true } : {}),
+              waitingAgents: Number(row.waiting_agents ?? 0),
+              isDefault: row.is_default,
+              ...(canMakePrivate === undefined ? {} : { canMakePrivate }),
+              status: row.status,
+              expiresAt: row.expires_at ? instant(row.expires_at) : null,
+              updatedAt: instant(row.updated_at),
+              version: row.version,
+              kind: row.kind,
+              createdAt: instant(row.created_at),
+            };
+          });
         },
         hasOrgBoatKey: async (id) => keys.get(id) ?? false,
       },
