@@ -40,9 +40,17 @@ Authenticated owner/admin callers can use:
 - `GET /api/v1/sandboxes/{id}/outputs`: the sandbox's declared directory, policy limits (`maxFiles`, `maxFileBytes`, `maxSandboxBytes`, `maxOrgBytes`) and file metadata (`name`, `size`, `sha256`, `updatedAt`). Skipped files have `sha256: null` and `skipped: "too_large"`, `"sandbox_limit"` or `"org_limit"`. A sandbox with an unsupported collector also returns `unavailable: "collector_unsupported"` and retains any previous snapshot.
 - `GET /api/v1/sandboxes/{id}/outputs/{encodedName}`: streamed attachment bytes, content type, length, nosniff and private/no-store headers. A single HTTP byte range returns 206. Invalid or unsatisfiable ranges return 416. Skipped entries return 404. If a replacement or access revocation interrupts a stream, the client can fetch the list again.
 
-Collected snapshots are encrypted using `ARMADA_ENCRYPTION_KEY` and stay readable after stop without contacting the provider. Deleted sandboxes are inaccessible. A new snapshot replaces the previous file set; files removed from the directory disappear on the next successful read. Reads are ordered by when they were started: a read never replaces a snapshot from a read started after it, but a sample still in flight when a final capture fails still publishes, if its reply can still be delivered. The bounded last snapshot is kept until the sandbox row is purged.
+Collected snapshots are encrypted using `ARMADA_ENCRYPTION_KEY` and stay readable after stop without contacting the provider. Deleted sandboxes are inaccessible. A new snapshot replaces the previous file set; files removed from the directory disappear on the next successful read. Reads are ordered by when they were started: a read never replaces a snapshot from a read started after it, but a sample still in flight when a final capture fails still publishes, if its reply can still be delivered. Terminal snapshots are retained until pruned by the maintenance retention policy below.
 
 Each new or changed file emits `sandbox.output.available` through the existing signed webhook outbox, in the same transaction as persistence. Payloads include the sandbox/org IDs, external reference and output name, size and SHA-256; no document bytes. Unchanged files do not emit duplicate events. Webhook receivers should fetch using their existing Armada token and handle ordinary at-least-once delivery.
+
+## Retention
+
+The 10-minute `maintenance` job prunes expired `sandbox_outputs`, `sandbox_output_transfers`, and cascading `sandbox_output_chunks` rows in batches:
+
+- **Deleted sandboxes**: outputs and transfers are deleted immediately on the next maintenance sweep without waiting for `ARMADA_EVENT_RETENTION_HOURS`, freeing the organization's 1 GiB reservation quota as soon as no lifecycle (`launch`, `stop`, `resume`, `delete`) or `outputs_capture` job is queued or leased.
+- **Expired `stopped` and `failed` sandboxes**: outputs are retained for `ARMADA_EVENT_RETENTION_HOURS` (default `72` hours, configurable `1..8760`) after `greatest(coalesce(stopped_at, created_at), expires_at)` for non-resumable `stopped` sandboxes (`expires_at <= now`) or `stopped_at` for `failed` sandboxes. Active sandboxes, resumable `stopped` sandboxes (`expires_at > now`), unstopped `failed` sandboxes (`stopped_at IS NULL`), and sandboxes with queued or leased lifecycle or `outputs_capture` jobs are never pruned.
+- **Job retention and disk reclamation**: see [Sandbox event history paging](events-history.md#retention) for `ARMADA_JOB_RETENTION_DAYS` (default `7` days), Langfuse export safety invariants, and the Postgres/Neon `VACUUM` space-reclamation runbook.
 
 ## Design decision
 

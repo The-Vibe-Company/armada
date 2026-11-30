@@ -1,10 +1,22 @@
 import type { ApplicationVault, Sql } from "@armada/core/server";
+import { DEFAULT_EVENT_RETENTION_HOURS, DEFAULT_JOB_RETENTION_DAYS } from "./config.ts";
+import { pruneCompletedDockerHostJobs } from "./docker-host-store.ts";
 import type { Job, JobResult } from "./jobs/runner.ts";
-import { type createJobsStore, rescheduleRecurringJob } from "./jobs/store.ts";
+import { type createJobsStore, pruneCompletedJobs, rescheduleRecurringJob } from "./jobs/store.ts";
 import { pruneMcpInvalidations } from "./mcp-http-integration.ts";
+import { pruneCompletedWebhookDeliveries } from "./outbound-webhooks.ts";
+import { pruneExpiredSandboxOutputs } from "./output-transfers.ts";
 import { pruneResourceObservations } from "./resource-store.ts";
+import { pruneExpiredSandboxHistory } from "./sandbox-lifecycle.ts";
 
 const INTERVAL_MS = 10 * 60_000;
+const HOUR_MS = 3_600_000;
+const DAY_MS = 86_400_000;
+
+export interface RetentionMaintenanceOptions {
+  eventRetentionHours?: number;
+  jobRetentionDays?: number;
+}
 
 // This service-wide job has no owning organization or sandbox.
 export function seedRetentionMaintenance(jobs: Pick<ReturnType<typeof createJobsStore>, "enqueue">) {
@@ -19,15 +31,30 @@ export function retentionMaintenanceJob(
   vault: Pick<ApplicationVault, "purgeExpired"> | undefined,
   log: (line: string) => void = console.error,
   now = () => new Date(),
+  options?: RetentionMaintenanceOptions,
 ) {
+  const eventRetentionHours = options?.eventRetentionHours ?? DEFAULT_EVENT_RETENTION_HOURS;
+  const jobRetentionDays = options?.jobRetentionDays ?? DEFAULT_JOB_RETENTION_DAYS;
+  if (!Number.isSafeInteger(eventRetentionHours) || eventRetentionHours < 1)
+    throw new RangeError("eventRetentionHours must be a positive safe integer");
+  if (!Number.isSafeInteger(jobRetentionDays) || jobRetentionDays < 1)
+    throw new RangeError("jobRetentionDays must be a positive safe integer");
+
   return {
     concurrency: 1,
     async run(job: Job): Promise<JobResult> {
       const cutoff = now();
+      const eventCutoff = new Date(cutoff.getTime() - eventRetentionHours * HOUR_MS);
+      const jobCutoff = new Date(cutoff.getTime() - jobRetentionDays * DAY_MS);
       const results = await Promise.allSettled([
         Promise.resolve().then(() => vault?.purgeExpired()),
         Promise.resolve().then(() => pruneResourceObservations(sql, cutoff)),
         Promise.resolve().then(() => pruneMcpInvalidations(sql, cutoff)),
+        Promise.resolve().then(() => pruneExpiredSandboxHistory(sql, eventCutoff, { now: cutoff })),
+        Promise.resolve().then(() => pruneExpiredSandboxOutputs(sql, eventCutoff, cutoff)),
+        Promise.resolve().then(() => pruneCompletedJobs(sql, jobCutoff, cutoff)),
+        Promise.resolve().then(() => pruneCompletedDockerHostJobs(sql, jobCutoff)),
+        Promise.resolve().then(() => pruneCompletedWebhookDeliveries(sql, jobCutoff)),
       ]);
       if (results.some((result) => result.status === "rejected"))
         log("armada: retention maintenance unavailable; retrying.");
