@@ -230,6 +230,29 @@ export async function cancelDockerLaunchMailbox(tx: Sql, sandboxId: string, gene
   );
 }
 
+export async function pruneCompletedDockerHostJobs(sql: Sql, cutoff: Date, batchLimit = 5000) {
+  if (!Number.isFinite(cutoff.getTime())) throw new Error("Invalid retention cutoff.");
+  if (!Number.isInteger(batchLimit) || batchLimit <= 0) throw new Error("Invalid retention batch limit.");
+  const { rows } = await sql.query<{ count: number }>(
+    `with batch as (
+       select ctid
+       from public.docker_host_jobs
+       where outcome is not null
+         and coalesce(completed_at, created_at) < $1::timestamptz
+       limit $2
+       for update skip locked
+     ), deleted as (
+       delete from public.docker_host_jobs j
+       using batch
+       where j.ctid = batch.ctid
+       returning 1
+     )
+     select count(*)::int as count from deleted`,
+    [cutoff.toISOString(), batchLimit],
+  );
+  return rows[0]?.count ?? 0;
+}
+
 type MachineCleanupOperation = "stop" | "delete";
 function isCleanupOperation(operation: string | null): operation is MachineCleanupOperation {
   return operation === "stop" || operation === "delete";

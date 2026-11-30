@@ -330,3 +330,26 @@ export function createOutboundWebhooks(
     },
   };
 }
+
+export async function pruneCompletedWebhookDeliveries(sql: Sql, cutoff: Date, batchLimit = 5000) {
+  if (!Number.isFinite(cutoff.getTime())) throw new Error("Invalid retention cutoff.");
+  if (!Number.isInteger(batchLimit) || batchLimit <= 0) throw new Error("Invalid retention batch limit.");
+  const { rows } = await sql.query<{ count: number }>(
+    `with batch as (
+       select ctid
+       from public.outbound_webhook_deliveries
+       where (delivered_at is not null or attempts >= 5)
+         and created_at < $1::timestamptz
+       limit $2
+       for update skip locked
+     ), deleted as (
+       delete from public.outbound_webhook_deliveries d
+       using batch
+       where d.ctid = batch.ctid
+       returning 1
+     )
+     select count(*)::int as count from deleted`,
+    [cutoff.toISOString(), batchLimit],
+  );
+  return rows[0]?.count ?? 0;
+}
