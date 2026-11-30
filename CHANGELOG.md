@@ -1,5 +1,14 @@
 # Changelog
 
+## [14.12.0](https://github.com/The-Vibe-Company/armada/compare/v14.11.0...v14.12.0) (2026-11-30)
+
+
+### Features
+
+* **mcp-server:** add batched retention pruners for outputs and jobs ([#4452](https://github.com/The-Vibe-Company/armada/issues/4452)) ([c179c62](https://github.com/The-Vibe-Company/armada/commit/c179c62d2bc928aee02caaad300bf694ae3d8137))
+* **mcp-server:** prune expired sandbox runtime history in batches ([#4451](https://github.com/The-Vibe-Company/armada/issues/4451)) ([5fffe3a](https://github.com/The-Vibe-Company/armada/commit/5fffe3a19dc42caebb5805542c64b3f146b8fe76))
+* **mcp-server:** wire retention pruners, config env vars, and docs ([#4454](https://github.com/The-Vibe-Company/armada/issues/4454)) ([dbee6da](https://github.com/The-Vibe-Company/armada/commit/dbee6dafffc8cb12c5ff9cf5e568284042883329))
+
 ## [14.11.0](https://github.com/The-Vibe-Company/armada/compare/v14.10.0...v14.11.0) (2026-11-30)
 
 
