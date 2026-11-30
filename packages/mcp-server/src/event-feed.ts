@@ -118,3 +118,23 @@ export function createEventFeed(sql: Sql, authority: Pick<DelegatedAuthority, "a
   };
   return feed;
 }
+
+export async function pruneEventLogBatch(sql: Sql, sandboxIds: readonly string[], limit = 5000) {
+  if (!sandboxIds.length) return 0;
+  if (!Number.isSafeInteger(limit) || limit < 1) throw new RangeError("limit must be a positive safe integer");
+  const { rows } = await sql.query<{ deleted: number }>(
+    `with doomed as (
+       select ctid from public.event_log
+       where sandbox_id = any($1::uuid[]) and kind = 'runtime_event'
+       limit $2
+     ),
+     deleted as (
+       delete from public.event_log
+       where ctid in (select ctid from doomed) and kind = 'runtime_event'
+       returning 1
+     )
+     select count(*)::int as deleted from deleted`,
+    [sandboxIds, limit],
+  );
+  return Number(rows[0]?.deleted ?? 0);
+}
