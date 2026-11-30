@@ -23,6 +23,7 @@ export interface CredentialInfo {
   id?: string;
   name?: string;
   isDefault?: boolean;
+  canMakePrivate?: boolean;
   maxAgents?: number | null;
   modelLimits?: Record<string, number>;
   modelCounts?: Record<string, { runningAgents: number; waitingAgents: number }>;
@@ -60,8 +61,23 @@ export interface AccountMutation {
   kind?: CredentialKind;
   value?: string;
 }
+export type AccountVisibility = "org" | "personal";
+
+export interface AccountVisibilityInput {
+  id: string;
+  visibility: AccountVisibility;
+  org: string;
+}
+
+export interface AccountVisibilityResult {
+  account: CredentialInfo;
+  scope: CredentialScope;
+  orgId?: string;
+}
+
 export interface VaultStore extends CredentialReader, GitHubConnectionStore {
   setAgentDefault?(userId: string, value: AgentDefault, orgId?: string): Promise<void>;
+  setAccountVisibility?(userId: string, input: AccountVisibilityInput): Promise<AccountVisibilityResult>;
   mutateAccount?(
     userId: string,
     input: AccountMutation,
@@ -87,7 +103,7 @@ export interface VaultStore extends CredentialReader, GitHubConnectionStore {
     encryptionKey?: string,
   ): Promise<void>;
   deleteCredential(scope: CredentialScope, ownerId: string, kind: CredentialKind): Promise<boolean>;
-  listCredentials(scope: CredentialScope, ownerId: string): Promise<CredentialInfo[]>;
+  listCredentials(scope: CredentialScope, ownerId: string, viewerId?: string): Promise<CredentialInfo[]>;
   /** Null clears the key. */
   setOrgBoatKey(orgId: string, valueEnc: Uint8Array | null): Promise<void>;
   hasOrgBoatKey(orgId: string): Promise<boolean>;
@@ -262,7 +278,7 @@ export async function listCredentials(
     user: (await store.listCredentials("user", userId)).filter((row) => row.status !== "deleted"),
     orgs: await Promise.all(
       orgs.map(async (org) => {
-        const rows = await store.listCredentials("org", org.id);
+        const rows = await store.listCredentials("org", org.id, org.role === "admin" ? userId : undefined);
         const boat: CredentialInfo[] = (await store.hasOrgBoatKey(org.id)) ? [{ kind: "boat", createdAt: null }] : [];
         return { ...org, credentials: [...boat, ...rows.filter((row) => row.status !== "deleted")] };
       }),
@@ -331,4 +347,19 @@ export async function mutateCredentialAccount(
     valueEnc = await encryptSecret(value, key);
   }
   return store.mutateAccount(userId, { ...input, ...(org ? { org: org.id } : {}) }, valueEnc, key);
+}
+
+export async function setCredentialAccountVisibility(store: VaultStore, userId: string, input: AccountVisibilityInput) {
+  if (!UUID.test(input.id)) throw new VaultError("invalid", "Account id must be a UUID.");
+  if (input.visibility !== "org" && input.visibility !== "personal") {
+    throw new VaultError("invalid", 'Visibility must be "org" or "personal".');
+  }
+  if (!store.setAccountVisibility) {
+    throw new VaultError("unavailable", "Account visibility changes are unavailable.");
+  }
+  const member = await resolveOrg(store, userId, input.org);
+  if (member.role !== "admin") {
+    throw new VaultError("forbidden", "Organization admin role required to change account visibility.");
+  }
+  return store.setAccountVisibility(userId, { ...input, org: member.id });
 }

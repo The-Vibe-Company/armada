@@ -160,5 +160,11 @@ export {
   type TemplateRuntime,
   type TemplateService,
 } from "./template-service.ts";
+export {
+  type AccountVisibility,
+  type AccountVisibilityInput,
+  type AccountVisibilityResult,
+  setCredentialAccountVisibility,
+} from "./vault.ts";
 export { createSqlVaultStore } from "./vault-store.ts";
 export { preserveWork, type WorkPreservation, workPreservationError } from "./work-preservation.ts";

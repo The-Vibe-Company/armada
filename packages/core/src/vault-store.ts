@@ -19,7 +19,7 @@ import {
 import type { Sql } from "./golden-store.ts";
 import { harnessesForCredential, harnessForCredential, MODEL_CREDENTIAL_KINDS } from "./harnesses.ts";
 import { MODEL_CATALOG } from "./models.ts";
-import type { CredentialInfo, MemberInfo, OrgSummary, VaultStore } from "./vault.ts";
+import type { AccountVisibility, CredentialInfo, MemberInfo, OrgSummary, VaultStore } from "./vault.ts";
 import { VaultError } from "./vault-error.ts";
 
 // These SQL fragments contain only catalog-owned enum labels, never caller input.
@@ -28,6 +28,7 @@ const SINGLETON_KIND_SQL = Object.entries(CREDENTIAL_KINDS)
   .map(([kind]) => `'${kind}'`)
   .join(",");
 const MODEL_KIND_SQL = MODEL_CREDENTIAL_KINDS.map((kind) => `'${kind}'`).join(",");
+const MODEL_KIND_SET: ReadonlySet<string> = new Set(MODEL_CREDENTIAL_KINDS);
 async function preserveMorphModels(previous: Uint8Array, replacement: Uint8Array, encryptionKey: string | undefined) {
   const apiKey = await decryptSecret(new Uint8Array(replacement), encryptionKey);
   if (apiKey.trimStart().startsWith("{")) return replacement;
@@ -88,6 +89,43 @@ export function createSqlVaultStore(
           [userId, value.harness, value.credentialId, value.model],
         );
       });
+    },
+    async setAccountVisibility(userId, input) {
+      if (!sql.transaction) throw new VaultError("unavailable", "Account visibility changes require a transaction.");
+      try {
+        return await sql.transaction(async (tx) => {
+          const fn = input.visibility === "org" ? "public.share_model_account" : "public.make_model_account_private";
+          const moved = await tx.query<{ id: string }>(`select ${fn}($1::uuid, $2::uuid, $3::uuid) as id`, [
+            userId,
+            input.id,
+            input.org,
+          ]);
+          const id = moved.rows[0]?.id;
+          if (!id) throw new VaultError("unavailable", "The account visibility change did not return an account.");
+          const scope: CredentialScope = input.visibility === "org" ? "org" : "user";
+          const ownerId = scope === "org" ? input.org : userId;
+          const rows = await createSqlVaultStore(tx).listCredentials(
+            scope,
+            ownerId,
+            scope === "org" ? userId : undefined,
+          );
+          const row = rows.find((candidate) => candidate.id === id);
+          if (!row) {
+            throw new VaultError(
+              "unavailable",
+              "The account visibility change could not be verified because the updated account was not returned.",
+            );
+          }
+          const account: CredentialInfo = scope === "org" ? row : { ...row, canMakePrivate: false };
+          return {
+            account,
+            scope,
+            ...(scope === "org" ? { orgId: input.org } : {}),
+          };
+        });
+      } catch (error) {
+        throw mapVisibilityError(error, input.visibility);
+      }
     },
     async mutateAccount(userId, input, valueEnc, encryptionKey) {
       if (!sql.transaction) throw new VaultError("unavailable", "Account mutations require a transaction.");
@@ -391,7 +429,7 @@ export function createSqlVaultStore(
       });
     },
 
-    async listCredentials(scope, ownerId): Promise<CredentialInfo[]> {
+    async listCredentials(scope, ownerId, viewerId): Promise<CredentialInfo[]> {
       const result = await sql.query<{
         id: string;
         name: string;
@@ -401,6 +439,7 @@ export function createSqlVaultStore(
         running_agents: string;
         waiting_agents: string;
         is_default: boolean;
+        created_by: string | null;
         status: string;
         expires_at: string | null;
         updated_at: string;
@@ -408,27 +447,35 @@ export function createSqlVaultStore(
         kind: string;
         created_at: string | Date;
       }>(
-        `select id,name,max_agents,model_limits,${accountModelCountsSql("credentials.id", "credentials.model_limits")} as model_counts,${accountWorkingCountSql("credentials.id")} as running_agents,${accountWaitingCountSql("credentials.id", "credentials.max_agents")} as waiting_agents,is_default,status,expires_at,updated_at,version,kind::text as kind, created_at from public.credentials
+        `select id,name,max_agents,model_limits,${accountModelCountsSql("credentials.id", "credentials.model_limits")} as model_counts,${accountWorkingCountSql("credentials.id")} as running_agents,${accountWaitingCountSql("credentials.id", "credentials.max_agents")} as waiting_agents,is_default,created_by,status,expires_at,updated_at,version,kind::text as kind, created_at from public.credentials
          where scope = $1::public.credential_scope and owner_id = $2
          order by kind`,
         [scope, ownerId],
       );
-      return result.rows.map((row) => ({
-        id: row.id,
-        name: row.name,
-        maxAgents: row.max_agents,
-        modelLimits: row.model_limits ?? {},
-        modelCounts: row.model_counts ?? {},
-        runningAgents: Number(row.running_agents ?? 0),
-        waitingAgents: Number(row.waiting_agents ?? 0),
-        isDefault: row.is_default,
-        status: row.status,
-        expiresAt: row.expires_at ? instant(row.expires_at) : null,
-        updatedAt: instant(row.updated_at),
-        version: row.version,
-        kind: row.kind as CredentialKind,
-        createdAt: instant(row.created_at),
-      }));
+      return result.rows.map((row) => {
+        const kind = row.kind as CredentialKind;
+        const canMakePrivate =
+          scope === "org" && viewerId !== undefined && MODEL_KIND_SET.has(kind)
+            ? row.created_by === null || row.created_by === viewerId
+            : undefined;
+        return {
+          id: row.id,
+          name: row.name,
+          maxAgents: row.max_agents,
+          modelLimits: row.model_limits ?? {},
+          modelCounts: row.model_counts ?? {},
+          runningAgents: Number(row.running_agents ?? 0),
+          waitingAgents: Number(row.waiting_agents ?? 0),
+          isDefault: row.is_default,
+          ...(canMakePrivate === undefined ? {} : { canMakePrivate }),
+          status: row.status,
+          expiresAt: row.expires_at ? instant(row.expires_at) : null,
+          updatedAt: instant(row.updated_at),
+          version: row.version,
+          kind,
+          createdAt: instant(row.created_at),
+        };
+      });
     },
 
     async setOrgBoatKey(orgId, valueEnc) {
@@ -547,6 +594,39 @@ function role(value: string): MemberRole {
 
 function instant(value: string | Date): string {
   return value instanceof Date ? value.toISOString() : new Date(value).toISOString();
+}
+
+function sqlStateOf(error: unknown) {
+  if (typeof error !== "object" || error === null) return "";
+  const { code, errno } = error as { code?: unknown; errno?: unknown };
+  if (code === "ERR_POSTGRES_SERVER_ERROR") return typeof errno === "string" ? errno : "";
+  if (typeof errno === "string") return errno;
+  return typeof code === "string" ? code : "";
+}
+
+function mapVisibilityError(error: unknown, visibility: AccountVisibility) {
+  if (error instanceof VaultError) return error;
+  const code = sqlStateOf(error);
+  if (code === "42501") {
+    return new VaultError("forbidden", "Organization admin role required to change account visibility.");
+  }
+  if (code === "P0002") {
+    return new VaultError(
+      "not_found",
+      visibility === "personal"
+        ? "Organization account not found, or only its creator can make it personal."
+        : "Personal model account not found.",
+    );
+  }
+  if (code === "55000") {
+    return new VaultError(
+      "conflict",
+      visibility === "personal"
+        ? "Another sandbox owner or a pending launch still uses this account."
+        : "An agent outside the destination organization or a pending launch still uses this account.",
+    );
+  }
+  return new VaultError("unavailable", "The database refused the account visibility change.");
 }
 
 function mapWriteError(error: unknown): Error {
