@@ -9,7 +9,7 @@ import {
   reportedTurnUsage,
   VaultError,
 } from "@armada/core";
-import { decryptSecret, encryptSecret } from "@armada/core/server";
+import { decryptSecret, encryptSecret, type Sql } from "@armada/core/server";
 import { recordAccountExhaustion } from "./account-exhaustion.ts";
 import { completedUsageTurns, unmeasuredUsage } from "./account-spend.ts";
 import { UUID } from "./control-input.ts";
@@ -367,4 +367,24 @@ export function createRuntimeEvents(
     }
   };
   return { append, route };
+}
+
+export async function pruneRuntimeEventsBatch(sql: Sql, sandboxIds: readonly string[], limit = 5000) {
+  if (!sandboxIds.length) return 0;
+  if (!Number.isSafeInteger(limit) || limit < 1) throw new RangeError("limit must be a positive safe integer");
+  const { rows } = await sql.query<{ deleted: number }>(
+    `with doomed as (
+       select ctid from public.runtime_events
+       where sandbox_id = any($1::uuid[])
+       limit $2
+     ),
+     deleted as (
+       delete from public.runtime_events
+       where ctid in (select ctid from doomed)
+       returning 1
+     )
+     select count(*)::int as deleted from deleted`,
+    [sandboxIds, limit],
+  );
+  return Number(rows[0]?.deleted ?? 0);
 }

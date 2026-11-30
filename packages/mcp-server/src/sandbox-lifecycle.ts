@@ -24,6 +24,7 @@ import { REFUSE_STOPPED_SANDBOX_TURNS } from "./account-turn-queue-sql.ts";
 import type { ServerSandboxPatch } from "./data.ts";
 import { DataError } from "./data-error.ts";
 import { isDockerPromptRefusal } from "./docker-prompt-refusal.ts";
+import { pruneEventLogBatch } from "./event-feed.ts";
 import type { Job } from "./jobs/runner.ts";
 import { createJobsStore, dockerStopPending, mergeStopOutcome, wakeSandboxJobs } from "./jobs/store.ts";
 import {
@@ -35,6 +36,8 @@ import {
 import { LIVE_OUTPUT_CANDIDATE } from "./output-transfers.ts";
 import { requiresMissingMachineObservation, usesDiskStopJob } from "./provider-runtime-admission.ts";
 import { recordOperatorFailure } from "./request-observability.ts";
+import { pruneRuntimeCommandsBatch } from "./runtime-commands.ts";
+import { pruneRuntimeEventsBatch } from "./runtime-events.ts";
 import { unsettledRuntimeCommands } from "./runtime-idle-evidence.ts";
 import { SandboxStopTargetChanged } from "./runtime-reconciliation-conflict.ts";
 import { requireGenerationHeadroom } from "./sandbox-activity.ts";
@@ -2383,4 +2386,89 @@ export function claimSandboxResourceSample(
          returning s.resource_sampling_claim_id::text as token`,
     [orgIds, userId, id, token, at],
   );
+}
+
+export interface SandboxHistoryPruneResult {
+  candidates: number;
+  runtimeEventsDeleted: number;
+  runtimeCommandsDeleted: number;
+  eventLogDeleted: number;
+  sandboxesMarkedPruned: number;
+}
+
+export async function pruneExpiredSandboxHistory(
+  sql: Sql,
+  cutoff: Date,
+  options?: { now?: Date; sandboxBatchLimit?: number; rowBatchLimit?: number },
+) {
+  const now = options?.now ?? new Date();
+  const sandboxBatchLimit = options?.sandboxBatchLimit ?? 50;
+  const rowBatchLimit = options?.rowBatchLimit ?? 5000;
+  if (!Number.isFinite(cutoff.getTime())) throw new RangeError("cutoff must be a valid Date");
+  if (!Number.isFinite(now.getTime())) throw new RangeError("now must be a valid Date");
+  if (!Number.isSafeInteger(sandboxBatchLimit) || sandboxBatchLimit < 1)
+    throw new RangeError("sandboxBatchLimit must be a positive safe integer");
+  if (!Number.isSafeInteger(rowBatchLimit) || rowBatchLimit < 1)
+    throw new RangeError("rowBatchLimit must be a positive safe integer");
+
+  const cutoffIso = cutoff.toISOString();
+  const nowIso = now.toISOString();
+
+  const candidateRows = (
+    await sql.query<{ id: string }>(
+      `select s.id from public.sandboxes s
+       where s.events_pruned_at is null and s.status in ('stopped', 'failed', 'deleted')
+         and ((s.status = 'deleted' and coalesce(s.deleted_at, s.stopped_at, s.created_at) < $1::timestamptz)
+           or (s.status = 'failed' and s.stopped_at is not null and s.stopped_at < $1::timestamptz)
+           or (s.status = 'stopped' and s.expires_at <= $2::timestamptz
+             and greatest(coalesce(s.stopped_at, s.created_at), s.expires_at) < $1::timestamptz))
+         and not exists (
+           select 1 from public.jobs j
+           where j.sandbox_id = s.id and j.state in ('queued', 'leased')
+             and j.kind in ('launch', 'stop', 'resume', 'delete', 'langfuse_export')
+         )
+       order by coalesce(s.deleted_at, s.stopped_at, s.created_at) asc limit $3`,
+      [cutoffIso, nowIso, sandboxBatchLimit],
+    )
+  ).rows;
+
+  const candidateIds = candidateRows.map((row) => row.id);
+  if (!candidateIds.length) {
+    return {
+      candidates: 0,
+      runtimeEventsDeleted: 0,
+      runtimeCommandsDeleted: 0,
+      eventLogDeleted: 0,
+      sandboxesMarkedPruned: 0,
+    } satisfies SandboxHistoryPruneResult;
+  }
+
+  const runtimeEventsDeleted = await pruneRuntimeEventsBatch(sql, candidateIds, rowBatchLimit);
+  const runtimeCommandsDeleted = await pruneRuntimeCommandsBatch(sql, candidateIds, rowBatchLimit);
+  const eventLogDeleted = await pruneEventLogBatch(sql, candidateIds, rowBatchLimit);
+
+  const marked = await sql.query<{ id: string }>(
+    `update public.sandboxes s set events_pruned_at = $2::timestamptz
+     where s.id = any($1::uuid[]) and s.events_pruned_at is null and s.status in ('stopped', 'failed', 'deleted')
+       and (s.status = 'deleted' or (s.status = 'failed' and s.stopped_at is not null)
+         or (s.status = 'stopped' and s.expires_at <= $2::timestamptz))
+       and not exists (select 1 from public.runtime_events re where re.sandbox_id = s.id)
+       and not exists (select 1 from public.runtime_commands rc where rc.sandbox_id = s.id)
+       and not exists (select 1 from public.event_log el where el.sandbox_id = s.id and el.kind = 'runtime_event')
+       and not exists (
+         select 1 from public.jobs j
+         where j.sandbox_id = s.id and j.state in ('queued', 'leased')
+           and j.kind in ('launch', 'stop', 'resume', 'delete', 'langfuse_export')
+       )
+     returning s.id`,
+    [candidateIds, nowIso],
+  );
+
+  return {
+    candidates: candidateIds.length,
+    runtimeEventsDeleted,
+    runtimeCommandsDeleted,
+    eventLogDeleted,
+    sandboxesMarkedPruned: marked.rows.length,
+  } satisfies SandboxHistoryPruneResult;
 }
