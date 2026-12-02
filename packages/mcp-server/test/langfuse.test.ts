@@ -1388,6 +1388,8 @@ test("generation spans propagate user email and breakdown metadata while preserv
     attr(trustedGen, "langfuse.observation.metadata.owner_id"),
     attr(trustedGen, "langfuse.observation.metadata.user_email"),
     attr(trustedGen, "langfuse.observation.metadata.repo"),
+    attr(trustedGen, "langfuse.observation.metadata.repo_url"),
+    attr(trustedGen, "langfuse.trace.metadata.repo_url"),
     attr(trustedGen, "langfuse.observation.metadata.template_name"),
     attr(trustedGen, "langfuse.observation.model.name"),
     Boolean(attr(trustedGen, "langfuse.observation.metadata.usage")),
@@ -1402,6 +1404,8 @@ test("generation spans propagate user email and breakdown metadata while preserv
     "user-1",
     "stan@example.com",
     "The-Vibe-Company/armada",
+    "https://github.com/The-Vibe-Company/armada",
+    "https://github.com/The-Vibe-Company/armada",
     "pr-fixer",
     "claude-sonnet-4-6",
     true,
@@ -1414,12 +1418,14 @@ test("generation spans propagate user email and breakdown metadata while preserv
     attr(withheldGen, "langfuse.user.id"),
     attr(withheldGen, "langfuse.trace.metadata.owner_id"),
     attr(withheldGen, "langfuse.trace.metadata.user_email"),
+    attr(withheldGen, "langfuse.trace.metadata.repo_url"),
     attr(withheldGen, "langfuse.observation.metadata.harness"),
     attr(withheldGen, "langfuse.observation.metadata.provider"),
     attr(withheldGen, "langfuse.observation.metadata.org_id"),
     attr(withheldGen, "langfuse.observation.metadata.owner_id"),
     attr(withheldGen, "langfuse.observation.metadata.user_email"),
     attr(withheldGen, "langfuse.observation.metadata.repo"),
+    attr(withheldGen, "langfuse.observation.metadata.repo_url"),
     attr(withheldGen, "langfuse.observation.metadata.template_name"),
     attr(withheldGen, "langfuse.observation.metadata.usage"),
     attr(withheldGen, "langfuse.observation.model.name"),
@@ -1427,11 +1433,13 @@ test("generation spans propagate user email and breakdown metadata while preserv
     "stan@example.com",
     "user-1",
     "stan@example.com",
+    "https://github.com/The-Vibe-Company/armada",
     "antigravity",
     "modal",
     "org-1",
     "user-1",
     "stan@example.com",
+    undefined,
     undefined,
     undefined,
     undefined,
@@ -1507,4 +1515,147 @@ test("exportTurn resolves auth.users.email for langfuse.user.id and generation m
       attr(gen, "langfuse.observation.metadata.user_email"),
     ]).toEqual([people.owner, people.owner, undefined, people.owner, undefined]);
   }
+});
+
+test("resolveLangfuseContext derives canonical GitHub repo_url across repository sources", () => {
+  expect(
+    resolveLangfuseContext({
+      repositoryDir: "api",
+      repositories: [
+        { url: "https://gitlab.example/org/ignored.git", dir: "web" },
+        { url: "git@github.com:The-Vibe-Company/armada.git", dir: "api", branch: "main" },
+      ],
+    }),
+  ).toMatchObject({
+    repo: "The-Vibe-Company/armada",
+    repoUrl: "https://github.com/The-Vibe-Company/armada",
+    branch: "main",
+  });
+
+  expect(
+    resolveLangfuseContext({
+      pullRequestSource: { repositories: [{ url: "ssh://git@github.com/org/primary.git" }] },
+      repositories: [{ url: "https://github.com/org/fallback.git" }],
+    }),
+  ).toMatchObject({
+    repo: "org/primary",
+    repoUrl: "https://github.com/org/primary",
+  });
+
+  expect(
+    resolveLangfuseContext({
+      repositories: [{ url: "https://gitlab.example/org/not-github.git" }],
+      resourceProject: {
+        version: 1,
+        url: "https://github.com/org/resource-repo.git",
+        dir: "resource-repo",
+        branch: "dev",
+      },
+    }),
+  ).toMatchObject({
+    repo: "org/resource-repo",
+    repoUrl: "https://github.com/org/resource-repo",
+    branch: "dev",
+  });
+
+  expect(
+    resolveLangfuseContext({
+      repositories: [{ url: "https://gitlab.example/org/not-github.git" }],
+    }),
+  ).toEqual({});
+
+  expect(
+    resolveLangfuseContext(
+      {
+        repositories: [{ url: "https://github.com/The-Vibe-Company/armada.git" }],
+        taskOutcome: { state: "ready", prUrl: "https://github.com/org/untrusted/pull/7" },
+      },
+      [],
+      { promptId: "t1", contentWithheld: true },
+    ),
+  ).toEqual({
+    repo: "The-Vibe-Company/armada",
+    repoUrl: "https://github.com/The-Vibe-Company/armada",
+  });
+});
+
+test("exportTurn resolves repo_url from goldens.config->'repos' and runtime_github_capabilities", async () => {
+  const { db, people } = await database();
+  await db.query("insert into org_langfuse(org_id,enabled,content_mode,config_enc) values($1,true,'metadata',$2)", [
+    people.org,
+    await encryptConfig(),
+  ]);
+  const traceBodies: { resourceSpans: { scopeSpans: { spans: OtlpSpan[] }[] }[] }[] = [];
+  const exporter = createLangfuse(db, key, (async (url, init) => {
+    if (String(url).endsWith("/traces")) traceBodies.push(JSON.parse(String(init?.body ?? "{}")));
+    return new Response(null, { status: 200 });
+  }) as typeof fetch);
+
+  await db.query(
+    `update goldens set config=jsonb_build_object('repos',
+       jsonb_build_array(jsonb_build_object('url','https://github.com/The-Vibe-Company/armada.git','dir','armada','branch','main')))
+     where owner_id=$1 and visibility='private'`,
+    [people.owner],
+  );
+  await enqueueUsageTurn(db, people.owner, "p-golden-repo", "claude-sonnet-4-6", true);
+  expect(await runExport(db, exporter)).toBe(true);
+  const goldenGen = traceBodies[0]!.resourceSpans[0]!.scopeSpans[0]!.spans.find(
+    (s) => attr(s, "langfuse.observation.type") === "generation",
+  )!;
+  expect([
+    attr(goldenGen, "langfuse.trace.metadata.repo"),
+    attr(goldenGen, "langfuse.trace.metadata.repo_url"),
+    attr(goldenGen, "langfuse.observation.metadata.repo"),
+    attr(goldenGen, "langfuse.observation.metadata.repo_url"),
+  ]).toEqual([
+    "The-Vibe-Company/armada",
+    "https://github.com/The-Vibe-Company/armada",
+    "The-Vibe-Company/armada",
+    "https://github.com/The-Vibe-Company/armada",
+  ]);
+
+  traceBodies.length = 0;
+  const capSandboxId = crypto.randomUUID();
+  const usage = {
+    turnCount: 1,
+    turns: [
+      { promptId: "p-cap-repo", model: "claude-sonnet-4-6", inputTokens: 10, outputTokens: 20, cachedTokens: null },
+    ],
+  };
+  await db.query(
+    `insert into sandboxes(id,golden_id,org_id,owner_id,boat_id,harness,status,boat_runtime,usage_turns)
+     select $1,id,org_id,owner_id,'boat_cap_repo','codex','ready',true,$3::jsonb
+     from goldens where owner_id=$2 and visibility='private' limit 1`,
+    [capSandboxId, people.owner, JSON.stringify(usage)],
+  );
+  await db.query(
+    `insert into runtime_github_capabilities(sandbox_id,epoch,revision,hash,binding,expires_at)
+     values
+       ($1,1,1,$2,jsonb_build_object('repositories',jsonb_build_array(jsonb_build_object('url','git@github.com:org/older.git'))),now()+interval '1 hour'),
+       ($1,2,1,$3,jsonb_build_object('repositories',jsonb_build_array(jsonb_build_object('url','git@github.com:org/cap-repo.git'))),now()+interval '1 hour')`,
+    [capSandboxId, "a".repeat(64), "b".repeat(64)],
+  );
+  await db.query("select public.enqueue_webhook_turn($1,'p-cap-repo','finished')", [capSandboxId]);
+  expect(await runExport(db, exporter)).toBe(true);
+  const capGen = traceBodies[0]!.resourceSpans[0]!.scopeSpans[0]!.spans.find(
+    (s) => attr(s, "langfuse.observation.type") === "generation",
+  )!;
+  expect([
+    attr(capGen, "langfuse.trace.metadata.repo"),
+    attr(capGen, "langfuse.trace.metadata.repo_url"),
+    attr(capGen, "langfuse.observation.metadata.repo_url"),
+  ]).toEqual(["org/cap-repo", "https://github.com/org/cap-repo", "https://github.com/org/cap-repo"]);
+
+  traceBodies.length = 0;
+  await db.query("update goldens set config='{}'::jsonb where owner_id=$1 and visibility='private'", [people.owner]);
+  await enqueueUsageTurn(db, people.owner, "p-no-repo", "claude-sonnet-4-6", true);
+  expect(await runExport(db, exporter)).toBe(true);
+  const noRepoGen = traceBodies[0]!.resourceSpans[0]!.scopeSpans[0]!.spans.find(
+    (s) => attr(s, "langfuse.observation.type") === "generation",
+  )!;
+  expect([
+    attr(noRepoGen, "langfuse.trace.metadata.repo"),
+    attr(noRepoGen, "langfuse.trace.metadata.repo_url"),
+    attr(noRepoGen, "langfuse.observation.metadata.repo_url"),
+  ]).toEqual([undefined, undefined, undefined]);
 });

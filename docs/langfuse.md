@@ -77,22 +77,24 @@ fixed `Armada sandbox` when withheld), `langfuse.session.id`, `langfuse.user.id`
 provider, harness, status, plus repo, `pr_linked`, template, golden, and models
 when trusted, or `content_withheld`), and `langfuse.trace.metadata.*` (`org_id`,
 `owner_id`, `user_email`, `provider`, `harness`, `prompt_id`, `pr_url`,
-`pr_number`, `pr_repo`, `pr_state`, `branch`, `head_sha`, `repo`,
+`pr_number`, `pr_repo`, `pr_state`, `branch`, `head_sha`, `repo`, `repo_url`,
 `template_name`, `golden_name`, `requested_model`, `executed_models`,
 `reasoning_effort`, `external_ref`, `status`, `tool_count`, `tool_error_count`,
 `duration_ms`, `ttft_ms`).
 
 - **Root `agent` span**: turn timing, `langfuse.observation.level` (`ERROR` on failed turns, `WARNING` on interrupted turns or tool errors, `DEFAULT` otherwise), 64 KiB scrubbed input/output caps in full mode, and turn status metadata.
-- **Child `generation` spans**: one child per distinct model row in turn usage (never comma-joined; literal `"default"` is filtered out), emitting all five non-null token dimensions (`input`, `output`, `cache_read_input_tokens`, `cache_creation_input_tokens`, `reasoning`), `cost_details`, `langfuse.observation.completion_start_time` (first assistant message timestamp for TTFT), and `langfuse.observation.metadata.*` breakdown dimensions (`harness`, `provider`, `org_id`, `owner_id`, `user_email`, plus `repo` and `template_name` when content is not withheld) for cost-by-user and cost-by-harness analytics on `observations`.
+- **Child `generation` spans**: one child per distinct model row in turn usage (never comma-joined; literal `"default"` is filtered out), emitting all five non-null token dimensions (`input`, `output`, `cache_read_input_tokens`, `cache_creation_input_tokens`, `reasoning`), `cost_details`, `langfuse.observation.completion_start_time` (first assistant message timestamp for TTFT), and `langfuse.observation.metadata.*` breakdown dimensions (`harness`, `provider`, `org_id`, `owner_id`, `user_email`, plus `repo`, `repo_url`, and `template_name` when content is not withheld) for cost-by-user and cost-by-harness analytics on `observations`.
 - **Child `tool` spans**: `mcp_server`, `duration_ms`, `level=ERROR` on error, and 32 KiB scrubbed caps on `input`/`output` with `input_truncated`/`output_truncated` flags.
 
 PR, repository, branch, head SHA, template, golden, and `external_ref` linking
 follows deterministic precedence: (1) `sandboxes.pull_requests`, (2)
 `sandboxes.task_outcome` / `pull_request_reports` (trusted turns only), (3)
 strict GitHub PR URL allowlist (`https://github.com/<owner>/<repo>/pull/<n>`)
-over turn events only when content is not withheld. PR URLs are canonicalized
-without query strings or fragments; repo/branch also falls back to
-`pull_request_source`, `resource_project`, and `pull_request_scan`.
+over turn events only when content is not withheld. PR URLs and `repo_url`
+(`https://github.com/<owner>/<repo>`) are canonicalized without `.git`, query
+strings, or fragments; repo/branch also falls back to `pull_request_source`,
+`runtime_github_capabilities`, `github_runtime_capabilities`,
+`goldens.config->'repos'`, `resource_project`, and `pull_request_scan`.
 
 After OTLP `2xx`, Armada posts idempotent turn scores best-effort to
 `${host}/api/public/scores` with `id = sha256("${traceId}:${name}").slice(0, 32)`:

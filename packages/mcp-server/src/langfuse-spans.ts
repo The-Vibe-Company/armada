@@ -31,6 +31,7 @@ export interface LangfuseSandboxContext {
     | null
     | undefined;
   pullRequestSource?: { repositories?: { url: string; dir?: string; branch?: string }[] } | null | undefined;
+  repositories?: { url: string; dir?: string; branch?: string }[] | null | undefined;
   pullRequestScan?:
     | {
         pushes?: Record<string, [string, string[]][]>;
@@ -57,6 +58,7 @@ type Resolved = PrInfo &
       | "branch"
       | "headSha"
       | "repo"
+      | "repoUrl"
       | "templateName"
       | "goldenName"
       | "externalRef"
@@ -187,9 +189,12 @@ export function resolveLangfuseContext(
   opts: { promptId?: string; contentWithheld?: boolean } = {},
 ) {
   const trusted = !opts.contentWithheld;
-  const repos = ctx.pullRequestSource?.repositories ?? [];
+  const repos = ctx.pullRequestSource?.repositories?.length
+    ? ctx.pullRequestSource.repositories
+    : (ctx.repositories ?? []);
   const src = repos.length === 1 ? repos[0] : (repos.find((r) => r.dir && r.dir === ctx.repositoryDir) ?? repos[0]);
-  const baseRepo = parseRepo(src?.url) ?? parseRepo(ctx.resourceProject?.url);
+  const baseRepo =
+    parseRepo(src?.url) ?? repos.map((r) => parseRepo(r.url)).find(Boolean) ?? parseRepo(ctx.resourceProject?.url);
   const outReady = ctx.taskOutcome?.state === "ready" ? ctx.taskOutcome : undefined;
   const confirmed = (ctx.pullRequests ?? []).filter(
     (p) => validRepo(p.repository) && Number.isSafeInteger(p.number) && p.number > 0,
@@ -247,6 +252,7 @@ export function resolveLangfuseContext(
   }
 
   const repo = pr.prRepo ?? baseRepo;
+  const repoUrl = repo ? `https://github.com/${repo}` : undefined;
   if (trusted) {
     const key = repo?.toLowerCase();
     const pushes = key ? ctx.pullRequestScan?.pushes?.[key] : Object.values(ctx.pullRequestScan?.pushes ?? {})[0];
@@ -264,6 +270,7 @@ export function resolveLangfuseContext(
     branch,
     headSha,
     repo,
+    repoUrl,
     templateName: ctx.templateName || undefined,
     goldenName: ctx.goldenName || undefined,
     externalRef: ctx.externalRef || undefined,
@@ -519,6 +526,7 @@ export function langfuseSpans(
             "metadata.owner_id": r.ownerId,
             "metadata.user_email": r.ownerEmail,
             "metadata.repo": trusted ? r.repo : undefined,
+            "metadata.repo_url": trusted ? r.repoUrl : undefined,
             "metadata.template_name": trusted ? r.templateName : undefined,
             "metadata.usage": trusted ? g.rows : undefined,
           },
