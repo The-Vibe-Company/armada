@@ -345,6 +345,18 @@ export function createLangfuse(sql: Sql, key: string, send: typeof fetch = fetch
         s.resource_project as "resourceProject", s.pull_requests as "pullRequests",
         s.task_outcome as "taskOutcome", s.pull_request_reports as "pullRequestReports",
         s.pull_request_source as "pullRequestSource", s.pull_request_scan as "pullRequestScan",
+        coalesce(
+          (select rgc.binding->'repositories' from public.runtime_github_capabilities rgc
+            where rgc.sandbox_id=s.id and jsonb_typeof(rgc.binding->'repositories')='array'
+              and jsonb_array_length(rgc.binding->'repositories')>0
+            order by rgc.epoch desc, rgc.revision desc limit 1),
+          (select grc.binding->'identity'->'repositories' from public.github_runtime_capabilities grc
+            where grc.sandbox_id=s.id and jsonb_typeof(grc.binding->'identity'->'repositories')='array'
+              and jsonb_array_length(grc.binding->'identity'->'repositories')>0
+            order by grc.revision desc limit 1),
+          case when jsonb_typeof(g.config->'repos')='array' and jsonb_array_length(g.config->'repos')>0
+            then g.config->'repos' end
+        ) as "repositories",
         g.name as "goldenName",
         coalesce((select tm.requested_model from public.sandbox_turn_models tm
           where tm.sandbox_id=s.id and tm.prompt_id=$3), s.model) as "requestedModel",
