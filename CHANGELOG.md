@@ -1,5 +1,12 @@
 # Changelog
 
+## [14.13.0](https://github.com/The-Vibe-Company/armada/compare/v14.12.0...v14.13.0) (2026-12-02)
+
+
+### Features
+
+* **mcp-server:** export canonical GitHub repo_url in Langfuse traces ([#4456](https://github.com/The-Vibe-Company/armada/issues/4456)) ([7028039](https://github.com/The-Vibe-Company/armada/commit/7028039aa7d84c1cfc4421ed136d4e78afd53bee))
+
 ## [14.12.0](https://github.com/The-Vibe-Company/armada/compare/v14.11.0...v14.12.0) (2026-11-30)
 
 
