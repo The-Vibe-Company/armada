@@ -12,6 +12,7 @@ import {
   isRecord as isRow,
   MODEL_CREDENTIAL_KINDS,
 } from "@armada/core";
+import { type QuotaWindow, selectPrimaryQuotaWindows } from "@armada/core/model-quota";
 import type { ControlError } from "./control.ts";
 
 export const ACCOUNT_KINDS = MODEL_CREDENTIAL_KINDS;
@@ -48,6 +49,7 @@ export interface ModelAccount {
   /** The models a custom connection declares (#1483), read separately; absent for every other account. */
   models?: ConnectionModelInfo[];
   canMakePrivate?: boolean;
+  quota?: AccountUsage;
 }
 
 type KindInfo = {
@@ -184,8 +186,10 @@ export function parseAccount(value: unknown): ModelAccount | null {
   if (!name || expiresAt === undefined || !updatedAt) return null;
   if (typeof value.version !== "number" || !Number.isInteger(value.version) || value.version < 0) return null;
   const monthlySpend = parseMonthlySpend(value.monthlySpend);
+  const quota = parseAccountQuota(value.quota, value.id, value.version);
   return {
     ...(monthlySpend ? { monthlySpend } : {}),
+    ...(quota ? { quota } : {}),
     id: value.id,
     scope: value.scope,
     kind: value.kind,
@@ -468,12 +472,14 @@ type UsageReadStatus = (typeof USAGE_STATUSES)[number] | "unreadable";
 type UsageWindow = {
   id: string;
   label: string;
+  kind?: string;
   usedPercent: number | null;
   resetsAt: string | null;
   sourceId: string | null;
   observedAt: string | null;
   /** The window's length as the provider reports it, in minutes. */
   durationMins: number | null;
+  active?: boolean;
 };
 /**
  * A native credit snapshot (#624 v3 `{hasCredits, unlimited, balance}`). `balance` is the provider's exact decimal
@@ -619,6 +625,31 @@ export function parseUsage(value: unknown): AccountUsage | null {
   };
 }
 
+function parseAccountQuota(value: unknown, accountId: string, version: number) {
+  if (!isRow(value)) return undefined;
+  if (value.source !== undefined && typeof value.source !== "string") return undefined;
+  const observedAt = isoOrNull(value.observedAt);
+  if (!observedAt) return undefined;
+  if (value.windows !== undefined && !Array.isArray(value.windows)) return undefined;
+  if (value.buckets !== undefined && !Array.isArray(value.buckets)) return undefined;
+  const parsed = parseUsage({
+    accountId,
+    version,
+    status: value.unavailable === true ? "unavailable" : "fresh",
+    observedAt,
+    windows: value.windows ?? [],
+    buckets: value.buckets,
+    compatibility: value.compatibility,
+    credits: value.credits,
+    creditsObservedAt: value.creditsObservedAt,
+    creditsSourceId: value.creditsSourceId,
+    extraUsage: value.extraUsage,
+  });
+  if (!parsed) return undefined;
+  if (parsed.status === "unavailable" || hasUsageReading(parsed)) return parsed;
+  return undefined;
+}
+
 /** A `Window` this dashboard can read, or null. `usedPercent` is a number or an explicit null; anything else is not. */
 function parseWindow(row: unknown): { window: UsageWindow; kind: string } | null {
   if (!isRow(row)) return null;
@@ -635,7 +666,8 @@ function parseWindow(row: unknown): { window: UsageWindow; kind: string } | null
     kind,
     window: {
       // #624 v1 sends a stable `id` and a source-derived `label`; an older report is identified by its kind.
-      id: text(row.id, 60) ?? [kind, ...qualifiers].join("/"),
+      id: text(row.id, 80) ?? [kind, ...qualifiers].join("/"),
+      kind,
       // A label that is only the native kind ("primary") reads as the kind does elsewhere.
       label:
         label && label !== kind
@@ -646,6 +678,7 @@ function parseWindow(row: unknown): { window: UsageWindow; kind: string } | null
       sourceId: sourceIdOf(row.sourceId),
       observedAt: isoOrNull(row.observedAt) ?? null,
       durationMins: typeof duration === "number" && Number.isSafeInteger(duration) && duration > 0 ? duration : null,
+      ...(typeof row.active === "boolean" ? { active: row.active } : {}),
     },
   };
 }
@@ -728,7 +761,122 @@ export type UsageView =
     }
   | { kind: "unknown" | "unavailable" | "error" | "unreadable"; reason: string };
 
-export function usageView(usage: AccountUsage | null, account: Pick<ModelAccount, "version">): UsageView {
+const STALE_QUOTA_MS = 60_000;
+
+function isTimestampStale(iso: string | null | undefined, now: number) {
+  if (!iso) return false;
+  const ms = Date.parse(iso);
+  return Number.isFinite(ms) && now - ms > STALE_QUOTA_MS;
+}
+
+function isUsageStale(usage: AccountUsage, now: number) {
+  return (
+    isTimestampStale(usage.observedAt, now) ||
+    usage.windows.some((window) => isTimestampStale(window.observedAt, now)) ||
+    usage.credits.some((meter) => isTimestampStale(meter.observedAt, now))
+  );
+}
+
+function hasUsageReading(usage: AccountUsage | null | undefined) {
+  return Boolean(
+    usage &&
+      (usage.status === "fresh" || usage.status === "stale") &&
+      (usage.windows.length > 0 || usage.credits.length > 0 || usage.extraUsage !== null),
+  );
+}
+
+export function accountHasSubscriptionQuota(
+  account: Pick<ModelAccount, "kind" | "status" | "quota">,
+  usage?: AccountUsage | null,
+) {
+  if (account.status !== "active") return false;
+  if (KIND_INFO[account.kind].billing === "subscription") return true;
+  if (account.kind !== "antigravity") return false;
+  return hasUsageReading(usage ?? account.quota);
+}
+
+export type CardQuotaTone = "normal" | "warn" | "danger";
+
+export interface CardQuotaWindow {
+  id: string;
+  label: string;
+  usedPercent: number | null;
+  leftPercent: number | null;
+  resetsAt: string | null;
+  tone: CardQuotaTone;
+}
+
+export interface CardQuota {
+  windows: CardQuotaWindow[];
+  observedAt: string;
+  stale: boolean;
+}
+
+function quotaTone(usedPercent: number | null) {
+  if (usedPercent === null) return "normal" as const;
+  if (usedPercent >= 90) return "danger" as const;
+  if (usedPercent >= 70) return "warn" as const;
+  return "normal" as const;
+}
+
+function usableCardUsage(usage: AccountUsage | null | undefined) {
+  if (!usage || (usage.status !== "fresh" && usage.status !== "stale")) return null;
+  if (!usage.observedAt || usage.windows.length === 0) return null;
+  return usage;
+}
+
+export function accountCardQuota(
+  account: Pick<ModelAccount, "status" | "version" | "quota">,
+  usage: AccountUsage | null | undefined,
+  now: number,
+) {
+  if (account.status !== "active") return null;
+  const source = usableCardUsage(usage ?? account.quota);
+  if (!source?.observedAt) return null;
+  const candidates: QuotaWindow[] = source.windows.map((window) => ({
+    id: window.id,
+    label: window.label,
+    kind: window.kind ?? window.id,
+    usedPercent: window.usedPercent,
+    resetsAt: window.resetsAt,
+    ...(typeof window.durationMins === "number" ? { windowDurationMins: window.durationMins } : {}),
+    ...(typeof window.observedAt === "string" ? { observedAt: window.observedAt } : {}),
+    ...(typeof window.sourceId === "string" ? { sourceId: window.sourceId } : {}),
+    ...(typeof window.active === "boolean" ? { active: window.active } : {}),
+  }));
+  const picked = selectPrimaryQuotaWindows(candidates, now, 2);
+  if (picked.length === 0) return null;
+  const windows = picked.map((window) => {
+    const usedPercent = window.usedPercent === null ? null : Math.min(100, Math.max(0, window.usedPercent));
+    const leftPercent = usedPercent === null ? null : Math.round((100 - usedPercent) * 10) / 10;
+    return {
+      id: window.id,
+      label: window.label,
+      usedPercent,
+      leftPercent,
+      resetsAt: window.resetsAt,
+      tone: quotaTone(usedPercent),
+    } satisfies CardQuotaWindow;
+  });
+  return {
+    windows,
+    observedAt: source.observedAt,
+    stale: source.status === "stale" || source.version !== account.version || isTimestampStale(source.observedAt, now),
+  } satisfies CardQuota;
+}
+
+export function compactResetTime(iso: string | null, now: number) {
+  if (!iso) return null;
+  const ms = Date.parse(iso) - now;
+  if (!Number.isFinite(ms) || ms <= 0) return null;
+  const minutes = Math.round(ms / 60_000);
+  if (minutes < 1) return "resets <1m";
+  if (minutes < 60) return `resets ${minutes}m`;
+  if (minutes < 48 * 60) return `resets ${Math.round(minutes / 60)}h`;
+  return `resets ${Math.round(minutes / 1440)}d`;
+}
+
+export function usageView(usage: AccountUsage | null, account: Pick<ModelAccount, "version">, now?: number): UsageView {
   if (!usage) return { kind: "unknown", reason: "Not reported by this server." };
   if (usage.status === "unreadable")
     return { kind: "unreadable", reason: "This server reports usage in a form this dashboard cannot read yet." };
@@ -737,7 +885,8 @@ export function usageView(usage: AccountUsage | null, account: Pick<ModelAccount
   const reading = usage.windows.length > 0 || usage.extraUsage !== null || usage.credits.length > 0;
   if (usage.status === "unavailable" || !usage.observedAt || !reading)
     return { kind: "unavailable", reason: "No allowance reading is available for this account yet." };
-  const stale = usage.status === "stale" || usage.version !== account.version;
+  const stale =
+    usage.status === "stale" || usage.version !== account.version || (now !== undefined && isUsageStale(usage, now));
   return {
     kind: stale ? "stale" : "fresh",
     windows: usage.windows,

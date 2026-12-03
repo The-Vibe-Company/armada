@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { MODEL_CATALOG } from "@armada/core";
+import { readAccountUsage } from "./data/model-accounts";
 import { initialLaunchSelection, launchPickerGroups } from "./launch-picker";
 import { accountsFromList, launchAccounts, type ModelAccount } from "./model-accounts";
 import { modelsPageDefault, modelsPageExhaustion, modelsPageModel, modelsPageStatus } from "./models-page";
@@ -108,4 +109,63 @@ test("OpenAI key and subscription accounts offer GPT-6.2 and select GPT-6.2 Sol 
     );
     expect(initialLaunchSelection(list, MODEL_CATALOG, "codex").model).toBe("gpt-6.2-sol");
   }
+});
+
+test("readAccountUsage hydrates persisted creds/list quota without calling control.usage", async () => {
+  const row = (n: number, kind: string, quota?: object) => ({
+    id: `00000000-0000-4000-8000-00000000000${n}`,
+    kind,
+    name: `Acct ${n}`,
+    isDefault: n === 1,
+    status: "active",
+    expiresAt: null,
+    updatedAt: "2026-11-09T12:00:00.000Z",
+    version: 1,
+    ...(quota ? { quota } : {}),
+  });
+  const snap = (source: string, id: string, label: string, kind: string, usedPercent: number) => ({
+    source,
+    observedAt: "2026-11-09T11:59:30.000Z",
+    windows: [{ id, label, kind, usedPercent, resetsAt: null }],
+  });
+  const { accounts } = accountsFromList(
+    {
+      user: [
+        row(1, "claude_oauth", snap("claude_rate_limit", "five_hour", "5h limit", "five_hour", 45)),
+        row(2, "antigravity", snap("antigravity_quota", "gemini-pro", "Gemini Pro", "model_quota", 60)),
+        row(3, "codex_auth"),
+        row(4, "antigravity"),
+      ],
+      orgs: [],
+    },
+    "org",
+  );
+  const hydratedOnly = await readAccountUsage(accounts.slice(0, 2), async () => {
+    throw new Error("control should not be fetched when all accounts are already hydrated");
+  });
+  expect(hydratedOnly[accounts[0]!.id]).toEqual(accounts[0]!.quota!);
+  expect(hydratedOnly[accounts[1]!.id]).toEqual(accounts[1]!.quota!);
+
+  const requestedIds: string[] = [];
+  const mixed = await readAccountUsage(accounts, async () => ({
+    usage: async (id: string) => {
+      requestedIds.push(id);
+      return {
+        accountId: id,
+        version: 1,
+        status: "fresh",
+        observedAt: "2026-11-09T12:00:00.000Z",
+        windows: [],
+        extraUsage: null,
+        credits: [],
+        hiddenWindows: 0,
+        hiddenCredits: 0,
+      };
+    },
+  }));
+  expect(requestedIds).toEqual([accounts[2]!.id]);
+  expect(mixed[accounts[0]!.id]).toEqual(accounts[0]!.quota!);
+  expect(mixed[accounts[1]!.id]).toEqual(accounts[1]!.quota!);
+  expect(mixed[accounts[2]!.id]?.status).toBe("fresh");
+  expect(mixed[accounts[3]!.id]).toBeUndefined();
 });
