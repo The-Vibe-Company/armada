@@ -36,6 +36,8 @@ function isStructuredDiagnostic(type: string) {
     type === "armada/turnUsage" ||
     type === "result" ||
     type === "usage_report" ||
+    type === "rate_limit_event" ||
+    type === "antigravity/quota" ||
     type === "model/rerouted" ||
     Object.hasOwn(terminalDiagnosticShapes, type) ||
     isCodexQuotaDiagnostic(type)
@@ -243,6 +245,7 @@ type PayloadShape = {
   fields?: Readonly<Record<string, PayloadShape | null>>;
   entries?: PayloadShape;
   items?: PayloadShape;
+  strict?: boolean;
 };
 
 const claudeModelUsage = {
@@ -347,6 +350,47 @@ const quotaPayload = {
     ordinaryUsageAllowed: null,
   },
 };
+const claudeRateLimitEvent: PayloadShape = {
+  strict: true,
+  fields: {
+    rate_limit_info: {
+      strict: true,
+      fields: {
+        status: null,
+        resetsAt: null,
+        rateLimitType: null,
+        utilization: null,
+        overageStatus: null,
+        overageResetsAt: null,
+        overageDisabledReason: null,
+        isUsingOverage: null,
+        overageInUse: null,
+        overageEnabled: null,
+        surpassedThreshold: null,
+        limitScope: null,
+        errorCode: null,
+      },
+    },
+  },
+};
+const antigravityQuota: PayloadShape = {
+  strict: true,
+  fields: {
+    buckets: {
+      strict: true,
+      items: {
+        strict: true,
+        fields: {
+          modelId: null,
+          label: null,
+          remainingFraction: null,
+          resetTime: null,
+          tokenType: null,
+        },
+      },
+    },
+  },
+};
 const terminalDiagnosticShapes: Readonly<Record<string, PayloadShape>> = {
   "turn/completed": {
     fields: {
@@ -404,13 +448,16 @@ const maskShapedPayload: (
       const collapsed = collapseMarkers(masked);
       return collapseMarkers(mask(collapsed)) === collapsed ? collapsed : "[REDACTED]";
     };
-    const entries = Object.entries(original).map(([key, value]) => {
+    const entries = Object.entries(original).flatMap(([key, value]) => {
       const fixed = fields && Object.hasOwn(fields, key);
-      return {
-        key,
-        maskedKey: fixed ? key : maskKey(key),
-        value: maskShapedPayload(value, values[key], mask, fixed ? fields[key] : shape?.entries),
-      };
+      if (shape?.strict && !fixed) return [];
+      return [
+        {
+          key,
+          maskedKey: fixed ? key : maskKey(key),
+          value: maskShapedPayload(value, values[key], mask, fixed ? fields[key] : shape?.entries),
+        },
+      ];
     });
     if (!shape?.entries) return Object.fromEntries(entries.map(({ maskedKey, value }) => [maskedKey, value]));
 
@@ -646,6 +693,10 @@ export class Journal {
         }
       } else if (event.type === "usage_report") {
         scrubbed.data = maskShapedPayload(event.data, scrubbed.data, maskField, claudeUsageReport);
+      } else if (event.type === "rate_limit_event") {
+        scrubbed.data = maskShapedPayload(event.data, scrubbed.data, maskField, claudeRateLimitEvent);
+      } else if (event.type === "antigravity/quota") {
+        scrubbed.data = maskShapedPayload(event.data, scrubbed.data, maskField, antigravityQuota);
       } else if (isCodexQuotaDiagnostic(event.type)) {
         scrubbed.data = maskShapedPayload(event.data, scrubbed.data, maskField, quotaPayload);
       } else if (event.type === "armada/turnUsage") {
