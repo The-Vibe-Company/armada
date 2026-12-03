@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { createMemoryAuthStore, generateToken, sha256Hex } from "@armada/auth";
+import type { AccountQuotaSnapshot } from "@armada/core/model-quota";
 import { createSqlVaultStore, encryptSecret, listCredentials, type Sql } from "@armada/core/server";
 import { type ControlOptions, handleControlRequest } from "../src/control.ts";
 import { createSqlCredentialList } from "../src/credential-list-sql.ts";
@@ -209,4 +210,40 @@ test("account retry flag aggregates only live unexpired turns on that account", 
   ]);
   await db.query("update sandboxes set status='stopped', stopped_at=now() where id=$1", [sandbox.id]);
   expect(await flag()).toBeUndefined();
+});
+
+test("creds/list projects account_quota for matching version and omits when absent or version-mismatched", async () => {
+  const { db, people } = await database();
+  const account = (
+    await db.query<{ id: string; version: number }>(
+      "select id,version from credentials where scope='user' and owner_id=$1 and kind='claude_oauth'",
+      [people.owner],
+    )
+  ).rows[0]!;
+  const list = createSqlCredentialList(db, createSqlVaultStore(db));
+  const quotaFor = async () =>
+    (
+      (await list(people.owner, people.org)).user.find((row) => row.id === account.id) as {
+        quota?: AccountQuotaSnapshot;
+      }
+    )?.quota;
+
+  expect(await quotaFor()).toBeUndefined();
+  const observed = "2026-12-03T12:00:00.000Z";
+  const window = {
+    id: "five_hour",
+    label: "5h limit",
+    kind: "five_hour",
+    usedPercent: 48,
+    resetsAt: "2026-12-03T17:00:00.000Z",
+    observedAt: observed,
+  };
+  await db.query(
+    `insert into account_quota(account_id,account_version,source,observed_at,event_at,payload)
+     values($1,$2,'claude_rate_limit',$3::timestamptz,$4,$5::jsonb)`,
+    [account.id, account.version, observed, Date.parse(observed), JSON.stringify({ windows: [window] })],
+  );
+  expect(await quotaFor()).toEqual({ source: "claude_rate_limit", observedAt: observed, windows: [window] });
+  await db.query("update account_quota set account_version=account_version+1 where account_id=$1", [account.id]);
+  expect(await quotaFor()).toBeUndefined();
 });

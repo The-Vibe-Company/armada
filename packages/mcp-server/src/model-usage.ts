@@ -1,4 +1,15 @@
 import { type AgentEvent, dedupeEvents, type Provider, type Sql, VaultError } from "@armada/core";
+import {
+  type AccountQuotaPayload,
+  type AccountQuotaSnapshot,
+  type AccountQuotaSource,
+  type ExtraUsage,
+  mergeClaudeRateLimitEvent,
+  type NativeCredits,
+  parseAntigravityQuotaEvent,
+  type QuotaWindow,
+  type UsageBucket,
+} from "@armada/core/model-quota";
 import type { Caller } from "./caller.ts";
 import { codexReading } from "./model-usage-codex.ts";
 
@@ -15,60 +26,28 @@ export function isPrivateModelEvent(event: AgentEvent): boolean {
       "account/rateLimits/read",
       "account/updated",
       "auth_status",
+      "antigravity/quota",
     ].includes(event.type)
   );
 }
 
 export const publicLogEvents = (events: AgentEvent[]) => dedupeEvents(events).filter((e) => !isPrivateModelEvent(e));
 
-export interface Window {
-  sourceId?: string | null;
-  observedAt?: string;
-  windowDurationMins?: number;
-  id: string;
-  label: string;
-  kind: string;
-  usedPercent: number | null;
-  resetsAt: string | null;
-  group?: string;
-  severity?: string;
-  active?: boolean;
-  model?: string;
-  surface?: string;
-}
-export interface NativeCredits {
-  hasCredits: boolean;
-  unlimited: boolean;
-  balance: string | null;
-}
-export interface UsageBucket {
-  sourceId: string | null;
-  label: string;
-  windows: Window[];
-  credits?: NativeCredits;
-  creditsObservedAt?: string;
-}
-export interface ModelUsage {
-  credits?: NativeCredits;
-  creditsObservedAt?: string;
-  creditsSourceId?: string | null;
-  compatibilitySourceId?: string | null;
-  buckets?: UsageBucket[];
-  compatibility?: UsageBucket;
+export type Window = QuotaWindow;
+export type {
+  AccountQuotaPayload,
+  AccountQuotaSnapshot,
+  AccountQuotaSource,
+  ExtraUsage,
+  NativeCredits,
+  QuotaWindow,
+  UsageBucket,
+};
+export interface ModelUsage extends Omit<AccountQuotaPayload, "unavailable"> {
   accountId: string;
   version: number;
   status: "fresh" | "stale" | "unavailable" | "error";
   observedAt: string | null;
-  windows: Window[];
-  extraUsage?: {
-    enabled: boolean;
-    currency: string | null;
-    usedMinor: number | null;
-    limitMinor: number | null;
-    /** Additive #618 fields in major units; raw source minor units remain canonical. */
-    used: number | null;
-    limit: number | null;
-  };
 }
 const object = (x: unknown): Record<string, unknown> =>
   x !== null && typeof x === "object" && !Array.isArray(x) ? (x as Record<string, unknown>) : {};
@@ -95,28 +74,34 @@ function majorUnits(value: number | null, currency: unknown): number | null {
     return null;
   }
 }
-function reading(
+function codexPrevious(previous: AccountQuotaPayload | null) {
+  return {
+    accountId: "",
+    version: 0,
+    status: "unavailable",
+    observedAt: null,
+    windows: previous?.windows ?? [],
+    ...(previous?.extraUsage ? { extraUsage: previous.extraUsage } : {}),
+    ...(previous?.credits ? { credits: previous.credits } : {}),
+    ...(previous?.creditsObservedAt !== undefined ? { creditsObservedAt: previous.creditsObservedAt } : {}),
+    ...(previous?.creditsSourceId !== undefined ? { creditsSourceId: previous.creditsSourceId } : {}),
+    ...(previous?.compatibilitySourceId !== undefined ? { compatibilitySourceId: previous.compatibilitySourceId } : {}),
+    ...(previous?.buckets ? { buckets: previous.buckets } : {}),
+    ...(previous?.compatibility ? { compatibility: previous.compatibility } : {}),
+  } satisfies ModelUsage;
+}
+
+export function decodeModelQuotaEvent(
   event: AgentEvent,
-  previous: ModelUsage,
-):
-  | (Pick<
-      ModelUsage,
-      | "windows"
-      | "extraUsage"
-      | "credits"
-      | "creditsObservedAt"
-      | "creditsSourceId"
-      | "compatibilitySourceId"
-      | "buckets"
-      | "compatibility"
-    > & { unavailable?: boolean })
-  | null {
-  if (event.kind !== "other") return null;
+  previous: AccountQuotaPayload | null,
+): { source: AccountQuotaSource; payload: AccountQuotaPayload } | null {
+  if (event.kind !== "other" || !Number.isFinite(event.at) || event.at < 0 || event.at > 8.64e15) return null;
+  const observedAt = new Date(event.at).toISOString();
   const data = object(event.data);
   if (event.type === "usage_report") {
     const limits = object(data.rate_limits);
     const extra = object(limits.extra_usage);
-    return {
+    const payload: AccountQuotaPayload = {
       ...(!Array.isArray(limits.limits) ? { unavailable: true } : {}),
       windows: (Array.isArray(limits.limits) ? limits.limits : []).slice(0, 64).map((raw, index) => {
         const row = object(raw);
@@ -163,12 +148,59 @@ function reading(
           }
         : {}),
     };
+    return { source: "claude_usage_report", payload };
   }
-  // Header rate_limit_event remains private diagnostic data, not a profile
-  // quota refresh: model-only setup tokens cannot read profile allowance.
-  if (event.type === "account/rateLimits/updated" || event.type === "account/rateLimits/read")
-    return codexReading(data, new Date(event.at).toISOString(), event.type === "account/rateLimits/updated", previous);
+  if (event.type === "rate_limit_event") {
+    const payload = mergeClaudeRateLimitEvent(previous, event.data, observedAt);
+    return payload ? { source: "claude_rate_limit", payload } : null;
+  }
+  if (event.type === "account/rateLimits/updated" || event.type === "account/rateLimits/read") {
+    const payload = codexReading(
+      data,
+      observedAt,
+      event.type === "account/rateLimits/updated",
+      codexPrevious(previous),
+    );
+    return payload ? { source: "codex_rate_limits", payload } : null;
+  }
+  if (event.type === "antigravity/quota") {
+    const payload = parseAntigravityQuotaEvent(event.data, observedAt);
+    return payload ? { source: "antigravity_quota", payload } : null;
+  }
   return null;
+}
+
+function modelUsageFromPayload(accountId: string, version: number, observedAt: string, payload: AccountQuotaPayload) {
+  return {
+    accountId,
+    version,
+    status: payload.unavailable ? "unavailable" : "fresh",
+    observedAt,
+    windows: Array.isArray(payload.windows) ? payload.windows : [],
+    ...(payload.extraUsage ? { extraUsage: payload.extraUsage } : {}),
+    ...(payload.credits ? { credits: payload.credits } : {}),
+    ...(payload.creditsObservedAt !== undefined ? { creditsObservedAt: payload.creditsObservedAt } : {}),
+    ...(payload.creditsSourceId !== undefined ? { creditsSourceId: payload.creditsSourceId } : {}),
+    ...(payload.compatibilitySourceId !== undefined ? { compatibilitySourceId: payload.compatibilitySourceId } : {}),
+    ...(payload.buckets ? { buckets: payload.buckets } : {}),
+    ...(payload.compatibility ? { compatibility: payload.compatibility } : {}),
+  } satisfies ModelUsage;
+}
+
+function withFreshness(result: ModelUsage, nowMs: number) {
+  const stamps = [
+    result.observedAt,
+    result.creditsObservedAt,
+    ...result.windows.map((window) => window.observedAt),
+    ...(result.buckets ?? []).flatMap((bucket) => [
+      bucket.creditsObservedAt,
+      ...bucket.windows.map((window) => window.observedAt),
+    ]),
+  ].filter((stamp): stamp is string => typeof stamp === "string");
+  const stale = stamps.some((stamp) => nowMs - Date.parse(stamp) > 60_000);
+  let status = result.status;
+  if (result.observedAt && (status === "fresh" || status === "stale")) status = stale ? "stale" : "fresh";
+  return { ...result, status } satisfies ModelUsage;
 }
 
 export interface ModelUsageApi {
@@ -218,8 +250,15 @@ export function createModelUsageApi(
       const id = requestedId.toLowerCase();
       const budget = readSignal();
       const queryAuthorization = () =>
-        sql.query<{ version: number; sandbox_id: string | null }>(
-          `select c.version,visible.id as sandbox_id from public.credentials c
+        sql.query<{
+          version: number;
+          sandbox_id: string | null;
+          quota_observed_at?: string | Date | null;
+          quota_payload?: AccountQuotaPayload | null;
+        }>(
+          `select c.version,visible.id as sandbox_id,q.observed_at as quota_observed_at,q.payload as quota_payload
+           from public.credentials c
+           left join public.account_quota q on $2::uuid is null and q.account_id=c.id and q.account_version=c.version
            left join lateral (
              select s.id from public.sandboxes s join public.goldens g on g.id=s.golden_id
              where s.credential_id=c.id and s.credential_version=c.version and s.deleted_at is null
@@ -239,9 +278,24 @@ export function createModelUsageApi(
         );
       const authorize = () => withinBudget(budget, queryAuthorization);
       const permitted = await authorize();
-      const version = permitted.rows[0]?.version;
+      const row = permitted.rows[0];
+      const version = row?.version;
       if (version === undefined) throw new VaultError("not_found", "No authorized pinned account.");
-      const boundSandbox = permitted.rows[0]?.sandbox_id;
+      const fresh = (result: ModelUsage): ModelUsage => withFreshness(result, now().getTime());
+      if (
+        !sandboxId &&
+        row?.quota_observed_at &&
+        row.quota_payload &&
+        typeof row.quota_payload === "object" &&
+        !Array.isArray(row.quota_payload)
+      ) {
+        const observedAt =
+          row.quota_observed_at instanceof Date
+            ? row.quota_observed_at.toISOString()
+            : new Date(row.quota_observed_at).toISOString();
+        return fresh(modelUsageFromPayload(id, version, observedAt, row.quota_payload));
+      }
+      const boundSandbox = row?.sandbox_id;
       if (!boundSandbox) {
         if (sandboxId) throw new VaultError("not_found", "No authorized pinned sandbox.");
         return { accountId: id, version, status: "unavailable", observedAt: null, windows: [] };
@@ -255,27 +309,6 @@ export function createModelUsageApi(
         status: "unavailable",
         observedAt: null,
         windows: [],
-      };
-      const fresh = (result: ModelUsage): ModelUsage => {
-        const stamps = [
-          result.observedAt,
-          result.creditsObservedAt,
-          ...result.windows.map((window) => window.observedAt),
-          ...(result.buckets ?? []).flatMap((bucket) => [
-            bucket.creditsObservedAt,
-            ...bucket.windows.map((window) => window.observedAt),
-          ]),
-        ].filter((stamp): stamp is string => typeof stamp === "string");
-        const stale = stamps.some((stamp) => now().getTime() - Date.parse(stamp) > 60_000);
-        return {
-          ...result,
-          status:
-            result.observedAt && (result.status === "fresh" || result.status === "stale")
-              ? stale
-                ? "stale"
-                : "fresh"
-              : result.status,
-        };
       };
       if (prior && time >= prior.checked && time - prior.checked < 15_000) return fresh(value);
       const pending = inFlight.get(key);
@@ -307,29 +340,10 @@ export function createModelUsageApi(
             if (page.events.length > 100) throw Error("usage_read_page_exceeded");
             for (const event of page.events) {
               if (!Number.isFinite(event.at) || event.at > now().getTime()) continue;
-              const usage = reading(event, nextValue);
-              if (
-                usage &&
-                Number.isFinite(event.at) &&
-                event.at <= now().getTime() &&
-                (!nextValue.observedAt || event.at >= Date.parse(nextValue.observedAt))
-              )
-                nextValue = {
-                  accountId: id,
-                  version,
-                  status: usage.unavailable ? "unavailable" : "fresh",
-                  observedAt: new Date(event.at).toISOString(),
-                  windows: usage.windows,
-                  ...(usage.extraUsage ? { extraUsage: usage.extraUsage } : {}),
-                  ...(usage.credits ? { credits: usage.credits } : {}),
-                  ...(usage.creditsObservedAt !== undefined ? { creditsObservedAt: usage.creditsObservedAt } : {}),
-                  ...(usage.creditsSourceId !== undefined ? { creditsSourceId: usage.creditsSourceId } : {}),
-                  ...(usage.compatibilitySourceId !== undefined
-                    ? { compatibilitySourceId: usage.compatibilitySourceId }
-                    : {}),
-                  ...(usage.buckets ? { buckets: usage.buckets } : {}),
-                  ...(usage.compatibility ? { compatibility: usage.compatibility } : {}),
-                };
+              if (nextValue.observedAt && event.at < Date.parse(nextValue.observedAt)) continue;
+              const decoded = decodeModelQuotaEvent(event, nextValue);
+              if (decoded)
+                nextValue = modelUsageFromPayload(id, version, new Date(event.at).toISOString(), decoded.payload);
             }
             const next = page.cursor;
             if (!page.hasMore || !next || next === cursor) {

@@ -11,6 +11,7 @@ import {
 } from "@armada/core";
 import { decryptSecret, encryptSecret, type Sql } from "@armada/core/server";
 import { recordAccountExhaustion } from "./account-exhaustion.ts";
+import { recordAccountQuota } from "./account-quota.ts";
 import { completedUsageTurns, unmeasuredUsage } from "./account-spend.ts";
 import { UUID } from "./control-input.ts";
 import { createSqlData } from "./data.ts";
@@ -272,6 +273,7 @@ export function createRuntimeEvents(
           ]);
       }
       await recordAccountExhaustion(tx, scope.sandboxId, fresh);
+      await recordAccountQuota(tx, scope.sandboxId, fresh);
       await projectRuntimeIdle(tx, scope.sandboxId, key, initialAck, fresh, ack);
       await settleRuntimeTurn(tx, scope.sandboxId, generation, key);
       const usage = reportedTurnUsage(fresh);

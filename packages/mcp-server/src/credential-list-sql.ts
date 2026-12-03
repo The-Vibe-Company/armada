@@ -1,4 +1,5 @@
 import { MODEL_CREDENTIAL_KINDS } from "@armada/core";
+import type { AccountQuotaPayload, AccountQuotaSnapshot, AccountQuotaSource } from "@armada/core/model-quota";
 import {
   type AgentDefault,
   accountModelCountsSql,
@@ -14,8 +15,16 @@ import {
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const MODEL_KIND_SET: ReadonlySet<string> = new Set(MODEL_CREDENTIAL_KINDS);
 type MonthlySpend = { periodStart: string; usd: string; unpricedTurns: number };
+type ListedCredential = CredentialInfo & {
+  monthlySpend?: MonthlySpend;
+  exhaustedUntil?: string;
+  quota?: AccountQuotaSnapshot;
+};
 type Row = {
   exhausted_until: string | null;
+  quota_source: AccountQuotaSource | null;
+  quota_observed_at: string | Date | null;
+  quota_payload: AccountQuotaPayload | null;
   monthly_spend: MonthlySpend | null;
   result_scope: "user" | "org";
   org_id: string | null;
@@ -41,6 +50,23 @@ type Row = {
 };
 const instant = (value: string | Date) => (value instanceof Date ? value.toISOString() : new Date(value).toISOString());
 
+function quotaSnapshot(row: Row) {
+  if (
+    !row.quota_source ||
+    !row.quota_observed_at ||
+    !row.quota_payload ||
+    typeof row.quota_payload !== "object" ||
+    Array.isArray(row.quota_payload)
+  )
+    return undefined;
+  return {
+    ...row.quota_payload,
+    windows: Array.isArray(row.quota_payload.windows) ? row.quota_payload.windows : [],
+    source: row.quota_source,
+    observedAt: instant(row.quota_observed_at),
+  } satisfies AccountQuotaSnapshot;
+}
+
 /** Metadata only; caller identity and service-token org binding are supplied by the authenticated control route. */
 export function createSqlCredentialList(sql: Sql, store: VaultStore) {
   return async (userId: string, ref: string | undefined) => {
@@ -62,7 +88,9 @@ export function createSqlCredentialList(sql: Sql, store: VaultStore) {
          from memberships m left join public.credentials c
            on c.scope='org' and c.owner_id=m.org_id and c.status is distinct from 'deleted'
        ), with_account_status as (
-         select e.*, x.resets_at as exhausted_until, case when s.account_id is not null then jsonb_build_object(
+         select e.*, x.resets_at as exhausted_until,
+           q.source as quota_source, q.observed_at as quota_observed_at, q.payload as quota_payload,
+           case when s.account_id is not null then jsonb_build_object(
            'periodStart', to_char(s.period_start, 'YYYY-MM-DD'),
            'usd', trim_scale(s.usd)::text,
            'unpricedTurns', s.unpriced_turns
@@ -71,6 +99,7 @@ export function createSqlCredentialList(sql: Sql, store: VaultStore) {
            and s.period_start=date_trunc('month', statement_timestamp() at time zone 'UTC')::date
          left join public.account_exhaustion x on x.account_id=e.id and x.account_version=e.version
            and x.resets_at>statement_timestamp()
+         left join public.account_quota q on q.account_id=e.id and q.account_version=e.version
        ) select coalesce((select jsonb_agg(e order by lower(e.org_name), e.org_id, e.kind) from with_account_status e),'[]'::jsonb) as entries,
          coalesce((select jsonb_agg(jsonb_build_object('harness',d.harness,'credentialId',d.credential_id,'model',d.model) order by d.harness) from public.agent_defaults d where d.user_id=$1::uuid),'[]'::jsonb) as defaults`,
       [userId, wanted && UUID.test(wanted) ? wanted : null],
@@ -98,15 +127,17 @@ export function createSqlCredentialList(sql: Sql, store: VaultStore) {
         listCredentials: async (scope, ownerId, viewerId) => {
           const rows = scope === "user" ? (ownerId === userId ? user : []) : (credentials.get(ownerId) ?? []);
           // Core resolves authority first; format only the metadata it actually requests.
-          return rows.map((row): CredentialInfo & { monthlySpend?: MonthlySpend; exhaustedUntil?: string } => {
+          return rows.map((row): ListedCredential => {
             const canMakePrivate =
               scope === "org" && viewerId !== undefined && row.org_role === "admin" && MODEL_KIND_SET.has(row.kind)
                 ? row.created_by === null || row.created_by === viewerId
                 : undefined;
+            const quota = quotaSnapshot(row);
             return {
               id: row.id!,
               ...(row.monthly_spend ? { monthlySpend: row.monthly_spend } : {}),
               ...(row.exhausted_until ? { exhaustedUntil: instant(row.exhausted_until) } : {}),
+              ...(quota ? { quota } : {}),
               name: row.name,
               maxAgents: row.max_agents,
               modelLimits: row.model_limits ?? {},
