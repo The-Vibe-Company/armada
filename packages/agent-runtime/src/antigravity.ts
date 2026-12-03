@@ -14,6 +14,7 @@ import { join } from "node:path";
 import { redactKnownTokens } from "@armada/core";
 import { type AntigravityCredential, antigravitySecrets } from "@armada/core/antigravity-credential";
 import { AcpDriver } from "./acp.ts";
+import { createAntigravityQuotaProbe, extractQuotaExhaustion, type QuotaFetch } from "./antigravity-quota.ts";
 import { HarnessError } from "./errors.ts";
 import { githubRuntimeEnvironment } from "./github-tools.ts";
 import type { Journal } from "./journal.ts";
@@ -83,9 +84,14 @@ export class AntigravityDriver implements Driver {
     readableVariables?: Record<string, string>;
     journal: Pick<Journal, "registerApplicationSecrets">;
     redactToolText?(text: string): string;
+    quotaFetch?: QuotaFetch;
+    quotaNow?: () => number;
+    quotaMinIntervalMs?: number;
+    quotaTimeoutMs?: number;
   }) {
     const { credential, root } = options;
     const secrets = antigravitySecrets(credential);
+    const knownSecrets = new Set(secrets.filter(Boolean));
     options.journal.registerApplicationSecrets(secrets);
     this.redact = createRedactor(secrets);
     this.secretForms = secrets
@@ -123,6 +129,28 @@ export class AntigravityDriver implements Driver {
 
     if (credential.method === "google") env.SSH_CONNECTION = "127.0.0.1 1 127.0.0.1 22";
     else env.GEMINI_API_KEY = credential.apiKey;
+    const quotaNow = options.quotaNow ?? Date.now;
+    const registerSecret = (token: string) => {
+      if (!token || knownSecrets.has(token)) return;
+      knownSecrets.add(token);
+      try {
+        options.journal.registerApplicationSecrets([token]);
+        this.redact.register([token]);
+        for (const f of [token, encodeURIComponent(token), JSON.stringify(token).slice(1, -1)])
+          if (f && !this.secretForms.includes(f)) this.secretForms.push(f);
+      } catch {}
+    };
+    const quotaProbe =
+      credential.method === "google"
+        ? createAntigravityQuotaProbe({
+            tokenDir: join(home, appDataDir),
+            fetch: options.quotaFetch,
+            now: options.quotaNow,
+            minIntervalMs: options.quotaMinIntervalMs,
+            timeoutMs: options.quotaTimeoutMs,
+            onAccessToken: registerSecret,
+          })
+        : undefined;
     this.acp = new AcpDriver({
       executable: options.executable,
       cwd: options.cwd,
@@ -134,6 +162,20 @@ export class AntigravityDriver implements Driver {
       redactToolText: (text) => {
         const scrubbed = redactKnownTokens(text, this.secretForms);
         return options.redactToolText?.(scrubbed) ?? scrubbed;
+      },
+      onTurnError: async (error, emit) => {
+        const initial = extractQuotaExhaustion(error, undefined, quotaNow());
+        if (!initial || !quotaProbe) return initial;
+        const snapshot = await quotaProbe({ force: true });
+        if (!snapshot?.buckets.length) return initial;
+        emit({ kind: "other", type: "antigravity/quota", data: { buckets: snapshot.buckets } });
+        return extractQuotaExhaustion(error, snapshot.buckets, quotaNow()) ?? initial;
+      },
+      onTurnSettled: async (outcome, emit) => {
+        if (outcome !== "finished" || !quotaProbe) return;
+        const snapshot = await quotaProbe();
+        if (snapshot?.buckets.length)
+          emit({ kind: "other", type: "antigravity/quota", data: { buckets: snapshot.buckets } });
       },
     });
     this.configureReadableVariables(options.readableVariables ?? {});
