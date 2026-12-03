@@ -15,6 +15,17 @@ import {
 import { PrivateMcpFile } from "./mcp-file.ts";
 import { ModelRateLimitWait } from "./model-rate-limit.ts";
 import type { Driver, DriverContext, DriverResumeContext, Turn } from "./protocol.ts";
+
+const PLAN_LIMIT_RETRY_CUTOFF_MS = 60_000;
+const UNIX_MS_THRESHOLD = 1e12;
+const MAX_UNIX_SECONDS = 253_402_300_799;
+
+function claudeRateLimitResetsAt(value: unknown) {
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) return undefined;
+  const seconds = value < UNIX_MS_THRESHOLD ? Math.ceil(value) : Math.ceil(value / 1000);
+  if (seconds > MAX_UNIX_SECONDS) return undefined;
+  return new Date(seconds * 1000).toISOString();
+}
 /** Each query owns its process and input stream; no global interrupt. */
 export class ClaudeDriver implements Driver {
   private children = new ChildOwner();
@@ -100,6 +111,7 @@ export class ClaudeDriver implements Driver {
     let nativeSession: string | undefined;
     const privateInputs = new Set<string>();
     let terminalError: HarnessErrorCode | undefined;
+    let rejectedLimit: { resetsAt?: string } | undefined;
     const rateLimitWait = new ModelRateLimitWait();
     const messages = new ClaudeMessages((event) => c.emit(event));
     const inputs: SDKUserMessage[] = [];
@@ -209,6 +221,27 @@ export class ClaudeDriver implements Driver {
           if (event.type === "system" && event.subtype === "api_retry") {
             if (event.error_status === 429 || event.error_status === 529)
               rateLimitWait.observe(c, event.retry_delay_ms);
+          } else if (event.type === "rate_limit_event") {
+            c.emit({
+              kind: "other",
+              type: "rate_limit_event",
+              data: { rate_limit_info: event.rate_limit_info },
+            });
+            if (event.rate_limit_info?.status === "rejected" && event.rate_limit_info.isUsingOverage !== true) {
+              const resetsAt = claudeRateLimitResetsAt(event.rate_limit_info.resetsAt);
+              const shouldUpdate =
+                !rejectedLimit ||
+                (resetsAt !== undefined &&
+                  (!rejectedLimit.resetsAt || Date.parse(resetsAt) > Date.parse(rejectedLimit.resetsAt)));
+              if (shouldUpdate) {
+                rejectedLimit = resetsAt ? { resetsAt } : {};
+                c.emit({
+                  kind: "other",
+                  type: "usage_limit",
+                  data: { code: "usage_limit_exceeded", ...(resetsAt ? { resetsAt } : {}) },
+                });
+              }
+            }
           } else if (event.type === "stream_event") {
             if (privateUsage) continue;
             messages.stream(event);
@@ -221,6 +254,7 @@ export class ClaudeDriver implements Driver {
               continue;
             }
             terminalError = event.error ? nativeHarnessError({ code: event.error }, "assistant").code : undefined;
+            if (!event.error && !privateUsage) rejectedLimit = undefined;
             if (privateUsage) continue;
             messages.complete(event);
           } else if (event.type === "user") {
@@ -244,7 +278,10 @@ export class ClaudeDriver implements Driver {
                     ],
                   });
           } else if (event.type === "result") {
-            if (event.subtype === "success" && !event.is_error) terminalError = undefined;
+            if (event.subtype === "success" && !event.is_error) {
+              terminalError = undefined;
+              rejectedLimit = undefined;
+            }
             const consumed = event.user_message_uuids ?? (event.user_message_uuid ? [event.user_message_uuid] : []);
             const intermediate = !interrupted && !consumed.includes(latest) && (steered || consumed.length > 0);
             const measured =
@@ -301,11 +338,17 @@ export class ClaudeDriver implements Driver {
             if (!interrupted && steered && !consumed.length) throw new HarnessError("invalid_harness_protocol");
             if (!interrupted && consumed.length && !consumed.includes(latest)) continue;
             if (terminalError === "rate_limited" && !interrupted) {
+              if (
+                rejectedLimit?.resetsAt &&
+                Date.parse(rejectedLimit.resetsAt) - Date.now() > PLAN_LIMIT_RETRY_CUTOFF_MS
+              )
+                throw new HarnessError("usage_limit_exceeded");
               // An assistant error alone is not terminal: the native CLI may still retry it.
               // Only resume after its result, retaining the same session and queued steering.
               await rateLimitWait.wait(c);
               if (interrupted) return "interrupted" as const;
               terminalError = undefined;
+              rejectedLimit = undefined;
               push("Continue from where the model provider request was rate limited. Do not repeat completed work.");
               continue;
             }
