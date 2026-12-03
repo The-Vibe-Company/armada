@@ -59,13 +59,22 @@ const USAGE_TIMEOUT_MS = 5_000;
  */
 export async function readAccountUsage(
   accounts: readonly ModelAccount[],
+  getControl: () => Promise<Pick<AccountControl, "usage"> | null> = viewerAccountControl,
 ): Promise<Record<string, AccountUsage | null>> {
-  const control = await viewerAccountControl();
-  if (!control) return {};
+  const result: Record<string, AccountUsage | null> = {};
+  for (const account of accounts) {
+    if (account.status === "active" && account.quota !== undefined) {
+      result[account.id] = account.quota;
+    }
+  }
   // #624 answers 404 for a revoked account: only active subscriptions are asked.
   const asked = accounts.filter(
-    (account) => KIND_INFO[account.kind].billing === "subscription" && account.status === "active",
+    (account) =>
+      KIND_INFO[account.kind].billing === "subscription" && account.status === "active" && account.quota === undefined,
   );
+  if (asked.length === 0) return result;
+  const control = await getControl();
+  if (!control) return result;
   const failed = (account: ModelAccount): AccountUsage => ({
     accountId: account.id,
     version: account.version,
@@ -93,7 +102,7 @@ export async function readAccountUsage(
       }
     }),
   );
-  return Object.fromEntries(entries);
+  return { ...result, ...Object.fromEntries(entries) };
 }
 
 /** Read recent eligible candidates per account/version under the viewer JWT. Submit rechecks binding. */

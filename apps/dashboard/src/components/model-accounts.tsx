@@ -87,8 +87,11 @@ import {
   ACCOUNT_KINDS,
   type AccountKind,
   type AccountUsage,
+  accountCardQuota,
+  accountHasSubscriptionQuota,
   accountProblem,
   accountsFor,
+  compactResetTime,
   creditText,
   formatDuration,
   formatMoney,
@@ -297,7 +300,7 @@ function UsagePanel({
   account: Pick<ModelAccount, "version">;
   now: number;
 }) {
-  const view: UsageView = usageView(usage, account);
+  const view: UsageView = usageView(usage, account, now);
   if ("reason" in view) {
     const label = {
       unknown: "Not reported",
@@ -428,6 +431,14 @@ function UsagePanel({
 type RowDialog = "limits" | "rename" | "replace" | "remove" | "test" | "visibility" | null;
 
 const STATE_ICON = { ok: CircleCheckIcon, warn: CircleHelpIcon, error: CircleAlertIcon } as const;
+const QUOTA_BAR_TONE = { normal: "bg-foreground/70", warn: "bg-warning", danger: "bg-destructive" } as const;
+
+function drawerKindLabel(account: Pick<ModelAccount, "kind" | "name">, isAntigravityGoogle: boolean) {
+  const note = kindNote(account);
+  if (isAntigravityGoogle) return note ? `${note} · Google account` : "Google account";
+  if (note) return note;
+  return KIND_INFO[account.kind].billing === "subscription" ? "Subscription" : "API key";
+}
 
 /** The card opens account details, where management controls remain available. */
 export function AccountRow({
@@ -466,6 +477,10 @@ export function AccountRow({
   const canMakePrivate = account.scope === "org" && isAdmin && account.canMakePrivate !== false;
   const canChangeVisibility = canShare || canMakePrivate;
   const info = KIND_INFO[account.kind];
+  const effectiveUsage = usage ?? account.quota ?? null;
+  const cardQuota = accountCardQuota(account, usage, now);
+  const showQuotaPanel = accountHasSubscriptionQuota(account, usage);
+  const isAntigravityGoogle = account.kind === "antigravity" && showQuotaPanel;
   const spendLabel = monthlyApiSpendLabel(account);
   const spokenSpendLabel = spendLabel?.replace("—", "unknown");
   const state = modelsPageStatus(account, now);
@@ -526,6 +541,37 @@ export function AccountRow({
             />
           </div>
         )}
+        {cardQuota && (
+          <div
+            className={cn("space-y-1.5 pt-1.5", cardQuota.stale && "opacity-60")}
+            data-card-quota={cardQuota.stale ? "stale" : "fresh"}
+          >
+            {cardQuota.windows.map((window) => {
+              const reset = compactResetTime(window.resetsAt, now);
+              return (
+                <div key={window.id} className="min-w-0 space-y-1" data-card-quota-window={window.id}>
+                  <div className="flex items-baseline justify-between gap-2">
+                    <span className="min-w-0 truncate text-muted-foreground" title={window.label}>
+                      {window.label}
+                    </span>
+                    <span className="shrink-0 tabular-nums text-foreground">
+                      {window.usedPercent === null ? "—" : `${Math.round(window.usedPercent)}% used`}
+                      {reset && <span className="text-muted-foreground"> · {reset}</span>}
+                    </span>
+                  </div>
+                  {window.usedPercent !== null && (
+                    <div aria-hidden className="h-0.5 overflow-hidden rounded-full bg-muted">
+                      <div
+                        className={cn("h-full rounded-full", QUOTA_BAR_TONE[window.tone])}
+                        style={{ width: `${window.usedPercent}%` }}
+                      />
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
         {spendLabel && (
           <p className="break-words text-muted-foreground tabular-nums">
             {spokenSpendLabel === spendLabel ? (
@@ -582,7 +628,7 @@ export function AccountRow({
               )}
             </div>
             <p className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-xs text-muted-foreground">
-              <span>{kindNote(account) ?? (info.billing === "subscription" ? "Subscription" : "API key")}</span>
+              <span>{drawerKindLabel(account, isAntigravityGoogle)}</span>
               {expiry && <span className={cn(expiry.startsWith("Expired") && "text-destructive")}>{expiry}</span>}
             </p>
           </div>
@@ -647,8 +693,8 @@ export function AccountRow({
             )}
           </div>
           <div>
-            {info.billing === "subscription" && account.status === "active" ? (
-              <UsagePanel usage={usage} account={account} now={now} />
+            {showQuotaPanel ? (
+              <UsagePanel usage={effectiveUsage} account={account} now={now} />
             ) : (
               <span className="text-xs text-muted-foreground">Not reported</span>
             )}

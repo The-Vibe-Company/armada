@@ -5,11 +5,14 @@ import { ControlError } from "./control.ts";
 import {
   ACCOUNT_KINDS,
   type AccountUsage,
+  accountCardQuota,
+  accountHasSubscriptionQuota,
   accountState,
   accountsFor,
   accountsFromList,
   checkAccountChoice,
   checkDefaultChoice,
+  compactResetTime,
   KIND_INFO,
   launchAccounts,
   launchDefault,
@@ -18,6 +21,7 @@ import {
   monthlyApiSpendLabel,
   orderAccounts,
   PASTE_SIGN_IN,
+  parseAccount,
   parseAccountAgentLimit,
   parseUsage,
   usageView,
@@ -567,4 +571,202 @@ test("setVisibility sends visibility payload and applies response scope", async 
   expect(seenBody).toEqual({ id: uuid(1), visibility: "org", org: uuid(10) });
   expect(saved.scope).toBe("org");
   expect(saved.canMakePrivate).toBe(true);
+});
+
+describe("persisted quota on creds/list and /harness card helpers", () => {
+  const obs = "2026-11-09T11:59:30.000Z";
+  const baseRow = (n: number, extra: Record<string, unknown> = {}) => ({
+    id: uuid(n),
+    scope: "user",
+    kind: "claude_oauth",
+    name: `Account ${n}`,
+    isDefault: false,
+    status: "active",
+    expiresAt: null,
+    updatedAt: "2026-11-08T10:00:00.000Z",
+    version: 3,
+    ...extra,
+  });
+  const win = (
+    id: string,
+    label: string,
+    kind: string,
+    usedPercent: number | null,
+    extra: Record<string, unknown> = {},
+  ) => ({
+    id,
+    label,
+    kind,
+    usedPercent,
+    resetsAt: null,
+    ...extra,
+  });
+
+  test("parseAccount parses Claude, Codex, and Antigravity quota snapshots and drops malformed or stray fields", () => {
+    const claude = parseAccount(
+      baseRow(1, {
+        quota: {
+          source: "claude_rate_limit",
+          observedAt: obs,
+          token: "should-never-survive",
+          windows: [
+            win("five_hour", "5h limit", "five_hour", 48, {
+              windowDurationMins: 300,
+              resetsAt: "2026-11-09T14:00:00.000Z",
+              observedAt: obs,
+              rawSecret: "drop-me",
+            }),
+            win("seven_day", "7d limit", "seven_day", 72, {
+              windowDurationMins: 10080,
+              resetsAt: "2026-11-16T00:00:00.000Z",
+              observedAt: obs,
+            }),
+          ],
+          extraUsage: { enabled: true, currency: "USD", usedMinor: 450, limitMinor: 2000, used: 4.5, limit: 20 },
+        },
+      }),
+    );
+    expect(claude?.quota).toMatchObject({
+      accountId: uuid(1),
+      version: 3,
+      status: "fresh",
+      observedAt: obs,
+      extraUsage: { used: 4.5, limit: 20, currency: "USD" },
+    });
+    expect(claude?.quota?.windows.map((w) => [w.id, w.label, w.usedPercent, w.durationMins])).toEqual([
+      ["five_hour", "5h limit", 48, 300],
+      ["seven_day", "7d limit", 72, 10080],
+    ]);
+    expect(Object.keys(claude?.quota ?? {})).not.toContain("token");
+    expect(Object.keys(claude?.quota?.windows[0] ?? {})).not.toContain("rawSecret");
+
+    const { accountId: _id, version: _v, status: _s, ...codexFields } = producer.meters.usage;
+    const codex = parseAccount(
+      baseRow(2, { kind: "codex_auth", quota: { source: "codex_rate_limits", ...codexFields } }),
+    );
+    expect(codex?.quota?.windows.length).toBe(5);
+    expect(codex?.quota?.credits.map((c) => [c.sourceId, c.balance])).toEqual([
+      ["codex", "0"],
+      ["codex", "1.200"],
+      ["review", "12.3400"],
+      ["extra", null],
+    ]);
+
+    const antigravity = parseAccount(
+      baseRow(3, {
+        kind: "antigravity",
+        quota: {
+          source: "antigravity_quota",
+          observedAt: obs,
+          windows: [
+            win("gemini-2.5-pro", "Gemini 2.5 Pro", "model_quota", 84, { model: "gemini-2.5-pro", observedAt: obs }),
+            win("gemini-2.5-flash", "Gemini 2.5 Flash", "model_quota", 95, {
+              model: "gemini-2.5-flash",
+              observedAt: obs,
+            }),
+          ],
+        },
+      }),
+    );
+    expect(antigravity?.quota?.windows.map((w) => [w.id, w.label, w.usedPercent])).toEqual([
+      ["gemini-2.5-pro", "Gemini 2.5 Pro", 84],
+      ["gemini-2.5-flash", "Gemini 2.5 Flash", 95],
+    ]);
+
+    for (const bad of [
+      "bad",
+      { observedAt: "not-a-date", windows: [] },
+      { observedAt: obs, windows: "not-an-array" },
+      { observedAt: obs, windows: [{ kind: "five_hour", usedPercent: "bad" }] },
+      { observedAt: obs, windows: [] },
+    ]) {
+      expect(parseAccount(baseRow(4, { quota: bad }))?.quota).toBeUndefined();
+    }
+  });
+
+  test("accountCardQuota selects up to 2 primary windows, computes tones and staleness, and handles inactive/empty", () => {
+    const boundary = new Date(NOW - 60_000).toISOString();
+    const quota = parseAccount(
+      baseRow(1, {
+        kind: "antigravity",
+        version: 1,
+        quota: {
+          source: "antigravity_quota",
+          observedAt: boundary,
+          windows: [
+            win("m1", "Model A", "model_quota", 69.9, { resetsAt: "2026-11-09T14:00:00.000Z" }),
+            win("m2", "Model B", "model_quota", 70, { resetsAt: "2026-11-09T15:00:00.000Z" }),
+            win("m3", "Model C", "model_quota", 90, { resetsAt: "2026-11-09T13:00:00.000Z" }),
+          ],
+        },
+      }),
+    )!;
+    const card = accountCardQuota(quota, null, NOW);
+    expect(card?.stale).toBe(false);
+    expect(card?.observedAt).toBe(boundary);
+    expect(card?.windows).toEqual([
+      {
+        id: "m3",
+        label: "Model C",
+        usedPercent: 90,
+        leftPercent: 10,
+        resetsAt: "2026-11-09T13:00:00.000Z",
+        tone: "danger",
+      },
+      {
+        id: "m2",
+        label: "Model B",
+        usedPercent: 70,
+        leftPercent: 30,
+        resetsAt: "2026-11-09T15:00:00.000Z",
+        tone: "warn",
+      },
+    ]);
+    expect(accountCardQuota(quota, null, NOW + 1)?.stale).toBe(true);
+    expect(accountCardQuota({ ...quota, status: "revoked" }, null, NOW)).toBeNull();
+    expect(accountCardQuota(account(2), null, NOW)).toBeNull();
+
+    const claude = parseAccount(
+      baseRow(5, {
+        version: 1,
+        quota: {
+          source: "claude_rate_limit",
+          observedAt: new Date(NOW - 10_000).toISOString(),
+          windows: [
+            win("seven_day_sonnet", "7d · Sonnet", "seven_day_sonnet", 99),
+            win("seven_day", "7d limit", "seven_day", 89),
+            win("five_hour", "5h limit", "five_hour", 40, { resetsAt: "2026-11-09T14:00:00.000Z" }),
+          ],
+        },
+      }),
+    )!;
+    expect(accountCardQuota(claude, null, NOW)?.windows.map((w) => [w.id, w.tone])).toEqual([
+      ["five_hour", "normal"],
+      ["seven_day", "warn"],
+    ]);
+    expect(usageView(claude.quota ?? null, { version: 1 }, NOW).kind).toBe("fresh");
+    expect(usageView(claude.quota ?? null, { version: 1 }, NOW + 50_001).kind).toBe("stale");
+  });
+
+  test("accountHasSubscriptionQuota and compactResetTime cover subscription, Antigravity OAuth, and API keys", () => {
+    const agWithQuota = parseAccount(
+      baseRow(6, {
+        kind: "antigravity",
+        quota: { source: "antigravity_quota", observedAt: obs, windows: [win("gemini", "Gemini", "model_quota", 20)] },
+      }),
+    )!;
+    expect(accountHasSubscriptionQuota(account(1, { kind: "claude_oauth" }), null)).toBe(true);
+    expect(accountHasSubscriptionQuota(account(2, { kind: "codex_auth" }), null)).toBe(true);
+    expect(accountHasSubscriptionQuota(agWithQuota, null)).toBe(true);
+    expect(accountHasSubscriptionQuota(account(3, { kind: "antigravity" }), agWithQuota.quota)).toBe(true);
+    expect(accountHasSubscriptionQuota(account(4, { kind: "antigravity" }), null)).toBe(false);
+    expect(accountHasSubscriptionQuota(account(5, { kind: "openai" }), null)).toBe(false);
+    expect(accountHasSubscriptionQuota({ ...agWithQuota, status: "revoked" }, null)).toBe(false);
+
+    expect(compactResetTime("2026-11-09T14:00:00.000Z", NOW)).toBe("resets 2h");
+    expect(compactResetTime("2026-11-09T12:25:00.000Z", NOW)).toBe("resets 25m");
+    expect(compactResetTime("2026-11-12T12:00:00.000Z", NOW)).toBe("resets 3d");
+    expect(compactResetTime("2026-11-09T11:59:00.000Z", NOW)).toBeNull();
+    expect(compactResetTime(null, NOW)).toBeNull();
+  });
 });
