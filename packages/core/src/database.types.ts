@@ -59,6 +59,36 @@ export type Database = {
         };
         Relationships: [];
       };
+      account_quota: {
+        Row: {
+          account_id: string;
+          account_version: number;
+          source: string;
+          observed_at: string;
+          event_at: number;
+          payload: Json;
+          updated_at: string;
+        };
+        Insert: {
+          account_id: string;
+          account_version: number;
+          source: string;
+          observed_at: string;
+          event_at: number;
+          payload: Json;
+          updated_at?: string;
+        };
+        Update: {
+          account_id?: string;
+          account_version?: number;
+          source?: string;
+          observed_at?: string;
+          event_at?: number;
+          payload?: Json;
+          updated_at?: string;
+        };
+        Relationships: [];
+      };
       account_spend: {
         Row: {
           account_id: string;

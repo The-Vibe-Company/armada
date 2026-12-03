@@ -20,6 +20,7 @@
     "./harnesses": "./src/harnesses.ts",
     "./launch-workdir": "./src/launch-workdir.ts",
     "./machine-capabilities": "./src/machine-capabilities.ts",
+    "./model-quota": "./src/model-quota.ts",
     "./relay": "./src/relay-protocol.ts",
     "./runtime": "./src/runtime-startup-failure.ts",
     "./server": "./src/server.ts"
