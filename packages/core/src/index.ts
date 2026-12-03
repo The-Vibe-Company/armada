@@ -278,18 +278,6 @@ export {
   modelPrice,
   type PriceVendor,
 } from "./model-prices.ts";
-export {
-  type AccountQuotaPayload,
-  type AccountQuotaSnapshot,
-  type AccountQuotaSource,
-  type ExtraUsage,
-  mergeClaudeRateLimitEvent,
-  type NativeCredits,
-  parseAntigravityQuotaEvent,
-  type QuotaWindow,
-  selectPrimaryQuotaWindows,
-  type UsageBucket,
-} from "./model-quota.ts";
 export { type ModelRateLimit, modelRateLimit } from "./model-rate-limit.ts";
 export {
   type HarnessModels,

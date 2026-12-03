@@ -5,7 +5,7 @@ import {
   parseAntigravityQuotaEvent,
   type QuotaWindow,
   selectPrimaryQuotaWindows,
-} from "../src/index.ts";
+} from "@armada/core/model-quota";
 
 const AT = "2026-12-03T22:00:00.000Z";
 const NOW = Date.parse(AT);
