@@ -1,4 +1,4 @@
-import { VERSION } from "@armada/core";
+import { type PlanLimit, planLimitData, VERSION } from "@armada/core";
 import { ChildOwner } from "./children.ts";
 import { validateHarnessCwd } from "./cwd.ts";
 import { bounded } from "./deadline.ts";
@@ -58,22 +58,24 @@ export interface AcpObservation {
   close(): Promise<void>;
 }
 
+export interface AcpDriverOptions {
+  executable: string;
+  cwd: string;
+  env: Record<string, string>;
+  args?: string[];
+  redactToolText?(text: string): string;
+  observation?: AcpObservation;
+  authMethodId?: string;
+  authenticationRequiredLine?: string;
+  modelSelection?: "config-option";
+  onTurnError?: (error: unknown, emit: DriverContext["emit"]) => Promise<PlanLimit | null> | PlanLimit | null;
+  onTurnSettled?: (outcome: "finished" | "failed" | "interrupted", emit: DriverContext["emit"]) => Promise<void> | void;
+}
+
 /** ACP v1 over stdio. One process per turn; session/load preserves the native conversation on subsequent turns. */
 export class AcpDriver implements Driver {
   private children = new ChildOwner();
-  constructor(
-    private options: {
-      executable: string;
-      cwd: string;
-      env: Record<string, string>;
-      args?: string[];
-      redactToolText?(text: string): string;
-      observation?: AcpObservation;
-      authMethodId?: string;
-      authenticationRequiredLine?: string;
-      modelSelection?: "config-option";
-    },
-  ) {}
+  constructor(private options: AcpDriverOptions) {}
   configureReadableVariables(variables: Record<string, string>): void {
     Object.assign(this.options.env, variables);
   }
@@ -151,6 +153,7 @@ export class AcpDriver implements Driver {
         timer?: ReturnType<typeof setTimeout>;
       }
     >();
+    const rawRpcErrors = new WeakMap<Error, unknown>();
     const failure = (error = new HarnessError("harness_process_lost")) => {
       stopped = true;
       clearLongToolTitles();
@@ -215,8 +218,11 @@ export class AcpDriver implements Driver {
             if (!entry) continue;
             clearTimeout(entry.timer);
             pending.delete(m.id);
-            if (m.error !== undefined) entry.reject(nativeHarnessError(m.error, entry.method, "acp"));
-            else if (!object(m.result)) entry.reject(new HarnessError("invalid_harness_protocol"));
+            if (m.error !== undefined) {
+              const harnessError = nativeHarnessError(m.error, entry.method, "acp");
+              rawRpcErrors.set(harnessError, m.error);
+              entry.reject(harnessError);
+            } else if (!object(m.result)) entry.reject(new HarnessError("invalid_harness_protocol"));
             else entry.resolve(m.result);
           } else if (m.id !== undefined && typeof m.method === "string") {
             // ACP tools execute inside the admitted sandbox. Choose only an explicit one-shot allow option.
@@ -430,9 +436,14 @@ export class AcpDriver implements Driver {
       replay = false;
     })();
     const done = (async (): Promise<"finished" | "interrupted"> => {
+      let outcome: "finished" | "failed" | "interrupted" = "failed";
+      const finish = <T extends "finished" | "interrupted">(next: T) => {
+        outcome = next;
+        return next;
+      };
       try {
         await ready;
-        if (resumeOnly) return "finished";
+        if (resumeOnly) return finish("finished");
         current = begin(c.request.text);
         for (;;) {
           const active: Promise<ObjectValue> = current;
@@ -443,7 +454,7 @@ export class AcpDriver implements Driver {
           if (current !== active) continue;
           usage(response);
           const stop = acpStopReasonCode(response.stopReason);
-          if (stop === "interrupted") return "interrupted";
+          if (stop === "interrupted") return finish("interrupted");
           if (stop !== "finished") throw new HarnessError(stop);
           // ACP only streams text chunks. Publish the terminal snapshot with the same identity so
           // journal consumers need not reconstruct a completed answer from partial deltas.
@@ -458,11 +469,18 @@ export class AcpDriver implements Driver {
               responseKind: "assistant",
               tools: [],
             });
-          return interrupted ? "interrupted" : "finished";
+          return finish(interrupted ? "interrupted" : "finished");
         }
       } catch (error) {
         for (const key of Object.keys(totals)) totals[key] = null;
-        if (c.signal.aborted || interrupted) return "interrupted";
+        if (c.signal.aborted || interrupted) return finish("interrupted");
+        if (!resumeOnly && this.options.onTurnError) {
+          const rawError = error instanceof Error && rawRpcErrors.has(error) ? rawRpcErrors.get(error) : error;
+          try {
+            const limit = planLimitData(await this.options.onTurnError(rawError, c.emit));
+            if (limit) c.emit({ kind: "other", type: "usage_limit", data: limit });
+          } catch {}
+        }
         throw error;
       } finally {
         if (usageSeen)
@@ -478,6 +496,11 @@ export class AcpDriver implements Driver {
           await this.options.observation?.close();
         } finally {
           await this.children.release(child);
+        }
+        if (!resumeOnly && this.options.onTurnSettled) {
+          try {
+            await this.options.onTurnSettled(outcome, c.emit);
+          } catch {}
         }
       }
     })();
