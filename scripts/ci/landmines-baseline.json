@@ -661,7 +661,7 @@
     "packages/mcp-server/src/model-auth-state.ts": 16,
     "packages/mcp-server/src/model-auth.ts": 3,
     "packages/mcp-server/src/model-usage-codex.ts": 2,
-    "packages/mcp-server/src/model-usage.ts": 8,
+    "packages/mcp-server/src/model-usage.ts": 5,
     "packages/mcp-server/src/observed-mcp-transport.ts": 1,
     "packages/mcp-server/src/openapi.ts": 9,
     "packages/mcp-server/src/org-provider.ts": 5,
