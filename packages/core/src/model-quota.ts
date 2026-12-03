@@ -1,0 +1,254 @@
+import { isRecord } from "./record.ts";
+
+export interface QuotaWindow {
+  id: string;
+  label: string;
+  kind: string;
+  usedPercent: number | null;
+  resetsAt: string | null;
+  windowDurationMins?: number;
+  observedAt?: string;
+  sourceId?: string | null;
+  group?: string;
+  severity?: string;
+  active?: boolean;
+  model?: string;
+  surface?: string;
+}
+
+export interface NativeCredits {
+  hasCredits: boolean;
+  unlimited: boolean;
+  balance: string | null;
+}
+
+export interface UsageBucket {
+  sourceId: string | null;
+  label: string;
+  windows: QuotaWindow[];
+  credits?: NativeCredits;
+  creditsObservedAt?: string;
+}
+
+export interface ExtraUsage {
+  enabled: boolean;
+  currency: string | null;
+  usedMinor: number | null;
+  limitMinor: number | null;
+  used: number | null;
+  limit: number | null;
+}
+
+export type AccountQuotaSource =
+  | "claude_rate_limit"
+  | "claude_usage_report"
+  | "codex_rate_limits"
+  | "antigravity_quota";
+
+export interface AccountQuotaPayload {
+  windows: QuotaWindow[];
+  buckets?: UsageBucket[];
+  compatibility?: UsageBucket;
+  credits?: NativeCredits;
+  creditsObservedAt?: string;
+  creditsSourceId?: string | null;
+  compatibilitySourceId?: string | null;
+  extraUsage?: ExtraUsage;
+  unavailable?: boolean;
+}
+
+export type AccountQuotaSnapshot = AccountQuotaPayload & {
+  source: AccountQuotaSource;
+  observedAt: string;
+};
+
+const MAX_ANTIGRAVITY_BUCKETS = 64;
+const MAX_DATE_MS = 8.64e15;
+const EPOCH_MS_THRESHOLD = 1e12;
+
+const CLAUDE_RATE_LIMIT_META = new Map<string, readonly [label: string, windowDurationMins?: number, model?: string]>([
+  ["five_hour", ["5h limit", 300]],
+  ["seven_day", ["7d limit", 10080]],
+  ["seven_day_sonnet", ["7d · Sonnet", 10080, "Sonnet"]],
+  ["seven_day_opus", ["7d · Opus", 10080, "Opus"]],
+  ["seven_day_overage_included", ["7d · Extra", 10080]],
+  ["overage", ["Extra usage"]],
+]);
+
+function parseTimestamp(value: unknown) {
+  if (typeof value === "number") {
+    if (!Number.isFinite(value) || value < 0) return null;
+    const ms = value < EPOCH_MS_THRESHOLD ? value * 1000 : value;
+    return Number.isFinite(ms) && ms <= MAX_DATE_MS ? new Date(ms).toISOString() : null;
+  }
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    const ms = trimmed ? Date.parse(trimmed) : Number.NaN;
+    return Number.isFinite(ms) && Math.abs(ms) <= MAX_DATE_MS ? new Date(ms).toISOString() : null;
+  }
+  return null;
+}
+
+const CLAUDE_SEVERITY = new Map<unknown, "normal" | "warning" | "rejected">([
+  ["allowed", "normal"],
+  ["allowed_warning", "warning"],
+  ["rejected", "rejected"],
+]);
+
+function parseClaudeUtilization(value: unknown, rejected: boolean) {
+  if (value === undefined || value === null) return rejected ? 100 : null;
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0 || value > 100) return null;
+  return value <= 1 ? Math.round(value * 1000) / 10 : Math.round(value * 10) / 10;
+}
+
+function claudeWindowMeta(rateLimitType: unknown, hasMetric: boolean) {
+  const raw = typeof rateLimitType === "string" ? rateLimitType.trim() : "";
+  if (raw) {
+    const known = CLAUDE_RATE_LIMIT_META.get(raw);
+    if (!known) return { id: raw.slice(0, 60), label: raw.slice(0, 60), kind: raw.slice(0, 80) };
+    const [label, windowDurationMins, model] = known;
+    return {
+      id: raw,
+      label,
+      kind: raw,
+      ...(windowDurationMins !== undefined ? { windowDurationMins } : {}),
+      ...(model !== undefined ? { model } : {}),
+    };
+  }
+  return hasMetric ? { id: "plan", label: "Plan limit", kind: "plan" } : null;
+}
+
+function claudeWindowRank(id: string) {
+  if (id === "five_hour") return 0;
+  if (id === "seven_day") return 1;
+  return id.startsWith("seven_day_") ? 2 : 3;
+}
+
+function compareClaudeWindows(left: QuotaWindow, right: QuotaWindow) {
+  const diff = claudeWindowRank(left.id) - claudeWindowRank(right.id);
+  if (diff !== 0) return diff;
+  if (left.id < right.id) return -1;
+  return left.id > right.id ? 1 : 0;
+}
+
+function mergeExtraUsage(previous: ExtraUsage | undefined, info: Record<string, unknown>) {
+  if (
+    previous &&
+    [previous.currency, previous.usedMinor, previous.limitMinor, previous.used, previous.limit].some((v) => v !== null)
+  ) {
+    return previous;
+  }
+  let enabled: boolean | undefined;
+  if (typeof info.overageEnabled === "boolean") enabled = info.overageEnabled;
+  else if (typeof info.isUsingOverage === "boolean") enabled = info.isUsingOverage;
+  if (enabled === undefined) return previous;
+  return { enabled, currency: null, usedMinor: null, limitMinor: null, used: null, limit: null } satisfies ExtraUsage;
+}
+
+export function mergeClaudeRateLimitEvent(
+  previous: AccountQuotaPayload | null | undefined,
+  data: unknown,
+  observedAt: string,
+) {
+  if (!isRecord(data)) return null;
+  const info = isRecord(data.rate_limit_info) ? data.rate_limit_info : data;
+  const severity = CLAUDE_SEVERITY.get(info.status);
+  if (severity === undefined) return null;
+
+  const usedPercent = parseClaudeUtilization(info.utilization, severity === "rejected");
+  const resetsAt = parseTimestamp(info.resetsAt);
+  const meta = claudeWindowMeta(info.rateLimitType, usedPercent !== null || resetsAt !== null);
+  const hasOverageFlag = typeof info.overageEnabled === "boolean" || typeof info.isUsingOverage === "boolean";
+  if (meta === null && !hasOverageFlag) return null;
+
+  const merged = new Map<string, QuotaWindow>((previous?.windows ?? []).map((w) => [w.id, w]));
+  if (meta !== null) merged.set(meta.id, { ...meta, usedPercent, resetsAt, observedAt, severity });
+  const extraUsage = mergeExtraUsage(previous?.extraUsage, info);
+  const payload: AccountQuotaPayload = {
+    windows: [...merged.values()].sort(compareClaudeWindows),
+    ...(extraUsage ? { extraUsage } : {}),
+  };
+  return payload;
+}
+
+export function parseAntigravityQuotaEvent(data: unknown, observedAt: string) {
+  if (!isRecord(data) || !Array.isArray(data.buckets)) return null;
+  const byId = new Map<string, QuotaWindow>();
+  for (const raw of data.buckets.slice(0, MAX_ANTIGRAVITY_BUCKETS)) {
+    if (!isRecord(raw)) continue;
+    const modelId = typeof raw.modelId === "string" ? raw.modelId.trim() : "";
+    if (!modelId) continue;
+    const rawLabel = typeof raw.label === "string" ? raw.label.trim() : "";
+    const frac = raw.remainingFraction;
+    const usedPercent =
+      typeof frac === "number" && Number.isFinite(frac) && frac >= 0 && frac <= 1
+        ? Math.round((1 - frac) * 1000) / 10
+        : null;
+    const id = modelId.slice(0, 80);
+    const next: QuotaWindow = {
+      id,
+      label: (rawLabel || modelId).slice(0, 60),
+      kind: "model_quota",
+      model: modelId.slice(0, 120),
+      usedPercent,
+      resetsAt: parseTimestamp(raw.resetTime),
+      observedAt,
+    };
+    const existing = byId.get(id);
+    if (
+      !existing ||
+      existing.usedPercent === null ||
+      (next.usedPercent !== null && next.usedPercent >= existing.usedPercent)
+    ) {
+      byId.set(id, next);
+    }
+  }
+  if (byId.size === 0) return null;
+  const payload: AccountQuotaPayload = { windows: [...byId.values()] };
+  return payload;
+}
+
+function isFinitePercent(value: number | null): value is number {
+  return typeof value === "number" && Number.isFinite(value);
+}
+
+function isExpiredWindow(window: QuotaWindow, nowMs: number) {
+  if (window.resetsAt === null) return false;
+  const resetMs = Date.parse(window.resetsAt);
+  return Number.isFinite(resetMs) && resetMs <= nowMs;
+}
+
+function primaryWindowRank(window: QuotaWindow) {
+  if (window.id === "five_hour" || window.id === "primary") return 0;
+  if (window.id === "seven_day" || window.id === "secondary") return 1;
+  if (window.kind === "five_hour" || window.kind === "primary") return 2;
+  if (window.kind === "seven_day" || window.kind === "secondary") return 3;
+  return 4;
+}
+
+function preferNonExpired(windows: QuotaWindow[], nowMs: number) {
+  const fresh = windows.filter((window) => !isExpiredWindow(window, nowMs));
+  return fresh.length > 0 ? fresh : windows;
+}
+
+function selectCandidatePool(windows: readonly QuotaWindow[], nowMs: number) {
+  const activeFinite = windows.filter((window) => window.active !== false && isFinitePercent(window.usedPercent));
+  if (activeFinite.length > 0) return preferNonExpired(activeFinite, nowMs);
+  const active = windows.filter((window) => window.active !== false);
+  if (active.length > 0) return preferNonExpired(active, nowMs);
+  const finite = windows.filter((window) => isFinitePercent(window.usedPercent));
+  return preferNonExpired(finite.length > 0 ? finite : [...windows], nowMs);
+}
+
+export function selectPrimaryQuotaWindows(windows: readonly QuotaWindow[], nowMs: number, limit = 2) {
+  if (Number.isNaN(limit) || limit <= 0 || windows.length === 0) return [] as QuotaWindow[];
+  return [...selectCandidatePool(windows, nowMs)]
+    .sort((left, right) => {
+      const rankDiff = primaryWindowRank(left) - primaryWindowRank(right);
+      if (rankDiff !== 0) return rankDiff;
+      const leftPercent = isFinitePercent(left.usedPercent) ? left.usedPercent : -1;
+      const rightPercent = isFinitePercent(right.usedPercent) ? right.usedPercent : -1;
+      return rightPercent - leftPercent;
+    })
+    .slice(0, limit);
+}
