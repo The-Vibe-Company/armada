@@ -1,5 +1,17 @@
 # Changelog
 
+## [14.14.0](https://github.com/The-Vibe-Company/armada/compare/v14.13.0...v14.14.0) (2026-12-03)
+
+
+### Features
+
+* **agent-runtime:** add Antigravity quota probe and ACP exhaustion ([#4463](https://github.com/The-Vibe-Company/armada/issues/4463)) ([e8d44ed](https://github.com/The-Vibe-Company/armada/commit/e8d44edd1da87ad5ac88f421bd6fed716f0f59bc))
+* **agent-runtime:** capture Claude rate_limit_event and plan exhaustion ([#4459](https://github.com/The-Vibe-Company/armada/issues/4459)) ([4ec40c4](https://github.com/The-Vibe-Company/armada/commit/4ec40c47dd13c6d8cdf50b2fe052c6beeb95f44d))
+* **cli:** show subscription quota in account ls and document quota tracking ([#4464](https://github.com/The-Vibe-Company/armada/issues/4464)) ([069e842](https://github.com/The-Vibe-Company/armada/commit/069e842d2c3003b4f39583a23483e6e84b9ca926))
+* **core:** add account_quota schema and shared quota model ([#4458](https://github.com/The-Vibe-Company/armada/issues/4458)) ([5bc6ded](https://github.com/The-Vibe-Company/armada/commit/5bc6ded5bc33858745a00d414b631222c4747ecd))
+* **dashboard:** show subscription quota on /harness cards and details drawer ([#4465](https://github.com/The-Vibe-Company/armada/issues/4465)) ([f859491](https://github.com/The-Vibe-Company/armada/commit/f859491328080572e4f896384f4f58b48af6a6ae))
+* **mcp-server:** persist subscription quota snapshots and expose via creds/list ([#4462](https://github.com/The-Vibe-Company/armada/issues/4462)) ([2ae9a2c](https://github.com/The-Vibe-Company/armada/commit/2ae9a2c2c42c822f381fe8be5e48a69ea371db72))
+
 ## [14.13.0](https://github.com/The-Vibe-Company/armada/compare/v14.12.0...v14.13.0) (2026-12-02)
 
 
