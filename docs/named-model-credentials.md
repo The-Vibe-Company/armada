@@ -106,3 +106,52 @@ future admissions in one transaction. The stopped workspace and its
 conversation IDs are preserved. A later send resumes the retained workspace
 using the selected account. Success is the safe DTO
 `{id, credentialId, credentialVersion, harness, status:"bound"}`.
+
+## Subscription quota tracking
+
+`armada-runtime` reports passive, best-effort subscription quota telemetry inside
+running sandboxes without triggering extra inference or credential rotation:
+
+- **Claude**: captures SDK `rate_limit_event` frames (merging `five_hour`,
+  `seven_day`, model-scoped windows, and overage flags) and structured
+  `usage_report` events.
+- **Codex**: captures app-server `account/rateLimits/read` snapshots and sparse
+  `account/rateLimits/updated` notifications (including metered buckets and
+  native credits).
+- **Antigravity (Google OAuth)**: polls `v1internal:retrieveUserQuota` best-effort
+  and emits private `antigravity/quota` per-model utilization buckets.
+
+Raw quota events stay private (filtered from public sandbox logs and redacted
+through strict field allowlists in the runtime journal). When
+`POST /api/runtime/events` ingests these events for an active sandbox,
+`armada-server` normalizes and merges the snapshot into `public.account_quota`,
+keyed by `account_id` and gated monotonically by `(account_version, event_at)`.
+Persisting snapshots in `account_quota` keeps the latest known subscription
+quota available across Modal, Boat, and Docker hosts even after sandboxes are
+deleted or runtime events age past 72-hour retention. Rotating an account's
+secret increments `version`, so stale prior-version snapshots are excluded.
+
+When a subscription window is rejected or exhausted with a future reset time
+(for example, Claude `rate_limit_event` rejections normalized into `usage_limit`
+events with `code: "usage_limit_exceeded"`), the runtime emits `usage_limit`
+and `armada-server` records the reset boundary in `public.account_exhaustion`
+for the pinned `(account_id, account_version)`. Active exhaustion windows are
+surfaced on accounts and considered during launch admission until `resets_at`
+passes or the credential version advances.
+
+Persisted subscription quota and rate-limit state appear in four surfaces:
+
+- **Dashboard `/harness`**: account cards show primary quota windows and
+  rate-limit/exhaustion state; the account detail drawer shows full windows,
+  resets, and credits/extra usage.
+- **CLI `armada account ls`**: text mode prints inline `rate limited` state and
+  a concise summary of up to two primary windows (`quota: ...`); `--json`
+  outputs the raw `creds/list` payload including full `quota` snapshots.
+- **`POST /api/v1/creds/list`**: projects the matching-version `quota` snapshot
+  (`AccountQuotaSnapshot`) alongside `exhaustedUntil` and `rateLimited` on each
+  listed account.
+- **`POST /api/v1/creds/accounts/usage`**: reads persisted `account_quota`
+  directly (applying the 60-second `fresh`/`stale` boundary) with zero provider
+  log scans when `sandboxId` is omitted, falling back to live sandbox event
+  inspection when unpersisted or pinned to a specific `sandboxId`. See
+  [model usage](model-usage.md) for the full read contract.
