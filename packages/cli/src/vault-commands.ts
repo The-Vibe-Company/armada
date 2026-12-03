@@ -15,6 +15,7 @@ import {
   VaultError,
 } from "@armada/core";
 import { antigravityLoginOperations, antigravityLoginPath, controlRouteKey, orgProvider } from "@armada/core/contract";
+import { type AccountQuotaSnapshot, type QuotaWindow, selectPrimaryQuotaWindows } from "@armada/core/model-quota";
 import { ArmadaApiError } from "./api-responses.ts";
 import { acceptedOptions, flag, parseArgs, single, uuid } from "./args.ts";
 import { type AuthIo, resolveOrgReference } from "./auth-commands.ts";
@@ -36,6 +37,8 @@ export interface VaultIo {
 type ListedCredential = CredentialInfo & {
   exhaustedUntil?: string;
   monthlySpend?: { periodStart: string; usd: string; unpricedTurns: number };
+  rateLimited?: boolean;
+  quota?: AccountQuotaSnapshot;
 };
 
 interface AccountVisibilityResponse {
@@ -404,8 +407,9 @@ export async function modelAccountCommand(
         io.auth.out(`${JSON.stringify(listed)}\n`);
         return 0;
       }
-      const out = [section("You", listed.user)];
-      for (const entry of listed.orgs) out.push(section(`Org ${entry.name} (${entry.role})`, entry.credentials));
+      const nowMs = io.auth.now().getTime();
+      const out = [section("You", listed.user, nowMs)];
+      for (const entry of listed.orgs) out.push(section(`Org ${entry.name} (${entry.role})`, entry.credentials, nowMs));
       io.auth.out(`${out.join("\n")}\n`);
       return 0;
     }
@@ -515,13 +519,52 @@ function monthlyApiSpend(row: ListedCredential) {
   return `  API: ${usd} USD this month${note}`;
 }
 
-function section(title: string, rows: ListedCredential[]): string {
+function shortQuotaWindowLabel(window: QuotaWindow) {
+  if (window.id === "five_hour" || window.kind === "five_hour") return "5h";
+  if (window.id === "seven_day" || window.kind === "seven_day") return "7d";
+  if (window.kind === "model_quota") return stripControl(window.model || window.label || window.id).trim();
+  return stripControl(window.label || window.id).trim();
+}
+
+function formatUtcMinute(iso: string | null) {
+  if (!iso) return "";
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return "";
+  return `${new Date(ms).toISOString().slice(0, 16).replace("T", " ")} UTC`;
+}
+
+function formatQuotaPercent(usedPercent: number) {
+  const rounded = Math.round(usedPercent * 10) / 10;
+  return `${rounded === 0 ? 0 : rounded}%`;
+}
+
+export function quotaSummaryLabel(quota: AccountQuotaSnapshot | undefined, nowMs: number) {
+  if (!quota || !Array.isArray(quota.windows) || quota.windows.length === 0) return "";
+  const primary = selectPrimaryQuotaWindows(quota.windows, nowMs, 2).filter(
+    (window): window is QuotaWindow & { usedPercent: number } =>
+      typeof window.usedPercent === "number" && Number.isFinite(window.usedPercent),
+  );
+  if (primary.length === 0) return "";
+  const parts = primary.map((window) => {
+    const label = shortQuotaWindowLabel(window);
+    const percent = formatQuotaPercent(window.usedPercent);
+    const reset = formatUtcMinute(window.resetsAt);
+    const base = label ? `${label} ${percent}` : percent;
+    return reset ? `${base} (resets ${reset})` : base;
+  });
+  return `quota: ${parts.join(" / ")}`;
+}
+
+function section(title: string, rows: ListedCredential[], nowMs: number): string {
   if (rows.length === 0) return `${title}: none`;
   const lines = rows.map((row) => {
     const exhaustion = row.exhaustedUntil
       ? `  exhausted until ${row.exhaustedUntil.slice(0, 16).replace("T", " ")} UTC`
       : "";
-    return `  ${credentialName(row.kind)}${row.id ? `  ${row.id}  ${row.name}  ${row.status}${row.isDefault ? " (default)" : ""}` : ""}${row.id ? `  ${row.runningAgents ?? 0} working / ${row.waitingAgents ?? 0} waiting-for-slot / ${row.maxAgents ?? "unlimited"} max` : ""}${exhaustion}${monthlyApiSpend(row)}${Object.entries(
+    const rateLimited = row.rateLimited === true ? "  rate limited" : "";
+    const quotaSummary = quotaSummaryLabel(row.quota, nowMs);
+    const quota = quotaSummary ? `  ${quotaSummary}` : "";
+    return `  ${credentialName(row.kind)}${row.id ? `  ${row.id}  ${row.name}  ${row.status}${row.isDefault ? " (default)" : ""}` : ""}${row.id ? `  ${row.runningAgents ?? 0} working / ${row.waitingAgents ?? 0} waiting-for-slot / ${row.maxAgents ?? "unlimited"} max` : ""}${exhaustion}${rateLimited}${quota}${monthlyApiSpend(row)}${Object.entries(
       row.modelCounts ?? {},
     )
       .map(
