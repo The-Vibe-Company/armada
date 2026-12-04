@@ -196,6 +196,12 @@ export const launchTemplateOperation = {
         "Opaque caller reference recorded on the sandbox. Refused for Docker templates.",
       ),
       stopWhenWorkMerged: z.boolean().optional(),
+      force: z
+        .boolean()
+        .optional()
+        .describe(
+          "Allow launching a new sandbox even when the selected model account has 10% or less quota remaining.",
+        ),
     }),
   },
   output: templateLaunchResponse,

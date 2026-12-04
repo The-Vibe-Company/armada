@@ -1,6 +1,9 @@
 import { describe, expect, test } from "bun:test";
 import {
   type AccountQuotaPayload,
+  findLowQuotaBlockingWindow,
+  formatLowQuotaLaunchRefusal,
+  LOW_QUOTA_USED_PERCENT_THRESHOLD,
   mergeClaudeRateLimitEvent,
   parseAntigravityQuotaEvent,
   type QuotaWindow,
@@ -264,5 +267,50 @@ describe("selectPrimaryQuotaWindows", () => {
     expect(selectPrimaryQuotaWindows(filtered, NOW).map((w) => w.id)).toEqual(["active-ok"]);
     expect(selectPrimaryQuotaWindows([], NOW)).toEqual([]);
     expect(selectPrimaryQuotaWindows(filtered, NOW, 0)).toEqual([]);
+  });
+});
+
+describe("findLowQuotaBlockingWindow", () => {
+  test("blocks at >= 90%, allows 89.9%, ignores expired/inactive/null windows, and picks worst primary window", () => {
+    const later = "2026-12-05T00:00:00.000Z";
+    const block = (windows: QuotaWindow[] | null) => findLowQuotaBlockingWindow(windows, NOW);
+    expect(LOW_QUOTA_USED_PERCENT_THRESHOLD).toBe(90);
+    expect(block([win("five_hour", "five_hour", 89.9, FUTURE)])).toBeNull();
+    expect(block([win("five_hour", "five_hour", 90, FUTURE)])?.id).toBe("five_hour");
+    expect(block([win("seven_day", "seven_day", 97, FUTURE)])?.id).toBe("seven_day");
+    expect(block([win("five_hour", "five_hour", 98, PAST)])).toBeNull();
+    expect(block([win("five_hour", "five_hour", 98, PAST), win("seven_day", "seven_day", 40, FUTURE)])).toBeNull();
+    expect(block([win("five_hour", "five_hour", 92, FUTURE), win("seven_day", "seven_day", 97, later)])?.id).toBe(
+      "seven_day",
+    );
+    expect(block([win("five_hour", "five_hour", 95, later), win("seven_day", "seven_day", 95, FUTURE)])?.id).toBe(
+      "seven_day",
+    );
+    expect(
+      block([
+        win("five_hour", "five_hour", 99, FUTURE, { active: false }),
+        win("seven_day", "seven_day", null, FUTURE, { active: true }),
+      ]),
+    ).toBeNull();
+    expect(block(null)).toBeNull();
+    expect(block([])).toBeNull();
+  });
+
+  test("formats refusal with account, remaining/used %, label, reset time, and force guidance", () => {
+    const withReset = formatLowQuotaLaunchRefusal("Work Claude", {
+      label: "5h limit",
+      usedPercent: 97,
+      resetsAt: FUTURE,
+    });
+    for (const part of ["Work Claude", "3%", "97%", "5h limit", FUTURE, "--force", "force: true"])
+      expect(withReset).toContain(part);
+    const withoutReset = formatLowQuotaLaunchRefusal("Work Codex", {
+      label: "7d limit",
+      usedPercent: 90,
+      resetsAt: null,
+    });
+    expect(withoutReset).toContain("10%");
+    expect(withoutReset).toContain("90%");
+    expect(withoutReset).not.toContain("resets at");
   });
 });

@@ -45,6 +45,7 @@ export const stopSandboxErrors = ["conflict", "credential_binding_unsafe", "rate
 export const sandboxStatusErrors = ["conflict", "rate_limited"] as const;
 
 const sharedFailureCodes = [
+  "account_low_quota",
   "build_failed",
   "busy",
   "credential_binding_unsupported",

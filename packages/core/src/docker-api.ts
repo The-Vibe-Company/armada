@@ -219,6 +219,7 @@ export type DockerLaunchRequest = {
   connections?: string[];
   skipSkillDefaults?: boolean;
   stopWhenWorkMerged?: boolean;
+  force?: boolean;
   idempotencyKey: string;
 };
 export interface DockerSandboxRecord extends Omit<SandboxRecord, "provider" | "goldenId" | "harness"> {

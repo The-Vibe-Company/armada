@@ -109,6 +109,7 @@ async function launchGolden(
     ...(body.ttlSeconds === undefined ? {} : { ttlSeconds: body.ttlSeconds }),
     ...(body.stopWhenWorkMerged === false ? { stopWhenWorkMerged: false } : {}),
     ...(body.externalRef === undefined ? {} : { externalRef: body.externalRef }),
+    ...(body.force === undefined ? {} : { force: body.force }),
   };
   const payload = controlLaunchReceiptPayload(body, golden.id, runtimeProvider);
   timing.checkpoint("admission");
@@ -238,6 +239,7 @@ function modelChoice(
 }
 
 const pinnedModalRefusals = new Map([
+  ["account_low_quota", "account_low_quota"],
   ["credential_busy", "conflict"],
   ["credential_binding_required", "credential_binding_required"],
   ["credential_refused", "credential_refused"],
@@ -259,9 +261,12 @@ const pinnedModalRefusals = new Map([
 function pinnedModalFailure(receipt: Record<string, unknown>) {
   const recorded = typeof receipt.failureCode === "string" ? pinnedModalRefusals.get(receipt.failureCode) : undefined;
   const code = receipt.state === "failed" ? (recorded ?? "start_failed") : "outcome_unknown";
+  const publicMessage =
+    code === "account_low_quota" && typeof receipt.message === "string" ? receipt.message : undefined;
   return new ToolApiError(
     code,
-    launchFailureHelp(code) ?? "The pinned Modal launch was refused. Check the template and provider settings.",
+    launchFailureHelp(code, undefined, publicMessage) ??
+      "The pinned Modal launch was refused. Check the template and provider settings.",
     typeof receipt.id === "string" ? { sandboxId: receipt.id } : undefined,
   );
 }

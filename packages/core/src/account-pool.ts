@@ -16,6 +16,7 @@ export interface AccountCandidate {
   harnesses: readonly Harness[];
   models?: readonly string[];
   exhaustion?: { version: number; code: string; resetsAt: string | null };
+  lowQuota?: { label: string; usedPercent: number | null; resetsAt: string | null };
   budget?: { capUsd: number; spentUsd: number; pricedModels: ReadonlySet<string>; hasUnpricedUsage: boolean };
   accountFull?: boolean;
   fullModels?: ReadonlySet<string>;
@@ -35,6 +36,7 @@ export type AccountRefusal =
         | "model_full";
     }
   | { code: "account_exhausted"; exhaustionCode: string; resetsAt: string }
+  | { code: "account_low_quota"; label: string; usedPercent: number | null; resetsAt: string | null }
   | { code: "budget_exhausted"; resetsAt: string };
 
 export interface AccountSkip {
@@ -52,6 +54,7 @@ interface AccountPoolFacts {
   candidates: ReadonlyMap<string, AccountCandidate>;
   explicit?: { credentialId: string; credentialVersion?: number };
   canWait?: boolean;
+  force?: boolean;
 }
 
 export const choose: (pool: AccountPool, requestedModel: string | undefined, facts: AccountPoolFacts) => AccountChoice =
@@ -66,7 +69,14 @@ export const choose: (pool: AccountPool, requestedModel: string | undefined, fac
         skips.push({ credentialId, reason: { code: "account_unavailable" } });
         continue;
       }
-      const reason = accountIneligibility(candidate, pool.harness, facts.now, facts.explicit?.credentialVersion, model);
+      const reason = accountIneligibility(
+        candidate,
+        pool.harness,
+        facts.now,
+        facts.explicit?.credentialVersion,
+        model,
+        facts.force,
+      );
       if (!reason) return { kind: "account", credentialId, credentialVersion: candidate.version, model, skips };
       skips.push({ credentialId, reason });
     }
@@ -81,7 +91,8 @@ export const accountIneligibility: (
   now: number,
   version?: number,
   model?: string,
-) => AccountRefusal | undefined = (candidate, harness, now, version, model) => {
+  force?: boolean,
+) => AccountRefusal | undefined = (candidate, harness, now, version, model, force = false) => {
   if (!candidate.harnesses.includes(harness)) return { code: "incompatible_harness" };
   if (candidate.status !== "active") return { code: "account_inactive" };
   if (candidate.expiresAt && Date.parse(candidate.expiresAt) <= now) return { code: "account_expired" };
@@ -92,6 +103,15 @@ export const accountIneligibility: (
   const exhaustion = candidate.exhaustion;
   if (exhaustion?.version === candidate.version && exhaustion.resetsAt && Date.parse(exhaustion.resetsAt) > now) {
     return { code: "account_exhausted", exhaustionCode: exhaustion.code, resetsAt: exhaustion.resetsAt };
+  }
+
+  if (!force && candidate.lowQuota) {
+    return {
+      code: "account_low_quota",
+      label: candidate.lowQuota.label,
+      usedPercent: candidate.lowQuota.usedPercent,
+      resetsAt: candidate.lowQuota.resetsAt,
+    };
   }
 
   const budget = candidate.budget;

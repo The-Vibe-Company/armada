@@ -28,6 +28,10 @@ const common = {
   skipSkillDefaults: z.boolean().optional(),
   stopWhenWorkMerged: z.boolean().optional(),
   externalRef: launchExternalRef,
+  force: z
+    .boolean()
+    .optional()
+    .describe("Allow launching a new sandbox even when the selected model account has 10% or less quota remaining."),
 };
 
 function ttl(provider: SandboxPlacementProviderId) {

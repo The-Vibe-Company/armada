@@ -45,8 +45,8 @@ export function createModelAuthOwnership(
     state,
     broker,
     launchAccountDefault: (userId: string, harness: Harness) => readLaunchAccountDefault(sql, userId, harness),
-    chooseLaunchPoolAccount: (userId: string, harness: Harness, preference: LaunchAccountDefault) =>
-      chooseLaunchPoolAccount(sql, userId, harness, preference, now),
+    chooseLaunchPoolAccount: (userId: string, harness: Harness, preference: LaunchAccountDefault, force = false) =>
+      chooseLaunchPoolAccount(sql, userId, harness, preference, now, force),
     async admitCapacity(accountId: string, sandboxId: string, model?: string) {
       await sql.transaction!((tx) => admitAccountCapacity(tx, accountId, sandboxId, model));
     },
@@ -55,8 +55,9 @@ export function createModelAuthOwnership(
       sandboxId: string,
       model?: string,
       authorization?: LaunchAccountAuthorization,
+      force = false,
     ) {
-      await sql.transaction!((tx) => admitLaunchAccount(tx, binding, sandboxId, model, now, authorization));
+      await sql.transaction!((tx) => admitLaunchAccount(tx, binding, sandboxId, model, now, authorization, force));
     },
     async admitSandboxCapacity(sandboxId: string) {
       await sql.transaction!(async (tx) => {

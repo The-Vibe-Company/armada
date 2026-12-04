@@ -70,6 +70,8 @@ export const LAUNCH_CREDENTIAL_BINDING_GUIDANCE =
 
 /** Closed launch guidance; never relay provider or guest diagnostics. Typed causes precede HTTP fallback. */
 const LAUNCH_FAILURE_HELP: Record<string, string> = {
+  account_low_quota:
+    "The selected model account has 10% or less quota remaining. Wait for the quota window to reset, choose another account, or pass --force (API: force: true) to launch anyway.",
   credential_binding_required: LAUNCH_CREDENTIAL_BINDING_GUIDANCE,
   provider_not_configured:
     "The agent has no subscription or API key. Add a model account or choose another agent, then launch again.",
@@ -95,7 +97,8 @@ export function launchFailureHelp(
 ): string | undefined {
   if (!code) return undefined;
   // Request validation messages are authored by Armada, not provider or guest diagnostics.
-  if (["invalid_request", "unsupported", "no_credentials"].includes(code) && publicMessage) return publicMessage;
+  if (["invalid_request", "unsupported", "no_credentials", "account_low_quota"].includes(code) && publicMessage)
+    return publicMessage;
   if (code === "rate_limited") return providerRateLimitMessage(details);
   if (Object.hasOwn(LAUNCH_FAILURE_HELP, code)) return LAUNCH_FAILURE_HELP[code];
   if (Object.hasOwn(API_FAILURE_HELP, code)) return API_FAILURE_HELP[code as ApiFailureCode];

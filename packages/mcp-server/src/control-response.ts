@@ -17,6 +17,7 @@ export function fail(
 }
 
 export const VAULT_STATUS: Record<VaultErrorCode, number> = {
+  account_low_quota: 409,
   credential_busy: 409,
   credential_binding_required: 409,
   credential_binding_unsafe: 409,
