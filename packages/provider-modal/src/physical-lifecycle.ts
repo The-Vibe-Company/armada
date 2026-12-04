@@ -1,5 +1,5 @@
 import { ProviderError, type ResumeStageObserver, type SandboxInfo } from "@armada/core";
-import { SHARED_ARTIFACT_CACHE_PATH } from "@armada/core/server";
+import { isNonMutatingProviderRefusal, SHARED_ARTIFACT_CACHE_PATH } from "@armada/core/server";
 import { NotFoundError, type Sandbox } from "modal";
 import type { boundModalApp, modalConnection } from "./client.ts";
 import { modalBuilderImageError, modalError, refusal } from "./errors.ts";
@@ -48,18 +48,20 @@ export function createPhysicalLifecycle(deps: {
       armada_generation: String(row.generation),
     };
   }
-  async function namedOwned(row: Machine) {
+  async function lookupNamedOwned(row: Machine, allowAbsent: boolean) {
     assertMachineSource(row);
     await boundNotAbsence();
     let sb: Sandbox;
     try {
       sb = await lookupNamedModalCompute(client, appName, row.physicalName, scope.binding.environment);
     } catch (error) {
-      if (modalError(error).code === "not_found")
+      if (modalError(error).code === "not_found") {
+        if (allowAbsent) return null;
         throw refusal(
           "unavailable",
           "Named create outcome is still unknown; reservation preserved. Retry reconciliation, never create a replacement.",
         );
+      }
       throw refusal(
         "unavailable",
         "Named create reconciliation unavailable; reservation preserved. Retry delete after Modal recovers.",
@@ -76,6 +78,14 @@ export function createPhysicalLifecycle(deps: {
     }
     verifyModalComputeOwnership(tags, ownershipTags(row));
     return sb;
+  }
+  async function namedOwned(row: Machine) {
+    const sb = await lookupNamedOwned(row, false);
+    if (!sb) throw refusal("unavailable", "Named create outcome is still unknown; reservation preserved.");
+    return sb;
+  }
+  async function namedOwnedOrAbsent(row: Machine, allowAbsent: boolean) {
+    return lookupNamedOwned(row, allowAbsent);
   }
   async function bootStage<T>(stage: "binding" | "baseline" | "fresh" | "active_publication", work: () => Promise<T>) {
     try {
@@ -133,22 +143,31 @@ export function createPhysicalLifecycle(deps: {
       row.grantExpiresAt = Date.now() + row.ttlSeconds * 1000;
       await save(row);
       await beforeAllocate?.();
-      sb = await measure("modal_sandbox_create", () =>
-        allocateModalCompute(client.sandboxes.create.bind(client.sandboxes), app, image, {
-          ...(row.runtimePolicy === "explicit-vm-v1" ? { runtime: "vm" as const } : {}),
-          size: row.size ?? null,
-          name: row.physicalName,
-          tags: {
-            ...ownershipTags(row),
-            ...(!row.golden && deploymentId ? { [DEPLOYMENT_TAG]: deploymentId } : {}),
-          },
-          computeTtlSeconds: row.ttlSeconds,
-          ...(artifactVolume
-            ? { volumes: { [SHARED_ARTIFACT_CACHE_PATH]: artifactVolume.withMountOptions({ readOnly: true }) } }
-            : {}),
-          unencryptedPorts: [SSH_PORT],
-        }),
-      );
+      try {
+        sb = await measure("modal_sandbox_create", () =>
+          allocateModalCompute(client.sandboxes.create.bind(client.sandboxes), app, image, {
+            ...(row.runtimePolicy === "explicit-vm-v1" ? { runtime: "vm" as const } : {}),
+            size: row.size ?? null,
+            name: row.physicalName,
+            tags: {
+              ...ownershipTags(row),
+              ...(!row.golden && deploymentId ? { [DEPLOYMENT_TAG]: deploymentId } : {}),
+            },
+            computeTtlSeconds: row.ttlSeconds,
+            ...(artifactVolume
+              ? { volumes: { [SHARED_ARTIFACT_CACHE_PATH]: artifactVolume.withMountOptions({ readOnly: true }) } }
+              : {}),
+            unencryptedPorts: [SSH_PORT],
+          }),
+        );
+      } catch (error) {
+        if (row.commonRuntime && !row.golden && isNonMutatingProviderRefusal(modalError(error))) {
+          row.phase = "reserved";
+          delete row.grantExpiresAt;
+          await save(row);
+        }
+        throw error;
+      }
     } else {
       sb = await physical(row);
     }
@@ -195,5 +214,5 @@ export function createPhysicalLifecycle(deps: {
     await bootStage("active_publication", () => save(row));
     return sandboxInfo(row);
   }
-  return { physical, namedOwned, boundNotAbsence, create };
+  return { physical, namedOwned, namedOwnedOrAbsent, boundNotAbsence, create };
 }

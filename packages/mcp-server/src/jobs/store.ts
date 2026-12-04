@@ -277,10 +277,13 @@ export async function adoptObservedModalAllocation(tx: Sql, job: Job, machineId:
   return rows.length > 0;
 }
 
-export async function clearRefusedBoatCreate(tx: Sql, job: Job) {
+export async function clearUnboundCreatingModalMachine(tx: Sql, job: Job) {
   const { rows } = await tx.query(
     `update public.jobs set outcome=outcome-'modal_machine'
-     where id=$1 and lease_epoch=$2 and outcome #>> '{modal_machine,entry,phase}'='creating'
+     where id=$1 and lease_epoch=$2 and lease_until>clock_timestamp()
+       and outcome #>> '{modal_machine,entry,operation}'='create'
+       and outcome #>> '{modal_machine,entry,phase}'='creating'
+       and outcome #>> '{modal_machine,entry,machineId}' is null
      returning id`,
     [job.id, job.lease_epoch],
   );

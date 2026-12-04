@@ -35,6 +35,7 @@ export type ModalRuntimeStop = (binding: {
   checkpoint: { epoch: string; watermark: number } | null;
   write(work: (tx: Sql) => Promise<void>): Promise<void>;
   reconcileOnly?: boolean;
+  creatingAbsenceEligible?: boolean;
   signal?: AbortSignal;
   deadlineAt?: number | undefined;
 }) => Promise<{
@@ -48,7 +49,7 @@ interface RuntimeLifecycleDependencies {
   distribution: Pick<RunnerDistribution, "prepareSnapshot">;
   assertMachineSource(row: Machine): void;
   physical(row: Machine, signal?: AbortSignal): Promise<Sandbox>;
-  namedOwned(row: Machine): Promise<Sandbox>;
+  namedOwned(row: Machine, allowAbsent: boolean): Promise<Sandbox | null>;
   resourceReceipt(row: Machine): Promise<ModalResourceReceipt>;
   create(
     row: Machine,
@@ -107,6 +108,7 @@ export function createRuntimeLifecycle({
       checkpoint,
       write,
       reconcileOnly,
+      creatingAbsenceEligible,
       deadlineAt,
       signal: leaseSignal,
     }: Parameters<ModalRuntimeStop>[0]) {
@@ -132,9 +134,20 @@ export function createRuntimeLifecycle({
           pinned.info.providerState = "stopped";
           pinned.info.stoppedAt = new Date();
         } else if (pinned.phase === "creating") {
-          const observed = await withModalStopSignal(leaseSignal, undefined, () => namedOwned(pinned));
-          pinned.physicalId = observed.sandboxId;
-          pinned.phase = "booting";
+          const observed = await withModalStopSignal(leaseSignal, undefined, () =>
+            namedOwned(pinned, Boolean(creatingAbsenceEligible)),
+          );
+          if (observed) {
+            pinned.physicalId = observed.sandboxId;
+            pinned.phase = "booting";
+          } else {
+            pinned.generation = source.generation;
+            pinned.physicalId = source.physicalId;
+            pinned.phase = "stopped";
+            pinned.info.state = "stopped";
+            pinned.info.providerState = "stopped";
+            pinned.info.stoppedAt = new Date();
+          }
         }
         leaseSignal?.throwIfAborted();
         if (pinned.physicalId) await write((tx) => store.saveResume(tx, pinned, source.generation, image));

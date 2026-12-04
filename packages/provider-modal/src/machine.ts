@@ -46,6 +46,7 @@ export interface ModalMachineOptions {
   journal: ModalMachineJournal;
   resolveRuntimeTicket(request: Bootstrap): Promise<RuntimeTicket | null>;
   prepareCheckpoint?(request: Stop, sandbox: Sandbox): Promise<void>;
+  creatingAbsenceEligible?: boolean;
 }
 
 function digest(value: unknown) {
@@ -459,7 +460,18 @@ export function createModalMachine(options: ModalMachineOptions) {
         const sb = entry?.machineId
           ? await exact(identity(request, entry.machineId), request.signal)
           : await named(request);
-        if (!sb) return { kind: entry || request.machineId ? "unknown" : "absent" };
+        if (!sb) {
+          if (
+            options.creatingAbsenceEligible &&
+            !request.machineId &&
+            entry?.operation === "create" &&
+            entry.phase === "creating" &&
+            !entry.machineId
+          ) {
+            return { kind: "absent" };
+          }
+          return { kind: entry || request.machineId ? "unknown" : "absent" };
+        }
         if (request.machineId && request.machineId !== sb.sandboxId) return { kind: "unknown" };
         const machine = identity(request, entry?.machineId ?? sb.sandboxId);
         const observation = await observeModalCompute(machine, sb, request.signal);

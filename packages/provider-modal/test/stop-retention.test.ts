@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import type { ModalClient } from "modal";
+import { type ModalClient, NotFoundError } from "modal";
 import {
   createModalProvider,
   type Machine,
@@ -49,6 +49,9 @@ function fixture(stage: "scrub" | "snapshot" | "missing image", { productionDeta
     saveStop: async (_tx: unknown, row: Machine) => {
       stored = structuredClone(row);
     },
+    saveResume: async (_tx: unknown, row: Machine) => {
+      stored = structuredClone(row);
+    },
     saveImage: async (image: SavedImage) => {
       images = [...images.filter((x) => x.info.name !== image.info.name), structuredClone(image)];
     },
@@ -95,6 +98,8 @@ function fixture(stage: "scrub" | "snapshot" | "missing image", { productionDeta
   };
   let appLookups = 0,
     missingAppAt = 0;
+  let createError: Error | null = null;
+  let namedError: Error = Object.assign(Error("sandbox missing"), { name: "NotFoundError" });
   const client = {
     apps: {
       fromName: async () => {
@@ -102,8 +107,23 @@ function fixture(stage: "scrub" | "snapshot" | "missing image", { productionDeta
         return { appId: "app" };
       },
     },
-    sandboxes: { fromId: async () => sandbox },
+    sandboxes: {
+      fromId: async () => sandbox,
+      fromName: async () => {
+        throw namedError;
+      },
+      create: async () => {
+        if (createError) throw createError;
+        return sandbox;
+      },
+    },
+    volumes: {
+      fromName: async () => {
+        throw new NotFoundError("Volume missing");
+      },
+    },
     images: {
+      fromId: async (imageId: string) => ({ imageId }),
       delete: async (id: string) => {
         const held = heldImages.get(id);
         if (held) {
@@ -157,6 +177,12 @@ function fixture(stage: "scrub" | "snapshot" | "missing image", { productionDeta
     images: () => images,
     missAppOnLookup: (lookup: number) => {
       missingAppAt = appLookups + lookup;
+    },
+    failCreateWith: (error: Error | null) => {
+      createError = error;
+    },
+    failNamedWith: (error: Error) => {
+      namedError = error;
     },
     rejectNextImageDelete: () => {
       rejectImageDelete = true;
@@ -329,4 +355,72 @@ test("server shutdown settles a detached retired-image collection before SQL clo
   await settling;
   expect(f.deletedImages).toContain("retired-elsewhere");
   expect(f.images().filter((x) => x.deleted)).toEqual([]);
+});
+
+test("Modal resume rolls back creating on non-mutating refusal and settles unbound creating after grace with verified App", async () => {
+  const f = fixture("snapshot");
+  f.state().golden = false;
+  f.state().commonRuntime = true;
+  f.state().phase = "stopped";
+  f.state().runtimeCheckpoint = { epoch: "1", watermark: 1, generation: 1, physicalId: "physical" };
+  f.failCreateWith(Object.assign(new Error("invalid resume image"), { name: "InvalidError" }));
+
+  const resumeMachine = await f.provider.runtimeResumeMachine({
+    recordId: "logical",
+    sandboxId: "logical",
+    generation: 2,
+    checkpoint: { epoch: "1", watermark: 1 },
+    write: (work) => work({} as never),
+    authorize: async () => {},
+    ticket: async () => null,
+  });
+  await expect(
+    resumeMachine.resume({
+      sandboxId: "logical",
+      generation: 2,
+      size: null,
+      computeTtlSeconds: 600,
+      predecessor: resumeMachine.predecessor,
+    }),
+  ).rejects.toThrow("invalid resume image");
+  expect(f.state()).toMatchObject({ phase: "reserved", generation: 2, runtimeResumeGeneration: 2 });
+
+  f.state().phase = "creating";
+  const stopArgs = {
+    recordId: "logical",
+    sandboxId: "logical",
+    generation: 3,
+    resumeGeneration: 2,
+    checkpoint: { epoch: "1", watermark: 1 },
+    write: (work: (tx: never) => Promise<void>) => work({} as never),
+    reconcileOnly: true,
+  };
+
+  await expect(f.provider.runtimeStopMachine({ ...stopArgs, creatingAbsenceEligible: false })).rejects.toMatchObject({
+    code: "unavailable",
+  });
+
+  f.missAppOnLookup(1);
+  await expect(f.provider.runtimeStopMachine({ ...stopArgs, creatingAbsenceEligible: true })).rejects.toMatchObject({
+    code: "unavailable",
+  });
+
+  f.failNamedWith(Object.assign(new Error("transient timeout"), { name: "TimeoutError" }));
+  await expect(f.provider.runtimeStopMachine({ ...stopArgs, creatingAbsenceEligible: true })).rejects.toMatchObject({
+    code: "unavailable",
+  });
+
+  f.failNamedWith(Object.assign(new Error("sandbox missing"), { name: "NotFoundError" }));
+  const settled = await f.provider.runtimeStopMachine({ ...stopArgs, creatingAbsenceEligible: true });
+  expect(settled.stopped).toBe(true);
+  expect(settled.physical).toEqual({ machineId: "physical", generation: 1 });
+  expect(f.state()).toMatchObject({ phase: "stopped", physicalId: "physical", generation: 1 });
+  expect(
+    await settled.machine.stop({
+      machineId: settled.physical.machineId,
+      generation: 3,
+      sandboxId: "logical",
+      retain: true,
+    }),
+  ).toEqual({ sandboxId: "logical", generation: 3, kind: "image", ref: "prior-recovery" });
 });

@@ -10,6 +10,7 @@ import { holdModalStop, recordDockerCleanupReceipt, settleModalStop, transitionS
 import { enqueueStopOutput, type StagedOutput, stageStopOutputs } from "../sandbox-outputs.ts";
 import { preserveBeforeStop } from "../work-preservation.ts";
 import { createBoatStop } from "./boat-stop.ts";
+import { CREATE_ABSENCE_GRACE_MS } from "./modal-launch.ts";
 import type { Job, JobContext, JobKind, JobResult } from "./runner.ts";
 import { createJobsStore, mergeStopOutcome, withJobLease } from "./store.ts";
 export interface DockerStopIntent {
@@ -56,20 +57,22 @@ export function createStopJob(
       status: "failed" | "stopping" | "stopped";
       confirmed_exit: boolean;
       resume_generation: string | null;
+      resume_deadline_at: Date | null;
+      expires_at: Date;
       retention_required: boolean;
       checkpoint: { epoch: string; watermark: number } | null;
       deadline_at: Date;
     }>(
-      `select s.org_id,s.provider_sandbox_id,s.status,s.stopped_at is not null as confirmed_exit,
+      `select s.org_id,s.provider_sandbox_id,s.status,s.stopped_at is not null as confirmed_exit,s.expires_at,
        exists(select 1 from public.members m where m.org_id=s.org_id and m.user_id=s.owner_id) as owner_is_member,
        (coalesce(s.status_reason in ('idle_paused','work_merged'),false) or exists(
          select 1 from public.sandbox_transitions t where t.sandbox_id=s.id and t.generation=$2
            and t.code='runtime_retained_stop'
        )) as retention_required,
-       p.checkpoint,j.deadline_at,resume.generation::text as resume_generation
+       p.checkpoint,j.deadline_at,resume.generation::text as resume_generation,resume.deadline_at as resume_deadline_at
        from public.sandboxes s join public.jobs j on j.id=$3
        left join lateral (
-         select r.generation,r.state,coalesce(r.outcome#>'{evidence,checkpoint}',r.outcome->'checkpoint') as checkpoint
+         select r.generation,r.state,r.deadline_at,coalesce(r.outcome#>'{evidence,checkpoint}',r.outcome->'checkpoint') as checkpoint
          from public.jobs r where r.sandbox_id=s.id and r.org_id=s.org_id
            and r.kind='resume' and r.generation in (s.lifecycle_generation,s.lifecycle_generation-1)
          order by r.generation desc limit 1
@@ -127,6 +130,11 @@ export function createStopJob(
     let retentionLost = false;
     try {
       const provider = (await resolveModal(sandboxId)) as ModalProvider;
+      const creatingAbsenceEligible =
+        target.resume_deadline_at !== null &&
+        now() >=
+          Math.min(new Date(target.resume_deadline_at).getTime(), new Date(target.expires_at).getTime()) +
+            CREATE_ABSENCE_GRACE_MS;
       const { machine, physical, stopped } = await provider.runtimeStopMachine({
         recordId: target.provider_sandbox_id,
         sandboxId,
@@ -137,6 +145,7 @@ export function createStopJob(
         write,
         signal,
         reconcileOnly,
+        creatingAbsenceEligible,
         deadlineAt: reconcileOnly ? undefined : deadline,
       });
       if (!reconcileOnly && !prior?.modal_physical)

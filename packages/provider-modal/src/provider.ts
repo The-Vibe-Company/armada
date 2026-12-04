@@ -151,7 +151,7 @@ export function createModalProvider(options: ModalProviderOptions) {
     assertMachineSource,
     sandboxInfo,
   });
-  const { physical, namedOwned, create } = physicalLifecycle;
+  const { physical, namedOwned, namedOwnedOrAbsent, create } = physicalLifecycle;
   const { stop, delete: deleteSandbox } = createStopDeleteLifecycle({
     client,
     store,
@@ -326,7 +326,7 @@ export function createModalProvider(options: ModalProviderOptions) {
       distribution,
       assertMachineSource,
       physical,
-      namedOwned,
+      namedOwned: namedOwnedOrAbsent,
       resourceReceipt,
       create,
     }),
