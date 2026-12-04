@@ -687,7 +687,7 @@ export function AccountRow({
                 </Button>
               )}
             </div>
-            {canManage && !account.borrowed && account.scope === "user" && (
+            {canManage && !account.borrowed && account.scope === "user" && showQuotaPanel && (
               <TeamQuotaVisibilityToggle account={account} orgId={orgId} />
             )}
           </div>
