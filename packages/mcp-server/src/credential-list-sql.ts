@@ -185,7 +185,7 @@ export function createSqlCredentialList(sql: Sql, store: VaultStore) {
               waitingAgents: Number(row.waiting_agents ?? 0),
               isDefault: row.is_default,
               ...(canMakePrivate === undefined ? {} : { canMakePrivate }),
-              ...(rowScope === "user" && typeof row.share_quota_with_org === "boolean"
+              ...(rowScope === "user" && MODEL_KIND_SET.has(row.kind) && typeof row.share_quota_with_org === "boolean"
                 ? { shareQuotaWithOrg: row.share_quota_with_org }
                 : {}),
               status: row.status,

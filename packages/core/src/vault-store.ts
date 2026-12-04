@@ -488,7 +488,7 @@ export function createSqlVaultStore(
           waitingAgents: Number(row.waiting_agents ?? 0),
           isDefault: row.is_default,
           ...(canMakePrivate === undefined ? {} : { canMakePrivate }),
-          ...(scope === "user" ? { shareQuotaWithOrg: row.share_quota_with_org } : {}),
+          ...(scope === "user" && MODEL_KIND_SET.has(kind) ? { shareQuotaWithOrg: row.share_quota_with_org } : {}),
           status: row.status,
           expiresAt: row.expires_at ? instant(row.expires_at) : null,
           updatedAt: instant(row.updated_at),
