@@ -1,5 +1,26 @@
 # Changelog
 
+## [14.15.0](https://github.com/The-Vibe-Company/armada/compare/v14.14.3...v14.15.0) (2026-12-04)
+
+
+### Features
+
+* **cli,dashboard:** expose --force and UI override for low-quota launch guard ([#4478](https://github.com/The-Vibe-Company/armada/issues/4478)) ([e35156d](https://github.com/The-Vibe-Company/armada/commit/e35156d2d09f4b49fea9c7e59d35c0b198f5d711))
+* **cli,dashboard:** support Z.ai Coding Plan accounts and quota display ([#4481](https://github.com/The-Vibe-Company/armada/issues/4481)) ([53aa8e7](https://github.com/The-Vibe-Company/armada/commit/53aa8e76233820898c64519e775b1159efe7f4bd))
+* **core:** add team subscription visibility and credit borrow schema ([#4479](https://github.com/The-Vibe-Company/armada/issues/4479)) ([dc0856f](https://github.com/The-Vibe-Company/armada/commit/dc0856fe354d5c9d087d48202d1db7ae5a0cc659))
+* **core:** add Z.ai Coding Plan credential kind and quota schema ([#4477](https://github.com/The-Vibe-Company/armada/issues/4477)) ([9e0e9b0](https://github.com/The-Vibe-Company/armada/commit/9e0e9b029d8a748f70e097e38a905c91020eac3e))
+* **launch:** guard new launches below 10% quota with force override ([#4476](https://github.com/The-Vibe-Company/armada/issues/4476)) ([7040393](https://github.com/The-Vibe-Company/armada/commit/7040393b12814892093f057c551a655a9a675280))
+* **mcp-server:** add team subscription visibility, credit borrow API and Resend mail ([#4483](https://github.com/The-Vibe-Company/armada/issues/4483)) ([e8e54ad](https://github.com/The-Vibe-Company/armada/commit/e8e54ad50f8cb8e740365cddcccc2d1d508af777))
+* **mcp-server:** enforce borrowed credit admission and proportional quota metering ([#4484](https://github.com/The-Vibe-Company/armada/issues/4484)) ([b87adf7](https://github.com/The-Vibe-Company/armada/commit/b87adf7ce1a5ff14de4b1d3318548a27202676fb))
+* **mcp-server:** poll Z.ai Coding Plan 5h/7d quota and wire launch admission ([#4480](https://github.com/The-Vibe-Company/armada/issues/4480)) ([decab50](https://github.com/The-Vibe-Company/armada/commit/decab50ce101ca705165d23a2e85472e7412034a))
+
+
+### Bug Fixes
+
+* **accounts:** allow visibility change when other sandboxes are idle or stopped ([#4474](https://github.com/The-Vibe-Company/armada/issues/4474)) ([ec53260](https://github.com/The-Vibe-Company/armada/commit/ec532603d245f02cb8e627e516ac3b1033b88e79))
+* **db:** allow member role change and removal when member owns Docker sandboxes ([#4482](https://github.com/The-Vibe-Company/armada/issues/4482)) ([e288957](https://github.com/The-Vibe-Company/armada/commit/e288957d6aecc495b70c0e0cac39393795ed2562))
+* **runtime:** observe Anthropic unified 5h/7d rate-limit headers for Claude OAuth quota ([#4485](https://github.com/The-Vibe-Company/armada/issues/4485)) ([cacd835](https://github.com/The-Vibe-Company/armada/commit/cacd8351239957c334bf59a5cfe9e7f7eb15e5b7))
+
 ## [14.14.3](https://github.com/The-Vibe-Company/armada/compare/v14.14.2...v14.14.3) (2026-12-04)
 
 
