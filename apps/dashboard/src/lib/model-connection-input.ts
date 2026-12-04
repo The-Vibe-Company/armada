@@ -23,20 +23,34 @@ function formModelPrices(data: FormData) {
   return parseModelPriceOverrides({ [model ?? ""]: { input, output, ...(cacheRead ? { cacheRead } : {}) } });
 }
 
-export function morphAccountValue(data: FormData, { replacing = false } = {}) {
+function planAccountValue(
+  kind: "morph" | "zai",
+  field: "morphModels" | "zaiModels",
+  label: string,
+  data: FormData,
+  replacing: boolean,
+) {
   const apiKey = data.get("value");
-  const rawModels = data.get("morphModels");
+  const rawModels = data.get(field);
   if (typeof apiKey !== "string" || !apiKey.trim() || apiKey.trimStart().startsWith("{"))
-    return { ok: false, error: "Paste the Morph API key." } as const;
+    return { ok: false, error: `Paste the ${label} API key.` } as const;
   try {
-    if (rawModels === null && replacing) return { ok: true, value: parseCredentialValue("morph", apiKey) } as const;
-    if (typeof rawModels !== "string") return { ok: false, error: "Enter the Morph model IDs." } as const;
+    if (rawModels === null && replacing) return { ok: true, value: parseCredentialValue(kind, apiKey) } as const;
+    if (typeof rawModels !== "string") return { ok: false, error: `Enter the ${label} model IDs.` } as const;
     const models = connectionModelList([], rawModels);
-    return { ok: true, value: parseCredentialValue("morph", JSON.stringify({ apiKey, models })) } as const;
+    return { ok: true, value: parseCredentialValue(kind, JSON.stringify({ apiKey, models })) } as const;
   } catch (error) {
     if (error instanceof VaultError) return { ok: false, error: error.message } as const;
     throw error;
   }
+}
+
+export function morphAccountValue(data: FormData, { replacing = false } = {}) {
+  return planAccountValue("morph", "morphModels", "Morph", data, replacing);
+}
+
+export function zaiAccountValue(data: FormData, { replacing = false } = {}) {
+  return planAccountValue("zai", "zaiModels", "Z.ai Coding Plan", data, replacing);
 }
 
 /** Compose only on the server: never copy a key into hidden fields or client state. */

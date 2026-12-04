@@ -1,7 +1,10 @@
 import { describe, expect, test } from "bun:test";
+import { MODEL_CATALOG } from "@armada/core";
 import producer from "../../test/fixtures/model-usage-v3.json";
 import { createAccountControl } from "./account-control.ts";
 import { ControlError } from "./control.ts";
+import { readAccountUsage } from "./data/model-accounts.ts";
+import { initialLaunchSelection, launchPickerGroups } from "./launch-picker.ts";
 import {
   ACCOUNT_KINDS,
   type AccountUsage,
@@ -18,6 +21,7 @@ import {
   launchAccounts,
   launchDefault,
   type ModelAccount,
+  missingPlanModels,
   modelAccountFailure,
   monthlyApiSpendLabel,
   orderAccounts,
@@ -28,6 +32,8 @@ import {
   usageView,
   visibilityChangeFailure,
 } from "./model-accounts.ts";
+import { zaiAccountValue } from "./model-connection-input.ts";
+import { modelsPageModel } from "./models-page.ts";
 
 const NOW = Date.parse("2026-11-09T12:00:00.000Z");
 const uuid = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
@@ -479,10 +485,12 @@ describe("the Harness list (#805)", () => {
 
 test("every subscription pasted by hand names the exact local command to run", () => {
   const subscriptions = ACCOUNT_KINDS.filter((kind) => KIND_INFO[kind].billing === "subscription");
-  expect(subscriptions.map((kind) => PASTE_SIGN_IN[kind]?.command)).toEqual([
+  const cliSubscriptions = subscriptions.filter((kind) => kind !== "zai");
+  expect(cliSubscriptions.map((kind) => PASTE_SIGN_IN[kind]?.command)).toEqual([
     "claude setup-token",
     "codex login && cat ~/.codex/auth.json",
   ]);
+  expect(PASTE_SIGN_IN.zai).toBeUndefined();
   expect(ACCOUNT_KINDS.filter((kind) => PASTE_SIGN_IN[kind] && !subscriptions.includes(kind))).toEqual([]);
 });
 
@@ -841,5 +849,119 @@ describe("persisted quota on creds/list and /harness card helpers", () => {
       }),
     )!;
     expect(accountLowQuotaWindow(expired, NOW)).toBeNull();
+  });
+
+  test("Z.ai Coding Plan accounts expose subscription quota, plan models, form parsing, and usage fallback", async () => {
+    expect(KIND_INFO.zai).toMatchObject({
+      label: "Z.ai Coding Plan",
+      billing: "subscription",
+      valueLabel: "Coding Plan API key",
+      harnessLabel: "Claude Code and OpenCode",
+    });
+    expect(KIND_INFO.zai.hint).toContain("API Keys");
+    expect(KIND_INFO.zai.hint).toContain("Coding Plan");
+
+    const bareZai = account(20, { kind: "zai", name: "Z.ai Work" });
+    expect(accountHasSubscriptionQuota(bareZai, null)).toBe(true);
+    expect(accountHasSubscriptionQuota({ ...bareZai, status: "revoked" }, null)).toBe(false);
+    expect(monthlyApiSpendLabel(bareZai)).toBeNull();
+    expect(missingPlanModels(bareZai)).toContain("Z.ai Coding Plan models");
+    expect(modelsPageModel(bareZai, "claude")).toBe("Model list unavailable");
+    expect(
+      checkAccountChoice(
+        { state: "ready", orgId: "org", orgName: "Acme", accounts: [bareZai] },
+        "claude",
+        bareZai.id,
+        NOW,
+      ),
+    ).toEqual({ ok: false, error: "Z.ai Coding Plan models could not be loaded. Reload and try again." });
+
+    const configuredZai = {
+      ...bareZai,
+      models: ["glm-5", "glm-4.7"].map((model) => ({ model, input: null, output: null })),
+    };
+    expect(missingPlanModels(configuredZai)).toBeNull();
+    expect(modelsPageModel(configuredZai, "opencode")).toBe("glm-5");
+    expect(accountsFor([configuredZai], "claude")).toEqual([configuredZai]);
+    expect(accountsFor([configuredZai], "opencode")).toEqual([configuredZai]);
+    expect(accountsFor([configuredZai], "codex")).toEqual([]);
+    const [group] = launchPickerGroups([configuredZai], MODEL_CATALOG, "opencode", NOW);
+    expect(group?.reason).toBeNull();
+    expect(group?.options.map((item) => [item.id, item.harness])).toEqual([
+      ["glm-5", "opencode"],
+      ["glm-4.7", "opencode"],
+    ]);
+    expect(
+      initialLaunchSelection(
+        { state: "ready", accounts: [bareZai], now: NOW, orgName: "Acme" },
+        MODEL_CATALOG,
+        "claude",
+      ),
+    ).toEqual({ credentialId: bareZai.id, model: "" });
+    expect(
+      initialLaunchSelection(
+        { state: "ready", accounts: [configuredZai], now: NOW, orgName: "Acme" },
+        MODEL_CATALOG,
+        "claude",
+      ),
+    ).toEqual({ credentialId: configuredZai.id, model: "glm-5" });
+
+    const form = new FormData();
+    form.set("value", "fixture_zai_key");
+    form.set("zaiModels", "glm-5\nglm-4.7\nglm-5");
+    expect(zaiAccountValue(form)).toEqual({
+      ok: true,
+      value: JSON.stringify({ apiKey: "fixture_zai_key", models: ["glm-5", "glm-4.7"] }),
+    });
+    const replaceOnly = new FormData();
+    replaceOnly.set("value", "fixture_zai_key");
+    expect(zaiAccountValue(replaceOnly, { replacing: true })).toEqual({ ok: true, value: "fixture_zai_key" });
+    expect(zaiAccountValue(replaceOnly).ok).toBe(false);
+
+    const zaiWithQuota = parseAccount(
+      baseRow(21, {
+        kind: "zai",
+        version: 1,
+        quota: {
+          source: "zai_quota",
+          observedAt: obs,
+          windows: [
+            win("five_hour", "5h limit", "five_hour", 92, {
+              windowDurationMins: 300,
+              resetsAt: "2026-11-09T15:00:00.000Z",
+            }),
+            win("seven_day", "7d limit", "seven_day", 30, {
+              windowDurationMins: 10080,
+              resetsAt: "2026-11-14T00:00:00.000Z",
+            }),
+          ],
+        },
+      }),
+    )!;
+    expect(accountCardQuota(zaiWithQuota, null, NOW)?.windows.map((w) => [w.id, w.usedPercent, w.tone])).toEqual([
+      ["five_hour", 92, "danger"],
+      ["seven_day", 30, "normal"],
+    ]);
+    expect(accountLowQuotaWindow(zaiWithQuota, NOW)?.id).toBe("five_hour");
+
+    const requested: string[] = [];
+    const usage = await readAccountUsage([bareZai, zaiWithQuota], async () => ({
+      usage: async (id: string) => {
+        requested.push(id);
+        return {
+          accountId: id,
+          version: 1,
+          status: "fresh",
+          observedAt: obs,
+          windows: [],
+          extraUsage: null,
+          credits: [],
+          hiddenWindows: 0,
+          hiddenCredits: 0,
+        };
+      },
+    }));
+    expect(requested).toEqual([bareZai.id]);
+    expect(usage[zaiWithQuota.id]).toEqual(zaiWithQuota.quota!);
   });
 });

@@ -393,6 +393,7 @@ exports[`armada account add help preserves its output 1`] = `
 "Usage: armada account add <kind> [--name NAME | --id UUID --expected-version N] [--org NAME] [--file PATH]
 Read credentials from stdin, hidden input or a private file. Omit --org for personal scope.
 For a Gemini API key, use armada account add antigravity --name NAME [--file PATH].
+For a Z.ai Coding Plan key, use armada account add zai --name NAME [--file PATH].
 OpenAI custom endpoints also accept --api-version where supported.
 Official Azure addresses make a tiny billable request per deployment before storing the account.
 Custom OpenAI and OpenCode endpoints require --base-url and exact --models IDs.

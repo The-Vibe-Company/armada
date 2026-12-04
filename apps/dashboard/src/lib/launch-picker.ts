@@ -1,6 +1,6 @@
 import { HARNESSES, type Harness, harnessesForCredential } from "@armada/core";
 import type { ModelCatalog } from "@/components/model-fields";
-import { accountProblem, type LaunchAccounts, type ModelAccount, missingMorphModels } from "@/lib/model-accounts";
+import { accountProblem, type LaunchAccounts, type ModelAccount, missingPlanModels } from "@/lib/model-accounts";
 import { modelsPageDefault } from "@/lib/models-page";
 
 export function launchHarnessBlocker(
@@ -40,14 +40,14 @@ export function launchPickerGroups(
           ? `${account.name} is ${problem}. Repair this account first.`
           : account.maxAgents != null && (account.runningAgents ?? 0) >= account.maxAgents
             ? `${account.runningAgents} of ${account.maxAgents} agents running. Stop one, or raise the limit, to launch here.`
-            : missingMorphModels(account);
+            : missingPlanModels(account);
     const agents = harnessesForCredential(account.kind);
     // Shared accounts offer the current agent once, not three identical sets of model ids.
     const harness = agents.includes(current) ? current : (agents[0] ?? current);
     const entry = catalog[harness];
     const options = account.models?.length
       ? account.models.map((row) => ({ id: row.model, label: row.model, harness, isDefault: false }))
-      : account.kind === "morph"
+      : account.kind === "morph" || account.kind === "zai"
         ? []
         : entry.models.map((row) => ({ ...row, harness, isDefault: row.id === entry.defaultModel }));
     return { account, reason, options };
@@ -65,7 +65,7 @@ export function initialLaunchSelection(accounts: LaunchAccounts, catalog: ModelC
   return {
     credentialId: account?.id ?? "",
     model:
-      account && missingMorphModels(account)
+      account && missingPlanModels(account)
         ? ""
         : (savedModel ?? account?.models?.[0]?.model ?? catalog[harness].defaultModel),
   };

@@ -78,9 +78,9 @@ const KIND_PRESENTATION: Record<AccountKind, Omit<KindInfo, "harness" | "harness
   },
   zai: {
     label: "Z.ai Coding Plan",
-    billing: "api",
-    valueLabel: "API key",
-    hint: "From z.ai. Powers Claude Code and OpenCode with GLM coding models.",
+    billing: "subscription",
+    valueLabel: "Coding Plan API key",
+    hint: "From z.ai (API Keys → Coding Plan). Powers Claude Code and OpenCode with GLM coding models.",
   },
   anthropic: {
     label: "Anthropic API key",
@@ -417,10 +417,11 @@ export type AccountList =
   | { state: "not-configured" }
   | { state: "error"; message: string };
 
-export function missingMorphModels(account: Pick<ModelAccount, "kind" | "models">) {
-  return account.kind === "morph" && !account.models?.length
-    ? "Morph models could not be loaded. Reload and try again."
-    : null;
+export function missingPlanModels(account: Pick<ModelAccount, "kind" | "models">) {
+  if (account.models?.length) return null;
+  if (account.kind === "morph") return "Morph models could not be loaded. Reload and try again.";
+  if (account.kind === "zai") return "Z.ai Coding Plan models could not be loaded. Reload and try again.";
+  return null;
 }
 
 /**
@@ -453,7 +454,7 @@ export function checkAccountChoice(
   if (!chosen) return { ok: false, error: "That account is not available for this agent. Reload and choose again." };
   const problem = accountProblem(chosen, now);
   if (problem) return { ok: false, error: `${chosen.name} is ${problem}. Replace its token or choose another.` };
-  const missingModels = missingMorphModels(chosen);
+  const missingModels = missingPlanModels(chosen);
   if (missingModels) return { ok: false, error: missingModels };
   return { ok: true, id: chosen.id };
 }

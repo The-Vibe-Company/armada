@@ -541,6 +541,7 @@ function seedLarge(target: State): void {
     "claude_oauth",
     "anthropic",
     "morph",
+    "zai",
     "openai",
     "codex_auth",
     "opencode",
