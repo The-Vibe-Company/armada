@@ -472,11 +472,3 @@ export {
   type VaultErrorCode,
 } from "./vault-error.ts";
 export { VERSION } from "./version.ts";
-export {
-  parseZaiAccount,
-  parseZaiQuotaResponse,
-  ZAI_ENDPOINTS,
-  ZAI_MODEL_IDS,
-  type ZaiAccount,
-  type ZaiModelId,
-} from "./zai-coding-plan.ts";

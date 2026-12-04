@@ -1,9 +1,9 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { randomBytes, randomUUID } from "node:crypto";
+import { parseZaiAccount, parseZaiQuotaResponse, ZAI_ENDPOINTS, ZAI_MODEL_IDS } from "@armada/core/zai-coding-plan";
 import { openMigratedDatabase } from "../../../scripts/test-support/migrated-database.ts";
 import * as core from "../src/index.ts";
 import { createSqlVaultStore, createUsagePricingContext, type Sql } from "../src/server.ts";
-import { parseZaiAccount, parseZaiQuotaResponse, ZAI_ENDPOINTS, ZAI_MODEL_IDS } from "../src/zai-coding-plan.ts";
 
 const KEY = randomBytes(32).toString("base64");
 const OBS = "2026-12-04T12:00:00.000Z";
