@@ -22,6 +22,7 @@ import { skillDefaultOperations } from "./skill-defaults.ts";
 import { skillpackOperations } from "./skillpack.ts";
 import { tokenOperations } from "./tokens.ts";
 
+export * from "./account-borrows.ts";
 export {
   accountOperations,
   antigravityLoginOperations,

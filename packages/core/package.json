@@ -5,6 +5,7 @@
   "type": "module",
   "exports": {
     ".": "./src/index.ts",
+    "./account-borrows": "./src/account-borrows.ts",
     "./accounts": "./src/account-binding-policy.ts",
     "./antigravity-credential": "./src/antigravity-credential.ts",
     "./contract": "./src/contract/index.ts",
