@@ -1,6 +1,6 @@
 {
   "name": "@armada/provider-modal",
-  "version": "14.14.3",
+  "version": "14.15.0",
   "private": true,
   "type": "module",
   "exports": {
