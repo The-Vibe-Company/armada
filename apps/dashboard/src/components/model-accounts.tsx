@@ -1284,7 +1284,7 @@ function VisibilityDialog({
           <AlertDialogDescription>
             {sharing
               ? `Every member of ${orgName} will be able to launch sandboxes with this account. Default selections for it will be cleared.`
-              : "Only you will be able to use this account. Default selections and organization templates referencing it will stop using it. This is blocked if another member has an active or stopped sandbox using it."}
+              : "Only you will be able to use this account. Default selections and organization templates referencing it will stop using it. Idle or stopped sandboxes owned by other members will no longer be able to use it. This is blocked while another member has a running agent or pending launch using it."}
           </AlertDialogDescription>
         </AlertDialogHeader>
         {error && <ResultLine result={error} />}

@@ -53,7 +53,14 @@ function share(actor = owner) {
   return db.query("select public.share_model_account($1,$2,$3) as id", [actor, account, org]);
 }
 
-async function bindSandbox(orgId: string, { sandboxOwner = owner, credential = account, stopped = false } = {}) {
+async function bindSandbox(
+  orgId: string,
+  {
+    sandboxOwner = owner,
+    credential = account,
+    status = "ready",
+  }: { sandboxOwner?: string; credential?: string; status?: "starting" | "ready" | "running" | "stopped" } = {},
+) {
   const golden = crypto.randomUUID();
   await db.query(
     "insert into goldens(id,org_id,name,boat_snapshot_id,visibility,owner_id) values($1,$2,'fixture','snapshot','org',$3)",
@@ -62,15 +69,7 @@ async function bindSandbox(orgId: string, { sandboxOwner = owner, credential = a
   await db.query(
     `insert into sandboxes(id,boat_id,golden_id,org_id,owner_id,harness,status,credential_id,credential_version,stopped_at)
      values($1,'fixture',$2,$3,$4,$5,$6,$7,7,case when $6::sandbox_status='stopped' then now() end)`,
-    [
-      sandbox,
-      golden,
-      orgId,
-      sandboxOwner,
-      credential === orgAccount ? "claude" : "codex",
-      stopped ? "stopped" : "ready",
-      credential,
-    ],
+    [sandbox, golden, orgId, sandboxOwner, credential === orgAccount ? "claude" : "codex", status, credential],
   );
 }
 
@@ -157,9 +156,14 @@ test("sharing succeeds with is_default=false when destination already has a same
   ]);
 });
 
-test("a sandbox in another organization prevents sharing", async () => {
-  await bindSandbox(otherOrg);
+test("a running sandbox in another organization prevents sharing", async () => {
+  await bindSandbox(otherOrg, { status: "running" });
   await expect(share()).rejects.toMatchObject({ code: "55000" });
+});
+
+test("an idle ready or stopped sandbox in another organization allows sharing", async () => {
+  await bindSandbox(otherOrg, { status: "ready" });
+  expect((await share()).rows).toEqual([{ id: account }]);
 });
 
 test("an unpublished capacity reservation prevents sharing", async () => {
@@ -280,9 +284,19 @@ test("privatization succeeds with is_default=false when the actor already has a 
   ]);
 });
 
-test("another member's stopped sandbox prevents privatization", async () => {
-  await bindSandbox(org, { sandboxOwner: member, credential: orgAccount, stopped: true });
+test("another member's running sandbox prevents privatization", async () => {
+  await bindSandbox(org, { sandboxOwner: member, credential: orgAccount, status: "running" });
   await expect(makePrivate()).rejects.toMatchObject({ code: "55000" });
+});
+
+test("another member's idle ready or stopped sandbox does not block privatization", async () => {
+  await bindSandbox(org, { sandboxOwner: member, credential: orgAccount, status: "ready" });
+  expect((await makePrivate()).rows).toEqual([{ id: orgAccount }]);
+});
+
+test("another member's stopped sandbox does not block privatization", async () => {
+  await bindSandbox(org, { sandboxOwner: member, credential: orgAccount, status: "stopped" });
+  expect((await makePrivate()).rows).toEqual([{ id: orgAccount }]);
 });
 
 test("an unpublished reservation prevents privatization", async () => {
@@ -410,21 +424,21 @@ test("setCredentialAccountVisibility maps validation, forbidden, not_found, and 
     setCredentialAccountVisibility(store, owner, { id: crypto.randomUUID(), visibility: "org", org }),
   ).rejects.toMatchObject({ code: "not_found", message: "Personal model account not found." });
 
-  await bindSandbox(otherOrg);
+  await bindSandbox(otherOrg, { status: "running" });
   await expect(
     setCredentialAccountVisibility(store, owner, { id: account, visibility: "org", org }),
   ).rejects.toMatchObject({ code: "conflict", message: expect.stringContaining("destination organization") });
 
   await db.query("delete from sandboxes where id=$1", [sandbox]);
   await db.query("delete from goldens where boat_snapshot_id='snapshot'");
-  await bindSandbox(org, { sandboxOwner: member, credential: orgAccount, stopped: true });
+  await bindSandbox(org, { sandboxOwner: member, credential: orgAccount, status: "running" });
   const conflict = await setCredentialAccountVisibility(store, owner, {
     id: orgAccount,
     visibility: "personal",
     org,
   }).catch((error: unknown) => error);
   expect(conflict).toBeInstanceOf(VaultError);
-  expect(conflict).toMatchObject({ code: "conflict", message: expect.stringContaining("Another sandbox owner") });
+  expect(conflict).toMatchObject({ code: "conflict", message: expect.stringContaining("running agent") });
 
   const bunErrorStore = createSqlVaultStore({
     query: async () => ({ rows: [] }),

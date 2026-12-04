@@ -14,7 +14,7 @@ All control routes are authenticated POSTs under `/api/v1/`:
 - `creds/accounts/default`: `scope`, optional `org`, `id`.
 - `creds/accounts/limits`: `scope`, optional `org`, `id`, `maxAgents` (positive integer or null for unlimited).
 - `creds/accounts/remove`: `scope`, optional `org`, `id`; retains a deleted tombstone.
-- `creds/accounts/visibility`: `id`, `visibility` (`"org"` or `"personal"`), optional `org` (required unless scoped by token); moves a model account between personal and org scope and returns `{account, scope, orgId?}`. Requires org admin role, clears `isDefault` and affected `agent_defaults`, allows same-kind coexistence, restricts privatization to the creator (or legacy rows with `created_by IS NULL`, returning 404 for other admins), and returns 409 if active/stopped sandboxes in another org or owned by another member or pending reservations depend on the account.
+- `creds/accounts/visibility`: `id`, `visibility` (`"org"` or `"personal"`), optional `org` (required unless scoped by token); moves a model account between personal and org scope and returns `{account, scope, orgId?}`. Requires org admin role, clears `isDefault` and affected `agent_defaults`, allows same-kind coexistence, restricts privatization to the creator (or legacy rows with `created_by IS NULL`, returning 404 for other admins), and returns 409 if running/starting sandboxes or pending turns/reservations in another org or owned by another member still depend on the account (idle `ready`, `stopped`, and `failed` sandboxes do not block visibility changes and fail closed on follow-up/resume).
 
 Mutations return `{account}`. Org writes require a fresh admin check inside the
 mutation transaction. Personal writes address only the caller's rows.
