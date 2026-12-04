@@ -2,6 +2,7 @@ import type { Options, SDKUserMessage } from "@anthropic-ai/claude-agent-sdk/cor
 import { query } from "@anthropic-ai/claude-agent-sdk/core";
 import { ChildOwner } from "./children.ts";
 import { ClaudeMessages } from "./claude-messages.ts";
+import { type ClaudeQuotaProxy, startClaudeQuotaProxy } from "./claude-quota-proxy.ts";
 import { claudeResumeUsage, claudeUsageDelta } from "./claude-resume-usage.ts";
 import { validateHarnessCwd } from "./cwd.ts";
 import { bounded } from "./deadline.ts";
@@ -30,6 +31,7 @@ function claudeRateLimitResetsAt(value: unknown) {
 export class ClaudeDriver implements Driver {
   private children = new ChildOwner();
   private configs = new Set<PrivateMcpFile>();
+  private proxies = new Set<ClaudeQuotaProxy>();
   private queries = new Set<ReturnType<typeof query>>();
   constructor(private options: { cwd: string; executable: string; env: Record<string, string> }) {}
   configureReadableVariables(variables: Record<string, string>): void {
@@ -142,6 +144,26 @@ export class ClaudeDriver implements Driver {
     let child: ReturnType<ChildOwner["spawn"]> | undefined;
     const config = c.mcp ? new PrivateMcpFile(this.options.env, c.mcp.servers) : undefined;
     if (config) this.configs.add(config);
+    let quotaProxy: ClaudeQuotaProxy | undefined;
+    if (this.options.env.CLAUDE_CODE_OAUTH_TOKEN && !this.options.env.ANTHROPIC_BASE_URL) {
+      try {
+        quotaProxy = startClaudeQuotaProxy({
+          onRateLimit: (rate_limit_info) => {
+            c.emit({ kind: "other", type: "rate_limit_event", data: { rate_limit_info } });
+          },
+        });
+        this.proxies.add(quotaProxy);
+      } catch {
+        quotaProxy = undefined;
+      }
+    }
+    const turnEnv = quotaProxy
+      ? {
+          ...this.options.env,
+          ANTHROPIC_BASE_URL: quotaProxy.url,
+          _CLAUDE_CODE_ASSUME_FIRST_PARTY_BASE_URL: "1",
+        }
+      : this.options.env;
     let stderrText = "",
       stderrBytes = 0,
       stderrOverflow = false;
@@ -151,7 +173,7 @@ export class ClaudeDriver implements Driver {
       spawnClaudeCodeProcess: (options) => {
         child = this.children.spawn(options.command, options.args, {
           cwd,
-          env: this.options.env,
+          env: turnEnv,
           signal: options.signal,
         });
         child.stderr.setEncoding("utf8");
@@ -165,7 +187,7 @@ export class ClaudeDriver implements Driver {
         });
         return child;
       },
-      env: this.options.env,
+      env: turnEnv,
       permissionMode: "bypassPermissions",
       allowDangerouslySkipPermissions: true,
       includePartialMessages: true,
@@ -182,6 +204,13 @@ export class ClaudeDriver implements Driver {
     try {
       q = query({ prompt: stream(), options });
     } catch (error) {
+      if (quotaProxy) {
+        try {
+          quotaProxy.close();
+        } finally {
+          this.proxies.delete(quotaProxy);
+        }
+      }
       if (config) {
         try {
           config.close();
@@ -377,6 +406,13 @@ export class ClaudeDriver implements Driver {
           this.queries.delete(q);
           if (child) await this.children.release(child);
         } finally {
+          if (quotaProxy) {
+            try {
+              quotaProxy.close();
+            } finally {
+              this.proxies.delete(quotaProxy);
+            }
+          }
           if (config) {
             try {
               config.close();
@@ -410,6 +446,10 @@ export class ClaudeDriver implements Driver {
     try {
       await this.children.close();
     } finally {
+      for (const proxy of this.proxies) {
+        proxy.close();
+        this.proxies.delete(proxy);
+      }
       for (const config of this.configs) {
         config.close();
         this.configs.delete(config);
