@@ -1,5 +1,13 @@
 # Changelog
 
+## [14.14.2](https://github.com/The-Vibe-Company/armada/compare/v14.14.1...v14.14.2) (2026-12-04)
+
+
+### Bug Fixes
+
+* **core:** collapse Antigravity quota buckets into a single plan limit window ([#4469](https://github.com/The-Vibe-Company/armada/issues/4469)) ([c31cd99](https://github.com/The-Vibe-Company/armada/commit/c31cd99e3ccc5bb611bb83a090ef593d6557e400))
+* **quota:** track Antigravity 5h and weekly limits and label Codex durations ([#4471](https://github.com/The-Vibe-Company/armada/issues/4471)) ([3421105](https://github.com/The-Vibe-Company/armada/commit/34211059b6ec53d1b4b1d00e1bbd090e66fefcd5))
+
 ## [14.14.1](https://github.com/The-Vibe-Company/armada/compare/v14.14.0...v14.14.1) (2026-12-04)
 
 
