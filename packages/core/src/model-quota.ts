@@ -205,7 +205,7 @@ function pickWorstBucket(pool: readonly AntigravityBucket[]) {
   return chosen;
 }
 
-export function parseAntigravityQuotaEvent(data: unknown, observedAt: string) {
+export function parseAntigravityQuotaEvent(data: unknown, observedAt: string, previous?: AccountQuotaPayload | null) {
   if (!isRecord(data) || !Array.isArray(data.buckets)) return null;
   const parsed: AntigravityBucket[] = [];
   for (const raw of data.buckets.slice(0, MAX_ANTIGRAVITY_BUCKETS)) {
@@ -232,6 +232,8 @@ export function parseAntigravityQuotaEvent(data: unknown, observedAt: string) {
   if (gemini.length > 0) pool = gemini;
   else if (nonAuxiliary.length > 0) pool = nonAuxiliary;
 
+  const prevFiveHour = previous?.windows.find((w) => w.id === "five_hour");
+  const prevSevenDay = previous?.windows.find((w) => w.id === "seven_day");
   const fiveHour = pool.filter((bucket) => bucket.windowKind === "five_hour");
   const sevenDay = pool.filter((bucket) => bucket.windowKind === "seven_day");
   if (fiveHour.length > 0 || sevenDay.length > 0) {
@@ -247,6 +249,8 @@ export function parseAntigravityQuotaEvent(data: unknown, observedAt: string) {
         resetsAt: chosen.resetsAt,
         observedAt,
       });
+    } else if (prevFiveHour) {
+      windows.push(prevFiveHour);
     }
     if (sevenDay.length > 0) {
       const chosen = pickWorstBucket(sevenDay);
@@ -259,11 +263,29 @@ export function parseAntigravityQuotaEvent(data: unknown, observedAt: string) {
         resetsAt: chosen.resetsAt,
         observedAt,
       });
+    } else if (prevSevenDay) {
+      windows.push(prevSevenDay);
     }
     return { windows } satisfies AccountQuotaPayload;
   }
 
   const chosen = pickWorstBucket(pool);
+  if (prevSevenDay) {
+    return {
+      windows: [
+        {
+          id: "five_hour",
+          label: "5h limit",
+          kind: "five_hour",
+          windowDurationMins: 300,
+          usedPercent: chosen.usedPercent,
+          resetsAt: chosen.resetsAt,
+          observedAt,
+        },
+        prevSevenDay,
+      ],
+    } satisfies AccountQuotaPayload;
+  }
   const payload: AccountQuotaPayload = {
     windows: [
       {

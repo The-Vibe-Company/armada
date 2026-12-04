@@ -154,6 +154,33 @@ describe("parseAntigravityQuotaEvent", () => {
         observedAt: AT,
       },
     ]);
+
+    const later = "2026-12-03T22:05:00.000Z";
+    const afterLegacy = parseAntigravityQuotaEvent(
+      { buckets: [{ modelId: "gemini-2.5-flash", remainingFraction: 0.91, resetTime: FUTURE }] },
+      later,
+      result,
+    );
+    expect(afterLegacy?.windows).toEqual([
+      {
+        id: "five_hour",
+        label: "5h limit",
+        kind: "five_hour",
+        windowDurationMins: 300,
+        usedPercent: 9,
+        resetsAt: FUTURE,
+        observedAt: later,
+      },
+      {
+        id: "seven_day",
+        label: "7d limit",
+        kind: "seven_day",
+        windowDurationMins: 10080,
+        usedPercent: 11.3,
+        resetsAt: "2026-12-09T05:59:54.000Z",
+        observedAt: AT,
+      },
+    ]);
   });
 
   test("collapses legacy per-model Gemini buckets into one plan window and ignores Claude/Tab buckets", () => {
