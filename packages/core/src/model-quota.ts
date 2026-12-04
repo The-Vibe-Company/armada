@@ -173,38 +173,55 @@ export function mergeClaudeRateLimitEvent(
 
 export function parseAntigravityQuotaEvent(data: unknown, observedAt: string) {
   if (!isRecord(data) || !Array.isArray(data.buckets)) return null;
-  const byId = new Map<string, QuotaWindow>();
+  type ParsedBucket = { modelId: string; usedPercent: number | null; resetsAt: string | null };
+  const parsed: ParsedBucket[] = [];
   for (const raw of data.buckets.slice(0, MAX_ANTIGRAVITY_BUCKETS)) {
     if (!isRecord(raw)) continue;
     const modelId = typeof raw.modelId === "string" ? raw.modelId.trim() : "";
     if (!modelId) continue;
-    const rawLabel = typeof raw.label === "string" ? raw.label.trim() : "";
     const frac = raw.remainingFraction;
     const usedPercent =
       typeof frac === "number" && Number.isFinite(frac) && frac >= 0 && frac <= 1
         ? Math.round((1 - frac) * 1000) / 10
         : null;
-    const id = modelId.slice(0, 80);
-    const next: QuotaWindow = {
-      id,
-      label: (rawLabel || modelId).slice(0, 60),
-      kind: "model_quota",
-      model: modelId.slice(0, 120),
-      usedPercent,
-      resetsAt: parseTimestamp(raw.resetTime),
-      observedAt,
-    };
-    const existing = byId.get(id);
-    if (
-      !existing ||
-      existing.usedPercent === null ||
-      (next.usedPercent !== null && next.usedPercent >= existing.usedPercent)
-    ) {
-      byId.set(id, next);
+    parsed.push({ modelId, usedPercent, resetsAt: parseTimestamp(raw.resetTime) });
+  }
+  if (parsed.length === 0) return null;
+  const gemini = parsed.filter((bucket) => /^gemini-/i.test(bucket.modelId));
+  const nonAuxiliary = parsed.filter((bucket) => !/^(?:claude-|tab_)/i.test(bucket.modelId));
+  let pool = parsed;
+  if (gemini.length > 0) pool = gemini;
+  else if (nonAuxiliary.length > 0) pool = nonAuxiliary;
+  const finitePool = pool.filter((bucket): bucket is ParsedBucket & { usedPercent: number } =>
+    isFinitePercent(bucket.usedPercent),
+  );
+  let chosen: ParsedBucket = pool[0]!;
+  if (finitePool.length > 0) {
+    chosen = finitePool[0]!;
+    for (const candidate of finitePool.slice(1)) {
+      if (candidate.usedPercent > chosen.usedPercent!) {
+        chosen = candidate;
+      } else if (
+        candidate.usedPercent === chosen.usedPercent &&
+        candidate.resetsAt !== null &&
+        (chosen.resetsAt === null || Date.parse(candidate.resetsAt) < Date.parse(chosen.resetsAt))
+      ) {
+        chosen = candidate;
+      }
     }
   }
-  if (byId.size === 0) return null;
-  const payload: AccountQuotaPayload = { windows: [...byId.values()] };
+  const payload: AccountQuotaPayload = {
+    windows: [
+      {
+        id: "primary",
+        label: "Plan limit",
+        kind: "primary",
+        usedPercent: chosen.usedPercent,
+        resetsAt: chosen.resetsAt,
+        observedAt,
+      },
+    ],
+  };
   return payload;
 }
 
