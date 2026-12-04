@@ -230,8 +230,9 @@ describe("Docker plain-image sandbox schema", () => {
     const id = await insert();
     // Model the existing privileged-RPC boundary; role must survive current_user elevation.
     await db.exec(`create function public.test_docker_update(target uuid) returns void language sql security definer as $$ update public.sandboxes set status='running' where id=target $$;
+      create function public.test_docker_bump_mcp(target uuid) returns void language sql security definer as $$ update public.sandboxes set mcp_generation=mcp_generation+1 where id=target $$;
       create function public.test_docker_delete(target uuid) returns void language sql security definer as $$ delete from public.sandboxes where id=target $$;
-      grant execute on function public.test_docker_update(uuid),public.test_docker_delete(uuid) to authenticated,anon;`);
+      grant execute on function public.test_docker_update(uuid),public.test_docker_bump_mcp(uuid),public.test_docker_delete(uuid) to authenticated,anon;`);
     for (const role of ["authenticated", "anon"] as const) {
       await expect(
         asRole(role, owner, () => db.query("update sandboxes set docker_image=$1 where id=$2", [image, id])),
@@ -240,12 +241,46 @@ describe("Docker plain-image sandbox schema", () => {
       await expect(
         asRole(role, owner, () => db.query("update sandboxes set status='running' where id=$1", [id])),
       ).rejects.toThrow(/server only|permission denied/);
-      for (const action of ["update", "delete"]) {
+      for (const action of ["update", "bump_mcp", "delete"]) {
         await expect(
           asRole(role, owner, () => db.query(`select public.test_docker_${action}($1)`, [id])),
         ).rejects.toThrow(/Armada server only/);
       }
     }
+  });
+
+  test("org admins can change roles or remove members who own Docker sandboxes", async () => {
+    const db = database();
+    const admin = crypto.randomUUID();
+    await db.query("insert into auth.users(id) values ($1)", [admin]);
+    await db.query("insert into members(org_id,user_id,role) values ($1,$2,'admin')", [org, admin]);
+    const id = await insert();
+    const before = (
+      await db.query<{ mcp_generation: number }>("select mcp_generation from sandboxes where id=$1", [id])
+    ).rows[0]?.mcp_generation;
+    const promoted = await asRole("authenticated", admin, () =>
+      db.query<{ user_id: string; role: string }>(
+        "update public.members set role='admin' where org_id=$1 and user_id=$2 returning user_id, role",
+        [org, owner],
+      ),
+    );
+    expect(promoted.rows).toEqual([{ user_id: owner, role: "admin" }]);
+    const afterPromote = (
+      await db.query<{ mcp_generation: number }>("select mcp_generation from sandboxes where id=$1", [id])
+    ).rows[0]?.mcp_generation;
+    expect(afterPromote).toBe((before ?? 0) + 1);
+    const removed = await asRole("authenticated", admin, () =>
+      db.query<{ user_id: string }>("delete from public.members where org_id=$1 and user_id=$2 returning user_id", [
+        org,
+        owner,
+      ]),
+    );
+    expect(removed.rows).toEqual([{ user_id: owner }]);
+    const afterRemove = (
+      await db.query<{ mcp_generation: number }>("select mcp_generation from sandboxes where id=$1", [id])
+    ).rows[0]?.mcp_generation;
+    expect(afterRemove).toBe((before ?? 0) + 2);
+    await db.query("insert into members(org_id,user_id,role) values ($1,$2,'member')", [org, owner]);
   });
 
   test("Boat and Modal still require a golden and cannot receive Docker bindings; Docker goldens remain unsupported", async () => {
