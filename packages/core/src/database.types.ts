@@ -5018,7 +5018,8 @@ export type Database = {
         | "skillpack"
         | "opencode"
         | "morph"
-        | "antigravity";
+        | "antigravity"
+        | "zai";
       credential_scope: "user" | "org";
       harness: "claude" | "codex" | "opencode" | "antigravity";
       member_role: "admin" | "member";

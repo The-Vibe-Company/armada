@@ -63,6 +63,7 @@ test("migrations apply on a fresh database", async () => {
     "opencode",
     "morph",
     "antigravity",
+    "zai",
   ]);
   expect(await labels(db, "notify_status")).toEqual(["finished", "failed"]);
 });

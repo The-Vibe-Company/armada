@@ -25,6 +25,7 @@ import { SKILLPACK_TOKEN_PATTERN } from "./skillpack-token.ts";
 import { redactKnownTokens } from "./token-redaction.ts";
 import type { UsagePricingContext } from "./usage-pricing.ts";
 import { VaultError } from "./vault-error.ts";
+import { parseZaiAccount, ZAI_ENDPOINTS } from "./zai-coding-plan.ts";
 
 /** The variable that carries the content of Codex's `auth.json` into the sandbox, where launch writes it to disk. */
 export const CODEX_AUTH_ENV = "ARMADA_CODEX_AUTH_JSON";
@@ -40,6 +41,7 @@ export interface HarnessCredentials {
   /** Server-only pricing metadata from the same sealed/bound account; never harness configuration. */
   modelPrices?: ModelPriceOverrides;
   morphModels?: readonly string[];
+  zaiModels?: readonly string[];
   /** Server-generated, secret-free price catalog pinned for a new session, not sandbox environment. */
   usagePricing?: UsagePricingContext;
   binding?: CredentialBinding;
@@ -72,6 +74,7 @@ export function toHarnessCredentials(resolved: ResolvedCredentials, github?: Git
     ...(resolved.binding ? { binding: resolved.binding } : {}),
     ...(resolved.modelPrices ? { modelPrices: resolved.modelPrices } : {}),
     ...(resolved.morphModels ? { morphModels: resolved.morphModels } : {}),
+    ...(resolved.zaiModels ? { zaiModels: resolved.zaiModels } : {}),
     ...(antigravityCredential ? { antigravityCredential } : {}),
     env,
     secrets,
@@ -130,6 +133,7 @@ interface KindInfo {
 export const CREDENTIAL_KINDS: Readonly<Record<CredentialKind, KindInfo>> = {
   claude_oauth: { name: "claude-oauth", label: "Claude Code OAuth token", env: "CLAUDE_CODE_OAUTH_TOKEN" },
   morph: { name: "morph", label: "Morph API key", env: "MORPH_API_KEY" },
+  zai: { name: "zai", label: "Z.ai Coding Plan key", env: "ZAI_API_KEY" },
   anthropic: { name: "anthropic", label: "Anthropic API key", env: "ANTHROPIC_API_KEY" },
   opencode: { name: "opencode", label: "OpenCode API key or custom endpoint", env: "OPENCODE_API_KEY" },
   openai: { name: "openai", label: "OpenAI API key for Codex", env: "OPENAI_API_KEY" },
@@ -195,6 +199,7 @@ export function parseCredentialValue(kind: CredentialKind, raw: string): string 
     );
   }
   if (kind === "morph" && value.startsWith("{")) return JSON.stringify(parseMorphAccount(value));
+  if (kind === "zai" && value.startsWith("{")) return JSON.stringify(parseZaiAccount(value));
   if (kind === "opencode" && value.startsWith("{")) {
     try {
       const { endpoint, apiKey, prices, ...extra } = JSON.parse(value);
@@ -455,6 +460,7 @@ export interface ResolvedCredentials {
   antigravityCredential?: AntigravityCredential;
   modelPrices?: ModelPriceOverrides;
   morphModels?: readonly string[];
+  zaiModels?: readonly string[];
   binding?: CredentialBinding;
   /** Variables to put in the sandbox environment at launch. Never in the golden. */
   env: Record<string, string>;
@@ -573,6 +579,13 @@ export function connectionModels(kind: CredentialKind, plaintext: string): Conne
       return [];
     }
   }
+  if (kind === "zai") {
+    try {
+      return parseZaiAccount(plaintext).models.map((model) => ({ model, input: null, output: null }));
+    } catch {
+      return [];
+    }
+  }
   if ((kind !== "opencode" && kind !== "openai") || !plaintext.trimStart().startsWith("{")) return [];
   let parsed: { endpoint?: { models?: string[] }; models?: string[]; prices?: ModelPriceOverrides };
   try {
@@ -613,7 +626,8 @@ export async function listConnectionModels(
     ["org", input.orgId],
   ] as const) {
     for (const row of await reader.credentials(scope, ownerId)) {
-      if (!row.id || (row.kind !== "opencode" && row.kind !== "openai" && row.kind !== "morph")) continue;
+      if (!row.id || (row.kind !== "opencode" && row.kind !== "openai" && row.kind !== "morph" && row.kind !== "zai"))
+        continue;
       if (row.status !== undefined && row.status !== "active") continue;
       if (row.expiresAt && new Date(row.expiresAt).getTime() <= Date.now()) continue;
       let plaintext: string;
@@ -672,6 +686,33 @@ function deliver(kind: CredentialKind, scope: CredentialScope, value: string, ha
       files: [],
       sources: [source],
       morphModels: models,
+    };
+  }
+  if (kind === "zai") {
+    const { apiKey, models } = parseZaiAccount(value);
+    if (harness === "opencode") {
+      return {
+        env: {
+          OPENCODE_API_KEY: apiKey,
+          [OPENCODE_ENDPOINT_ENV]: JSON.stringify({
+            version: 1,
+            baseUrl: ZAI_ENDPOINTS.opencode.baseUrl,
+            models,
+          }),
+        },
+        files: [],
+        sources: [source],
+        zaiModels: models,
+      };
+    }
+    return {
+      env: {
+        ANTHROPIC_API_KEY: apiKey,
+        [CLAUDE_ENDPOINT_ENV]: JSON.stringify(ZAI_ENDPOINTS.claude),
+      },
+      files: [],
+      sources: [source],
+      zaiModels: models,
     };
   }
   if (kind === "opencode" && value.startsWith("{")) {

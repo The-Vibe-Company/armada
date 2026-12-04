@@ -76,6 +76,12 @@ const KIND_PRESENTATION: Record<AccountKind, Omit<KindInfo, "harness" | "harness
     valueLabel: "API key",
     hint: "One Morph key for Claude Code, Codex and OpenCode.",
   },
+  zai: {
+    label: "Z.ai Coding Plan",
+    billing: "api",
+    valueLabel: "API key",
+    hint: "From z.ai. Powers Claude Code and OpenCode with GLM coding models.",
+  },
   anthropic: {
     label: "Anthropic API key",
     billing: "api",
