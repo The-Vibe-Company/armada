@@ -1,5 +1,12 @@
 # Changelog
 
+## [14.14.1](https://github.com/The-Vibe-Company/armada/compare/v14.14.0...v14.14.1) (2026-12-04)
+
+
+### Bug Fixes
+
+* **agent-runtime:** send Antigravity User-Agent header on quota probe ([#4467](https://github.com/The-Vibe-Company/armada/issues/4467)) ([1982b9c](https://github.com/The-Vibe-Company/armada/commit/1982b9c0dd104bd9bf3b9559c84e6c856ef5580e))
+
 ## [14.14.0](https://github.com/The-Vibe-Company/armada/compare/v14.13.0...v14.14.0) (2026-12-03)
 
 
