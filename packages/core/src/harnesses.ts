@@ -27,7 +27,7 @@ export const HARNESS_CATALOG = {
   claude: {
     label: "Claude Code",
     skillpackTool: "claude-code",
-    credentialKinds: ["claude_oauth", "anthropic", "morph"],
+    credentialKinds: ["claude_oauth", "anthropic", "morph", "zai"],
     boatProvider: "claude-code",
     capabilities: { ...COMMON_CAPABILITIES, steer: "in-place" },
   },
@@ -41,7 +41,7 @@ export const HARNESS_CATALOG = {
   opencode: {
     label: "OpenCode",
     skillpackTool: "opencode",
-    credentialKinds: ["opencode", "morph"],
+    credentialKinds: ["opencode", "morph", "zai"],
     boatProvider: null,
     capabilities: { ...COMMON_CAPABILITIES, steer: "restart", fast: false },
   },

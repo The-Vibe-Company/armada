@@ -21,6 +21,7 @@ function preset(id: string) {
 test("every preset names a model credential kind and offers its catalog's models", () => {
   expect(CONNECTION_PRESETS.map((entry) => entry.id)).toEqual([
     "morph",
+    "zai",
     "openai",
     "anthropic",
     "opencode-openai",

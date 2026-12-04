@@ -16,6 +16,7 @@ import { VaultError } from "./vault-error.ts";
 
 export type ConnectionPresetId =
   | "morph"
+  | "zai"
   | "openai"
   | "anthropic"
   | "opencode-anthropic"
@@ -33,7 +34,7 @@ export interface ConnectionPreset {
   id: ConnectionPresetId;
   label: string;
   /** The credential kind this preset saves; it decides which agent can use the connection. */
-  kind: "openai" | "anthropic" | "opencode" | "morph";
+  kind: "openai" | "anthropic" | "opencode" | "morph" | "zai";
   /** One line under the label. */
   hint: string;
   /**
@@ -66,6 +67,15 @@ export const CONNECTION_PRESETS: readonly ConnectionPreset[] = [
     models: "harness",
     baseUrl: null,
     keyHint: "Your Morph API key. Use a Morph plan model on Modal, Docker or runtime-backed Boat.",
+  },
+  {
+    id: "zai",
+    label: "Z.ai Coding Plan",
+    kind: "zai",
+    hint: "Claude Code and OpenCode with GLM coding models",
+    models: "harness",
+    baseUrl: null,
+    keyHint: "From z.ai. Uses your Z.ai Coding Plan subscription with GLM coding models.",
   },
   {
     id: "openai",

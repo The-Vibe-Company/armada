@@ -29,14 +29,19 @@ const SINGLETON_KIND_SQL = Object.entries(CREDENTIAL_KINDS)
   .join(",");
 const MODEL_KIND_SQL = MODEL_CREDENTIAL_KINDS.map((kind) => `'${kind}'`).join(",");
 const MODEL_KIND_SET: ReadonlySet<string> = new Set(MODEL_CREDENTIAL_KINDS);
-async function preserveMorphModels(previous: Uint8Array, replacement: Uint8Array, encryptionKey: string | undefined) {
+async function preservePlanModels(
+  kind: "morph" | "zai",
+  previous: Uint8Array,
+  replacement: Uint8Array,
+  encryptionKey: string | undefined,
+) {
   const apiKey = await decryptSecret(new Uint8Array(replacement), encryptionKey);
   if (apiKey.trimStart().startsWith("{")) return replacement;
   const raw = await decryptSecret(new Uint8Array(previous), encryptionKey);
   if (!raw.trimStart().startsWith("{")) return replacement;
-  const models = connectionModels("morph", raw).map(({ model }) => model);
+  const models = connectionModels(kind, raw).map(({ model }) => model);
   if (!models.length) return replacement;
-  const value = parseCredentialValue("morph", JSON.stringify({ apiKey, models }));
+  const value = parseCredentialValue(kind, JSON.stringify({ apiKey, models }));
   return encryptSecret(value, encryptionKey);
 }
 
@@ -158,8 +163,8 @@ export function createSqlVaultStore(
           throw new VaultError("conflict", "The account revision changed. Restart login; no secret was overwritten.");
         const previous = existing.rows[0]?.value_enc;
         const sealed =
-          kind === "morph" && previous && valueEnc
-            ? await preserveMorphModels(previous, valueEnc, encryptionKey)
+          (kind === "morph" || kind === "zai") && previous && valueEnc
+            ? await preservePlanModels(kind, previous, valueEnc, encryptionKey)
             : valueEnc;
         if (input.action === "set") {
           if (id)
@@ -191,9 +196,10 @@ export function createSqlVaultStore(
             MODEL_CATALOG[harness].models.map((model) => model.id),
           );
           const encrypted = existing.rows[0]?.value_enc;
-          const morphValue = kind === "morph" ? (input.action === "set" ? sealed : encrypted) : undefined;
-          if (morphValue) {
-            const raw = await decryptSecret(new Uint8Array(morphValue), encryptionKey);
+          const planValue =
+            kind === "morph" || kind === "zai" ? (input.action === "set" ? sealed : encrypted) : undefined;
+          if (planValue) {
+            const raw = await decryptSecret(new Uint8Array(planValue), encryptionKey);
             models = connectionModels(kind, raw).flatMap(({ model }) => [model, `armada/${model}`]);
           }
           if (encrypted && (kind === "openai" || kind === "anthropic" || kind === "opencode")) {
@@ -211,7 +217,7 @@ export function createSqlVaultStore(
                 : [];
             }
           }
-          if (!models.includes(input.model) && !(kind === "morph" && input.maxAgents === null))
+          if (!models.includes(input.model) && !((kind === "morph" || kind === "zai") && input.maxAgents === null))
             throw new VaultError("invalid", `Account cannot serve model ${input.model}.`);
           await tx.query(
             "update public.credentials set model_limits=case when $3::integer is null then model_limits-$2::text else jsonb_set(model_limits,array[$2::text],to_jsonb($3::integer)) end where id=$1",
@@ -373,8 +379,8 @@ export function createSqlVaultStore(
           const existing = found.rows[0];
           if (existing) {
             const sealed =
-              kind === "morph" && actorId !== undefined
-                ? await preserveMorphModels(existing.value_enc, valueEnc, encryptionKey)
+              (kind === "morph" || kind === "zai") && actorId !== undefined
+                ? await preservePlanModels(kind, existing.value_enc, valueEnc, encryptionKey)
                 : valueEnc;
             await tx.query("update public.credentials set value_enc=$2::bytea,status='active' where id=$1", [
               existing.id,

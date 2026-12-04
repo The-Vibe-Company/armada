@@ -183,7 +183,9 @@ export function createUsagePricingContext(input: {
     catalogRevision: catalog.snapshot.sha256,
     provider,
     basis: input.harness === "opencode" && !input.customEndpoint ? "api_equivalent" : costBasis(input.credentialKind),
-    ...(input.credentialKind === "codex_auth" || input.credentialKind === "claude_oauth"
+    ...(input.credentialKind === "codex_auth" ||
+    input.credentialKind === "claude_oauth" ||
+    input.credentialKind === "zai"
       ? { billing: "subscription" as const }
       : ["openai", "anthropic", "opencode"].includes(input.credentialKind ?? "")
         ? { billing: "per_token" as const }
