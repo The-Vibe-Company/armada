@@ -35,6 +35,107 @@ export type Database = {
           },
         ];
       };
+      account_credit_requests: {
+        Row: {
+          id: string;
+          org_id: string;
+          account_id: string;
+          account_version: number;
+          lender_id: string;
+          borrower_id: string;
+          window_id: string;
+          requested_percent: number;
+          granted_percent: number | null;
+          baseline_used_percent: number | null;
+          used_percent: number;
+          last_observed_used_percent: number | null;
+          last_attributed_at: string | null;
+          note: string | null;
+          status: string;
+          mail_delivery: string;
+          expires_at: string;
+          created_at: string;
+          decided_at: string | null;
+          revoked_at: string | null;
+          updated_at: string;
+        };
+        Insert: {
+          id?: string;
+          org_id: string;
+          account_id: string;
+          account_version: number;
+          lender_id: string;
+          borrower_id: string;
+          window_id?: string;
+          requested_percent: number;
+          granted_percent?: number | null;
+          baseline_used_percent?: number | null;
+          used_percent?: number;
+          last_observed_used_percent?: number | null;
+          last_attributed_at?: string | null;
+          note?: string | null;
+          status?: string;
+          mail_delivery?: string;
+          expires_at: string;
+          created_at?: string;
+          decided_at?: string | null;
+          revoked_at?: string | null;
+          updated_at?: string;
+        };
+        Update: {
+          id?: string;
+          org_id?: string;
+          account_id?: string;
+          account_version?: number;
+          lender_id?: string;
+          borrower_id?: string;
+          window_id?: string;
+          requested_percent?: number;
+          granted_percent?: number | null;
+          baseline_used_percent?: number | null;
+          used_percent?: number;
+          last_observed_used_percent?: number | null;
+          last_attributed_at?: string | null;
+          note?: string | null;
+          status?: string;
+          mail_delivery?: string;
+          expires_at?: string;
+          created_at?: string;
+          decided_at?: string | null;
+          revoked_at?: string | null;
+          updated_at?: string;
+        };
+        Relationships: [
+          {
+            foreignKeyName: "account_credit_requests_account_id_fkey";
+            columns: ["account_id"];
+            isOneToOne: false;
+            referencedRelation: "credentials";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "account_credit_requests_borrower_id_fkey";
+            columns: ["borrower_id"];
+            isOneToOne: false;
+            referencedRelation: "users";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "account_credit_requests_lender_id_fkey";
+            columns: ["lender_id"];
+            isOneToOne: false;
+            referencedRelation: "users";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "account_credit_requests_org_id_fkey";
+            columns: ["org_id"];
+            isOneToOne: false;
+            referencedRelation: "orgs";
+            referencedColumns: ["id"];
+          },
+        ];
+      };
       account_exhaustion: {
         Row: {
           account_id: string;
@@ -579,6 +680,7 @@ export type Database = {
           max_agents: number | null;
           model_limits: Json;
           created_by: string | null;
+          share_quota_with_org: boolean;
         };
         Insert: {
           id?: string;
@@ -596,6 +698,7 @@ export type Database = {
           max_agents?: number | null;
           model_limits?: Json;
           created_by?: string | null;
+          share_quota_with_org?: boolean;
         };
         Update: {
           id?: string;
@@ -613,6 +716,7 @@ export type Database = {
           max_agents?: number | null;
           model_limits?: Json;
           created_by?: string | null;
+          share_quota_with_org?: boolean;
         };
         Relationships: [
           {
