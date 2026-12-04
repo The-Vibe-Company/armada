@@ -139,6 +139,15 @@ for the pinned `(account_id, account_version)`. Active exhaustion windows are
 surfaced on accounts and considered during launch admission until `resets_at`
 passes or the credential version advances.
 
+New sandbox launches also enforce a **10% low-quota reserve**: when an account's
+active, non-expired primary quota window is at or above 90% used (10% or less
+remaining), pool selection skips it in favor of healthy candidates, and launches
+targeting only low-quota accounts fail with HTTP 409 `account_low_quota`. Pass
+`force: true` in the API/SDK/MCP request, `--force` on `armada new`, or check
+**Force launch anyway (override 10% quota reserve)** in the dashboard launch
+dialog to bypass the guard. Running sandboxes' follow-up turns and resumes are
+never blocked by this reserve.
+
 Persisted subscription quota and rate-limit state appear in four surfaces:
 
 - **Dashboard `/harness`**: account cards show primary quota windows and

@@ -7,6 +7,7 @@ import {
   type AccountUsage,
   accountCardQuota,
   accountHasSubscriptionQuota,
+  accountLowQuotaWindow,
   accountState,
   accountsFor,
   accountsFromList,
@@ -786,5 +787,59 @@ describe("persisted quota on creds/list and /harness card helpers", () => {
     expect(compactResetTime("2026-11-12T12:00:00.000Z", NOW)).toBe("resets 3d");
     expect(compactResetTime("2026-11-09T11:59:00.000Z", NOW)).toBeNull();
     expect(compactResetTime(null, NOW)).toBeNull();
+  });
+
+  test("accountLowQuotaWindow flags active non-expired primary windows at or above 90% used", () => {
+    const future = "2026-11-09T15:00:00.000Z";
+    const past = "2026-11-09T11:00:00.000Z";
+    const healthy = parseAccount(
+      baseRow(10, {
+        kind: "codex_auth",
+        version: 2,
+        quota: {
+          source: "codex_rate_limits",
+          observedAt: obs,
+          windows: [win("primary", "primary", "primary", 89.9, { windowDurationMins: 300, resetsAt: future })],
+        },
+      }),
+    )!;
+    expect(accountLowQuotaWindow(healthy, NOW)).toBeNull();
+
+    const low = parseAccount(
+      baseRow(11, {
+        kind: "codex_auth",
+        version: 2,
+        quota: {
+          source: "codex_rate_limits",
+          observedAt: obs,
+          windows: [
+            win("primary", "primary", "primary", 92.5, { windowDurationMins: 300, resetsAt: future }),
+            win("secondary", "secondary", "secondary", 96, { windowDurationMins: 10080, resetsAt: future }),
+          ],
+        },
+      }),
+    )!;
+    expect(accountLowQuotaWindow(low, NOW)).toEqual({
+      id: "secondary",
+      label: "7d limit",
+      usedPercent: 96,
+      leftPercent: 4,
+      resetsAt: future,
+    });
+    expect(accountLowQuotaWindow({ ...low, status: "revoked" }, NOW)).toBeNull();
+    expect(accountLowQuotaWindow({ ...low, version: 3 }, NOW)).toBeNull();
+
+    const expired = parseAccount(
+      baseRow(12, {
+        kind: "claude_oauth",
+        version: 2,
+        quota: {
+          source: "claude_rate_limit",
+          observedAt: obs,
+          windows: [win("five_hour", "5h limit", "five_hour", 98, { windowDurationMins: 300, resetsAt: past })],
+        },
+      }),
+    )!;
+    expect(accountLowQuotaWindow(expired, NOW)).toBeNull();
   });
 });

@@ -29,7 +29,7 @@ const run: Command["run"] = async (argv, { io, deps, auth }) => {
       "--secret",
       "--golden",
     ],
-    ["--armada-access", "--keep-after-merge"],
+    ["--armada-access", "--keep-after-merge", "--force"],
   );
   if (usesHostLaunch(single(args, "--provider"))) {
     return launchDocker(args, io, { ...auth, fetch: deps.fetch ?? auth.fetch }, deps.sandboxFile);
@@ -48,6 +48,7 @@ const run: Command["run"] = async (argv, { io, deps, auth }) => {
     "--connections",
     "--no-connections",
     "--keep-after-merge",
+    "--force",
     "--armada-access",
     "--max-active-children",
     "--idempotency-key",
@@ -95,6 +96,7 @@ const run: Command["run"] = async (argv, { io, deps, auth }) => {
     {
       ...(flag(args, "--no-connections") ? { connections: [] } : {}),
       ...(flag(args, "--keep-after-merge") ? { stopWhenWorkMerged: false } : {}),
+      ...(flag(args, "--force") ? { force: true } : {}),
       ...(values(args, "--skill").length ? { skills: values(args, "--skill") } : {}),
       ...(connections === undefined ? {} : { connections: connections.split(",").map((id) => id.trim()) }),
       ...(idempotencyKey === undefined ? {} : { idempotencyKey }),
@@ -143,9 +145,9 @@ export default {
   name: "new",
   summary: "Launch an agent sandbox",
   usage: {
-    sandboxes: `  armada new <snapshot> --agent ${agentChoices} --provider boat|modal ["prompt"] [--model <id>] [--reasoning-effort <level>] [--credential-id <id>] [--repo <dir|owner/repo>] [--ttl 4h] [--skill <pin>] [--connections <id,...> | --no-connections] [--keep-after-merge] [--armada-access [--max-active-children <1..100>]] [--idempotency-key KEY] [--org <org>] [--json]
+    sandboxes: `  armada new <snapshot> --agent ${agentChoices} --provider boat|modal ["prompt"] [--model <id>] [--reasoning-effort <level>] [--credential-id <id>] [--repo <dir|owner/repo>] [--ttl 4h] [--skill <pin>] [--connections <id,...> | --no-connections] [--keep-after-merge] [--force] [--armada-access [--max-active-children <1..100>]] [--idempotency-key KEY] [--org <org>] [--json]
                                            Fork a snapshot into a sandbox (see new --help)
-  armada new [prompt] --provider docker [--host UUID|NAME | --golden UUID] --agent ${agentChoices} [--credential-id UUID] [--credential-version N] [--repo owner/repo[@branch]] [--variable KEY:UUID:V] [--secret KEY:UUID:V] [--idempotency-key KEY] [--ttl 4h] [--org ORG] [--json]
+  armada new [prompt] --provider docker [--host UUID|NAME | --golden UUID] --agent ${agentChoices} [--credential-id UUID] [--credential-version N] [--repo owner/repo[@branch]] [--variable KEY:UUID:V] [--secret KEY:UUID:V] [--idempotency-key KEY] [--ttl 4h] [--force] [--org ORG] [--json]
                                            Launch on a registered Docker host (see new --help)`,
   },
   help: `Usage: armada new <snapshot> --provider boat|modal --agent ${agentChoices} ["prompt"] [options]
@@ -163,6 +165,7 @@ Boat/Modal options:
   --connections <id,...>                 Explicit MCP connections.
   --no-connections                       Opt out; omission uses server defaults.
   --keep-after-merge                     Disable automatic stopping after merged work.
+  --force                                Override the 10% low-quota launch reserve.
   --armada-access                        Enable scoped Armada child access.
   --max-active-children <1..100>          Requires --armada-access.
   --org <org> --json                     Organization selector and machine output.
@@ -171,7 +174,7 @@ Docker form:
   armada new [prompt] --provider docker --agent ${agentChoices} [--org NAME|UUID]
     [--host UUID|NAME | --golden snapshot-UUID] [--credential-id UUID]
     [--repo owner/repo[@branch] ...] [--variable KEY:UUID:VERSION ...]
-    [--secret KEY:UUID:VERSION ...] [--idempotency-key KEY] [--ttl <duration>] [--json]
+    [--secret KEY:UUID:VERSION ...] [--idempotency-key KEY] [--ttl <duration>] [--force] [--json]
     [--model <id>] [--reasoning-effort <level>] [--credential-version <version>]
     [--skill org/slug@version|slug@version ...] [--connections <id,...> | --no-connections]
 Uses the official Armada environment or an existing host-local snapshot.

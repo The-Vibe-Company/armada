@@ -123,7 +123,11 @@ export async function launchOnDockerHost(
   const org = formString(data, "org");
   const hostId = formString(data, "hostId");
   const idempotencyKey = formString(data, LAUNCH_KEY_FIELD);
+  const rawForce = data.get("force");
+  const force = formString(data, "force");
   if (!isUuid(org) || !isUuid(hostId)) return fail("That request is not valid.");
+  if (data.getAll("force").length > 1 || (rawForce !== null && rawForce !== "" && rawForce !== "on"))
+    return fail("That request is not valid.");
   if (isUuid(idempotencyKey))
     return fail(PREVIOUS_DOCKER_LAUNCH, { href: `/sandboxes/${idempotencyKey}`, label: "Inspect previous sandbox" });
   if (!isDockerLaunchKey(idempotencyKey)) return fail("That launch key is not valid.");
@@ -192,6 +196,7 @@ export async function launchOnDockerHost(
           reasoningEffort: choice.args.reasoningEffort,
           ...(ttl.value === undefined ? {} : { ttlSeconds: ttl.value }),
           ...(prompt ? { prompt } : {}),
+          ...(force === "on" ? { force: true } : {}),
         }),
         ...(skills.length ? { skills } : {}),
         ...(connections === undefined ? {} : { connections }),
@@ -203,7 +208,7 @@ export async function launchOnDockerHost(
     if (!(error instanceof ControlError)) throw error;
     if (error.outcomeUnknown || error.code === "outcome_unknown")
       return fail(UNKNOWN_DOCKER_LAUNCH, { href: "/sandboxes?owner=me&sort=newest", label: "See newest sandboxes" });
-    return fail(dockerHostActionFailure(error.status, "launch", error.code));
+    return fail(dockerHostActionFailure(error.status, "launch", error.code, error.message));
   }
   revalidatePath("/sandboxes");
   // The dialog navigates once it has forgotten this launch's request key, so a later launch is a new request.

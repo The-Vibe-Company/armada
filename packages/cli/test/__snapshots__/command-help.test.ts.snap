@@ -36,9 +36,9 @@ Quick start / common examples:
 Usage: armada [global options] <command> [arguments]
 
 Sandboxes:
-  armada new <snapshot> --agent claude|codex|opencode|antigravity --provider boat|modal ["prompt"] [--model <id>] [--reasoning-effort <level>] [--credential-id <id>] [--repo <dir|owner/repo>] [--ttl 4h] [--skill <pin>] [--connections <id,...> | --no-connections] [--keep-after-merge] [--armada-access [--max-active-children <1..100>]] [--idempotency-key KEY] [--org <org>] [--json]
+  armada new <snapshot> --agent claude|codex|opencode|antigravity --provider boat|modal ["prompt"] [--model <id>] [--reasoning-effort <level>] [--credential-id <id>] [--repo <dir|owner/repo>] [--ttl 4h] [--skill <pin>] [--connections <id,...> | --no-connections] [--keep-after-merge] [--force] [--armada-access [--max-active-children <1..100>]] [--idempotency-key KEY] [--org <org>] [--json]
                                            Fork a snapshot into a sandbox (see new --help)
-  armada new [prompt] --provider docker [--host UUID|NAME | --golden UUID] --agent claude|codex|opencode|antigravity [--credential-id UUID] [--credential-version N] [--repo owner/repo[@branch]] [--variable KEY:UUID:V] [--secret KEY:UUID:V] [--idempotency-key KEY] [--ttl 4h] [--org ORG] [--json]
+  armada new [prompt] --provider docker [--host UUID|NAME | --golden UUID] --agent claude|codex|opencode|antigravity [--credential-id UUID] [--credential-version N] [--repo owner/repo[@branch]] [--variable KEY:UUID:V] [--secret KEY:UUID:V] [--idempotency-key KEY] [--ttl 4h] [--force] [--org ORG] [--json]
                                            Launch on a registered Docker host (see new --help)
   armada ls [--status STATUS | --active] [--ref REF] [--agent|--harness claude|codex|opencode|antigravity] [--golden UUID] [--owner UUID|me] [--page N] [--limit 1..200] [--wide] [--org ORG] [--json] [--page-info]
                                            List visible sandboxes (default page size 25)
@@ -155,6 +155,7 @@ Boat/Modal options:
   --connections <id,...>                 Explicit MCP connections.
   --no-connections                       Opt out; omission uses server defaults.
   --keep-after-merge                     Disable automatic stopping after merged work.
+  --force                                Override the 10% low-quota launch reserve.
   --armada-access                        Enable scoped Armada child access.
   --max-active-children <1..100>          Requires --armada-access.
   --org <org> --json                     Organization selector and machine output.
@@ -163,7 +164,7 @@ Docker form:
   armada new [prompt] --provider docker --agent claude|codex|opencode|antigravity [--org NAME|UUID]
     [--host UUID|NAME | --golden snapshot-UUID] [--credential-id UUID]
     [--repo owner/repo[@branch] ...] [--variable KEY:UUID:VERSION ...]
-    [--secret KEY:UUID:VERSION ...] [--idempotency-key KEY] [--ttl <duration>] [--json]
+    [--secret KEY:UUID:VERSION ...] [--idempotency-key KEY] [--ttl <duration>] [--force] [--json]
     [--model <id>] [--reasoning-effort <level>] [--credential-version <version>]
     [--skill org/slug@version|slug@version ...] [--connections <id,...> | --no-connections]
 Uses the official Armada environment or an existing host-local snapshot.

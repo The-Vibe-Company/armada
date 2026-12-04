@@ -13,7 +13,9 @@ import { LaunchDialogContent } from "@/components/launch-surface";
 import { LaunchTools, useLaunchAccess } from "@/components/launch-tools";
 import { SkillPicker } from "@/components/skill-picker";
 import { Button } from "@/components/ui/button";
+import { Checkbox } from "@/components/ui/checkbox";
 import { Dialog, DialogTrigger } from "@/components/ui/dialog";
+import { Label } from "@/components/ui/label";
 import type { ActionResult } from "@/lib/action";
 import { CONNECTION_CHOICE_FIELD } from "@/lib/connections";
 import {
@@ -27,7 +29,13 @@ import {
 import { launchHoldIds } from "@/lib/launch-composer";
 import { LAUNCH_KEY_FIELD, type LaunchKey, launchKeyFor } from "@/lib/launch-key";
 import { initialLaunchSelection, type LaunchStartTarget } from "@/lib/launch-picker";
-import { accountProblem, accountsFor, type LaunchAccounts } from "@/lib/model-accounts";
+import {
+  accountLowQuotaWindow,
+  accountProblem,
+  accountsFor,
+  compactResetTime,
+  type LaunchAccounts,
+} from "@/lib/model-accounts";
 
 /**
  * Launch a sandbox on one Docker host (#1380): an agent the server runs on Docker, from Armada's image, which the person never chooses (#1507,
@@ -140,6 +148,24 @@ export function DockerLaunchForm({
     setCredential(initialLaunchSelection(accounts, MODEL_CATALOG, harness).credentialId);
   }
   const [blocked, setBlocked] = useState(false);
+  const [forceLaunch, setForceLaunch] = useState(false);
+  const [forceSelection, setForceSelection] = useState(`${harness}:${credential}`);
+  const currentSelection = `${harness}:${credential}`;
+  if (forceSelection !== currentSelection) {
+    setForceSelection(currentSelection);
+    if (forceLaunch) setForceLaunch(false);
+  }
+  const selectedAccount =
+    accounts.state === "ready"
+      ? accountsFor(accounts.accounts, harness).find((account) => account.id === credential)
+      : undefined;
+  const lowQuotaWindow =
+    accounts.state === "ready" && selectedAccount && accountProblem(selectedAccount, accounts.now) === null
+      ? accountLowQuotaWindow(selectedAccount, accounts.now)
+      : null;
+  const lowQuotaReset =
+    lowQuotaWindow && accounts.state === "ready" ? compactResetTime(lowQuotaWindow.resetsAt, accounts.now) : null;
+  const lowQuotaAlertId = `${id}-low-quota`;
   const usable = hasUsableAccount(harness) && !blocked;
 
   useEffect(() => {
@@ -182,11 +208,14 @@ export function DockerLaunchForm({
     [storage, router],
   );
 
-  const holds = launchHoldIds(id, {
-    source: Boolean(launchBlockedReason),
-    account: !usable || accounts.state === "unavailable",
-    tools: access.held,
-  });
+  const holds = [
+    ...launchHoldIds(id, {
+      source: Boolean(launchBlockedReason),
+      account: !usable || accounts.state === "unavailable",
+      tools: access.held,
+    }),
+    ...(lowQuotaWindow && !forceLaunch ? [lowQuotaAlertId] : []),
+  ];
   return (
     <div ref={root}>
       <ActionForm
@@ -197,6 +226,7 @@ export function DockerLaunchForm({
             <input type="hidden" name="org" value={orgId} />
             <input type="hidden" name="hostId" value={hostId} />
             <input type="hidden" name={CONNECTION_CHOICE_FIELD} value={access.explicit ? "explicit" : "defaults"} />
+            {lowQuotaWindow && forceLaunch && <input type="hidden" name="force" value="on" />}
             <LaunchComposer
               id={id}
               headline={`What should we build on ${hostName}?`}
@@ -244,6 +274,23 @@ export function DockerLaunchForm({
                     requireNamedAccount
                     onPick={() => setModelOpen(true)}
                   />
+                  {lowQuotaWindow && selectedAccount && (
+                    <div id={lowQuotaAlertId} role="alert" tabIndex={-1} className="space-y-2 border-warning text-sm">
+                      <p className="text-warning">
+                        {selectedAccount.name} has {lowQuotaWindow.leftPercent}% quota remaining on{" "}
+                        {lowQuotaWindow.label}
+                        {lowQuotaReset ? ` (${lowQuotaReset})` : ""}. New launches are paused at or below 10% so running
+                        sandboxes can finish cleanly.
+                      </p>
+                      <Label className="flex min-h-9 cursor-pointer items-center gap-2 font-normal text-foreground">
+                        <Checkbox
+                          checked={forceLaunch}
+                          onCheckedChange={(checked) => setForceLaunch(checked === true)}
+                        />
+                        Force launch anyway (override 10% quota reserve)
+                      </Label>
+                    </div>
+                  )}
                   {access.alerts(() => {}, id)}
                   {result}
                 </>

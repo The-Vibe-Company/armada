@@ -39,6 +39,7 @@ export type LaunchArgs = {
   credentialId?: string;
   /** Opt-in owner-scoped child access; never inferred from account availability. */
   armadaAccess?: true;
+  force?: true;
   /** An explicit machine size; absent, the server resolves the repository, then golden default (`@armada/core`). */
   size?: MachineSize;
   /** The golden has size defaults the server must resolve: the launch needs the versioned sized route. */
@@ -66,6 +67,7 @@ export function launchArgs(
     repo?: string;
     size?: string;
     armadaAccess?: string;
+    force?: string;
   } & ModelFields,
   trustedLaunchOptions?: unknown,
 ): Parsed<Omit<LaunchArgs, "connections">> {
@@ -76,6 +78,7 @@ export function launchArgs(
     return { ok: false, error: "That request is not valid." };
   }
   if (fields.armadaAccess && fields.armadaAccess !== "on") return { ok: false, error: "That request is not valid." };
+  if (fields.force && fields.force !== "on") return { ok: false, error: "That request is not valid." };
   if (fields.armadaAccess === "on" && harness !== "codex")
     return { ok: false, error: "Armada access is available for Codex only." };
   const provider = fields.provider;
@@ -104,6 +107,7 @@ export function launchArgs(
       org: fields.org,
       harness,
       ...(fields.armadaAccess === "on" ? { armadaAccess: true } : {}),
+      ...(fields.force === "on" ? { force: true } : {}),
       ...(repo ? { repo } : {}),
       ...(size ? { size: size as MachineSize } : {}),
       model: choice.args.model,
