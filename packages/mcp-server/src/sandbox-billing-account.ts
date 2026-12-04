@@ -22,7 +22,11 @@ export function createSandboxBillingAccount(sql: Sql) {
       )
     ).rows[0];
     return row
-      ? { ...row, billing: row.kind === "codex_auth" || row.kind === "claude_oauth" ? "subscription" : "api-key" }
+      ? {
+          ...row,
+          billing:
+            row.kind === "codex_auth" || row.kind === "claude_oauth" || row.kind === "zai" ? "subscription" : "api-key",
+        }
       : null;
   };
 }

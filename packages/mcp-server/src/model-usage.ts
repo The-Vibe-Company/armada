@@ -12,6 +12,7 @@ import {
 } from "@armada/core/model-quota";
 import type { Caller } from "./caller.ts";
 import { codexReading } from "./model-usage-codex.ts";
+import { persistZaiQuotaSnapshot, pollZaiAccountQuota } from "./zai-quota.ts";
 
 /** These native records belong to the credential owner, not the sandbox audience. */
 export function isPrivateModelEvent(event: AgentEvent): boolean {
@@ -242,6 +243,7 @@ export function createModelUsageApi(
   sql: Sql,
   now: () => Date = () => new Date(),
   readSignal: () => AbortSignal = () => AbortSignal.timeout(5000),
+  options?: { encryptionKey?: string; fetch?: typeof fetch },
 ): ModelUsageApi {
   const cache = new Map<string, { cursor?: string | undefined; checked: number; value: ModelUsage }>();
   const inFlight = new Map<string, Promise<ModelUsage>>();
@@ -252,13 +254,16 @@ export function createModelUsageApi(
       const queryAuthorization = () =>
         sql.query<{
           version: number;
+          kind?: string;
+          value_enc?: Uint8Array | null;
           sandbox_id: string | null;
           quota_observed_at?: string | Date | null;
           quota_payload?: AccountQuotaPayload | null;
         }>(
-          `select c.version,visible.id as sandbox_id,q.observed_at as quota_observed_at,q.payload as quota_payload
+          `select c.version,c.kind::text as kind,case when c.kind='zai' then c.value_enc else null end as value_enc,
+           visible.id as sandbox_id,q.observed_at as quota_observed_at,q.payload as quota_payload
            from public.credentials c
-           left join public.account_quota q on $2::uuid is null and q.account_id=c.id and q.account_version=c.version
+           left join public.account_quota q on ($2::uuid is null or c.kind='zai') and q.account_id=c.id and q.account_version=c.version
            left join lateral (
              select s.id from public.sandboxes s join public.goldens g on g.id=s.golden_id
              where s.credential_id=c.id and s.credential_version=c.version and s.deleted_at is null
@@ -279,22 +284,65 @@ export function createModelUsageApi(
       const authorize = () => withinBudget(budget, queryAuthorization);
       const permitted = await authorize();
       const row = permitted.rows[0];
-      const version = row?.version;
-      if (version === undefined) throw new VaultError("not_found", "No authorized pinned account.");
+      if (!row || row.version === undefined) throw new VaultError("not_found", "No authorized pinned account.");
+      const version = row.version;
       const fresh = (result: ModelUsage): ModelUsage => withFreshness(result, now().getTime());
-      if (
-        !sandboxId &&
-        row?.quota_observed_at &&
+      const persisted =
+        (!sandboxId || row.kind === "zai") &&
+        row.quota_observed_at &&
         row.quota_payload &&
         typeof row.quota_payload === "object" &&
         !Array.isArray(row.quota_payload)
-      ) {
-        const observedAt =
-          row.quota_observed_at instanceof Date
-            ? row.quota_observed_at.toISOString()
-            : new Date(row.quota_observed_at).toISOString();
-        return fresh(modelUsageFromPayload(id, version, observedAt, row.quota_payload));
+          ? fresh(modelUsageFromPayload(id, version, new Date(row.quota_observed_at).toISOString(), row.quota_payload))
+          : null;
+      if (row.kind === "zai") {
+        if (sandboxId && !row.sandbox_id) throw new VaultError("not_found", "No authorized pinned sandbox.");
+        if (persisted?.status === "fresh") return persisted;
+        const fallback: ModelUsage = persisted ?? {
+          accountId: id,
+          version,
+          status: "unavailable",
+          observedAt: null,
+          windows: [],
+        };
+        const assertZaiAuth = async (signal: AbortSignal) => {
+          const cur = (await withinBudget(signal, queryAuthorization)).rows[0];
+          if (cur?.version !== version || (sandboxId && cur.sandbox_id !== row.sandbox_id))
+            throw new VaultError("not_found", "Pinned account authorization changed during usage read.");
+        };
+        const zaiKey = `zai:${id}:${version}`;
+        const pendingZai = inFlight.get(zaiKey);
+        if (pendingZai) {
+          const shared = await withinBudget(budget, () => pendingZai).catch(() => undefined);
+          await assertZaiAuth(AbortSignal.timeout(1000));
+          return shared ? fresh(shared) : fallback;
+        }
+        if (inFlight.size >= 1000) return fallback;
+        const flight = Promise.resolve()
+          .then(async () => {
+            try {
+              const polled = row.value_enc
+                ? await withinBudget(budget, () =>
+                    pollZaiAccountQuota(row.value_enc!, { ...options, now: () => now().getTime(), signal: budget }),
+                  )
+                : null;
+              await assertZaiAuth(budget);
+              if (!polled) return fallback;
+              await persistZaiQuotaSnapshot(sql, id, version, polled).catch(() => {});
+              return fresh(modelUsageFromPayload(id, version, polled.observedAt, polled.payload));
+            } catch (error) {
+              if (error instanceof VaultError) throw error;
+              await assertZaiAuth(AbortSignal.timeout(1000));
+              return fallback;
+            }
+          })
+          .finally(() => {
+            if (inFlight.get(zaiKey) === flight) inFlight.delete(zaiKey);
+          });
+        inFlight.set(zaiKey, flight);
+        return flight;
       }
+      if (persisted) return persisted;
       const boundSandbox = row?.sandbox_id;
       if (!boundSandbox) {
         if (sandboxId) throw new VaultError("not_found", "No authorized pinned sandbox.");

@@ -242,16 +242,20 @@ export async function prepareGoldenLaunch(
   if (!snapshot) throw new GoldenError("conflict", `Golden '${golden.name}' has no snapshot yet.`);
   const credentials = await stores.credentials.resolve(actor, harness, request.credentialId, options.credentialVersion);
   if (!credentials.binding) throw new VaultError("credential_binding_required", LAUNCH_CREDENTIAL_BINDING_GUIDANCE);
-  if (credentials.morphModels) {
-    const models = credentials.morphModels;
+  const planModels = credentials.morphModels
+    ? { models: credentials.morphModels, error: "Choose a Morph plan model configured on this account." }
+    : credentials.zaiModels
+      ? { models: credentials.zaiModels, error: "Choose a Z.ai Coding Plan model configured on this account." }
+      : null;
+  if (planModels) {
+    const { models, error } = planModels;
     const prefix = `${OPENCODE_CONNECTION_PROVIDER}/`;
-    let selected = request.model ?? models[0]!;
+    let selected = request.model ?? models[0];
     if (harness === "opencode" && request.model?.startsWith(prefix)) {
       const upstream = request.model.slice(prefix.length);
       if (models.includes(upstream)) selected = upstream;
     }
-    if (!models.includes(selected))
-      throw new LaunchError("invalid_request", "Choose a Morph plan model configured on this account.");
+    if (selected === undefined || !models.includes(selected)) throw new LaunchError("invalid_request", error);
     choice.model = harness === "opencode" ? `${prefix}${selected}` : selected;
   }
   if (harness === "opencode") {
@@ -259,7 +263,7 @@ export async function prepareGoldenLaunch(
     if (configured) {
       const endpoint = parseOpenCodeEndpoint(JSON.parse(configured));
 
-      if (!credentials.morphModels && endpoint.models.includes(choice.model))
+      if (!planModels && endpoint.models.includes(choice.model))
         choice.model = `${OPENCODE_CONNECTION_PROVIDER}/${choice.model}`;
       const wanted = choice.model;
       if (!endpoint.models.some((id) => wanted === `${OPENCODE_CONNECTION_PROVIDER}/${id}`))
