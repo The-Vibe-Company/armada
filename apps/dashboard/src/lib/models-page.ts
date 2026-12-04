@@ -20,7 +20,7 @@ export function modelsPageExhaustion(account: ModelAccount, now: number) {
 
 /** Custom endpoints declare model IDs, but do not declare a default. Never invent one. */
 export function modelsPageModel(account: ModelAccount, harness: Harness): string {
-  if (account.kind === "morph") return account.models?.[0]?.model ?? "Model list unavailable";
+  if (account.kind === "morph" || account.kind === "zai") return account.models?.[0]?.model ?? "Model list unavailable";
   if (account.models?.length) return "the model you choose at launch";
   return MODEL_CATALOG[harness].defaultModel;
 }

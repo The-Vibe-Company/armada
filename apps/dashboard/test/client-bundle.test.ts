@@ -32,6 +32,7 @@ test("the dashboard imports only browser-safe Armada core entry points", () => {
         "@armada/core/machine-capabilities",
         "@armada/core/model-quota",
         "@armada/core/relay",
+        "@armada/core/zai-coding-plan",
       ]).toContain(specifier);
   }
 });

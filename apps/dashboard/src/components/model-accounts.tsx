@@ -11,6 +11,7 @@ import {
   MORPH_MODEL_IDS,
   shellQuote,
 } from "@armada/core";
+import { ZAI_MODEL_IDS } from "@armada/core/zai-coding-plan";
 import {
   ChevronDownIcon,
   ChevronRightIcon,
@@ -711,9 +712,9 @@ export function AccountRow({
                       opener.current = "row";
                       setDialog("replace");
                     }}
-                    aria-label={`${info.billing === "subscription" ? "Reconnect" : "Replace key"}, ${account.name}`}
+                    aria-label={`${info.billing === "subscription" && account.kind !== "zai" ? "Reconnect" : "Replace key"}, ${account.name}`}
                   >
-                    {info.billing === "subscription" ? "Reconnect" : "Replace key"}
+                    {info.billing === "subscription" && account.kind !== "zai" ? "Reconnect" : "Replace key"}
                   </Button>
                 ) : null}
 
@@ -765,10 +766,10 @@ export function AccountRow({
                     {!state.needsAction && (
                       <DropdownMenuItem onSelect={() => setDialog("replace")}>
                         <KeyRoundIcon />{" "}
-                        {info.billing === "subscription"
-                          ? "Reconnect"
-                          : account.kind === "morph"
-                            ? "Replace key or edit model list"
+                        {account.kind === "morph" || account.kind === "zai"
+                          ? "Replace key or edit model list"
+                          : info.billing === "subscription"
+                            ? "Reconnect"
                             : `Replace ${secretWord}`}
                       </DropdownMenuItem>
                     )}
@@ -849,7 +850,9 @@ function ProviderMark({ kind }: { kind: AccountKind }) {
         ? "O"
         : kind === "morph"
           ? "M"
-          : "OC";
+          : kind === "zai"
+            ? "Z"
+            : "OC";
   return (
     <span
       aria-hidden
@@ -1053,7 +1056,7 @@ function AccountEditDialog({
       ? "Save limit"
       : mode === "rename"
         ? "Save name"
-        : account.kind === "morph" && account.models?.length
+        : (account.kind === "morph" || account.kind === "zai") && account.models?.length
           ? "Save account"
           : `Save ${info.valueLabel}`;
   return (
@@ -1153,9 +1156,9 @@ function AccountEditDialog({
               ) : (
                 <SecretField idPrefix={id} kind={account.kind} />
               )}
-              {account.kind === "morph" &&
+              {(account.kind === "morph" || account.kind === "zai") &&
                 (account.models?.length ? (
-                  <MorphModelField idPrefix={id} models={account.models.map(({ model }) => model)} />
+                  <PlanModelField kind={account.kind} idPrefix={id} models={account.models.map(({ model }) => model)} />
                 ) : (
                   <p className="text-sm text-muted-foreground">
                     The model list could not be loaded. Reload Models to edit it. Saving here replaces only the key.
@@ -1305,14 +1308,22 @@ function VisibilityDialog({
 }
 
 /** The pasted value: a password field for a token or key, a text area for a Codex auth.json. Never prefilled. */
-function MorphModelField({ idPrefix, models }: { idPrefix: string; models: readonly string[] }) {
-  const id = `${idPrefix}-morph-models`;
+function PlanModelField({
+  kind,
+  idPrefix,
+  models,
+}: {
+  kind: "morph" | "zai";
+  idPrefix: string;
+  models: readonly string[];
+}) {
+  const id = `${idPrefix}-${kind}-models`;
   return (
     <div className="space-y-2">
-      <Label htmlFor={id}>Morph model IDs</Label>
+      <Label htmlFor={id}>{kind === "zai" ? "Z.ai Coding Plan model IDs" : "Morph model IDs"}</Label>
       <Textarea
         id={id}
-        name="morphModels"
+        name={kind === "zai" ? "zaiModels" : "morphModels"}
         defaultValue={models.join("\n")}
         aria-describedby={`${id}-hint`}
         rows={4}
@@ -1674,7 +1685,18 @@ function OpenCodeReplacementFields({ idPrefix }: { idPrefix: string }) {
 /* ---------------------------------------------------------------- add an account */
 
 /** Subscriptions sign in; every other connection starts from a provider preset (#1483). */
-const SUBSCRIPTION_KINDS = ACCOUNT_KINDS.filter((value) => KIND_INFO[value].billing === "subscription");
+const SUBSCRIPTION_KINDS = ACCOUNT_KINDS.filter(
+  (value) => KIND_INFO[value].billing === "subscription" && !connectionPreset(value),
+);
+const PRIMARY_ADD_CHOICES = [
+  "claude_oauth",
+  "anthropic",
+  "codex_auth",
+  "openai",
+  "morph",
+  "zai",
+  "antigravity",
+] as const;
 /** A subscription kind, or a provider preset; a plain-key kind's id is also its preset's id. */
 type AddChoice = AccountKind | ConnectionPresetId | "your-endpoint" | "your-endpoint-claude";
 
@@ -1791,9 +1813,9 @@ export function AddAccountDialog({
       if (close) setOpen(false);
     });
   };
-  const subscription = info.billing === "subscription";
   const pasteSignIn = PASTE_SIGN_IN[kind];
-  const command = subscription
+  const terminalSignIn = Boolean(pasteSignIn);
+  const command = terminalSignIn
     ? `${kind === "claude_oauth" ? "claude setup-token && armada account import claude" : "armada account login codex"} --name ${shellQuote(name.trim() || info.label)}${scope === "org" ? ` --org ${shellQuote(orgId)}` : ""}${maxAgents ? ` --max-agents ${Number(maxAgents)}` : " --unlimited"}`
     : null;
 
@@ -1811,7 +1833,7 @@ export function AddAccountDialog({
 
   // Read only safe metadata. Capture a baseline so an existing namesake cannot close the dialog.
   useEffect(() => {
-    if (!open || !subscription) return;
+    if (!open || !terminalSignIn) return;
     let stopped = false;
     let timer: ReturnType<typeof setTimeout>;
     let baseline: Set<string> | null = null;
@@ -1845,7 +1867,7 @@ export function AddAccountDialog({
       stopped = true;
       clearTimeout(timer);
     };
-  }, [open, subscription, orgId, kind, name, scope, info.label, router]);
+  }, [open, terminalSignIn, orgId, kind, name, scope, info.label, router]);
 
   useEffect(() => {
     if (open)
@@ -1941,7 +1963,10 @@ export function AddAccountDialog({
             </div>
           )
         : secretFields}
-      {kind === "morph" && <MorphModelField idPrefix={id} models={MORPH_MODEL_IDS} />}
+      {kind === "zai" && <p className="text-xs text-muted-foreground">{info.hint}</p>}
+      {(kind === "morph" || kind === "zai") && (
+        <PlanModelField kind={kind} idPrefix={id} models={kind === "zai" ? ZAI_MODEL_IDS : MORPH_MODEL_IDS} />
+      )}
       <Label htmlFor={`${id}-default-account`} className="flex items-center gap-2 text-sm font-normal">
         <Checkbox id={`${id}-default-account`} name="default" value="on" />
         Make it the default for {info.harnessLabel}
@@ -2015,7 +2040,7 @@ export function AddAccountDialog({
           <fieldset className="space-y-2" disabled={signInPending || !!login || saving}>
             <legend className="mb-2 text-sm font-medium">Kind</legend>
             <div className="overflow-hidden rounded-lg border divide-y">
-              {(["claude_oauth", "anthropic", "codex_auth", "openai", "morph", "antigravity"] as const).map((value) => (
+              {PRIMARY_ADD_CHOICES.map((value) => (
                 <label
                   key={value}
                   className={cn(
@@ -2040,7 +2065,7 @@ export function AddAccountDialog({
                         ? "The token from claude setup-token"
                         : value === "codex_auth"
                           ? "The contents of ~/.codex/auth.json"
-                          : value === "morph"
+                          : value === "morph" || value === "zai"
                             ? connectionPreset(value)?.hint
                             : value === "antigravity"
                               ? "Google account or Gemini API key"
@@ -2512,7 +2537,7 @@ function PersonalDefaultSentence({
             });
           }}
         >
-          {KIND_INFO[account.kind].billing === "subscription" ? "Reconnect" : "Replace key"}
+          {KIND_INFO[account.kind].billing === "subscription" && account.kind !== "zai" ? "Reconnect" : "Replace key"}
         </Button>
       )}
       {!account &&

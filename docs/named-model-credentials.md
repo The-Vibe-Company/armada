@@ -42,6 +42,19 @@ Over-cap starts refuse before allocation; lowering a cap leaves existing running
 agents alone. Limit edits do not rotate the secret or account binding version.
 See [Morph](morph.md) for models and runtime restrictions.
 
+Z.ai Coding Plan accounts (`zai`) support Claude Code and OpenCode with GLM coding
+models (defaulting to `glm-5`, `glm-4.7`, `glm-4.6`, `glm-4.5`, and `glm-4.5-air`).
+Add one in the dashboard under Models (`/harness` -> **Add an account** -> **Z.ai Coding Plan**)
+with a Coding Plan API key from z.ai (API Keys -> Coding Plan) and an optional custom
+model list, or through the CLI:
+
+```sh
+armada account add zai --name Work --file /path/to/zai-key
+```
+
+Rotating a Z.ai Coding Plan key with `--id <uuid> --expected-version <n>` (or without a
+model list in the dashboard) preserves the saved model list.
+
 `account add <kind>` without an account name updates the sole row of that kind.
 `account rm --kind <kind>` removes it. If a kind has multiple rows, supply an account ID. Legacy set also rejects duplicate
 accounts of another compatible kind in that harness, before writing anything. Legacy kind writes preserve
@@ -120,6 +133,11 @@ running sandboxes without triggering extra inference or credential rotation:
   native credits).
 - **Antigravity (Google OAuth)**: polls `v1internal:retrieveUserQuota` best-effort
   and emits private `antigravity/quota` per-model utilization buckets.
+- **Z.ai Coding Plan**: `armada-server` polls `https://api.z.ai/api/monitor/usage/quota/limit`
+  directly (on `creds/accounts/usage` reads and after completed sandbox turns, deduplicated
+  and throttled) and persists the 5h (`five_hour`) and 7d (`seven_day`) token-limit
+  windows into `public.account_quota`. Both windows surface in `/harness`, `armada account ls`,
+  and the 10% low-quota launch reserve.
 
 Raw quota events stay private (filtered from public sandbox logs and redacted
 through strict field allowlists in the runtime journal). When

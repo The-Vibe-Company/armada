@@ -30,6 +30,7 @@ import {
   replacementClaudeAccountValue,
   replacementCodexAccountValue,
   replacementOpenCodeAccountValue,
+  zaiAccountValue,
 } from "@/lib/model-connection-input";
 import { createClient } from "@/lib/supabase/server";
 
@@ -169,9 +170,11 @@ export async function addAccount(_previous: ActionResult | null, data: FormData)
     fromPreset ??
     (kind === "morph"
       ? morphAccountValue(data)
-      : data.get("customEndpoint") === "on"
-        ? customAccountValue(kind as AccountKind, data)
-        : secret(kind as AccountKind, raw));
+      : kind === "zai"
+        ? zaiAccountValue(data)
+        : data.get("customEndpoint") === "on"
+          ? customAccountValue(kind as AccountKind, data)
+          : secret(kind as AccountKind, raw));
   if (!value.ok) return fail(value.error);
 
   let saved: Awaited<ReturnType<AccountControl["set"]>>;
@@ -238,7 +241,9 @@ export async function replaceAccountSecret(_previous: ActionResult | null, data:
           ? replacementOpenCodeAccountValue(data)
           : kind === "morph"
             ? morphAccountValue(data, { replacing: true })
-            : secret(kind as AccountKind, data.get("value")));
+            : kind === "zai"
+              ? zaiAccountValue(data, { replacing: true })
+              : secret(kind as AccountKind, data.get("value")));
   if (!value.ok) return fail(value.error);
   try {
     const saved = await context.control.set({
