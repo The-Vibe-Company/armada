@@ -622,8 +622,8 @@ function mapVisibilityError(error: unknown, visibility: AccountVisibility) {
     return new VaultError(
       "conflict",
       visibility === "personal"
-        ? "Another sandbox owner or a pending launch still uses this account."
-        : "An agent outside the destination organization or a pending launch still uses this account.",
+        ? "Another member has a running agent or pending launch using this account."
+        : "A running agent outside the destination organization or a pending launch still uses this account.",
     );
   }
   return new VaultError("unavailable", "The database refused the account visibility change.");

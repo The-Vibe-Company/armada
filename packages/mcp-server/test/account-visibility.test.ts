@@ -192,7 +192,7 @@ test("visibility round-trip supports same-kind coexistence, legacy privatization
   ).toBe(people.admin);
 });
 
-test("visibility rejects moves with cross-org sandboxes, other-member sandboxes, or pending reservations (409)", async () => {
+test("visibility rejects moves with running cross-org/other-member sandboxes or reservations (409), and allows idle/stopped ones", async () => {
   const { db, people, sharedGoldenId, openaiCredentialId } = await database();
   await db.query("update public.members set role='admin' where org_id=$1 and user_id=$2", [people.org, people.owner]);
   await db.query("insert into public.members(org_id,user_id,role) values($1,$2,'member')", [
@@ -210,20 +210,27 @@ test("visibility rejects moves with cross-org sandboxes, other-member sandboxes,
   ).rows[0]!.id;
   const { call } = controlClient(db);
 
-  await db.query(
-    `insert into public.sandboxes(boat_id,golden_id,org_id,owner_id,harness,status,stopped_at,credential_id)
-     values('cross_org_stopped',$1,$2,$3,'claude','stopped',now(),$4)`,
-    [otherGolden, people.otherOrg, people.owner, personalClaude],
-  );
+  const crossOrgSandbox = (
+    await db.query<{ id: string }>(
+      `insert into public.sandboxes(boat_id,golden_id,org_id,owner_id,harness,status,credential_id)
+       values('cross_org_running',$1,$2,$3,'claude','running',$4) returning id`,
+      [otherGolden, people.otherOrg, people.owner, personalClaude],
+    )
+  ).rows[0]!.id;
   expect(
     (await call("creds/accounts/visibility", people.owner, { id: personalClaude, visibility: "org", org: people.org }))
       .status,
   ).toBe(409);
+  await db.query("update public.sandboxes set status='stopped', stopped_at=now() where id=$1", [crossOrgSandbox]);
+  expect(
+    (await call("creds/accounts/visibility", people.owner, { id: personalClaude, visibility: "org", org: people.org }))
+      .status,
+  ).toBe(200);
 
   const otherMemberSandbox = (
     await db.query<{ id: string }>(
-      `insert into public.sandboxes(boat_id,golden_id,org_id,owner_id,harness,status,stopped_at,credential_id)
-       values('other_member_stopped',$1,$2,$3,'codex','stopped',now(),$4) returning id`,
+      `insert into public.sandboxes(boat_id,golden_id,org_id,owner_id,harness,status,credential_id)
+       values('other_member_running',$1,$2,$3,'codex','running',$4) returning id`,
       [sharedGoldenId, people.org, people.member, openaiCredentialId],
     )
   ).rows[0]!.id;
@@ -237,7 +244,7 @@ test("visibility rejects moves with cross-org sandboxes, other-member sandboxes,
     ).status,
   ).toBe(409);
 
-  await db.query("update public.sandboxes set deleted_at=now() where id=$1", [otherMemberSandbox]);
+  await db.query("update public.sandboxes set status='ready' where id=$1", [otherMemberSandbox]);
   await db.query("insert into public.account_agent_reservations(sandbox_id,account_id) values($1,$2)", [
     crypto.randomUUID(),
     openaiCredentialId,
@@ -251,6 +258,17 @@ test("visibility rejects moves with cross-org sandboxes, other-member sandboxes,
       })
     ).status,
   ).toBe(409);
+
+  await db.query("delete from public.account_agent_reservations where account_id=$1", [openaiCredentialId]);
+  expect(
+    (
+      await call("creds/accounts/visibility", people.admin, {
+        id: openaiCredentialId,
+        visibility: "personal",
+        org: people.org,
+      })
+    ).status,
+  ).toBe(200);
 });
 
 test("creds/list projects canMakePrivate for creator, legacy, non-creator admin, and member without leaking created_by", async () => {
