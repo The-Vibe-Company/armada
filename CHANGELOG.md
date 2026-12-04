@@ -1,5 +1,12 @@
 # Changelog
 
+## [14.14.3](https://github.com/The-Vibe-Company/armada/compare/v14.14.2...v14.14.3) (2026-12-04)
+
+
+### Bug Fixes
+
+* **quota:** preserve Antigravity 7d window on legacy or partial quota events ([#4472](https://github.com/The-Vibe-Company/armada/issues/4472)) ([7fe7e98](https://github.com/The-Vibe-Company/armada/commit/7fe7e98c04ef940292d8bb0f0faa4f634a6572ac))
+
 ## [14.14.2](https://github.com/The-Vibe-Company/armada/compare/v14.14.1...v14.14.2) (2026-12-04)
 
 
