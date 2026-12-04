@@ -32,7 +32,7 @@ import {
   type Sql,
   VaultError,
 } from "@armada/core/server";
-import { createModalMachine, type ModalMachineOptions, scopeKey } from "@armada/provider-modal";
+import { createModalMachine, type ModalMachineOptions, modalError, scopeKey } from "@armada/provider-modal";
 import { z } from "zod";
 import { lockAndCheckStartingLaunchAccount } from "../account-capacity.ts";
 import type { AccountTurnQueue } from "../account-turn-queue.ts";
@@ -96,7 +96,7 @@ import type { Job, JobContext, JobKind, JobResult } from "./runner.ts";
 import {
   adoptObservedModalAllocation,
   ConflictingJobRequest,
-  clearRefusedBoatCreate,
+  clearUnboundCreatingModalMachine,
   createJobsStore,
   jobRequestKey,
   queryWithJobLease,
@@ -1035,6 +1035,7 @@ export function createModalLaunchJob(
   } satisfies JobKind;
 }
 
+export const CREATE_ABSENCE_GRACE_MS = 15 * 60_000;
 const RECONCILING_ALLOCATION = "modal_launch_reconciling";
 const RECONCILE_DELAY_MS = 30_000;
 const ENROLMENT_RETRY_DELAY_MS = 1_000;
@@ -1073,6 +1074,7 @@ export async function runModalLaunch(
   context: DispatchContext,
   preparePlan: () => ModalLaunchPlan | undefined | Promise<ModalLaunchPlan | undefined>,
   provider = "modal",
+  now: () => number = Date.now,
 ) {
   const sandboxId = job.sandbox_id;
   const generation = Number(job.generation);
@@ -1092,6 +1094,9 @@ export async function runModalLaunch(
       provider_sandbox_id: string | null;
       journaled_id: string | null;
       has_intent: boolean;
+      intent_operation: string | null;
+      intent_phase: string | null;
+      dispatch_ended_at: Date;
       stop_requested: boolean;
       starting: boolean;
       enrolled: boolean;
@@ -1104,6 +1109,9 @@ export async function runModalLaunch(
       `select s.org_id, s.provider_sandbox_id, s.credential_id, s.credential_version,
               j.outcome #>> '{modal_machine,entry,machineId}' as journaled_id,
               j.outcome #> '{modal_machine,entry}' is not null as has_intent,
+              j.outcome #>> '{modal_machine,entry,operation}' as intent_operation,
+              j.outcome #>> '{modal_machine,entry,phase}' as intent_phase,
+              least(j.deadline_at, s.expires_at, coalesce(s.stop_requested_at, j.deadline_at)) as dispatch_ended_at,
               s.stop_requested_at is not null as stop_requested,
               s.status='starting' as starting,
               s.stop_requested_at is null and e.runtime_hash is not null as enrolled,
@@ -1192,6 +1200,7 @@ export async function runModalLaunch(
 
   const enrolmentInProgress = new Error("Modal launch enrolment already issued.");
   const enrolments = createRuntimeEnrolments(sql, encryptionKey);
+  const creatingAbsenceEligible = now() >= new Date(pending.dispatch_ended_at).getTime() + CREATE_ABSENCE_GRACE_MS;
   const targetIncarnation = {
     sandboxId,
     generation,
@@ -1199,6 +1208,7 @@ export async function runModalLaunch(
     handoffStaged: pending.handoff_staged,
     ticketIssued: pending.ticket_issued,
     replayingTicket: Boolean(pending.check_after && pending.bootstrap_ticket_enc),
+    creatingAbsenceEligible,
   };
   const applyPlan = (plan: ModalLaunchPlan, resolve: Parameters<typeof dispatchModalLaunch>[5]) =>
     dispatchModalLaunch(sql, job, context, plan, targetIncarnation, resolve, launchAuthorized);
@@ -1307,19 +1317,32 @@ export async function runModalLaunch(
   const observation = dispatch?.kind === "reconcile" ? dispatch.observation : undefined;
   const observed = observation?.kind === "present" ? observation.machine.machineId : null;
   const known = target.provider_sandbox_id ?? target.journaled_id;
+  const creatingAbsent =
+    !known &&
+    target.has_intent &&
+    target.intent_operation === "create" &&
+    target.intent_phase === "creating" &&
+    observation?.kind === "absent" &&
+    now() >= new Date(target.dispatch_ended_at).getTime() + CREATE_ABSENCE_GRACE_MS;
   if (
     (target.provider_sandbox_id && target.journaled_id && target.provider_sandbox_id !== target.journaled_id) ||
     (known && observed && known !== observed) ||
     (!known &&
       (target.has_intent
-        ? !observed || observation?.kind !== "present" || observation.receipt?.operation !== "create"
+        ? !creatingAbsent &&
+          (!observed || observation?.kind !== "present" || observation.receipt?.operation !== "create")
         : observed !== null))
   ) {
     return {
       status: "retry",
-      after: new Date(Date.now() + RECONCILE_DELAY_MS),
+      after: new Date(now() + RECONCILE_DELAY_MS),
       outcome: RECONCILING_ALLOCATION,
     } satisfies JobResult;
+  }
+
+  if (creatingAbsent) {
+    const cleared = await withJobLease(sql, job, (tx) => clearUnboundCreatingModalMachine(tx, job));
+    if (!cleared) throw new Error("Modal launch intent changed before absence settlement.");
   }
 
   if (!known && observed) {
@@ -1378,11 +1401,13 @@ async function dispatchModalLaunch(
     handoffStaged,
     ticketIssued,
     replayingTicket,
+    creatingAbsenceEligible,
   }: Pick<MachineIncarnation, "sandboxId" | "generation"> & {
     awaitingEnrolment: boolean;
     handoffStaged: boolean;
     ticketIssued: boolean;
     replayingTicket: boolean;
+    creatingAbsenceEligible: boolean;
   },
   resolveRuntimeTicket: (
     request: Parameters<PrepareModalTicket>[0],
@@ -1544,7 +1569,7 @@ async function dispatchModalLaunch(
           if (!(await target())) throw new ModalBootstrapRefused("Boat launch dispatch is no longer authorized.");
         },
       )
-    : createModalMachine({ ...plan.machine, journal, ...modalTicket });
+    : createModalMachine({ ...plan.machine, journal, ...modalTicket, creatingAbsenceEligible });
   const reconcile = async () => ({ kind: "reconcile", observation: await machine.observe(incarnation) }) as const;
 
   const current = reconciliationOnly ? undefined : await beforeProviderMutation(context, recovering, target);
@@ -1571,7 +1596,7 @@ async function dispatchModalLaunch(
     signal.throwIfAborted();
     if (observed?.kind === "present" && observed.receipt?.operation !== "create")
       return { kind: "dispatch_deferred" } as const;
-    let freshBoatIntent = false;
+    let freshCreateIntent = !boat && observed?.kind !== "present" && !hasModalMachineJournal(job);
     if (boat && observed?.kind !== "present") {
       const entry = await journal.read(plan.bindingRef);
       if (
@@ -1584,14 +1609,14 @@ async function dispatchModalLaunch(
         }))
       )
         return deferred;
-      freshBoatIntent = !entry;
+      freshCreateIntent = !entry;
     }
     try {
       allocated =
         observed?.kind === "present" ? observed.machine : await machine.create({ ...plan.allocation, ...incarnation });
     } catch (error) {
-      const refused = freshBoatIntent && isNonMutatingProviderRefusal(error);
-      if (!refused || !(await withJobLease(sql, job, (tx) => clearRefusedBoatCreate(tx, job)))) throw error;
+      const refused = freshCreateIntent && isNonMutatingProviderRefusal(boat ? error : modalError(error));
+      if (!refused || !(await withJobLease(sql, job, (tx) => clearUnboundCreatingModalMachine(tx, job)))) throw error;
       return { kind: "reconcile", observation: { kind: "absent" } } as const;
     }
     if (allocated.sandboxId !== sandboxId || allocated.generation !== generation)

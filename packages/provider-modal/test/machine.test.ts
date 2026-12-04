@@ -521,3 +521,68 @@ test("Modal machine create and bootstrap overlap lookups, reuse verified app and
   await retry.machine.bootstrap({ ...retryCreated, bindingRef: "runtime-binding" });
   expect(retry.counts).toMatchObject({ appFromName: 2, sandboxFromId: 1, getTags: 1, exec: 2 });
 });
+
+test("Modal machine observe proves absence for an unbound creating intent only after grace with a verified bound App", async () => {
+  const entries = new Map<string, Parameters<ModalMachineJournal["compareAndSet"]>[2]>();
+  const journal: ModalMachineJournal = {
+    read: async (key) => entries.get(key),
+    compareAndSet: async (key, revision, next) => {
+      if (entries.get(key)?.revision !== revision) return false;
+      entries.set(key, next);
+      return true;
+    },
+  };
+  let appOutcome: "ok" | "missing" = "ok";
+  let namedOutcome: "not_found" | "timeout" = "not_found";
+  const client = {
+    apps: {
+      fromName: async () => {
+        if (appOutcome === "missing") throw new NotFoundError("App missing");
+        return { appId: "app-id" };
+      },
+    },
+    images: { fromId: async (imageId: string) => ({ imageId }), delete: async () => {} },
+    sandboxes: {
+      experimentalCreate: async () => {
+        throw Object.assign(new Error("Modal create timed out"), { name: "TimeoutError" });
+      },
+      fromName: async (_app: string, _name: string, params?: { includeTerminated?: boolean }) => {
+        expect(params?.includeTerminated).toBe(true);
+        if (namedOutcome === "timeout") throw Object.assign(new Error("Modal unavailable"), { name: "TimeoutError" });
+        throw new NotFoundError("Sandbox missing");
+      },
+      fromId: async () => {
+        throw new NotFoundError("Sandbox missing");
+      },
+    },
+    cpClient: { sandboxListV2: async () => ({ sandboxes: [] }) },
+  } as unknown as SDK;
+  const open = (creatingAbsenceEligible = false) =>
+    createModalMachine({
+      client,
+      appName: "app",
+      binding: { appId: "app-id", workspace: "workspace", environment: "prod" },
+      deploymentId: "deployment",
+      journal,
+      resolveRuntimeTicket: async () => null,
+      creatingAbsenceEligible,
+    });
+  const incarnation = { sandboxId: "sandbox-absent", generation: 1 };
+
+  await expect(
+    open().create({ ...incarnation, source: { kind: "image", ref: "im-source" }, size: null, computeTtlSeconds: 60 }),
+  ).rejects.toThrow("Modal create timed out");
+  expect([...entries.values()]).toMatchObject([{ operation: "create", phase: "creating" }]);
+
+  expect(await open(false).observe(incarnation)).toEqual({ kind: "unknown" });
+
+  appOutcome = "missing";
+  expect(await open(true).observe(incarnation)).toEqual({ kind: "unknown" });
+
+  appOutcome = "ok";
+  namedOutcome = "timeout";
+  expect(await open(true).observe(incarnation)).toEqual({ kind: "unknown" });
+
+  namedOutcome = "not_found";
+  expect(await open(true).observe(incarnation)).toEqual({ kind: "absent" });
+});

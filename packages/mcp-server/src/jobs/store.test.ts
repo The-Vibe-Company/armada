@@ -58,6 +58,7 @@ import { runtimeWakes } from "../wake-bus.ts";
 import { createBoatStop } from "./boat-stop.ts";
 import {
   admitModalLaunch as admitModalLaunchWithMcp,
+  CREATE_ABSENCE_GRACE_MS,
   createModalInitialTurnJob,
   createModalLaunchCleanupJob,
   createModalLaunchJob,
@@ -1479,6 +1480,7 @@ async function modalLaunchFixture(initial?: Awaited<ReturnType<typeof modalAdmis
   let observed = 0;
   let exited = false;
   let visible = true;
+  let absent = false;
   let terminations = 0;
   let checkpoints = 0;
   let baselineCaptures = 0;
@@ -1612,6 +1614,7 @@ async function modalLaunchFixture(initial?: Awaited<ReturnType<typeof modalAdmis
           return sandbox;
         },
         fromName: async () => {
+          if (absent) throw Object.assign(new Error("Sandbox missing"), { name: "NotFoundError" });
           if (!visible) throw new Error("Allocation lookup unavailable");
           return sandbox;
         },
@@ -1748,9 +1751,15 @@ async function modalLaunchFixture(initial?: Awaited<ReturnType<typeof modalAdmis
     makeRunner,
     hideAllocation: () => {
       visible = false;
+      absent = false;
+    },
+    markAllocationAbsent: () => {
+      absent = true;
+      visible = false;
     },
     revealAllocation: () => {
       visible = true;
+      absent = false;
     },
     exitAllocation: () => {
       exited = true;
@@ -6122,4 +6131,182 @@ test("jobs runner claims across multiple kinds and stays at one SQL round-trip o
   expect(await runner.reconcileOne(signal)).toBe(true);
   await runner.drain();
   expect(done).toEqual([`langfuse_export:${lf}`, `webhook:${w2}`]);
+});
+
+test("Modal launch clears unbound creating intent on fresh non-mutating refusal and completes cleanup", async () => {
+  const { f, id, jobId, makeRunner, markAllocationAbsent } = await modalLaunchFixture();
+  markAllocationAbsent();
+  const runner = makeRunner((step) => {
+    if (step === "create response") throw Object.assign(new Error("invalid snapshot"), { name: "InvalidError" });
+  });
+
+  expect(await runner.reconcileOne(signal)).toBe(true);
+  await runner.drain();
+  expect((await f.db.query("select status, stopped_at from sandboxes where id=$1", [id])).rows).toEqual([
+    { status: "failed", stopped_at: null },
+  ]);
+  expect(
+    (await f.db.query("select state, outcome #> '{evidence,modal_machine}' as journal from jobs where id=$1", [jobId]))
+      .rows,
+  ).toEqual([{ state: "failed", journal: null }]);
+
+  expect(await runner.reconcileOne(signal)).toBe(true);
+  await runner.drain();
+  expect(
+    (await f.db.query("select status, stopped_at is not null as confirmed from sandboxes where id=$1", [id])).rows,
+  ).toEqual([{ status: "failed", confirmed: true }]);
+});
+
+test("Modal launch reconciles unbound creating intent as absent only after grace, and finishes across a post-clear crash", async () => {
+  const { f, id, jobId, makeRunner, markAllocationAbsent } = await modalLaunchFixture();
+  markAllocationAbsent();
+
+  const initial = makeRunner((step) => {
+    if (step === "create response") throw Object.assign(new Error("Modal create timed out"), { name: "TimeoutError" });
+  });
+  expect(await initial.reconcileOne(signal)).toBe(true);
+  await initial.drain();
+  expect(
+    (await f.db.query("select outcome #>> '{modal_machine,entry,phase}' as phase from jobs where id=$1", [jobId])).rows,
+  ).toEqual([{ phase: "creating" }]);
+
+  await f.db.query(
+    `update jobs set state='queued', lease_owner=null, lease_until=null, run_after='-infinity',
+       deadline_at=clock_timestamp() - interval '10 minutes' where id=$1`,
+    [jobId],
+  );
+  const beforeGrace = makeRunner();
+  expect(await beforeGrace.reconcileOne(signal)).toBe(true);
+  await beforeGrace.drain();
+  expect((await f.db.query("select status from sandboxes where id=$1", [id])).rows).toEqual([{ status: "starting" }]);
+  expect((await f.db.query("select state, outcome->>'result' as result from jobs where id=$1", [jobId])).rows).toEqual([
+    { state: "queued", result: "modal_launch_reconciling" },
+  ]);
+
+  await f.db.query(
+    `update jobs set run_after='-infinity', deadline_at=clock_timestamp() - interval '20 minutes' where id=$1`,
+    [jobId],
+  );
+  let crashedOnce = false;
+  const crashingSql: Sql = {
+    ...f.sql,
+    async query<T>(query: string, params?: unknown[]) {
+      if (!crashedOnce && query.includes("select public.complete_job(")) {
+        crashedOnce = true;
+        throw new Error("worker crashed after clearing creating intent");
+      }
+      return f.sql.query<T>(query, params);
+    },
+    async transaction<T>(work: (tx: Sql) => Promise<T>) {
+      return f.sql.transaction!(async (tx) =>
+        work({
+          ...tx,
+          async query<R>(query: string, params?: unknown[]) {
+            if (!crashedOnce && query.includes("select public.complete_job(")) {
+              crashedOnce = true;
+              throw new Error("worker crashed after clearing creating intent");
+            }
+            return tx.query<R>(query, params);
+          },
+        }),
+      );
+    },
+  };
+  const crashing = makeRunner(undefined, crashingSql);
+  expect(await crashing.reconcileOne(signal)).toBe(true);
+  await crashing.drain();
+  expect(crashedOnce).toBe(true);
+  expect(
+    (await f.db.query("select outcome #> '{modal_machine}' as journal from jobs where id=$1", [jobId])).rows,
+  ).toEqual([{ journal: null }]);
+
+  await f.db.query("update jobs set lease_until='-infinity', run_after='-infinity' where id=$1", [jobId]);
+  const successor = makeRunner();
+  expect(await successor.reconcileOne(signal)).toBe(true);
+  await successor.drain();
+  expect((await f.db.query("select status from sandboxes where id=$1", [id])).rows).toEqual([{ status: "failed" }]);
+
+  expect(await successor.reconcileOne(signal)).toBe(true);
+  await successor.drain();
+  expect(
+    (await f.db.query("select status, stopped_at is not null as confirmed from sandboxes where id=$1", [id])).rows,
+  ).toEqual([{ status: "failed", confirmed: true }]);
+});
+
+test("Modal stop job passes creatingAbsenceEligible only after resume deadline plus grace", async () => {
+  const f = await fixture();
+  const seed = await unboundModalSandbox(f);
+  const { golden_id: goldenId } = (
+    await f.db.query<{ golden_id: string }>("select golden_id from public.sandboxes where id=$1", [seed])
+  ).rows[0]!;
+  const id = crypto.randomUUID();
+  const resumeDeadline = new Date("2026-12-04T19:00:00Z");
+  const expiresAt = new Date("2026-12-04T19:30:00Z");
+  await f.db.query(
+    `insert into public.sandboxes(id, org_id, owner_id, provider, provider_sandbox_id, golden_id, harness,
+       model, reasoning_effort, credential_id, credential_version, status, stop_requested_at, stopped_at,
+       expires_at, effective_ttl_seconds, requested_ttl_seconds, lifecycle_generation, runtime_transport)
+     values($1, $2, $3, 'modal', 'modal-record', $4, 'codex', 'gpt-6.1-sol', 'medium', $5, 1,
+       'stopping', $6, null, $7, 1800, 1800, 3, 'dialout')`,
+    [id, f.people.org, f.people.owner, goldenId, f.openaiCredentialId, resumeDeadline, expiresAt],
+  );
+  await f.db.query(
+    `insert into public.jobs(kind, sandbox_id, org_id, generation, idem_key, state, attempts, max_attempts, deadline_at)
+     values('resume', $1, $2, 2, $3, 'failed', 1, 8, $4)`,
+    [id, f.people.org, `resume-${id}`, resumeDeadline],
+  );
+  const stopJobId = await f.store.enqueue("stop", id, 3, "modal-stop", null, {
+    orgId: f.people.org,
+    maxAttempts: 8,
+    deadline: new Date(resumeDeadline.getTime() + 120_000),
+    runAfter: new Date(0),
+  });
+
+  const seenFlags: boolean[] = [];
+  let clock = resumeDeadline.getTime() + CREATE_ABSENCE_GRACE_MS - 60_000;
+  const stopHandler = createStopJob(
+    f.sql,
+    launchEncryptionKey,
+    undefined,
+    () => clock,
+    async () =>
+      ({
+        runtimeStopMachine: async ({ creatingAbsenceEligible }: { creatingAbsenceEligible?: boolean }) => {
+          seenFlags.push(Boolean(creatingAbsenceEligible));
+          if (!creatingAbsenceEligible) {
+            throw new ProviderError({
+              provider: "modal",
+              code: "unavailable",
+              retryable: true,
+              message: "Named create outcome is still unknown.",
+            });
+          }
+          return {
+            stopped: true,
+            physical: { machineId: "physical", generation: 1 },
+            machine: { stop: async () => null },
+          };
+        },
+      }) as never,
+  );
+  const runner = createJobsRunner(
+    f.store,
+    { stop: stopHandler },
+    () => {},
+    () => () => {},
+  );
+
+  expect(await runner.reconcileOne(signal)).toBe(true);
+  await runner.drain();
+  expect(seenFlags).toEqual([false]);
+  expect((await f.db.query("select status from sandboxes where id=$1", [id])).rows).toEqual([{ status: "stopping" }]);
+
+  clock = resumeDeadline.getTime() + CREATE_ABSENCE_GRACE_MS + 60_000;
+  await f.db.query("update jobs set run_after='-infinity' where id=$1", [stopJobId]);
+  expect(await runner.reconcileOne(signal)).toBe(true);
+  await runner.drain();
+  expect(seenFlags).toEqual([false, true]);
+  expect(
+    (await f.db.query("select status, stopped_at is not null as confirmed from sandboxes where id=$1", [id])).rows,
+  ).toEqual([{ status: "stopped", confirmed: true }]);
 });

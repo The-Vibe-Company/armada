@@ -5,7 +5,7 @@ export {
   type RuntimeModalOptions,
 } from "./composed.ts";
 export { type DistributionOptions, modalImage } from "./distribution.ts";
-export { ModalOperationError } from "./errors.ts";
+export { ModalOperationError, modalError } from "./errors.ts";
 export { executeGoldenCommand } from "./golden-exec.ts";
 export { settleDetachedModalCollections } from "./image-collection.ts";
 export { MODAL_IMAGE_LOCK } from "./image-lock.ts";
