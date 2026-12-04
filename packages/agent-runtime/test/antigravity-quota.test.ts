@@ -69,11 +69,16 @@ test("createAntigravityQuotaProbe caches project, sanitizes buckets, throttles, 
   const d = mkdtempSync(join(root, "p-"));
   putTok(d, { token: { access_token: "fixture-v1" } });
   let clock = 100_000;
-  const calls: Array<{ auth: string | null; body: unknown }> = [];
+  const calls: Array<{ auth: string | null; ua: string | null; body: unknown }> = [];
   const seen: string[] = [];
   const mkP = (fetch: QuotaFetch, extra = {}) => createAntigravityQuotaProbe({ tokenDir: d, fetch, ...extra });
   const happy: QuotaFetch = async (u, init) => {
-    calls.push({ auth: new Headers(init?.headers).get("Authorization"), body: JSON.parse(String(init?.body ?? "{}")) });
+    const hdrs = new Headers(init?.headers);
+    calls.push({
+      auth: hdrs.get("Authorization"),
+      ua: hdrs.get("User-Agent"),
+      body: JSON.parse(String(init?.body ?? "{}")),
+    });
     if (String(u).endsWith(":loadCodeAssist")) return Response.json({ cloudaicompanionProject: "p1", email: "a@b" });
     const rows = Array.from({ length: 70 }, (_, i) => ({
       ...bkt(`m-${i}`, i ? 0.5 : 0.75),
@@ -87,12 +92,13 @@ test("createAntigravityQuotaProbe caches project, sanitizes buckets, throttles, 
   expect(first?.buckets).toHaveLength(64);
   expect(first?.buckets[0]).toEqual({ ...bkt("m-0", 0.75), tokenType: "REQUESTS" });
   expect(Object.keys(first!.buckets[0]!).sort()).toEqual(["modelId", "remainingFraction", "resetTime", "tokenType"]);
-  expect(calls[1]).toEqual({ auth: "Bearer fixture-v1", body: { project: "p1" } });
+  expect(calls[0]?.ua).toMatch(/^antigravity\//);
+  expect(calls[1]).toEqual({ auth: "Bearer fixture-v1", ua: calls[0]?.ua ?? null, body: { project: "p1" } });
   clock += 10_000;
   expect(await probe()).toBeNull();
   putTok(d, { token: { access_token: "fixture-v2" } });
   expect((await probe({ force: true }))?.buckets).toHaveLength(64);
-  expect(calls[2]).toEqual({ auth: "Bearer fixture-v2", body: { project: "p1" } });
+  expect(calls[2]).toEqual({ auth: "Bearer fixture-v2", ua: calls[0]?.ua ?? null, body: { project: "p1" } });
   expect(seen).toEqual(["fixture-v1", "fixture-v2"]);
   clock += 30_000;
   expect([(await probe())?.buckets.length, calls.length]).toEqual([64, 4]);
