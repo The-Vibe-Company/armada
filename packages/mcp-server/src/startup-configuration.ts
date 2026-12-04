@@ -3,6 +3,7 @@ import { configFromEnv } from "./config.ts";
 import { idlePauseDelayMs } from "./idle-pause-policy.ts";
 import { invitationMailFromEnv } from "./invitations.ts";
 import { catalogAuthenticationFromEnv } from "./mcp-catalog-client.ts";
+import { resendMailFromEnv } from "./resend-mail.ts";
 import { runtimeArtifactSet } from "./runtime-artifacts.ts";
 import { scriptedModelRoute } from "./scripted-model.ts";
 import { ServerConfigError } from "./server-config-error.ts";
@@ -56,6 +57,7 @@ export async function readStartupConfiguration(env: Record<string, string | unde
       ? await readManifest(env.ARMADA_DOCKER_RUNTIME_MANIFEST, "ARMADA_DOCKER_RUNTIME_MANIFEST")
       : undefined;
   const invitationMail = invitationMailFromEnv(env);
+  const resendMail = resendMailFromEnv(env);
   let sql: ReturnType<typeof bunSql>;
   try {
     sql = bunSql(config.databaseUrl, config.databasePoolMax);
@@ -69,6 +71,7 @@ export async function readStartupConfiguration(env: Record<string, string | unde
     idleDelayMs,
     catalogAuthentication,
     invitationMail,
+    resendMail,
     boat,
     modalRuntime,
     dockerManifest,

@@ -14,6 +14,7 @@ import {
   githubAppFromEnv,
   githubInstallationAppFromEnv,
 } from "@armada/core/server";
+import { createAccountBorrows } from "./account-borrows.ts";
 import { boatDeploymentId, dashboardOrigin, databasePoolMax } from "./config.ts";
 import type { ConfiguredControlOptions } from "./control.ts";
 import { createSqlCredentialList } from "./credential-list-sql.ts";
@@ -29,6 +30,7 @@ import { createModelAuthOwnership } from "./model-auth.ts";
 import { createModelUsageApi } from "./model-usage.ts";
 import { createObservedBoatProvider } from "./observed-boat.ts";
 import { createProviderMetadata } from "./provider-metadata.ts";
+import { resendMailFromEnv } from "./resend-mail.ts";
 import { createSandboxAccountChange } from "./sandbox-account-change.ts";
 import { createSandboxBillingAccount } from "./sandbox-billing-account.ts";
 import { createSandboxListTurns } from "./sandbox-list-turns.ts";
@@ -110,6 +112,7 @@ export function controlOptionsFromEnv(env: Record<string, string | undefined>): 
       launchCredentials(store, encryptionKey, undefined, modelAuth),
     ),
     invitations: new Invitations(sql, env.ARMADA_ENCRYPTION_KEY, invitationMailFromEnv(env)),
+    accountBorrows: createAccountBorrows({ sql, store, mail: resendMailFromEnv(env) }),
     templates,
     skillDefaults: createSkillDefaultsService(sql),
     routines: createRoutineService(sql),

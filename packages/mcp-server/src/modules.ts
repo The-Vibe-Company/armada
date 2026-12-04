@@ -1,3 +1,4 @@
+import { accountBorrowRoutes } from "./account-borrows-control.ts";
 import { accountRoutes } from "./account-control.ts";
 import { antigravityLoginRoutes } from "./antigravity-login-control.ts";
 import { applicationVaultRoutes } from "./application-vault-control.ts";
@@ -45,6 +46,7 @@ const controlModules = [
   sandboxToolRoutes,
   orgRoutes,
   credentialRoutes,
+  accountBorrowRoutes,
   antigravityLoginRoutes,
   skillpackRoutes,
   publicAuthRoutes,

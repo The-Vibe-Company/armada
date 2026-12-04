@@ -78,6 +78,11 @@ export interface AccountVisibilityResult {
 export interface VaultStore extends CredentialReader, GitHubConnectionStore {
   setAgentDefault?(userId: string, value: AgentDefault, orgId?: string): Promise<void>;
   setAccountVisibility?(userId: string, input: AccountVisibilityInput): Promise<AccountVisibilityResult>;
+  setAccountTeamVisibility?(
+    userId: string,
+    accountId: string,
+    shareQuotaWithOrg: boolean,
+  ): Promise<{ accountId: string; shareQuotaWithOrg: boolean }>;
   mutateAccount?(
     userId: string,
     input: AccountMutation,

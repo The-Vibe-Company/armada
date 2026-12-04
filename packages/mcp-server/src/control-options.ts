@@ -37,6 +37,7 @@ import type { CredentialBindingRecovery } from "./sandbox-account-change.ts";
 import type { createSandboxArmadaAccess } from "./sandbox-armada-access.ts";
 
 export interface ControlOptions {
+  accountBorrows?: import("./account-borrows.ts").AccountBorrowsApi;
   antigravityLogin?: ReturnType<typeof import("./antigravity-login.ts").createAntigravityLogin>;
   configureAntigravityLoginRequest?: (request: Request) => void;
   listCredentialMetadata?: ReturnType<typeof createSqlCredentialList>;

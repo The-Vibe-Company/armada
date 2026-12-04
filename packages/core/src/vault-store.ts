@@ -132,6 +132,18 @@ export function createSqlVaultStore(
         throw mapVisibilityError(error, input.visibility);
       }
     },
+    async setAccountTeamVisibility(userId, accountId, shareQuotaWithOrg) {
+      const result = await sql.query<{ id: string; share_quota_with_org: boolean }>(
+        `update public.credentials
+         set share_quota_with_org = $3
+         where id = $1 and scope = 'user' and owner_id = $2 and status = 'active'
+         returning id, share_quota_with_org`,
+        [accountId, userId, shareQuotaWithOrg],
+      );
+      const row = result.rows[0];
+      if (!row) throw new VaultError("not_found", "Personal active account not found.");
+      return { accountId: row.id, shareQuotaWithOrg: row.share_quota_with_org };
+    },
     async mutateAccount(userId, input, valueEnc, encryptionKey) {
       if (!sql.transaction) throw new VaultError("unavailable", "Account mutations require a transaction.");
       return sql.transaction(async (tx) => {
