@@ -26,8 +26,8 @@ function win(
   return { id, label: id, kind, usedPercent, resetsAt, ...extra } satisfies QuotaWindow;
 }
 
-function agWin(id: string, usedPercent: number | null, resetsAt: string | null, label = id) {
-  return { id, label, kind: "model_quota", model: id, usedPercent, resetsAt, observedAt: AT };
+function agPlanWin(usedPercent: number | null, resetsAt: string | null) {
+  return { id: "primary", label: "Plan limit", kind: "primary", usedPercent, resetsAt, observedAt: AT };
 }
 
 describe("mergeClaudeRateLimitEvent", () => {
@@ -109,45 +109,42 @@ describe("mergeClaudeRateLimitEvent", () => {
 });
 
 describe("parseAntigravityQuotaEvent", () => {
-  test("parses valid buckets, rejects invalid fractions, and deduplicates keeping highest usedPercent", () => {
+  test("collapses shared Gemini subscription buckets into one plan window and ignores Claude/Tab buckets", () => {
     const result = parseAntigravityQuotaEvent(
       {
         buckets: [
-          { modelId: "gemini-2.5-pro", label: "Gemini 2.5 Pro", remainingFraction: 0.25, resetTime: FUTURE },
-          { modelId: "claude-sonnet-4-5", remainingFraction: 0.3333, resetTime: 1796346000 },
-          { modelId: "dup-model", remainingFraction: 0.6, resetTime: "2026-12-04T01:00:00Z" },
-          { modelId: "dup-model", remainingFraction: 0.2, resetTime: "2026-12-04T02:00:00Z" },
-          { modelId: "dup-model", remainingFraction: 0.9, resetTime: "2026-12-04T03:00:00Z" },
-          { modelId: "bad-high", remainingFraction: 1.5, resetTime: 1796346000000 },
-          { modelId: "bad-low", remainingFraction: -0.1, resetTime: "invalid" },
+          { modelId: "claude-opus-5-5-high", remainingFraction: 0.05, resetTime: "2026-12-04T05:00:00Z" },
+          { modelId: "tab_flash_lite_preview", remainingFraction: 0.1, resetTime: "2026-12-04T05:00:00Z" },
+          { modelId: "gemini-2.5-flash", remainingFraction: 0.971, resetTime: "2026-12-04T03:00:00Z" },
+          { modelId: "gemini-4-hydrogen-sonar", remainingFraction: 0.72, resetTime: FUTURE },
+          { modelId: "gemini-3-flash", remainingFraction: 0.72, resetTime: "2026-12-04T02:00:00Z" },
+          { modelId: "gemini-bad", remainingFraction: 1.5, resetTime: "invalid" },
         ],
       },
       AT,
     );
 
-    expect(result?.windows).toEqual([
-      agWin("gemini-2.5-pro", 75, FUTURE, "Gemini 2.5 Pro"),
-      agWin("claude-sonnet-4-5", 66.7, "2026-12-04T01:00:00.000Z"),
-      agWin("dup-model", 80, "2026-12-04T02:00:00.000Z"),
-      agWin("bad-high", null, "2026-12-04T01:00:00.000Z"),
-      agWin("bad-low", null, null),
-    ]);
+    expect(result?.windows).toEqual([agPlanWin(28, FUTURE)]);
   });
 
-  test("caps at 64 buckets, truncates long fields, and returns null when empty", () => {
-    const buckets = Array.from({ length: 70 }, (_, i) => ({ modelId: `model-${i}`, remainingFraction: 0.5 }));
-    const capped = parseAntigravityQuotaEvent({ buckets }, AT);
-    expect(capped?.windows).toHaveLength(64);
-    expect(capped?.windows[63]?.id).toBe("model-63");
+  test("falls back when no gemini-* bucket exists, caps at 64 buckets, and returns null when empty", () => {
+    const fallback = parseAntigravityQuotaEvent(
+      {
+        buckets: [
+          { modelId: "claude-sonnet-4-5", remainingFraction: 0.1, resetTime: "2026-12-04T05:00:00Z" },
+          { modelId: "custom-model", remainingFraction: 0.4, resetTime: 1796346000 },
+        ],
+      },
+      AT,
+    );
+    expect(fallback?.windows).toEqual([agPlanWin(60, "2026-12-04T01:00:00.000Z")]);
 
-    const longId = "m".repeat(150);
-    const trunc = parseAntigravityQuotaEvent({ buckets: [{ modelId: longId, remainingFraction: 0 }] }, AT);
-    expect(trunc?.windows[0]).toMatchObject({
-      id: longId.slice(0, 80),
-      label: longId.slice(0, 60),
-      model: longId.slice(0, 120),
-      usedPercent: 100,
-    });
+    const buckets = Array.from({ length: 70 }, (_, i) => ({
+      modelId: `gemini-m-${i}`,
+      remainingFraction: i < 64 ? 0.5 : 0,
+    }));
+    const capped = parseAntigravityQuotaEvent({ buckets }, AT);
+    expect(capped?.windows).toEqual([agPlanWin(50, null)]);
 
     const invalid = [null, {}, { buckets: [] }, { buckets: [null, { modelId: "" }, { modelId: "   " }] }];
     for (const bad of invalid) expect(parseAntigravityQuotaEvent(bad, AT)).toBeNull();

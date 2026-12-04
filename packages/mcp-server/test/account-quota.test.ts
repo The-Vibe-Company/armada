@@ -225,7 +225,7 @@ test("Antigravity quota persists model buckets, stays private in logs, and serve
   await recordAccountQuota(db, dockerSandboxId, [agEvent]);
 
   const row = await quotaRow(db, account.id);
-  const expected = ["gemini-2.5-pro:28", "claude-sonnet-4-5:85"];
+  const expected = ["primary:28"];
   expect([row?.source, windowsOf(row?.payload.windows ?? [])]).toEqual(["antigravity_quota", expected]);
   const usage = await createModelUsageApi(db, () => new Date(T0 + 5_000)).read(
     callerFor(people),
