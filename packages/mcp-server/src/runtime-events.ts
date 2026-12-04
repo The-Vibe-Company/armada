@@ -1,6 +1,7 @@
 import {
   type AgentEvent,
   type Harness,
+  isFinalPromptStatus,
   isModelOutput,
   type MemberRole,
   modelRateLimit,
@@ -25,6 +26,9 @@ import { logWorkspaceExecution } from "./runtime-workspace-diagnostics.ts";
 import { settleRuntimeTurn } from "./sandbox-lifecycle.ts";
 import { admittedTurnContexts } from "./turn-pricing.ts";
 import { deferTransactionWake, eventFeedWakeKey } from "./wake-bus.ts";
+import { persistZaiQuotaSnapshot, pollZaiAccountQuota } from "./zai-quota.ts";
+
+const ZAI_REFRESH_THROTTLE_MS = 30_000;
 
 class InvalidEvents extends Error {}
 class ConflictingEvent extends Error {}
@@ -93,7 +97,22 @@ export function createRuntimeEvents(
   authority: ReturnType<typeof createRuntimeEnrolments>,
   key: string,
   publishNativeAuth?: (input: RuntimeNativePublication) => Promise<{ authRevision: number; committed: boolean }>,
+  options?: { fetch?: typeof fetch; now?: () => number; onQuotaRefresh?: (work: Promise<void>) => void },
 ) {
+  const zaiRefreshAt = new Map<string, number>();
+  const now = options?.now ?? Date.now;
+  function refreshZaiQuota(account: { id: string; version: number; value_enc: Uint8Array }) {
+    const k = `${account.id}:${account.version}`;
+    const t = now();
+    const last = zaiRefreshAt.get(k);
+    if (last !== undefined && t >= last && t - last < ZAI_REFRESH_THROTTLE_MS) return;
+    if (zaiRefreshAt.size >= 1000 && !zaiRefreshAt.has(k)) zaiRefreshAt.delete(zaiRefreshAt.keys().next().value!);
+    zaiRefreshAt.set(k, t);
+    const work = pollZaiAccountQuota(account.value_enc, { encryptionKey: key, fetch: options?.fetch, now })
+      .then((polled) => (polled ? persistZaiQuotaSnapshot(authority, account.id, account.version, polled) : undefined))
+      .catch(() => {});
+    options?.onQuotaRefresh?.(work);
+  }
   async function append(
     token: string,
     epoch: string,
@@ -329,9 +348,20 @@ export function createRuntimeEvents(
       // reconnect keeps its model time, not the upload time). Output before the activation was accepted is
       // ignored; the earliest report wins.
       await recordFirstTokenSql(tx, scope.sandboxId, fresh);
+      const zaiAccount = fresh.some((item) => item.kind === "prompt" && isFinalPromptStatus(item.status))
+        ? (
+            await tx.query<{ id: string; version: number; value_enc: Uint8Array }>(
+              `select c.id,c.version,c.value_enc from public.sandboxes s
+               join public.credentials c on c.id=s.credential_id and c.version=s.credential_version
+               where s.id=$1 and c.kind='zai' and c.status='active'`,
+              [scope.sandboxId],
+            )
+          ).rows[0]
+        : undefined;
       if (initialAck === 0 && fresh.length) first = scope;
-      return { scope, fresh, acknowledgedSequence: ack };
+      return { scope, fresh, zaiAccount, acknowledgedSequence: ack };
     });
+    if (result.zaiAccount) refreshZaiQuota(result.zaiAccount);
     for (const event of result.fresh) logWorkspaceExecution(result.scope, event);
     if (first) logRuntimeStage(first, "first_event"); // Only after encrypted archive/usage commit.
     return { acknowledgedSequence: result.acknowledgedSequence };

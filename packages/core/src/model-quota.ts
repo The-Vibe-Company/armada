@@ -43,7 +43,8 @@ export type AccountQuotaSource =
   | "claude_rate_limit"
   | "claude_usage_report"
   | "codex_rate_limits"
-  | "antigravity_quota";
+  | "antigravity_quota"
+  | "zai_quota";
 
 export interface AccountQuotaPayload {
   windows: QuotaWindow[];

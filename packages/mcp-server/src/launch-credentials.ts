@@ -303,7 +303,7 @@ export async function exposedSecrets(
       const value = await decryptSecret(new Uint8Array(row.valueEnc), encryptionKey);
       if (row.kind === "antigravity") {
         values.push(value, ...antigravitySecrets(parseAntigravityValue(value)));
-      } else if (row.kind === "morph" && value.trimStart().startsWith("{")) {
+      } else if ((row.kind === "morph" || row.kind === "zai") && value.trimStart().startsWith("{")) {
         try {
           const { apiKey } = JSON.parse(parseCredentialValue(row.kind, value));
           values.push(value, apiKey);

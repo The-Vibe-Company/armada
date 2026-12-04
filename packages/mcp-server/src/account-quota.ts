@@ -19,6 +19,34 @@ function isQuotaPayload(value: unknown): value is AccountQuotaPayload {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
+export async function recordAccountQuotaSnapshot(
+  sql: Sql,
+  account: {
+    id: string;
+    version: number;
+    source: AccountQuotaSource;
+    observedAt: string;
+    eventAt: number;
+    payload: AccountQuotaPayload;
+  },
+) {
+  const { id, version, source, observedAt, eventAt, payload } = account;
+  if (
+    !Number.isSafeInteger(version) ||
+    version < 1 ||
+    !Number.isSafeInteger(eventAt) ||
+    eventAt < 0 ||
+    eventAt > MAX_EVENT_AT
+  )
+    return;
+  await sql.query(
+    `insert into public.account_quota(account_id,account_version,source,observed_at,event_at,payload,updated_at)
+     values($1,$2,$3,$4::timestamptz,$5,$6::jsonb,now())
+     ${ACCOUNT_QUOTA_UPSERT}`,
+    [id, version, source, observedAt, eventAt, JSON.stringify(payload)],
+  );
+}
+
 export async function recordAccountQuota(tx: Sql, sandboxId: string, events: readonly AgentEvent[]) {
   const candidates = events.filter(
     (e) =>
@@ -67,17 +95,12 @@ export async function recordAccountQuota(tx: Sql, sandboxId: string, events: rea
     changed = true;
   }
   if (!changed || !currentPayload || !currentSource || currentEventAt === null) return;
-  await tx.query(
-    `insert into public.account_quota(account_id,account_version,source,observed_at,event_at,payload,updated_at)
-     values($1,$2,$3,$4::timestamptz,$5,$6::jsonb,now())
-     ${ACCOUNT_QUOTA_UPSERT}`,
-    [
-      account.id,
-      account.version,
-      currentSource,
-      new Date(currentEventAt).toISOString(),
-      currentEventAt,
-      JSON.stringify(currentPayload),
-    ],
-  );
+  await recordAccountQuotaSnapshot(tx, {
+    id: account.id,
+    version: account.version,
+    source: currentSource,
+    observedAt: new Date(currentEventAt).toISOString(),
+    eventAt: currentEventAt,
+    payload: currentPayload,
+  });
 }

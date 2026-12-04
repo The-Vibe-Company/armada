@@ -34,13 +34,17 @@ export async function resolveDockerLaunchAccount(
     (request.credentialVersion !== null && binding.credentialVersion !== request.credentialVersion)
   )
     throw new VaultError("credential_refused", "The selected account has no valid launch binding. Choose it again.");
-  const models = resolved.morphModels;
-  if (!models) return { resolved, binding };
+  const planModels = resolved.morphModels
+    ? { models: resolved.morphModels, error: "Choose a Morph plan model configured on this account." }
+    : resolved.zaiModels
+      ? { models: resolved.zaiModels, error: "Choose a Z.ai Coding Plan model configured on this account." }
+      : null;
+  if (!planModels) return { resolved, binding };
+  const { models, error } = planModels;
   const prefix = request.harness === "opencode" ? `${OPENCODE_CONNECTION_PROVIDER}/` : "";
   const upstream = prefix && selection.model?.startsWith(prefix) ? selection.model.slice(prefix.length) : undefined;
   const model = upstream && models.includes(upstream) ? upstream : (selection.model ?? models[0]);
-  if (model === undefined || !models.includes(model))
-    throw new LaunchError("invalid_request", "Choose a Morph plan model configured on this account.");
+  if (model === undefined || !models.includes(model)) throw new LaunchError("invalid_request", error);
   return {
     resolved,
     binding,
