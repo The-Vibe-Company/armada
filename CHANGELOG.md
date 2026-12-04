@@ -1,5 +1,13 @@
 # Changelog
 
+## [14.16.0](https://github.com/The-Vibe-Company/armada/compare/v14.15.0...v14.16.0) (2026-12-04)
+
+
+### Features
+
+* **dashboard:** add credit borrow data layer, actions, and launch picker badge ([#4487](https://github.com/The-Vibe-Company/armada/issues/4487)) ([0076d8d](https://github.com/The-Vibe-Company/armada/commit/0076d8dc10a7970bdadcf5c7a8269792fdf7530a))
+* **dashboard:** mount team subscriptions and ask-a-friend credit UI on /harness ([#4489](https://github.com/The-Vibe-Company/armada/issues/4489)) ([ed6704e](https://github.com/The-Vibe-Company/armada/commit/ed6704eeb73deedb454546ca7876feba4cc4140c))
+
 ## [14.15.0](https://github.com/The-Vibe-Company/armada/compare/v14.14.3...v14.15.0) (2026-12-04)
 
 
