@@ -744,6 +744,24 @@ describe("persisted quota on creds/list and /harness card helpers", () => {
       ["five_hour", "normal"],
       ["seven_day", "warn"],
     ]);
+    const codexDurations = parseAccount(
+      baseRow(7, {
+        kind: "codex_auth",
+        version: 1,
+        quota: {
+          source: "codex_rate_limits",
+          observedAt: new Date(NOW - 10_000).toISOString(),
+          windows: [
+            win("primary", "primary", "primary", 13, { windowDurationMins: 10080 }),
+            win("secondary", "secondary", "secondary", 22, { windowDurationMins: 300 }),
+          ],
+        },
+      }),
+    )!;
+    expect(accountCardQuota(codexDurations, null, NOW)?.windows.map((w) => [w.id, w.label])).toEqual([
+      ["primary", "7d limit"],
+      ["secondary", "5h limit"],
+    ]);
     expect(usageView(claude.quota ?? null, { version: 1 }, NOW).kind).toBe("fresh");
     expect(usageView(claude.quota ?? null, { version: 1 }, NOW + 50_001).kind).toBe("stale");
   });

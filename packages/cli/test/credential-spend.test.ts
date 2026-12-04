@@ -250,4 +250,17 @@ test("quotaSummaryLabel handles empty, invalid, offset UTC, and control-characte
       FIXED_NOW_MS,
     ),
   ).toBe("quota: gemini-pro 0% (resets 2026-12-03 23:00 UTC)");
+  expect(
+    quotaSummaryLabel(
+      {
+        source: "codex_rate_limits",
+        observedAt: FIXED_NOW,
+        windows: [
+          quotaWindow("primary", "primary", 13, null, { label: "primary", windowDurationMins: 10080 }),
+          quotaWindow("secondary", "secondary", 25, null, { label: "secondary", windowDurationMins: 300 }),
+        ],
+      },
+      FIXED_NOW_MS,
+    ),
+  ).toBe("quota: 7d 13% / 5h 25%");
 });

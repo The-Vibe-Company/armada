@@ -825,6 +825,15 @@ function usableCardUsage(usage: AccountUsage | null | undefined) {
   return usage;
 }
 
+function cardWindowLabel(window: QuotaWindow) {
+  const lower = window.label.trim().toLowerCase();
+  if (lower === "primary" || lower === "secondary") {
+    if (window.windowDurationMins === 300) return "5h limit";
+    if (window.windowDurationMins === 10080) return "7d limit";
+  }
+  return window.label;
+}
+
 export function accountCardQuota(
   account: Pick<ModelAccount, "status" | "version" | "quota">,
   usage: AccountUsage | null | undefined,
@@ -851,7 +860,7 @@ export function accountCardQuota(
     const leftPercent = usedPercent === null ? null : Math.round((100 - usedPercent) * 10) / 10;
     return {
       id: window.id,
-      label: window.label,
+      label: cardWindowLabel(window),
       usedPercent,
       leftPercent,
       resetsAt: window.resetsAt,

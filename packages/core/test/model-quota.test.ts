@@ -109,7 +109,54 @@ describe("mergeClaudeRateLimitEvent", () => {
 });
 
 describe("parseAntigravityQuotaEvent", () => {
-  test("collapses shared Gemini subscription buckets into one plan window and ignores Claude/Tab buckets", () => {
+  test("extracts Gemini 5h and weekly summary windows and ignores 3p Claude/GPT buckets", () => {
+    const result = parseAntigravityQuotaEvent(
+      {
+        buckets: [
+          {
+            modelId: "gemini-weekly",
+            label: "Weekly Limit Remaining",
+            tokenType: "weekly",
+            remainingFraction: 0.887,
+            resetTime: "2026-12-09T05:59:54Z",
+          },
+          {
+            modelId: "gemini-5h",
+            label: "Five Hour Limit Remaining",
+            tokenType: "5h",
+            remainingFraction: 0.958,
+            resetTime: FUTURE,
+          },
+          { modelId: "3p-weekly", tokenType: "weekly", remainingFraction: 0.5, resetTime: "2026-12-08T04:23:09Z" },
+          { modelId: "3p-5h", tokenType: "5h", remainingFraction: 0.1 },
+        ],
+      },
+      AT,
+    );
+
+    expect(result?.windows).toEqual([
+      {
+        id: "five_hour",
+        label: "5h limit",
+        kind: "five_hour",
+        windowDurationMins: 300,
+        usedPercent: 4.2,
+        resetsAt: FUTURE,
+        observedAt: AT,
+      },
+      {
+        id: "seven_day",
+        label: "7d limit",
+        kind: "seven_day",
+        windowDurationMins: 10080,
+        usedPercent: 11.3,
+        resetsAt: "2026-12-09T05:59:54.000Z",
+        observedAt: AT,
+      },
+    ]);
+  });
+
+  test("collapses legacy per-model Gemini buckets into one plan window and ignores Claude/Tab buckets", () => {
     const result = parseAntigravityQuotaEvent(
       {
         buckets: [
