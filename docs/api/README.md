@@ -66,7 +66,11 @@ provider. The scoped operation catalog does not grant delete.
 
 For Boat and Modal snapshot launches and for Docker launches, use
 `credentialId` to select a model account. The account’s simultaneous-agent
-limit applies across sandbox providers. For Morph account setup, model
+limit applies across sandbox providers. When the selected account has an active,
+non-expired primary quota window at 10% or less remaining (90%+ used), new
+launches return HTTP 409 `account_low_quota` so running sandboxes can finish
+cleanly; pass `"force": true` (`--force` in the CLI) to launch anyway. Follow-up
+turns and resumes are never blocked by this reserve. For Morph account setup, model
 selection and the default limit, see [Morph model accounts](../morph.md).
 
 Omit `prompt` to launch without starting a turn. The first
@@ -111,7 +115,7 @@ returns 409 `conflict`. Set `externalRef` to look up the sandbox later.
   `snapshotId` returns 400 `invalid`.
 - `harness` is required. Optional fields include `credentialId`,
   `credentialVersion`, `model`, `reasoningEffort`, `prompt`, `ttlSeconds`,
-  `repos`, `skills` and `"visibility":"private"`.
+  `repos`, `skills`, `force` and `"visibility":"private"`.
 
 The launch returns `{ "sandbox": { "id": "...", "status": "starting" } }`
 before allocation. A replay with the same inputs and key returns the original
@@ -373,7 +377,10 @@ state, and the message says why. An expired, failed or deleted sandbox is
 final. A stopped Boat or Modal sandbox with retained work resumes on a send,
 after which steer, exec and interrupt work again. A stopped Docker sandbox
 needs `sandbox/resume` first. A 409 `credential_binding_required` means the sandbox owner must
-bind a model account before a control can succeed. Docker launches report
+bind a model account before a control can succeed. A 409 `account_low_quota`
+means the selected model account has 10% or less quota remaining on an active
+window; choose another account, wait for reset, or retry launch with
+`"force": true`. Docker launches report
 request errors as 400 `invalid_request`. A 503
 `outcome_unknown` requires inspecting or replaying the existing operation
 with the same identity.

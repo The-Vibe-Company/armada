@@ -1,6 +1,7 @@
 import {
   type DockerHostListResponse,
   type DockerHostSummary,
+  launchFailureHelp,
   parseDockerMemory,
   validDockerHostResources,
 } from "@armada/core";
@@ -346,7 +347,14 @@ export function dockerHostActionFailure(
   status: number | undefined,
   action: "register" | "revoke" | "limits" | "launch",
   code?: string,
+  message?: string,
 ): string {
+  if (code === "account_low_quota") {
+    return (
+      launchFailureHelp(code, undefined, message?.trim() ? message : undefined) ??
+      "The selected model account has 10% or less quota remaining."
+    );
+  }
   // A draining host is a state refusal, not a permission failure: name the uninstall to finish or retry.
   if (code === "host_draining")
     return "This host is draining for uninstall. Finish or retry the uninstall on the machine; it takes new work again only after the uninstall completes.";

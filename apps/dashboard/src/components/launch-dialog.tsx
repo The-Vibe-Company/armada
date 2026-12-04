@@ -45,7 +45,13 @@ import {
   launchRepositoryStarts,
   launchRepositoryTemplates,
 } from "@/lib/launch-repositories";
-import { accountProblem, accountsFor, type LaunchAccounts } from "@/lib/model-accounts";
+import {
+  accountLowQuotaWindow,
+  accountProblem,
+  accountsFor,
+  compactResetTime,
+  type LaunchAccounts,
+} from "@/lib/model-accounts";
 import { type TemplateLaunchTarget, templatePlacementId } from "@/lib/template-launch";
 
 /** The selected org's connections for the launch dialog, or why they are not listed. */
@@ -581,6 +587,24 @@ function LaunchForm({
     setCredential(initialLaunchSelection(accounts, catalog, nextHarness).credentialId);
   }
   const [armadaAccess, setArmadaAccess] = useState(false);
+  const [forceLaunch, setForceLaunch] = useState(false);
+  const [forceSelection, setForceSelection] = useState(`${harness}:${credential}`);
+  const currentSelection = `${harness}:${credential}`;
+  if (forceSelection !== currentSelection) {
+    setForceSelection(currentSelection);
+    if (forceLaunch) setForceLaunch(false);
+  }
+  const selectedAccount =
+    accounts.state === "ready"
+      ? accountsFor(accounts.accounts, harness).find((account) => account.id === credential)
+      : undefined;
+  const lowQuotaWindow =
+    accounts.state === "ready" && selectedAccount && accountProblem(selectedAccount, accounts.now) === null
+      ? accountLowQuotaWindow(selectedAccount, accounts.now)
+      : null;
+  const lowQuotaReset =
+    lowQuotaWindow && accounts.state === "ready" ? compactResetTime(lowQuotaWindow.resetsAt, accounts.now) : null;
+  const lowQuotaAlertId = `${id}-low-quota`;
   const usableCodexAccount = (value: string) =>
     accounts.state === "ready" &&
     accountsFor(accounts.accounts, "codex").some(
@@ -635,11 +659,14 @@ function LaunchForm({
   const defaultProject = useDefaultFolder && repositories.length === 1 ? repositories[0] : "";
   const project = repositoryFolder ?? (repositories.includes(manualProject) ? manualProject : (defaultProject ?? ""));
   const chips = composerChips(provider, repositories.length, Boolean(sizing));
-  const holds = launchHoldIds(id, {
-    source: Boolean(launchBlockedReason),
-    account: accountBlocked || accounts.state === "unavailable",
-    tools: access.held,
-  });
+  const holds = [
+    ...launchHoldIds(id, {
+      source: Boolean(launchBlockedReason),
+      account: accountBlocked || accounts.state === "unavailable",
+      tools: access.held,
+    }),
+    ...(lowQuotaWindow && !forceLaunch ? [lowQuotaAlertId] : []),
+  ];
 
   return (
     <div ref={root}>
@@ -659,6 +686,7 @@ function LaunchForm({
               <input key={exact} type="hidden" name="skills" value={exact} />
             ))}
             {armadaAccess && canDelegate && <input type="hidden" name="armada_access" value="on" />}
+            {lowQuotaWindow && forceLaunch && <input type="hidden" name="force" value="on" />}
             <LaunchComposer
               id={id}
               headline={
@@ -716,6 +744,23 @@ function LaunchForm({
                     accounts={accounts}
                     onPick={() => setModelOpen(true)}
                   />
+                  {lowQuotaWindow && selectedAccount && (
+                    <div id={lowQuotaAlertId} role="alert" tabIndex={-1} className="space-y-2 border-warning text-sm">
+                      <p className="text-warning">
+                        {selectedAccount.name} has {lowQuotaWindow.leftPercent}% quota remaining on{" "}
+                        {lowQuotaWindow.label}
+                        {lowQuotaReset ? ` (${lowQuotaReset})` : ""}. New launches are paused at or below 10% so running
+                        sandboxes can finish cleanly.
+                      </p>
+                      <Label className="flex min-h-9 cursor-pointer items-center gap-2 font-normal text-foreground">
+                        <Checkbox
+                          checked={forceLaunch}
+                          onCheckedChange={(checked) => setForceLaunch(checked === true)}
+                        />
+                        Force launch anyway (override 10% quota reserve)
+                      </Label>
+                    </div>
+                  )}
                   {access.alerts(() => {
                     focusLaunch.current = true;
                   }, id)}

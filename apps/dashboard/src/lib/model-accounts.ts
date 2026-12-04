@@ -12,7 +12,7 @@ import {
   isRecord as isRow,
   MODEL_CREDENTIAL_KINDS,
 } from "@armada/core";
-import { type QuotaWindow, selectPrimaryQuotaWindows } from "@armada/core/model-quota";
+import { findLowQuotaBlockingWindow, type QuotaWindow, selectPrimaryQuotaWindows } from "@armada/core/model-quota";
 import type { ControlError } from "./control.ts";
 
 export const ACCOUNT_KINDS = MODEL_CREDENTIAL_KINDS;
@@ -840,6 +840,31 @@ function cardWindowLabel(window: QuotaWindow) {
   return window.label;
 }
 
+export interface LowQuotaWindow {
+  id: string;
+  label: string;
+  usedPercent: number;
+  leftPercent: number;
+  resetsAt: string | null;
+}
+
+function toQuotaWindows(windows: readonly UsageWindow[]) {
+  return windows.map(
+    (window) =>
+      ({
+        id: window.id,
+        label: window.label,
+        kind: window.kind ?? window.id,
+        usedPercent: window.usedPercent,
+        resetsAt: window.resetsAt,
+        ...(typeof window.durationMins === "number" ? { windowDurationMins: window.durationMins } : {}),
+        ...(typeof window.observedAt === "string" ? { observedAt: window.observedAt } : {}),
+        ...(typeof window.sourceId === "string" ? { sourceId: window.sourceId } : {}),
+        ...(typeof window.active === "boolean" ? { active: window.active } : {}),
+      }) satisfies QuotaWindow,
+  );
+}
+
 export function accountCardQuota(
   account: Pick<ModelAccount, "status" | "version" | "quota">,
   usage: AccountUsage | null | undefined,
@@ -848,18 +873,7 @@ export function accountCardQuota(
   if (account.status !== "active") return null;
   const source = usableCardUsage(usage ?? account.quota);
   if (!source?.observedAt) return null;
-  const candidates: QuotaWindow[] = source.windows.map((window) => ({
-    id: window.id,
-    label: window.label,
-    kind: window.kind ?? window.id,
-    usedPercent: window.usedPercent,
-    resetsAt: window.resetsAt,
-    ...(typeof window.durationMins === "number" ? { windowDurationMins: window.durationMins } : {}),
-    ...(typeof window.observedAt === "string" ? { observedAt: window.observedAt } : {}),
-    ...(typeof window.sourceId === "string" ? { sourceId: window.sourceId } : {}),
-    ...(typeof window.active === "boolean" ? { active: window.active } : {}),
-  }));
-  const picked = selectPrimaryQuotaWindows(candidates, now, 2);
+  const picked = selectPrimaryQuotaWindows(toQuotaWindows(source.windows), now, 2);
   if (picked.length === 0) return null;
   const windows = picked.map((window) => {
     const usedPercent = window.usedPercent === null ? null : Math.min(100, Math.max(0, window.usedPercent));
@@ -878,6 +892,25 @@ export function accountCardQuota(
     observedAt: source.observedAt,
     stale: source.status === "stale" || source.version !== account.version || isTimestampStale(source.observedAt, now),
   } satisfies CardQuota;
+}
+
+export function accountLowQuotaWindow(
+  account: Pick<ModelAccount, "status" | "version" | "quota"> | null | undefined,
+  now: number,
+) {
+  if (!account || account.status !== "active") return null;
+  const source = usableCardUsage(account.quota);
+  if (!source || source.version !== account.version) return null;
+  const blocking = findLowQuotaBlockingWindow(toQuotaWindows(source.windows), now);
+  if (!blocking || blocking.usedPercent === null) return null;
+  const usedPercent = Math.min(100, Math.max(0, blocking.usedPercent));
+  return {
+    id: blocking.id,
+    label: cardWindowLabel(blocking),
+    usedPercent,
+    leftPercent: Math.round((100 - usedPercent) * 10) / 10,
+    resetsAt: blocking.resetsAt,
+  } satisfies LowQuotaWindow;
 }
 
 export function compactResetTime(iso: string | null, now: number) {

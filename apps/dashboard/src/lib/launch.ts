@@ -79,6 +79,7 @@ export async function launchSandbox(
       ...(args.credentialId === undefined ? {} : { credentialId: args.credentialId }),
       ...(args.size === undefined ? {} : { size: args.size }),
       ...(args.prompt === undefined ? {} : { prompt: args.prompt }),
+      ...(args.force ? { force: true } : {}),
       ...(sized ? { sizePolicyVersion: 1 } : {}),
     },
     args.armadaAccess
@@ -171,7 +172,7 @@ export function decodeLaunchAttempt(value: string | undefined): LaunchAttempt | 
 export function launchFailureMessage(
   error: Pick<ControlError, "status" | "code" | "message"> & { details?: unknown },
 ): string {
-  const help = launchFailureHelp(error.code, error.details, error.message);
+  const help = launchFailureHelp(error.code, error.details, error.message.trim() ? error.message : undefined);
   if (help) return help;
   if (error.code?.startsWith("skillpack_")) return skillLaunchFailure(error.code);
   if (

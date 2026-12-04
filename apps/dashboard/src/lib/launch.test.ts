@@ -1,5 +1,7 @@
 import { expect, jest, test } from "bun:test";
 import { CONTROL_TIMEOUT_MS, ControlError } from "./control.ts";
+import { dockerHostActionFailure } from "./docker-hosts.ts";
+import { dockerLaunchBody } from "./docker-launch.ts";
 import {
   decodeLaunchAttempt,
   encodeLaunchAttempt,
@@ -11,6 +13,7 @@ import {
   postSandboxLaunch,
 } from "./launch.ts";
 import { LAUNCH_KEY_FIELD, launchKeyFor } from "./launch-key.ts";
+import { launchArgs } from "./model-choice.ts";
 
 const args = {
   golden: "web",
@@ -412,4 +415,56 @@ test("the dashboard opens an admitted sandbox from its ID alone", async () => {
       "launching on Docker hosts",
     ),
   ).toEqual({ sandbox: { id, status: "starting" } });
+});
+
+test("force launch override validates form input, forwards force: true, and preserves account_low_quota verbatim", async () => {
+  const parsed = launchArgs({
+    golden: "web",
+    provider: "modal",
+    org: args.org,
+    harness: "codex",
+    prompt: "",
+    model: "gpt-6.1-sol",
+    otherModel: "",
+    reasoningEffort: "medium",
+    force: "on",
+  });
+  expect(parsed).toMatchObject({ ok: true, args: { force: true } });
+  expect(
+    launchArgs({
+      golden: "web",
+      provider: "modal",
+      org: args.org,
+      harness: "codex",
+      prompt: "",
+      model: "gpt-6.1-sol",
+      otherModel: "",
+      reasoningEffort: "medium",
+      force: "true",
+    }),
+  ).toEqual({ ok: false, error: "That request is not valid." });
+
+  const sent: Record<string, unknown>[] = [];
+  await launchSandbox(answering(goldenReceipt, 200, sent), { ...args, force: true });
+  await launchSandbox(answering(goldenReceipt, 200, sent), args);
+  expect(sent[0]).toMatchObject({ force: true });
+  expect(sent[1]).not.toHaveProperty("force");
+
+  const dockerBase = {
+    org: args.org,
+    hostId: "22222222-2222-4222-8222-222222222222",
+    harness: "codex" as const,
+    credentialId: "33333333-3333-4333-8333-333333333333",
+    idempotencyKey: "docker:44444444-4444-4444-8444-444444444444",
+    model: "gpt-6.1-sol",
+    reasoningEffort: "medium",
+  };
+  expect(dockerLaunchBody({ ...dockerBase, force: true })).toMatchObject({ force: true });
+  expect(dockerLaunchBody(dockerBase)).not.toHaveProperty("force");
+
+  const refusal =
+    "Account Work has 4% quota remaining on 5h limit (96% used, resets at 2026-12-04T15:00:00.000Z). Pass --force to launch anyway.";
+  expect(launchFailureMessage(new ControlError(refusal, 409, "account_low_quota"))).toBe(refusal);
+  expect(dockerHostActionFailure(409, "launch", "account_low_quota", refusal)).toBe(refusal);
+  expect(dockerHostActionFailure(409, "launch", "account_low_quota")).toContain("10% or less quota remaining");
 });

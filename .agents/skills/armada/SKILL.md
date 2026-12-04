@@ -84,6 +84,10 @@ any receipt UUID returned. On success, pass `sandbox.id` to subsequent tools.
   Use `armada account ls` to find the account ID, then retry the launch with
   `--credential-id ACCOUNT`. Change a model account's scope between personal and
   organization with `armada account visibility <id> org|personal [--org ORG]`.
+- If a new launch fails with HTTP 409 `account_low_quota`, the selected model
+  account has 10% or less quota remaining on an active window (running sandboxes'
+  follow-up turns and resumes are never blocked). Wait for reset, pick another
+  account, or override intentionally with `armada new SNAPSHOT --provider modal --agent codex --force` (API/MCP: `force: true`).
 - Bound TTL, size and concurrency to the task. Start small unless evidence calls
   for more. `armada api sandbox/advice '{"id":"SANDBOX"}'` provides bounded historical resource
   evidence; unknown evidence is not a recommendation to upscale.

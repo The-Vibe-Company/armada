@@ -95,6 +95,10 @@ export async function launchFromDockerSnapshot(_previous: ActionResult | null, d
     return fail(PREVIOUS_DOCKER_LAUNCH, { href: `/sandboxes/${idempotencyKey}`, label: "Inspect previous sandbox" });
   if (!isUuid(snapshotId) || !isDockerLaunchKey(idempotencyKey) || !HARNESSES.includes(harness))
     return fail("That launch request is not valid.");
+  const rawForce = data.get("force");
+  if (data.getAll("force").length > 1 || (rawForce !== null && rawForce !== "" && rawForce !== "on"))
+    return fail("That launch request is not valid.");
+  const force = formString(data, "force");
   if (formString(data, "armada_access")) return fail("Armada delegation is not supported for host snapshots yet.");
   const ttl = ttlChoice(formString(data, "ttl"), "docker");
   if (!ttl.ok) return fail(ttl.error);
@@ -153,6 +157,7 @@ export async function launchFromDockerSnapshot(_previous: ActionResult | null, d
         ...(formString(data, "prompt").trim() ? { prompt: formString(data, "prompt").trim() } : {}),
         ...(skills.length ? { skills } : {}),
         ...(connections === undefined ? {} : { connections }),
+        ...(force === "on" ? { force: true } : {}),
       },
       "launching a host snapshot",
     );

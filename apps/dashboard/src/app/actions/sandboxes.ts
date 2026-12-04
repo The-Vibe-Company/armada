@@ -273,6 +273,10 @@ export async function launchFromGolden(_previous: ActionResult | null, data: For
     (data.get("armada_access") !== null && data.get("armada_access") !== "on")
   )
     return fail("That request is not valid.");
+  const rawForce = data.get("force");
+  if (data.getAll("force").length > 1 || (rawForce !== null && rawForce !== "" && rawForce !== "on"))
+    return fail("That request is not valid.");
+  const force = formString(data, "force");
   // Never trust a posted availability field; reauthorize normal runtime support on this request.
   const discovery =
     openCodeRequiresRuntimeDiscovery(formString(data, "provider")) && formString(data, "harness") === "opencode"
@@ -288,6 +292,7 @@ export async function launchFromGolden(_previous: ActionResult | null, data: For
       repo: formString(data, "repo"),
       size: formString(data, "size"),
       armadaAccess: formString(data, "armada_access"),
+      force,
       ...modelFields(data),
     },
     discovery,

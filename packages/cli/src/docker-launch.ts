@@ -46,6 +46,7 @@ export async function launchDocker(
     "--connections",
     "--no-connections",
     "--keep-after-merge",
+    "--force",
   ]);
   if ([...args.options.keys()].some((key) => !allowed.has(key)) || args.positionals.length > 1)
     throw new GoldenError("invalid_config", "Docker launch takes at most one prompt and no snapshot or size.");
@@ -153,6 +154,7 @@ export async function launchDocker(
       : { reasoningEffort: single(args, "--reasoning-effort")! }),
     ...(skills.length ? { skills } : {}),
     ...(flag(args, "--keep-after-merge") ? { stopWhenWorkMerged: false } : {}),
+    ...(flag(args, "--force") ? { force: true } : {}),
     ...(flag(args, "--no-connections") ? { connections: [] } : selected ? { connections: selected } : {}),
     ...(version === undefined ? {} : { credentialVersion: Number(version) }),
     ...(ttl === undefined ? {} : { ttlSeconds: parseTtl(ttl) }),
