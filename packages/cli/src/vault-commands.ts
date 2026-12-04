@@ -522,6 +522,11 @@ function monthlyApiSpend(row: ListedCredential) {
 function shortQuotaWindowLabel(window: QuotaWindow) {
   if (window.id === "five_hour" || window.kind === "five_hour") return "5h";
   if (window.id === "seven_day" || window.kind === "seven_day") return "7d";
+  const lower = (window.label || window.id).trim().toLowerCase();
+  if (lower === "primary" || lower === "secondary") {
+    if (window.windowDurationMins === 300) return "5h";
+    if (window.windowDurationMins === 10080) return "7d";
+  }
   if (window.kind === "model_quota") return stripControl(window.model || window.label || window.id).trim();
   return stripControl(window.label || window.id).trim();
 }

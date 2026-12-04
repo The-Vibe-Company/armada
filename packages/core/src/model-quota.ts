@@ -171,10 +171,43 @@ export function mergeClaudeRateLimitEvent(
   return payload;
 }
 
+type AntigravityBucket = {
+  modelId: string;
+  usedPercent: number | null;
+  resetsAt: string | null;
+  windowKind: "five_hour" | "seven_day" | null;
+};
+
+function antigravityWindowKind(modelId: string, tokenType: string) {
+  const lowerType = tokenType.toLowerCase();
+  if (lowerType === "5h" || /-5h$/i.test(modelId)) return "five_hour" as const;
+  if (lowerType === "weekly" || /-weekly$/i.test(modelId)) return "seven_day" as const;
+  return null;
+}
+
+function pickWorstBucket(pool: readonly AntigravityBucket[]) {
+  const finitePool = pool.filter((bucket): bucket is AntigravityBucket & { usedPercent: number } =>
+    isFinitePercent(bucket.usedPercent),
+  );
+  if (finitePool.length === 0) return pool[0]!;
+  let chosen = finitePool[0]!;
+  for (const candidate of finitePool.slice(1)) {
+    if (candidate.usedPercent > chosen.usedPercent) {
+      chosen = candidate;
+    } else if (
+      candidate.usedPercent === chosen.usedPercent &&
+      candidate.resetsAt !== null &&
+      (chosen.resetsAt === null || Date.parse(candidate.resetsAt) < Date.parse(chosen.resetsAt))
+    ) {
+      chosen = candidate;
+    }
+  }
+  return chosen;
+}
+
 export function parseAntigravityQuotaEvent(data: unknown, observedAt: string) {
   if (!isRecord(data) || !Array.isArray(data.buckets)) return null;
-  type ParsedBucket = { modelId: string; usedPercent: number | null; resetsAt: string | null };
-  const parsed: ParsedBucket[] = [];
+  const parsed: AntigravityBucket[] = [];
   for (const raw of data.buckets.slice(0, MAX_ANTIGRAVITY_BUCKETS)) {
     if (!isRecord(raw)) continue;
     const modelId = typeof raw.modelId === "string" ? raw.modelId.trim() : "";
@@ -184,32 +217,53 @@ export function parseAntigravityQuotaEvent(data: unknown, observedAt: string) {
       typeof frac === "number" && Number.isFinite(frac) && frac >= 0 && frac <= 1
         ? Math.round((1 - frac) * 1000) / 10
         : null;
-    parsed.push({ modelId, usedPercent, resetsAt: parseTimestamp(raw.resetTime) });
+    const tokenType = typeof raw.tokenType === "string" ? raw.tokenType.trim() : "";
+    parsed.push({
+      modelId,
+      usedPercent,
+      resetsAt: parseTimestamp(raw.resetTime),
+      windowKind: antigravityWindowKind(modelId, tokenType),
+    });
   }
   if (parsed.length === 0) return null;
   const gemini = parsed.filter((bucket) => /^gemini-/i.test(bucket.modelId));
-  const nonAuxiliary = parsed.filter((bucket) => !/^(?:claude-|tab_)/i.test(bucket.modelId));
+  const nonAuxiliary = parsed.filter((bucket) => !/^(?:3p-|claude-|tab_)/i.test(bucket.modelId));
   let pool = parsed;
   if (gemini.length > 0) pool = gemini;
   else if (nonAuxiliary.length > 0) pool = nonAuxiliary;
-  const finitePool = pool.filter((bucket): bucket is ParsedBucket & { usedPercent: number } =>
-    isFinitePercent(bucket.usedPercent),
-  );
-  let chosen: ParsedBucket = pool[0]!;
-  if (finitePool.length > 0) {
-    chosen = finitePool[0]!;
-    for (const candidate of finitePool.slice(1)) {
-      if (candidate.usedPercent > chosen.usedPercent!) {
-        chosen = candidate;
-      } else if (
-        candidate.usedPercent === chosen.usedPercent &&
-        candidate.resetsAt !== null &&
-        (chosen.resetsAt === null || Date.parse(candidate.resetsAt) < Date.parse(chosen.resetsAt))
-      ) {
-        chosen = candidate;
-      }
+
+  const fiveHour = pool.filter((bucket) => bucket.windowKind === "five_hour");
+  const sevenDay = pool.filter((bucket) => bucket.windowKind === "seven_day");
+  if (fiveHour.length > 0 || sevenDay.length > 0) {
+    const windows: QuotaWindow[] = [];
+    if (fiveHour.length > 0) {
+      const chosen = pickWorstBucket(fiveHour);
+      windows.push({
+        id: "five_hour",
+        label: "5h limit",
+        kind: "five_hour",
+        windowDurationMins: 300,
+        usedPercent: chosen.usedPercent,
+        resetsAt: chosen.resetsAt,
+        observedAt,
+      });
     }
+    if (sevenDay.length > 0) {
+      const chosen = pickWorstBucket(sevenDay);
+      windows.push({
+        id: "seven_day",
+        label: "7d limit",
+        kind: "seven_day",
+        windowDurationMins: 10080,
+        usedPercent: chosen.usedPercent,
+        resetsAt: chosen.resetsAt,
+        observedAt,
+      });
+    }
+    return { windows } satisfies AccountQuotaPayload;
   }
+
+  const chosen = pickWorstBucket(pool);
   const payload: AccountQuotaPayload = {
     windows: [
       {

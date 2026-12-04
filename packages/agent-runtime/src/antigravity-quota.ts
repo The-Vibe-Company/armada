@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { type PlanLimit, planLimitData } from "@armada/core";
 
 const API = "https://cloudcode-pa.googleapis.com/v1internal:";
-const USER_AGENT = "antigravity/1.21.6 linux/amd64";
+const USER_AGENT = "antigravity/acp/1.3.0";
 const LOAD_BODY = '{"metadata":{"ideType":"ANTIGRAVITY","platform":"PLATFORM_UNSPECIFIED","pluginType":"GEMINI"}}';
 const MAX_TOKEN = 32 * 1024;
 const MAX_UNIX_SEC = 253_402_300_799;
@@ -51,23 +51,53 @@ export function readAntigravityAccessToken(tokenDir: string) {
   }
 }
 
+type SanitizedBucket = {
+  modelId: string;
+  label?: string;
+  remainingFraction: number;
+  resetTime?: string;
+  tokenType?: string;
+};
+
+function sanitizeBucket(raw: unknown, idKey: "modelId" | "bucketId") {
+  if (!isObj(raw)) return null;
+  const modelId = typeof raw[idKey] === "string" ? raw[idKey].trim() : "";
+  const f = raw.remainingFraction;
+  if (!modelId || modelId.length > 256 || typeof f !== "number" || !Number.isFinite(f) || f < 0 || f > 1) return null;
+  const rt = typeof raw.resetTime === "string" ? raw.resetTime.trim() : "";
+  const rawType = idKey === "bucketId" ? raw.window : raw.tokenType;
+  const tt = typeof rawType === "string" ? rawType.trim() : "";
+  const rawLabel = idKey === "bucketId" ? raw.displayName : raw.label;
+  const lb = typeof rawLabel === "string" ? rawLabel.trim() : "";
+  return {
+    modelId,
+    ...(lb && lb.length <= 120 ? { label: lb } : {}),
+    remainingFraction: f,
+    ...(rt && rt.length <= 64 && Number.isFinite(Date.parse(rt)) ? { resetTime: rt } : {}),
+    ...(tt && tt.length <= 64 ? { tokenType: tt } : {}),
+  } satisfies SanitizedBucket;
+}
+
+function parseSummaryBuckets(body: unknown) {
+  if (!isObj(body) || !Array.isArray(body.groups)) return null;
+  const buckets: SanitizedBucket[] = [];
+  for (let g = 0; g < Math.min(body.groups.length, 32) && buckets.length < 64; g++) {
+    const group = body.groups[g];
+    if (!isObj(group) || !Array.isArray(group.buckets)) continue;
+    for (let i = 0; i < Math.min(group.buckets.length, 64) && buckets.length < 64; i++) {
+      const item = sanitizeBucket(group.buckets[i], "bucketId");
+      if (item) buckets.push(item);
+    }
+  }
+  return buckets.length ? { buckets } : null;
+}
+
 function parseBuckets(body: unknown) {
   if (!isObj(body) || !Array.isArray(body.buckets)) return null;
-  const buckets: { modelId: string; remainingFraction: number; resetTime?: string; tokenType?: string }[] = [];
+  const buckets: SanitizedBucket[] = [];
   for (let i = 0; i < Math.min(body.buckets.length, 256) && buckets.length < 64; i++) {
-    const raw = body.buckets[i];
-    if (!isObj(raw)) continue;
-    const modelId = typeof raw.modelId === "string" ? raw.modelId.trim() : "";
-    const f = raw.remainingFraction;
-    if (!modelId || modelId.length > 256 || typeof f !== "number" || !Number.isFinite(f) || f < 0 || f > 1) continue;
-    const rt = typeof raw.resetTime === "string" ? raw.resetTime.trim() : "";
-    const tt = typeof raw.tokenType === "string" ? raw.tokenType.trim() : "";
-    buckets.push({
-      modelId,
-      remainingFraction: f,
-      ...(rt && rt.length <= 64 && Number.isFinite(Date.parse(rt)) ? { resetTime: rt } : {}),
-      ...(tt && tt.length <= 64 ? { tokenType: tt } : {}),
-    });
+    const item = sanitizeBucket(body.buckets[i], "modelId");
+    if (item) buckets.push(item);
   }
   return buckets.length ? { buckets } : null;
 }
@@ -133,7 +163,10 @@ export function createAntigravityQuotaProbe(options: {
           if (id.trim()) project = id.trim();
         }
       }
-      return parseBuckets(await post("retrieveUserQuota", JSON.stringify(project ? { project } : {})));
+      const body = JSON.stringify(project ? { project } : {});
+      const summary = parseSummaryBuckets(await post("retrieveUserQuotaSummary", body));
+      if (summary) return summary;
+      return parseBuckets(await post("retrieveUserQuota", body));
     } catch {
       return null;
     } finally {

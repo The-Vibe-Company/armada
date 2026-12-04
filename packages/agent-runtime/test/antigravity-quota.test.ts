@@ -65,50 +65,110 @@ test("readAntigravityAccessToken enforces regular file, O_NOFOLLOW, 32 KiB cap, 
   expect([readAntigravityAccessToken(sym), readAntigravityAccessToken(dir)]).toEqual([null, null]);
 });
 
-test("createAntigravityQuotaProbe caches project, sanitizes buckets, throttles, and fails open", async () => {
+test("createAntigravityQuotaProbe reads summary 5h/weekly buckets, falls back to retrieveUserQuota, throttles, and fails open", async () => {
   const d = mkdtempSync(join(root, "p-"));
   putTok(d, { token: { access_token: "fixture-v1" } });
   let clock = 100_000;
-  const calls: Array<{ auth: string | null; ua: string | null; body: unknown }> = [];
+  const calls: Array<{ url: string; auth: string | null; ua: string | null; body: unknown }> = [];
   const seen: string[] = [];
   const mkP = (fetch: QuotaFetch, extra = {}) => createAntigravityQuotaProbe({ tokenDir: d, fetch, ...extra });
   const happy: QuotaFetch = async (u, init) => {
     const hdrs = new Headers(init?.headers);
     calls.push({
+      url: String(u),
       auth: hdrs.get("Authorization"),
       ua: hdrs.get("User-Agent"),
       body: JSON.parse(String(init?.body ?? "{}")),
     });
     if (String(u).endsWith(":loadCodeAssist")) return Response.json({ cloudaicompanionProject: "p1", email: "a@b" });
+    if (String(u).endsWith(":retrieveUserQuotaSummary")) {
+      return Response.json({
+        groups: [
+          {
+            displayName: "Gemini Models",
+            buckets: [
+              {
+                bucketId: "gemini-weekly",
+                displayName: "Weekly Limit Remaining",
+                window: "weekly",
+                remainingFraction: 0.88,
+                resetTime: "2026-12-09T05:59:54Z",
+                description: "private",
+              },
+              {
+                bucketId: "gemini-5h",
+                displayName: "Five Hour Limit Remaining",
+                window: "5h",
+                remainingFraction: 0.96,
+                resetTime: R,
+              },
+            ],
+          },
+          {
+            displayName: "Claude and GPT models",
+            buckets: [{ bucketId: "3p-weekly", window: "weekly", remainingFraction: 0.5 }],
+          },
+        ],
+      });
+    }
+    throw new Error("unexpected_fallback");
+  };
+  const probe = mkP(happy, { now: () => clock, minIntervalMs: 30_000, onAccessToken: (t: string) => seen.push(t) });
+  const first = await probe();
+  expect(first?.buckets).toEqual([
+    {
+      modelId: "gemini-weekly",
+      label: "Weekly Limit Remaining",
+      remainingFraction: 0.88,
+      resetTime: "2026-12-09T05:59:54Z",
+      tokenType: "weekly",
+    },
+    {
+      modelId: "gemini-5h",
+      label: "Five Hour Limit Remaining",
+      remainingFraction: 0.96,
+      resetTime: R,
+      tokenType: "5h",
+    },
+    { modelId: "3p-weekly", remainingFraction: 0.5, tokenType: "weekly" },
+  ]);
+  expect(calls[0]?.ua).toBe("antigravity/acp/1.3.0");
+  expect(calls[1]).toEqual({
+    url: "https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary",
+    auth: "Bearer fixture-v1",
+    ua: "antigravity/acp/1.3.0",
+    body: { project: "p1" },
+  });
+  clock += 10_000;
+  expect(await probe()).toBeNull();
+  putTok(d, { token: { access_token: "fixture-v2" } });
+  expect((await probe({ force: true }))?.buckets).toHaveLength(3);
+  expect(calls[2]).toEqual({
+    url: "https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary",
+    auth: "Bearer fixture-v2",
+    ua: "antigravity/acp/1.3.0",
+    body: { project: "p1" },
+  });
+  expect(seen).toEqual(["fixture-v1", "fixture-v2"]);
+  clock += 30_000;
+  expect([(await probe())?.buckets.length, calls.length]).toEqual([3, 4]);
+  const bodies: unknown[] = [];
+  const fb = mkP(async (u, init) => {
+    if (String(u).endsWith(":loadCodeAssist")) return new Response("err", { status: 403 });
+    if (String(u).endsWith(":retrieveUserQuotaSummary")) return new Response("err", { status: 404 });
+    bodies.push(JSON.parse(String(init?.body ?? "{}")));
     const rows = Array.from({ length: 70 }, (_, i) => ({
       ...bkt(`m-${i}`, i ? 0.5 : 0.75),
       tokenType: "REQUESTS",
       email: "a@b",
     }));
     return Response.json({ email: "a@b", buckets: [bkt("", 0.5), bkt("x", -0.1), bkt("y", 1.5), ...rows] });
-  };
-  const probe = mkP(happy, { now: () => clock, minIntervalMs: 30_000, onAccessToken: (t: string) => seen.push(t) });
-  const first = await probe();
-  expect(first?.buckets).toHaveLength(64);
-  expect(first?.buckets[0]).toEqual({ ...bkt("m-0", 0.75), tokenType: "REQUESTS" });
-  expect(Object.keys(first!.buckets[0]!).sort()).toEqual(["modelId", "remainingFraction", "resetTime", "tokenType"]);
-  expect(calls[0]?.ua).toMatch(/^antigravity\//);
-  expect(calls[1]).toEqual({ auth: "Bearer fixture-v1", ua: calls[0]?.ua ?? null, body: { project: "p1" } });
-  clock += 10_000;
-  expect(await probe()).toBeNull();
-  putTok(d, { token: { access_token: "fixture-v2" } });
-  expect((await probe({ force: true }))?.buckets).toHaveLength(64);
-  expect(calls[2]).toEqual({ auth: "Bearer fixture-v2", ua: calls[0]?.ua ?? null, body: { project: "p1" } });
-  expect(seen).toEqual(["fixture-v1", "fixture-v2"]);
-  clock += 30_000;
-  expect([(await probe())?.buckets.length, calls.length]).toEqual([64, 4]);
-  const bodies: unknown[] = [];
-  const fb = mkP(async (u, init) => {
-    if (String(u).endsWith(":loadCodeAssist")) return new Response("err", { status: 403 });
-    bodies.push(JSON.parse(String(init?.body ?? "{}")));
-    return Response.json({ buckets: [{ modelId: "gemini-4-neon", remainingFraction: 0.4 }] });
   });
-  expect([await fb(), bodies]).toEqual([{ buckets: [{ modelId: "gemini-4-neon", remainingFraction: 0.4 }] }, [{}]]);
+  const fallback = await fb();
+  expect(fallback?.buckets).toHaveLength(64);
+  expect(fallback?.buckets[0]).toEqual({ ...bkt("m-0", 0.75), tokenType: "REQUESTS" });
+  expect(Object.keys(fallback!.buckets[0]!).sort()).toEqual(["modelId", "remainingFraction", "resetTime", "tokenType"]);
+  expect(bodies).toEqual([{}]);
   expect(
     await createAntigravityQuotaProbe({
       tokenDir: mkdtempSync(join(root, "m-")),
@@ -187,7 +247,13 @@ test("AcpDriver hook errors and AntigravityDriver google vs gemini-api-key wirin
   const gFetch: QuotaFetch = async (u) => {
     gFetches++;
     if (String(u).endsWith(":loadCodeAssist")) return Response.json({ cloudaicompanionProject: "p1" });
-    return Response.json({ buckets: [bkt("gemini-4-neon", gFetches > 2 ? 0 : 0.8)] });
+    return Response.json({
+      groups: [
+        {
+          buckets: [{ bucketId: "gemini-5h", window: "5h", remainingFraction: gFetches > 2 ? 0 : 0.8, resetTime: R }],
+        },
+      ],
+    });
   };
   const kFetch: QuotaFetch = async () => {
     kFetches++;
@@ -202,7 +268,7 @@ test("AcpDriver hook errors and AntigravityDriver google vs gemini-api-key wirin
   const qEv = (f: number) => ({
     kind: "other",
     type: "antigravity/quota",
-    data: { buckets: [bkt("gemini-4-neon", f)] },
+    data: { buckets: [{ modelId: "gemini-5h", remainingFraction: f, resetTime: R, tokenType: "5h" }] },
   });
   const [okEv, errEv, kEv]: [DriverEvent[], DriverEvent[], DriverEvent[]] = [[], [], []];
   try {
