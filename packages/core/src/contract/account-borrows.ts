@@ -5,6 +5,7 @@ import {
   CREDIT_BORROW_STATUSES,
   CREDIT_BORROW_WINDOWS,
 } from "../account-borrows.ts";
+import type { Operation } from "./index.ts";
 
 export const creditBorrowWindowId = z.enum(CREDIT_BORROW_WINDOWS);
 export const creditBorrowStatus = z.enum(CREDIT_BORROW_STATUSES);
@@ -80,7 +81,7 @@ export const creditBorrowRequest = {
     windowId: creditBorrowWindowId.default("seven_day"),
     note: str.trim().max(CREDIT_BORROW_NOTE_MAX_LENGTH).nullish(),
   }),
-  output: reqOut,
+  output: z.strictObject({ request: creditBorrowRecordSchema, reviewPath: str }),
 } as const;
 
 export const creditBorrowList = {
@@ -109,3 +110,43 @@ export const creditBorrowRevoke = {
   input: z.strictObject({ requestId: id }),
   output: reqOut,
 } as const;
+
+const rErr = ["invalid", "unauthorized", "forbidden", "not_found", "dependency_unavailable", "internal"] as const;
+const wErr = [...rErr, "conflict", "unavailable"] as const;
+const op = <I extends z.ZodType, O extends z.ZodType>(
+  name: string,
+  r: string,
+  s: { readonly input: I; readonly output: O },
+  description: string,
+  f?: "ro" | "del",
+) =>
+  ({
+    audience: "admin",
+    scopedAuth: ["serviceToken", "personalSession"],
+    successHeaders: { "Cache-Control": z.literal("no-store") },
+    name,
+    route: { method: "POST", path: `/api/v1/${r}` as `/api/v1/${string}` },
+    description,
+    input: { body: s.input, ...(f === "ro" ? { bodyRequired: false as const } : {}) },
+    output: s.output,
+    readOnly: f === "ro",
+    destructive: f === "del",
+    errors: f === "ro" ? rErr : wErr,
+  }) as const satisfies Operation<I, O>;
+const [sList, sVis, sReq, sBList, sDec, sRev] = [
+  teamSubscriptionsList,
+  teamVisibilitySet,
+  creditBorrowRequest,
+  creditBorrowList,
+  creditBorrowDecide,
+  creditBorrowRevoke,
+];
+
+export const accountBorrowOperations = {
+  listTeamSubscriptions: op("listTeamSubscriptions", "creds/accounts/team-list", sList, "List team subs.", "ro"),
+  setTeamVisibility: op("setTeamVisibility", "creds/accounts/team-visibility", sVis, "Set team visibility."),
+  requestCreditBorrow: op("requestCreditBorrow", "creds/borrows/request", sReq, "Request credits."),
+  listCreditBorrows: op("listCreditBorrows", "creds/borrows/list", sBList, "List borrow requests.", "ro"),
+  decideCreditBorrow: op("decideCreditBorrow", "creds/borrows/decide", sDec, "Decide a request."),
+  revokeCreditBorrow: op("revokeCreditBorrow", "creds/borrows/revoke", sRev, "Revoke a grant.", "del"),
+} as const satisfies Record<string, Operation<z.ZodType, z.ZodType>>;

@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { accountBorrowOperations } from "./account-borrows.ts";
 import { accountOperations, antigravityLoginOperations } from "./accounts.ts";
 import type { ServerFailureCode } from "./failures.ts";
 import { githubReposOperation } from "./github-repos.ts";
@@ -185,6 +186,7 @@ export const operations = {
   listGitHubRepos: githubReposOperation,
   ...tokenOperations,
   ...accountOperations,
+  ...accountBorrowOperations,
   ...antigravityLoginOperations,
   ...memberOperations,
   ...organizationOperations,

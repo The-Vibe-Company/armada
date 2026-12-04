@@ -19,6 +19,7 @@ import {
   VaultError,
 } from "@armada/core/server";
 import { startBoatRuntime } from "@armada/provider-boat";
+import { createAccountBorrows } from "./account-borrows.ts";
 import { repairHistoricalTurnModels } from "./account-model-upgrade.ts";
 import { createAccountTurnQueue } from "./account-turn-queue.ts";
 import { createAntigravityLogin } from "./antigravity-login.ts";
@@ -104,6 +105,7 @@ export async function createServerServices(env: Record<string, string | undefine
     idleDelayMs,
     catalogAuthentication,
     invitationMail,
+    resendMail,
     boat,
     modalRuntime,
     dockerManifest,
@@ -517,6 +519,7 @@ export async function createServerServices(env: Record<string, string | undefine
     modelUsage: createModelUsageApi(sql),
     goldenRetirements,
     invitations: new Invitations(sql, config.encryptionKey, invitationMail),
+    accountBorrows: createAccountBorrows({ sql, store, mail: resendMail }),
     templates,
     skillDefaults: createSkillDefaultsService(sql),
     routines: createRoutineService(sql),
