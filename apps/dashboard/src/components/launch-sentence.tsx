@@ -6,9 +6,11 @@ import Link from "next/link";
 import { useEffect, useId, useRef, useState } from "react";
 import { LaunchChip } from "@/components/launch-composer";
 import type { ModelCatalog } from "@/components/model-fields";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Command, CommandEmpty, CommandInput, CommandItem, CommandList } from "@/components/ui/command";
 import { Input } from "@/components/ui/input";
+import { formatBorrowedAccountBadge } from "@/lib/account-borrows";
 import { EFFORT_LABEL, HARNESS_LABELS } from "@/lib/labels";
 import { launchAgentSummary } from "@/lib/launch-composer";
 import { initialLaunchSelection, launchHarnessBlocker, launchPickerGroups } from "@/lib/launch-picker";
@@ -147,7 +149,8 @@ export function LaunchSentence({
     </Command>
   );
   const warning = accounts.state === "unavailable" || (accounts.state === "ready" && (!chosen || !!selectedProblem));
-  const accountLabel = rows.length > 1 || warning ? (chosen?.name ?? "Choose an account") : undefined;
+  const accountLabel =
+    rows.length > 1 || warning || chosen?.borrowed ? (chosen?.name ?? "Choose an account") : undefined;
   const summary = launchAgentSummary(
     HARNESS_LABELS[harness],
     other ? model || "Other model id…" : (entry.models.find((row) => row.id === model)?.label ?? model),
@@ -272,8 +275,15 @@ export function LaunchSentence({
               className="w-full justify-between whitespace-normal text-left"
               onClick={() => setEditingAccount(!editingAccount)}
             >
-              <span className="min-w-0 truncate">
-                {chosen ? `as ${chosen.name} · ${KIND_INFO[chosen.kind].label}` : "Choose an account"}
+              <span className="flex min-w-0 flex-wrap items-center gap-1.5">
+                <span className="min-w-0 truncate">
+                  {chosen ? `as ${chosen.name} · ${KIND_INFO[chosen.kind].label}` : "Choose an account"}
+                </span>
+                {chosen?.borrowed && (
+                  <Badge variant="secondary" className="max-w-full truncate">
+                    {formatBorrowedAccountBadge(chosen.borrowed)}
+                  </Badge>
+                )}
               </span>
               <ChevronDownIcon aria-hidden="true" />
             </Button>
@@ -286,7 +296,12 @@ export function LaunchSentence({
                     <CommandItem
                       key={group.account.id}
                       value={group.account.id}
-                      keywords={[group.account.name, KIND_INFO[group.account.kind].label, group.reason ?? ""]}
+                      keywords={[
+                        group.account.name,
+                        KIND_INFO[group.account.kind].label,
+                        group.account.borrowed ? formatBorrowedAccountBadge(group.account.borrowed) : "",
+                        group.reason ?? "",
+                      ]}
                       disabled={!!group.reason}
                       className="data-[disabled=true]:opacity-100"
                       onSelect={() => {
@@ -303,10 +318,16 @@ export function LaunchSentence({
                       }}
                     >
                       <span className="min-w-0 break-all">
-                        <span className="font-medium">{group.account.name}</span>
+                        <span className="flex flex-wrap items-center gap-1.5">
+                          <span className="font-medium">{group.account.name}</span>
+                          {group.account.borrowed && (
+                            <Badge variant="secondary">{formatBorrowedAccountBadge(group.account.borrowed)}</Badge>
+                          )}
+                        </span>
                         <span className="block text-xs text-muted-foreground">
-                          {KIND_INFO[group.account.kind].label} ·{" "}
-                          {group.account.scope === "user" ? "Only you" : "Organization"}
+                          {KIND_INFO[group.account.kind].label}
+                          {!group.account.borrowed &&
+                            ` · ${group.account.scope === "user" ? "Only you" : "Organization"}`}
                           {group.account.runningAgents !== undefined &&
                             ` · ${group.account.runningAgents} agents running`}
                         </span>

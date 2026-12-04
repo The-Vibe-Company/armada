@@ -12,7 +12,9 @@ import {
   isRecord as isRow,
   MODEL_CREDENTIAL_KINDS,
 } from "@armada/core";
+import { borrowRemainingPercent } from "@armada/core/account-borrows";
 import { findLowQuotaBlockingWindow, type QuotaWindow, selectPrimaryQuotaWindows } from "@armada/core/model-quota";
+import { type BorrowedAccountMeta, parseBorrowedAccountMeta } from "./account-borrows.ts";
 import type { ControlError } from "./control.ts";
 
 export const ACCOUNT_KINDS = MODEL_CREDENTIAL_KINDS;
@@ -49,6 +51,8 @@ export interface ModelAccount {
   /** The models a custom connection declares (#1483), read separately; absent for every other account. */
   models?: ConnectionModelInfo[];
   canMakePrivate?: boolean;
+  shareQuotaWithOrg?: boolean;
+  borrowed?: BorrowedAccountMeta;
   quota?: AccountUsage;
 }
 
@@ -193,9 +197,11 @@ export function parseAccount(value: unknown): ModelAccount | null {
   if (typeof value.version !== "number" || !Number.isInteger(value.version) || value.version < 0) return null;
   const monthlySpend = parseMonthlySpend(value.monthlySpend);
   const quota = parseAccountQuota(value.quota, value.id, value.version);
+  const borrowed = parseBorrowedAccountMeta(value.borrowed);
   return {
     ...(monthlySpend ? { monthlySpend } : {}),
     ...(quota ? { quota } : {}),
+    ...(borrowed ? { borrowed } : {}),
     id: value.id,
     scope: value.scope,
     kind: value.kind,
@@ -228,6 +234,7 @@ export function parseAccount(value: unknown): ModelAccount | null {
     ...(typeof value.waitingAgents === "number" ? { waitingAgents: value.waitingAgents } : {}),
     ...(typeof value.rateLimited === "boolean" ? { rateLimited: value.rateLimited } : {}),
     ...(typeof value.canMakePrivate === "boolean" ? { canMakePrivate: value.canMakePrivate } : {}),
+    ...(typeof value.shareQuotaWithOrg === "boolean" ? { shareQuotaWithOrg: value.shareQuotaWithOrg } : {}),
   };
 }
 
@@ -246,15 +253,27 @@ export function accountsFromList(
     (Array.isArray(items) ? items : [])
       .map((item) => {
         if (typeof item !== "object" || item === null) return null;
-        const account = parseAccount({ ...item, scope });
+        const share = scope === "org" ? { shareQuotaWithOrg: undefined } : {};
+        const account = parseAccount({ ...item, scope, borrowed: undefined, ...share });
         // A model credential without an id is a row from a server older than named accounts.
         if (!account && oneOf(ACCOUNT_KINDS, (item as { kind?: unknown }).kind) && !("id" in item)) legacy = true;
         return account;
       })
       .filter((row): row is ModelAccount => row !== null);
+  const borrowed = (Array.isArray(record.borrowed) ? record.borrowed : [])
+    .map((item) =>
+      isRow(item) && parseBorrowedAccountMeta(item.borrowed)
+        ? parseAccount({ ...item, scope: "user", isDefault: false, shareQuotaWithOrg: undefined })
+        : null,
+    )
+    .filter((row): row is ModelAccount => row !== null);
   const orgs = Array.isArray(record.orgs) ? record.orgs : [];
   const mine = orgs.find((item) => isRow(item) && item.id === org);
-  const accounts = [...rows(record.user, "user"), ...rows(isRow(mine) ? mine.credentials : undefined, "org")];
+  const accounts = [
+    ...rows(record.user, "user"),
+    ...rows(isRow(mine) ? mine.credentials : undefined, "org"),
+    ...borrowed,
+  ];
   const defaults = Array.isArray(record.defaults)
     ? record.defaults.filter(
         (row): row is AgentDefault =>
@@ -302,9 +321,16 @@ export function accountsFor(accounts: readonly ModelAccount[], harness: Harness)
 }
 
 /** Why a launch cannot use an account now, in a word or two ("expired", "removed"), or null when it can. */
-export function accountProblem(account: Pick<ModelAccount, "status" | "expiresAt">, now: number): string | null {
+export function accountProblem(
+  account: Pick<ModelAccount, "status" | "expiresAt" | "borrowed">,
+  now: number,
+): string | null {
   if (account.status !== "active") return ACCOUNT_PROBLEM_LABELS[account.status].toLowerCase();
   if (account.expiresAt !== null && Date.parse(account.expiresAt) <= now) return "expired";
+  if (account.borrowed) {
+    if (Date.parse(account.borrowed.expiresAt) <= now) return "expired";
+    if (borrowRemainingPercent(account.borrowed) <= 0) return "exhausted";
+  }
   return null;
 }
 
@@ -317,7 +343,10 @@ type AccountState = {
 };
 
 /** What an account's row says about it: ready to launch, or why not. */
-export function accountState(account: Pick<ModelAccount, "status" | "expiresAt">, now: number): AccountState {
+export function accountState(
+  account: Pick<ModelAccount, "status" | "expiresAt" | "borrowed">,
+  now: number,
+): AccountState {
   const problem = accountProblem(account, now);
   if (problem === null) return { label: "Ready", tone: "ok", needsAction: false };
   if (account.status === "unknown") return { label: ACCOUNT_PROBLEM_LABELS.unknown, tone: "warn", needsAction: true };
@@ -332,6 +361,7 @@ export function orderAccounts(accounts: readonly ModelAccount[], now: number): M
   return [...accounts].sort(
     (a, b) =>
       Number(accountProblem(b, now) !== null) - Number(accountProblem(a, now) !== null) ||
+      Number(Boolean(a.borrowed)) - Number(Boolean(b.borrowed)) ||
       Number(b.isDefault) - Number(a.isDefault) ||
       (a.scope === b.scope ? 0 : a.scope === "user" ? -1 : 1) ||
       a.name.localeCompare(b.name),
@@ -353,6 +383,7 @@ export function checkDefaultChoice(
 ): { ok: true } | { ok: false; error: string } {
   const account = accounts.find((candidate) => candidate.id === id);
   if (!account) return { ok: false, error: "That account no longer exists. Reload the page." };
+  if (account.borrowed) return { ok: false, error: "Borrowed accounts cannot be set as the default." };
   const problem = accountProblem(account, now);
   if (problem !== null)
     return {
@@ -376,7 +407,7 @@ type LaunchDefault =
   | { state: "none" };
 
 export function launchDefault(accounts: readonly ModelAccount[], harness: Harness, now: number): LaunchDefault {
-  const compatible = accountsFor(accounts, harness);
+  const compatible = accountsFor(accounts, harness).filter((account) => !account.borrowed);
   for (const scope of ACCOUNT_SCOPES) {
     const rows = compatible.filter((account) => account.scope === scope);
     const marked = rows.find((account) => account.isDefault);

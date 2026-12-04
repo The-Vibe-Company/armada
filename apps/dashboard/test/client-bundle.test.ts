@@ -26,6 +26,7 @@ test("the dashboard imports only browser-safe Armada core entry points", () => {
     for (const [, specifier] of source.matchAll(/from\s+["'](@armada\/[^"']+)["']/g))
       expect([
         "@armada/core",
+        "@armada/core/account-borrows",
         "@armada/core/contract",
         "@armada/core/harnesses",
         "@armada/core/launch-workdir",
