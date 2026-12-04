@@ -1,5 +1,12 @@
 # Changelog
 
+## [14.16.1](https://github.com/The-Vibe-Company/armada/compare/v14.16.0...v14.16.1) (2026-12-04)
+
+
+### Bug Fixes
+
+* **dashboard:** show team quota visibility toggle only on subscription accounts ([#4490](https://github.com/The-Vibe-Company/armada/issues/4490)) ([9e3cb09](https://github.com/The-Vibe-Company/armada/commit/9e3cb09d8b5e95b1c8cd69e356ce71f876ee5b1e))
+
 ## [14.16.0](https://github.com/The-Vibe-Company/armada/compare/v14.15.0...v14.16.0) (2026-12-04)
 
 
