@@ -9,6 +9,7 @@ import {
   VaultError,
 } from "@armada/core";
 import { admitLaunchPlan, isLaunchTtlSeconds } from "@armada/core/server";
+import { activeBorrowGrantSql } from "./account-borrows.ts";
 import { admitLaunchAccount } from "./account-capacity.ts";
 import {
   admitDockerCapacity,
@@ -193,9 +194,10 @@ export function createDockerSandboxService(sql: Sql) {
         if (existing) deny();
         if (selectAccount) request = normalize({ ...input, ...(await selectAccount(tx)) });
         const credential = await tx.query(
-          `select id from public.credentials where id=$1 and version=$2 and kind = any($5::public.credential_kind[])
-           and status='active' and (expires_at is null or expires_at>now())
-           and ((scope='user' and owner_id=$3) or (scope='org' and owner_id=$4)) for share`,
+          `select c.id from public.credentials c where c.id=$1 and c.version=$2 and c.kind = any($5::public.credential_kind[])
+           and c.status='active' and (c.expires_at is null or c.expires_at>now())
+           and ((c.scope='user' and c.owner_id=$3) or (c.scope='org' and c.owner_id=$4)
+             or ${activeBorrowGrantSql("c", "$3::uuid", "$4::uuid", "now()")}) for share of c`,
           [request.credentialId, request.credentialVersion, actor.userId, actor.orgId, HARNESS_KINDS[request.harness]],
         );
         if (!credential.rows.length) deny();

@@ -1,5 +1,6 @@
 import type { AgentEvent, Sql } from "@armada/core";
 import type { AccountQuotaPayload, AccountQuotaSource } from "@armada/core/model-quota";
+import { attributeBorrowQuotaDelta } from "./account-borrows.ts";
 import { decodeModelQuotaEvent } from "./model-usage.ts";
 
 const MAX_EVENT_AT = 8.64e15;
@@ -39,12 +40,21 @@ export async function recordAccountQuotaSnapshot(
     eventAt > MAX_EVENT_AT
   )
     return;
-  await sql.query(
+  const updated = await sql.query<{ account_id: string }>(
     `insert into public.account_quota(account_id,account_version,source,observed_at,event_at,payload,updated_at)
      values($1,$2,$3,$4::timestamptz,$5,$6::jsonb,now())
-     ${ACCOUNT_QUOTA_UPSERT}`,
+     ${ACCOUNT_QUOTA_UPSERT}
+     returning account_id`,
     [id, version, source, observedAt, eventAt, JSON.stringify(payload)],
   );
+  if (updated.rows.length > 0) {
+    await attributeBorrowQuotaDelta(sql, {
+      accountId: id,
+      accountVersion: version,
+      payload,
+      now: new Date(eventAt),
+    });
+  }
 }
 
 export async function recordAccountQuota(tx: Sql, sandboxId: string, events: readonly AgentEvent[]) {

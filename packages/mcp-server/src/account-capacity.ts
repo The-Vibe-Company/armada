@@ -12,6 +12,7 @@ import {
   type Sql,
   VaultError,
 } from "@armada/core/server";
+import { activeBorrowGrantSql, assertActiveBorrowAllowance } from "./account-borrows.ts";
 
 export interface CapacityAccount {
   name: string;
@@ -64,22 +65,30 @@ async function lockLaunchAccount(
   force = false,
 ) {
   const currentNow = now();
+  const authSql = authorization
+    ? `and ((c.scope='user' and c.owner_id=$4::uuid) or (c.scope='org' and c.owner_id=$5::uuid) or ${activeBorrowGrantSql("c", "$4::uuid", "$5::uuid", "$3::timestamptz")})`
+    : "";
+  const params = [
+    binding.credentialId,
+    binding.credentialVersion,
+    new Date(currentNow).toISOString(),
+    ...(authorization ? [authorization.ownerId, authorization.orgId] : []),
+  ];
+  type Row = CapacityAccount & {
+    scope: string;
+    owner_id: string;
+    resets_at: Date | string | null;
+    quota_payload: unknown;
+  };
   const account = (
-    await tx.query<CapacityAccount & { resets_at: Date | string | null; quota_payload: unknown }>(
-      `select c.name,c.max_agents,c.model_limits,e.resets_at,q.payload as quota_payload from public.credentials c
+    await tx.query<Row>(
+      `select c.scope::text as scope,c.owner_id,c.name,c.max_agents,c.model_limits,e.resets_at,q.payload as quota_payload from public.credentials c
        left join public.account_exhaustion e on e.account_id=c.id and e.account_version=c.version
        left join public.account_quota q on q.account_id=c.id and q.account_version=c.version
        where c.id=$1 and c.version=$2 and c.status='active'
-         and (c.expires_at is null or c.expires_at > $3::timestamptz)
-         and ($4::uuid is null or (c.scope='user' and c.owner_id=$4::uuid) or (c.scope='org' and c.owner_id=$5::uuid))
+         and (c.expires_at is null or c.expires_at > $3::timestamptz) ${authSql}
        for update of c`,
-      [
-        binding.credentialId,
-        binding.credentialVersion,
-        new Date(currentNow).toISOString(),
-        authorization?.ownerId ?? null,
-        authorization?.orgId ?? null,
-      ],
+      params,
     )
   ).rows[0];
   if (!account) {
@@ -88,7 +97,18 @@ async function lockLaunchAccount(
   const reset = account.resets_at == null ? undefined : new Date(account.resets_at);
   if (reset && reset.getTime() > currentNow)
     throw new VaultError("conflict", `Account ${account.name} is exhausted until ${reset.toISOString()}.`);
-  if (!force) {
+  if (authorization && account.scope === "user" && account.owner_id !== authorization.ownerId) {
+    await assertActiveBorrowAllowance(
+      tx,
+      binding.credentialId,
+      binding.credentialVersion,
+      authorization.ownerId,
+      authorization.orgId,
+      account.name,
+      account.quota_payload,
+      currentNow,
+    );
+  } else if (!force) {
     const blocking = blockingLowQuotaWindow(account.quota_payload, currentNow);
     if (blocking) throw new VaultError("account_low_quota", formatLowQuotaLaunchRefusal(account.name, blocking));
   }
