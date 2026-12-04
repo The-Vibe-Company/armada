@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { type PlanLimit, planLimitData } from "@armada/core";
 
 const API = "https://cloudcode-pa.googleapis.com/v1internal:";
+const USER_AGENT = "antigravity/1.21.6 linux/amd64";
 const LOAD_BODY = '{"metadata":{"ideType":"ANTIGRAVITY","platform":"PLATFORM_UNSPECIFIED","pluginType":"GEMINI"}}';
 const MAX_TOKEN = 32 * 1024;
 const MAX_UNIX_SEC = 253_402_300_799;
@@ -107,7 +108,11 @@ export function createAntigravityQuotaProbe(options: {
       });
       timedOut.catch(() => {});
       const post = async (endpoint: string, body: string) => {
-        const headers = { Authorization: `Bearer ${token}`, "Content-Type": "application/json" };
+        const headers = {
+          Authorization: `Bearer ${token}`,
+          "Content-Type": "application/json",
+          "User-Agent": USER_AGENT,
+        };
         const res = await Promise.race([
           fetcher(`${API}${endpoint}`, { method: "POST", headers, body, signal: ac.signal }),
           timedOut,
