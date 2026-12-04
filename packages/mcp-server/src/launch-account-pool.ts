@@ -1,6 +1,7 @@
 import {
   type AccountCandidate,
   type AccountPool,
+  type AccountRefusal,
   type AccountSkip,
   type CredentialKind,
   choose,
@@ -11,8 +12,14 @@ import {
   OPENCODE_CONNECTION_PROVIDER,
   VaultError,
 } from "@armada/core";
+import { formatLowQuotaLaunchRefusal } from "@armada/core/model-quota";
 import type { Sql } from "@armada/core/server";
-import { AccountCapacityRefusal, type CapacityAccount, checkAccountLimits } from "./account-capacity.ts";
+import {
+  AccountCapacityRefusal,
+  blockingLowQuotaWindow,
+  type CapacityAccount,
+  checkAccountLimits,
+} from "./account-capacity.ts";
 
 export interface LaunchAccountDefault {
   credentialId: string | null;
@@ -30,7 +37,7 @@ export async function readLaunchAccountDefault(sql: Sql, userId: string, harness
   ).rows[0];
 }
 
-async function readPoolAccounts(sql: Sql, userId: string, ids: readonly string[]) {
+async function readPoolAccounts(sql: Sql, userId: string, ids: readonly string[], nowMs: number) {
   const { rows } = await sql.query<
     CapacityAccount & {
       id: string;
@@ -40,16 +47,20 @@ async function readPoolAccounts(sql: Sql, userId: string, ids: readonly string[]
       expires_at: Date | string | null;
       code: string | null;
       resets_at: Date | string | null;
+      quota_payload: unknown;
     }
   >(
-    `select c.id,c.kind,c.name,c.version,c.status,c.expires_at,c.max_agents,c.model_limits,e.code,e.resets_at
+    `select c.id,c.kind,c.name,c.version,c.status,c.expires_at,c.max_agents,c.model_limits,e.code,e.resets_at,
+            q.payload as quota_payload
      from public.credentials c
      left join public.account_exhaustion e on e.account_id=c.id and e.account_version=c.version
+     left join public.account_quota q on q.account_id=c.id and q.account_version=c.version
      where c.id=any($1::uuid[]) and c.scope='user' and c.owner_id=$2`,
     [ids, userId],
   );
   return new Map(
     rows.map((row) => {
+      const blocking = blockingLowQuotaWindow(row.quota_payload, nowMs);
       const candidate: AccountCandidate = {
         scope: "user",
         version: row.version,
@@ -58,6 +69,9 @@ async function readPoolAccounts(sql: Sql, userId: string, ids: readonly string[]
         harnesses: harnessesForCredential(row.kind),
         ...(row.code && row.resets_at != null
           ? { exhaustion: { version: row.version, code: row.code, resetsAt: new Date(row.resets_at).toISOString() } }
+          : {}),
+        ...(blocking
+          ? { lowQuota: { label: blocking.label, usedPercent: blocking.usedPercent, resetsAt: blocking.resetsAt } }
           : {}),
       };
       return [row.id, { ...row, ...candidate }];
@@ -71,20 +85,47 @@ export async function chooseLaunchPoolAccount(
   harness: Harness,
   preference: LaunchAccountDefault,
   now: () => number,
+  force = false,
 ) {
   const { credentialIds, model } = preference;
-  const candidates = await readPoolAccounts(sql, userId, credentialIds);
-  const decision = choose({ harness, credentialIds, model }, undefined, { candidates, now: now() });
+  const current = now();
+  const candidates = await readPoolAccounts(sql, userId, credentialIds, current);
+  const decision = choose({ harness, credentialIds, model }, undefined, { candidates, now: current, force });
   if (decision.kind === "account") return decision;
-  throw poolRefusal(decision.skips);
+  throw poolRefusal(decision.skips, candidates);
 }
 
-function poolRefusal(skips: AccountSkip[]) {
-  const reasons = skips.map(({ reason }, index) =>
-    reason.code === "account_exhausted"
-      ? `#${index + 1}: exhausted until ${reason.resetsAt}`
-      : `#${index + 1}: ${reason.code}`,
+function poolRefusal(skips: AccountSkip[], candidates?: ReadonlyMap<string, { name: string | null }>) {
+  const lowQuota = skips.filter(
+    (skip): skip is AccountSkip & { reason: Extract<AccountRefusal, { code: "account_low_quota" }> } =>
+      skip.reason.code === "account_low_quota",
   );
+  if (lowQuota.length > 0 && lowQuota.length === skips.length) {
+    if (lowQuota.length === 1) {
+      const only = lowQuota[0]!;
+      const name = candidates?.get(only.credentialId)?.name?.trim() || "Selected account";
+      return new VaultError("account_low_quota", formatLowQuotaLaunchRefusal(name, only.reason));
+    }
+    const details = lowQuota.map(({ credentialId, reason }, i) => {
+      const name = candidates?.get(credentialId)?.name?.trim() || `#${i + 1}`;
+      const pct = reason.usedPercent;
+      const rem =
+        typeof pct === "number" && Number.isFinite(pct) ? `${Math.round(Math.max(0, 100 - pct) * 10) / 10}%` : "<= 10%";
+      return `${name} (${rem} remaining on ${reason.label}${reason.resetsAt ? `, resets at ${reason.resetsAt}` : ""})`;
+    });
+    return new VaultError(
+      "account_low_quota",
+      `All accounts in the launch pool have 10% or less quota remaining: ${details.join("; ")}. Wait for a reset, choose another account, or pass --force (API: force: true) to launch anyway.`,
+    );
+  }
+  const reasons = skips.map(({ reason }, i) => {
+    if (reason.code === "account_exhausted") return `#${i + 1}: exhausted until ${reason.resetsAt}`;
+    if (reason.code === "account_low_quota") {
+      const reset = reason.resetsAt ? ` until ${reason.resetsAt}` : "";
+      return `#${i + 1}: low quota on ${reason.label}${reset}`;
+    }
+    return `#${i + 1}: ${reason.code}`;
+  });
   return new VaultError("credential_refused", `No eligible account in the launch pool (${reasons.join(", ")}).`);
 }
 
@@ -94,6 +135,8 @@ export async function admitAccount<T extends { credentialVersion: number; model:
   pool: AccountPool,
   sandboxId: string,
   prepared: ReadonlyMap<string, T>,
+  force = false,
+  clock: () => number = Date.now,
 ) {
   // WARNING: Keep lock acquisition in ID order and read capacity after the lock statement.
   const locked = await tx.query<{ id: string }>(
@@ -101,15 +144,12 @@ export async function admitAccount<T extends { credentialVersion: number; model:
      where id=any($1::uuid[]) and scope='user' and owner_id=$2 order by id for update`,
     [pool.credentialIds, userId],
   );
-  const candidates = await readPoolAccounts(
-    tx,
-    userId,
-    locked.rows.map(({ id }) => id),
-  );
+  const now = clock();
+  const ids = locked.rows.map(({ id }) => id);
+  const candidates = await readPoolAccounts(tx, userId, ids, now);
   const skips: AccountSkip[] = [];
-  const now = Date.now();
   for (const credentialId of pool.credentialIds) {
-    const decision = choose({ ...pool, credentialIds: [credentialId] }, undefined, { candidates, now });
+    const decision = choose({ ...pool, credentialIds: [credentialId] }, undefined, { candidates, now, force });
     if (decision.kind !== "account") {
       skips.push(...decision.skips);
       continue;
@@ -131,7 +171,7 @@ export async function admitAccount<T extends { credentialVersion: number; model:
       skips.push({ credentialId, reason: { code: error.reason } });
     }
   }
-  throw poolRefusal(skips);
+  throw poolRefusal(skips, candidates);
 }
 
 function poolCandidateRefused(error: unknown) {
@@ -150,6 +190,8 @@ export async function preparePoolCandidates<T>(
   userId: string,
   pool: AccountPool,
   prepare: (credentialId: string, model: string) => Promise<T | undefined>,
+  force = false,
+  clock: () => number = Date.now,
 ) {
   const model = pool.model ?? MODEL_CATALOG[pool.harness].defaultModel;
   const prepared = new Map<string, T>();
@@ -163,13 +205,14 @@ export async function preparePoolCandidates<T>(
   }
   if (prepared.size) return prepared;
 
-  const candidates = await readPoolAccounts(sql, userId, pool.credentialIds);
-  const now = Date.now();
+  const now = clock();
+  const candidates = await readPoolAccounts(sql, userId, pool.credentialIds, now);
   throw poolRefusal(
     pool.credentialIds.flatMap((credentialId) => {
-      const decision = choose({ ...pool, credentialIds: [credentialId] }, undefined, { candidates, now });
+      const decision = choose({ ...pool, credentialIds: [credentialId] }, undefined, { candidates, now, force });
       const incompatible: AccountSkip = { credentialId, reason: { code: "incompatible_model" } };
       return decision.kind === "account" ? [incompatible] : decision.skips;
     }),
+    candidates,
   );
 }

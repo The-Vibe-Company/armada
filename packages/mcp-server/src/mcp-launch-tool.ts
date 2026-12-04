@@ -65,6 +65,7 @@ export function runMcpLaunch(context: ToolContext, input: unknown) {
       ...(args.ttlSeconds === undefined ? {} : { ttlSeconds: args.ttlSeconds }),
       ...(args.stopWhenWorkMerged === undefined ? {} : { stopWhenWorkMerged: args.stopWhenWorkMerged }),
       ...(args.externalRef === undefined ? {} : { externalRef: args.externalRef }),
+      ...(args.force === undefined ? {} : { force: args.force }),
     };
     const payload = { ...args, goldenId: chosen.id };
     if (!context.admitModalLaunch)

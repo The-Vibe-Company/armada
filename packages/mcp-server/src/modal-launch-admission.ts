@@ -93,8 +93,12 @@ export function createModalLaunchAdmission(
       ? { harness: request.harness, credentialIds: preference.credentialIds, model: request.model ?? preference.model }
       : undefined;
     const candidates = pool
-      ? await preparePoolCandidates(sql, actor.userId, pool, async (credentialId, model) =>
-          prepare({ ...request, credentialId, model }),
+      ? await preparePoolCandidates(
+          sql,
+          actor.userId,
+          pool,
+          async (credentialId, model) => prepare({ ...request, credentialId, model }),
+          request.force,
         )
       : undefined;
     const plan = candidates
@@ -121,6 +125,7 @@ export function createModalLaunchAdmission(
     return admit({
       ...management,
       ...(pool && prepared ? { accountPool: { pool, prepared } } : {}),
+      ...(request.force ? { force: true } : {}),
       orgId: actor.orgId,
       ownerId: actor.userId,
       sandbox: {

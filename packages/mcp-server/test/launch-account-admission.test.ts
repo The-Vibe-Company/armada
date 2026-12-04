@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { encryptSecret, type Sql } from "@armada/core/server";
 import { PGlite } from "@electric-sql/pglite";
+import { admitAccount } from "../src/launch-account-pool.ts";
 import { launchCredentials } from "../src/launch-credentials.ts";
 import { createModelAuthOwnership } from "../src/model-auth.ts";
 
@@ -17,6 +18,7 @@ test("new launch resolution skips a pooled account until its current revision re
       create table public.credentials(id uuid,owner_id text,scope text,kind text,version int,status text,expires_at timestamptz);
       alter table public.credentials add column name text, add column max_agents int, add column model_limits jsonb;
       create table public.account_exhaustion(account_id uuid,account_version int,code text,resets_at timestamptz);
+      create table public.account_quota(account_id uuid primary key,account_version int not null,source text not null,observed_at timestamptz not null,event_at bigint not null,payload jsonb not null,updated_at timestamptz not null default now());
     `);
     await db.query("insert into public.agent_defaults values($1,'codex',$2,$3,null)", [
       actor.userId,
@@ -63,6 +65,79 @@ test("new launch resolution skips a pooled account until its current revision re
     now = reset - 1;
     await db.query("update public.account_exhaustion set account_version=1 where account_id=$1", [first]);
     expect((await launch()).binding?.credentialId).toBe(first);
+  } finally {
+    await db.close();
+  }
+});
+
+test("launch pool skips low-quota accounts, refuses with account_low_quota when all are low, and admits when forced", async () => {
+  const db = new PGlite();
+  try {
+    const [first, second, sandboxId] = [
+      "10000000-0000-4000-8000-000000000011",
+      "10000000-0000-4000-8000-000000000012",
+      "20000000-0000-4000-8000-000000000011",
+    ];
+    const nowIso = "2026-11-19T12:00:00.000Z";
+    const futureReset = "2026-11-19T14:00:00.000Z";
+    const now = Date.parse(nowIso);
+    await db.exec(`
+      create table public.agent_defaults(user_id text,harness text,credential_id uuid,credential_ids uuid[],model text);
+      create table public.credentials(id uuid,owner_id text,scope text,kind text,name text,version int,status text,expires_at timestamptz,max_agents int,model_limits jsonb not null default '{}'::jsonb);
+      create table public.account_exhaustion(account_id uuid,account_version int,code text,resets_at timestamptz);
+      create table public.account_quota(account_id uuid primary key,account_version int not null,source text not null,observed_at timestamptz not null,event_at bigint not null,payload jsonb not null,updated_at timestamptz not null default now());
+    `);
+    await db.query(
+      `insert into public.credentials(id,owner_id,scope,kind,name,version,status,expires_at) values
+       ($1,'owner','user','openai','Primary',1,'active',null),($2,'owner','user','openai','Backup',1,'active',null)`,
+      [first, second],
+    );
+    const setQuota = (id: string, usedPercent: number) =>
+      db.query(
+        `insert into public.account_quota(account_id,account_version,source,observed_at,event_at,payload)
+         values($1,1,'codex_rate_limits',$2,$3,$4::jsonb) on conflict(account_id) do update set payload=$4::jsonb`,
+        [
+          id,
+          nowIso,
+          now,
+          JSON.stringify({
+            windows: [{ id: "primary", label: "5h limit", kind: "primary", usedPercent, resetsAt: futureReset }],
+          }),
+        ],
+      );
+    const sql = { query: (query: string, args?: unknown[]) => db.query(query, args) } as Sql;
+    const pool = { harness: "codex" as const, credentialIds: [first, second], model: "gpt-5.4" };
+    const prepared = new Map([
+      [first, { credentialVersion: 1, model: "gpt-5.4" }],
+      [second, { credentialVersion: 1, model: "gpt-5.4" }],
+    ]);
+    const ownership = createModelAuthOwnership(sql, undefined, () => now);
+    const pref = { credentialId: first, credentialIds: [first, second], model: "gpt-5.4" };
+
+    await setQuota(first, 95);
+    await setQuota(second, 40);
+    expect((await ownership.chooseLaunchPoolAccount("owner", "codex", pref)).credentialId).toBe(second);
+    const fallback = await admitAccount(sql, "owner", pool, sandboxId, prepared, false, () => now);
+    expect(fallback.credentialId).toBe(second);
+    expect(fallback.skips).toEqual([
+      {
+        credentialId: first,
+        reason: { code: "account_low_quota", label: "5h limit", usedPercent: 95, resetsAt: futureReset },
+      },
+    ]);
+
+    await setQuota(second, 92);
+    await expect(ownership.chooseLaunchPoolAccount("owner", "codex", pref)).rejects.toMatchObject({
+      code: "account_low_quota",
+      message: expect.stringContaining("--force"),
+    });
+    await expect(admitAccount(sql, "owner", pool, sandboxId, prepared, false, () => now)).rejects.toMatchObject({
+      code: "account_low_quota",
+      message: expect.stringContaining("Primary"),
+    });
+
+    expect((await ownership.chooseLaunchPoolAccount("owner", "codex", pref, true)).credentialId).toBe(first);
+    expect((await admitAccount(sql, "owner", pool, sandboxId, prepared, true, () => now)).credentialId).toBe(first);
   } finally {
     await db.close();
   }

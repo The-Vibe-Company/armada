@@ -62,6 +62,10 @@
                         "maxLength": 200,
                         "pattern": "^[^\\x00-\\x1f\\x7f-\\x9f]+(?![\\s\\S])"
                       },
+                      "force": {
+                        "description": "Allow launching a new sandbox even when the selected model account has 10% or less quota remaining.",
+                        "type": "boolean"
+                      },
                       "credentialId": {
                         "type": "string",
                         "pattern": "^[0-9A-Fa-f]{8}-(?:[0-9A-Fa-f]{4}-){3}[0-9A-Fa-f]{12}$"
@@ -204,6 +208,10 @@
                         "maxLength": 200,
                         "pattern": "^[^\\x00-\\x1f\\x7f-\\x9f]+(?![\\s\\S])"
                       },
+                      "force": {
+                        "description": "Allow launching a new sandbox even when the selected model account has 10% or less quota remaining.",
+                        "type": "boolean"
+                      },
                       "credentialId": {
                         "type": "string",
                         "pattern": "^[0-9A-Fa-f]{8}-(?:[0-9A-Fa-f]{4}-){3}[0-9A-Fa-f]{12}$"
@@ -336,6 +344,10 @@
                         "minLength": 1,
                         "maxLength": 200,
                         "pattern": "^[^\\x00-\\x1f\\x7f-\\x9f]+(?![\\s\\S])"
+                      },
+                      "force": {
+                        "description": "Allow launching a new sandbox even when the selected model account has 10% or less quota remaining.",
+                        "type": "boolean"
                       },
                       "credentialId": {
                         "type": "string",
@@ -478,6 +490,10 @@
                         "minLength": 1,
                         "maxLength": 200,
                         "pattern": "^[^\\x00-\\x1f\\x7f-\\x9f]+(?![\\s\\S])"
+                      },
+                      "force": {
+                        "description": "Allow launching a new sandbox even when the selected model account has 10% or less quota remaining.",
+                        "type": "boolean"
                       },
                       "credentialId": {
                         "type": "string",
@@ -619,6 +635,10 @@
                         "maxLength": 200,
                         "pattern": "^[^\\x00-\\x1f\\x7f-\\x9f]+(?![\\s\\S])"
                       },
+                      "force": {
+                        "description": "Allow launching a new sandbox even when the selected model account has 10% or less quota remaining.",
+                        "type": "boolean"
+                      },
                       "provider": {
                         "type": "string",
                         "const": "modal"
@@ -718,6 +738,10 @@
                         "minLength": 1,
                         "maxLength": 200,
                         "pattern": "^[^\\x00-\\x1f\\x7f-\\x9f]+(?![\\s\\S])"
+                      },
+                      "force": {
+                        "description": "Allow launching a new sandbox even when the selected model account has 10% or less quota remaining.",
+                        "type": "boolean"
                       },
                       "credentialId": {
                         "type": "string",
@@ -890,6 +914,10 @@
                         "minLength": 1,
                         "maxLength": 200,
                         "pattern": "^[^\\x00-\\x1f\\x7f-\\x9f]+(?![\\s\\S])"
+                      },
+                      "force": {
+                        "description": "Allow launching a new sandbox even when the selected model account has 10% or less quota remaining.",
+                        "type": "boolean"
                       },
                       "credentialId": {
                         "type": "string",
@@ -3917,6 +3945,10 @@
                     "pattern": "^[^\\x00-\\x1f\\x7f-\\x9f]+(?![\\s\\S])"
                   },
                   "stopWhenWorkMerged": {
+                    "type": "boolean"
+                  },
+                  "force": {
+                    "description": "Allow launching a new sandbox even when the selected model account has 10% or less quota remaining.",
                     "type": "boolean"
                   }
                 },

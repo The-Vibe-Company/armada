@@ -2,7 +2,7 @@ import { afterAll, beforeAll, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import type { Sql } from "@armada/core/server";
 import { PGlite } from "@electric-sql/pglite";
-import { admitAccountCapacity, admitLaunchAccount } from "./account-capacity.ts";
+import { admitAccountCapacity, admitLaunchAccount, lockAndCheckStartingLaunchAccount } from "./account-capacity.ts";
 
 test("account capacity refuses a full account and admits available or unlimited capacity", async () => {
   for (const [max, running, refused] of [
@@ -48,6 +48,7 @@ beforeAll(async () => {
   await database().exec(`create role anon; create role authenticated; create role service_role;
     create table credentials(id uuid primary key,name text,max_agents integer,version integer not null default 2,status text not null default 'active',expires_at timestamptz,scope text not null default 'org',owner_id uuid);
     create table account_exhaustion(account_id uuid primary key,account_version integer,resets_at timestamptz);
+    create table account_quota(account_id uuid primary key,account_version integer not null,source text not null,observed_at timestamptz not null,event_at bigint not null,payload jsonb not null,updated_at timestamptz not null default now());
     create table sandboxes(id uuid primary key,org_id uuid,credential_id uuid,deleted_at timestamptz,stopped_at timestamptz,
       status text,activity_lease_id uuid,task_prompt_id text,lifecycle_generation bigint default 1);
     create table account_turn_queue(sandbox_id uuid,state text,dispatch_generation bigint,account_id uuid,dispatch_until timestamptz);
@@ -181,4 +182,70 @@ test("new launch admission refuses an exhausted revision until its reset", async
   await database().query("delete from account_agent_reservations where sandbox_id=$1", [ids[0]]);
   await database().query("update account_exhaustion set account_version=1 where account_id=$1", [account]);
   await expect(admit(reset - 1)).resolves.toBeUndefined();
+});
+
+test("new launch admission blocks at <= 10% quota unless forced, while existing sandbox capacity is never blocked", async () => {
+  const nowIso = "2027-01-01T12:00:00.000Z";
+  const now = Date.parse(nowIso);
+  const futureReset = "2027-01-01T14:00:00.000Z";
+  const pastReset = "2027-01-01T11:00:00.000Z";
+  const binding = { credentialId: account, credentialVersion: 2 };
+  const setQuota = (usedPercent: number, resetsAt = futureReset, extra: Record<string, unknown> = {}, version = 2) => {
+    const payload = {
+      ...extra,
+      windows: [{ id: "five_hour", label: "5h limit", kind: "five_hour", usedPercent, resetsAt }],
+    };
+    return database().query(
+      `insert into account_quota(account_id,account_version,source,observed_at,event_at,payload)
+       values($1,$2,'claude_rate_limit',$3,$4,$5::jsonb) on conflict(account_id) do update set account_version=$2,payload=$5::jsonb`,
+      [account, version, nowIso, now, JSON.stringify(payload)],
+    );
+  };
+  const clear = () => database().query("delete from account_agent_reservations");
+  const txSql = (tx: { query: Sql["query"] }) => ({ query: (q, v) => tx.query(q, v) }) as Sql;
+  const admitNew = (force = false) =>
+    database().transaction((tx) =>
+      admitLaunchAccount(txSql(tx), binding, ids[0]!, undefined, () => now, undefined, force),
+    );
+  const checkStarting = (force = false) =>
+    database().transaction((tx) =>
+      lockAndCheckStartingLaunchAccount(txSql(tx), binding, ids[0]!, "gpt-5.4", undefined, () => now, force),
+    );
+
+  await database().exec("truncate sandboxes,account_agent_reservations,account_exhaustion,account_quota");
+  await database().query("update credentials set max_agents=2,model_limits='{}'::jsonb where id=$1", [account]);
+
+  await setQuota(89.9);
+  await expect(admitNew()).resolves.toBeUndefined();
+  await expect(checkStarting()).resolves.toBeUndefined();
+  await clear();
+
+  for (const usedPercent of [90, 97]) {
+    await setQuota(usedPercent);
+    await expect(admitNew()).rejects.toMatchObject({
+      code: "account_low_quota",
+      message: expect.stringContaining(`${usedPercent}% used`),
+    });
+    await expect(checkStarting()).rejects.toMatchObject({
+      code: "account_low_quota",
+      message: expect.stringContaining("--force"),
+    });
+    expect((await database().query("select sandbox_id from account_agent_reservations")).rows).toEqual([]);
+  }
+
+  await expect(admitAccountCapacity(sql, account, ids[1]!)).resolves.toBeUndefined();
+  await clear();
+  await expect(admitNew(true)).resolves.toBeUndefined();
+  await expect(checkStarting(true)).resolves.toBeUndefined();
+  await clear();
+
+  for (const [used, reset, extra, version] of [
+    [98, pastReset, {}, 2],
+    [99, futureReset, { unavailable: true }, 2],
+    [99, futureReset, {}, 1],
+  ] as const) {
+    await setQuota(used, reset, extra, version);
+    await expect(admitNew()).resolves.toBeUndefined();
+    await clear();
+  }
 });

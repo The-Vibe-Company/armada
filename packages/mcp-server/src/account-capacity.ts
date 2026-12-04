@@ -1,8 +1,14 @@
 import type { AccountRefusal } from "@armada/core";
 import {
+  type AccountQuotaPayload,
+  findLowQuotaBlockingWindow,
+  formatLowQuotaLaunchRefusal,
+} from "@armada/core/model-quota";
+import {
   ACCOUNT_ACTIVE_WORK_PREDICATE,
   accountWorkingCountSql,
   type CredentialBinding,
+  isRecord,
   type Sql,
   VaultError,
 } from "@armada/core/server";
@@ -26,8 +32,9 @@ export async function admitLaunchAccount(
   model?: string,
   now: () => number = Date.now,
   authorization?: LaunchAccountAuthorization,
+  force = false,
 ) {
-  const account = await lockLaunchAccount(tx, binding, now, authorization);
+  const account = await lockLaunchAccount(tx, binding, now, authorization, force);
   await reserveAccountCapacity(tx, account, binding.credentialId, sandboxId, model);
 }
 
@@ -38,9 +45,15 @@ export async function lockAndCheckStartingLaunchAccount(
   model: string,
   authorization?: LaunchAccountAuthorization,
   now: () => number = Date.now,
+  force = false,
 ) {
-  const account = await lockLaunchAccount(tx, binding, now, authorization);
+  const account = await lockLaunchAccount(tx, binding, now, authorization, force);
   await checkAccountLimits(tx, account, binding.credentialId, sandboxId, model);
+}
+
+export function blockingLowQuotaWindow(payload: unknown, nowMs: number) {
+  if (!isRecord(payload) || payload.unavailable === true || !Array.isArray(payload.windows)) return null;
+  return findLowQuotaBlockingWindow((payload as unknown as AccountQuotaPayload).windows, nowMs);
 }
 
 async function lockLaunchAccount(
@@ -48,12 +61,14 @@ async function lockLaunchAccount(
   binding: CredentialBinding,
   now: () => number,
   authorization?: LaunchAccountAuthorization,
+  force = false,
 ) {
   const currentNow = now();
   const account = (
-    await tx.query<CapacityAccount & { resets_at: Date | string | null }>(
-      `select c.name,c.max_agents,c.model_limits,e.resets_at from public.credentials c
+    await tx.query<CapacityAccount & { resets_at: Date | string | null; quota_payload: unknown }>(
+      `select c.name,c.max_agents,c.model_limits,e.resets_at,q.payload as quota_payload from public.credentials c
        left join public.account_exhaustion e on e.account_id=c.id and e.account_version=c.version
+       left join public.account_quota q on q.account_id=c.id and q.account_version=c.version
        where c.id=$1 and c.version=$2 and c.status='active'
          and (c.expires_at is null or c.expires_at > $3::timestamptz)
          and ($4::uuid is null or (c.scope='user' and c.owner_id=$4::uuid) or (c.scope='org' and c.owner_id=$5::uuid))
@@ -73,6 +88,10 @@ async function lockLaunchAccount(
   const reset = account.resets_at == null ? undefined : new Date(account.resets_at);
   if (reset && reset.getTime() > currentNow)
     throw new VaultError("conflict", `Account ${account.name} is exhausted until ${reset.toISOString()}.`);
+  if (!force) {
+    const blocking = blockingLowQuotaWindow(account.quota_payload, currentNow);
+    if (blocking) throw new VaultError("account_low_quota", formatLowQuotaLaunchRefusal(account.name, blocking));
+  }
   return account;
 }
 

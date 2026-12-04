@@ -1,4 +1,5 @@
 export type VaultErrorCode =
+  | "account_low_quota"
   | "credential_binding_required"
   | "credential_binding_unsafe"
   | "credential_binding_unsupported"

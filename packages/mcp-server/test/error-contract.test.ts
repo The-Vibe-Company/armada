@@ -183,6 +183,7 @@ test.each([
 });
 
 test.each([
+  ["account_low_quota", "account_low_quota"],
   ["conflict", "conflict"],
   ["invalid", "invalid"],
   ["not_found", "not_found"],
@@ -198,4 +199,9 @@ test.each([
   await expect(
     callSharedTool(toolContext(new VaultError(code, "public explanation")), "list", {}),
   ).rejects.toMatchObject({ code: expected, message: "public explanation" });
+  if (code === "account_low_quota") {
+    const response = controlFailureResponse(new VaultError(code, "public explanation"));
+    expect(response.status).toBe(409);
+    expect(await response.json()).toEqual({ error: { code, message: "public explanation" } });
+  }
 });

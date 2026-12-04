@@ -37,6 +37,8 @@ export interface LaunchTemplate {
 
 /** Closed, value-free launch refusal diagnostics shared by API clients and receipts. */
 export const TEMPLATE_REFUSAL_HELP = {
+  account_low_quota:
+    "The selected model account has 10% or less quota remaining. Wait for the quota window to reset, choose another account, or pass --force (API: force: true) to launch anyway.",
   missing_credential: "No usable model credential is available. Add a model account before retrying.",
   credential_refused: "The model credential is expired, revoked or incompatible. Reconnect the model account.",
   credential_busy: "The model account is busy. Wait before retrying or choose another account.",

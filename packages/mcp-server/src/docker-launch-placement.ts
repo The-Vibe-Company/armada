@@ -107,6 +107,7 @@ type Request = {
   connections?: string[];
   skipSkillDefaults?: boolean;
   stopWhenWorkMerged?: boolean;
+  force?: boolean;
 };
 type Manifest = {
   template?: { id: string; scheduled: boolean };
@@ -293,6 +294,7 @@ function normalize(body: DockerAdmissionInput, org: string, hostId: string, imag
     prompt: body.prompt ?? null,
     ...(body.skills === undefined ? {} : { skills: [...body.skills] }),
     ...(body.stopWhenWorkMerged === false ? { stopWhenWorkMerged: false } : {}),
+    ...(body.force ? { force: true } : {}),
     ...(body.skipSkillDefaults === undefined ? {} : { skipSkillDefaults: body.skipSkillDefaults }),
     ...(body.connections === undefined
       ? {}
@@ -571,24 +573,32 @@ export function createDockerLaunchPlacement(sql: Sql, key: string, options: Opti
           ? { harness: request.harness, credentialIds: accountDefault.credentialIds, model: request.model }
           : undefined;
       const accounts = pool
-        ? await preparePoolCandidates(sql, actor.userId, pool, async (credentialId, model) => {
-            const entry = await resolveDockerLaunchAccount(
-              options.credentials,
-              launchActor,
-              { ...request, credentialId },
-              { ...selected, model },
-            );
-            const choice = entry.modelChoice ?? resolveModelChoice(request.harness, { ...selected, model });
-            const compatibleModel =
-              request.harness === "opencode" ? dockerPoolOpenCodeModel(entry.resolved.env, choice.model) : choice.model;
-            if (!compatibleModel) return;
-            return {
-              ...entry.binding,
-              ...choice,
-              model: compatibleModel,
-              resolved: entry.resolved,
-            };
-          })
+        ? await preparePoolCandidates(
+            sql,
+            actor.userId,
+            pool,
+            async (credentialId, model) => {
+              const entry = await resolveDockerLaunchAccount(
+                options.credentials,
+                launchActor,
+                { ...request, credentialId },
+                { ...selected, model },
+              );
+              const choice = entry.modelChoice ?? resolveModelChoice(request.harness, { ...selected, model });
+              const compatibleModel =
+                request.harness === "opencode"
+                  ? dockerPoolOpenCodeModel(entry.resolved.env, choice.model)
+                  : choice.model;
+              if (!compatibleModel) return;
+              return {
+                ...entry.binding,
+                ...choice,
+                model: compatibleModel,
+                resolved: entry.resolved,
+              };
+            },
+            request.force,
+          )
         : undefined;
       const initial = accounts?.values().next().value;
       const { resolved, binding, modelChoice } = initial
@@ -668,13 +678,21 @@ export function createDockerLaunchPlacement(sql: Sql, key: string, options: Opti
               model: choice.model,
               reasoningEffort: choice.reasoningEffort,
               ...(request.stopWhenWorkMerged === undefined ? {} : { stopWhenWorkMerged: request.stopWhenWorkMerged }),
+              ...(request.force ? { force: true } : {}),
               ...(body.ttlSeconds === undefined ? {} : { ttlSeconds: request.ttlSeconds }),
             },
             launchAdmission?.beforeReserve,
             request.snapshotId,
             pool && accounts
               ? async (accountTx) => {
-                  const selected = await admitAccount(accountTx, actor.userId, pool, request.requestId, accounts);
+                  const selected = await admitAccount(
+                    accountTx,
+                    actor.userId,
+                    pool,
+                    request.requestId,
+                    accounts,
+                    request.force,
+                  );
                   const { resolved: selectedCredentials, ...candidate } = selected.candidate;
                   resolved = selectedCredentials;
                   manifest.credentialId = candidate.credentialId;

@@ -126,6 +126,7 @@ export interface ModalLaunchAdmission {
   armadaAccess?: SandboxArmadaAccessOptions;
   connections?: string[];
   resolvedSkills?: string[];
+  force?: boolean;
   deadline: Date;
   maxAttempts: number;
 }
@@ -359,6 +360,8 @@ export async function admitModalLaunch(
           sandboxId,
           plannedSandbox.model,
           { ownerId, orgId },
+          undefined,
+          input.force,
         );
       childAdmissionPhase = "parent_authority_lock";
       const childDigest = child && (await lockChildLaunchAdmission(tx, child));
@@ -410,7 +413,14 @@ export async function admitModalLaunch(
       let accountSkips: AccountSkip[] = [];
       if (input.accountPool) {
         const { pool, prepared } = input.accountPool;
-        const { credentialId, candidate, skips } = await admitAccount(tx, ownerId, pool, sandboxId, prepared);
+        const { credentialId, candidate, skips } = await admitAccount(
+          tx,
+          ownerId,
+          pool,
+          sandboxId,
+          prepared,
+          input.force,
+        );
         sandbox = { ...sandbox, ...candidate, credentialId };
         accountSkips = skips;
       }
@@ -429,10 +439,18 @@ export async function admitModalLaunch(
       const actor = { userId: ownerId, orgId };
       const { credentialId, credentialVersion } = sandbox;
       if (!child && !input.accountPool && credentialId != null && credentialVersion != null)
-        await lockAndCheckStartingLaunchAccount(tx, { credentialId, credentialVersion }, sandboxId, sandbox.model, {
-          ownerId,
-          orgId,
-        });
+        await lockAndCheckStartingLaunchAccount(
+          tx,
+          { credentialId, credentialVersion },
+          sandboxId,
+          sandbox.model,
+          {
+            ownerId,
+            orgId,
+          },
+          undefined,
+          input.force,
+        );
       await input.revalidateTemplate?.(tx);
       await insertStartingModalSandbox(
         tx,

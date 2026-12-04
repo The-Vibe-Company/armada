@@ -333,6 +333,19 @@ function selectCandidatePool(windows: readonly QuotaWindow[], nowMs: number) {
   return preferNonExpired(finite.length > 0 ? finite : [...windows], nowMs);
 }
 
+export const LOW_QUOTA_USED_PERCENT_THRESHOLD = 90;
+
+function resetTimeMs(resetsAt: string | null | undefined) {
+  if (typeof resetsAt !== "string") return Number.POSITIVE_INFINITY;
+  const ms = Date.parse(resetsAt);
+  return Number.isFinite(ms) ? ms : Number.POSITIVE_INFINITY;
+}
+
+function formatPercent(value: number) {
+  const rounded = Math.round(value * 10) / 10;
+  return `${Number.isInteger(rounded) ? rounded : rounded.toFixed(1)}%`;
+}
+
 export function selectPrimaryQuotaWindows(windows: readonly QuotaWindow[], nowMs: number, limit = 2) {
   if (Number.isNaN(limit) || limit <= 0 || windows.length === 0) return [] as QuotaWindow[];
   return [...selectCandidatePool(windows, nowMs)]
@@ -344,4 +357,47 @@ export function selectPrimaryQuotaWindows(windows: readonly QuotaWindow[], nowMs
       return rightPercent - leftPercent;
     })
     .slice(0, limit);
+}
+
+export function findLowQuotaBlockingWindow(
+  windows: readonly QuotaWindow[] | null | undefined,
+  nowMs: number,
+  thresholdPercent = LOW_QUOTA_USED_PERCENT_THRESHOLD,
+) {
+  if (!windows || windows.length === 0) return null;
+  const fresh = windows.filter(
+    (window) =>
+      isRecord(window) &&
+      window.active !== false &&
+      isFinitePercent(window.usedPercent) &&
+      !isExpiredWindow(window, nowMs),
+  );
+  if (fresh.length === 0) return null;
+  let worst: QuotaWindow | null = null;
+  let worstPercent = -1;
+  for (const candidate of selectPrimaryQuotaWindows(fresh, nowMs, 2)) {
+    if (!isFinitePercent(candidate.usedPercent) || candidate.usedPercent < thresholdPercent) continue;
+    if (
+      !worst ||
+      candidate.usedPercent > worstPercent ||
+      (candidate.usedPercent === worstPercent && resetTimeMs(candidate.resetsAt) < resetTimeMs(worst.resetsAt))
+    ) {
+      worst = candidate;
+      worstPercent = candidate.usedPercent;
+    }
+  }
+  return worst;
+}
+
+export function formatLowQuotaLaunchRefusal(
+  accountName: string | null | undefined,
+  window: Pick<QuotaWindow, "label" | "usedPercent" | "resetsAt">,
+) {
+  const name = (typeof accountName === "string" ? accountName.trim() : "") || "Selected account";
+  const label = (typeof window.label === "string" ? window.label.trim() : "") || "quota";
+  const resetNote = typeof window.resetsAt === "string" && window.resetsAt ? `, resets at ${window.resetsAt}` : "";
+  const metric = isFinitePercent(window.usedPercent)
+    ? `${formatPercent(Math.max(0, 100 - window.usedPercent))} quota remaining on ${label} (${formatPercent(window.usedPercent)} used${resetNote})`
+    : `10% or less quota remaining on ${label}${resetNote}`;
+  return `Account ${name} has ${metric}. New sandbox launches are blocked at or below 10% remaining so running sandboxes can finish cleanly; wait for the reset, choose another account, or pass --force (API: force: true) to launch anyway.`;
 }

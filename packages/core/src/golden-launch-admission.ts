@@ -48,6 +48,7 @@ export interface LaunchRequest {
 
   externalRef?: string;
   stopWhenWorkMerged?: boolean;
+  force?: boolean;
 }
 
 export interface LaunchCredentialResolver {
@@ -181,6 +182,8 @@ function validateGoldenLaunchRequest(request: LaunchRequest) {
     throw new LaunchError("invalid_request", "skipSkillDefaults must be a boolean.");
   if (request.stopWhenWorkMerged !== undefined && typeof request.stopWhenWorkMerged !== "boolean")
     throw new LaunchError("invalid_request", "stopWhenWorkMerged must be a boolean.");
+  if (request.force !== undefined && typeof request.force !== "boolean")
+    throw new LaunchError("invalid_request", "force must be a boolean.");
   if (request.externalRef !== undefined && !isExternalRef(request.externalRef))
     throw new LaunchError("invalid_request", "externalRef must be 1 to 200 characters without control characters.");
 }

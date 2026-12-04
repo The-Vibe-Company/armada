@@ -35,6 +35,7 @@ type Reservation = {
   ttlSeconds?: number;
   stopWhenWorkMerged?: boolean;
   externalRef?: string;
+  force?: boolean;
 };
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 class DockerSandboxDenied extends Error {
@@ -73,6 +74,7 @@ function normalize(input: Reservation) {
           "ttlSeconds",
           "stopWhenWorkMerged",
           "externalRef",
+          "force",
         ].includes(key),
     )
   )
@@ -92,6 +94,7 @@ function normalize(input: Reservation) {
   const harness = input.harness ?? "codex";
   if (!HARNESSES.includes(harness)) deny();
   if (input.stopWhenWorkMerged !== undefined && typeof input.stopWhenWorkMerged !== "boolean") deny();
+  if (input.force !== undefined && typeof input.force !== "boolean") deny();
   const ttlSeconds = input.ttlSeconds === undefined ? DEFAULT_LAUNCH_TTL_SECONDS : input.ttlSeconds;
   if (!isLaunchTtlSeconds("docker", ttlSeconds)) deny();
   return { ...input, ...resolveModelChoice(harness, input), harness, ttlSeconds };
@@ -217,10 +220,18 @@ export function createDockerSandboxService(sql: Sql) {
         if (host.draining) throw new DockerHostDraining();
         await admitLaunchPlan(
           () =>
-            admitLaunchAccount(tx, request, request.requestId, request.model, Date.now, {
-              ownerId: actor.userId,
-              orgId: actor.orgId,
-            }),
+            admitLaunchAccount(
+              tx,
+              request,
+              request.requestId,
+              request.model,
+              Date.now,
+              {
+                ownerId: actor.userId,
+                orgId: actor.orgId,
+              },
+              request.force,
+            ),
           async () => {
             await admitDockerDisk(tx, request.hostId);
             await admitDockerCapacity(tx, request.hostId);
