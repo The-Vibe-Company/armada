@@ -6,6 +6,8 @@ import { AddAccountDialog, ModelsOverview } from "@/components/model-accounts";
 import { Empty, PageHeader } from "@/components/page-header";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
+import { CREDIT_REQUEST_QUERY_PARAM, parseCreditRequestParam } from "@/lib/account-borrows";
+import { loadCreditBorrows, loadTeamSubscriptions } from "@/lib/data/account-borrows";
 import {
   type AccountList,
   listSelectedAccounts,
@@ -24,8 +26,17 @@ export const maxDuration = 320;
  * The coding harnesses (Claude Code, Codex) and the subscriptions they run on (#805). Only that: a person's own
  * provider keys (Boat, Modal) are in Settings, next to the organization's sandbox providers.
  */
-export default async function HarnessPage() {
-  const [selected, accounts] = await Promise.all([selectedOrganization(), listSelectedAccounts()]);
+export default async function HarnessPage({
+  searchParams,
+}: {
+  searchParams?: Promise<Record<string, string | string[] | undefined>>;
+}) {
+  const [selected, accounts, resolvedSearchParams] = await Promise.all([
+    selectedOrganization(),
+    listSelectedAccounts(),
+    searchParams ?? Promise.resolve(undefined),
+  ]);
+  const highlightRequestId = parseCreditRequestParam(resolvedSearchParams?.[CREDIT_REQUEST_QUERY_PARAM]);
   const now = Date.now();
 
   return (
@@ -41,7 +52,7 @@ export default async function HarnessPage() {
       </PageHeader>
 
       <Suspense fallback={null}>
-        <HarnessSections list={accounts} selected={selected} now={now} />
+        <HarnessSections list={accounts} selected={selected} now={now} highlightRequestId={highlightRequestId} />
       </Suspense>
     </>
   );
@@ -51,10 +62,12 @@ async function HarnessSections({
   list,
   selected,
   now,
+  highlightRequestId,
 }: {
   list: AccountList;
   selected: Awaited<ReturnType<typeof selectedOrganization>>;
   now: number;
+  highlightRequestId: string | null;
 }) {
   if (list.state === "no-org" || !selected)
     return (
@@ -115,9 +128,11 @@ async function HarnessSections({
       </Alert>
     );
 
-  const [usage, testChoices] = await Promise.all([
+  const [usage, testChoices, teamSubscriptions, creditBorrows] = await Promise.all([
     readAccountUsage(list.accounts),
     readConnectionTestChoices(list.accounts),
+    loadTeamSubscriptions(),
+    loadCreditBorrows(),
   ]);
   return (
     <ModelsOverview
@@ -129,6 +144,9 @@ async function HarnessSections({
       usage={usage}
       now={now}
       testChoices={testChoices}
+      teamSubscriptions={teamSubscriptions}
+      creditBorrows={creditBorrows}
+      highlightRequestId={highlightRequestId}
       emptyAction={
         <AddAccountDialog
           orgId={selected.org.id}

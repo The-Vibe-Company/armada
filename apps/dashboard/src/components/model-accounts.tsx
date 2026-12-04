@@ -54,6 +54,13 @@ import { Disclosure } from "@/components/disclosure";
 import { Empty } from "@/components/page-header";
 import { AnthropicIcon, ClaudeAI, OpenAI } from "@/components/provider-marks";
 import {
+  IncomingCreditRequestsBanner,
+  type LoadedCreditBorrows,
+  type LoadedTeamSubscriptions,
+  TeamQuotaVisibilityToggle,
+  TeamSubscriptions,
+} from "@/components/team-subscriptions";
+import {
   AlertDialog,
   AlertDialogCancel,
   AlertDialogContent,
@@ -80,6 +87,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { useToast } from "@/components/ui/toast";
 import { useMutationState } from "@/components/use-mutation-state";
 import { usePreservedActionForm } from "@/components/use-preserved-action-form";
+import { formatBorrowPercent } from "@/lib/account-borrows";
 import type { ActionResult } from "@/lib/action";
 import { ANTIGRAVITY_METHODS, antigravityMethod } from "@/lib/antigravity-account";
 import { clientMutation } from "@/lib/client-mutation";
@@ -526,7 +534,13 @@ export function AccountRow({
           <p className="text-xs text-muted-foreground">{info.label}</p>
         </div>
         <Badge variant="secondary" className="max-w-[40%] min-w-0">
-          <span className="truncate">{account.scope === "user" ? "Personal" : orgName}</span>
+          <span className="truncate">
+            {account.borrowed
+              ? `Borrowed · ${formatBorrowPercent(account.borrowed.usedPercent)} / ${formatBorrowPercent(account.borrowed.grantedPercent)} used`
+              : account.scope === "user"
+                ? "Personal"
+                : orgName}
+          </span>
         </Badge>
       </div>
       <div className="flex-1 space-y-1.5 px-4 py-3 text-xs">
@@ -673,6 +687,9 @@ export function AccountRow({
                 </Button>
               )}
             </div>
+            {canManage && !account.borrowed && account.scope === "user" && (
+              <TeamQuotaVisibilityToggle account={account} orgId={orgId} />
+            )}
           </div>
           {canManage && <InlineDisplayName account={account} orgId={orgId} onResult={setResult} />}
           <div className="text-sm">
@@ -2276,6 +2293,9 @@ export function ModelsOverview({
   testChoices,
   emptyAction,
   defaults,
+  teamSubscriptions,
+  creditBorrows,
+  highlightRequestId,
 }: {
   defaults?: AgentDefault[] | undefined;
   accounts: ModelAccount[];
@@ -2286,6 +2306,9 @@ export function ModelsOverview({
   now: number;
   testChoices: ConnectionTestChoices;
   emptyAction: ReactNode;
+  teamSubscriptions?: LoadedTeamSubscriptions | undefined;
+  creditBorrows?: LoadedCreditBorrows | undefined;
+  highlightRequestId?: string | null | undefined;
 }) {
   const router = useRouter();
   const [refreshing, startRefresh] = useTransition();
@@ -2298,6 +2321,12 @@ export function ModelsOverview({
   );
   return (
     <div className="space-y-[18px]">
+      <IncomingCreditRequestsBanner
+        orgId={orgId}
+        borrowsState={creditBorrows}
+        highlightRequestId={highlightRequestId}
+        now={now}
+      />
       <section
         aria-labelledby="launch-defaults"
         className="flex flex-wrap items-center gap-x-6 gap-y-3 rounded-[10px] border bg-card px-4 py-3 [&>div]:border-0 [&>div]:py-0 [&_p]:text-[13px]"
@@ -2389,7 +2418,7 @@ export function ModelsOverview({
                 orgId={orgId}
                 orgName={orgName}
                 isAdmin={isAdmin}
-                canManage={account.scope === "user" || isAdmin}
+                canManage={!account.borrowed && (account.scope === "user" || isAdmin)}
                 usage={usage[account.id] ?? null}
                 now={now}
                 testChoices={testChoices}
@@ -2402,6 +2431,7 @@ export function ModelsOverview({
           </Empty>
         )}
       </section>
+      <TeamSubscriptions orgId={orgId} teamState={teamSubscriptions} borrowsState={creditBorrows} now={now} />
     </div>
   );
 }

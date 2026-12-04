@@ -182,3 +182,31 @@ Persisted subscription quota and rate-limit state appear in four surfaces:
   log scans when `sandboxId` is omitted, falling back to live sandbox event
   inspection when unpersisted or pinned to a specific `sandboxId`. See
   [model usage](model-usage.md) for the full read contract.
+
+## Team subscriptions & "Ask a friend for some credits"
+
+Personal subscription accounts default to `share_quota_with_org = true` so
+teammates in the same organization can view live 5h/7d quota bars in the **Team
+subscriptions** section on `/harness` without seeing secrets or launching on the
+account. Account owners can opt out at any time using the **Visible to
+teammates / Hidden from teammates** switch in the account detail drawer
+(`POST /api/v1/creds/accounts/team-visibility`).
+
+Any organization member can click **Ask for credits** on a teammate's visible
+subscription to request a capped percentage (`1%`–`100%`) of a quota window
+(`POST /api/v1/creds/borrows/request`):
+
+- **Email notification**: when `RESEND_API_KEY` (and optionally
+  `ARMADA_MAIL_FROM`) is configured on `armada-server`, the lender receives an
+  email with a direct `/harness?creditRequest=<id>` review link. Without
+  `RESEND_API_KEY`, requests still succeed and `/harness` surfaces a copyable
+  review link.
+- **Approval & revocation**: lenders approve (optionally adjusting `Grant %`),
+  decline (`POST /api/v1/creds/borrows/decide`), or revoke active grants at any
+  time (`POST /api/v1/creds/borrows/revoke`).
+- **Proportional quota attribution & enforcement**: approved borrowed accounts
+  appear in the borrower's `creds/list` and launch picker with a
+  `Borrowed from <email> · X% left` badge. Launches pin `borrow_grant_id` on
+  the sandbox; as `account_quota` advances, quota delta is attributed
+  proportionally across active borrower/lender turns by total tokens and hard-capped
+  once `used_percent >= granted_percent` or the grant expires/is revoked.
