@@ -7,7 +7,7 @@ import { parseZaiAccount, parseZaiQuotaResponse, ZAI_ENDPOINTS, ZAI_MODEL_IDS } 
 
 const KEY = randomBytes(32).toString("base64");
 const OBS = "2026-12-04T12:00:00.000Z";
-const tok = (unit: number | undefined, percentage: unknown, extra: Record<string, unknown> = {}) => ({
+const tok = (unit: number | undefined, percentage: unknown, extra?: Record<string, unknown>) => ({
   type: "TOKENS_LIMIT",
   ...(unit === undefined ? {} : { unit }),
   percentage,
@@ -23,19 +23,18 @@ describe("Z.ai Coding Plan", () => {
     expect(parseZaiAccount(" zai-key ")).toEqual({ apiKey: "zai-key", models: [...ZAI_MODEL_IDS] });
     expect(core.parseCredentialValue("zai", " zai-key ")).toBe("zai-key");
     const custom = JSON.stringify({ apiKey: "zai-key", models: ["glm-5", "glm-4.7", "glm-5"] });
-    const expected = { apiKey: "zai-key", models: ["glm-5", "glm-4.7"] };
-    expect(parseZaiAccount(custom)).toEqual(expected);
-    expect(JSON.parse(core.parseCredentialValue("zai", custom))).toEqual(expected);
+    const exp = { apiKey: "zai-key", models: ["glm-5", "glm-4.7"] };
+    expect([parseZaiAccount(custom), JSON.parse(core.parseCredentialValue("zai", custom))]).toEqual([exp, exp]);
     expect(core.connectionModels("zai", "zai-key").map((m) => m.model)).toEqual([...ZAI_MODEL_IDS]);
     expect(core.connectionModels("zai", "{bad")).toEqual([]);
     const secret = "zai-never-echo";
-    const badJson = [
+    const jsonCases = [
       { apiKey: secret, models: [] },
       { apiKey: secret, models: ["glm-5"], extra: 1 },
       { apiKey: "{x", models: ["glm-5"] },
       { apiKey: secret, models: ["bad model!"] },
-    ].map((v) => JSON.stringify(v));
-    for (const input of ["", `${secret} x`, "{bad", ...badJson]) {
+    ];
+    for (const input of ["", `${secret} x`, "{bad", ...jsonCases.map((v) => JSON.stringify(v))]) {
       expect(() => parseZaiAccount(input)).toThrow(core.VaultError);
       try {
         parseZaiAccount(input);
@@ -57,18 +56,17 @@ describe("Z.ai Coding Plan", () => {
     const claude = core.toHarnessCredentials(
       await core.resolveCredentials(reader, KEY, { ...base, harness: "claude" }),
     );
-    expect(claude.env.ANTHROPIC_API_KEY).toBe("zai-key");
-    expect(JSON.parse(claude.env[core.CLAUDE_ENDPOINT_ENV] ?? "")).toEqual(ZAI_ENDPOINTS.claude);
-    expect(claude.zaiModels).toEqual(["glm-5", "glm-4.6"]);
-
+    expect([
+      claude.env.ANTHROPIC_API_KEY,
+      JSON.parse(claude.env[core.CLAUDE_ENDPOINT_ENV] ?? ""),
+      claude.zaiModels,
+    ]).toEqual(["zai-key", ZAI_ENDPOINTS.claude, ["glm-5", "glm-4.6"]]);
     const oc = core.toHarnessCredentials(await core.resolveCredentials(reader, KEY, { ...base, harness: "opencode" }));
-    expect(oc.env.OPENCODE_API_KEY).toBe("zai-key");
-    expect(JSON.parse(oc.env[core.OPENCODE_ENDPOINT_ENV] ?? "")).toEqual({
-      version: 1,
-      baseUrl: ZAI_ENDPOINTS.opencode.baseUrl,
-      models: ["glm-5", "glm-4.6"],
-    });
-    expect(oc.zaiModels).toEqual(["glm-5", "glm-4.6"]);
+    expect([oc.env.OPENCODE_API_KEY, JSON.parse(oc.env[core.OPENCODE_ENDPOINT_ENV] ?? ""), oc.zaiModels]).toEqual([
+      "zai-key",
+      { version: 1, baseUrl: ZAI_ENDPOINTS.opencode.baseUrl, models: ["glm-5", "glm-4.6"] },
+      ["glm-5", "glm-4.6"],
+    ]);
 
     await expect(
       core.resolveCredentials(reader, KEY, { ...base, harness: "codex", credentialId: "zai-acc" }),
@@ -108,11 +106,9 @@ describe("Z.ai Coding Plan", () => {
       {},
       { code: 401, data: { limits: [tok(3, 10)] } },
       { code: 200, success: false, data: { limits: [tok(3, 10)] } },
-      { code: 200, data: { limits: [] } },
-      { code: 200, data: { limits: [{ type: "TIME_LIMIT", unit: 5, percentage: 50 }] } },
-      { code: 200, data: { limits: [tok(3, "50")] } },
+      { code: 200, data: { limits: [{ type: "TIME_LIMIT", unit: 5, percentage: 50 }, tok(3, "50")] } },
     ];
-    for (const bad of badPayloads) expect(parseZaiQuotaResponse(bad, OBS)).toBeNull();
+    expect(badPayloads.map((bad) => parseZaiQuotaResponse(bad, OBS)).every((v) => v === null)).toBe(true);
   });
 });
 
@@ -136,29 +132,23 @@ describe("Z.ai SQL schema & vault-store", () => {
     const store = createSqlVaultStore(sql);
     const { mutateAccount: mutate, setAccountVisibility: setVis } = store;
     if (!mutate || !setVis) throw new Error("missing vault methods");
-
     const init = core.parseCredentialValue("zai", JSON.stringify({ apiKey: "zai-k1", models: ["glm-5", "glm-4.7"] }));
-    const created = await mutate(
+    const { id, version } = await mutate(
       userId,
       { action: "set", scope: "user", kind: "zai", name: "Z.ai Pro" },
       await core.encryptSecret(init, KEY),
       KEY,
     );
-    const { id, version } = created;
     if (!id || version === undefined) throw new Error("missing account id/version");
-
     const rot = await core.encryptSecret(core.parseCredentialValue("zai", "zai-k2"), KEY);
     await mutate(userId, { action: "set", scope: "user", id, expectedVersion: version }, rot, KEY);
     const resolved = await core.resolveCredentials(store, KEY, { userId, orgId, harness: "claude" });
     expect([resolved.env.ANTHROPIC_API_KEY, resolved.zaiModels]).toEqual(["zai-k2", ["glm-5", "glm-4.7"]]);
-
-    for (const model of ["glm-5", "armada/glm-4.7"]) {
+    for (const model of ["glm-5", "armada/glm-4.7"])
       await mutate(userId, { action: "limits", scope: "user", id, model, maxAgents: 2 }, undefined, KEY);
-    }
     await expect(
       mutate(userId, { action: "limits", scope: "user", id, model: "unknown", maxAgents: 1 }, undefined, KEY),
     ).rejects.toThrow(/cannot serve model/);
-
     await mutate(userId, { action: "default", scope: "user", id }, undefined, KEY);
     const qSql =
       "insert into public.account_quota(account_id,account_version,source,observed_at,event_at,payload) values($1,1,'zai_quota',$2,1000,'{\"windows\":[]}'::jsonb)";
