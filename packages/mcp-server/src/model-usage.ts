@@ -164,7 +164,7 @@ export function decodeModelQuotaEvent(
     return payload ? { source: "codex_rate_limits", payload } : null;
   }
   if (event.type === "antigravity/quota") {
-    const payload = parseAntigravityQuotaEvent(event.data, observedAt);
+    const payload = parseAntigravityQuotaEvent(event.data, observedAt, previous);
     return payload ? { source: "antigravity_quota", payload } : null;
   }
   return null;
