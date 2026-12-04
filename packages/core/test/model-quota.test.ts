@@ -109,6 +109,49 @@ describe("mergeClaudeRateLimitEvent", () => {
     const bads = [null, "bad", {}, { status: "unknown" }, { rate_limit_info: { status: 123 } }, { status: "allowed" }];
     for (const bad of bads) expect(merge(bad)).toBeNull();
   });
+
+  test("preserves numeric usedPercent when a follow-up allowed event omits utilization in the same reset window", () => {
+    const measured = merge(
+      {
+        rate_limit_info: {
+          status: "allowed",
+          rateLimitType: "five_hour",
+          utilization: 0.34,
+          resetsAt: 1796342400,
+        },
+      },
+      null,
+    );
+    expect(measured?.windows[0]).toMatchObject({ id: "five_hour", usedPercent: 34, resetsAt: FUTURE });
+
+    const passiveSameReset = merge(
+      {
+        rate_limit_info: {
+          status: "allowed",
+          rateLimitType: "five_hour",
+          resetsAt: 1796342400,
+        },
+      },
+      measured,
+    );
+    expect(passiveSameReset?.windows[0]).toMatchObject({ id: "five_hour", usedPercent: 34, resetsAt: FUTURE });
+
+    const passiveNextWindow = merge(
+      {
+        rate_limit_info: {
+          status: "allowed",
+          rateLimitType: "five_hour",
+          resetsAt: 1796360400,
+        },
+      },
+      passiveSameReset,
+    );
+    expect(passiveNextWindow?.windows[0]).toMatchObject({
+      id: "five_hour",
+      usedPercent: null,
+      resetsAt: "2026-12-04T05:00:00.000Z",
+    });
+  });
 });
 
 describe("parseAntigravityQuotaEvent", () => {

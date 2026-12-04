@@ -163,7 +163,25 @@ export function mergeClaudeRateLimitEvent(
   if (meta === null && !hasOverageFlag) return null;
 
   const merged = new Map<string, QuotaWindow>((previous?.windows ?? []).map((w) => [w.id, w]));
-  if (meta !== null) merged.set(meta.id, { ...meta, usedPercent, resetsAt, observedAt, severity });
+  if (meta !== null) {
+    const prev = merged.get(meta.id);
+    const observedMs = Date.parse(observedAt);
+    const preservePreviousUsed =
+      usedPercent === null &&
+      prev !== undefined &&
+      prev.usedPercent !== null &&
+      Number.isFinite(prev.usedPercent) &&
+      (resetsAt !== null
+        ? prev.resetsAt === resetsAt
+        : prev.resetsAt === null || !Number.isFinite(observedMs) || !isExpiredWindow(prev, observedMs));
+    merged.set(meta.id, {
+      ...meta,
+      usedPercent: preservePreviousUsed ? prev.usedPercent : usedPercent,
+      resetsAt: resetsAt ?? (preservePreviousUsed ? prev.resetsAt : null),
+      observedAt,
+      severity,
+    });
+  }
   const extraUsage = mergeExtraUsage(previous?.extraUsage, info);
   const payload: AccountQuotaPayload = {
     windows: [...merged.values()].sort(compareClaudeWindows),
