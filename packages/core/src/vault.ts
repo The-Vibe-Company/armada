@@ -24,6 +24,7 @@ export interface CredentialInfo {
   name?: string;
   isDefault?: boolean;
   canMakePrivate?: boolean;
+  shareQuotaWithOrg?: boolean;
   maxAgents?: number | null;
   modelLimits?: Record<string, number>;
   modelCounts?: Record<string, { runningAgents: number; waitingAgents: number }>;

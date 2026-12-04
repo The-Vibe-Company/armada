@@ -1,4 +1,5 @@
 import {
+  attributeQuotaDelta,
   borrowRemainingPercent,
   type CreditBorrowRecord,
   type CreditBorrowStatus,
@@ -6,8 +7,14 @@ import {
   type TeamSubscriptionSummary,
 } from "@armada/core/account-borrows";
 import type { creditBorrowDecide, creditBorrowList, creditBorrowRequest } from "@armada/core/contract";
-import type { AccountQuotaPayload, AccountQuotaSnapshot, AccountQuotaSource } from "@armada/core/model-quota";
-import { type Sql, VaultError, type VaultStore } from "@armada/core/server";
+import {
+  type AccountQuotaPayload,
+  type AccountQuotaSnapshot,
+  type AccountQuotaSource,
+  findLowQuotaBlockingWindow,
+  formatLowQuotaLaunchRefusal,
+} from "@armada/core/model-quota";
+import { isRecord, type Sql, VaultError, type VaultStore } from "@armada/core/server";
 import type { z } from "zod";
 import { type ResendMailConfig, sendCreditBorrowEmail } from "./resend-mail.ts";
 
@@ -49,6 +56,129 @@ const APPROVE_SQL = `update public.account_credit_requests set status='approved'
 
 const clampPct = (v: unknown) =>
   typeof v === "number" && Number.isFinite(v) ? Math.round(Math.max(0, Math.min(100, v)) * 100) / 100 : null;
+const posNum = (v: unknown) => {
+  const n = typeof v === "number" ? v : typeof v === "string" && v.trim() ? Number(v) : Number.NaN;
+  return Number.isFinite(n) && n > 0 ? n : null;
+};
+const findWin = (p: unknown, id: string) =>
+  isRecord(p) && Array.isArray(p.windows)
+    ? (p as unknown as AccountQuotaPayload).windows.find((w) => w.id === id || w.kind === id)
+    : undefined;
+const toMs = (v: string | Date | null | undefined) =>
+  v == null ? Number.NaN : v instanceof Date ? v.getTime() : Date.parse(v);
+
+const ALLOW_SQL = `select window_id as "windowId",granted_percent::float8 as "grantedPercent",baseline_used_percent::float8 as "baselineUsedPercent" from public.account_credit_requests where account_id=$1 and account_version=$2 and org_id=$3 and borrower_id=$4 and status='approved' and revoked_at is null and expires_at>$5::timestamptz and granted_percent is not null and used_percent<granted_percent for share`;
+const METER_GRANTS_SQL = `select id,borrower_id as "borrowerId",window_id as "windowId",granted_percent::float8 as "grantedPercent",baseline_used_percent::float8 as "baselineUsedPercent",used_percent::float8 as "usedPercent",last_observed_used_percent::float8 as "lastObservedUsedPercent",coalesce(last_attributed_at,decided_at,created_at) as since from public.account_credit_requests where account_id=$1 and account_version=$2 and status='approved' and revoked_at is null and expires_at>$3::timestamptz and granted_percent is not null order by id for update`;
+const METER_SB_SQL = `select owner_id as "ownerId",created_at as "createdAt",stopped_at as "stoppedAt",deleted_at as "deletedAt",last_observed_at as "lastObservedAt",usage_turns as "usageTurns" from public.sandboxes where credential_id=$1 and credential_version=$2 and ((deleted_at is null and stopped_at is null) or stopped_at>=$3::timestamptz or deleted_at>=$3::timestamptz or last_observed_at>=$3::timestamptz or created_at>=$3::timestamptz)`;
+const METER_UPD_SQL = `update public.account_credit_requests set used_percent=$2,baseline_used_percent=coalesce(baseline_used_percent,$3),last_observed_used_percent=$3,last_attributed_at=$4::timestamptz,status=case when $5::boolean then 'exhausted' else status end,updated_at=$4::timestamptz where id=$1 and status='approved'`;
+
+export function activeBorrowGrantSql(credAlias: string, userParam: string, orgParam: string, nowExpr = "now()") {
+  return `exists (select 1 from public.account_credit_requests b where b.account_id=${credAlias}.id and b.account_version=${credAlias}.version and ${credAlias}.scope='user' and b.lender_id=${credAlias}.owner_id and b.org_id=${orgParam} and b.borrower_id=${userParam} and b.status='approved' and b.revoked_at is null and b.expires_at>${nowExpr} and b.granted_percent is not null and b.used_percent<b.granted_percent and exists (select 1 from public.members lm where lm.org_id=b.org_id and lm.user_id=b.lender_id))`;
+}
+
+type GrantRow = Pick<
+  CreditBorrowRecord,
+  "id" | "borrowerId" | "windowId" | "baselineUsedPercent" | "usedPercent" | "lastObservedUsedPercent"
+> & { grantedPercent: number; since: string | Date };
+type SbRow = Record<"createdAt" | "stoppedAt" | "deletedAt" | "lastObservedAt", string | Date | null> & {
+  ownerId: string;
+  usageTurns: unknown;
+};
+
+export async function assertActiveBorrowAllowance(
+  tx: Sql,
+  id: string,
+  ver: number,
+  borrowerId: string,
+  orgId: string,
+  name: string,
+  quota: unknown,
+  nowMs: number,
+) {
+  const params = [id, ver, orgId, borrowerId, new Date(nowMs).toISOString()];
+  const g = await one<Pick<GrantRow, "windowId" | "grantedPercent" | "baselineUsedPercent">>(tx, ALLOW_SQL, params);
+  if (!g) throw new VaultError("credential_refused", "Borrowed credit grant is no longer active.");
+  const cur = clampPct(findWin(quota, g.windowId)?.usedPercent);
+  const cap = g.baselineUsedPercent !== null ? g.baselineUsedPercent + g.grantedPercent : null;
+  if (cur !== null && cap !== null && Math.round(cur * 100) >= Math.round(cap * 100)) {
+    const msg = `Borrowed credit cap (${g.grantedPercent}% on ${LABELS[g.windowId] ?? g.windowId}) for account ${name} has been reached.`;
+    throw new VaultError("account_low_quota", msg);
+  }
+  const qp = isRecord(quota) ? quota : null;
+  const wins =
+    qp && qp.unavailable !== true && Array.isArray(qp.windows) ? (qp as unknown as AccountQuotaPayload).windows : null;
+  const blocking = findLowQuotaBlockingWindow(wins, nowMs);
+  if (blocking) throw new VaultError("account_low_quota", formatLowQuotaLaunchRefusal(name, blocking));
+}
+
+function ownerWeights(sandboxes: readonly SbRow[], sinceMs: number) {
+  const byOwner = new Map<string, { usd: number; tokens: number }>();
+  for (const sb of sandboxes) {
+    if (
+      !(sb.deletedAt == null && sb.stoppedAt == null) &&
+      ![sb.stoppedAt, sb.deletedAt, sb.lastObservedAt, sb.createdAt].some((t) => toMs(t) >= sinceMs)
+    )
+      continue;
+    const cur = byOwner.get(sb.ownerId) ?? { usd: 0, tokens: 0 };
+    for (const raw of isRecord(sb.usageTurns) && Array.isArray(sb.usageTurns.turns) ? sb.usageTurns.turns : []) {
+      if (!isRecord(raw)) continue;
+      const pricing = isRecord(raw.pricing) ? raw.pricing : null;
+      if (typeof pricing?.capturedAt === "string" && Date.parse(pricing.capturedAt) < sinceMs) continue;
+      cur.usd += posNum(pricing?.usd) ?? 0;
+      cur.tokens += (posNum(raw.inputTokens) ?? 0) + (posNum(raw.outputTokens) ?? 0);
+    }
+    byOwner.set(sb.ownerId, cur);
+  }
+  const rows = [...byOwner.entries()];
+  const allUsd = rows.some(([, w]) => w.usd > 0) && rows.every(([, w]) => w.usd > 0 || w.tokens === 0);
+  const anyTok = rows.some(([, w]) => w.tokens > 0);
+  return new Map(rows.map(([id, w]) => [id, allUsd ? w.usd : anyTok ? w.tokens : w.usd]));
+}
+
+export async function attributeBorrowQuotaDelta(
+  sql: Sql,
+  input: { accountId: string; accountVersion: number; payload: AccountQuotaPayload; now?: Date },
+) {
+  const nowIso = (input.now ?? new Date()).toISOString();
+  await withTx(sql, async (tx) => {
+    const p = [input.accountId, input.accountVersion, nowIso];
+    const { rows: grants } = await tx.query<GrantRow>(METER_GRANTS_SQL, p);
+    if (!grants.length) return;
+    const minMs = Math.min(...grants.map((g) => toMs(g.since)).filter(Number.isFinite));
+    const minIso = Number.isFinite(minMs) ? new Date(minMs).toISOString() : nowIso;
+    const { rows: sandboxes } = await tx.query<SbRow>(METER_SB_SQL, [input.accountId, input.accountVersion, minIso]);
+    const byWindow = new Map<string, GrantRow[]>();
+    for (const g of grants) byWindow.set(g.windowId, [...(byWindow.get(g.windowId) ?? []), g]);
+    for (const [windowId, list] of byWindow) {
+      const curPct = clampPct(findWin(input.payload, windowId)?.usedPercent);
+      if (curPct === null) continue;
+      const byPrev = new Map<string, { prev: number | null; sinceMs: number; list: GrantRow[] }>();
+      for (const g of list) {
+        const [prev, sinceMs] = [g.lastObservedUsedPercent ?? g.baselineUsedPercent, toMs(g.since)];
+        const grp = byPrev.get(String(prev)) ?? { prev, sinceMs, list: [] };
+        if (Number.isFinite(sinceMs) && sinceMs < grp.sinceMs) grp.sinceMs = sinceMs;
+        grp.list.push(g);
+        byPrev.set(String(prev), grp);
+      }
+      for (const grp of byPrev.values()) {
+        const deltaIn = {
+          previousUsedPercent: grp.prev,
+          currentUsedPercent: curPct,
+          grants: grp.list,
+          activeWeightsByOwner: ownerWeights(sandboxes, grp.sinceMs),
+        };
+        for (const u of attributeQuotaDelta(deltaIn).updates)
+          await tx.query(METER_UPD_SQL, [
+            u.id,
+            Math.min(999.99, Math.max(0, u.nextUsedPercent)),
+            curPct,
+            nowIso,
+            u.exhausted,
+          ]);
+      }
+    }
+  });
+}
 const isDup = (e: unknown) => {
   const err = e as { code?: unknown; errno?: unknown } | null;
   return Boolean(err && (err.code === "ERR_POSTGRES_SERVER_ERROR" ? err.errno : (err.errno ?? err.code)) === "23505");

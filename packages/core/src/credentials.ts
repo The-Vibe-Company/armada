@@ -444,6 +444,7 @@ export interface AgentDefault {
 export interface CredentialReader {
   agentDefaults?(userId: string): Promise<AgentDefault[]>;
   credentials(scope: CredentialScope, ownerId: string): Promise<StoredCredential[]>;
+  borrowedCredential?(userId: string, orgId: string, credentialId: string): Promise<StoredCredential | null>;
   orgBoatKey(orgId: string): Promise<Uint8Array | null>;
 }
 
@@ -479,16 +480,25 @@ export async function resolveCredentials(
   encryptionKey: string | undefined,
   input: { userId: string; orgId: string; harness: Harness; credentialId?: string; credentialVersion?: number },
 ): Promise<ResolvedCredentials> {
+  const explicitCredentialId = input.credentialId;
   if (input.credentialId === undefined) {
     const preference = (await reader.agentDefaults?.(input.userId))?.find((row) => row.harness === input.harness);
     if (preference?.credentialId) input = { ...input, credentialId: preference.credentialId };
   }
   const kinds = HARNESS_KINDS[input.harness];
-  for (const [scope, ownerId] of [
-    ["user", input.userId],
-    ["org", input.orgId],
-  ] as const) {
-    const rows = await reader.credentials(scope, ownerId);
+  const scopes: readonly (readonly [CredentialScope, string, boolean])[] = [
+    ["user", input.userId, false],
+    ["org", input.orgId, false],
+    ...(explicitCredentialId !== undefined && reader.borrowedCredential
+      ? ([["user", input.userId, true]] as const)
+      : []),
+  ];
+  for (const [scope, ownerId, borrowed] of scopes) {
+    const rows = borrowed
+      ? [await reader.borrowedCredential!(input.userId, input.orgId, explicitCredentialId!)].filter(
+          (row): row is StoredCredential => row !== null,
+        )
+      : await reader.credentials(scope, ownerId);
     // Historical rows remain available for explicit binding refusal, not automatic selection.
     const compatible = rows.filter((row) => row.status !== "deleted" && kinds.includes(row.kind));
     const candidates =

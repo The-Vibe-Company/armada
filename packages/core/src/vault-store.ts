@@ -29,6 +29,7 @@ const SINGLETON_KIND_SQL = Object.entries(CREDENTIAL_KINDS)
   .join(",");
 const MODEL_KIND_SQL = MODEL_CREDENTIAL_KINDS.map((kind) => `'${kind}'`).join(",");
 const MODEL_KIND_SET: ReadonlySet<string> = new Set(MODEL_CREDENTIAL_KINDS);
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 async function preservePlanModels(
   kind: "morph" | "zai",
   previous: Uint8Array,
@@ -458,6 +459,7 @@ export function createSqlVaultStore(
         waiting_agents: string;
         is_default: boolean;
         created_by: string | null;
+        share_quota_with_org: boolean;
         status: string;
         expires_at: string | null;
         updated_at: string;
@@ -465,7 +467,7 @@ export function createSqlVaultStore(
         kind: string;
         created_at: string | Date;
       }>(
-        `select id,name,max_agents,model_limits,${accountModelCountsSql("credentials.id", "credentials.model_limits")} as model_counts,${accountWorkingCountSql("credentials.id")} as running_agents,${accountWaitingCountSql("credentials.id", "credentials.max_agents")} as waiting_agents,is_default,created_by,status,expires_at,updated_at,version,kind::text as kind, created_at from public.credentials
+        `select id,name,max_agents,model_limits,${accountModelCountsSql("credentials.id", "credentials.model_limits")} as model_counts,${accountWorkingCountSql("credentials.id")} as running_agents,${accountWaitingCountSql("credentials.id", "credentials.max_agents")} as waiting_agents,is_default,created_by,share_quota_with_org,status,expires_at,updated_at,version,kind::text as kind, created_at from public.credentials
          where scope = $1::public.credential_scope and owner_id = $2
          order by kind`,
         [scope, ownerId],
@@ -486,6 +488,7 @@ export function createSqlVaultStore(
           waitingAgents: Number(row.waiting_agents ?? 0),
           isDefault: row.is_default,
           ...(canMakePrivate === undefined ? {} : { canMakePrivate }),
+          ...(scope === "user" ? { shareQuotaWithOrg: row.share_quota_with_org } : {}),
           status: row.status,
           expiresAt: row.expires_at ? instant(row.expires_at) : null,
           updatedAt: instant(row.updated_at),
@@ -531,6 +534,32 @@ export function createSqlVaultStore(
         kind: row.kind as CredentialKind,
         valueEnc: new Uint8Array(row.value_enc),
       }));
+    },
+
+    async borrowedCredential(userId: string, orgId: string, credentialId: string) {
+      if (!UUID.test(userId) || !UUID.test(orgId) || !UUID.test(credentialId)) return null;
+      const q = `select c.id,c.is_default,c.status,c.expires_at,c.version,c.kind::text as kind,c.value_enc from public.credentials c where c.id=$1::uuid and c.scope='user' and c.status='active' and exists (select 1 from public.account_credit_requests b where b.account_id=c.id and b.account_version=c.version and b.lender_id=c.owner_id and b.org_id=$3::uuid and b.borrower_id=$2::uuid and b.status='approved' and b.revoked_at is null and b.expires_at>now() and b.granted_percent is not null and b.used_percent<b.granted_percent and exists (select 1 from public.members lm where lm.org_id=b.org_id and lm.user_id=b.lender_id) and exists (select 1 from public.members bm where bm.org_id=b.org_id and bm.user_id=b.borrower_id)) limit 1`;
+      type R = {
+        id: string;
+        is_default: boolean;
+        status: string;
+        expires_at: string | null;
+        version: number;
+        kind: string;
+        value_enc: Uint8Array;
+      };
+      const r = (await sql.query<R>(q, [credentialId, userId, orgId])).rows[0];
+      return r
+        ? {
+            id: r.id,
+            isDefault: r.is_default,
+            status: r.status,
+            expiresAt: r.expires_at,
+            version: r.version,
+            kind: r.kind as CredentialKind,
+            valueEnc: new Uint8Array(r.value_enc),
+          }
+        : null;
     },
 
     async getGitHubConnection(userId): Promise<StoredGitHubConnection | null> {

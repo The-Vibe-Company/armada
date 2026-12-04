@@ -1,3 +1,5 @@
+import { activeBorrowGrantSql } from "../account-borrows.ts";
+
 export function resumeDispatchAuthority(job: string, sandbox: string, pendingTicket = false) {
   return `(${job}.attempts<=${job}.max_attempts and ${job}.deadline_at>clock_timestamp()
     ${pendingTicket ? `and ${job}.state in ('queued','leased')` : `and ${job}.state='leased' and ${job}.lease_until>clock_timestamp()`}
@@ -15,7 +17,8 @@ export function resumeDispatchAuthority(job: string, sandbox: string, pendingTic
       and c.version=${sandbox}.credential_version and c.id::text=${job}.outcome->>'accountId'
       and c.version::text=${job}.outcome->>'accountVersion' and c.status='active'
       and (c.expires_at is null or c.expires_at>clock_timestamp())
-      and ((c.scope='org' and c.owner_id=${sandbox}.org_id) or (c.scope='user' and c.owner_id=${sandbox}.owner_id)))
+      and ((c.scope='org' and c.owner_id=${sandbox}.org_id) or (c.scope='user' and c.owner_id=${sandbox}.owner_id)
+        or ${activeBorrowGrantSql("c", `${sandbox}.owner_id`, `${sandbox}.org_id`, "clock_timestamp()")}))
     and ((${sandbox}.provider='docker' and ${job}.outcome->>'withoutPrompt'='true') or exists(select 1 from public.account_turn_queue q where q.sandbox_id=${sandbox}.id
       and q.request_id::text=${job}.outcome->>'requestId' and
         q.state='dispatching' and q.actor_epoch::text=${job}.outcome->>'actorEpoch')))`;
