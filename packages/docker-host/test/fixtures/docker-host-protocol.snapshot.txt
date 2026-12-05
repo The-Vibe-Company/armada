@@ -159,8 +159,10 @@ declare const checks: {
     python3: string;
     "python3-venv": string;
     "python3-pip": string;
+    uv: string;
     node: string;
     npm: string;
+    pnpm: string;
     bun: string;
     git: string;
     gh: string;

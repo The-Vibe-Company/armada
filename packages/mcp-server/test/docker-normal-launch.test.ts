@@ -29,6 +29,7 @@ import {
   DockerTemplateAdmissionRefused,
   decryptSecret,
   encryptSecret,
+  SNAPSHOT_BASELINE_VERSION,
   type TemplateRuntime,
 } from "@armada/core/server";
 import { dockerLaunchBody } from "../../../apps/dashboard/src/lib/docker-launch.ts";
@@ -2973,7 +2974,7 @@ test.each(["private", "org"] as const)(
       requestId: id,
       outcome: "completed",
       imageId: image,
-      ...(visibility === "private" ? { baselineVersion: 1 } : {}),
+      ...(visibility === "private" ? { baselineVersion: SNAPSHOT_BASELINE_VERSION } : {}),
     } as const;
     await hosts.complete(f.hostToken, f.installationId, result);
     await hosts.complete(f.hostToken, f.installationId, result);
@@ -2983,7 +2984,7 @@ test.each(["private", "org"] as const)(
         status: "ready",
         image,
         hostAvailable: true,
-        baselineVersion: visibility === "private" ? 1 : null,
+        baselineVersion: visibility === "private" ? SNAPSHOT_BASELINE_VERSION : null,
         baselineOutdated: visibility === "org",
         ...(visibility === "org"
           ? {
@@ -3269,7 +3270,7 @@ test.each([
       requestId: id,
       outcome: "completed",
       imageId: `sha256:${"e".repeat(64)}`,
-      baselineVersion: 1,
+      baselineVersion: SNAPSHOT_BASELINE_VERSION,
     });
   else expect(await hosts.poll(f.hostToken, f.installationId)).toBeNull();
   expect((await db.query("select status,image_id from public.docker_snapshots where id=$1", [id])).rows[0]).toEqual({
@@ -3502,11 +3503,11 @@ test("a verified receipt publishes an organization snapshot through the daemon r
       inputHash: "fixture",
       outcome: "completed",
       imageId: `sha256:${"a".repeat(64)}`,
-      baselineVersion: 1,
+      baselineVersion: SNAPSHOT_BASELINE_VERSION,
     },
   );
   expect(await f.snapshots.command(f.caller, "get", { org: f.actor.orgId, id: requestId })).toMatchObject({
-    snapshot: { status: "ready", visibility: "org", baselineVersion: 1 },
+    snapshot: { status: "ready", visibility: "org", baselineVersion: SNAPSHOT_BASELINE_VERSION },
   });
 });
 
@@ -3569,7 +3570,10 @@ test.each(["private", "org"] as const)(
 );
 
 test.each([
-  [{ baselineTool: "jq" } as const, "Snapshot baseline 1 requires a working jq at the declared version."],
+  [
+    { baselineTool: "jq" } as const,
+    `Snapshot baseline ${SNAPSHOT_BASELINE_VERSION} requires a working jq at the declared version.`,
+  ],
   [{ missingRefIndex: 1 }, "Ref 'main' was not found in example/project. Check the branch or tag and retry."],
 ])(
   "failed snapshot machine facts persist a safe reason in get and list responses (%j)",
@@ -3816,7 +3820,7 @@ test.each(["poll", "complete"] as const)(
       requestId: id,
       outcome: "completed" as const,
       imageId: `sha256:${"a".repeat(64)}`,
-      baselineVersion: 1,
+      baselineVersion: SNAPSHOT_BASELINE_VERSION,
     };
     await expect(
       operation === "poll"

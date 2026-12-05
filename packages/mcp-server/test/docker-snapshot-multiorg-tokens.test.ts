@@ -6,6 +6,7 @@ import {
   encryptSecret,
   type GitHubInstallationApp,
   parseDockerSnapshotTokens,
+  SNAPSHOT_BASELINE_VERSION,
 } from "@armada/core/server";
 import type { Caller } from "../src/caller.ts";
 import { createDockerHostStore } from "../src/docker-host-store.ts";
@@ -190,7 +191,7 @@ test("multi-org snapshot create and rebuild mint per-org scoped tokens without O
     requestId,
     outcome: "completed",
     imageId: `sha256:${"c".repeat(64)}`,
-    baselineVersion: 1,
+    baselineVersion: SNAPSHOT_BASELINE_VERSION,
   });
   await f.snapshots.command(f.caller, "rebuild", { org: f.orgId, id: requestId, requestId: randomUUID() });
   const rebuiltJob = await hosts.poll(f.hostToken, f.hostInstallationId, VERSION);
