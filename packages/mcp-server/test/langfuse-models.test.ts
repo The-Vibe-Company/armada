@@ -18,21 +18,45 @@ const raw = (id: string, m: string, p: string, mg: boolean, x: Record<string, un
   Object.assign({ id, modelName: m, matchPattern: p, unit: "TOKENS", isLangfuseManaged: mg }, x);
 const sug = (p: P, source: "langfuse" | "catalog", sourceModel: string) => ({ ...p, source, sourceModel });
 
-test("pattern matching and known Armada model detection", () => {
+test("pattern matching and known Armada model detection across all harnesses and Morph", () => {
   expect([
     lf.matchesLangfusePattern("(?i)^gemini-4-neon$", "GEMINI-4-NEON"),
     lf.matchesLangfusePattern("(?i)^(armada/)?morph-dsv41flash(-1017)?$", "armada/morph-dsv41flash-1017"),
+    lf.matchesLangfusePattern("(?i)^claude-opus-5-5(-\\d{8})?(\\[1m\\])?$", "claude-opus-5-5[1m]"),
+    lf.matchesLangfusePattern("(?i)^claude-opus-5-5(-\\d{8})?(\\[1m\\])?$", "claude-opus-5-5-20261001"),
+    lf.matchesLangfusePattern("(?i)^claude-opus-5-5(-\\d{8})?(\\[1m\\])?$", "claude-opus-5-5-20261001[1m]"),
     lf.matchesLangfusePattern("^gemini-4-neon$", "GEMINI-4-NEON"),
     lf.matchesLangfusePattern("", "gemini-4-neon"),
     lf.matchesLangfusePattern("(?i)", "gemini-4-neon"),
     lf.matchesLangfusePattern("(?i)[invalid", "gemini-4-neon"),
-  ]).toEqual([true, true, false, false, false, false]);
-  const ids =
-    "gemini-4-neon,GEMINI-4-ARGON,armada/morph-dsv41flash,morph-dsv41flash-1017,armada/morph-kimik31,default,claude-opus-5-5";
-  expect(ids.split(",").map(lf.isKnownLangfuseArmadaModel)).toEqual([true, true, true, true, true, false, false]);
+  ]).toEqual([true, true, true, true, true, false, false, false, false]);
+  const known = [
+    "claude-opus-5-5",
+    "claude-opus-5-5[1m]",
+    "claude-opus-5-5-20261001",
+    "claude-sonnet-5-5",
+    "claude-sonnet-5-5[1m]",
+    "claude-haiku-5-5",
+    "gpt-6.2-sol",
+    "gpt-6.2-astra",
+    "gpt-6.1-sol",
+    "armada/deepseek-flash",
+    "deepseek-flash",
+    "gemini-4-neon",
+    "GEMINI-4-ARGON",
+    "armada/morph-dsv41flash",
+    "morph-dsv41flash-1017",
+    "armada/morph-kimik31",
+  ];
+  expect(known.every(lf.isKnownLangfuseArmadaModel)).toBe(true);
+  expect(["default", "unknown-model", "claude-opus-5-5-extra"].map(lf.isKnownLangfuseArmadaModel)).toEqual([
+    false,
+    false,
+    false,
+  ]);
 });
 
-test("fetchLangfuseModels paginates (max 10), parses tiers/flat formats, and maps errors safely", async () => {
+test("fetchLangfuseModels paginates past 1,000 models (cap 50 pages), parses tiers/flat formats, and maps errors safely", async () => {
   const calls: { url: string; init: RequestInit | undefined }[] = [];
   const spy = spyOn(AbortSignal, "timeout");
   const tp = {
@@ -76,13 +100,22 @@ test("fetchLangfuseModels paginates (max 10), parses tiers/flat formats, and map
   } finally {
     spy.mockRestore();
   }
+  let overThousandPages = 0;
+  const overThousand = mk(async () => {
+    const data = [
+      raw(`ot-${++overThousandPages}`, `m-${overThousandPages}`, "^x$", true, { inputPrice: 1e-6, outputPrice: 2e-6 }),
+    ];
+    return Response.json({ data, meta: { page: overThousandPages, limit: 100, totalPages: 15 } });
+  });
+  const overThousandModels = await lf.fetchLangfuseModels(overThousand, cfg);
+  expect([overThousandPages, overThousandModels.length]).toEqual([15, 15]);
   let pages = 0;
   const many = mk(async () => {
     const data = [raw(`p-${++pages}`, `m-${pages}`, "^x$", true, { inputPrice: 1e-6, outputPrice: 2e-6 })];
-    return Response.json({ data, meta: { page: pages, limit: 100, totalPages: 25 } });
+    return Response.json({ data, meta: { page: pages, limit: 100, totalPages: 75 } });
   });
   await lf.fetchLangfuseModels(many, cfg);
-  expect(pages).toBe(10);
+  expect(pages).toBe(50);
   for (const status of [401, 403]) {
     const deny = mk(async () => new Response("secret_body", { status }));
     const err = (await lf.fetchLangfuseModels(deny, cfg).catch((e: unknown) => e)) as lf.LangfuseModelsError;
@@ -97,7 +130,7 @@ test("fetchLangfuseModels paginates (max 10), parses tiers/flat formats, and map
   await expect(lf.fetchLangfuseModels(abortSend, cfg, sig)).rejects.toMatchObject({ code: "unreachable" });
 });
 
-test("summarizeLangfuseModels handles precedence, all-sample match, Langfuse-first + catalog, and generic Morph", () => {
+test("summarizeLangfuseModels covers all 4 harnesses + Morph, avoids deepseek-chat mispricing, and uses catalog rates", () => {
   const biN = rec("bi-n", "gemini-4-neon", "(?i)^gemini-4-neon$", true, px(2.5, 12, 0.2));
   const cuN = rec("cu-n", "armada:gemini-4-neon", "(?i)^gemini-4-neon$", false, px(3, 15, 0.3, 3, 15));
   const biH = rec("bi-h", "gemini-4-hydrogen", "(?i)^gemini-4-hydrogen$", true);
@@ -108,6 +141,8 @@ test("summarizeLangfuseModels handles precedence, all-sample match, Langfuse-fir
   const sum = lf.summarizeLangfuseModels([biN, cuN, biH, part, biD], morphs);
   expect(sum.customModels.map((m) => m.id)).toEqual(["cu-n", "cu-p"]);
   const m = new Map(sum.armadaModels.map((x) => [x.id, x]));
+  const groups = new Set(sum.armadaModels.map((x) => x.providerGroup));
+  expect([...groups].sort()).toEqual(["antigravity", "claude", "codex", "morph", "opencode"]);
   const st = ["gemini-4-neon", "gemini-4-hydrogen", "morph-dsv41flash", "morph-kimik31"];
   expect(st.map((id) => [m.get(id)?.status, m.get(id)?.matchedModel?.id ?? null])).toEqual([
     ["matched_custom", "cu-n"],
@@ -118,16 +153,29 @@ test("summarizeLangfuseModels handles precedence, all-sample match, Langfuse-fir
   const p = (id: string) => m.get(id)?.suggestedPricesPerMillion;
   expect(p("gemini-4-neon")).toEqual(sug(px(2.5, 12, 0.2, 2.5, 12), "langfuse", "gemini-4-neon"));
   expect(p("gemini-4-hydrogen")).toEqual(sug(px(2, 10, 0.1, 2, 10), "langfuse", "gemini-4-hydrogen"));
-  expect(p("morph-dsv41flash")).toEqual(sug(px(0.28, 0.42, 0.028, 0.28, 0.42), "langfuse", "deepseek-chat"));
+  expect(p("morph-dsv41flash")).toEqual(sug(px(0.15, 0.6, 0.003, 0.15, 0.6), "catalog", "deepseek-flash"));
+  expect(p("armada/deepseek-flash")).toEqual(sug(px(0.15, 0.6, 0.003, 0.15, 0.6), "catalog", "deepseek-flash"));
   expect(p("morph-kimik31")).toEqual(sug(px(2, 10, 0.2, 2, 10), "catalog", "moonshotai/kimi-k3.1-pro"));
   expect(m.get("morph-future.v2")).toMatchObject({
     defaultMatchPattern: "(?i)^(armada/)?morph-future\\.v2$",
     suggestedPricesPerMillion: null,
   });
+  const biFlash = rec("bi-dsf", "deepseek-v4.1-flash", "(?i)^deepseek-v4\\.1-flash$", true, px(0.16, 0.64, 0.004));
+  const withFlash = new Map(lf.summarizeLangfuseModels([biD, biFlash]).armadaModels.map((x) => [x.id, x]));
+  expect(withFlash.get("morph-dsv41flash")?.suggestedPricesPerMillion).toEqual(
+    sug(px(0.16, 0.64, 0.004, 0.16, 0.64), "langfuse", "deepseek-v4.1-flash"),
+  );
   const e = new Map(lf.summarizeLangfuseModels([]).armadaModels.map((x) => [x.id, x]));
   const s = (id: string) => e.get(id)?.suggestedPricesPerMillion;
+  expect(s("claude-opus-5-5")).toEqual(sug(px(4, 20, 0.2, 5, 20), "catalog", "anthropic/claude-opus-5-5"));
+  expect(s("claude-sonnet-5-5")).toEqual(sug(px(2, 10, 0.1, 2.5, 10), "catalog", "anthropic/claude-sonnet-5-5"));
+  expect(s("claude-haiku-5-5")).toEqual(sug(px(0.1, 0.5, 0.01, 0.125, 0.5), "catalog", "anthropic/claude-haiku-5-5"));
+  expect(s("gpt-6.2-sol")).toEqual(sug(px(2, 10, 0.1, 2.5, 10), "catalog", "openai/gpt-6.2-sol"));
+  expect(s("gpt-6.2-astra")).toEqual(sug(px(8, 40, 0.4, 10, 40), "catalog", "openai/gpt-6.2-astra"));
   expect(s("gemini-4-neon")).toEqual(sug(px(2, 10, 0.1, 2, 10), "catalog", "google/gemini-4-argon"));
   expect(s("morph-dsv41flash")).toEqual(sug(px(0.15, 0.6, 0.003, 0.15, 0.6), "catalog", "deepseek-flash"));
+  expect(e.get("claude-opus-5-5")?.defaultMatchPattern).toBe("(?i)^claude-opus-5-5(-\\d{8})?(\\[1m\\])?$");
+  expect([...e.values()].every((entry) => entry.suggestedPricesPerMillion !== null)).toBe(true);
 });
 
 test("upsertLangfuseModel converts prices, replaces POST-before-DELETE, and rejects invalid input", async () => {
@@ -203,22 +251,83 @@ test("syncMissingLangfuseModels is idempotent, respects onlyModels, and preserve
     stored.push(created);
     return Response.json(created);
   });
-  const only = { onlyModels: ["armada/morph-dsv41flash", "gemini-4-neon"] };
+  const totalSpecs = lf.summarizeLangfuseModels([]).armadaModels.length;
+  const only = { onlyModels: ["armada/morph-dsv41flash", "claude-opus-5-5[1m]", "gemini-4-neon"] };
   const f = await lf.syncMissingLangfuseModels(send, cfg, undefined, only);
-  expect([f.created, f.skipped, f.failed]).toEqual([["morph-dsv41flash"], ["gemini-4-neon"], []]);
+  expect([f.created, f.skipped, f.failed]).toEqual([["claude-opus-5-5", "morph-dsv41flash"], ["gemini-4-neon"], []]);
   failName = "armada:gemini-4-carbon";
   const p = await lf.syncMissingLangfuseModels(send, cfg);
-  expect([p.created, p.skipped, p.failed]).toEqual([
-    ["gemini-4-argon", "morph-kimik31"],
-    ["gemini-4-neon", "gemini-4-hydrogen", "morph-dsv41flash"],
-    ["gemini-4-carbon"],
-  ]);
+  expect(p.failed).toEqual(["gemini-4-carbon"]);
+  expect(p.skipped).toEqual(["claude-opus-5-5", "gemini-4-neon", "gemini-4-hydrogen", "morph-dsv41flash"]);
+  expect(p.created).toEqual(expect.arrayContaining(["gpt-6.2-sol", "armada/deepseek-flash", "gemini-4-argon"]));
+  expect(p.created.length).toBe(totalSpecs - 5);
   failName = null;
   expect((await lf.syncMissingLangfuseModels(send, cfg)).created).toEqual(["gemini-4-carbon"]);
   const st = await lf.syncMissingLangfuseModels(send, cfg);
-  expect([st.created, st.failed, st.skipped.length]).toEqual([[], [], 6]);
+  expect([st.created, st.failed, st.skipped.length]).toEqual([[], [], totalSpecs]);
   expect(stored.find((m) => m.id === "cu-neon")).toMatchObject({
     modelName: "my-neon",
     prices: { input: 9e-6, output: 1.8e-5 },
   });
+});
+
+test("syncMissingLangfuseModels replaces stale armada:<id> models whose pattern misses samples (POST before DELETE)", async () => {
+  const staleMorph = raw("stale-morph", "armada:morph-dsv41flash", "(?i)^(armada/)?morph-dsv41flash$", false, {
+    prices: { input: 2.8e-7, output: 4.2e-7 },
+  });
+  const staleClaude = raw("stale-claude", "armada:claude-opus-5-5", "(?i)^claude-opus-5-5$", false, {
+    prices: { input: 4e-6, output: 2e-5 },
+  });
+  const stored: Record<string, unknown>[] = [staleMorph, staleClaude];
+  const ops: string[] = [];
+  let nextId = 1;
+  let failPost = true;
+  const send = mk(async (url, init) => {
+    const method = init?.method ?? "GET";
+    const u = new URL(url);
+    ops.push(`${method} ${u.pathname}`);
+    if (method === "GET") return Response.json({ data: stored, meta: { page: 1, limit: 100, totalPages: 1 } });
+    if (method === "POST") {
+      if (failPost) return new Response("boom", { status: 500 });
+      const body = JSON.parse(String(init?.body ?? "{}"));
+      const created = { id: `fresh-${nextId++}`, isLangfuseManaged: false, ...body };
+      stored.push(created);
+      return Response.json(created);
+    }
+    if (method === "DELETE") {
+      const id = decodeURIComponent(u.pathname.split("/").pop() ?? "");
+      const idx = stored.findIndex((m) => m.id === id);
+      if (idx >= 0) stored.splice(idx, 1);
+      return new Response(null, { status: 204 });
+    }
+    return new Response("unexpected", { status: 400 });
+  });
+  const only = { onlyModels: ["morph-dsv41flash", "claude-opus-5-5"] };
+  const failed = await lf.syncMissingLangfuseModels(send, cfg, undefined, only);
+  expect([failed.created, failed.failed]).toEqual([[], ["claude-opus-5-5", "morph-dsv41flash"]]);
+  expect(stored.map((m) => m.id)).toEqual(["stale-morph", "stale-claude"]);
+
+  ops.length = 0;
+  failPost = false;
+  const res = await lf.syncMissingLangfuseModels(send, cfg, undefined, only);
+  expect([res.created, res.skipped, res.failed]).toEqual([["claude-opus-5-5", "morph-dsv41flash"], [], []]);
+  expect(ops).toEqual([
+    "GET /api/public/models",
+    "POST /api/public/models",
+    "DELETE /api/public/models/stale-claude",
+    "POST /api/public/models",
+    "DELETE /api/public/models/stale-morph",
+  ]);
+  expect(res.summary.customModels.map((m) => m.id)).toEqual(["fresh-1", "fresh-2"]);
+  const byId = new Map(res.summary.armadaModels.map((m) => [m.id, m]));
+  expect(byId.get("morph-dsv41flash")).toMatchObject({
+    status: "matched_custom",
+    matchedModel: { id: "fresh-2", matchPattern: "(?i)^(armada/)?morph-dsv41flash(-1017)?$" },
+  });
+  expect(byId.get("claude-opus-5-5")).toMatchObject({
+    status: "matched_custom",
+    matchedModel: { id: "fresh-1", matchPattern: "(?i)^claude-opus-5-5(-\\d{8})?(\\[1m\\])?$" },
+  });
+  const rerun = await lf.syncMissingLangfuseModels(send, cfg, undefined, only);
+  expect([rerun.created, rerun.skipped, rerun.failed]).toEqual([[], ["claude-opus-5-5", "morph-dsv41flash"], []]);
 });

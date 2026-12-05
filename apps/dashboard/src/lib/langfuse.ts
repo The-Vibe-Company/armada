@@ -111,8 +111,10 @@ export type LangfuseModelRecord = Record<"id" | "modelName" | "matchPattern", st
   isLangfuseManaged: boolean;
   pricesPerMillion: LangfuseTokenPricesPerMillion;
 };
+export const LANGFUSE_PROVIDER_GROUPS = ["claude", "codex", "opencode", "antigravity", "morph"] as const;
+export type LangfuseProviderGroup = (typeof LANGFUSE_PROVIDER_GROUPS)[number];
 export type LangfuseArmadaModelStatus = Record<"id" | "label" | "defaultModelName" | "defaultMatchPattern", string> & {
-  providerGroup: "antigravity" | "morph";
+  providerGroup: LangfuseProviderGroup;
   sampleModelNames: string[];
   status: "matched_builtin" | "matched_custom" | "unmatched";
   matchedModel: LangfuseModelRecord | null;
@@ -166,7 +168,7 @@ const parseArmada = (v: unknown) => {
     s && src ? { ...parsePrices(s), source: src, sourceModel: optStr(s.sourceModel, "src") } : null;
   const [id, label] = [str(r.id, "id"), str(r.label, "label")];
   const [defaultModelName, defaultMatchPattern] = [str(r.defaultModelName, "name"), str(r.defaultMatchPattern, "pat")];
-  const providerGroup = one(r.providerGroup, ["antigravity", "morph"], "providerGroup");
+  const providerGroup = one(r.providerGroup, LANGFUSE_PROVIDER_GROUPS, "providerGroup");
   const status = one(r.status, ["matched_builtin", "matched_custom", "unmatched"], "status");
   const sampleModelNames = list(r.sampleModelNames, "samples");
   const matchedModel = r.matchedModel === null ? null : parseModel(r.matchedModel);

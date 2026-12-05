@@ -5,9 +5,11 @@ import {
   MODEL_CATALOG,
   MORPH_MODEL_IDS,
   presetModels,
-} from "@armada/core";
+  resolvePrice,
+} from "@armada/core/server";
 
 export type LangfuseConfig = { host: string; publicKey: string; secretKey: string };
+export type LangfuseProviderGroup = "claude" | "codex" | "opencode" | "antigravity" | "morph";
 export type LangfuseTokenPricesPerMillion = {
   input: number;
   output: number;
@@ -26,7 +28,7 @@ export type LangfuseModelRecord = {
 export type LangfuseArmadaModelStatus = {
   id: string;
   label: string;
-  providerGroup: "antigravity" | "morph";
+  providerGroup: LangfuseProviderGroup;
   sampleModelNames: string[];
   defaultModelName: string;
   defaultMatchPattern: string;
@@ -53,11 +55,13 @@ export class LangfuseModelsError extends Error {
   }
 }
 
-type CatRef = [ConnectionPresetId, string];
+type CatRef =
+  | { kind: "provider"; provider: "anthropic" | "openai"; model: string }
+  | { kind: "preset"; preset: ConnectionPresetId; model: string };
 type Spec = {
   id: string;
   label: string;
-  group: "antigravity" | "morph";
+  group: LangfuseProviderGroup;
   samples: readonly string[];
   pattern: string;
   refs: readonly string[];
@@ -65,20 +69,23 @@ type Spec = {
 };
 
 const MODELS_PATH = "/api/public/models";
-const [TIMEOUT_MS, MAX_PAGES, PAGE_LIMIT, MAX_PRICE] = [5000, 10, 100, 100_000] as const;
+const [TIMEOUT_MS, MAX_PAGES, PAGE_LIMIT, MAX_PRICE] = [5000, 50, 100, 100_000] as const;
 const DSV41 = ["morph-dsv41flash", "morph-dsv41flash-1017"] as const;
+const DEEPSEEK_FLASH_REFS = ["deepseek-v4.1-flash", "deepseek-flash", "deepseek/deepseek-v4.1-flash"] as const;
+const CLAUDE_EXTRA = [{ id: "claude-haiku-5-5", label: "Claude Haiku 5.5" }] as const;
+const OPENCODE_PRESETS: readonly ConnectionPresetId[] = ["deepseek", "openrouter"];
 const MORPH: Record<string, [string, string, readonly string[], CatRef]> = {
   "morph-dsv41flash": [
     "Morph DeepSeek V4.1 Flash",
     "(?i)^(armada/)?morph-dsv41flash(-1017)?$",
-    ["deepseek-v4.1-flash", "deepseek-flash", "deepseek-chat", "deepseek/deepseek-v4.1-flash"],
-    ["deepseek", "deepseek-flash"],
+    DEEPSEEK_FLASH_REFS,
+    { kind: "preset", preset: "deepseek", model: "deepseek-flash" },
   ],
   "morph-kimik31": [
     "Morph Kimi K3.1",
     "(?i)^(armada/)?morph-kimik31$",
     ["kimi-k3.1-pro", "kimi-k3.1", "moonshotai/kimi-k3.1-pro"],
-    ["openrouter", "moonshotai/kimi-k3.1-pro"],
+    { kind: "preset", preset: "openrouter", model: "moonshotai/kimi-k3.1-pro" },
   ],
 };
 const esc = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -105,17 +112,92 @@ function compilePattern(pattern: string) {
 export const matchesLangfusePattern = (pattern: string, modelName: string) =>
   compilePattern(pattern)?.test(modelName) ?? false;
 
-function buildSpecs(morphIds: readonly string[] = MORPH_MODEL_IDS) {
-  const specs: Spec[] = MODEL_CATALOG.antigravity.models
+function findPresetCat(modelId: string) {
+  for (const presetId of OPENCODE_PRESETS) {
+    const preset = connectionPreset(presetId);
+    if (preset && presetModels(preset).some((m) => m.id === modelId)) {
+      return { kind: "preset", preset: presetId, model: modelId } satisfies CatRef;
+    }
+  }
+  return null;
+}
+
+function buildClaudeSpecs() {
+  const catalogIds = new Set<string>();
+  const specs: Spec[] = [];
+  for (const { id, label } of MODEL_CATALOG.claude.models) {
+    if (id === "default") continue;
+    catalogIds.add(id);
+    specs.push({
+      id,
+      label,
+      group: "claude",
+      samples: [id, `${id}[1m]`],
+      pattern: `(?i)^${esc(id)}(-\\d{8})?(\\[1m\\])?$`,
+      refs: [id, `anthropic/${id}`],
+      cat: { kind: "provider", provider: "anthropic", model: id },
+    });
+  }
+  for (const { id, label } of CLAUDE_EXTRA) {
+    if (catalogIds.has(id)) continue;
+    specs.push({
+      id,
+      label,
+      group: "claude",
+      samples: [id],
+      pattern: `(?i)^${esc(id)}(-\\d{8})?(\\[1m\\])?$`,
+      refs: [id, `anthropic/${id}`],
+      cat: { kind: "provider", provider: "anthropic", model: id },
+    });
+  }
+  return specs;
+}
+
+function buildCodexSpecs() {
+  return MODEL_CATALOG.codex.models
+    .filter((m) => m.id !== "default")
+    .map(
+      ({ id, label }) =>
+        ({
+          id,
+          label,
+          group: "codex",
+          samples: [id],
+          pattern: `(?i)^${esc(id)}$`,
+          refs: [id, `openai/${id}`],
+          cat: { kind: "provider", provider: "openai", model: id },
+        }) satisfies Spec,
+    );
+}
+
+function buildOpenCodeSpecs() {
+  return MODEL_CATALOG.opencode.models
+    .filter((m) => m.id !== "default")
+    .map(({ id, label }) => {
+      const bare = id.replace(/^armada\//, "");
+      const prefixed = bare !== id;
+      const samples = prefixed ? [id, bare] : [id];
+      const pattern = prefixed ? `(?i)^(armada/)?${esc(bare)}$` : `(?i)^${esc(id)}$`;
+      const refs = bare === "deepseek-flash" ? DEEPSEEK_FLASH_REFS : prefixed ? [bare, id] : [id];
+      return { id, label, group: "opencode", samples, pattern, refs, cat: findPresetCat(bare) } satisfies Spec;
+    });
+}
+
+function buildAntigravitySpecs() {
+  return MODEL_CATALOG.antigravity.models
     .filter((m) => m.id !== "default")
     .map(({ id, label }) => {
       const n = id === "gemini-4-neon";
       const refs = n
         ? ["gemini-4-neon", "google/gemini-4-neon", "gemini-4-argon", "gemini-4-carbon"]
         : [id, `google/${id}`];
-      const cat: CatRef = ["openrouter", n ? "google/gemini-4-argon" : `google/${id}`];
-      return { id, label, group: "antigravity", samples: [id], pattern: `(?i)^${esc(id)}$`, refs, cat };
+      const cat: CatRef = { kind: "preset", preset: "openrouter", model: n ? "google/gemini-4-argon" : `google/${id}` };
+      return { id, label, group: "antigravity", samples: [id], pattern: `(?i)^${esc(id)}$`, refs, cat } satisfies Spec;
     });
+}
+
+function buildMorphSpecs(morphIds: readonly string[]) {
+  const specs: Spec[] = [];
   const seen = new Set<string>();
   for (const id of morphIds) {
     if (seen.has(id)) continue;
@@ -129,12 +211,57 @@ function buildSpecs(morphIds: readonly string[] = MORPH_MODEL_IDS) {
   }
   return specs;
 }
+
+function buildSpecs(morphIds: readonly string[] = MORPH_MODEL_IDS) {
+  return [
+    ...buildClaudeSpecs(),
+    ...buildCodexSpecs(),
+    ...buildOpenCodeSpecs(),
+    ...buildAntigravitySpecs(),
+    ...buildMorphSpecs(morphIds),
+  ] satisfies Spec[];
+}
 const SPECS: readonly Spec[] = buildSpecs();
 
 export const findMatchingLangfuseModel = (modelName: string, models: readonly LangfuseModelRecord[]) =>
   models.find((m) => !m.isLangfuseManaged && matchesLangfusePattern(m.matchPattern, modelName)) ??
   models.find((m) => m.isLangfuseManaged && matchesLangfusePattern(m.matchPattern, modelName)) ??
   null;
+
+function resolveCatalogPrices(cat: CatRef | null) {
+  if (!cat) return null;
+  if (cat.kind === "provider") {
+    const snap = resolvePrice({ provider: cat.provider, model: cat.model, customEndpoint: false });
+    const [input, output] = snap ? [nonNeg(snap.rates.input), nonNeg(snap.rates.output)] : [null, null];
+    if (!snap || input === null || output === null) return null;
+    const cacheRead = nonNeg(snap.rates.cacheRead);
+    const cacheWrite = nonNeg(snap.rates.cacheWrite) ?? input;
+    const reasoning = nonNeg(snap.rates.reasoning) ?? output;
+    return {
+      input,
+      output,
+      cacheRead,
+      cacheWrite,
+      reasoning,
+      source: "catalog" as const,
+      sourceModel: `${cat.provider}/${cat.model}`,
+    };
+  }
+  const preset = connectionPreset(cat.preset);
+  const e = preset ? presetModels(preset).find((m) => m.id === cat.model) : undefined;
+  const [input, output] = e ? [nonNeg(e.input), nonNeg(e.output)] : [null, null];
+  if (!e || input === null || output === null) return null;
+  const cacheRead = nonNeg(e.cacheRead);
+  return {
+    input,
+    output,
+    cacheRead,
+    cacheWrite: input,
+    reasoning: output,
+    source: "catalog" as const,
+    sourceModel: e.id,
+  };
+}
 
 export function resolveReferencePrices(spec: Pick<Spec, "refs" | "cat">, models: readonly LangfuseModelRecord[]) {
   const builtIns = models.filter(
@@ -151,20 +278,7 @@ export function resolveReferencePrices(spec: Pick<Spec, "refs" | "cat">, models:
     const rs = p.reasoning ?? p.output;
     return { ...p, cacheWrite: cw, reasoning: rs, source: "langfuse" as const, sourceModel: ref.modelName };
   }
-  const preset = spec.cat ? connectionPreset(spec.cat[0]) : null;
-  const e = preset && spec.cat ? presetModels(preset).find((m) => m.id === spec.cat![1]) : undefined;
-  const [input, output] = e ? [nonNeg(e.input), nonNeg(e.output)] : [null, null];
-  if (!e || input === null || output === null) return null;
-  const cacheRead = nonNeg(e.cacheRead);
-  return {
-    input,
-    output,
-    cacheRead,
-    cacheWrite: input,
-    reasoning: output,
-    source: "catalog" as const,
-    sourceModel: e.id,
-  };
+  return resolveCatalogPrices(spec.cat);
 }
 function parseRecord(raw: unknown) {
   if (!isRecord(raw)) return null;
@@ -328,12 +442,10 @@ export async function syncMissingLangfuseModels(
   const targets = only
     ? armadaModels.filter((e) => only.some((n) => matchesTarget(e.id, e.sampleModelNames, e.defaultMatchPattern, n)))
     : armadaModels;
-  const updated = [...models];
+  let updated = [...models];
   const [created, skipped, failed]: [string[], string[], string[]] = [[], [], []];
   for (const e of targets) {
-    const low = e.defaultModelName.toLowerCase();
-    const hasCustom = updated.some((m) => !m.isLangfuseManaged && m.modelName.toLowerCase() === low);
-    if (e.status !== "unmatched" || hasCustom || !e.suggestedPricesPerMillion) {
+    if (e.status !== "unmatched" || !e.suggestedPricesPerMillion) {
       skipped.push(e.id);
       continue;
     }
@@ -341,13 +453,23 @@ export async function syncMissingLangfuseModels(
       failed.push(e.id);
       continue;
     }
+    const low = e.defaultModelName.toLowerCase();
+    const stale = updated.filter((m) => !m.isLangfuseManaged && m.modelName.toLowerCase() === low);
     try {
-      const inp = {
+      const inp: LangfuseModelOverrideInput = {
         modelName: e.defaultModelName,
         matchPattern: e.defaultMatchPattern,
         pricesPerMillion: e.suggestedPricesPerMillion,
+        ...(stale[0] ? { replaceModelId: stale[0].id } : {}),
       };
-      updated.push(await upsertLangfuseModel(send, cfg, inp, sig));
+      const next = await upsertLangfuseModel(send, cfg, inp, sig);
+      const staleIds = new Set(stale.map((m) => m.id));
+      staleIds.delete(next.id);
+      for (const dup of stale.slice(1)) {
+        if (dup.id !== next.id) await deleteLangfuseModel(send, cfg, dup.id, sig).catch(() => {});
+      }
+      if (staleIds.size) updated = updated.filter((m) => !staleIds.has(m.id));
+      updated.push(next);
       created.push(e.id);
     } catch {
       failed.push(e.id);

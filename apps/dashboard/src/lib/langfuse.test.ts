@@ -85,7 +85,7 @@ const fd = (pairs: string) => {
 };
 const arm = (
   id: string,
-  providerGroup: "antigravity" | "morph",
+  providerGroup: "claude" | "codex" | "opencode" | "antigravity" | "morph",
   status: "matched_builtin" | "matched_custom" | "unmatched",
   matchedModel: ReturnType<typeof parseLangfuseModelsSummary>["customModels"][number] | null,
   sug: ReturnType<typeof parseLangfuseModelsSummary>["armadaModels"][number]["suggestedPricesPerMillion"],
@@ -100,7 +100,16 @@ test("parseLangfuseModelsSummary and parseLangfuseModelsSyncResult validate payl
   const rec = { id, modelName, matchPattern, unit, isLangfuseManaged, pricesPerMillion: pr() };
   const sug = { ...pr(), source: "catalog" as const, sourceModel: "pro" };
   const a1 = arm("ag/pro", "antigravity", "matched_custom", rec, sug);
-  const summary = { armadaModels: [a1, arm("m3", "morph", "unmatched", null, null)], customModels: [rec] };
+  const summary = {
+    armadaModels: [
+      arm("claude-opus-5-5", "claude", "unmatched", null, sug),
+      arm("gpt-6.2-sol", "codex", "matched_builtin", rec, sug),
+      arm("armada/deepseek-flash", "opencode", "unmatched", null, sug),
+      a1,
+      arm("m3", "morph", "unmatched", null, null),
+    ],
+    customModels: [rec],
+  };
   expect(parseLangfuseModelsSummary(summary)).toEqual(summary);
   const sync = { ...summary, created: ["m3"], skipped: ["ag/pro"], failed: [] };
   expect(parseLangfuseModelsSyncResult(sync)).toEqual(sync);
