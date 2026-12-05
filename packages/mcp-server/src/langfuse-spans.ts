@@ -75,6 +75,8 @@ type Resolved = PrInfo &
 
 const ROOT_MAX = 64 * 1024;
 const TOOL_MAX = 32 * 1024;
+const STATUS_MAX = 512;
+const TERMINAL_TOOL_STATUSES = new Set(["completed", "failed", "error"]);
 const REPO_NAME = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const REPO_URL =
   /^(?:https:\/\/github\.com\/|git@github\.com:|ssh:\/\/git@github\.com\/)([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+?)(?:\.git)?$/i;
@@ -162,6 +164,64 @@ function boundedScrub(raw: unknown, maxBytes: number) {
   while (end > 0 && (buf[end]! & 0xc0) === 0x80) end -= 1;
   const cut = buf.subarray(0, end).toString("utf8");
   return { text: cut.endsWith("\ufffd") ? cut.slice(0, -1) : cut, truncated: true };
+}
+
+function isToolTerminal(tool: ToolCall) {
+  if (tool.result !== undefined) return true;
+  return "status" in tool && typeof tool.status === "string" && TERMINAL_TOOL_STATUSES.has(tool.status.toLowerCase());
+}
+
+function nonEmptyString(value: unknown) {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function extractTextBlock(item: unknown) {
+  if (typeof item === "string") return item.trim();
+  if (!item || typeof item !== "object") return undefined;
+  const rec = item as Record<string, unknown>;
+  if (typeof rec.text === "string") return rec.text.trim();
+  if (
+    rec.content &&
+    typeof rec.content === "object" &&
+    typeof (rec.content as Record<string, unknown>).text === "string"
+  )
+    return ((rec.content as Record<string, unknown>).text as string).trim();
+  return undefined;
+}
+
+function extractErrorDetail(output: unknown) {
+  if (output === null || output === undefined) return undefined;
+  if (typeof output === "string") return nonEmptyString(output);
+  if (Array.isArray(output)) {
+    const blocks = output.map(extractTextBlock);
+    const texts = blocks.filter((text): text is string => Boolean(text));
+    if (texts.length) return texts.join("\n");
+    if (output.length > 0 && blocks.every((text) => text !== undefined)) return undefined;
+    return output.length ? output : undefined;
+  }
+  if (typeof output === "object") {
+    const obj = output as Record<string, unknown>;
+    const nestedError =
+      obj.error && typeof obj.error === "object"
+        ? nonEmptyString((obj.error as Record<string, unknown>).message)
+        : undefined;
+    const direct =
+      nonEmptyString(obj.message) ??
+      nonEmptyString(obj.error) ??
+      nestedError ??
+      nonEmptyString(obj.reason) ??
+      (typeof obj.code === "number" && Number.isFinite(obj.code) ? String(obj.code) : nonEmptyString(obj.code));
+    if (direct !== undefined) return direct;
+    return Object.keys(obj).length ? output : undefined;
+  }
+  return String(output);
+}
+
+function formatStatusMessage(raw: unknown, fallback: string) {
+  const scrubbed = boundedScrub(raw, STATUS_MAX)?.text.trim();
+  return scrubbed || fallback;
 }
 
 function scanEventsPr(events: readonly AgentEvent[]) {
@@ -297,7 +357,10 @@ function collectTurn(
   const start = history.find((e): e is PromptEvent => e.kind === "prompt" && e.status === "running");
   const startAt = start?.at || end.at;
   const messages = new Map<string, string>();
-  const tools = new Map<string, { first: number; last: number; tool: ToolCall }>();
+  type ToolEntry = { spanKey: string; first: number; last: number; tool: ToolCall };
+  const tools: ToolEntry[] = [];
+  const activeTools = new Map<string, ToolEntry>();
+  const toolOccurrences = new Map<string, number>();
   let firstAt: number | undefined;
   let msgModel: string | undefined;
   for (const e of history) {
@@ -312,18 +375,36 @@ function collectTurn(
       }
     }
     for (const t of e.tools) {
-      const prev = tools.get(t.id);
-      const server = t.server ?? prev?.tool.server;
-      const name =
-        prev && (e.responseKind === "tool_result" || t.name === "tool_result" || t.result !== undefined)
-          ? prev.tool.name
-          : t.name;
-      const input = t.input !== undefined ? t.input : prev?.tool.input;
-      tools.set(t.id, {
-        first: prev ? Math.min(prev.first, e.at) : e.at,
-        last: prev ? Math.max(prev.last, e.at) : e.at,
-        tool: { ...prev?.tool, ...t, ...(server !== undefined ? { server } : {}), input, name },
-      });
+      const prev = activeTools.get(t.id);
+      const isResultFrame = e.responseKind === "tool_result" || t.name === "tool_result";
+      const startsNew = !prev || (isToolTerminal(prev.tool) && !isResultFrame);
+      if (startsNew) {
+        const occurrence = (toolOccurrences.get(t.id) ?? 0) + 1;
+        toolOccurrences.set(t.id, occurrence);
+        const entry: ToolEntry = {
+          spanKey: occurrence === 1 ? t.id : `${t.id}\0${occurrence}`,
+          first: e.at,
+          last: e.at,
+          tool: { ...t },
+        };
+        tools.push(entry);
+        activeTools.set(t.id, entry);
+      } else {
+        const server = t.server ?? prev.tool.server;
+        const name = isResultFrame || t.result !== undefined ? prev.tool.name : t.name;
+        const input = t.input !== undefined ? t.input : prev.tool.input;
+        const result = t.result ?? prev.tool.result;
+        prev.first = Math.min(prev.first, e.at);
+        prev.last = Math.max(prev.last, e.at);
+        prev.tool = {
+          ...prev.tool,
+          ...t,
+          ...(server !== undefined ? { server } : {}),
+          ...(result !== undefined ? { result } : {}),
+          input,
+          name,
+        };
+      }
     }
   }
   const turnKey = `${sandboxId}/${promptId}`;
@@ -344,8 +425,8 @@ function collectTurn(
     messages,
     msgModel,
     tools,
-    toolCount: tools.size,
-    toolErrorCount: [...tools.values()].filter((t) => t.tool.result?.isError).length,
+    toolCount: tools.length,
+    toolErrorCount: tools.filter((t) => t.tool.result?.isError).length,
     ttftMs: validFirst !== undefined ? validFirst - startAt : undefined,
     completionStartTime: validFirst !== undefined ? new Date(validFirst).toISOString() : undefined,
     resolved: resolveLangfuseContext(ctx, history, { promptId, contentWithheld: Boolean(withheld) }),
@@ -444,7 +525,7 @@ export function langfuseSpans(
       "langfuse.trace.metadata.status": end.status,
       "langfuse.trace.metadata.tool_count": f.toolCount,
       "langfuse.trace.metadata.tool_error_count": f.toolErrorCount,
-      "langfuse.trace.metadata.duration_ms": f.durationMs,
+      "langfuse.trace.metadata.turn_duration_ms": f.durationMs,
       "langfuse.trace.metadata.ttft_ms": f.ttftMs,
     };
     const mk = (
@@ -455,6 +536,7 @@ export function langfuseSpans(
       e: number,
       err: boolean,
       obs: Record<string, unknown>,
+      statusMessage?: string,
     ) => ({
       traceId: f.traceId,
       spanId,
@@ -463,13 +545,20 @@ export function langfuseSpans(
       kind: 1,
       startTimeUnixNano: nano(s),
       endTimeUnixNano: nano(Math.max(s, e)),
-      status: { code: err ? 2 : 1 },
+      status: err ? { code: 2, message: statusMessage || "error" } : { code: 1 },
       attributes: encodeAttrs(
         { ...traceAttrs, ...Object.fromEntries(Object.entries(obs).map(([k, v]) => [`langfuse.observation.${k}`, v])) },
         tags,
       ),
     });
 
+    const turnErr = end.status !== "finished";
+    const turnErrorCode = end.status === "failed" ? "turn_failed" : `turn_${end.status}`;
+    const turnStatusMessage = turnErr
+      ? exportFull
+        ? formatStatusMessage(nonEmptyString(end.reason), turnErrorCode)
+        : turnErrorCode
+      : undefined;
     const rootIn = exportFull ? boundedScrub(f.start?.text || end.text || undefined, ROOT_MAX) : undefined;
     const outText = [...f.messages.values()].filter((m) => m.length > 0).join("\n");
     const rootOut = exportFull && outText ? boundedScrub(outText, ROOT_MAX) : undefined;
@@ -482,7 +571,7 @@ export function langfuseSpans(
         trusted && r.harness ? `${r.harness} turn` : "Armada turn",
         f.startAt,
         f.endAt,
-        end.status !== "finished",
+        turnErr,
         {
           type: "agent",
           level: rootLevel,
@@ -496,6 +585,7 @@ export function langfuseSpans(
           "metadata.input_truncated": rootIn?.truncated ? true : undefined,
           "metadata.output_truncated": rootOut?.truncated ? true : undefined,
         },
+        turnStatusMessage,
       ),
     );
     for (const [idx, g] of groups.entries()) {
@@ -512,7 +602,7 @@ export function langfuseSpans(
           trusted && g.model ? redactCredentials(g.model) : "generation",
           f.startAt,
           f.endAt,
-          end.status !== "finished",
+          turnErr,
           {
             type: "generation",
             level: end.status === "failed" ? "ERROR" : "DEFAULT",
@@ -530,23 +620,30 @@ export function langfuseSpans(
             "metadata.template_name": trusted ? r.templateName : undefined,
             "metadata.usage": trusted ? g.rows : undefined,
           },
+          turnStatusMessage,
         ),
       );
     }
-    for (const [id, t] of f.tools) {
+    for (const t of f.tools) {
       const toolIn = exportFull ? boundedScrub(t.tool.input, TOOL_MAX) : undefined;
       const toolOut = exportFull ? boundedScrub(t.tool.result?.output, TOOL_MAX) : undefined;
+      const toolErr = Boolean(t.tool.result?.isError);
+      const toolStatusMessage = toolErr
+        ? exportFull
+          ? formatStatusMessage(extractErrorDetail(t.tool.result?.output), "tool_error")
+          : "tool_error"
+        : undefined;
       spans.push(
         mk(
-          hash(`${f.turnKey}/${id}`, 16),
+          hash(`${f.turnKey}/${t.spanKey}`, 16),
           f.rootSpanId,
           trusted ? redactCredentials(t.tool.name) : "tool",
           t.first,
           t.last,
-          Boolean(t.tool.result?.isError),
+          toolErr,
           {
             type: "tool",
-            level: t.tool.result?.isError ? "ERROR" : "DEFAULT",
+            level: toolErr ? "ERROR" : "DEFAULT",
             input: toolIn?.text,
             output: toolOut?.text,
             "metadata.mcp_server": trusted && t.tool.server ? t.tool.server : undefined,
@@ -554,6 +651,7 @@ export function langfuseSpans(
             "metadata.input_truncated": toolIn?.truncated ? true : undefined,
             "metadata.output_truncated": toolOut?.truncated ? true : undefined,
           },
+          toolStatusMessage,
         ),
       );
     }

@@ -80,11 +80,11 @@ when trusted, or `content_withheld`), and `langfuse.trace.metadata.*` (`org_id`,
 `pr_number`, `pr_repo`, `pr_state`, `branch`, `head_sha`, `repo`, `repo_url`,
 `template_name`, `golden_name`, `requested_model`, `executed_models`,
 `reasoning_effort`, `external_ref`, `status`, `tool_count`, `tool_error_count`,
-`duration_ms`, `ttft_ms`).
+`turn_duration_ms`, `ttft_ms`).
 
-- **Root `agent` span**: turn timing, `langfuse.observation.level` (`ERROR` on failed turns, `WARNING` on interrupted turns or tool errors, `DEFAULT` otherwise), 64 KiB scrubbed input/output caps in full mode, and turn status metadata.
-- **Child `generation` spans**: one child per distinct model row in turn usage (never comma-joined; literal `"default"` is filtered out), emitting all five non-null token dimensions (`input`, `output`, `cache_read_input_tokens`, `cache_creation_input_tokens`, `reasoning`), `cost_details`, `langfuse.observation.completion_start_time` (first assistant message timestamp for TTFT), and `langfuse.observation.metadata.*` breakdown dimensions (`harness`, `provider`, `org_id`, `owner_id`, `user_email`, plus `repo`, `repo_url`, and `template_name` when content is not withheld) for cost-by-user and cost-by-harness analytics on `observations`.
-- **Child `tool` spans**: `mcp_server`, `duration_ms`, `level=ERROR` on error, and 32 KiB scrubbed caps on `input`/`output` with `input_truncated`/`output_truncated` flags.
+- **Root `agent` span**: turn timing, `langfuse.observation.level` (`ERROR` on failed turns, `WARNING` on interrupted turns or tool errors, `DEFAULT` otherwise), OTLP `status.message` on failed or interrupted turns (scrubbed failure reason capped at 512 bytes in full mode; safe generic category in metadata or withheld mode), 64 KiB scrubbed input/output caps in full mode, and turn status metadata.
+- **Child `generation` spans**: one child per distinct model row in turn usage (never comma-joined; literal `"default"` is filtered out), emitting all five non-null token dimensions (`input`, `output`, `cache_read_input_tokens`, `cache_creation_input_tokens`, `reasoning`), `cost_details`, `langfuse.observation.completion_start_time` (first assistant message timestamp for TTFT), OTLP `status.message` matching the root turn on failed or interrupted turns, and `langfuse.observation.metadata.*` breakdown dimensions (`harness`, `provider`, `org_id`, `owner_id`, `user_email`, plus `repo`, `repo_url`, and `template_name` when content is not withheld) for cost-by-user and cost-by-harness analytics on `observations`.
+- **Child `tool` spans**: `mcp_server`, individual `duration_ms` (separate from trace `turn_duration_ms`, with distinct spans when a `toolCallId` is reused after a terminal call), `level=ERROR` and OTLP `status.message` on error (scrubbed summary capped at 512 bytes in full mode; `tool_error` in metadata or withheld mode), and 32 KiB scrubbed caps on `input`/`output` with `input_truncated`/`output_truncated` flags.
 
 PR, repository, branch, head SHA, template, golden, and `external_ref` linking
 follows deterministic precedence: (1) `sandboxes.pull_requests`, (2)

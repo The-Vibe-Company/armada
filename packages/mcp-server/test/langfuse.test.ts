@@ -467,6 +467,7 @@ type OtlpSpan = {
   spanId: string;
   parentSpanId?: string;
   name?: string;
+  status?: { code: number; message?: string };
   attributes: { key: string; value: { stringValue?: string; arrayValue?: { values: { stringValue: string }[] } } }[];
 };
 const attrVal = (span: OtlpSpan, name: string) => span.attributes.find((a) => a.key === name)?.value;
@@ -1658,4 +1659,390 @@ test("exportTurn resolves repo_url from goldens.config->'repos' and runtime_gith
     attr(noRepoGen, "langfuse.trace.metadata.repo_url"),
     attr(noRepoGen, "langfuse.observation.metadata.repo_url"),
   ]).toEqual([undefined, undefined, undefined]);
+});
+
+test("TOOL spans preserve individual duration_ms without trace duration_ms collision across harnesses", () => {
+  const turnEvents: AgentEvent[] = [
+    { id: "s", at: 1000, promptId: "p-dur", kind: "prompt", status: "running", text: "run tools" },
+    {
+      id: "t1-start",
+      at: 1200,
+      promptId: "p-dur",
+      kind: "message",
+      partial: false,
+      text: "",
+      tools: [{ id: "tc-1", name: "read_file", input: { path: "a.ts" } }],
+    },
+    {
+      id: "t1-end",
+      at: 1320,
+      promptId: "p-dur",
+      kind: "message",
+      responseKind: "tool_result",
+      partial: false,
+      text: "",
+      tools: [{ id: "tc-1", name: "tool_result", result: { isError: false, output: "ok" } }],
+    },
+    {
+      id: "t2-start",
+      at: 2000,
+      promptId: "p-dur",
+      kind: "message",
+      partial: false,
+      text: "",
+      tools: [{ id: "tc-2", name: "bash", input: { cmd: "ls" } }],
+    },
+    {
+      id: "t2-end",
+      at: 2450,
+      promptId: "p-dur",
+      kind: "message",
+      responseKind: "tool_result",
+      partial: false,
+      text: "",
+      tools: [{ id: "tc-2", name: "tool_result", result: { isError: false, output: "done" } }],
+    },
+    { id: "e", at: 6000, promptId: "p-dur", kind: "prompt", status: "finished", text: "run tools" },
+  ];
+  const mergedMetadata = (span: OtlpSpan) => {
+    const obs: Record<string, string | undefined> = {};
+    const trace: Record<string, string | undefined> = {};
+    for (const a of span.attributes) {
+      if (a.key.startsWith("langfuse.observation.metadata."))
+        obs[a.key.slice("langfuse.observation.metadata.".length)] = a.value.stringValue;
+      else if (a.key.startsWith("langfuse.trace.metadata."))
+        trace[a.key.slice("langfuse.trace.metadata.".length)] = a.value.stringValue;
+    }
+    return { ...obs, ...trace };
+  };
+  for (const harness of ["claude", "codex", "antigravity", "opencode"]) {
+    const spans = langfuseSpans("sb-dur", turnEvents, [], false, {}, { harness });
+    const root = spans.find((s) => attr(s, "langfuse.observation.type") === "agent")!;
+    const toolSpans = spans.filter((s) => attr(s, "langfuse.observation.type") === "tool");
+    expect(toolSpans).toHaveLength(2);
+    expect([
+      attr(root, "langfuse.trace.metadata.turn_duration_ms"),
+      attr(root, "langfuse.trace.metadata.duration_ms"),
+    ]).toEqual(["5000", undefined]);
+    for (const [tool, expectedDuration] of [
+      [toolSpans[0]!, "120"],
+      [toolSpans[1]!, "450"],
+    ] as const) {
+      expect([
+        attr(tool, "langfuse.trace.metadata.duration_ms"),
+        attr(tool, "langfuse.trace.metadata.turn_duration_ms"),
+        attr(tool, "langfuse.observation.metadata.duration_ms"),
+      ]).toEqual([undefined, "5000", expectedDuration]);
+      expect(mergedMetadata(tool)).toMatchObject({ duration_ms: expectedDuration, turn_duration_ms: "5000" });
+    }
+  }
+});
+
+test("error spans populate safe OTLP status.message while respecting metadata-only and contentWithheld modes", () => {
+  const bearer = `Bearer ${"sec".repeat(6)}`;
+  const failEvents: AgentEvent[] = [
+    { id: "s", at: 1000, promptId: "p-err", kind: "prompt", status: "running", text: "go" },
+    {
+      id: "m1",
+      at: 1100,
+      promptId: "p-err",
+      kind: "message",
+      partial: false,
+      text: "",
+      tools: [
+        { id: "ok-tool", name: "read", result: { isError: false, output: "ok" } },
+        { id: "str-err", name: "bash", result: { isError: true, output: `exit 1: ${bearer} private_detail` } },
+        {
+          id: "obj-err",
+          name: "mcp_call",
+          result: { isError: true, output: { error: { message: "permission denied" } } },
+        },
+        {
+          id: "arr-err",
+          name: "mcp_blocks",
+          result: { isError: true, output: [{ type: "text", text: "file not found" }] },
+        },
+        {
+          id: "acp-err",
+          name: "acp_blocks",
+          result: { isError: true, output: [{ type: "content", content: { type: "text", text: "acp stderr" } }] },
+        },
+        { id: "empty-err", name: "silent_fail", result: { isError: true, output: ["   "] } },
+        {
+          id: "long-err",
+          name: "verbose_fail",
+          result: { isError: true, output: `${"z".repeat(498)} ${bearer} ${"é".repeat(20)}` },
+        },
+      ],
+    },
+    {
+      id: "e",
+      at: 1500,
+      promptId: "p-err",
+      kind: "prompt",
+      status: "failed",
+      text: "go",
+      reason: `upstream auth ${bearer} customer_secret_reason`,
+    },
+  ];
+  const usage = [
+    { promptId: "p-err", model: "claude-sonnet-4-6", inputTokens: 10, outputTokens: 5, cachedTokens: null },
+  ];
+
+  const fullSpans = langfuseSpans("sb-err", failEvents, usage, true);
+  const byName = (spans: OtlpSpan[], name: string) => spans.find((s) => s.name === name)!;
+  const rootFull = fullSpans.find((s) => attr(s, "langfuse.observation.type") === "agent")!;
+  const genFull = fullSpans.find((s) => attr(s, "langfuse.observation.type") === "generation")!;
+  expect(rootFull.status).toEqual({ code: 2, message: "upstream auth Bearer *** customer_secret_reason" });
+  expect(genFull.status).toEqual({ code: 2, message: "upstream auth Bearer *** customer_secret_reason" });
+  expect(byName(fullSpans, "read").status).toEqual({ code: 1 });
+  expect(byName(fullSpans, "bash").status).toEqual({ code: 2, message: "exit 1: Bearer *** private_detail" });
+  expect(byName(fullSpans, "mcp_call").status).toEqual({ code: 2, message: "permission denied" });
+  expect(byName(fullSpans, "mcp_blocks").status).toEqual({ code: 2, message: "file not found" });
+  expect(byName(fullSpans, "acp_blocks").status).toEqual({ code: 2, message: "acp stderr" });
+  expect(byName(fullSpans, "silent_fail").status).toEqual({ code: 2, message: "tool_error" });
+  const verboseStatus = byName(fullSpans, "verbose_fail").status;
+  expect(verboseStatus?.code).toBe(2);
+  expect(Buffer.byteLength(verboseStatus?.message ?? "")).toBeLessThanOrEqual(512);
+  expect(verboseStatus?.message).toContain("Bearer ***");
+  expect(verboseStatus?.message).not.toContain("\ufffd");
+  expect(JSON.stringify(fullSpans)).not.toContain("secsec");
+
+  for (const [full, marks] of [
+    [false, {}],
+    [true, { contentWithheld: "application_secret_bindings" }],
+  ] as const) {
+    const spans = langfuseSpans("sb-err", failEvents, usage, full, marks);
+    const root = spans.find((s) => attr(s, "langfuse.observation.type") === "agent")!;
+    const gen = spans.find((s) => attr(s, "langfuse.observation.type") === "generation")!;
+    const tools = spans.filter((s) => attr(s, "langfuse.observation.type") === "tool");
+    expect(root.status).toEqual({ code: 2, message: "turn_failed" });
+    expect(gen.status).toEqual({ code: 2, message: "turn_failed" });
+    expect(tools[0]!.status).toEqual({ code: 1 });
+    for (const errTool of tools.slice(1)) expect(errTool.status).toEqual({ code: 2, message: "tool_error" });
+    const serialized = JSON.stringify(spans);
+    expect(serialized).not.toContain("customer_secret_reason");
+    expect(serialized).not.toContain("private_detail");
+    expect(serialized).not.toContain("permission denied");
+    expect(serialized).not.toContain("file not found");
+  }
+
+  const interruptedEvents: AgentEvent[] = [
+    { id: "s", at: 1000, promptId: "p-int", kind: "prompt", status: "running", text: "go" },
+    {
+      id: "e",
+      at: 1200,
+      promptId: "p-int",
+      kind: "prompt",
+      status: "interrupted",
+      text: "go",
+      reason: "secret_cancel",
+    },
+  ];
+  expect(langfuseSpans("sb-err", interruptedEvents, [], true)[0]!.status).toEqual({
+    code: 2,
+    message: "secret_cancel",
+  });
+  expect(langfuseSpans("sb-err", interruptedEvents, [], false)[0]!.status).toEqual({
+    code: 2,
+    message: "turn_interrupted",
+  });
+  expect(
+    langfuseSpans("sb-err", interruptedEvents, [], true, { contentWithheld: "application_secret_bindings" })[0]!.status,
+  ).toEqual({ code: 2, message: "turn_interrupted" });
+  const blankFail = langfuseSpans(
+    "sb-err",
+    [
+      { id: "s", at: 1000, promptId: "p-blank", kind: "prompt", status: "running", text: "go" },
+      { id: "e", at: 1200, promptId: "p-blank", kind: "prompt", status: "failed", text: "go", reason: "   " },
+    ],
+    [],
+    true,
+  );
+  expect(blankFail[0]!.status).toEqual({ code: 2, message: "turn_failed" });
+  const finished = langfuseSpans(
+    "sb-err",
+    [
+      { id: "s", at: 1000, promptId: "p-ok", kind: "prompt", status: "running", text: "go" },
+      { id: "e", at: 1200, promptId: "p-ok", kind: "prompt", status: "finished", text: "go" },
+    ],
+    [],
+    true,
+  );
+  expect(finished[0]!.status).toEqual({ code: 1 });
+});
+
+test("reused toolCallId across steps creates distinct TOOL spans with accurate durations and counts", () => {
+  const reusedEvents: AgentEvent[] = [
+    { id: "s", at: 1000, promptId: "p-reuse", kind: "prompt", status: "running", text: "work" },
+    {
+      id: "m1-start",
+      at: 1100,
+      promptId: "p-reuse",
+      kind: "message",
+      partial: false,
+      text: "",
+      tools: [{ id: "call_0", name: "read_file", server: "fs", input: { path: "a.ts" } }],
+    },
+    {
+      id: "m1-prog",
+      at: 1150,
+      promptId: "p-reuse",
+      kind: "message",
+      partial: false,
+      text: "",
+      tools: [{ id: "call_0", name: "read_file" }],
+    },
+    {
+      id: "m1-done",
+      at: 1250,
+      promptId: "p-reuse",
+      kind: "message",
+      responseKind: "tool_result",
+      partial: false,
+      text: "",
+      tools: [{ id: "call_0", name: "tool_result", result: { isError: false, output: "contents-a" } }],
+    },
+    {
+      id: "m1-late-update",
+      at: 1250,
+      promptId: "p-reuse",
+      kind: "message",
+      responseKind: "tool_result",
+      partial: false,
+      text: "",
+      tools: [{ id: "call_0", name: "tool_result" }],
+    },
+    {
+      id: "m2-start",
+      at: 5000,
+      promptId: "p-reuse",
+      kind: "message",
+      partial: false,
+      text: "",
+      tools: [{ id: "call_0", name: "bash", input: { cmd: "bun test" } }],
+    },
+    {
+      id: "m2-fail",
+      at: 5300,
+      promptId: "p-reuse",
+      kind: "message",
+      responseKind: "tool_result",
+      partial: false,
+      text: "",
+      tools: [{ id: "call_0", name: "tool_result", result: { isError: true, output: "test failed" } }],
+    },
+    {
+      id: "m3-shot",
+      at: 8000,
+      promptId: "p-reuse",
+      kind: "message",
+      partial: false,
+      text: "",
+      tools: [{ id: "call_0", name: "edit_file", input: { path: "b.ts" }, result: { isError: false, output: "ok" } }],
+    },
+    { id: "e", at: 9000, promptId: "p-reuse", kind: "prompt", status: "finished", text: "work" },
+  ];
+
+  const spans = langfuseSpans("sb-reuse", reusedEvents, [], true, {}, { harness: "opencode" });
+  const root = spans.find((s) => attr(s, "langfuse.observation.type") === "agent")!;
+  const toolSpans = spans.filter((s) => attr(s, "langfuse.observation.type") === "tool");
+  expect(toolSpans).toHaveLength(3);
+  expect(new Set(toolSpans.map((s) => s.spanId)).size).toBe(3);
+  const metaSpans = langfuseSpans("sb-reuse", reusedEvents, [], false, {}, { harness: "opencode" });
+  expect(metaSpans.map((s) => s.spanId)).toEqual(spans.map((s) => s.spanId));
+
+  expect(
+    toolSpans.map((t) => ({
+      name: t.name,
+      start: t.startTimeUnixNano,
+      end: t.endTimeUnixNano,
+      duration: attr(t, "langfuse.observation.metadata.duration_ms"),
+      server: attr(t, "langfuse.observation.metadata.mcp_server"),
+      input: attr(t, "langfuse.observation.input"),
+      output: attr(t, "langfuse.observation.output"),
+      status: t.status,
+    })),
+  ).toEqual([
+    {
+      name: "read_file",
+      start: "1100000000",
+      end: "1250000000",
+      duration: "150",
+      server: "fs",
+      input: '{"path":"a.ts"}',
+      output: "contents-a",
+      status: { code: 1 },
+    },
+    {
+      name: "bash",
+      start: "5000000000",
+      end: "5300000000",
+      duration: "300",
+      server: undefined,
+      input: '{"cmd":"bun test"}',
+      output: "test failed",
+      status: { code: 2, message: "test failed" },
+    },
+    {
+      name: "edit_file",
+      start: "8000000000",
+      end: "8000000000",
+      duration: "0",
+      server: undefined,
+      input: '{"path":"b.ts"}',
+      output: "ok",
+      status: { code: 1 },
+    },
+  ]);
+
+  expect([
+    attr(root, "langfuse.trace.metadata.tool_count"),
+    attr(root, "langfuse.trace.metadata.tool_error_count"),
+    attr(root, "langfuse.trace.metadata.turn_duration_ms"),
+  ]).toEqual(["3", "1", "8000"]);
+  const scores = langfuseTurnScores("sb-reuse", reusedEvents);
+  expect(scores.find((s) => s.name === "tool_error_rate")?.value).toBe(0.3333);
+
+  const singleOnly = langfuseSpans(
+    "sb-reuse",
+    [reusedEvents[0]!, reusedEvents[1]!, reusedEvents[3]!, reusedEvents.at(-1)!],
+    [],
+    false,
+  );
+  expect(toolSpans[0]!.spanId).toBe(singleOnly.find((s) => attr(s, "langfuse.observation.type") === "tool")!.spanId);
+
+  const statusTerminated = langfuseSpans(
+    "sb-reuse",
+    [
+      { id: "s", at: 1000, promptId: "p-st", kind: "prompt", status: "running", text: "go" },
+      {
+        id: "st1",
+        at: 1100,
+        promptId: "p-st",
+        kind: "message",
+        partial: false,
+        text: "",
+        tools: [
+          { id: "call_0", name: "first", status: "completed" } as unknown as Extract<
+            AgentEvent,
+            { kind: "message" }
+          >["tools"][number],
+        ],
+      },
+      {
+        id: "st2",
+        at: 2000,
+        promptId: "p-st",
+        kind: "message",
+        partial: false,
+        text: "",
+        tools: [{ id: "call_0", name: "second" }],
+      },
+      { id: "e", at: 2100, promptId: "p-st", kind: "prompt", status: "finished", text: "go" },
+    ],
+    [],
+    true,
+  ).filter((s) => attr(s, "langfuse.observation.type") === "tool");
+  expect(statusTerminated.map((s) => s.name)).toEqual(["first", "second"]);
 });
