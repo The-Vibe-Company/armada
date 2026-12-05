@@ -187,3 +187,124 @@ test("borrowed credit admission, metering, exhaustion, proportional split, safet
   await fail(rtLock(), "not_found");
   expect(await canResume()).toBe(false);
 });
+
+test("token-weight fallback normalizes Claude cached and cacheWrite tokens equally with Codex inclusive input", async () => {
+  const db = getDb();
+  const [orgId, alice, bob, goldenId] = [uid(), uid(), uid(), uid()];
+  const enc = await encryptSecret(SECRET, ENCRYPTION_KEY);
+  const q = <T>(s: string, p?: unknown[]) => db.query<T>(s, p).then((r) => r.rows);
+  await q(
+    "insert into auth.users(id,email,email_confirmed_at) values($1,'a@example.invalid',now()),($2,'b@example.invalid',now())",
+    [alice, bob],
+  );
+  await q("insert into public.orgs(id,name) values($1,'TokenWeightOrg')", [orgId]);
+  await q("insert into public.members(org_id,user_id,role) values($1,$2,'admin'),($1,$3,'member')", [
+    orgId,
+    alice,
+    bob,
+  ]);
+  const cred = (
+    await q<{ id: string; version: number }>(
+      "insert into public.credentials(scope,owner_id,kind,name,value_enc,share_quota_with_org) values('user',$1,'claude_oauth','Shared',$2,true) returning id,version",
+      [alice, enc],
+    )
+  )[0]!;
+  await q(
+    "insert into public.goldens(id,org_id,owner_id,name,visibility,config) values($1,$2,$3,'g','org','{}'::jsonb)",
+    [goldenId, orgId, alice],
+  );
+  const sql = txSql(db);
+  let nowMs = Date.now();
+  const tick = () => (nowMs += 60_000);
+  const borrows = createAccountBorrows({ sql, store: createSqlVaultStore(sql), now: () => new Date(nowMs) });
+  const snap = (pct: number, at = nowMs) =>
+    recordAccountQuotaSnapshot(sql, {
+      ...cred,
+      source: "claude_rate_limit",
+      observedAt: new Date(at).toISOString(),
+      eventAt: at,
+      payload: {
+        windows: [
+          {
+            id: "seven_day",
+            label: "7d",
+            kind: "seven_day",
+            usedPercent: pct,
+            resetsAt: new Date(at + 86_400_000).toISOString(),
+          },
+        ],
+      },
+    });
+  const addSb = (ownerId: string, harness: "claude" | "codex", turnRow: Record<string, unknown>) =>
+    q(
+      "insert into public.sandboxes(id,org_id,owner_id,golden_id,provider,boat_id,harness,status,credential_id,credential_version,boat_runtime,usage_turns) values($1,$2,$3,$4,'boat',$5,$6,'ready',$7,$8,true,$9::jsonb)",
+      [
+        uid(),
+        orgId,
+        ownerId,
+        goldenId,
+        `sb-${uid().slice(0, 8)}`,
+        harness,
+        cred.id,
+        cred.version,
+        JSON.stringify({ turnCount: 1, turns: [turnRow] }),
+      ],
+    );
+  const usedPct = async (id: string) =>
+    Number(
+      (
+        await q<{ used_percent: string }>("select used_percent::text from public.account_credit_requests where id=$1", [
+          id,
+        ])
+      )[0]!.used_percent,
+    );
+
+  await addSb(bob, "claude", {
+    promptId: "b1",
+    model: "claude-opus-5-5",
+    inputTokens: 14,
+    cachedTokens: 500_000,
+    outputTokens: 0,
+  });
+  await addSb(alice, "codex", {
+    promptId: "a1",
+    model: "gpt-6.2-sol",
+    inputTokens: 500_014,
+    cachedTokens: 500_000,
+    outputTokens: 0,
+  });
+  await snap(10, tick());
+  const { id: reqId } = (
+    await borrows.createCreditRequest(
+      { userId: bob },
+      { orgId, accountId: cred.id, requestedPercent: 40, windowId: "seven_day" },
+    )
+  ).request;
+  await borrows.decideCreditRequest({ userId: alice }, { requestId: reqId, decision: "approve", grantedPercent: 40 });
+  await snap(30, tick());
+  expect(await usedPct(reqId)).toBe(10);
+
+  const setTurn = (ownerId: string, turnRow: Record<string, unknown>) =>
+    q("update public.sandboxes set usage_turns=$2::jsonb where owner_id=$1", [
+      ownerId,
+      JSON.stringify({ turnCount: 1, turns: [turnRow] }),
+    ]);
+  await setTurn(bob, {
+    promptId: "b2",
+    model: "claude-opus-5-5",
+    inputTokens: 14,
+    cachedTokens: 400_000,
+    cacheWriteTokens: 100_000,
+    outputTokens: 0,
+  });
+  await setTurn(alice, {
+    promptId: "a2",
+    model: "gpt-6.2-sol",
+    inputTokens: 500_014,
+    cachedTokens: 400_000,
+    cacheWriteTokens: 100_000,
+    outputTokens: 0,
+  });
+  await snap(50, tick());
+  expect(await usedPct(reqId)).toBe(20);
+});

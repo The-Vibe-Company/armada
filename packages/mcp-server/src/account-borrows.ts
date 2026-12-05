@@ -1,3 +1,4 @@
+import type { Harness } from "@armada/core";
 import {
   attributeQuotaDelta,
   borrowRemainingPercent,
@@ -69,7 +70,7 @@ const toMs = (v: string | Date | null | undefined) =>
 
 const ALLOW_SQL = `select window_id as "windowId",granted_percent::float8 as "grantedPercent",baseline_used_percent::float8 as "baselineUsedPercent" from public.account_credit_requests where account_id=$1 and account_version=$2 and org_id=$3 and borrower_id=$4 and status='approved' and revoked_at is null and expires_at>$5::timestamptz and granted_percent is not null and used_percent<granted_percent for share`;
 const METER_GRANTS_SQL = `select id,borrower_id as "borrowerId",window_id as "windowId",granted_percent::float8 as "grantedPercent",baseline_used_percent::float8 as "baselineUsedPercent",used_percent::float8 as "usedPercent",last_observed_used_percent::float8 as "lastObservedUsedPercent",coalesce(last_attributed_at,decided_at,created_at) as since from public.account_credit_requests where account_id=$1 and account_version=$2 and status='approved' and revoked_at is null and expires_at>$3::timestamptz and granted_percent is not null order by id for update`;
-const METER_SB_SQL = `select owner_id as "ownerId",created_at as "createdAt",stopped_at as "stoppedAt",deleted_at as "deletedAt",last_observed_at as "lastObservedAt",usage_turns as "usageTurns" from public.sandboxes where credential_id=$1 and credential_version=$2 and ((deleted_at is null and stopped_at is null) or stopped_at>=$3::timestamptz or deleted_at>=$3::timestamptz or last_observed_at>=$3::timestamptz or created_at>=$3::timestamptz)`;
+const METER_SB_SQL = `select owner_id as "ownerId",harness::text as harness,created_at as "createdAt",stopped_at as "stoppedAt",deleted_at as "deletedAt",last_observed_at as "lastObservedAt",usage_turns as "usageTurns" from public.sandboxes where credential_id=$1 and credential_version=$2 and ((deleted_at is null and stopped_at is null) or stopped_at>=$3::timestamptz or deleted_at>=$3::timestamptz or last_observed_at>=$3::timestamptz or created_at>=$3::timestamptz)`;
 const METER_UPD_SQL = `update public.account_credit_requests set used_percent=$2,baseline_used_percent=coalesce(baseline_used_percent,$3),last_observed_used_percent=$3,last_attributed_at=$4::timestamptz,status=case when $5::boolean then 'exhausted' else status end,updated_at=$4::timestamptz where id=$1 and status='approved'`;
 
 export function activeBorrowGrantSql(credAlias: string, userParam: string, orgParam: string, nowExpr = "now()") {
@@ -82,6 +83,7 @@ type GrantRow = Pick<
 > & { grantedPercent: number; since: string | Date };
 type SbRow = Record<"createdAt" | "stoppedAt" | "deletedAt" | "lastObservedAt", string | Date | null> & {
   ownerId: string;
+  harness: Harness;
   usageTurns: unknown;
 };
 
@@ -125,7 +127,10 @@ function ownerWeights(sandboxes: readonly SbRow[], sinceMs: number) {
       const pricing = isRecord(raw.pricing) ? raw.pricing : null;
       if (typeof pricing?.capturedAt === "string" && Date.parse(pricing.capturedAt) < sinceMs) continue;
       cur.usd += posNum(pricing?.usd) ?? 0;
-      cur.tokens += (posNum(raw.inputTokens) ?? 0) + (posNum(raw.outputTokens) ?? 0);
+      const inputTokens =
+        (posNum(raw.inputTokens) ?? 0) +
+        (sb.harness === "codex" ? 0 : (posNum(raw.cachedTokens) ?? 0) + (posNum(raw.cacheWriteTokens) ?? 0));
+      cur.tokens += inputTokens + (posNum(raw.outputTokens) ?? 0);
     }
     byOwner.set(sb.ownerId, cur);
   }

@@ -109,7 +109,11 @@ export function createModalLaunchAdmission(
       new Map(
         [...candidates].map(([id, candidate]) => [
           id,
-          { ...candidate.choice, ...requireLaunchAccountBinding(candidate.credentials.binding) },
+          {
+            ...candidate.choice,
+            ...requireLaunchAccountBinding(candidate.credentials.binding),
+            ...(candidate.credentials.usagePricing ? { usagePricing: candidate.credentials.usagePricing } : {}),
+          },
         ]),
       );
     if (plan.golden.id !== golden.id) throw new VaultError("conflict", "Modal launch golden changed.");
@@ -125,6 +129,7 @@ export function createModalLaunchAdmission(
     return admit({
       ...management,
       ...(pool && prepared ? { accountPool: { pool, prepared } } : {}),
+      ...(plan.credentials.usagePricing ? { usagePricing: plan.credentials.usagePricing } : {}),
       ...(request.force ? { force: true } : {}),
       orgId: actor.orgId,
       ownerId: actor.userId,

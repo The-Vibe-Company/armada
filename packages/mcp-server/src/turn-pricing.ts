@@ -219,7 +219,14 @@ export function stampTurnPricing(
   });
 }
 
-/** Select only exact actual-model snapshots from the session's pre-work, immutable admission book. */
+function anthropicCatalogCandidates(model: string) {
+  const normalized = model.trim().toLowerCase();
+  const withoutWindow = normalized.replace(/\[1m\]$/, "");
+  const withoutDate = withoutWindow.replace(/-\d{8}$/, "");
+  return [...new Set([model, normalized, withoutWindow, withoutDate])];
+}
+
+/** Select actual-model snapshots from the session's pre-work, immutable admission book. */
 export function admittedTurnContexts(
   book: unknown,
   rows: readonly TurnTokenUsage[],
@@ -238,7 +245,17 @@ export function admittedTurnContexts(
     return [];
   const selected = new Map<string, TurnPriceContext>();
   for (const row of rows) {
-    const price = row.model !== null && Object.hasOwn(prices, row.model) ? prices[row.model] : null;
+    let price: unknown = row.model !== null && Object.hasOwn(prices, row.model) ? prices[row.model] : null;
+    if (price === null && row.model !== null && harness === "claude" && !v.customEndpoint) {
+      for (const alias of anthropicCatalogCandidates(row.model)) {
+        if (!Object.hasOwn(prices, alias)) continue;
+        const fallback = object(prices[alias]);
+        if (fallback?.source === "models.dev") {
+          price = { ...fallback, model: row.model };
+          break;
+        }
+      }
+    }
     const candidate = object(price);
     // Custom endpoints never inherit public rates. A catalog quote must match the admitted revision.
     if (
