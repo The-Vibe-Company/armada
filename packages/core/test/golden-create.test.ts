@@ -20,6 +20,7 @@ import {
   type Provider,
   ProviderError,
   type SandboxInfo,
+  SNAPSHOT_BASELINE_VERSION,
   type Sql,
 } from "../src/server.ts";
 import { migratedDatabase } from "./support/database.ts";
@@ -226,7 +227,10 @@ describe("createGoldenCreateService, wired to a real database", () => {
         providerId === "modal" ? ["skillpack_download_unavailable"] : [],
       );
       const [listed] = await createSqlGoldenStore(db).list(actor.orgId);
-      expect(goldenResponse(listed!)).toMatchObject({ baselineVersion: 1, baselineOutdated: false });
+      expect(goldenResponse(listed!)).toMatchObject({
+        baselineVersion: SNAPSHOT_BASELINE_VERSION,
+        baselineOutdated: false,
+      });
       await createSqlGoldenStore(db).setSnapshot(listed!.id, listed!.providerSnapshotId!);
       const [resaved] = await createSqlGoldenStore(db).list(actor.orgId);
       expect(goldenResponse(resaved!)).toMatchObject({ baselineVersion: null, baselineOutdated: true });
@@ -496,7 +500,7 @@ test("rebuild retains last-good artifacts/config through verification, scan, sna
         const installFailed = failure === "install" && command.includes("apt-get update");
         const verifyFailed =
           (failure === "initial-baseline" || (failure === "baseline" && checkoutRan)) &&
-          command.includes("ARMADA_BASELINE_1_FAILED");
+          command.includes(`ARMADA_BASELINE_${SNAPSHOT_BASELINE_VERSION}_FAILED`);
         return {
           detached: false,
           exitCode: installFailed || verifyFailed || (failure === "scan" && command.includes("ARMADA_SCAN")) ? 97 : 0,
@@ -504,7 +508,7 @@ test("rebuild retains last-good artifacts/config through verification, scan, sna
           stderr: installFailed
             ? "private provider output\nARMADA_BASELINE_INSTALL_FAILED apt-get update\n"
             : verifyFailed
-              ? "ARMADA_BASELINE_1_FAILED jq"
+              ? `ARMADA_BASELINE_${SNAPSHOT_BASELINE_VERSION}_FAILED jq`
               : "",
           timedOut: false,
           truncated: false,
@@ -546,8 +550,8 @@ test("rebuild retains last-good artifacts/config through verification, scan, sna
     const binding = (await db.query("select golden_id,backend_id,org_id,owner_id from golden_backend_slots")).rows;
     const failureMessages: Record<string, string> = {
       install: "Snapshot baseline installation failed: apt-get update exited 97.",
-      "initial-baseline": "Snapshot baseline 1 requires a working jq",
-      baseline: "Snapshot baseline 1 requires a working jq",
+      "initial-baseline": `Snapshot baseline ${SNAPSHOT_BASELINE_VERSION} requires a working jq`,
+      baseline: `Snapshot baseline ${SNAPSHOT_BASELINE_VERSION} requires a working jq`,
     };
     for (const stage of ["install", "initial-baseline", "scan", "baseline", "snapshot", "request", "persist"]) {
       failure = stage;

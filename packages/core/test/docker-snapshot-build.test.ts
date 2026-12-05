@@ -5,6 +5,7 @@ import { join } from "node:path";
 import type { DockerHostJob } from "../src/docker-host-job.ts";
 import { createDockerMachineExecutor } from "../src/docker-machine.ts";
 import { encodeDockerSnapshotTokens, parseDockerSnapshotTokens } from "../src/docker-snapshot-build.ts";
+import { SNAPSHOT_BASELINE_VERSION } from "../src/snapshot-baseline.ts";
 
 test("snapshot builds mount credentials privately, publish automatic ownership labels and recover without rebuilding", async () => {
   const installationId = "11111111-1111-1111-1111-111111111111",
@@ -86,7 +87,7 @@ test("snapshot builds mount credentials privately, publish automatic ownership l
           expect(verification).toStartWith("RUN ");
           const result = Bun.spawnSync(["/bin/sh", "-c", verification.slice(4)], { env: { PATH: "" } });
           expect(result.exitCode).toBe(1);
-          expect(result.stderr.toString().trim()).toBe("ARMADA_BASELINE_1_FAILED python3");
+          expect(result.stderr.toString().trim()).toBe(`ARMADA_BASELINE_${SNAPSHOT_BASELINE_VERSION}_FAILED python3`);
           // A snapshot materializes only the selected head; the unchanged scan still checks every fetched object.
           expect(await readFile(join(directory, "public/checkout.sh"), "utf8")).toContain(
             "git clone --depth=1 --branch 'main' --single-branch https://github.com/example/project.git /home/user/project",
@@ -128,7 +129,7 @@ test("snapshot builds mount credentials privately, publish automatic ownership l
   });
   const built = await executor.buildSnapshot(job);
   if (proofFailure) throw proofFailure;
-  expect(built).toEqual({ imageId: `sha256:${"b".repeat(64)}`, baselineVersion: 1 });
+  expect(built).toEqual({ imageId: `sha256:${"b".repeat(64)}`, baselineVersion: SNAPSHOT_BASELINE_VERSION });
   await expect(lstat(directory)).rejects.toMatchObject({ code: "ENOENT" });
   expect(await executor.buildSnapshot(job, true)).toEqual(built);
   expect(builds).toBe(1);
@@ -160,8 +161,10 @@ test("snapshot builds mount credentials privately, publish automatic ownership l
   await expect(executor.buildSnapshot(job, true)).rejects.toThrow("Docker snapshot build failed or outcome unknown.");
   expect(builds).toBe(1);
   images.clear();
-  failureOutput = "#22 0.05 ARMADA_BASELINE_1_FAILED jq\nproject output";
-  await expect(executor.buildSnapshot(job)).rejects.toThrow("Snapshot baseline 1 requires a working jq");
+  failureOutput = `#22 0.05 ARMADA_BASELINE_${SNAPSHOT_BASELINE_VERSION}_FAILED jq\nproject output`;
+  await expect(executor.buildSnapshot(job)).rejects.toThrow(
+    `Snapshot baseline ${SNAPSHOT_BASELINE_VERSION} requires a working jq`,
+  );
   failureOutput = "#21 0.02 ARMADA_GIT_FAILURE 1 branch_missing\nraw checkout output";
   await expect(executor.buildSnapshot(job)).rejects.toMatchObject({
     message: "Snapshot checkout ref was not found.",
@@ -227,7 +230,10 @@ test("multi-org snapshot builds isolate per-installation BuildKit secrets withou
       },
     },
   });
-  expect(await exec.buildSnapshot(job)).toEqual({ imageId: `sha256:${"c".repeat(64)}`, baselineVersion: 1 });
+  expect(await exec.buildSnapshot(job)).toEqual({
+    imageId: `sha256:${"c".repeat(64)}`,
+    baselineVersion: SNAPSHOT_BASELINE_VERSION,
+  });
   const dir = await mkdtemp(join(tmpdir(), "armada-sec-"));
   try {
     const file = join(dir, "github");

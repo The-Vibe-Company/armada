@@ -20,6 +20,9 @@ test("the Modal golden image pins its toolchain and control Bun", async () => {
   await modalImage(MODAL_IMAGE_LOCK)(client);
   expect(commands[0]).toContain("python3-venv");
   expect(commands[0]).toContain("git-2.52.0.tar.xz");
+  expect(commands[0]).toContain("pnpm@12.26.0");
+  expect(commands[0]).toContain("uv/releases/download/0.13.13/");
   expect(commands[0]).toMatch(/apt-get install[^;]* 'libssl-dev'(?: |;)/);
   expect(commands[0]).toContain("/opt/armada/runtime-bun/bun");
+  expect(Buffer.byteLength(commands[0]!)).toBeLessThan(48 * 1024);
 });

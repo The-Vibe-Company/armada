@@ -2,10 +2,12 @@ import { MANAGED_BUN, MANAGED_BUN_PROVISION, outputCollectorFailureDetail } from
 import type { ExecResult } from "./provider.ts";
 import { shellQuote } from "./shell-quote.ts";
 
-export const SNAPSHOT_BASELINE_VERSION = 1;
+export const SNAPSHOT_BASELINE_VERSION = 2;
 
 const NODE = "22.22.2";
 const NPM = "10.9.7";
+const PNPM = "12.26.0";
+const UV = "0.13.13";
 const GIT = "2.52.0";
 export const SNAPSHOT_BASELINE_BUN = "1.4.2";
 
@@ -55,11 +57,29 @@ function installSteps(apt: string, reportStep = false) {
     ["sha256sum -c (Node archive)", `printf '%s  node.tar.xz\\n' "$node_sha" | sha256sum -c -`],
     ["tar (Node archive)", "tar -xJf node.tar.xz --strip-components=1 -C /usr/local"],
     ["npm install (Bun)", `npm install -g --force --no-audit --no-fund bun@${SNAPSHOT_BASELINE_BUN}`],
+    [
+      "npm install (pnpm)",
+      `{ rm -rf /usr/local/lib/node_modules/pnpm /usr/local/bin/pnpm /usr/local/bin/pn /usr/local/bin/pnpx /usr/local/bin/pnx && npm install -g --no-audit --no-fund pnpm@${PNPM}; }`,
+    ],
     ["npm cache clean", "npm cache clean --force"],
     ["install (Bun directory)", provisionManagedBun],
     [
       "install (Bun executable)",
       `/usr/bin/install -o root -g root -m 555 -T /usr/local/lib/node_modules/bun/bin/bun.exe ${MANAGED_BUN}`,
+    ],
+    [
+      "select uv archive for uname -m",
+      `case "$(uname -m)" in x86_64) uv_target=x86_64-unknown-linux-gnu; uv_sha=f5721ccf97321af0b405ca7d615a830a332848e3dfb293bcd93e95c829ab37a9 ;; aarch64|arm64) uv_target=aarch64-unknown-linux-gnu; uv_sha=0fde2c32458c8679c6abfd391a99a3c313527d777859ac2331aa9882bff0aa9e ;; *) echo "Snapshot baseline: unsupported uv architecture" >&2; ${reportStep ? "false" : "exit 1"} ;; esac`,
+    ],
+    [
+      "curl (uv archive)",
+      `curl -fsSL --retry 3 -o uv.tar.gz "https://github.com/astral-sh/uv/releases/download/${UV}/uv-$uv_target.tar.gz"`,
+    ],
+    ["sha256sum -c (uv archive)", `printf '%s  uv.tar.gz\\n' "$uv_sha" | sha256sum -c -`],
+    ["tar (uv archive)", "tar -xzf uv.tar.gz"],
+    [
+      "install (uv executables)",
+      `{ /usr/bin/install -o root -g root -m 755 -T "uv-$uv_target/uv" /usr/local/bin/uv && /usr/bin/install -o root -g root -m 755 -T "uv-$uv_target/uvx" /usr/local/bin/uvx; }`,
     ],
     [
       "curl (Git archive)",
@@ -124,8 +144,10 @@ const checks = {
   python3: `python3 -c 'import sys; assert sys.version_info >= (3, 11)' && /usr/bin/python3 -c 'import sys; assert sys.version_info >= (3, 11)'`,
   "python3-venv": "python3 -c 'import venv, ensurepip'",
   "python3-pip": "python3 -m pip --version",
+  uv: `case "$(/usr/local/bin/uv --version)" in 'uv ${UV}'|'uv ${UV} '*) ;; *) false ;; esac && case "$(uv --version)" in 'uv ${UV}'|'uv ${UV} '*) ;; *) false ;; esac && case "$(/usr/local/bin/uvx --version)" in 'uvx ${UV}'|'uvx ${UV} '*) ;; *) false ;; esac && case "$(uvx --version)" in 'uvx ${UV}'|'uvx ${UV} '*) ;; *) false ;; esac`,
   node: `[ "$(node --version)" = 'v${NODE}' ]`,
   npm: `[ "$(npm --version)" = '${NPM}' ]`,
+  pnpm: `(cd / && [ "$(/usr/local/bin/pnpm --version)" = '${PNPM}' ] && [ "$(pnpm --version)" = '${PNPM}' ])`,
   // The golden recipe can select a different project Bun on PATH.
   bun: `bun --version && [ "$(${MANAGED_BUN} --version)" = '${SNAPSHOT_BASELINE_BUN}' ]`,
   git: `[ "$(/usr/bin/git --version)" = 'git version ${GIT}' ] && [ "$(git --version)" = 'git version ${GIT}' ]`,
