@@ -88,9 +88,10 @@ agent can still misuse whatever Armada operations it is allowed to request.
 - **Expiry/lifecycle:** re-mint on demand using a helper/broker (merely copying a
   one-hour token repeats option 1). No shared rotating user refresh token. Revoke
   issued tokens on retirement and reauthorize/re-mint after resume/checkpoint.
-- **Effort/portability:** medium. `github-installation.ts` already mints/revokes for
-  goldens, but currently sends `repository_ids` **without a `permissions` reduction**;
-  extend it before treating it as least-privilege sandbox issuance. Reuse
+- **Effort/portability:** medium. `github-installation.ts` already mints/revokes
+  installation tokens for golden builds with `repository_ids` and
+  `permissions: { contents: "read" }`; extend it to request explicit minimal
+  permissions before using it for write-capable sandbox issuance. Reuse
   `golden-github.ts`'s owner authorization principle: installation access must not
   elevate a person. Handle multiple installations separately. Same broker/sidecar
   model works for Docker/Kubernetes, without shipping the signing key.

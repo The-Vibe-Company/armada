@@ -46,7 +46,10 @@ GitHub: Settings (of the account or org that owns the app), Developer settings, 
 | Webhook, Active | **off** (Armada receives no webhooks) |
 | Repository permission: Contents | Read and write |
 | Repository permission: Pull requests | Read and write |
+| Repository permission: Checks | Read-only (needed for `gh pr checks` and check-run inspection) |
+| Repository permission: Commit statuses | Read-only (needed for commit statuses in `gh pr checks`) |
 | Repository permission: Metadata | Read-only (always on) |
+| Repository permission: Actions | optional; Read-only (needed for `gh run list` / `gh run view`) |
 | Repository permission: Workflows | optional; Read and write if agents change `.github/workflows` |
 | Repository permission: Issues | optional; Read and write if agents use `gh issue` |
 | Where can this app be installed | **Any account** (required to install the App across multiple GitHub organizations or personal accounts; **Only on this account** restricts installation to the single owning account) |
@@ -56,6 +59,8 @@ Then, on the app's page:
 1. Copy the **Client ID** (`Iv1...` or `Iv23...`).
 2. **Generate a new client secret** and copy it once.
 3. Install the app (Install App) on every account or org whose repositories sandboxes push to, selecting those repositories.
+
+When updating permissions on an existing GitHub App, organization or account admins must accept the pending permission update on each installation before tokens for that installation receive the new permissions (otherwise commands such as `gh pr checks` or `gh run view` continue to fail with `Resource not accessible by integration`).
 
 User OAuth needs the client ID and secret. To let snapshot builds mint
 repository-limited installation tokens, also configure the App ID and a private
