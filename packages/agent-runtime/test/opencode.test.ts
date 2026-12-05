@@ -504,6 +504,53 @@ test.each([
     ],
   },
   {
+    name: "only unfinalized or errored messages with partial non-zero tokens",
+    messages: [
+      {
+        info: {
+          id: "partial-unfinalized",
+          sessionID: "session-1",
+          role: "assistant",
+          providerID: "armada",
+          modelID: "morph-dsv41flash",
+          time: { created: 1 },
+          tokens: { input: 50, output: 10, reasoning: 2, cache: { read: 100, write: 0 } },
+        },
+        parts: [],
+      },
+      {
+        info: {
+          id: "partial-errored",
+          sessionID: "session-1",
+          role: "assistant",
+          providerID: "armada",
+          modelID: "morph-dsv41flash",
+          time: { created: 2, completed: 3 },
+          error: { name: "APIError", data: { statusCode: 500 } },
+          tokens: { input: 40, output: 5, reasoning: 0, cache: { read: 0, write: 0 } },
+        },
+        parts: [],
+      },
+    ],
+  },
+  {
+    name: "completed message without finish and zero tokens only",
+    messages: [
+      {
+        info: {
+          id: "empty-no-finish",
+          sessionID: "session-1",
+          role: "assistant",
+          providerID: "armada",
+          modelID: "morph-dsv41flash",
+          time: { created: 1, completed: 2 },
+          tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+        },
+        parts: [],
+      },
+    ],
+  },
+  {
     name: "duplicate assistant message id",
     messages: [
       morphAssistant("dup", { input: 10, output: 5, reasoning: 0, cache: { read: 0, write: 0 } }),
@@ -512,6 +559,95 @@ test.each([
   },
 ])("exportedTurnUsage rejects malformed or unfinalized-only token payloads ($name)", ({ messages }) => {
   expect(exportedTurnUsage({ info: { id: "session-1" }, messages }, new Set())).toEqual(missingUsage);
+});
+
+test("exportedTurnUsage retains finalized assistant totals when later unfinalized or errored messages carry partial tokens", () => {
+  const saved = {
+    info: { id: "session-1" },
+    messages: [
+      morphAssistant("baseline-msg", { input: 999, output: 999, reasoning: 0, cache: { read: 0, write: 0 } }),
+      morphAssistant(
+        "step-1",
+        { input: 240, output: 50, reasoning: 15, cache: { read: 6272, write: 10 } },
+        { finish: "tool-calls" },
+      ),
+      morphAssistant("step-2", { input: 100, output: 30, reasoning: 5, cache: { read: 1000, write: 0 } }),
+      {
+        info: {
+          id: "step-3-unfinalized",
+          sessionID: "session-1",
+          role: "assistant",
+          providerID: "armada",
+          modelID: "morph-dsv41flash",
+          time: { created: 3 },
+          tokens: { input: 88, output: 11, reasoning: 4, cache: { read: 300, write: 2 } },
+        },
+        parts: [],
+      },
+      {
+        info: {
+          id: "step-4-errored",
+          sessionID: "session-1",
+          role: "assistant",
+          providerID: "armada",
+          modelID: "morph-dsv41flash",
+          time: { created: 4, completed: 5 },
+          error: { name: "APIError", data: { statusCode: 502 } },
+          tokens: { input: 77, output: 9, reasoning: 1, cache: { read: 200, write: 0 } },
+        },
+        parts: [],
+      },
+      {
+        info: {
+          id: "step-5-finish-error",
+          sessionID: "session-1",
+          role: "assistant",
+          providerID: "armada",
+          modelID: "morph-dsv41flash",
+          time: { created: 6, completed: 7 },
+          finish: "error",
+          tokens: { input: 66, output: 8, reasoning: 0, cache: { read: 100, write: 0 } },
+        },
+        parts: [],
+      },
+    ],
+  };
+  expect(exportedTurnUsage(saved, new Set(["baseline-msg"]))).toEqual({
+    model: "armada/morph-dsv41flash",
+    inputTokens: 340,
+    outputTokens: 100,
+    cachedTokens: 7272,
+    cacheWriteTokens: 10,
+    reasoningTokens: 20,
+  });
+});
+
+test("exportedTurnUsage counts completed assistant messages when finish is omitted and tokens are non-zero", () => {
+  const saved = {
+    info: { id: "session-1" },
+    messages: [
+      {
+        info: {
+          id: "step-no-finish",
+          sessionID: "session-1",
+          role: "assistant",
+          providerID: "armada",
+          modelID: "morph-dsv41flash",
+          time: { created: 1, completed: 2 },
+          tokens: { input: 120, output: 40, reasoning: 10, cache: { read: 500, write: 5 } },
+        },
+        parts: [],
+      },
+    ],
+  };
+  expect(exportedTurnUsage(saved, new Set())).toEqual({
+    model: "armada/morph-dsv41flash",
+    inputTokens: 120,
+    outputTokens: 50,
+    cachedTokens: 500,
+    cacheWriteTokens: 5,
+    reasoningTokens: 10,
+  });
 });
 
 test("exportedToolProofs skips an earlier retried assistant message without tool parts", () => {
@@ -550,6 +686,20 @@ import { readFileSync } from "node:fs";
 const command = process.argv[2];
 if (command === "acp") await import(${acpFixture});
 else if (command === "export") {
+  if (process.env.EXPORT_MODE === "oversized") {
+    process.stdout.write("secret-export-value " + "a".repeat(2048));
+    process.exit(0);
+  }
+  if (process.env.EXPORT_MODE === "bad_json") {
+    const token = process.env.DIAG_RUNTIME_TOKEN ?? "";
+    const boundary = process.env.DIAG_BOUNDARY_SECRET ?? "";
+    process.stdout.write("banner " + "secret-export-value " + token + " " + "x".repeat(210) + boundary + " tail-dump");
+    process.exit(0);
+  }
+  if (process.env.EXPORT_MODE === "bad_shape") {
+    process.stdout.write(JSON.stringify({ info: { id: "wrong-secret-export-value" }, messages: "not-an-array" }));
+    process.exit(0);
+  }
   const tokens = { total: null, input: 240, output: 50, reasoning: 15, cache: { read: 6272, write: 0 } };
   const parts: unknown[] = [
     { id: "prt-text", sessionID: "session-1", messageID: "step-1", type: "text", text: "secret-export-value" },
@@ -563,6 +713,9 @@ else if (command === "export") {
     messages: [
       { info: { id: "retry-1", sessionID: "session-1", role: "assistant", providerID: "armada", modelID: "morph-dsv41flash", time: { created: 1 }, error: { name: "APIError", data: { statusCode: 429 } }, tokens: { total: null, input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } } }, parts: [] },
       { info: { id: "step-1", sessionID: "session-1", role: "assistant", providerID: "armada", modelID: "morph-dsv41flash", time: { created: 2, completed: 3 }, finish: "stop", tokens }, parts },
+      ...(process.env.INCLUDE_PARTIAL_TAIL === "1"
+        ? [{ info: { id: "partial-tail", sessionID: "session-1", role: "assistant", providerID: "armada", modelID: "morph-dsv41flash", time: { created: 4 }, tokens: { total: null, input: 33, output: 7, reasoning: 0, cache: { read: 10, write: 0 } } }, parts: [] }]
+        : []),
     ],
   }));
 } else if (command === "import") {
@@ -701,6 +854,160 @@ test("OpenCode preserves exported usage, emits bounded redacted stderr on import
       await expect(readFile(join(task.driverRoot, "sessions/session-1.json"), "utf8")).rejects.toThrow();
     } finally {
       await task.driver.close();
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("OpenCode emits bounded redacted harness_diagnostic on every invalid_harness_protocol branch without leaking secrets", async () => {
+  const root = await mkdtemp(join(tmpdir(), "opencode-protocol-diag-"));
+  const executable = await writeStrictOpenCodeExecutable(root);
+  const runtimeToken = ["sk", "diag", "1234567890abcdef"].join("-");
+  const boundarySecret = "boundary-secret-value-9876543210";
+  const secrets = ["secret-export-value", boundarySecret];
+  const createCase = (name: string, extraEnv: Record<string, string>, maxStdoutBytes?: number) => {
+    const driverRoot = join(root, name);
+    const events: import("../src/protocol.ts").DriverEvent[] = [];
+    const driver = new OpenCodeDriver({
+      createRetryObserver,
+      executable,
+      root: driverRoot,
+      cwd: root,
+      env: { PATH: process.env.PATH ?? "/usr/bin:/bin", ...extraEnv },
+      redact: createRedactor(secrets),
+      ...(maxStdoutBytes === undefined ? {} : { maxStdoutBytes }),
+    });
+    const context = {
+      request: { sandboxId: "s", harness: "opencode" as const, text: "hello" },
+      signal: new AbortController().signal,
+      emit: (event: import("../src/protocol.ts").DriverEvent) => events.push(event),
+      session: () => {},
+    };
+    const diagnostics = () =>
+      events.filter(
+        (e): e is { kind: "other"; type: string; data: Record<string, unknown> } =>
+          e.kind === "other" && e.type === "harness_diagnostic" && !!e.data && typeof e.data === "object",
+      );
+    return { driver, driverRoot, events, context, diagnostics };
+  };
+  try {
+    const stdoutLimit = createCase("stdout-limit", { EXPORT_MODE: "oversized" }, 1024);
+    try {
+      await expect(stdoutLimit.driver.start(stdoutLimit.context).done).rejects.toThrow("invalid_harness_protocol");
+      const [diag] = stdoutLimit.diagnostics();
+      expect(diag?.data).toMatchObject({
+        harness: "opencode",
+        command: "export",
+        stage: "stdout_limit",
+        limitBytes: 1024,
+      });
+      expect(Number(diag?.data.stdoutBytes)).toBeGreaterThan(1024);
+      expect(JSON.stringify(diag)).not.toContain("secret-export-value");
+    } finally {
+      await stdoutLimit.driver.close();
+    }
+
+    const jsonParse = createCase("json-parse", {
+      EXPORT_MODE: "bad_json",
+      DIAG_RUNTIME_TOKEN: runtimeToken,
+      DIAG_BOUNDARY_SECRET: boundarySecret,
+    });
+    try {
+      await expect(jsonParse.driver.start(jsonParse.context).done).rejects.toThrow("invalid_harness_protocol");
+      const [diag] = jsonParse.diagnostics();
+      expect(diag?.data).toMatchObject({
+        harness: "opencode",
+        command: "export",
+        stage: "json_parse",
+      });
+      expect(Number(diag?.data.stdoutBytes)).toBeGreaterThan(256);
+      const preview = String(diag?.data.preview ?? "");
+      expect(Buffer.byteLength(preview, "utf8")).toBeLessThanOrEqual(256);
+      expect(preview).toContain("[REDACTED]");
+      const serialized = JSON.stringify(diag);
+      expect(serialized).not.toContain("secret-export-value");
+      expect(serialized).not.toContain(runtimeToken);
+      expect(serialized).not.toContain("boundary-secret");
+      expect(serialized).not.toContain("tail-dump");
+    } finally {
+      await jsonParse.driver.close();
+    }
+
+    const badShape = createCase("bad-shape", { EXPORT_MODE: "bad_shape" });
+    try {
+      await expect(badShape.driver.start(badShape.context).done).rejects.toThrow("invalid_harness_protocol");
+      const [diag] = badShape.diagnostics();
+      expect(diag?.data).toEqual({
+        harness: "opencode",
+        command: "export",
+        stage: "export_shape",
+        stdoutBytes: expect.any(Number),
+        savedType: "object",
+        hasInfo: true,
+        infoIdMatches: false,
+        infoIdType: "string",
+        hasMessages: false,
+        messageCount: null,
+      });
+      expect(JSON.stringify(diag)).not.toContain("secret-export-value");
+    } finally {
+      await badShape.driver.close();
+    }
+
+    const taskGuard = createCase("task-guard", { INCLUDE_TASK_TOOL: "1", INCLUDE_PARTIAL_TAIL: "1" });
+    try {
+      await expect(taskGuard.driver.start(taskGuard.context).done).rejects.toThrow("invalid_harness_protocol");
+      const [diag] = taskGuard.diagnostics();
+      expect(diag?.data).toEqual({
+        harness: "opencode",
+        command: "export",
+        stage: "task_tool_guard",
+        stdoutBytes: expect.any(Number),
+        messageCount: 3,
+        taskPartCount: 1,
+      });
+      expect(JSON.stringify(diag)).not.toContain("secret-export-value");
+      expect(JSON.stringify(diag)).not.toContain("child-1");
+      expect(taskGuard.events.filter((e) => e.kind === "other" && e.type === "armada/turnUsage")).toEqual([
+        { kind: "other", type: "armada/turnUsage", data: expectedMorphUsage },
+      ]);
+      await expect(readFile(join(taskGuard.driverRoot, "sessions/session-1.json"), "utf8")).rejects.toThrow();
+      await expect(readFile(join(taskGuard.driverRoot, "sessions/session-1.json.pending"), "utf8")).resolves.toBe("");
+      await expect(taskGuard.driver.resumeSession({ ...taskGuard.context, sessionId: "session-1" })).rejects.toThrow(
+        "invalid_harness_protocol",
+      );
+      await expect(taskGuard.driver.start({ ...taskGuard.context, sessionId: "session-1" }).done).rejects.toThrow(
+        "invalid_harness_protocol",
+      );
+      expect(taskGuard.diagnostics().at(-1)?.data).toEqual({
+        harness: "opencode",
+        command: "import",
+        stage: "restore_pending",
+        stdoutBytes: 0,
+      });
+    } finally {
+      await taskGuard.driver.close();
+    }
+
+    const badSession = createCase("bad-session", {});
+    try {
+      await expect(
+        badSession.driver.start({ ...badSession.context, sessionId: "../secret-export-value" }).done,
+      ).rejects.toThrow("invalid_harness_protocol");
+      const [diag] = badSession.diagnostics();
+      expect(diag?.data).toEqual({
+        harness: "opencode",
+        command: "import",
+        stage: "session_id",
+        stdoutBytes: 0,
+        reason: "invalid_format",
+        sessionIdLength: "../secret-export-value".length,
+        preview: "../[REDACTED]",
+      });
+      expect(JSON.stringify(diag)).not.toContain("secret-export-value");
+    } finally {
+      await badSession.driver.close();
     }
   } finally {
     await rm(root, { recursive: true, force: true });
