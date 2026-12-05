@@ -1,7 +1,9 @@
 import { createHash } from "node:crypto";
 import {
   type AgentEvent,
+  describePromptFailure,
   isFinalPromptStatus,
+  isModelOutput,
   type ResourceProject,
   type SandboxPullRequest,
   type TaskOutcome,
@@ -9,6 +11,7 @@ import {
   type TurnTokenUsage,
   VERSION,
 } from "@armada/core";
+import { isKnownLangfuseArmadaModel } from "./langfuse-models.ts";
 import { redactCredentials } from "./log.ts";
 
 export interface LangfuseSandboxContext {
@@ -23,6 +26,12 @@ export interface LangfuseSandboxContext {
   externalRef?: string | null | undefined;
   goldenName?: string | null | undefined;
   templateName?: string | null | undefined;
+  orchestratorId?: string | null | undefined;
+  parentSandboxId?: string | null | undefined;
+  baselineVersion?: number | null | undefined;
+  dockerHostName?: string | null | undefined;
+  machineSize?: string | null | undefined;
+  startupMs?: number | null | undefined;
   resourceProject?: ResourceProject | null | undefined;
   pullRequests?: SandboxPullRequest[] | null | undefined;
   taskOutcome?: TaskOutcome | null | undefined;
@@ -44,7 +53,15 @@ export interface LangfuseSandboxContext {
 export interface LangfuseScorePayload {
   id: string;
   traceId: string;
-  name: "turn_success" | "tool_error_rate" | "ttft_ms" | "pr_linked";
+  name:
+    | "turn_success"
+    | "tool_error_rate"
+    | "ttft_ms"
+    | "pr_linked"
+    | "startup_ms"
+    | "rate_limited"
+    | "steered"
+    | "pr_merged";
   value: number;
   dataType: "BOOLEAN" | "NUMERIC";
 }
@@ -52,8 +69,7 @@ export interface LangfuseScorePayload {
 type PromptEvent = Extract<AgentEvent, { kind: "prompt" }>;
 type Scrubber = (value: unknown) => unknown;
 type PrInfo = { prUrl?: string; prNumber?: number; prRepo?: string; prState?: "open" | "merged" | "closed" };
-type Resolved = PrInfo &
-  Partial<
+type Resolved = PrInfo & { baselineVersion?: number } & Partial<
     Record<
       | "branch"
       | "headSha"
@@ -68,7 +84,11 @@ type Resolved = PrInfo &
       | "ownerEmail"
       | "orgId"
       | "requestedModel"
-      | "reasoningEffort",
+      | "reasoningEffort"
+      | "orchestratorId"
+      | "parentSandboxId"
+      | "dockerHostName"
+      | "machineSize",
       string
     >
   >;
@@ -93,28 +113,97 @@ const DIMS = [
   ["reasoningTokens", "reasoning"],
 ] as const;
 const OUTPUT_INCLUDES_REASONING = new Set(["codex", "opencode", "claude", "antigravity"]);
+const EXTRA_ERROR_CODES = new Set([
+  "context_length_exceeded",
+  "harness_process_lost",
+  "harness_timeout",
+  "invalid_harness_protocol",
+]);
+const nonNeg = (v: unknown) => (typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : undefined);
+const roundCost = (v: number) => Number(v.toPrecision(12));
+const parseRate = (v: unknown) => (v != null && Number.isFinite(Number(v)) && Number(v) >= 0 ? Number(v) : undefined);
 
-function normalizeUsageDetails(rows: readonly TurnTokenUsage[], harness: string | undefined) {
-  const sum = (key: (typeof DIMS)[number][0]) =>
-    rows.length && rows.every((row) => typeof row[key] === "number")
-      ? rows.reduce((s, row) => s + (row[key] as number), 0)
-      : undefined;
-  const rawInput = sum("inputTokens");
-  const rawOutput = sum("outputTokens");
-  const cached = sum("cachedTokens");
-  const cacheWrite = sum("cacheWriteTokens");
-  const reasoning = sum("reasoningTokens");
-  const inputSubset = harness === "codex" ? (cached ?? 0) + (cacheWrite ?? 0) : 0;
-  const outputSubset = harness && OUTPUT_INCLUDES_REASONING.has(harness) ? (reasoning ?? 0) : 0;
-  const input = rawInput !== undefined && rawInput >= inputSubset ? rawInput - inputSubset : undefined;
-  const output = rawOutput !== undefined && rawOutput >= outputSubset ? rawOutput - outputSubset : undefined;
+export function normalizeUsageDetails(rows: readonly TurnTokenUsage[], harness: string | undefined) {
   const out: Record<string, number> = {};
-  if (input !== undefined) out.input = input;
-  if (output !== undefined) out.output = output;
-  if (cached !== undefined) out.cache_read_input_tokens = cached;
-  if (cacheWrite !== undefined) out.cache_creation_input_tokens = cacheWrite;
-  if (reasoning !== undefined) out.reasoning = reasoning;
+  const add = (k: string, v: number) => {
+    out[k] = (out[k] ?? 0) + v;
+  };
+  for (const r of rows) {
+    const [rIn, rOut, rC, rW, rR] = DIMS.map(([k]) => nonNeg(r[k]));
+    if (rIn !== undefined) add("input", Math.max(0, rIn - (harness === "codex" ? (rC ?? 0) + (rW ?? 0) : 0)));
+    if (rOut !== undefined)
+      add("output", Math.max(0, rOut - (harness && OUTPUT_INCLUDES_REASONING.has(harness) ? (rR ?? 0) : 0)));
+    if (rC !== undefined) add("cache_read_input_tokens", rC);
+    if (rW !== undefined) add("cache_creation_input_tokens", rW);
+    if (rR !== undefined) add("reasoning", rR);
+  }
   return out;
+}
+
+function computeCostDetails(rows: readonly TurnTokenUsage[], harness: string | undefined) {
+  if (!rows.length || !rows.every((r) => r.pricing?.usd != null && Number.isFinite(Number(r.pricing.usd))))
+    return undefined;
+  const total = roundCost(rows.reduce((s, r) => s + Number(r.pricing!.usd), 0));
+  const sums: Record<string, number> = {};
+  const add = (k: string, tok: number, rate: number | undefined) => {
+    if (tok > 0 && rate === undefined) return false;
+    if (rate !== undefined) sums[k] = (sums[k] ?? 0) + (tok * rate) / 1e6;
+    return true;
+  };
+  for (const row of rows) {
+    const snap = row.pricing?.snapshot;
+    const rates = snap?.rates;
+    const src = row.pricing?.inputs ?? row;
+    const [rIn, rOut, rC, rW, rR] = DIMS.map(([k]) => nonNeg(src[k]));
+    if (!rates || rIn === undefined || rOut === undefined) return { total };
+    const uncached = harness === "codex" ? Math.max(0, rIn - (rC ?? 0) - (rW ?? 0)) : rIn;
+    const [outR, rsnR, cwR] = [parseRate(rates.output), parseRate(rates.reasoning), parseRate(rates.cacheWrite)];
+    if (!add("input", uncached, parseRate(rates.input))) return { total };
+    if (rsnR !== undefined && rR !== undefined) {
+      if (!add("output", Math.max(0, rOut - rR), outR) || !add("reasoning", rR, rsnR)) return { total };
+    } else if (!add("output", rOut, outR)) return { total };
+    if (rC !== undefined && !add("cache_read_input_tokens", rC, parseRate(rates.cacheRead))) return { total };
+    if (rW !== undefined) {
+      const d = src.cacheWriteTokensByTtl;
+      const split =
+        rW > 0 &&
+        harness === "claude" &&
+        d &&
+        !d.conflicted &&
+        snap.source === "models.dev" &&
+        nonNeg(d.fiveMinute) !== undefined &&
+        nonNeg(d.oneHour) !== undefined &&
+        d.fiveMinute! + d.oneHour! === rW;
+      const ok = split
+        ? add("cache_creation_input_tokens", d.fiveMinute!, cwR) &&
+          add("cache_creation_input_tokens", d.oneHour!, parseRate(rates.cacheWriteOneHour))
+        : add("cache_creation_input_tokens", rW, cwR);
+      if (!ok) return { total };
+    }
+  }
+  return { ...Object.fromEntries(Object.entries(sums).map(([k, v]) => [k, roundCost(v)])), total };
+}
+
+function safeErrorCode(reason: string | undefined) {
+  const s = nonEmptyString(reason);
+  if (!s || !/^[a-z_]+(?::[a-z_]+)?$/.test(s)) return undefined;
+  return EXTRA_ERROR_CODES.has(s) || describePromptFailure(s) !== null ? s : undefined;
+}
+
+function isRateLimitEvent(e: AgentEvent) {
+  if (e.kind === "prompt") {
+    const code = safeErrorCode(e.reason)?.split(":")[0] ?? e.limit?.code;
+    return code === "rate_limited" || code === "usage_limit_exceeded";
+  }
+  if (e.kind !== "other") return false;
+  if (e.type === "usage_limit") return true;
+  if (e.type === "armada/modelRateLimit")
+    return (e.data as { reason?: unknown } | null | undefined)?.reason !== "model_provider_retry";
+  if (e.type !== "rate_limit_event" || !e.data || typeof e.data !== "object") return false;
+  const d = e.data as Record<string, unknown>;
+  const info =
+    d.rate_limit_info && typeof d.rate_limit_info === "object" ? (d.rate_limit_info as Record<string, unknown>) : d;
+  return info.status === "rejected";
 }
 
 const hash = (s: string, n: number) => createHash("sha256").update(s).digest("hex").slice(0, n);
@@ -341,6 +430,12 @@ export function resolveLangfuseContext(
     orgId: ctx.orgId || undefined,
     requestedModel: trusted ? realModel(ctx.requestedModel) : undefined,
     reasoningEffort: trusted ? ctx.reasoningEffort || undefined : undefined,
+    orchestratorId: ctx.orchestratorId || undefined,
+    parentSandboxId: ctx.parentSandboxId || undefined,
+    baselineVersion:
+      typeof ctx.baselineVersion === "number" && Number.isFinite(ctx.baselineVersion) ? ctx.baselineVersion : undefined,
+    dockerHostName: nonEmptyString(ctx.dockerHostName),
+    machineSize: nonEmptyString(ctx.machineSize),
   };
   return Object.fromEntries(Object.entries(fields).filter(([, v]) => v !== undefined)) as Resolved;
 }
@@ -357,22 +452,45 @@ function collectTurn(
   const start = history.find((e): e is PromptEvent => e.kind === "prompt" && e.status === "running");
   const startAt = start?.at || end.at;
   const messages = new Map<string, string>();
-  type ToolEntry = { spanKey: string; first: number; last: number; tool: ToolCall };
+  type ToolEntry = {
+    spanKey: string;
+    parentToolUseId?: string | undefined;
+    first: number;
+    last: number;
+    tool: ToolCall;
+  };
   const tools: ToolEntry[] = [];
   const activeTools = new Map<string, ToolEntry>();
   const toolOccurrences = new Map<string, number>();
   let firstAt: number | undefined;
   let msgModel: string | undefined;
+  let eventsTruncatedCount = 0;
+  let rateLimited = isRateLimitEvent(end);
+  let steered = false;
   for (const e of history) {
+    if (isRateLimitEvent(e)) rateLimited = true;
+    if (e.kind === "steer") {
+      steered = true;
+      continue;
+    }
+    if (e.kind === "other" && e.type === "event_truncated") {
+      eventsTruncatedCount++;
+      continue;
+    }
     if (e.kind !== "message") continue;
-    if (!e.retracted && e.responseKind !== "tool_result") {
+    if (isModelOutput(e) && !e.parentToolUseId) {
       msgModel ??= realModel(e.model);
       if (e.text.length > 0 || e.tools.length === 0) {
         const id = e.messageId ?? e.id;
         const next = e.textMode === "delta" ? (messages.get(id) ?? "") + e.text : e.text;
         if (next.length > 0 || messages.has(id)) messages.set(id, next);
-        if (e.text.length > 0 && e.at > 0 && (firstAt === undefined || e.at < firstAt)) firstAt = e.at;
       }
+      if (
+        (e.text.length > 0 || e.tools.some((t) => t.name !== "tool_result")) &&
+        e.at > 0 &&
+        (firstAt === undefined || e.at < firstAt)
+      )
+        firstAt = e.at;
     }
     for (const t of e.tools) {
       const prev = activeTools.get(t.id);
@@ -383,6 +501,7 @@ function collectTurn(
         toolOccurrences.set(t.id, occurrence);
         const entry: ToolEntry = {
           spanKey: occurrence === 1 ? t.id : `${t.id}\0${occurrence}`,
+          parentToolUseId: e.parentToolUseId,
           first: e.at,
           last: e.at,
           tool: { ...t },
@@ -394,6 +513,7 @@ function collectTurn(
         const name = isResultFrame || t.result !== undefined ? prev.tool.name : t.name;
         const input = t.input !== undefined ? t.input : prev.tool.input;
         const result = t.result ?? prev.tool.result;
+        prev.parentToolUseId ??= e.parentToolUseId;
         prev.first = Math.min(prev.first, e.at);
         prev.last = Math.max(prev.last, e.at);
         prev.tool = {
@@ -427,6 +547,9 @@ function collectTurn(
     tools,
     toolCount: tools.length,
     toolErrorCount: tools.filter((t) => t.tool.result?.isError).length,
+    eventsTruncatedCount,
+    rateLimited,
+    steered,
     ttftMs: validFirst !== undefined ? validFirst - startAt : undefined,
     completionStartTime: validFirst !== undefined ? new Date(validFirst).toISOString() : undefined,
     resolved: resolveLangfuseContext(ctx, history, { promptId, contentWithheld: Boolean(withheld) }),
@@ -547,13 +670,17 @@ export function langfuseSpans(
       endTimeUnixNano: nano(Math.max(s, e)),
       status: err ? { code: 2, message: statusMessage || "error" } : { code: 1 },
       attributes: encodeAttrs(
-        { ...traceAttrs, ...Object.fromEntries(Object.entries(obs).map(([k, v]) => [`langfuse.observation.${k}`, v])) },
-        tags,
+        {
+          ...(!parentSpanId ? traceAttrs : {}),
+          ...Object.fromEntries(Object.entries(obs).map(([k, v]) => [`langfuse.observation.${k}`, v])),
+        },
+        !parentSpanId ? tags : [],
       ),
     });
 
     const turnErr = end.status !== "finished";
-    const turnErrorCode = end.status === "failed" ? "turn_failed" : `turn_${end.status}`;
+    const safeReason = safeErrorCode(end.reason);
+    const turnErrorCode = safeReason ?? (end.status === "failed" ? "turn_failed" : `turn_${end.status}`);
     const turnStatusMessage = turnErr
       ? exportFull
         ? formatStatusMessage(nonEmptyString(end.reason), turnErrorCode)
@@ -578,10 +705,12 @@ export function langfuseSpans(
           input: rootIn?.text,
           output: rootOut?.text,
           "metadata.status": end.status,
+          "metadata.duration_ms": f.durationMs,
           "metadata.timing_incomplete": f.timingComplete ? undefined : true,
           "metadata.history_unavailable": marks.historyUnavailable || undefined,
           "metadata.content_withheld": marks.contentWithheld,
-          "metadata.failure_reason": exportFull ? end.reason : end.status === "failed" ? "turn_failed" : undefined,
+          "metadata.events_truncated_count": f.eventsTruncatedCount > 0 ? f.eventsTruncatedCount : undefined,
+          "metadata.failure_reason": exportFull ? end.reason : end.status === "failed" ? turnErrorCode : safeReason,
           "metadata.input_truncated": rootIn?.truncated ? true : undefined,
           "metadata.output_truncated": rootOut?.truncated ? true : undefined,
         },
@@ -590,11 +719,8 @@ export function langfuseSpans(
     );
     for (const [idx, g] of groups.entries()) {
       const usageDetails = normalizeUsageDetails(g.rows, r.harness);
-      const costs = g.rows.map((row) => row.pricing?.usd);
-      const costDetails =
-        costs.length && costs.every((c) => c != null && Number.isFinite(Number(c)))
-          ? { total: costs.reduce((s, c) => s + Number(c), 0) }
-          : undefined;
+      const costDetails = computeCostDetails(g.rows, r.harness);
+      const modelName = g.model && (trusted || isKnownLangfuseArmadaModel(g.model)) ? g.model : undefined;
       spans.push(
         mk(
           hash(`${f.turnKey}/gen/${g.key || idx}`, 16),
@@ -606,7 +732,7 @@ export function langfuseSpans(
           {
             type: "generation",
             level: end.status === "failed" ? "ERROR" : "DEFAULT",
-            "model.name": trusted ? g.model : undefined,
+            "model.name": modelName,
             usage_details: Object.keys(usageDetails).length ? usageDetails : undefined,
             cost_details: costDetails,
             completion_start_time: f.completionStartTime,
@@ -624,6 +750,7 @@ export function langfuseSpans(
         ),
       );
     }
+    const toolKeys = new Set(f.tools.map((t) => t.spanKey));
     for (const t of f.tools) {
       const toolIn = exportFull ? boundedScrub(t.tool.input, TOOL_MAX) : undefined;
       const toolOut = exportFull ? boundedScrub(t.tool.result?.output, TOOL_MAX) : undefined;
@@ -633,10 +760,14 @@ export function langfuseSpans(
           ? formatStatusMessage(extractErrorDetail(t.tool.result?.output), "tool_error")
           : "tool_error"
         : undefined;
+      const parentSpanId =
+        t.parentToolUseId && t.parentToolUseId !== t.spanKey && toolKeys.has(t.parentToolUseId)
+          ? hash(`${f.turnKey}/${t.parentToolUseId}`, 16)
+          : f.rootSpanId;
       spans.push(
         mk(
           hash(`${f.turnKey}/${t.spanKey}`, 16),
-          f.rootSpanId,
+          parentSpanId,
           trusted ? redactCredentials(t.tool.name) : "tool",
           t.first,
           t.last,
@@ -663,16 +794,22 @@ export function langfuseTurnTraceId(sandboxId: string, promptId: string) {
   return hash(`${sandboxId}/${promptId}`, 32);
 }
 
-export function langfusePrLinkedScore(sandboxId: string, promptId: string, linked: boolean) {
+const prScore = (sandboxId: string, promptId: string, name: "pr_linked" | "pr_merged", value: boolean) => {
   const traceId = langfuseTurnTraceId(sandboxId, promptId);
   return {
-    id: hash(`${traceId}:pr_linked`, 32),
+    id: hash(`${traceId}:${name}`, 32),
     traceId,
-    name: "pr_linked" as const,
-    value: linked ? 1 : 0,
+    name,
+    value: value ? 1 : 0,
     dataType: "BOOLEAN" as const,
   } satisfies LangfuseScorePayload;
-}
+};
+
+export const langfusePrLinkedScore = (sandboxId: string, promptId: string, linked: boolean) =>
+  prScore(sandboxId, promptId, "pr_linked", linked);
+
+export const langfusePrMergedScore = (sandboxId: string, promptId: string, merged: boolean) =>
+  prScore(sandboxId, promptId, "pr_merged", merged);
 
 export function langfuseTurnScores(
   sandboxId: string,
@@ -681,6 +818,7 @@ export function langfuseTurnScores(
   marks: { contentWithheld?: string } = {},
 ) {
   const scores: LangfuseScorePayload[] = [];
+  let turnIndex = 0;
   for (const end of events) {
     if (end.kind !== "prompt" || !isFinalPromptStatus(end.status) || !end.promptId) continue;
     const f = collectTurn(sandboxId, end, events, context, marks.contentWithheld);
@@ -690,6 +828,11 @@ export function langfuseTurnScores(
     if (f.toolCount > 0) add("tool_error_rate", Number((f.toolErrorCount / f.toolCount).toFixed(4)), "NUMERIC");
     if (f.ttftMs !== undefined) add("ttft_ms", f.ttftMs, "NUMERIC");
     scores.push(langfusePrLinkedScore(sandboxId, f.promptId, Boolean(f.resolved.prUrl || f.resolved.prNumber)));
+    const startup = turnIndex === 0 ? nonNeg(context.startupMs) : undefined;
+    if (startup !== undefined) add("startup_ms", Math.round(startup), "NUMERIC");
+    if (f.rateLimited) add("rate_limited", 1, "BOOLEAN");
+    if (f.steered) add("steered", 1, "BOOLEAN");
+    turnIndex++;
   }
   return scores;
 }

@@ -1,5 +1,12 @@
 import { BodyTooLargeError } from "@armada/auth";
-import { type AgentEvent, isFinalPromptStatus, reportedTurnUsage, type Sql, type TurnTokenUsage } from "@armada/core";
+import {
+  type AgentEvent,
+  isFinalPromptStatus,
+  isModelOutput,
+  reportedTurnUsage,
+  type Sql,
+  type TurnTokenUsage,
+} from "@armada/core";
 import { decryptSecret, encryptSecret, VaultError } from "@armada/core/server";
 import { AuthUnavailable, type CallerResult } from "./caller.ts";
 import { readBody } from "./control-body.ts";
@@ -21,6 +28,7 @@ import {
   type LangfuseSandboxContext,
   type LangfuseScorePayload,
   langfusePrLinkedScore,
+  langfusePrMergedScore,
   langfuseSpans,
   langfuseTurnScores,
 } from "./langfuse-spans.ts";
@@ -188,6 +196,7 @@ export async function upsertLangfusePrLinkedScores(
     logError?: ((line: string) => void) | undefined;
     timeoutMs?: number | undefined;
   } = {},
+  scoreFor = langfusePrLinkedScore,
 ) {
   const send = options.send ?? fetch;
   const signal = options.signal ?? new AbortController().signal;
@@ -221,7 +230,7 @@ export async function upsertLangfusePrLinkedScores(
           postLangfuseScore(
             send,
             config,
-            langfusePrLinkedScore(sandboxId, r.prompt_id, true),
+            scoreFor(sandboxId, r.prompt_id, true),
             signal,
             options.logError,
             r.org_id,
@@ -237,6 +246,13 @@ export async function upsertLangfusePrLinkedScores(
   }
   return updated;
 }
+
+export const upsertLangfusePrMergedScores = (
+  sql: Sql,
+  key: string,
+  sandboxId: string,
+  options?: Parameters<typeof upsertLangfusePrLinkedScores>[3],
+) => upsertLangfusePrLinkedScores(sql, key, sandboxId, options, langfusePrMergedScore);
 /** Claims reserve an attempt; a job aborted or retried this many times settles as failed. */
 type ExportHandler = Parameters<typeof createJobsRunner>[1][string];
 
@@ -359,21 +375,19 @@ export function createLangfuse(sql: Sql, key: string, send: typeof fetch = fetch
     for (const { event_enc } of archive.rows) {
       const event = JSON.parse(await decryptSecret(event_enc, key)) as AgentEvent;
       if (event.promptId !== job.prompt_id) continue;
+      const mainOutput =
+        event.kind === "message" &&
+        isModelOutput(event) &&
+        !event.parentToolUseId &&
+        (event.text.length > 0 || event.tools.some((t) => t.name !== "tool_result"));
       if (truncated && event.kind === "message" && event.partial && event.tools.length === 0) {
-        if (!firstAssistantSeen && !event.retracted && event.responseKind !== "tool_result" && event.text.length > 0) {
+        if (!firstAssistantSeen && mainOutput) {
           firstAssistantSeen = true;
           events.push(event);
         }
         continue;
       }
-      if (
-        event.kind === "message" &&
-        !event.retracted &&
-        event.responseKind !== "tool_result" &&
-        event.text.length > 0
-      ) {
-        firstAssistantSeen = true;
-      }
+      if (mainOutput) firstAssistantSeen = true;
       events.push(event);
     }
     return { events, truncated };
@@ -433,6 +447,29 @@ export function createLangfuse(sql: Sql, key: string, send: typeof fetch = fetch
             then g.config->'repos' end
         ) as "repositories",
         g.name as "goldenName",
+        g.baseline_version as "baselineVersion",
+        dh.name as "dockerHostName",
+        case when jsonb_typeof(s.machine_size)='string' then s.machine_size#>>'{}'
+          else coalesce(s.machine_size->>'effective', s.machine_size->>'requested') end as "machineSize",
+        coalesce(oc.orchestrator_id, o_self.id) as "orchestratorId",
+        o.sandbox_id as "parentSandboxId",
+        case when (select e.prompt_id from public.langfuse_turn_exports e
+          where e.sandbox_id=s.id
+          order by e.observed_at asc, coalesce(e.runtime_ack, 0) asc, e.prompt_id asc
+          limit 1) = $3
+          and not exists (
+            select 1 from public.runtime_events re
+            where re.sandbox_id=s.id and re.counted_prompt_id is not null and re.counted_prompt_id <> $3
+              and re.sequence < coalesce((select min(re2.sequence) from public.runtime_events re2
+                where re2.sandbox_id=s.id and re2.counted_prompt_id=$3), 0)
+          )
+        then (
+          select greatest(0, round(extract(epoch from (hr.at - acc.at)) * 1000))::double precision
+          from public.sandbox_launch_stages acc
+          join public.sandbox_launch_stages hr
+            on hr.sandbox_id=acc.sandbox_id and hr.activation=acc.activation and hr.stage='harness_ready'
+          where acc.sandbox_id=s.id and acc.stage='accepted' and acc.activation=1
+        ) end as "startupMs",
         coalesce((select tm.requested_model from public.sandbox_turn_models tm
           where tm.sandbox_id=s.id and tm.prompt_id=$3), s.model) as "requestedModel",
         (select lt.name from public.template_launch_requests tlr
@@ -440,6 +477,10 @@ export function createLangfuse(sql: Sql, key: string, send: typeof fetch = fetch
           where tlr.sandbox_id=s.id order by tlr.created_at desc limit 1) as "templateName"
       from public.sandboxes s left join public.goldens g on g.id=s.golden_id
       left join auth.users u on u.id=s.owner_id
+      left join public.docker_hosts dh on dh.id=s.docker_host_id and dh.org_id=s.org_id
+      left join public.orchestrator_children oc on oc.sandbox_id=s.id and oc.org_id=s.org_id
+      left join public.orchestrators o on o.id=oc.orchestrator_id and o.org_id=s.org_id
+      left join public.orchestrators o_self on o_self.sandbox_id=s.id and o_self.org_id=s.org_id
       where s.id=$1 and s.org_id=$2`,
       [job.sandbox_id, job.org_id, job.prompt_id],
     );

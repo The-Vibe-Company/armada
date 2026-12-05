@@ -1,14 +1,16 @@
 import { expect, spyOn, test } from "bun:test";
 import type { AgentEvent, Sql } from "@armada/core";
-import { decryptSecret, encryptSecret } from "@armada/core/server";
+import { decryptSecret, encryptSecret, priceTurn, resolvePrice } from "@armada/core/server";
 import { AuthUnavailable } from "../src/caller.ts";
 import { createJobsRunner, type JobStore } from "../src/jobs/runner.ts";
 import { createJobsStore, JOBS_WAKE } from "../src/jobs/store.ts";
 import { createLangfuse, upsertLangfusePrLinkedScores } from "../src/langfuse.ts";
 import {
   langfusePrLinkedScore,
+  langfusePrMergedScore,
   langfuseSpans,
   langfuseTurnScores,
+  normalizeUsageDetails,
   resolveLangfuseContext,
 } from "../src/langfuse-spans.ts";
 import { runtimeWakes } from "../src/wake-bus.ts";
@@ -95,8 +97,10 @@ test("each turn has its own trace and timing within the sandbox session", () => 
     const trace = spans.filter((span) => span.traceId === root.traceId);
     expect(trace).toHaveLength(2);
     expect(trace[1]?.parentSpanId).toBe(root.spanId);
-    for (const span of trace)
-      expect(span.attributes).toContainEqual({ key: "langfuse.session.id", value: { stringValue: "sandbox" } });
+    expect(root.attributes).toContainEqual({ key: "langfuse.session.id", value: { stringValue: "sandbox" } });
+    expect(
+      trace[1]?.attributes.some((a) => a.key === "langfuse.session.id" || a.key.startsWith("langfuse.trace.")),
+    ).toBe(false);
   }
 });
 test("a prompt event with an unknown status never becomes an exported span", () => {
@@ -535,7 +539,7 @@ test("multi-model generations emit separate spans, filter default, include 5D to
   const root = spans.find((s) => attr(s, "langfuse.observation.type") === "agent")!;
   const gens = spans.filter((s) => attr(s, "langfuse.observation.type") === "generation");
   expect(gens).toHaveLength(3);
-  for (const s of spans) {
+  for (const s of [root]) {
     expect([
       attr(s, "langfuse.trace.name"),
       attr(s, "langfuse.user.id"),
@@ -543,6 +547,7 @@ test("multi-model generations emit separate spans, filter default, include 5D to
       attr(s, "langfuse.trace.metadata.ttft_ms"),
       attr(s, "langfuse.trace.metadata.requested_model"),
       attr(s, "langfuse.trace.metadata.executed_models"),
+      attr(s, "langfuse.observation.metadata.duration_ms"),
     ]).toEqual([
       "antigravity · The-Vibe-Company/armada #123",
       "user-1",
@@ -550,12 +555,18 @@ test("multi-model generations emit separate spans, filter default, include 5D to
       "250",
       undefined,
       '["claude-sonnet-4-6","claude-haiku-4-5"]',
+      "1000",
     ]);
     expect(attr(s, "langfuse.release")).toBeTruthy();
     const tags = attrVal(s, "langfuse.trace.tags")?.arrayValue?.values.map((v) => v.stringValue) ?? [];
     expect(tags).toEqual(expect.arrayContaining(["harness:antigravity", "pr_linked", "template:pr-fixer"]));
     expect(tags).not.toContain("model:default");
   }
+  expect(
+    gens.every(
+      (g) => !g.attributes.some((a) => a.key.startsWith("langfuse.trace.") || a.key === "langfuse.session.id"),
+    ),
+  ).toBe(true);
   const sonnet = gens.find((g) => g.name === "claude-sonnet-4-6")!;
   expect([
     sonnet.parentSpanId,
@@ -829,10 +840,10 @@ test("usage_details exports disjoint buckets per harness without double counting
       cachedTokens: 80,
       reasoningTokens: 20,
     }),
-  ).toEqual({ cache_read_input_tokens: 80, reasoning: 20 });
+  ).toEqual({ input: 0, output: 0, cache_read_input_tokens: 80, reasoning: 20 });
 });
 
-test("ACP tool updates preserve invoked tool names and skip empty tool-only frames in rootOut and TTFT", () => {
+test("ACP tool updates preserve invoked tool names, skip empty tool-only frames in rootOut, and compute tool-first TTFT", () => {
   const msg = (id: string, at: number, text: string, tools: Extract<AgentEvent, { kind: "message" }>["tools"]) =>
     ({
       id,
@@ -860,9 +871,9 @@ test("ACP tool updates preserve invoked tool names and skip empty tool-only fram
   ]);
   expect([attr(root, "langfuse.observation.output"), attr(root, "langfuse.trace.metadata.ttft_ms")]).toEqual([
     "All done.",
-    "400",
+    "100",
   ]);
-  expect(langfuseTurnScores("sb", acpEvents).find((s) => s.name === "ttft_ms")?.value).toBe(400);
+  expect(langfuseTurnScores("sb", acpEvents).find((s) => s.name === "ttft_ms")?.value).toBe(100);
 
   const toolOnlyRoot = langfuseSpans("sb", [...acpEvents.slice(0, 3), acpEvents.at(-1)!], [], true).find(
     (s) => attr(s, "langfuse.observation.type") === "agent",
@@ -870,7 +881,7 @@ test("ACP tool updates preserve invoked tool names and skip empty tool-only fram
   expect([
     attr(toolOnlyRoot, "langfuse.observation.output"),
     attr(toolOnlyRoot, "langfuse.trace.metadata.ttft_ms"),
-  ]).toEqual([undefined, undefined]);
+  ]).toEqual([undefined, "100"]);
 });
 
 test("Langfuse logs secret-free failures, retries 5xx/429/timeout with capped backoff, and fails fast on 400/401/403", async () => {
@@ -1400,12 +1411,13 @@ test("generation spans propagate user email and breakdown metadata while preserv
   };
   const genOf = (spans: OtlpSpan[]) => spans.find((s) => attr(s, "langfuse.observation.type") === "generation")!;
 
-  const trustedGen = genOf(langfuseSpans("sb-1", turnEvents, usage, false, {}, ctx));
+  const trustedSpans = langfuseSpans("sb-1", turnEvents, usage, false, {}, ctx);
+  const [trustedRoot, trustedGen] = [spanOf(trustedSpans, "agent"), genOf(trustedSpans)];
   expect([
-    attr(trustedGen, "langfuse.user.id"),
-    attr(trustedGen, "langfuse.trace.metadata.owner_id"),
-    attr(trustedGen, "langfuse.trace.metadata.user_email"),
-    attr(trustedGen, "langfuse.trace.metadata.owner_email"),
+    attr(trustedRoot, "langfuse.user.id"),
+    attr(trustedRoot, "langfuse.trace.metadata.owner_id"),
+    attr(trustedRoot, "langfuse.trace.metadata.user_email"),
+    attr(trustedRoot, "langfuse.trace.metadata.owner_email"),
     attr(trustedGen, "langfuse.observation.metadata.harness"),
     attr(trustedGen, "langfuse.observation.metadata.provider"),
     attr(trustedGen, "langfuse.observation.metadata.org_id"),
@@ -1413,7 +1425,7 @@ test("generation spans propagate user email and breakdown metadata while preserv
     attr(trustedGen, "langfuse.observation.metadata.user_email"),
     attr(trustedGen, "langfuse.observation.metadata.repo"),
     attr(trustedGen, "langfuse.observation.metadata.repo_url"),
-    attr(trustedGen, "langfuse.trace.metadata.repo_url"),
+    attr(trustedRoot, "langfuse.trace.metadata.repo_url"),
     attr(trustedGen, "langfuse.observation.metadata.template_name"),
     attr(trustedGen, "langfuse.observation.model.name"),
     Boolean(attr(trustedGen, "langfuse.observation.metadata.usage")),
@@ -1435,14 +1447,20 @@ test("generation spans propagate user email and breakdown metadata while preserv
     true,
   ]);
 
-  const withheldGen = genOf(
-    langfuseSpans("sb-1", turnEvents, usage, false, { contentWithheld: "application_secret_bindings" }, ctx),
+  const withheldSpans = langfuseSpans(
+    "sb-1",
+    turnEvents,
+    usage,
+    false,
+    { contentWithheld: "application_secret_bindings" },
+    ctx,
   );
+  const [withheldRoot, withheldGen] = [spanOf(withheldSpans, "agent"), genOf(withheldSpans)];
   expect([
-    attr(withheldGen, "langfuse.user.id"),
-    attr(withheldGen, "langfuse.trace.metadata.owner_id"),
-    attr(withheldGen, "langfuse.trace.metadata.user_email"),
-    attr(withheldGen, "langfuse.trace.metadata.repo_url"),
+    attr(withheldRoot, "langfuse.user.id"),
+    attr(withheldRoot, "langfuse.trace.metadata.owner_id"),
+    attr(withheldRoot, "langfuse.trace.metadata.user_email"),
+    attr(withheldRoot, "langfuse.trace.metadata.repo_url"),
     attr(withheldGen, "langfuse.observation.metadata.harness"),
     attr(withheldGen, "langfuse.observation.metadata.provider"),
     attr(withheldGen, "langfuse.observation.metadata.org_id"),
@@ -1470,11 +1488,12 @@ test("generation spans propagate user email and breakdown metadata while preserv
     undefined,
   ]);
 
-  const fallbackGen = genOf(langfuseSpans("sb-1", turnEvents, usage, false, {}, { ...ctx, ownerEmail: "   " }));
+  const fallbackSpans = langfuseSpans("sb-1", turnEvents, usage, false, {}, { ...ctx, ownerEmail: "   " });
+  const [fallbackRoot, fallbackGen] = [spanOf(fallbackSpans, "agent"), genOf(fallbackSpans)];
   expect([
-    attr(fallbackGen, "langfuse.user.id"),
-    attr(fallbackGen, "langfuse.trace.metadata.owner_id"),
-    attr(fallbackGen, "langfuse.trace.metadata.user_email"),
+    attr(fallbackRoot, "langfuse.user.id"),
+    attr(fallbackRoot, "langfuse.trace.metadata.owner_id"),
+    attr(fallbackRoot, "langfuse.trace.metadata.user_email"),
     attr(fallbackGen, "langfuse.observation.metadata.owner_id"),
     attr(fallbackGen, "langfuse.observation.metadata.user_email"),
   ]).toEqual(["user-1", "user-1", undefined, "user-1", undefined]);
@@ -1495,14 +1514,14 @@ test("exportTurn resolves auth.users.email for langfuse.user.id and generation m
   await db.query("update auth.users set email=' Stan@Example.COM ' where id=$1", [people.owner]);
   await enqueueUsageTurn(db, people.owner, "p-email", "claude-sonnet-4-6", true);
   expect(await runExport(db, exporter)).toBe(true);
-  const emailGen = traceBodies[0]!.resourceSpans[0]!.scopeSpans[0]!.spans.find(
-    (s) => attr(s, "langfuse.observation.type") === "generation",
-  )!;
+  const emailSpans = traceBodies[0]!.resourceSpans[0]!.scopeSpans[0]!.spans;
+  const emailRoot = emailSpans.find((s) => attr(s, "langfuse.observation.type") === "agent")!;
+  const emailGen = emailSpans.find((s) => attr(s, "langfuse.observation.type") === "generation")!;
   expect([
-    attr(emailGen, "langfuse.user.id"),
-    attr(emailGen, "langfuse.trace.metadata.user_email"),
-    attr(emailGen, "langfuse.trace.metadata.owner_id"),
-    attr(emailGen, "langfuse.trace.metadata.owner_email"),
+    attr(emailRoot, "langfuse.user.id"),
+    attr(emailRoot, "langfuse.trace.metadata.user_email"),
+    attr(emailRoot, "langfuse.trace.metadata.owner_id"),
+    attr(emailRoot, "langfuse.trace.metadata.owner_email"),
     attr(emailGen, "langfuse.observation.metadata.user_email"),
     attr(emailGen, "langfuse.observation.metadata.owner_id"),
     attr(emailGen, "langfuse.observation.metadata.org_id"),
@@ -1528,13 +1547,13 @@ test("exportTurn resolves auth.users.email for langfuse.user.id and generation m
     await db.query("update auth.users set email=$2 where id=$1", [people.owner, email]);
     await enqueueUsageTurn(db, people.owner, promptId, "claude-sonnet-4-6", true);
     expect(await runExport(db, exporter)).toBe(true);
-    const gen = traceBodies[0]!.resourceSpans[0]!.scopeSpans[0]!.spans.find(
-      (s) => attr(s, "langfuse.observation.type") === "generation",
-    )!;
+    const spans = traceBodies[0]!.resourceSpans[0]!.scopeSpans[0]!.spans;
+    const root = spans.find((s) => attr(s, "langfuse.observation.type") === "agent")!;
+    const gen = spans.find((s) => attr(s, "langfuse.observation.type") === "generation")!;
     expect([
-      attr(gen, "langfuse.user.id"),
-      attr(gen, "langfuse.trace.metadata.owner_id"),
-      attr(gen, "langfuse.trace.metadata.user_email"),
+      attr(root, "langfuse.user.id"),
+      attr(root, "langfuse.trace.metadata.owner_id"),
+      attr(root, "langfuse.trace.metadata.user_email"),
       attr(gen, "langfuse.observation.metadata.owner_id"),
       attr(gen, "langfuse.observation.metadata.user_email"),
     ]).toEqual([people.owner, people.owner, undefined, people.owner, undefined]);
@@ -1623,12 +1642,12 @@ test("exportTurn resolves repo_url from goldens.config->'repos' and runtime_gith
   );
   await enqueueUsageTurn(db, people.owner, "p-golden-repo", "claude-sonnet-4-6", true);
   expect(await runExport(db, exporter)).toBe(true);
-  const goldenGen = traceBodies[0]!.resourceSpans[0]!.scopeSpans[0]!.spans.find(
-    (s) => attr(s, "langfuse.observation.type") === "generation",
-  )!;
+  const goldenSpans = traceBodies[0]!.resourceSpans[0]!.scopeSpans[0]!.spans;
+  const goldenRoot = goldenSpans.find((s) => attr(s, "langfuse.observation.type") === "agent")!;
+  const goldenGen = goldenSpans.find((s) => attr(s, "langfuse.observation.type") === "generation")!;
   expect([
-    attr(goldenGen, "langfuse.trace.metadata.repo"),
-    attr(goldenGen, "langfuse.trace.metadata.repo_url"),
+    attr(goldenRoot, "langfuse.trace.metadata.repo"),
+    attr(goldenRoot, "langfuse.trace.metadata.repo_url"),
     attr(goldenGen, "langfuse.observation.metadata.repo"),
     attr(goldenGen, "langfuse.observation.metadata.repo_url"),
   ]).toEqual([
@@ -1661,12 +1680,12 @@ test("exportTurn resolves repo_url from goldens.config->'repos' and runtime_gith
   );
   await db.query("select public.enqueue_webhook_turn($1,'p-cap-repo','finished')", [capSandboxId]);
   expect(await runExport(db, exporter)).toBe(true);
-  const capGen = traceBodies[0]!.resourceSpans[0]!.scopeSpans[0]!.spans.find(
-    (s) => attr(s, "langfuse.observation.type") === "generation",
-  )!;
+  const capSpans = traceBodies[0]!.resourceSpans[0]!.scopeSpans[0]!.spans;
+  const capRoot = capSpans.find((s) => attr(s, "langfuse.observation.type") === "agent")!;
+  const capGen = capSpans.find((s) => attr(s, "langfuse.observation.type") === "generation")!;
   expect([
-    attr(capGen, "langfuse.trace.metadata.repo"),
-    attr(capGen, "langfuse.trace.metadata.repo_url"),
+    attr(capRoot, "langfuse.trace.metadata.repo"),
+    attr(capRoot, "langfuse.trace.metadata.repo_url"),
     attr(capGen, "langfuse.observation.metadata.repo_url"),
   ]).toEqual(["org/cap-repo", "https://github.com/org/cap-repo", "https://github.com/org/cap-repo"]);
 
@@ -1674,12 +1693,12 @@ test("exportTurn resolves repo_url from goldens.config->'repos' and runtime_gith
   await db.query("update goldens set config='{}'::jsonb where owner_id=$1 and visibility='private'", [people.owner]);
   await enqueueUsageTurn(db, people.owner, "p-no-repo", "claude-sonnet-4-6", true);
   expect(await runExport(db, exporter)).toBe(true);
-  const noRepoGen = traceBodies[0]!.resourceSpans[0]!.scopeSpans[0]!.spans.find(
-    (s) => attr(s, "langfuse.observation.type") === "generation",
-  )!;
+  const noRepoSpans = traceBodies[0]!.resourceSpans[0]!.scopeSpans[0]!.spans;
+  const noRepoRoot = noRepoSpans.find((s) => attr(s, "langfuse.observation.type") === "agent")!;
+  const noRepoGen = noRepoSpans.find((s) => attr(s, "langfuse.observation.type") === "generation")!;
   expect([
-    attr(noRepoGen, "langfuse.trace.metadata.repo"),
-    attr(noRepoGen, "langfuse.trace.metadata.repo_url"),
+    attr(noRepoRoot, "langfuse.trace.metadata.repo"),
+    attr(noRepoRoot, "langfuse.trace.metadata.repo_url"),
     attr(noRepoGen, "langfuse.observation.metadata.repo_url"),
   ]).toEqual([undefined, undefined, undefined]);
 });
@@ -1746,7 +1765,8 @@ test("TOOL spans preserve individual duration_ms without trace duration_ms colli
     expect([
       attr(root, "langfuse.trace.metadata.turn_duration_ms"),
       attr(root, "langfuse.trace.metadata.duration_ms"),
-    ]).toEqual(["5000", undefined]);
+      attr(root, "langfuse.observation.metadata.duration_ms"),
+    ]).toEqual(["5000", undefined, "5000"]);
     for (const [tool, expectedDuration] of [
       [toolSpans[0]!, "120"],
       [toolSpans[1]!, "450"],
@@ -1755,8 +1775,9 @@ test("TOOL spans preserve individual duration_ms without trace duration_ms colli
         attr(tool, "langfuse.trace.metadata.duration_ms"),
         attr(tool, "langfuse.trace.metadata.turn_duration_ms"),
         attr(tool, "langfuse.observation.metadata.duration_ms"),
-      ]).toEqual([undefined, "5000", expectedDuration]);
-      expect(mergedMetadata(tool)).toMatchObject({ duration_ms: expectedDuration, turn_duration_ms: "5000" });
+        tool.attributes.some((a) => a.key.startsWith("langfuse.trace.") || a.key === "langfuse.session.id"),
+      ]).toEqual([undefined, undefined, expectedDuration, false]);
+      expect(mergedMetadata(tool)).toMatchObject({ duration_ms: expectedDuration });
     }
   }
 });
@@ -2346,4 +2367,198 @@ test("concurrency > 1 with per-org pacing prevents a slow org from starving anot
       outcome: expect.objectContaining({ result: "exported", scoresFailed: 0 }),
     }),
   ]);
+});
+
+test("row-wise usage, per-bucket cost_details, known model under withheld, nesting, error codes, and scores", () => {
+  expect(
+    normalizeUsageDetails(
+      [
+        { promptId: "p", model: "gpt-6.2-sol", inputTokens: 1000, outputTokens: 100, cachedTokens: 600 },
+        { promptId: "p", model: "gpt-6.2-sol", inputTokens: 200, outputTokens: 50, cachedTokens: null },
+      ],
+      "codex",
+    ),
+  ).toEqual({ input: 600, output: 150, cache_read_input_tokens: 600 });
+
+  const snap = resolvePrice({ provider: "anthropic", model: "claude-sonnet-5-5", customEndpoint: false })!;
+  snap.rates = {
+    input: "3",
+    output: "15",
+    cacheRead: "0.3",
+    cacheWrite: "3.75",
+    cacheWriteOneHour: "6",
+    reasoning: null,
+  };
+  const base = {
+    promptId: "p",
+    model: "claude-sonnet-5-5",
+    inputTokens: 1000,
+    outputTokens: 200,
+    cachedTokens: 500,
+    cacheWriteTokens: 300,
+    cacheWriteTokensByTtl: { fiveMinute: 200, oneHour: 100 },
+  };
+  const pricing = {
+    ...priceTurn(base, "claude", snap),
+    schemaVersion: 1 as const,
+    basis: "api_equivalent" as const,
+    credentialId: null,
+    credentialVersion: null,
+    capturedAt: "2026-12-01T00:00:00Z",
+    inputs: null,
+  };
+  const p = (id: string, at: number, promptId: string, status: "running" | "finished" | "failed", reason?: string) =>
+    ({
+      id,
+      at,
+      promptId,
+      kind: "prompt" as const,
+      status,
+      text: "go",
+      ...(reason ? { reason } : {}),
+    }) satisfies AgentEvent;
+  const m = (id: string, at: number, text: string, x?: Partial<Extract<AgentEvent, { kind: "message" }>>) =>
+    ({ id, at, promptId: "p", kind: "message" as const, partial: false, text, tools: [], ...x }) satisfies AgentEvent;
+  const o = (id: string, at: number, promptId: string, type: string, data: unknown) =>
+    ({ id, at, promptId, kind: "other" as const, type, data }) satisfies AgentEvent;
+
+  const withheldGens = langfuseSpans(
+    "sb",
+    [p("s", 1000, "p", "running"), p("e", 1500, "p", "finished")],
+    [
+      { ...base, pricing },
+      { promptId: "p", model: "secret-custom-model", inputTokens: 10, outputTokens: 5, cachedTokens: null },
+    ],
+    false,
+    { contentWithheld: "secret" },
+    { harness: "claude" },
+  ).filter((s) => attr(s, "langfuse.observation.type") === "generation");
+  expect(JSON.parse(attr(withheldGens[0]!, "langfuse.observation.cost_details")!)).toEqual({
+    input: 0.003,
+    output: 0.003,
+    cache_read_input_tokens: 0.00015,
+    cache_creation_input_tokens: 0.00135,
+    total: 0.0075,
+  });
+  expect(withheldGens.map((g) => attr(g, "langfuse.observation.model.name"))).toEqual(["claude-sonnet-5-5", undefined]);
+
+  const subEv: AgentEvent[] = [
+    p("s", 1000, "p", "running"),
+    m("sub", 1050, "sub prose", {
+      model: "claude-haiku-5-5",
+      parentToolUseId: "tp",
+      tools: [{ id: "tc", name: "Read" }],
+    }),
+    m("main", 1200, "", { model: "claude-opus-5-5", tools: [{ id: "tp", name: "Agent" }] }),
+    m("orph", 1250, "", { parentToolUseId: "missing", tools: [{ id: "to", name: "Grep" }] }),
+    o("t1", 1260, "p", "event_truncated", {}),
+    o("t2", 1270, "p", "event_truncated", {}),
+    m("out", 1400, "main answer"),
+    p("e", 1500, "p", "finished"),
+  ];
+  const subSpans = langfuseSpans(
+    "sb",
+    subEv,
+    [{ promptId: "p", model: null, inputTokens: 10, outputTokens: 5, cachedTokens: null }],
+    true,
+    {},
+    { harness: "claude" },
+  );
+  const [root, gen, parentOf] = [
+    spanOf(subSpans, "agent"),
+    spanOf(subSpans, "generation"),
+    (n: string) => subSpans.find((s) => s.name === n)!.parentSpanId,
+  ];
+  expect([
+    attr(root, "langfuse.observation.output"),
+    attr(root, "langfuse.trace.metadata.ttft_ms"),
+    attr(root, "langfuse.observation.metadata.events_truncated_count"),
+    attr(gen, "langfuse.observation.model.name"),
+    parentOf("Agent"),
+    parentOf("Read"),
+    parentOf("Grep"),
+  ]).toEqual([
+    "main answer",
+    "200",
+    "2",
+    "claude-opus-5-5",
+    root.spanId,
+    subSpans.find((s) => s.name === "Agent")!.spanId,
+    root.spanId,
+  ]);
+
+  for (const code of "rate_limited usage_limit_exceeded context_length_exceeded authentication_failed:authentication invalid_harness_protocol harness_failed".split(
+    " ",
+  )) {
+    for (const marks of [{}, { contentWithheld: "secret" }]) {
+      const r = spanOf(
+        langfuseSpans("sb", [p("s", 1000, "pc", "running"), p("e", 1200, "pc", "failed", code)], [], false, marks),
+        "agent",
+      );
+      expect([r.status?.message, attr(r, "langfuse.observation.metadata.failure_reason")]).toEqual([code, code]);
+    }
+  }
+  const scored: AgentEvent[] = [
+    p("s1", 1000, "t1", "running"),
+    o("rl", 1050, "t1", "armada/modelRateLimit", { delayMs: 500 }),
+    { id: "st", at: 1080, promptId: "t1", kind: "steer", text: "pivot" },
+    p("e1", 1200, "t1", "finished"),
+    p("s2", 2000, "t2", "running"),
+    o("ok", 2050, "t2", "rate_limit_event", { rate_limit_info: { status: "allowed" } }),
+    o("rt", 2060, "t2", "armada/modelRateLimit", { reason: "model_provider_retry" }),
+    p("e2", 2200, "t2", "finished"),
+  ];
+  expect(
+    langfuseTurnScores("sb", scored, { startupMs: 4321.4 }).map((s) => `${s.name}:${s.value}:${s.dataType}`),
+  ).toEqual(
+    "turn_success:1:BOOLEAN pr_linked:0:BOOLEAN startup_ms:4321:NUMERIC rate_limited:1:BOOLEAN steered:1:BOOLEAN turn_success:1:BOOLEAN pr_linked:0:BOOLEAN".split(
+      " ",
+    ),
+  );
+  expect(langfusePrMergedScore("sb", "t1", true)).toMatchObject({ name: "pr_merged", value: 1, dataType: "BOOLEAN" });
+});
+
+test("exportTurn joins orchestrator, baseline, docker host, machine_size and emits first-turn-only startup_ms", async () => {
+  const { db, people, sent, lf } = await recorder();
+  const [pId, cId, oId, hId, iId, gId] = [
+    crypto.randomUUID(),
+    crypto.randomUUID(),
+    crypto.randomUUID(),
+    crypto.randomUUID(),
+    crypto.randomUUID(),
+    crypto.randomUUID(),
+  ];
+  const { org, owner } = people;
+  await db.exec(`
+    update goldens set baseline_version=2 where owner_id='${owner}' and visibility='private';
+    insert into docker_hosts(id,org_id,owner_id,registration_expires_at,installation_id,hash,name) values('${hId}','${org}','${owner}',now(),'${iId}','${"0".repeat(64)}','mac-mini-01');
+    insert into sandboxes(id,golden_id,org_id,owner_id,boat_id,harness,status,visibility,access_owner_id,machine_size)
+      select '${pId}',id,org_id,owner_id,'boat_parent','claude','ready','private','${owner}','{"version":1,"effective":"large"}'::jsonb from goldens where owner_id='${owner}' and visibility='private' limit 1;
+    insert into orchestrators(id,org_id,owner_id,sandbox_id,state) values('${oId}','${org}','${owner}','${pId}','ready');
+    insert into sandboxes(id,org_id,owner_id,provider,provider_sandbox_id,harness,status,visibility,access_owner_id,boat_runtime,docker_host_id,docker_installation_id,docker_generation,docker_image,machine_size)
+      values('${cId}','${org}','${owner}','docker','armada-${iId}-${hId}-${cId}-${gId}','claude','ready','private','${owner}',false,'${hId}','${iId}','${gId}','sha256:${"a".repeat(64)}','{"version":1,"effective":"medium"}'::jsonb);
+    insert into orchestrator_children(sandbox_id,orchestrator_id,org_id,owner_id) values('${cId}','${oId}','${org}','${owner}');
+    insert into sandbox_launch_stages(sandbox_id,activation,stage,at) values('${cId}',1,'accepted','2026-12-01T00:00:00Z'),('${cId}',1,'harness_ready','2026-12-01T00:00:03.25Z');
+  `);
+  await db.query("insert into org_langfuse(org_id,enabled,content_mode,config_enc) values($1,true,'metadata',$2)", [
+    org,
+    await encryptConfig(),
+  ]);
+  const run = async (sb: string, p: string) => {
+    sent.length = 0;
+    await enqTurn(db, sb, p);
+    expect(await runExport(db, lf)).toBe(true);
+    return {
+      root: spanOf(parseOtlp(sent[0]!.body), "agent"),
+      scores: sent.slice(1).map((r) => JSON.parse(r.body) as { name: string; value: number }),
+    };
+  };
+  const m = (r: OtlpSpan, ...ks: string[]) => ks.map((k) => attr(r, `langfuse.trace.metadata.${k}`));
+  const [p0, c1, c2] = [await run(pId, "p-turn"), await run(cId, "turn-1"), await run(cId, "turn-2")];
+  expect(m(p0.root, "orchestrator_id", "baseline_version", "machine_size")).toEqual([oId, "2", "large"]);
+  expect([
+    ...m(c1.root, "orchestrator_id", "parent_sandbox_id", "docker_host_name", "machine_size"),
+    c1.scores.find((s) => s.name === "startup_ms")?.value,
+  ]).toEqual([oId, pId, "mac-mini-01", "medium", 3250]);
+  expect(c2.scores.some((s) => s.name === "startup_ms")).toBe(false);
 });
