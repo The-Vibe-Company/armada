@@ -1,7 +1,7 @@
 "use client";
 
-import { ChevronRightIcon } from "lucide-react";
-import { type ComponentProps, type FormEvent, type ReactNode, useId, useState, useTransition } from "react";
+import { ChevronRightIcon, TriangleAlertIcon } from "lucide-react";
+import { type ComponentProps, type FormEvent, type ReactNode, useEffect, useId, useState, useTransition } from "react";
 import * as api from "@/app/actions/langfuse";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -32,12 +32,40 @@ const rates = (p: P) =>
 export function LangfuseModelsPanel({ org }: { org: string }) {
   const id = useId();
   const [summary, setSummary] = useState<lf.LangfuseModelsSummary | null>(null);
+  const [open, setOpen] = useState(false);
+  const [loadingInitial, setLoadingInitial] = useState(true);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [draft, setDraft] = useState<Draft | null>(null);
   const [pending, start] = useTransition();
   const [act, setAct] = useState<string | null>(null);
 
+  useEffect(() => {
+    let active = true;
+    setLoadingInitial(true);
+    api
+      .loadLangfuseModels(org)
+      .then((r) => {
+        if (!active) return;
+        if (r.ok) {
+          setSummary(r.data);
+          setError("");
+        } else {
+          setError(r.error);
+        }
+      })
+      .catch(() => {
+        if (active) setError("Armada could not complete the Langfuse request. Try again.");
+      })
+      .finally(() => {
+        if (active) setLoadingInitial(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [org]);
+
+  const busy = pending || loadingInitial;
   const run = (k: string, fn: () => Promise<void>) => {
     setError("");
     if (k !== "load") setNotice("");
@@ -122,24 +150,43 @@ export function LangfuseModelsPanel({ org }: { org: string }) {
   const total = summary?.armadaModels.length ?? 0;
   const unmatched = summary?.armadaModels.filter((m) => m.status === "unmatched").length ?? 0;
   const matched = total - unmatched;
-  const msg = notice || (!summary && pending ? "Loading model pricing…" : "");
+  const msg = notice || (!summary && busy ? "Loading model pricing…" : "");
+  const summaryText = summary
+    ? `${matched} matched · ${unmatched} unmatched`
+    : loadingInitial
+      ? "Checking model prices…"
+      : "Expand to inspect and sync model prices";
 
   return (
     <details
-      onToggle={(e) => e.currentTarget.open && !summary && !pending && load()}
+      onToggle={(e) => {
+        const isOpen = e.currentTarget.open;
+        setOpen(isOpen);
+        if (isOpen && !summary && !busy) load();
+      }}
       className="group border-t px-4 py-3"
     >
-      <summary className="flex cursor-pointer list-none items-center justify-between gap-2 text-sm font-medium [&::-webkit-details-marker]:hidden">
-        <span className="inline-flex items-center gap-1.5">
+      <summary className="flex cursor-pointer list-none flex-wrap items-center justify-between gap-2 text-sm font-medium [&::-webkit-details-marker]:hidden">
+        <span className="inline-flex flex-wrap items-center gap-1.5">
           <ChevronRightIcon
             aria-hidden
             className="size-4 text-muted-foreground transition-transform group-open:rotate-90"
           />
           Model pricing
+          {unmatched > 0 && (
+            <Badge variant="destructive" className="tabular-nums">
+              <TriangleAlertIcon aria-hidden />
+              {unmatched} unmatched
+            </Badge>
+          )}
         </span>
-        <span className="text-xs font-normal tabular-nums text-muted-foreground">
-          {summary ? `${matched} matched · ${unmatched} unmatched` : "Expand to inspect and sync model prices"}
-        </span>
+        <span className="text-xs font-normal tabular-nums text-muted-foreground">{summaryText}</span>
+        {!open && unmatched > 0 && (
+          <span className="basis-full pl-5.5 text-xs font-normal text-destructive">
+            {unmatched} Armada {unmatched === 1 ? "model has" : "models have"} no matching price in Langfuse. Expand to
+            sync missing prices.
+          </span>
+        )}
       </summary>
       <div className="space-y-3 pt-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
@@ -154,7 +201,7 @@ export function LangfuseModelsPanel({ org }: { org: string }) {
                 ["add", () => show("Add model price override"), "Add override"],
               ] as const
             ).map(([k, fn, label]) => (
-              <Btn key={k} onClick={fn} disabled={pending}>
+              <Btn key={k} onClick={fn} disabled={busy}>
                 {label}
               </Btn>
             ))}
@@ -183,7 +230,7 @@ export function LangfuseModelsPanel({ org }: { org: string }) {
                   m.label,
                   m.defaultModelName,
                   p ? rates(p) : fallback,
-                  <Btn disabled={pending} onClick={() => openArmada(m)}>
+                  <Btn disabled={busy} onClick={() => openArmada(m)}>
                     Override
                   </Btn>,
                   m.status,
@@ -204,10 +251,10 @@ export function LangfuseModelsPanel({ org }: { org: string }) {
                     m.matchPattern,
                     rates(m.pricesPerMillion),
                     <>
-                      <Btn disabled={pending} onClick={() => show(`Edit ${m.modelName}`, m)}>
+                      <Btn disabled={busy} onClick={() => show(`Edit ${m.modelName}`, m)}>
                         Edit
                       </Btn>
-                      <Btn variant="destructive-outline" disabled={pending} onClick={() => del(m.id)}>
+                      <Btn variant="destructive-outline" disabled={busy} onClick={() => del(m.id)}>
                         {act === `del:${m.id}` ? "Deleting…" : "Delete"}
                       </Btn>
                     </>,
@@ -218,16 +265,16 @@ export function LangfuseModelsPanel({ org }: { org: string }) {
           </>
         )}
       </div>
-      <Dialog open={Boolean(draft)} onOpenChange={(v) => !pending && !v && close()}>
+      <Dialog open={Boolean(draft)} onOpenChange={(v) => !busy && !v && close()}>
         <DialogContent data-create-dialog className="sm:max-w-lg">
           <DialogHeader className="text-left">
             <DialogTitle>{draft?.title ?? "Model price override"}</DialogTitle>
             <DialogDescription>Custom USD per 1M token prices (regex supports optional (?i) prefix).</DialogDescription>
           </DialogHeader>
           {draft && (
-            <form className="space-y-4" onSubmit={save} aria-busy={pending}>
+            <form className="space-y-4" onSubmit={save} aria-busy={busy}>
               {draft.replaceId && <input type="hidden" name="replaceModelId" value={draft.replaceId} />}
-              <fieldset disabled={pending} className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <fieldset disabled={busy} className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 {FIELDS.map(([k = "", lbl = "", r = "", kind = ""]) => {
                   const num = kind === "2";
                   const className = ({ "1": "font-mono", "2": "tabular-nums" } as Record<string, string>)[kind];
@@ -248,11 +295,11 @@ export function LangfuseModelsPanel({ org }: { org: string }) {
                 </p>
               )}
               <div className="flex flex-col-reverse gap-2 border-t pt-4 sm:flex-row sm:justify-end">
-                <Btn onClick={close} disabled={pending}>
+                <Btn onClick={close} disabled={busy}>
                   Cancel
                 </Btn>
-                <Button type="submit" disabled={pending}>
-                  {pending ? "Saving…" : "Save override"}
+                <Button type="submit" disabled={busy}>
+                  {busy ? "Saving…" : "Save override"}
                 </Button>
               </div>
             </form>
