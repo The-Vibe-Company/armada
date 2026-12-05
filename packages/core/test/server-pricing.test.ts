@@ -203,3 +203,81 @@ test("GPT-6.2 token usage resolves public prices including cache reads and write
     expect(priceTurn({ ...turn, model: model! }, "codex", snapshot, "30m").usd).toBe(usd!);
   }
 });
+
+test("morph credentials use per_token billing in usage pricing context", () => {
+  const morph = createUsagePricingContext({
+    harness: "opencode",
+    credentialKind: "morph",
+    customEndpoint: false,
+    credentialId: "morph-cred",
+    credentialVersion: 1,
+  });
+  expect(morph.billing).toBe("per_token");
+});
+
+test("Anthropic catalog lookup resolves Claude [1m] and -YYYYMMDD suffixes cleanly without loosening custom endpoints or OpenAI", () => {
+  for (const model of ["claude-opus-5-5[1m]", "claude-sonnet-5-5-20261001", "claude-sonnet-5-5-20261001[1m]"]) {
+    const snapshot = resolvePrice({ provider: "anthropic", model, customEndpoint: false });
+    expect(snapshot).not.toBeNull();
+    expect(snapshot?.model).toBe(model);
+    const priced = priceTurn({ ...turn, model }, "claude", snapshot, "5m");
+    expect(priced.unknown).toBeNull();
+    expect(priced.usd).not.toBeNull();
+  }
+  expect(
+    resolvePrice({ provider: "anthropic", model: "claude-opus-4-5-20251101[1m]", customEndpoint: false }),
+  ).not.toBeNull();
+  expect(resolvePrice({ provider: "anthropic", model: "claude-opus-5-5[1m]", customEndpoint: true })).toBeNull();
+  expect(resolvePrice({ provider: "anthropic", model: "claude-opus-5-5[2m]", customEndpoint: false })).toBeNull();
+  expect(resolvePrice({ provider: "openai", model: "gpt-6.2-sol[1m]", customEndpoint: false })).toBeNull();
+});
+
+test("Codex omitted cacheWriteTokens prices as 0 only when OpenAI rates.cacheWrite is null", () => {
+  const noCacheWriteModel = "gpt-5.3-codex";
+  const snapshot = resolvePrice({ provider: "openai", model: noCacheWriteModel, customEndpoint: false });
+  expect(snapshot?.rates.cacheWrite).toBeNull();
+  const baseNoWrite = {
+    promptId: "p-codex",
+    model: noCacheWriteModel,
+    inputTokens: 1000,
+    cachedTokens: 200,
+    outputTokens: 300,
+    reasoningTokens: 0,
+  };
+  for (const sample of [baseNoWrite, { ...baseNoWrite, cacheWriteTokens: null }] satisfies TurnTokenUsage[]) {
+    const priced = priceTurn(sample, "codex", snapshot);
+    expect(priced.unknown).toBeNull();
+    expect(priced.usd).not.toBeNull();
+  }
+  expect(priceTurn({ ...turn, model: noCacheWriteModel, cacheWriteTokens: -1 }, "codex", snapshot).unknown).toBe(
+    "tokens",
+  );
+  expect(priceTurn({ ...turn, model: noCacheWriteModel, cacheWriteTokens: 1.5 }, "codex", snapshot).unknown).toBe(
+    "tokens",
+  );
+  expect(priceTurn({ ...turn, model: noCacheWriteModel, cacheWriteTokens: 10 }, "codex", snapshot).unknown).toBe(
+    "price",
+  );
+  const withCacheWrite = resolvePrice({ provider: "openai", model: "gpt-6.2-sol", customEndpoint: false });
+  expect(withCacheWrite?.rates.cacheWrite).not.toBeNull();
+  expect(priceTurn({ ...baseNoWrite, model: "gpt-6.2-sol" }, "codex", withCacheWrite).unknown).toBe("tokens");
+  expect(
+    priceTurn({ ...baseNoWrite, model: "gpt-6.2-sol", cacheWriteTokens: null }, "codex", withCacheWrite).unknown,
+  ).toBe("tokens");
+  expect(
+    priceTurn(
+      { ...baseNoWrite, model: "custom", cacheWriteTokens: null },
+      "codex",
+      override({ ...rates, cacheWrite: null }),
+    ).unknown,
+  ).toBe("tokens");
+  const claudeNullWrite = resolvePrice({
+    provider: "anthropic",
+    model: "claude-opus-5-5",
+    customEndpoint: false,
+    connection: { id: "c", revision: "1", rates: { ...rates, cacheWrite: null } },
+  });
+  expect(
+    priceTurn({ ...turn, model: "claude-opus-5-5", cacheWriteTokens: null }, "claude", claudeNullWrite).unknown,
+  ).toBe("tokens");
+});

@@ -21,10 +21,17 @@ export interface PriceSnapshot {
 }
 export interface PriceContext {
   provider: PriceSnapshot["provider"];
-  /** Exact reported model ID. No suffix stripping or guessed aliases. */
+  /** Reported model ID; Anthropic catalog lookups normalize `[1m]` and `-YYYYMMDD` suffixes. */
   model: string | null;
   customEndpoint: boolean;
   connection?: { id: string; revision: string; rates: TokenRates };
+}
+
+function anthropicCatalogCandidates(model: string) {
+  const normalized = model.trim().toLowerCase();
+  const withoutWindow = normalized.replace(/\[1m\]$/, "");
+  const withoutDate = withoutWindow.replace(/-\d{8}$/, "");
+  return [...new Set([model, normalized, withoutWindow, withoutDate])];
 }
 
 /** Resolve once at admission and persist the returned value; no live network or viewer credentials. */
@@ -44,9 +51,16 @@ export function resolvePrice(context: PriceContext): PriceSnapshot | null {
     };
   }
   if (context.customEndpoint) return null;
-  const key = `${context.provider}/${context.model}`;
   const models = catalog.snapshot.models as Record<string, { rates: TokenRates; unsupported: boolean }>;
-  const entry = Object.hasOwn(models, key) ? models[key] : undefined;
+  const candidates = context.provider === "anthropic" ? anthropicCatalogCandidates(context.model) : [context.model];
+  let entry: { rates: TokenRates; unsupported: boolean } | undefined;
+  for (const candidate of candidates) {
+    const key = `${context.provider}/${candidate}`;
+    if (Object.hasOwn(models, key)) {
+      entry = models[key];
+      break;
+    }
+  }
   if (!entry) return null;
   return {
     schemaVersion: 1,
@@ -103,7 +117,16 @@ export function priceTurn(
     frozen.provider !== (harness === "claude" ? "anthropic" : "openai")
   )
     return unknown("price");
-  const { inputTokens: input, outputTokens: output, cachedTokens: cached, cacheWriteTokens: write } = turn;
+  const { inputTokens: input, outputTokens: output, cachedTokens: cached } = turn;
+  const rawWrite = turn.cacheWriteTokens;
+  const write =
+    rawWrite == null &&
+    harness === "codex" &&
+    frozen.source === "models.dev" &&
+    frozen.provider === "openai" &&
+    frozen.rates.cacheWrite === null
+      ? 0
+      : rawWrite;
   if (!count(input) || !count(output) || !count(cached) || !count(write)) return unknown("tokens");
   const reasoning = turn.reasoningTokens;
   if (reasoning != null && (!count(reasoning) || reasoning > output)) return unknown("tokens");
@@ -187,7 +210,7 @@ export function createUsagePricingContext(input: {
     input.credentialKind === "claude_oauth" ||
     input.credentialKind === "zai"
       ? { billing: "subscription" as const }
-      : ["openai", "anthropic", "opencode"].includes(input.credentialKind ?? "")
+      : ["openai", "anthropic", "opencode", "morph"].includes(input.credentialKind ?? "")
         ? { billing: "per_token" as const }
         : {}),
     credentialId: input.credentialId ?? null,

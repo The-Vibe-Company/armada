@@ -1,5 +1,5 @@
 import { sha256Hex } from "@armada/auth";
-import type { AccountPool, AccountSkip } from "@armada/core";
+import type { AccountPool, AccountSkip, UsagePricingContext } from "@armada/core";
 import {
   EncryptionKeyError,
   type GoldenActor,
@@ -117,9 +117,13 @@ export interface ModalLaunchAdmission {
   child?: ChildOperation;
   revalidateTemplate?(tx: Sql): Promise<void>;
   sandbox: ModalLaunchSandbox;
+  usagePricing?: UsagePricingContext;
   accountPool?: {
     pool: AccountPool;
-    prepared: ReadonlyMap<string, { credentialVersion: number; model: string; reasoningEffort: string }>;
+    prepared: ReadonlyMap<
+      string,
+      { credentialVersion: number; model: string; reasoningEffort: string; usagePricing?: UsagePricingContext }
+    >;
   };
   allocation: Omit<ModalLaunchAllocation, "size"> & { source: { kind: "snapshot" } };
   initialPrompt?: string;
@@ -410,6 +414,7 @@ export async function admitModalLaunch(
       if (!imageId) throw new GoldenError("conflict", "Modal golden snapshot image is unavailable.");
 
       let sandbox = plannedSandbox;
+      let usagePricing = input.usagePricing;
       let accountSkips: AccountSkip[] = [];
       if (input.accountPool) {
         const { pool, prepared } = input.accountPool;
@@ -421,7 +426,9 @@ export async function admitModalLaunch(
           prepared,
           input.force,
         );
-        sandbox = { ...sandbox, ...candidate, credentialId };
+        const { usagePricing: candidateUsagePricing, ...selectedCandidate } = candidate;
+        sandbox = { ...sandbox, ...selectedCandidate, credentialId };
+        usagePricing = candidateUsagePricing;
         accountSkips = skips;
       }
       const visibility = child || armadaAccess || sandbox.visibility === "private" ? "private" : golden.visibility;
@@ -465,6 +472,11 @@ export async function admitModalLaunch(
         },
         sandbox,
       );
+      if (usagePricing)
+        await createSqlSandboxStore(scopedRuntimeSql(tx), { turnModels: true }).recordUsagePricingContext!(
+          sandboxId,
+          usagePricing,
+        );
       if (child) await completeChildLaunchAdmission(tx, child);
       if (armadaAccess && scopedCredential)
         await registerSandboxArmadaParent(tx, actor, sandboxId, sandbox.goldenId, scopedCredential, armadaAccess);

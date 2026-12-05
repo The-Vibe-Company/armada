@@ -362,3 +362,92 @@ test.each([
     }
   },
 );
+
+test("admission book resolves Claude [1m] and -YYYYMMDD models and Codex omitted cacheWriteTokens through withServerCost", async () => {
+  const data = await fixture();
+  try {
+    const { db, p, store, saved, context } = await state(data);
+    const base = { inputTokens: 1000, outputTokens: 300, cachedTokens: 200, cacheWriteTokens: 100, reasoningTokens: 0 };
+    const suffixed: TurnTokenUsage[] = [
+      { promptId: "p-1m", model: "claude-opus-5-5[1m]", ...base },
+      { promptId: "p-dated", model: "claude-sonnet-5-5-20261001", ...base },
+    ];
+    await store.recordUsagePricingContext!(
+      saved.id,
+      createUsagePricingContext({
+        harness: "claude",
+        credentialKind: "claude_oauth",
+        customEndpoint: false,
+        credentialId: context.credentialId!,
+        credentialVersion: 1,
+      }),
+    );
+    await store.recordUsage!(saved.id, { turnCount: 2, turns: suffixed }, { observations: suffixed });
+    expect((await store.get(saved.id))?.usage?.cost).toMatchObject({
+      classification: "included_in_subscription",
+      basis: "api_equivalent",
+      usd: "0.01581",
+      unknown: null,
+      unpricedTurns: 0,
+    });
+
+    const add = (providerSandboxId: string, harness: "codex" | "claude", model: string) =>
+      insertSandboxFixture(db, {
+        id: crypto.randomUUID(),
+        provider: "modal",
+        providerSandboxId,
+        goldenId: saved.goldenId,
+        orgId: p.org,
+        ownerId: p.owner,
+        harness,
+        status: "ready",
+        model,
+        reasoningEffort: "medium",
+      });
+    const codex = await add("price-codex-null-write", "codex", "gpt-5.3-codex");
+    await store.recordUsagePricingContext!(
+      codex.id,
+      createUsagePricingContext({
+        harness: "codex",
+        credentialKind: "codex_auth",
+        customEndpoint: false,
+        credentialId: context.credentialId!,
+        credentialVersion: 1,
+      }),
+    );
+    const codexTurn: TurnTokenUsage = { ...base, promptId: "p-codex", model: "gpt-5.3-codex", cacheWriteTokens: null };
+    await store.recordUsage!(codex.id, { turnCount: 1, turns: [codexTurn] }, { observations: [codexTurn] });
+    const codexCost = (await store.get(codex.id))?.usage?.cost;
+    expect(codexCost).toMatchObject({
+      classification: "included_in_subscription",
+      basis: "api_equivalent",
+      unknown: null,
+      unpricedTurns: 0,
+    });
+    expect(codexCost?.usd).not.toBeNull();
+
+    const custom = await add("price-custom-endpoint", "claude", "claude-opus-5-5");
+    await store.recordUsagePricingContext!(
+      custom.id,
+      createUsagePricingContext({
+        harness: "claude",
+        credentialKind: "anthropic",
+        customEndpoint: true,
+        credentialId: context.credentialId!,
+        credentialVersion: 1,
+        modelPrices: {
+          "claude-opus-5-5": { input: "4", output: "20", cacheRead: "0.2", cacheWrite: "5", reasoning: null },
+        },
+      }),
+    );
+    await store.recordUsage!(custom.id, { turnCount: 1, turns: [suffixed[0]!] }, { observations: [suffixed[0]!] });
+    expect((await store.get(custom.id))?.usage?.cost).toMatchObject({
+      classification: "unknown",
+      usd: null,
+      unknown: "price",
+      unpricedTurns: 1,
+    });
+  } finally {
+    await data.close();
+  }
+});
