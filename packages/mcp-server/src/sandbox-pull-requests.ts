@@ -15,7 +15,7 @@ import {
 import { z } from "zod";
 import type { Job, JobKind, JobResult } from "./jobs/runner.ts";
 import { type createJobsStore, rescheduleRecurringJob, withJobLease } from "./jobs/store.ts";
-import { prScanExpediteEpoch, upsertLangfusePrLinkedScores } from "./langfuse.ts";
+import { prScanExpediteEpoch, upsertLangfusePrLinkedScores, upsertLangfusePrMergedScores } from "./langfuse.ts";
 import {
   clearPullRequestMergeProof,
   commitPullRequestScan,
@@ -537,23 +537,26 @@ export function createPullRequestScanJob(
       signal.throwIfAborted();
       const list = [...found.values()];
       if (github.encryptionKey && list.length > 0 && (await canDispatch())) {
-        const priorUrls = new Set(
+        const prior =
           (
-            (
-              await sql.query<{ pull_requests: SandboxPullRequest[] | null }>(
-                "select pull_requests from public.sandboxes where id=$1",
-                [row.id],
-              )
-            ).rows[0]?.pull_requests ?? []
-          ).map((pr) => pr.url.toLowerCase()),
+            await sql.query<{ pull_requests: SandboxPullRequest[] | null }>(
+              "select pull_requests from public.sandboxes where id=$1",
+              [row.id],
+            )
+          ).rows[0]?.pull_requests ?? [];
+        const priorByUrl = new Map(prior.map((pr) => [pr.url.toLowerCase(), pr]));
+        const hasNewPr = list.some((pr) => !priorByUrl.has(pr.url.toLowerCase()));
+        const hasNewlyMerged = list.some(
+          (pr) => pr.state === "merged" && priorByUrl.get(pr.url.toLowerCase())?.state !== "merged",
         );
-        if (list.some((pr) => !priorUrls.has(pr.url.toLowerCase()))) {
+        const scoreOpts = { send: options.langfuseFetch, signal, logError: options.logError ?? console.error };
+        for (const [shouldSend, upsert] of [
+          [hasNewPr, upsertLangfusePrLinkedScores],
+          [hasNewlyMerged, upsertLangfusePrMergedScores],
+        ] as const) {
+          if (!shouldSend) continue;
           try {
-            await upsertLangfusePrLinkedScores(sql, github.encryptionKey, row.id, {
-              send: options.langfuseFetch,
-              signal,
-              logError: options.logError ?? console.error,
-            });
+            await upsert(sql, github.encryptionKey, row.id, scoreOpts);
           } catch (error) {
             if (signal.aborted) throw error;
           }

@@ -6,7 +6,7 @@ import { createSqlData } from "../src/data.ts";
 import { createJobsRunner } from "../src/jobs/runner.ts";
 import { createJobsStore } from "../src/jobs/store.ts";
 import { createLangfuse } from "../src/langfuse.ts";
-import { langfusePrLinkedScore } from "../src/langfuse-spans.ts";
+import { langfusePrLinkedScore, langfusePrMergedScore } from "../src/langfuse-spans.ts";
 import { createSandboxLifecycle } from "../src/sandbox-lifecycle.ts";
 import { createPullRequestScanJob } from "../src/sandbox-pull-requests.ts";
 import { sqlOver } from "../src/sql.ts";
@@ -504,7 +504,13 @@ test("pr_scan unblocks after turn export expedite and upserts pr_linked=1 only o
     posts.push({ url: href, body: JSON.parse(String(init?.body ?? "{}")) });
     return new Response(null, { status: href.endsWith("/scores") ? scoreStatus : 200 });
   }) as typeof fetch;
-  const pull = {
+  const pull: {
+    number: number;
+    state: "open" | "closed";
+    merged_at: string | null;
+    head: { ref: string; sha: string; repo: { full_name: string } };
+    base: { repo: { full_name: string } };
+  } = {
     number: 12,
     state: "open",
     merged_at: null,
@@ -571,6 +577,24 @@ test("pr_scan unblocks after turn export expedite and upserts pr_linked=1 only o
     f.id,
   ]);
   await step(createJobsRunner(jobs, { pr_scan: makeScan(at + 20_000) }, undefined, () => () => {}));
+  expect(posts).toEqual([]);
+
+  pull.state = "closed";
+  pull.merged_at = "2026-12-01T00:00:00.000Z";
+  await f.db.query("update jobs set run_after=now()-interval '1 second' where kind='pr_scan' and sandbox_id=$1", [
+    f.id,
+  ]);
+  await step(createJobsRunner(jobs, { pr_scan: makeScan(at + 30_000) }, undefined, () => () => {}));
+  expect([(await f.data.sandboxes.get(f.id))?.pullRequests?.[0]?.state, posts]).toEqual([
+    "merged",
+    [{ url: "https://langfuse.test/api/public/scores", body: langfusePrMergedScore(f.id, "turn", true) }],
+  ]);
+
+  posts.length = 0;
+  await f.db.query("update jobs set run_after=now()-interval '1 second' where kind='pr_scan' and sandbox_id=$1", [
+    f.id,
+  ]);
+  await step(createJobsRunner(jobs, { pr_scan: makeScan(at + 35_000) }, undefined, () => () => {}));
   expect(posts).toEqual([]);
 
   await f.db.query("update sandboxes set pull_requests='[]'::jsonb where id=$1", [f.id]);

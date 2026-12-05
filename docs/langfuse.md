@@ -44,7 +44,7 @@ times out after five seconds. The response `status` is `ok` for success,
 unsuccessful responses. Outbound destination restrictions are tracked in #2587.
 
 Metadata mode exports timing, model/token usage, persisted estimated cost when
-known, turn status and a generic failure category, plus tool names, MCP servers,
+known, turn status and safe closed error codes (or a generic category), plus tool names, MCP servers,
 durations, statuses and IDs. Full mode additionally exports prompt/message text
 (capped at 64 KiB UTF-8 per field), tool inputs/results (capped at 32 KiB UTF-8
 with `input_truncated`/`output_truncated` flags), and failure text, which can
@@ -65,16 +65,16 @@ carries `application_secret_tainted`, always exports in metadata mode marked
 `content_withheld: application_secret_bindings`. In either mode such a turn also
 withholds provider- and sandbox-controlled strings: the trace name is fixed to
 `Armada sandbox`, spans use fixed names (`Armada turn`, `generation`, `tool`),
-and model names, MCP servers, usage metadata, agent-reported outcomes/branches,
-and turn-event PR scanning are omitted, leaving token counts, cost, and numeric
+and unknown model names, MCP servers, usage metadata, agent-reported outcomes/branches,
+and turn-event PR scanning are omitted, leaving token counts, known closed-enum Armada catalog `model.name`, cost, and numeric
 metrics. Subscription quotes remain estimates, not invoices; unavailable costs
 are omitted.
 
 ## Trace hierarchy, linking, and scores
 
 Each sandbox is one Langfuse session (`langfuse.session.id = sandboxId`). Each
-completed turn has a stable `traceId` with trace attributes propagated onto
-every span: `langfuse.trace.name` (e.g. `antigravity · owner/repo #123`, or
+completed turn has a stable `traceId` with trace attributes emitted on the root
+`agent` span only (not duplicated on child spans): `langfuse.trace.name` (e.g. `antigravity · owner/repo #123`, or
 fixed `Armada sandbox` when withheld), `langfuse.session.id`, `langfuse.user.id`
 (normalized `auth.users.email` when available, falling back to `owner_id`),
 `langfuse.release`, `langfuse.trace.tags` (OTLP `arrayValue`:
@@ -82,13 +82,13 @@ provider, harness, status, plus repo, `pr_linked`, template, golden, and models
 when trusted, or `content_withheld`), and `langfuse.trace.metadata.*` (`org_id`,
 `owner_id`, `user_email`, `provider`, `harness`, `prompt_id`, `pr_url`,
 `pr_number`, `pr_repo`, `pr_state`, `branch`, `head_sha`, `repo`, `repo_url`,
-`template_name`, `golden_name`, `requested_model`, `executed_models`,
+`template_name`, `golden_name`, `baseline_version`, `docker_host_name`, `machine_size`, `orchestrator_id`, `parent_sandbox_id`, `requested_model`, `executed_models`,
 `reasoning_effort`, `external_ref`, `status`, `tool_count`, `tool_error_count`,
 `turn_duration_ms`, `ttft_ms`).
 
-- **Root `agent` span**: turn timing, `langfuse.observation.level` (`ERROR` on failed turns, `WARNING` on interrupted turns or tool errors, `DEFAULT` otherwise), OTLP `status.message` on failed or interrupted turns (scrubbed failure reason capped at 512 bytes in full mode; safe generic category in metadata or withheld mode), 64 KiB scrubbed input/output caps in full mode, and turn status metadata.
-- **Child `generation` spans**: one child per distinct model row in turn usage (never comma-joined; literal `"default"` is filtered out), emitting all five non-null token dimensions (`input`, `output`, `cache_read_input_tokens`, `cache_creation_input_tokens`, `reasoning`), `cost_details`, `langfuse.observation.completion_start_time` (first assistant message timestamp for TTFT), OTLP `status.message` matching the root turn on failed or interrupted turns, and `langfuse.observation.metadata.*` breakdown dimensions (`harness`, `provider`, `org_id`, `owner_id`, `user_email`, plus `repo`, `repo_url`, and `template_name` when content is not withheld) for cost-by-user and cost-by-harness analytics on `observations`.
-- **Child `tool` spans**: `mcp_server`, individual `duration_ms` (separate from trace `turn_duration_ms`, with distinct spans when a `toolCallId` is reused after a terminal call), `level=ERROR` and OTLP `status.message` on error (scrubbed summary capped at 512 bytes in full mode; `tool_error` in metadata or withheld mode), and 32 KiB scrubbed caps on `input`/`output` with `input_truncated`/`output_truncated` flags.
+- **Root `agent` span**: turn timing (`langfuse.observation.metadata.duration_ms` alongside trace `turn_duration_ms`), `langfuse.observation.level` (`ERROR` on failed turns, `WARNING` on interrupted turns or tool errors, `DEFAULT` otherwise), OTLP `status.message` and `metadata.failure_reason` on failed or interrupted turns (scrubbed failure reason capped at 512 bytes in full mode; safe closed Armada error code such as `rate_limited`, `usage_limit_exceeded`, `context_length_exceeded`, `authentication_failed`, `invalid_harness_protocol`, or `harness_failed` in metadata or withheld mode, else `turn_failed`/`turn_interrupted`), `events_truncated_count` when `event_truncated` markers appear, 64 KiB scrubbed main-thread input/output caps in full mode, and turn status metadata.
+- **Child `generation` spans**: one child per distinct model row in turn usage (never comma-joined; literal `"default"` is filtered out), row-wise normalized non-null token dimensions (`input`, `output`, `cache_read_input_tokens`, `cache_creation_input_tokens`, `reasoning`), per-bucket `cost_details` (`input`, `output`, `cache_read_input_tokens`, `cache_creation_input_tokens`, `total`) from Armada pricing snapshots when priced, `langfuse.observation.completion_start_time` (first main-thread model text or tool output timestamp for TTFT), OTLP `status.message` matching the root turn on failed or interrupted turns, and `langfuse.observation.metadata.*` breakdown dimensions (`harness`, `provider`, `org_id`, `owner_id`, `user_email`, plus `repo`, `repo_url`, and `template_name` when content is not withheld) for cost-by-user and cost-by-harness analytics on `observations`.
+- **Child `tool` spans**: `mcp_server`, individual `duration_ms` (separate from trace `turn_duration_ms`, with distinct spans when a `toolCallId` is reused after a terminal call), nested under their spawning tool span when `parentToolUseId` matches a tool call in the turn, `level=ERROR` and OTLP `status.message` on error (scrubbed summary capped at 512 bytes in full mode; `tool_error` in metadata or withheld mode), and 32 KiB scrubbed caps on `input`/`output` with `input_truncated`/`output_truncated` flags.
 
 PR, repository, branch, head SHA, template, golden, and `external_ref` linking
 follows deterministic precedence: (1) `sandboxes.pull_requests`, (2)
@@ -103,8 +103,11 @@ strings, or fragments; repo/branch also falls back to `pull_request_source`,
 After OTLP `2xx`, Armada posts idempotent turn scores best-effort to
 `${host}/api/public/scores` with `id = sha256("${traceId}:${name}").slice(0, 32)`:
 `turn_success` (`BOOLEAN`), `tool_error_rate` (`NUMERIC`, when tools ran),
-`ttft_ms` (`NUMERIC`, when timing is complete), and `pr_linked` (`BOOLEAN`).
-Non-2xx score responses or transport errors never fail the trace export job.
+`ttft_ms` (`NUMERIC`, when timing is complete), `pr_linked` (`BOOLEAN`),
+`startup_ms` (`NUMERIC`, first turn when `sandbox_launch_stages` records `accepted` to `harness_ready`),
+`rate_limited` (`BOOLEAN`, when rate-limit/throttle events occurred), and `steered` (`BOOLEAN`, when `steer` events occurred).
+When `pr_scan` detects a tracked PR transitioning to `merged`, it posts `pr_merged` (`BOOLEAN`) best-effort for exported turns.
+Non-2xx score responses or transport errors never fail the trace export or PR scan job.
 
 ## Placement coverage and delivery bounds
 
