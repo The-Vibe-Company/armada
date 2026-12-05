@@ -1,5 +1,18 @@
 # Changelog
 
+## [14.17.0](https://github.com/The-Vibe-Company/armada/compare/v14.16.1...v14.17.0) (2026-12-05)
+
+
+### Features
+
+* **core:** upgrade snapshot baseline to v2 with SHA-256-verified uv and pnpm ([#4499](https://github.com/The-Vibe-Company/armada/issues/4499)) ([10cc0ad](https://github.com/The-Vibe-Company/armada/commit/10cc0ade6151dd9e07a9da568a0a32280f027ecf))
+
+
+### Bug Fixes
+
+* **agent-runtime:** sanitize OpenCode export tokens and preserve turn usage ([#4496](https://github.com/The-Vibe-Company/armada/issues/4496)) ([628e044](https://github.com/The-Vibe-Company/armada/commit/628e044b2a59adc07e9e75626931df63363f8789))
+* **langfuse:** preserve tool duration, error status messages, and reused toolCallIds ([#4497](https://github.com/The-Vibe-Company/armada/issues/4497)) ([da844a8](https://github.com/The-Vibe-Company/armada/commit/da844a8798e0489cf215a7c890ba1faf3c1f9464))
+
 ## [14.16.1](https://github.com/The-Vibe-Company/armada/compare/v14.16.0...v14.16.1) (2026-12-04)
 
 
