@@ -31,11 +31,8 @@ async function runExport(
 }
 
 const key = Buffer.alloc(32, 1).toString("base64");
-const encryptConfig = () =>
-  encryptSecret(
-    JSON.stringify({ host: "https://langfuse.test", publicKey: "public_placeholder", secretKey: "secret_placeholder" }),
-    key,
-  );
+const encryptConfig = (host = "https://langfuse.test") =>
+  encryptSecret(JSON.stringify({ host, publicKey: "public_placeholder", secretKey: "secret_placeholder" }), key);
 
 const events: AgentEvent[] = [
   { id: "start", at: 1000, promptId: "turn", kind: "prompt", status: "running", text: "customer_prompt" },
@@ -167,6 +164,9 @@ test("partial Langfuse settings updates preserve encrypted keys and disconnect c
     configured: true,
     counters: { exported: 0, failed: 0, dropped: 0 },
     lastExportAt: null,
+    queued: 0,
+    lastError: null,
+    dropReasons: {},
   });
   expect((await put({ host: "https://different.test" }))?.status).toBe(400);
   expect((await route(settingsRequest(people.org, "DELETE")))?.status).toBe(204);
@@ -467,6 +467,8 @@ type OtlpSpan = {
   spanId: string;
   parentSpanId?: string;
   name?: string;
+  startTimeUnixNano?: string;
+  endTimeUnixNano?: string;
   status?: { code: number; message?: string };
   attributes: { key: string; value: { stringValue?: string; arrayValue?: { values: { stringValue: string }[] } } }[];
 };
@@ -751,11 +753,16 @@ test("langfuseTurnScores are deterministic and score delivery failures never fai
     JSON.stringify([prFix("org/app", 7, "open", "feat/x")]),
   ]);
   const sent: { url: string; body: string }[] = [];
-  const exporter = createLangfuse(db, key, (async (url, init) => {
-    const href = String(url);
-    sent.push({ url: href, body: String(init?.body ?? "") });
-    return new Response(null, { status: href.endsWith("/scores") ? 500 : 200 });
-  }) as typeof fetch);
+  const exporter = createLangfuse(
+    db,
+    key,
+    (async (url, init) => {
+      const href = String(url);
+      sent.push({ url: href, body: String(init?.body ?? "") });
+      return new Response(null, { status: href.endsWith("/scores") ? 500 : 200 });
+    }) as typeof fetch,
+    { sleep: async () => {} },
+  );
   expect(await runExport(db, exporter, new AbortController().signal)).toBe(true);
   expect(sent[0]?.url).toBe("https://langfuse.test/api/public/otel/v1/traces");
   expect(sent[0]?.body).toContain("codex · org/app #7");
@@ -763,8 +770,14 @@ test("langfuseTurnScores are deterministic and score delivery failures never fai
   expect(sent.slice(1).map((r) => [r.url, JSON.parse(r.body)])).toMatchObject([
     ["https://langfuse.test/api/public/scores", { name: "turn_success", value: 0, dataType: "BOOLEAN" }],
     ["https://langfuse.test/api/public/scores", { name: "pr_linked", value: 1, dataType: "BOOLEAN" }],
+    ["https://langfuse.test/api/public/scores", { name: "turn_success", value: 0, dataType: "BOOLEAN" }],
+    ["https://langfuse.test/api/public/scores", { name: "pr_linked", value: 1, dataType: "BOOLEAN" }],
   ]);
   expect(await counters()).toEqual([{ exported: "1", failed: "0" }]);
+  const outcome = (
+    await db.query<{ outcome: Record<string, unknown> }>("select outcome from jobs where kind='langfuse_export'")
+  ).rows[0]!.outcome;
+  expect(outcome).toMatchObject({ result: "exported", scoresFailed: 2 });
 });
 
 test("usage_details exports disjoint buckets per harness without double counting", () => {
@@ -872,6 +885,9 @@ test("Langfuse logs secret-free failures, retries 5xx/429/timeout with capped ba
     },
     () => new Response("gw", { status: 502 }),
     () => new Response("down", { status: 500 }),
+    () => new Response("down", { status: 503 }),
+    () => new Response("slow", { status: 429 }),
+    () => new Response("down", { status: 500 }),
   ];
   let idx = 0;
   const exporter = createLangfuse(db, key, (async (_u, _i) => replies[idx++]!()) as typeof fetch, {
@@ -885,17 +901,24 @@ test("Langfuse logs secret-free failures, retries 5xx/429/timeout with capped ba
         [org],
       )
     ).rows[0]!;
-  for (const delay of [10_000, 20_000, 40_000, 60_000]) {
+  let totalDelayMs = 0;
+  for (const baseDelay of [10_000, 20_000, 40_000, 80_000, 160_000, 240_000, 240_000]) {
     expect(await runExport(db, exporter)).toBe(true);
     const st = await jobState();
-    expect([st.state, st.run_after.getTime() - baseMs]).toEqual(["queued", delay]);
+    const actualDelay = st.run_after.getTime() - baseMs;
+    expect(st.state).toBe("queued");
+    expect(actualDelay).toBeGreaterThanOrEqual(baseDelay);
+    expect(actualDelay).toBeLessThan(baseDelay + Math.floor(baseDelay * 0.1));
+    totalDelayMs += actualDelay;
     expect(await counters()).toEqual([]);
     await db.query("update jobs set run_after=now()-interval '1 second' where kind='langfuse_export'");
   }
+  expect(totalDelayMs).toBeGreaterThanOrEqual(790_000);
+  expect(totalDelayMs).toBeLessThanOrEqual(900_000);
   expect(await runExport(db, exporter)).toBe(true);
   expect((await jobState()).state).toBe("failed");
   expect(await counters()).toEqual([{ exported: "0", failed: "1" }]);
-  expect(logs).toHaveLength(5);
+  expect(logs).toHaveLength(8);
   expect([logs[0], logs[1], logs[2]]).toEqual([
     expect.stringContaining(`status=503 orgId=${org} sandboxId=`),
     expect.stringContaining("status=429"),
@@ -2045,4 +2068,282 @@ test("reused toolCallId across steps creates distinct TOOL spans with accurate d
     true,
   ).filter((s) => attr(s, "langfuse.observation.type") === "tool");
   expect(statusTerminated.map((s) => s.name)).toEqual(["first", "second"]);
+});
+
+const parseOtlp = (b: string) =>
+  (JSON.parse(b) as { resourceSpans: { scopeSpans: { spans: OtlpSpan[] }[] }[] }).resourceSpans[0]!.scopeSpans[0]!
+    .spans;
+const spanOf = (spans: OtlpSpan[], type: string) => spans.find((s) => attr(s, "langfuse.observation.type") === type)!;
+const encEv = (event: AgentEvent) => encryptSecret(JSON.stringify(event), key);
+const jobOf = async (db: Sql, sb: string) =>
+  (await db.query("select state,attempts,outcome from jobs where kind='langfuse_export' and sandbox_id=$1", [sb]))
+    .rows[0];
+const enqTurn = (db: Sql, sb: string, promptId: string) =>
+  db.query("select public.enqueue_webhook_turn($1,$2,'finished')", [sb, promptId]);
+
+async function seedReliability(db: Sql, ownerId: string, promptId: string, mode?: "full" | "metadata", pad?: string) {
+  const id = crypto.randomUUID();
+  const pricing = { schemaVersion: 1, basis: "estimated", usd: "0.025", inputs: pad ? { pad } : null };
+  const usage = {
+    turnCount: 1,
+    turns: [{ promptId, model: "claude-sonnet-4-6", inputTokens: 120, outputTokens: 45, cachedTokens: 10, pricing }],
+  };
+  await db.query(
+    `insert into sandboxes(id,golden_id,org_id,owner_id,boat_id,harness,status,boat_runtime,usage_turns)
+     select $1,id,org_id,owner_id,$3,'claude','ready',true,$4::jsonb from goldens where owner_id=$2 and visibility='private' limit 1`,
+    [id, ownerId, `boat_${promptId}_${id.slice(0, 6)}`, JSON.stringify(usage)],
+  );
+  if (mode)
+    await db.query(
+      `insert into org_langfuse(org_id,enabled,content_mode,config_enc) select org_id,true,$2,$3 from sandboxes where id=$1
+       on conflict(org_id) do update set enabled=true,content_mode=excluded.content_mode,config_enc=excluded.config_enc`,
+      [id, mode, await encryptConfig()],
+    );
+  return id;
+}
+
+async function recorder() {
+  const { db, people } = await database();
+  const sent: { url: string; body: string }[] = [];
+  const send = (async (url: Parameters<typeof fetch>[0], init?: RequestInit) => {
+    sent.push({ url: String(url), body: String(init?.body ?? "") });
+    return new Response(null, { status: 200 });
+  }) as typeof fetch;
+  return { db, people, sent, lf: createLangfuse(db, key, send, { sleep: async () => {} }) };
+}
+
+test("turns exceeding 2,000 runtime_events rows export via truncated metadata fallback", async () => {
+  const { db, people, sent, lf } = await recorder();
+  const sb = await seedReliability(db, people.owner, "many-rows", "full");
+  const delta = await encEv({
+    id: "d",
+    at: 1150,
+    promptId: "many-rows",
+    kind: "message",
+    messageId: "m1",
+    textMode: "delta",
+    partial: true,
+    text: "x",
+    tools: [],
+  });
+  await db.query(
+    "insert into runtime_events(sandbox_id,sequence,epoch,counted_prompt_id,event_enc) values($1,1,1,'many-rows',$2),($1,2102,1,null,$3)",
+    [
+      sb,
+      await encEv({ id: "s", at: 1000, promptId: "many-rows", kind: "prompt", status: "running", text: "p" }),
+      await encEv({ id: "e", at: 2000, promptId: "many-rows", kind: "prompt", status: "finished", text: "p" }),
+    ],
+  );
+  await db.query(
+    "insert into runtime_events(sandbox_id,sequence,epoch,counted_prompt_id,event_enc) select $1,n,1,null,$2 from generate_series(2,2101) n",
+    [sb, delta],
+  );
+  await enqTurn(db, sb, "many-rows");
+  expect(await runExport(db, lf)).toBe(true);
+  const [root, gen] = [spanOf(parseOtlp(sent[0]!.body), "agent"), spanOf(parseOtlp(sent[0]!.body), "generation")];
+  expect([
+    root.startTimeUnixNano,
+    root.endTimeUnixNano,
+    attr(root, "langfuse.observation.metadata.history_truncated"),
+    attr(root, "langfuse.observation.input"),
+    attr(gen, "langfuse.observation.usage_details"),
+    attr(gen, "langfuse.observation.cost_details"),
+    sent.slice(1).map((r) => (JSON.parse(r.body) as { name: string }).name),
+    await jobOf(db, sb),
+  ]).toEqual([
+    "1000000000",
+    "2000000000",
+    "true",
+    undefined,
+    '{"input":120,"output":45,"cache_read_input_tokens":10}',
+    '{"total":0.025}',
+    expect.arrayContaining(["turn_success", "ttft_ms", "pr_linked"]),
+    expect.objectContaining({
+      state: "done",
+      outcome: { promptId: "many-rows", result: "exported", historyTruncated: true, scoresFailed: 0 },
+    }),
+  ]);
+});
+
+test("turns exceeding 4 MiB runtime_events ciphertext still export tokens, cost, and scores", async () => {
+  const { db, people, sent, lf } = await recorder();
+  const sb = await seedReliability(db, people.owner, "huge-bytes", "full");
+  await db.query(
+    "insert into runtime_events(sandbox_id,sequence,epoch,counted_prompt_id,event_enc) values($1,1,1,'huge-bytes',$2)",
+    [sb, Buffer.alloc(4 * 1024 * 1024 + 1024, 0x61)],
+  );
+  await enqTurn(db, sb, "huge-bytes");
+  expect(await runExport(db, lf)).toBe(true);
+  const spans = parseOtlp(sent[0]!.body);
+  expect([
+    attr(spanOf(spans, "agent"), "langfuse.observation.metadata.history_truncated"),
+    attr(spanOf(spans, "generation"), "langfuse.observation.cost_details"),
+    (await db.query("select exported::text,dropped::text from org_langfuse_export_stats where org_id=$1", [people.org]))
+      .rows[0],
+  ]).toEqual(["true", '{"total":0.025}', { exported: "1", dropped: "0" }]);
+});
+
+test("OTLP body > 4 MiB degrades from full to metadata mode and drops only if metadata exceeds 4 MiB", async () => {
+  const { db, people, sent, lf } = await recorder();
+  const sb = await seedReliability(db, people.owner, "otlp-big", "full");
+  const heavy = { payload: '"'.repeat(14_000) };
+  const tools = Array.from({ length: 45 }, (_, i) => ({
+    id: `tc-${i}`,
+    name: "run",
+    input: heavy,
+    result: { isError: false, output: heavy },
+  }));
+  await db.query(
+    "insert into runtime_events(sandbox_id,sequence,epoch,counted_prompt_id,event_enc) values($1,1,1,'otlp-big',$2),($1,2,1,null,$3),($1,3,1,null,$4)",
+    [
+      sb,
+      await encEv({ id: "s", at: 1000, promptId: "otlp-big", kind: "prompt", status: "running", text: "go" }),
+      await encEv({ id: "t", at: 1100, promptId: "otlp-big", kind: "message", partial: false, text: "", tools }),
+      await encEv({ id: "e", at: 2000, promptId: "otlp-big", kind: "prompt", status: "finished", text: "go" }),
+    ],
+  );
+  await enqTurn(db, sb, "otlp-big");
+  expect(await runExport(db, lf)).toBe(true);
+  const exportedTools = parseOtlp(sent[0]!.body).filter((s) => attr(s, "langfuse.observation.type") === "tool");
+  expect([
+    Buffer.byteLength(sent[0]!.body) <= 4 * 1024 * 1024,
+    exportedTools.length,
+    attr(exportedTools[0]!, "langfuse.observation.input"),
+  ]).toEqual([true, 45, undefined]);
+});
+
+test("OTLP body > 4 MiB even in metadata mode drops with dropReason payload_too_large", async () => {
+  const { db, people, sent, lf } = await recorder();
+  const sb = await seedReliability(db, people.owner, "meta-big", "metadata", "a".repeat(4 * 1024 * 1024 + 1024));
+  await enqTurn(db, sb, "meta-big");
+  expect(await runExport(db, lf)).toBe(true);
+  expect([sent.length, await jobOf(db, sb)]).toEqual([
+    0,
+    expect.objectContaining({
+      state: "done",
+      outcome: { promptId: "meta-big", result: "dropped", dropReason: "payload_too_large" },
+    }),
+  ]);
+});
+
+test("admin GET /langfuse exposes queued, lastError, and dropReasons while non-admin receives only enabled and contentMode", async () => {
+  const { db, people } = await database();
+  let [nowMs, status] = [1_750_000_000_000, 503];
+  const lf = createLangfuse(db, key, (async (_u, _i) => new Response("err", { status })) as typeof fetch, {
+    now: () => nowMs,
+    sleep: async () => {},
+  });
+  for (const [promptId, st, disable] of [
+    ["p-retry", 503, false],
+    ["p-fail", 401, false],
+    ["p-drop", 200, true],
+  ] as const) {
+    nowMs += 5_000;
+    status = st;
+    const sb = await seedReliability(db, people.owner, promptId, "metadata");
+    await enqTurn(db, sb, promptId);
+    if (disable) await db.query("update org_langfuse set enabled=false where org_id=$1", [people.org]);
+    expect(await runExport(db, lf)).toBe(true);
+  }
+  await db.query(
+    `insert into jobs(kind,org_id,idem_key,state,max_attempts,outcome)
+     values('langfuse_export',$1,'other-q','queued',35,'{"promptId":"x"}'::jsonb),
+           ('langfuse_export',$1,'other-d','done',35,'{"promptId":"y","result":"dropped","dropReason":"missing_sandbox"}'::jsonb)`,
+    [people.otherOrg],
+  );
+  const readAs = async (userId: string, role: "admin" | "member") =>
+    (await lf.route(async () => ({
+      ok: true,
+      caller: { userId, via: "service", orgs: [{ orgId: people.org, role }] },
+    }))(settingsRequest(people.org, "GET")))!.json();
+  expect([await readAs(people.admin, "admin"), await readAs(people.member, "member")]).toEqual([
+    {
+      enabled: false,
+      contentMode: "metadata",
+      host: "https://langfuse.test",
+      publicKey: "public_placeholder",
+      configured: true,
+      counters: { exported: 0, failed: 1, dropped: 1 },
+      lastExportAt: null,
+      queued: 1,
+      lastError: { reason: "http_401", status: 401, at: new Date(1_750_000_010_000).toISOString() },
+      dropReasons: { disabled: 1 },
+    },
+    { enabled: false, contentMode: "metadata" },
+  ]);
+});
+
+test("concurrency > 1 with per-org pacing prevents a slow org from starving another org and scores retry once on 429/5xx", async () => {
+  const { db, people } = await database();
+  await db.query(
+    "insert into org_langfuse(org_id,enabled,content_mode,config_enc) values ($1,true,'metadata',$3),($2,true,'metadata',$4)",
+    [people.org, people.otherOrg, await encryptConfig("https://slow.test"), await encryptConfig("https://fast.test")],
+  );
+  const otherGolden = crypto.randomUUID();
+  await db.query(
+    "insert into goldens(id,org_id,owner_id,name,visibility,config) values($1,$2,$3,'g','org','{}'::jsonb)",
+    [otherGolden, people.otherOrg, people.admin],
+  );
+  const slowGates: (() => void)[] = [];
+  const slowStarted = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+  const fastDone = Promise.withResolvers<void>();
+  let [slowInFlight, maxSlow, slowIdx, fastScores] = [0, 0, 0, 0];
+  const send = (async (url: Parameters<typeof fetch>[0]) => {
+    const href = String(url);
+    if (href.startsWith("https://slow.test/api/public/otel/v1/traces")) {
+      maxSlow = Math.max(maxSlow, ++slowInFlight);
+      slowStarted[slowIdx++]?.resolve();
+      await new Promise<void>((r) => slowGates.push(r));
+      slowInFlight--;
+    } else if (href.startsWith("https://fast.test/api/public/otel/v1/traces")) fastDone.resolve();
+    else if (href.startsWith("https://fast.test/api/public/scores"))
+      return new Response(null, { status: ++fastScores <= 2 ? 429 : 200 });
+    return new Response(null, { status: 200 });
+  }) as typeof fetch;
+  const lf = createLangfuse(db, key, send, { sleep: async () => {} });
+  const slowIds: string[] = [];
+  for (let i = 0; i < 3; i++) {
+    const id = await seedReliability(db, people.owner, `slow-${i}`);
+    slowIds.push(id);
+    await enqTurn(db, id, `slow-${i}`);
+  }
+  const fastId = crypto.randomUUID();
+  await db.query(
+    "insert into sandboxes(id,golden_id,org_id,owner_id,boat_id,harness,status,boat_runtime) values($1,$2,$3,$4,'boat_fast','codex','ready',true)",
+    [fastId, otherGolden, people.otherOrg, people.admin],
+  );
+  await enqTurn(db, fastId, "fast-0");
+  const baseStore = createJobsStore(db);
+  const thirdYielded = Promise.withResolvers<void>();
+  const store: JobStore = {
+    ...baseStore,
+    async complete(job, owner, result) {
+      const ok = await baseStore.complete(job, owner, result);
+      if (job.sandbox_id === slowIds[2] && result.status === "retry" && result.unattempted) thirdYielded.resolve();
+      return ok;
+    },
+  };
+  const errors: string[] = [];
+  const runner = createJobsRunner(store, { langfuse_export: lf.exportJob }, (l) => errors.push(l));
+  const sig = new AbortController().signal;
+  for (const gate of [slowStarted[0]!.promise, slowStarted[1]!.promise, thirdYielded.promise, fastDone.promise]) {
+    expect(await runner.reconcileOne(sig)).toBe(true);
+    await gate;
+  }
+  expect([lf.exportJob.concurrency, maxSlow, await jobOf(db, slowIds[2]!)]).toEqual([
+    4,
+    2,
+    expect.objectContaining({ state: "queued", attempts: 0 }),
+  ]);
+  while (slowGates.length) slowGates.shift()!();
+  await runner.drain();
+  runner.stopAdmission();
+  expect([errors, fastScores, await jobOf(db, fastId)]).toEqual([
+    [],
+    4,
+    expect.objectContaining({
+      state: "done",
+      outcome: expect.objectContaining({ result: "exported", scoresFailed: 0 }),
+    }),
+  ]);
 });
