@@ -15,6 +15,42 @@ import {
 import { createOpenCodeRetryObserver } from "./opencode-retry-events.ts";
 import type { Driver, DriverContext, DriverResumeContext, Turn } from "./protocol.ts";
 
+const MAX_STDERR_BYTES = 4096;
+
+function sanitizeTokensForImport(tokens: unknown) {
+  if (!record(tokens) || !Object.hasOwn(tokens, "total")) return tokens;
+  if (typeof tokens.total === "number" && Number.isFinite(tokens.total)) return tokens;
+  const { total: _, ...rest } = tokens;
+  return rest;
+}
+
+function sanitizeExportForImport(saved: Record<string, unknown>) {
+  if (!Array.isArray(saved.messages)) return saved;
+  return {
+    ...saved,
+    messages: saved.messages.map((message: unknown) => {
+      if (!record(message)) return message;
+      let next = message;
+      if (record(message.info) && Object.hasOwn(message.info, "tokens")) {
+        const tokens = sanitizeTokensForImport(message.info.tokens);
+        if (tokens !== message.info.tokens) next = { ...next, info: { ...message.info, tokens } };
+      }
+      if (Array.isArray(message.parts)) {
+        let changed = false;
+        const parts = message.parts.map((part: unknown) => {
+          if (!record(part) || !Object.hasOwn(part, "tokens")) return part;
+          const tokens = sanitizeTokensForImport(part.tokens);
+          if (tokens === part.tokens) return part;
+          changed = true;
+          return { ...part, tokens };
+        });
+        if (changed) next = { ...next, parts };
+      }
+      return next;
+    }),
+  };
+}
+
 /** Preserve native sessions as sanitized vendor JSON exports, never the SQLite database/auth/cache. */
 export class OpenCodeDriver implements Driver {
   private acp: AcpDriver;
@@ -40,12 +76,29 @@ export class OpenCodeDriver implements Driver {
     if (!/^[A-Za-z0-9_-]{1,256}$/.test(id)) throw new HarnessError("invalid_harness_protocol");
     return join(this.options.root, "sessions", `${id}.json`);
   }
-  private async command(args: string[], cwd: string): Promise<string> {
+  private redactDiagnostic(text: string) {
+    return (this.options.redactToolText ?? this.options.redact)(text);
+  }
+  private async command(args: string[], cwd: string, emit?: DriverContext["emit"]): Promise<string> {
     const child = this.children.spawn(this.options.executable, args, {
       cwd,
       env: this.options.env,
     });
-    child.stderr.resume();
+    const readStderr = (async () => {
+      let text = "";
+      let bytes = 0;
+      let truncated = false;
+      child.stderr.setEncoding("utf8");
+      for await (const chunk of child.stderr) {
+        if (truncated) continue;
+        bytes += Buffer.byteLength(chunk);
+        if (bytes > MAX_STDERR_BYTES) {
+          truncated = true;
+          text = "";
+        } else text += chunk;
+      }
+      return { text, truncated };
+    })().catch(() => ({ text: "", truncated: true }));
     const exited = new Promise<number | null>((resolve) => {
       child.once("exit", resolve);
       child.once("error", () => resolve(null));
@@ -60,11 +113,23 @@ export class OpenCodeDriver implements Driver {
         if (size > 32 * 1024 * 1024) throw new HarnessError("invalid_harness_protocol");
         parts.push(Buffer.from(chunk));
       }
-      if ((await exited) !== 0) throw new HarnessError("harness_failed");
+      const exitCode = await exited;
+      const stderr = await readStderr;
+      if (exitCode !== 0) {
+        if (emit && (stderr.truncated || stderr.text || exitCode !== null)) {
+          const redacted = stderr.truncated || !stderr.text ? "" : this.redactDiagnostic(stderr.text);
+          const data = stderr.truncated
+            ? { command: args[0], exitCode, truncated: true }
+            : { command: args[0], exitCode, ...(redacted ? { text: redacted } : {}), truncated: false };
+          emit({ kind: "other", type: "harness_stderr", data });
+        }
+        throw new HarnessError("harness_failed");
+      }
       return Buffer.concat(parts).toString("utf8");
     } finally {
       clearTimeout(timer);
       await this.children.release(child);
+      await readStderr;
     }
   }
   private async restore(id: string, cwd: string) {
@@ -86,10 +151,21 @@ export class OpenCodeDriver implements Driver {
       ),
     );
   }
-  private async save(id: string, cwd: string) {
-    const saved = JSON.parse(await this.command(["export", id], cwd));
-    if (saved?.info?.id !== id || !Array.isArray(saved.messages)) throw new HarnessError("invalid_harness_protocol");
+  private async exportSession(id: string, cwd: string, emit?: DriverContext["emit"]) {
+    const raw = await this.command(["export", id], cwd, emit);
+    let saved: unknown;
+    try {
+      saved = JSON.parse(raw);
+    } catch {
+      throw new HarnessError("invalid_harness_protocol");
+    }
+    if (!record(saved) || !record(saved.info) || saved.info.id !== id || !Array.isArray(saved.messages))
+      throw new HarnessError("invalid_harness_protocol");
+    return saved;
+  }
+  private async persistSession(id: string, cwd: string, saved: Record<string, unknown>, emit?: DriverContext["emit"]) {
     if (
+      Array.isArray(saved.messages) &&
       saved.messages.some(
         (message: unknown) =>
           record(message) &&
@@ -110,18 +186,18 @@ export class OpenCodeDriver implements Driver {
     await mkdir(join(this.options.root, "sessions"), { recursive: true, mode: 0o700 });
     const temp = `${path}.${crypto.randomUUID()}.tmp`;
     try {
+      const importable = sanitizeExportForImport(saved);
       const file = await open(temp, "wx", 0o600);
       try {
-        await file.writeFile(this.options.redact(JSON.stringify(saved)));
+        await file.writeFile(this.options.redact(JSON.stringify(importable)));
         await file.sync();
       } finally {
         await file.close();
       }
       // Verify that redaction preserved the pinned vendor's import schema before acknowledging continuity.
-      await this.command(["import", temp], cwd);
+      await this.command(["import", temp], cwd, emit);
       await rename(temp, path);
       await rm(`${path}.pending`, { force: true });
-      return saved as unknown;
     } finally {
       await rm(temp, { force: true });
     }
@@ -207,22 +283,24 @@ export class OpenCodeDriver implements Driver {
           );
           let throttle: { retryAfter?: string } | undefined;
           if (sessionId) {
+            let exported: Record<string, unknown> | null = null;
             try {
-              const saved = await this.save(sessionId, cwd);
-              if (!result.ok && !interrupted) throttle = exportedModelThrottle(saved, throttleBaseline);
+              exported = await this.exportSession(sessionId, cwd, c.emit);
+              await this.persistSession(sessionId, cwd, exported, c.emit);
+              if (!result.ok && !interrupted) throttle = exportedModelThrottle(exported, throttleBaseline);
               // A retry's init/auth/transport failure may export no new assistant at all.
               // Never mistake the preceding attempt's throttle for fresh evidence.
-              if (record(saved) && Array.isArray(saved.messages))
-                for (const message of saved.messages)
+              if (Array.isArray(exported.messages))
+                for (const message of exported.messages)
                   if (record(message) && record(message.info) && typeof message.info.id === "string")
                     throttleBaseline.add(message.info.id);
               if (!throttle) {
-                for (const proof of exportedToolProofs(saved, baseline, c.mcp))
+                for (const proof of exportedToolProofs(exported, baseline, c.mcp))
                   c.emit({ kind: "other", type: proof.type, data: proof.data });
-                c.emit({ kind: "other", type: "armada/turnUsage", data: exportedTurnUsage(saved, baseline) });
+                c.emit({ kind: "other", type: "armada/turnUsage", data: exportedTurnUsage(exported, baseline) });
               }
             } catch (error) {
-              c.emit({ kind: "other", type: "armada/turnUsage", data: exportedTurnUsage(null, baseline) });
+              c.emit({ kind: "other", type: "armada/turnUsage", data: exportedTurnUsage(exported, baseline) });
               throw error;
             }
           }

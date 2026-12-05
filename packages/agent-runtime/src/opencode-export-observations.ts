@@ -3,6 +3,29 @@ import type { McpConfiguration } from "./protocol.ts";
 
 const record = (value: unknown): value is Record<string, unknown> =>
   !!value && typeof value === "object" && !Array.isArray(value);
+const absent = (value: unknown): value is null | undefined => value === undefined || value === null;
+const count = (value: unknown): value is number =>
+  typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+
+function tokenCounts(value: unknown) {
+  if (!record(value) || !record(value.cache)) return undefined;
+  if (
+    !count(value.input) ||
+    !count(value.output) ||
+    !count(value.reasoning) ||
+    !count(value.cache.read) ||
+    !count(value.cache.write)
+  )
+    return undefined;
+  return {
+    input: value.input,
+    output: value.output,
+    reasoning: value.reasoning,
+    cacheRead: value.cache.read,
+    cacheWrite: value.cache.write,
+  };
+}
+
 /** The ACP prompt response contains only the final model step in this pin. Exported native messages own full-turn usage. */
 export function exportedTurnUsage(saved: unknown, baseline: Set<string>) {
   const missing = {
@@ -17,8 +40,7 @@ export function exportedTurnUsage(saved: unknown, baseline: Set<string>) {
   const totals = { inputTokens: 0, outputTokens: 0, cachedTokens: 0, cacheWriteTokens: 0, reasoningTokens: 0 };
   const models = new Set<string>(),
     ids = new Set<string>();
-  const count = (value: unknown): value is number =>
-    typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+  let measured = 0;
   for (const message of saved.messages) {
     if (!record(message) || !record(message.info)) return missing;
     const info = message.info;
@@ -27,34 +49,42 @@ export function exportedTurnUsage(saved: unknown, baseline: Set<string>) {
     if (baseline.has(info.id)) continue;
     if (ids.has(info.id)) return missing;
     ids.add(info.id);
-    const t = info.tokens;
+    if (!absent(info.time) && (!record(info.time) || (!absent(info.time.completed) && !count(info.time.completed))))
+      return missing;
+    if (!absent(info.finish) && typeof info.finish !== "string") return missing;
+    const finalized =
+      record(info.time) &&
+      count(info.time.completed) &&
+      typeof info.finish === "string" &&
+      info.finish !== "" &&
+      info.finish !== "error" &&
+      absent(info.error);
+    if (!finalized) {
+      if (absent(info.tokens)) continue;
+      const t = tokenCounts(info.tokens);
+      if (!t || t.input + t.output + t.reasoning + t.cacheRead + t.cacheWrite !== 0) return missing;
+      continue;
+    }
+    const t = tokenCounts(info.tokens);
     if (
-      !record(t) ||
-      !record(t.cache) ||
-      !record(info.time) ||
-      !count(info.time.completed) ||
-      typeof info.finish !== "string" ||
-      !count(t.total) ||
-      !count(t.input) ||
-      !count(t.output) ||
-      !count(t.reasoning) ||
-      !count(t.cache.read) ||
-      !count(t.cache.write) ||
+      !t ||
       typeof info.providerID !== "string" ||
-      typeof info.modelID !== "string"
+      !info.providerID ||
+      typeof info.modelID !== "string" ||
+      !info.modelID
     )
       return missing;
-    if (t.total !== t.input + t.output + t.reasoning + t.cache.read + t.cache.write) return missing;
+    measured++;
     models.add(`${info.providerID}/${info.modelID}`);
     totals.inputTokens += t.input;
     // Native OpenCode output excludes reasoning; Armada's output includes that subset.
     totals.outputTokens += t.output + t.reasoning;
     totals.reasoningTokens += t.reasoning;
-    totals.cachedTokens += t.cache.read;
-    totals.cacheWriteTokens += t.cache.write;
+    totals.cachedTokens += t.cacheRead;
+    totals.cacheWriteTokens += t.cacheWrite;
     if (Object.values(totals).some((value) => !count(value))) return missing;
   }
-  return ids.size ? { model: models.size === 1 ? [...models][0] : null, ...totals } : missing;
+  return measured ? { model: models.size === 1 ? [...models][0] : null, ...totals } : missing;
 }
 
 /** Native export, not ACP display titles, owns successful shell evidence. */
@@ -72,13 +102,12 @@ export function exportedToolProofs(saved: unknown, baseline: Set<string>, mcp?: 
     ids.add(id);
     if (baseline.has(id) || info.role !== "assistant") continue;
     if (info.sessionID !== saved.info.id) return [];
-    if (
-      !record(info.time) ||
-      !Number.isSafeInteger(info.time.completed) ||
-      (info.time.completed as number) < 0 ||
-      !Array.isArray(message.parts)
-    )
-      return [];
+    if (!Array.isArray(message.parts)) return [];
+    if (!record(info.time) || !count(info.time.completed)) {
+      if (!absent(info.time) && (!record(info.time) || !absent(info.time.completed))) return [];
+      if (message.parts.some((part) => record(part) && part.type === "tool")) return [];
+      continue;
+    }
     for (const part of message.parts) {
       if (!record(part) || part.type !== "tool" || typeof part.tool !== "string") continue;
       const nativeTool = part.tool;
