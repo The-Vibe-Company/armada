@@ -1,11 +1,11 @@
 import { expect, test } from "bun:test";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { OPENCODE_ENDPOINT_ENV, parseOpenCodeEndpoint } from "@armada/core";
 import { createRedactor, Journal, OpenCodeDriver } from "../src/index.ts";
 import { configureOpenCodeEndpoint } from "../src/opencode-endpoint.ts";
-import { exportedToolProofs } from "../src/opencode-export-observations.ts";
+import { exportedToolProofs, exportedTurnUsage } from "../src/opencode-export-observations.ts";
 
 // The local stdio/export fixture does not implement OpenCode's separate HTTP event server.
 // Observer wire/auth/filter behavior has its own fake-stream boundary test (no network).
@@ -383,4 +383,326 @@ test("Morph account reaches OpenCode through the generic compatible provider", a
   });
   expect(resolved.env.OPENCODE_API_KEY).toBeUndefined();
   expect(resolved.env[OPENCODE_ENDPOINT_ENV]).toBeUndefined();
+});
+
+const missingUsage = {
+  model: null,
+  inputTokens: null,
+  outputTokens: null,
+  cachedTokens: null,
+  cacheWriteTokens: null,
+  reasoningTokens: null,
+};
+
+const morphAssistant = (id: string, tokens: Record<string, unknown>, overrides: Record<string, unknown> = {}) => ({
+  info: {
+    id,
+    sessionID: "session-1",
+    role: "assistant",
+    providerID: "armada",
+    modelID: "morph-dsv41flash",
+    time: { created: 1, completed: 2 },
+    finish: "stop",
+    tokens,
+    ...overrides,
+  },
+  parts: [],
+});
+
+test.each([
+  { name: "omitted tokens.total", total: undefined },
+  { name: "null tokens.total", total: null },
+  { name: "clamped sum mismatch", total: 9999 },
+])("exportedTurnUsage sums Morph component tokens with $name and skips retried incomplete steps", ({ total }) => {
+  const tokenField = (input: number, output: number, reasoning: number, read: number, write: number) => ({
+    ...(total === undefined ? {} : { total }),
+    input,
+    output,
+    reasoning,
+    cache: { read, write },
+  });
+  const saved = {
+    info: { id: "session-1" },
+    messages: [
+      morphAssistant("baseline-msg", tokenField(999, 999, 0, 0, 0)),
+      {
+        info: {
+          id: "retry-no-tokens",
+          sessionID: "session-1",
+          role: "assistant",
+          time: { created: 1 },
+          error: { name: "APIError", data: { statusCode: 429 } },
+        },
+        parts: [],
+      },
+      {
+        info: {
+          id: "retry-zero-tokens",
+          sessionID: "session-1",
+          role: "assistant",
+          time: { created: 2 },
+          tokens: { total: null, input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+        },
+        parts: [],
+      },
+      morphAssistant("step-1", tokenField(240, 50, 15, 6272, 10), { finish: "tool-calls" }),
+      morphAssistant("step-2", tokenField(100, 30, 5, 1000, 0)),
+    ],
+  };
+  expect(exportedTurnUsage(saved, new Set(["baseline-msg"]))).toEqual({
+    model: "armada/morph-dsv41flash",
+    inputTokens: 340,
+    outputTokens: 100,
+    cachedTokens: 7272,
+    cacheWriteTokens: 10,
+    reasoningTokens: 20,
+  });
+});
+
+test.each([
+  {
+    name: "negative input",
+    messages: [morphAssistant("s1", { input: -1, output: 5, reasoning: 0, cache: { read: 0, write: 0 } })],
+  },
+  {
+    name: "non-integer output",
+    messages: [morphAssistant("s1", { input: 10, output: 2.5, reasoning: 0, cache: { read: 0, write: 0 } })],
+  },
+  {
+    name: "string cache read",
+    messages: [morphAssistant("s1", { input: 10, output: 5, reasoning: 0, cache: { read: "10", write: 0 } })],
+  },
+  {
+    name: "incomplete message with negative tokens",
+    messages: [
+      {
+        info: {
+          id: "bad-retry",
+          sessionID: "session-1",
+          role: "assistant",
+          time: { created: 1 },
+          tokens: { input: -5, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+        },
+        parts: [],
+      },
+      morphAssistant("s1", { input: 10, output: 5, reasoning: 0, cache: { read: 0, write: 0 } }),
+    ],
+  },
+  {
+    name: "only incomplete retried messages without finalized usage",
+    messages: [
+      {
+        info: {
+          id: "only-retry",
+          sessionID: "session-1",
+          role: "assistant",
+          time: { created: 1 },
+          error: { name: "APIError" },
+        },
+        parts: [],
+      },
+    ],
+  },
+  {
+    name: "duplicate assistant message id",
+    messages: [
+      morphAssistant("dup", { input: 10, output: 5, reasoning: 0, cache: { read: 0, write: 0 } }),
+      morphAssistant("dup", { input: 10, output: 5, reasoning: 0, cache: { read: 0, write: 0 } }),
+    ],
+  },
+])("exportedTurnUsage rejects malformed or unfinalized-only token payloads ($name)", ({ messages }) => {
+  expect(exportedTurnUsage({ info: { id: "session-1" }, messages }, new Set())).toEqual(missingUsage);
+});
+
+test("exportedToolProofs skips an earlier retried assistant message without tool parts", () => {
+  const retried = {
+    info: {
+      id: "retry-1",
+      sessionID: "session-1",
+      role: "assistant",
+      time: { created: 1 },
+      error: { name: "APIError" },
+    },
+    parts: [],
+  };
+  const completed = nativeToolMessage("new-tool", "shell");
+  expect(exportedToolProofs({ info: { id: "session-1" }, messages: [retried, completed] }, new Set())).toEqual([
+    shellReceipt("new-tool", "printf EXPECTED", "EXPECTED"),
+  ]);
+  expect(
+    exportedToolProofs(
+      {
+        info: { id: "session-1" },
+        messages: [{ info: { ...retried.info, error: undefined }, parts: completed.parts }],
+      },
+      new Set(),
+    ),
+  ).toEqual([]);
+});
+
+async function writeStrictOpenCodeExecutable(root: string) {
+  const acpFixture = JSON.stringify(`${import.meta.dir}/fixtures/acp.ts`);
+  const script = join(root, "strict-opencode.ts");
+  await writeFile(
+    script,
+    `#!/usr/bin/env bun
+import { readFileSync } from "node:fs";
+const command = process.argv[2];
+if (command === "acp") await import(${acpFixture});
+else if (command === "export") {
+  const tokens = { total: null, input: 240, output: 50, reasoning: 15, cache: { read: 6272, write: 0 } };
+  const parts: unknown[] = [
+    { id: "prt-text", sessionID: "session-1", messageID: "step-1", type: "text", text: "secret-export-value" },
+    { id: "prt-finish", sessionID: "session-1", messageID: "step-1", type: "step-finish", reason: "stop", cost: 0, tokens },
+    ...(process.env.INCLUDE_TASK_TOOL === "1"
+      ? [{ id: "prt-task", sessionID: "session-1", messageID: "step-1", type: "tool", tool: "task", callID: "c1", state: { status: "completed", metadata: { sessionId: "child-1" } } }]
+      : []),
+  ];
+  process.stdout.write(JSON.stringify({
+    info: { id: "session-1" },
+    messages: [
+      { info: { id: "retry-1", sessionID: "session-1", role: "assistant", providerID: "armada", modelID: "morph-dsv41flash", time: { created: 1 }, error: { name: "APIError", data: { statusCode: 429 } }, tokens: { total: null, input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } } }, parts: [] },
+      { info: { id: "step-1", sessionID: "session-1", role: "assistant", providerID: "armada", modelID: "morph-dsv41flash", time: { created: 2, completed: 3 }, finish: "stop", tokens }, parts },
+    ],
+  }));
+} else if (command === "import") {
+  if (process.env.FAIL_IMPORT === "1") {
+    process.stderr.write("import schema failed: private-stderr-secret\\n");
+    process.exit(1);
+  }
+  if (process.env.FAIL_IMPORT === "oversized") {
+    process.stderr.write("x".repeat(5000) + "private-stderr-secret\\n");
+    process.exit(1);
+  }
+  const raw = readFileSync(process.argv[3]!, "utf8");
+  if (raw.includes("secret-export-value")) process.exit(2);
+  const saved = JSON.parse(raw);
+  const check = (t: unknown) => {
+    if (!t || typeof t !== "object" || Array.isArray(t)) return;
+    if ("total" in t && (typeof (t as { total?: unknown }).total !== "number" || !Number.isFinite((t as { total?: unknown }).total))) {
+      process.stderr.write('Expected number | undefined, got null\\n  at ["tokens"]["total"]\\n');
+      process.exit(1);
+    }
+  };
+  for (const m of saved.messages) {
+    check(m?.info?.tokens);
+    for (const p of Array.isArray(m?.parts) ? m.parts : []) check(p?.tokens);
+  }
+} else process.exit(3);
+`,
+  );
+  await chmod(script, 0o700);
+  return script;
+}
+
+const expectedMorphUsage = {
+  model: "armada/morph-dsv41flash",
+  inputTokens: 240,
+  outputTokens: 65,
+  cachedTokens: 6272,
+  cacheWriteTokens: 0,
+  reasoningTokens: 15,
+};
+
+test("OpenCode sanitizes null tokens.total before strict import, preserves redaction, and finishes with Morph usage", async () => {
+  const root = await mkdtemp(join(tmpdir(), "opencode-strict-import-"));
+  const executable = await writeStrictOpenCodeExecutable(root);
+  const driver = new OpenCodeDriver({
+    createRetryObserver,
+    executable,
+    root: join(root, "opencode"),
+    cwd: root,
+    env: { PATH: process.env.PATH ?? "/usr/bin:/bin" },
+    redact: createRedactor(["secret-export-value"]),
+  });
+  const events: import("../src/protocol.ts").DriverEvent[] = [];
+  const sessions: string[] = [];
+  const context = {
+    request: { sandboxId: "s", harness: "opencode" as const, text: "hello" },
+    signal: new AbortController().signal,
+    emit: (event: import("../src/protocol.ts").DriverEvent) => events.push(event),
+    session: (id: string) => sessions.push(id),
+  };
+  try {
+    expect(await driver.start(context).done).toBe("finished");
+    expect(sessions).toEqual(["session-1"]);
+    const saved = await readFile(join(root, "opencode/sessions/session-1.json"), "utf8");
+    expect(saved).not.toContain("secret-export-value");
+    expect(saved).toContain("[REDACTED]");
+    expect(saved).not.toContain('"total":null');
+    expect(events.filter((e) => e.kind === "other" && e.type === "harness_stderr")).toEqual([]);
+    expect(events.filter((e) => e.kind === "other" && e.type === "armada/turnUsage")).toEqual([
+      { kind: "other", type: "armada/turnUsage", data: expectedMorphUsage },
+    ]);
+    expect(await driver.resumeSession({ ...context, sessionId: "session-1" })).toEqual({ sessionId: "session-1" });
+  } finally {
+    await driver.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("OpenCode preserves exported usage, emits bounded redacted stderr on import failure, and enforces task guard", async () => {
+  const root = await mkdtemp(join(tmpdir(), "opencode-import-failure-"));
+  const executable = await writeStrictOpenCodeExecutable(root);
+  const runCase = async (name: string, extraEnv: Record<string, string>) => {
+    const driverRoot = join(root, name);
+    const events: import("../src/protocol.ts").DriverEvent[] = [];
+    const driver = new OpenCodeDriver({
+      createRetryObserver,
+      executable,
+      root: driverRoot,
+      cwd: root,
+      env: { PATH: process.env.PATH ?? "/usr/bin:/bin", ...extraEnv },
+      redact: createRedactor(["secret-export-value", "private-stderr-secret"]),
+    });
+    const context = {
+      request: { sandboxId: "s", harness: "opencode" as const, text: "hello" },
+      signal: new AbortController().signal,
+      emit: (event: import("../src/protocol.ts").DriverEvent) => events.push(event),
+      session: () => {},
+    };
+    return { driver, driverRoot, events, context };
+  };
+  try {
+    const failed = await runCase("fail", { FAIL_IMPORT: "1" });
+    try {
+      await expect(failed.driver.start(failed.context).done).rejects.toThrow("harness_failed");
+      expect(failed.events.filter((e) => e.kind === "other" && e.type === "armada/turnUsage")).toEqual([
+        { kind: "other", type: "armada/turnUsage", data: expectedMorphUsage },
+      ]);
+      const stderr = failed.events.filter((e) => e.kind === "other" && e.type === "harness_stderr");
+      expect(stderr).toEqual([
+        {
+          kind: "other",
+          type: "harness_stderr",
+          data: { command: "import", exitCode: 1, text: "import schema failed: [REDACTED]\n", truncated: false },
+        },
+      ]);
+      await expect(failed.driver.resumeSession({ ...failed.context, sessionId: "session-1" })).rejects.toThrow(
+        "invalid_harness_protocol",
+      );
+    } finally {
+      await failed.driver.close();
+    }
+
+    const oversized = await runCase("oversized", { FAIL_IMPORT: "oversized" });
+    try {
+      await expect(oversized.driver.start(oversized.context).done).rejects.toThrow("harness_failed");
+      expect(oversized.events.filter((e) => e.kind === "other" && e.type === "harness_stderr")).toEqual([
+        { kind: "other", type: "harness_stderr", data: { command: "import", exitCode: 1, truncated: true } },
+      ]);
+    } finally {
+      await oversized.driver.close();
+    }
+
+    const task = await runCase("task", { INCLUDE_TASK_TOOL: "1" });
+    try {
+      await expect(task.driver.start(task.context).done).rejects.toThrow("invalid_harness_protocol");
+      await expect(readFile(join(task.driverRoot, "sessions/session-1.json"), "utf8")).rejects.toThrow();
+    } finally {
+      await task.driver.close();
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
 });
