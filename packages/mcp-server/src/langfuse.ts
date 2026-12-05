@@ -36,6 +36,7 @@ interface SettingsRow {
 export interface LangfuseOptions {
   logError?: (line: string) => void;
   now?: () => number;
+  sleep?: (ms: number, signal: AbortSignal) => Promise<void>;
 }
 class LangfuseInputError extends Error {}
 
@@ -46,7 +47,36 @@ const MODEL_SYNC_TTL_MS = 10 * 60 * 1000;
 const MODEL_SYNC_CACHE_MAX = 256;
 const SETTINGS_BODY_MAX_BYTES = 16384;
 const BASE_BACKOFF_MS = 10_000;
-const MAX_BACKOFF_MS = 60_000;
+const MAX_BACKOFF_MS = 240_000;
+const EXPORT_CONCURRENCY = 4;
+const MAX_IN_FLIGHT_PER_ORG = 2;
+const ORG_PACE_DELAY_MS = 2_000;
+const SCORE_RETRY_DELAY_MS = 100;
+const MAX_HISTORY_ROWS = 2000;
+const TRUNCATED_EDGE_ROWS = 100;
+const TRUNCATED_EDGE_BYTES = 1024 * 1024;
+
+function retryDelayMs(sandboxId: string, promptId: string, attempt: number) {
+  const base = Math.min(MAX_BACKOFF_MS, BASE_BACKOFF_MS * 2 ** Math.max(0, attempt - 1));
+  const seed = `${sandboxId}:${promptId}:${attempt}`;
+  let h = 2166136261;
+  for (let i = 0; i < seed.length; i++) h = Math.imul(h ^ seed.charCodeAt(i), 16777619);
+  return base + ((h >>> 0) % Math.max(1, Math.floor(base * 0.1)));
+}
+
+async function sleepAbortable(ms: number, signal: AbortSignal) {
+  if (ms <= 0 || signal.aborted) return;
+  await new Promise<void>((resolve) => {
+    const done = () => {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", done);
+      resolve();
+    };
+    const timer = setTimeout(done, ms);
+    timer.unref?.();
+    signal.addEventListener("abort", done, { once: true });
+  });
+}
 
 function errorReason(error: unknown) {
   if (error instanceof Error && error.name) return error.name.replace(/[^A-Za-z0-9_.-]/g, "_").slice(0, 64);
@@ -93,16 +123,26 @@ async function postLangfuseScore(
   orgId: string,
   sandboxId: string,
   requestSignal: AbortSignal = signal,
+  sleep: (ms: number, signal: AbortSignal) => Promise<void> = sleepAbortable,
 ) {
-  try {
-    const res = await send(`${config.host}/api/public/scores`, {
+  const sendOnce = () =>
+    send(`${config.host}/api/public/scores`, {
       method: "POST",
       redirect: "error",
       signal: AbortSignal.any([requestSignal, AbortSignal.timeout(REQUEST_TIMEOUT_MS)]),
       headers: { "content-type": "application/json", authorization: authorization(config) },
       body: JSON.stringify(score),
     });
+  try {
+    let res = await sendOnce();
     await res.body?.cancel().catch(() => {});
+    if (!res.ok && (res.status === 429 || res.status >= 500) && !requestSignal.aborted) {
+      await sleep(SCORE_RETRY_DELAY_MS, requestSignal);
+      if (!requestSignal.aborted) {
+        res = await sendOnce();
+        await res.body?.cancel().catch(() => {});
+      }
+    }
     if (!res.ok) {
       logError?.(`armada: langfuse score export failed status=${res.status} orgId=${orgId} sandboxId=${sandboxId}`);
       return false;
@@ -197,12 +237,17 @@ export async function upsertLangfusePrLinkedScores(
   }
   return updated;
 }
-/** Claims reserve an attempt; a job aborted this many times settles as failed. */
+/** Claims reserve an attempt; a job aborted or retried this many times settles as failed. */
 type ExportHandler = Parameters<typeof createJobsRunner>[1][string];
 
-const MAX_ABANDONED_ATTEMPTS = 5;
-/** Native history reads that outlived their deadline and still run detached. */
+const MAX_EXPORT_ATTEMPTS = 8;
+/** Bounded per-org in-flight cap prevents a slow host from starving other organizations. */
 type PromptEvent = Extract<AgentEvent, { kind: "prompt" }>;
+type DropReason = "disabled" | "missing_sandbox" | "payload_too_large" | "dispatch_aborted";
+type ExportTurnResult =
+  | { status: "exported"; historyTruncated: boolean; scoresFailed: number }
+  | { status: "dropped"; dropReason: DropReason; historyTruncated: boolean }
+  | { status: "retry" | "failed"; errorReason: string; httpStatus?: number; historyTruncated: boolean };
 interface ExportJob {
   sandbox_id: string;
   prompt_id: string;
@@ -219,6 +264,8 @@ interface ExportJob {
 export function createLangfuse(sql: Sql, key: string, send: typeof fetch = fetch, options: LangfuseOptions = {}) {
   const logError = options.logError;
   const now = options.now ?? (() => Date.now());
+  const sleep = options.sleep ?? sleepAbortable;
+  const inFlightByOrg = new Map<string, number>();
   const modelSyncCache = new Map<string, { allAt?: number; models: Map<string, number> }>();
   const syncCacheKey = (orgId: string, config: Config) => `${orgId}:${config.host}:${config.publicKey}`;
   const isFresh = (ts: number | undefined, current: number) =>
@@ -277,30 +324,59 @@ export function createLangfuse(sql: Sql, key: string, send: typeof fetch = fetch
       }
     }
   }
-  async function history(job: ExportJob): Promise<AgentEvent[] | null> {
-    if (job.runtime_ack === null) return [];
+  async function history(job: ExportJob): Promise<{ events: AgentEvent[]; truncated: boolean }> {
+    if (job.runtime_ack === null) return { events: [], truncated: false };
     // Read only this turn's window: from its first archived reference (the sparse
     // counted_prompt_id marker) to the settlement acknowledgement. Earlier turns
     // must not consume the bounds. Bound archive memory before fetching ciphertext.
     const args = [job.sandbox_id, job.runtime_ack, job.prompt_id];
     const window = `from public.runtime_events where sandbox_id=$1 and sequence<=$2 and sequence>=(
         select sequence from public.runtime_events where sandbox_id=$1 and counted_prompt_id=$3)`;
-    const size = await sql.query<{ bytes: string }>(
-      `select coalesce(sum(octet_length(event_enc)),0)::text as bytes ${window}`,
-      args,
-    );
-    if (Number(size.rows[0]?.bytes) > MAX_EXPORT_BYTES) return null;
-    const archive = await sql.query<{ event_enc: Uint8Array<ArrayBuffer> }>(
-      `select event_enc ${window} order by sequence limit 2001`,
-      args,
-    );
-    if (archive.rows.length > 2000) return null;
+    const stats = (
+      await sql.query<{ total_rows: number; bytes: string }>(
+        `select count(*)::int as total_rows, coalesce(sum(octet_length(event_enc)),0)::text as bytes ${window}`,
+        args,
+      )
+    ).rows[0];
+    const totalRows = stats?.total_rows ?? 0;
+    const totalBytes = Number(stats?.bytes ?? 0);
+    if (totalRows === 0) return { events: [], truncated: false };
+    const truncated = totalRows > MAX_HISTORY_ROWS || totalBytes > MAX_EXPORT_BYTES;
+    const archive = truncated
+      ? await sql.query<{ event_enc: Uint8Array<ArrayBuffer> }>(
+          `with w as (select sequence, event_enc, octet_length(event_enc) as b ${window}),
+           h as (select sequence, event_enc from (select sequence, event_enc, sum(b) over (order by sequence asc) as c from (select sequence, event_enc, b from w order by sequence asc limit ${TRUNCATED_EDGE_ROWS}) x) y where c <= ${TRUNCATED_EDGE_BYTES}),
+           t as (select sequence, event_enc from (select sequence, event_enc, sum(b) over (order by sequence desc) as c from (select sequence, event_enc, b from w order by sequence desc limit ${TRUNCATED_EDGE_ROWS}) x) y where c <= ${TRUNCATED_EDGE_BYTES})
+           select event_enc from (select distinct on (sequence) sequence, event_enc from (select * from h union all select * from t) u order by sequence asc) s`,
+          args,
+        )
+      : await sql.query<{ event_enc: Uint8Array<ArrayBuffer> }>(
+          `select event_enc ${window} order by sequence limit ${MAX_HISTORY_ROWS}`,
+          args,
+        );
     const events: AgentEvent[] = [];
+    let firstAssistantSeen = false;
     for (const { event_enc } of archive.rows) {
       const event = JSON.parse(await decryptSecret(event_enc, key)) as AgentEvent;
-      if (event.promptId === job.prompt_id) events.push(event);
+      if (event.promptId !== job.prompt_id) continue;
+      if (truncated && event.kind === "message" && event.partial && event.tools.length === 0) {
+        if (!firstAssistantSeen && !event.retracted && event.responseKind !== "tool_result" && event.text.length > 0) {
+          firstAssistantSeen = true;
+          events.push(event);
+        }
+        continue;
+      }
+      if (
+        event.kind === "message" &&
+        !event.retracted &&
+        event.responseKind !== "tool_result" &&
+        event.text.length > 0
+      ) {
+        firstAssistantSeen = true;
+      }
+      events.push(event);
     }
-    return events;
+    return { events, truncated };
   }
 
   /** Docker keeps its secret references only in the sealed launch request; an unreadable one withholds content. */
@@ -322,10 +398,9 @@ export function createLangfuse(sql: Sql, key: string, send: typeof fetch = fetch
     job: ExportJob,
     signal: AbortSignal,
     canDispatch: () => Promise<boolean>,
-  ): Promise<"exported" | "failed" | "retry" | "dropped"> {
-    if (!job.config_enc) return "dropped";
-    const events = await history(job);
-    if (!events) return "dropped";
+  ): Promise<ExportTurnResult> {
+    if (!job.config_enc) return { status: "dropped", dropReason: "disabled", historyTruncated: false };
+    const { events, truncated: historyTruncated } = await history(job);
     const terminal = events.findLast((e): e is PromptEvent => e.kind === "prompt" && isFinalPromptStatus(e.status));
     const turnEvents = events.filter((e) => e.kind !== "prompt" || !isFinalPromptStatus(e.status));
     turnEvents.push({
@@ -369,7 +444,7 @@ export function createLangfuse(sql: Sql, key: string, send: typeof fetch = fetch
       [job.sandbox_id, job.org_id, job.prompt_id],
     );
     const sandbox = snapshot.rows[0];
-    if (!sandbox) return "dropped";
+    if (!sandbox) return { status: "dropped", dropReason: "missing_sandbox", historyTruncated };
     const persisted = sandbox.turns?.filter((turn) => turn.promptId === job.prompt_id) ?? [];
     const usage = persisted.some((turn) => turn.model !== null || turn.inputTokens != null || turn.outputTokens != null)
       ? persisted
@@ -386,25 +461,31 @@ export function createLangfuse(sql: Sql, key: string, send: typeof fetch = fetch
       historyUnavailable: job.runtime_ack === null,
       ...(withheld ? { contentWithheld: "application_secret_bindings" } : {}),
     };
-    const spans = langfuseSpans(
-      job.sandbox_id,
-      turnEvents,
-      usage,
-      job.content_mode === "full" && !withheld,
-      marks,
-      sandbox,
-    );
-    const body = JSON.stringify({
-      resourceSpans: [
-        {
-          resource: { attributes: [{ key: "service.name", value: { stringValue: "armada-server" } }] },
-          scopeSpans: [{ scope: { name: "armada" }, spans }],
-        },
-      ],
-    });
-    if (Buffer.byteLength(body) > MAX_EXPORT_BYTES) return "dropped";
+    const serializeBody = (full: boolean) => {
+      const spans = langfuseSpans(job.sandbox_id, turnEvents, usage, full, marks, sandbox);
+      if (historyTruncated) {
+        const root = spans.find((span) => !span.parentSpanId);
+        root?.attributes.push({
+          key: "langfuse.observation.metadata.history_truncated",
+          value: { stringValue: "true" },
+        });
+      }
+      return JSON.stringify({
+        resourceSpans: [
+          {
+            resource: { attributes: [{ key: "service.name", value: { stringValue: "armada-server" } }] },
+            scopeSpans: [{ scope: { name: "armada" }, spans }],
+          },
+        ],
+      });
+    };
+    const requestedFull = job.content_mode === "full" && !withheld && !historyTruncated;
+    let body = serializeBody(requestedFull);
+    if (Buffer.byteLength(body) > MAX_EXPORT_BYTES && requestedFull) body = serializeBody(false);
+    if (Buffer.byteLength(body) > MAX_EXPORT_BYTES)
+      return { status: "dropped", dropReason: "payload_too_large", historyTruncated };
     const config = JSON.parse(await decryptSecret(job.config_enc, key)) as Config;
-    if (!(await canDispatch())) return "dropped";
+    if (!(await canDispatch())) return { status: "dropped", dropReason: "dispatch_aborted", historyTruncated };
     signal.throwIfAborted();
     if (!withheld) {
       const seen = new Set<string>();
@@ -439,22 +520,31 @@ export function createLangfuse(sql: Sql, key: string, send: typeof fetch = fetch
       });
     } catch (error) {
       if (signal.aborted) throw error;
+      const reason = errorReason(error);
       logError?.(
-        `armada: langfuse trace export error reason=${errorReason(error)} orgId=${job.org_id} sandboxId=${job.sandbox_id}`,
+        `armada: langfuse trace export error reason=${reason} orgId=${job.org_id} sandboxId=${job.sandbox_id}`,
       );
-      return "retry";
+      return { status: "retry", errorReason: reason, historyTruncated };
     }
     await response.body?.cancel().catch(() => {});
     if (!response.ok) {
       logError?.(
         `armada: langfuse trace export failed status=${response.status} orgId=${job.org_id} sandboxId=${job.sandbox_id}`,
       );
-      return response.status === 429 || response.status >= 500 ? "retry" : "failed";
+      return {
+        status: response.status === 429 || response.status >= 500 ? "retry" : "failed",
+        errorReason: `http_${response.status}`,
+        httpStatus: response.status,
+        historyTruncated,
+      };
     }
     const scores = langfuseTurnScores(job.sandbox_id, turnEvents, sandbox, marks);
-    await Promise.allSettled(
-      scores.map((score) => postLangfuseScore(send, config, score, signal, logError, job.org_id, job.sandbox_id)),
+    const scoreResults = await Promise.allSettled(
+      scores.map((score) =>
+        postLangfuseScore(send, config, score, signal, logError, job.org_id, job.sandbox_id, signal, sleep),
+      ),
     );
+    let scoresFailed = scoreResults.filter((r) => r.status !== "fulfilled" || !r.value).length;
     if (scores.some((score) => score.name === "pr_linked" && score.value === 0) && !signal.aborted) {
       const linked = (
         await sql.query<{ linked: boolean }>(
@@ -462,8 +552,8 @@ export function createLangfuse(sql: Sql, key: string, send: typeof fetch = fetch
           [job.sandbox_id, job.org_id],
         )
       ).rows[0]?.linked;
-      if (linked)
-        await postLangfuseScore(
+      if (linked) {
+        const ok = await postLangfuseScore(
           send,
           config,
           langfusePrLinkedScore(job.sandbox_id, job.prompt_id, true),
@@ -471,16 +561,30 @@ export function createLangfuse(sql: Sql, key: string, send: typeof fetch = fetch
           logError,
           job.org_id,
           job.sandbox_id,
+          signal,
+          sleep,
         );
+        if (!ok) scoresFailed++;
+      }
     }
-    return "exported";
+    return { status: "exported", historyTruncated, scoresFailed };
   }
 
   const exportJob: ExportHandler = {
-    concurrency: 1,
+    concurrency: EXPORT_CONCURRENCY,
     async run(claim, { signal: leaseSignal, canDispatch }) {
       const signal = AbortSignal.any([leaseSignal, AbortSignal.timeout(30_000)]);
-      const { promptId, historyRetries = 0 } = claim.outcome as { promptId: string; historyRetries?: number };
+      const prev = (claim.outcome && typeof claim.outcome === "object" ? claim.outcome : {}) as {
+        promptId: string;
+        historyRetries?: number;
+        errorReason?: string;
+        httpStatus?: number;
+      };
+      const { promptId, historyRetries = 0 } = prev;
+      const baseOutcome: Record<string, unknown> = {
+        promptId,
+        ...(historyRetries ? { historyRetries } : {}),
+      };
       const job = (
         await sql.query<ExportJob>(
           `select j.sandbox_id,j.prompt_id,j.org_id,j.runtime_ack,j.terminal_status,
@@ -503,27 +607,68 @@ export function createLangfuse(sql: Sql, key: string, send: typeof fetch = fetch
       ).rows[0];
       if (!job) return { status: "done" };
 
+      const active = inFlightByOrg.get(job.org_id) ?? 0;
+      if (active >= MAX_IN_FLIGHT_PER_ORG)
+        return { status: "retry", after: new Date(now() + ORG_PACE_DELAY_MS), unattempted: true };
+
       const effectiveAttempts = claim.attempts - historyRetries;
-      const outcome =
-        effectiveAttempts > MAX_ABANDONED_ATTEMPTS || claim.attempts > claim.max_attempts
-          ? "failed"
-          : await exportTurn(job, signal, canDispatch).catch((error: unknown) => {
-              if (signal.aborted) throw error;
-              logError?.(
-                `armada: langfuse trace export error reason=${errorReason(error)} orgId=${job.org_id} sandboxId=${job.sandbox_id}`,
-              );
-              return "failed" as const;
-            });
-      signal.throwIfAborted();
-      if (outcome === "retry" && effectiveAttempts < MAX_ABANDONED_ATTEMPTS && claim.attempts < claim.max_attempts) {
-        const delay = Math.min(MAX_BACKOFF_MS, BASE_BACKOFF_MS * 2 ** Math.max(0, effectiveAttempts - 1));
-        return { status: "retry", after: new Date(now() + delay) };
+      inFlightByOrg.set(job.org_id, active + 1);
+      let outcome: ExportTurnResult;
+      try {
+        outcome =
+          effectiveAttempts > MAX_EXPORT_ATTEMPTS || claim.attempts > claim.max_attempts
+            ? {
+                status: "failed",
+                errorReason: prev.errorReason ?? "max_attempts_exceeded",
+                ...(prev.httpStatus !== undefined ? { httpStatus: prev.httpStatus } : {}),
+                historyTruncated: false,
+              }
+            : await exportTurn(job, signal, canDispatch).catch((error: unknown) => {
+                if (signal.aborted) throw error;
+                const reason = errorReason(error);
+                logError?.(
+                  `armada: langfuse trace export error reason=${reason} orgId=${job.org_id} sandboxId=${job.sandbox_id}`,
+                );
+                return { status: "failed" as const, errorReason: reason, historyTruncated: false };
+              });
+      } finally {
+        const remaining = (inFlightByOrg.get(job.org_id) ?? 1) - 1;
+        if (remaining <= 0) inFlightByOrg.delete(job.org_id);
+        else inFlightByOrg.set(job.org_id, remaining);
       }
-      const finalOutcome = outcome === "retry" ? "failed" : outcome;
+      signal.throwIfAborted();
+      const errorFields =
+        outcome.status === "retry" || outcome.status === "failed"
+          ? {
+              errorReason: outcome.errorReason,
+              ...(outcome.httpStatus !== undefined ? { httpStatus: outcome.httpStatus } : {}),
+              errorAt: new Date(now()).toISOString(),
+            }
+          : {};
+      if (
+        outcome.status === "retry" &&
+        effectiveAttempts < MAX_EXPORT_ATTEMPTS &&
+        claim.attempts < claim.max_attempts
+      ) {
+        return {
+          status: "retry",
+          after: new Date(now() + retryDelayMs(job.sandbox_id, job.prompt_id, effectiveAttempts)),
+          outcome: { ...baseOutcome, ...errorFields, ...(outcome.historyTruncated ? { historyTruncated: true } : {}) },
+        };
+      }
+      const finalOutcome = outcome.status === "retry" ? "failed" : outcome.status;
+      const recordOutcome: Record<string, unknown> = {
+        ...baseOutcome,
+        result: finalOutcome,
+        ...errorFields,
+        ...(outcome.historyTruncated ? { historyTruncated: true } : {}),
+        ...(outcome.status === "dropped" ? { dropReason: outcome.dropReason } : {}),
+        ...(outcome.status === "exported" ? { scoresFailed: outcome.scoresFailed } : {}),
+      };
       return {
         ...(finalOutcome === "failed"
-          ? { status: "fail", reason: "langfuse_export_failed" }
-          : { status: "done", outcome: { ...(claim.outcome as Record<string, unknown>), result: finalOutcome } }),
+          ? { status: "fail", reason: "langfuse_export_failed", outcome: recordOutcome }
+          : { status: "done", outcome: recordOutcome }),
         async commit(tx) {
           await tx.query(
             `insert into public.org_langfuse_export_stats as stats(org_id,exported,failed,dropped,last_export_at)
@@ -683,6 +828,40 @@ export function createLangfuse(sql: Sql, key: string, send: typeof fetch = fetch
             )
           ).rows[0];
           const config = await storedConfig(row);
+          const diag = (
+            await sql.query<{
+              queued: number;
+              reason: string | null;
+              status: string | null;
+              at: Date | string | null;
+              drops: Record<string, number> | null;
+            }>(
+              `with j as (select id, state, outcome, created_at from public.jobs where kind='langfuse_export' and org_id=$1),
+               e as (
+                 select coalesce(outcome->'evidence'->>'errorReason', outcome->>'errorReason', outcome->>'reason') as reason,
+                   coalesce(outcome->'evidence'->>'httpStatus', outcome->>'httpStatus') as status,
+                   coalesce((outcome->'evidence'->>'errorAt')::timestamptz, (outcome->>'errorAt')::timestamptz, created_at) as at
+                 from j where state='failed' or (state in ('queued','leased') and outcome->>'errorReason' is not null)
+                 order by at desc, id desc limit 1
+               ),
+               d as (
+                 select outcome->>'dropReason' as k, count(*)::int as n from j
+                 where state='done' and outcome->>'result'='dropped' and outcome->>'dropReason' is not null group by 1
+               )
+               select (select count(*)::int from j where state in ('queued','leased')) as queued,
+                 (select reason from e) as reason, (select status from e) as status, (select at from e) as at,
+                 coalesce((select jsonb_object_agg(k, n) from d), '{}'::jsonb) as drops`,
+              [orgId],
+            )
+          ).rows[0];
+          const lastError =
+            diag?.reason && diag.at
+              ? {
+                  reason: diag.reason,
+                  status: diag.status !== null ? Number(diag.status) : null,
+                  at: diag.at instanceof Date ? diag.at.toISOString() : String(diag.at),
+                }
+              : null;
           return Response.json(
             {
               enabled: row?.enabled ?? false,
@@ -696,6 +875,9 @@ export function createLangfuse(sql: Sql, key: string, send: typeof fetch = fetch
                 dropped: Number(row?.dropped ?? 0),
               },
               lastExportAt: row?.last_export_at ?? null,
+              queued: Number(diag?.queued ?? 0),
+              lastError,
+              dropReasons: diag?.drops ?? {},
             },
             { headers },
           );

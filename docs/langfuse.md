@@ -25,8 +25,12 @@ user-JWT table access.
 
 GET returns `enabled` and `contentMode` to organization members. For admins it
 also returns `host`, `publicKey`, `configured` (whether credentials are stored),
-durable organization counters, and `lastExportAt` (the last successful export
-time, or null). The existing `content_mode` field remains available to admins
+durable organization counters, `lastExportAt` (the last successful export
+time, or null), `queued` (the count of queued or leased export jobs for the
+organization), `lastError` (`{ reason, status, at }` for the most recent failed
+or retrying export, or `null`), and `dropReasons` (counts of dropped exports
+grouped by `dropReason`, such as `disabled`, `missing_sandbox`,
+`payload_too_large`, or `dispatch_aborted`). The existing `content_mode` field remains available to admins
 with saved settings. The secret key is write-only. DELETE removes configuration
 and disables future exports.
 
@@ -115,17 +119,32 @@ When start timing is unavailable, Armada emits an instant observation marked
 settlement status and observation time. Turns settled before export was enabled
 are not backfilled.
 
-Pending export identities survive server restarts. A worker leases each job and
-records the outcome and organization counters together. An unfinished lease
-can be reclaimed after expiry; each claim reserves an attempt, and a job
-abandoned five times by worker timeouts or shutdown settles as `failed`. Runtime history is read per turn, from the
-turn's first archived event to its settlement, and is bounded at 2,000 records
-and 4 MiB of ciphertext, and each outbound payload is bounded at 4 MiB.
-Oversized exports and jobs whose settings were disabled before delivery count
-as `dropped`. Transport, decryption and export-processing failures count as
-`failed`. Requests time out after five seconds, reject redirects, and failed
-requests are counted without an automatic retry. A restart during delivery
-can replay the same stable trace, observation, and score IDs. Disabling may leave an in-flight
+Pending export identities survive server restarts. Export workers run with
+bounded concurrency (`4` concurrent jobs overall, capped at `2` in-flight per
+organization so a slow host cannot starve other organizations). A worker leases
+each job and records structured outcome diagnostics (`result`, `dropReason`,
+`errorReason`, `httpStatus`, `historyTruncated`, `scoresFailed`) in
+`jobs.outcome` alongside durable organization counters. An unfinished lease can
+be reclaimed after expiry; each claim reserves an attempt. Runtime history is
+read per turn, from the turn's first archived event to its settlement. When a
+turn's archived history exceeds 2,000 records or 4 MiB of ciphertext, Armada
+degrades gracefully to a bounded head/tail truncated metadata export marked
+`history_truncated: true` (`historyTruncated: true` in `jobs.outcome`) so
+tokens, cost, timing, and scores are still exported instead of silently
+dropped. Each outbound OTLP payload is bounded at 4 MiB; if a `full`-mode
+payload exceeds 4 MiB, Armada retries serialization in `metadata` mode and only
+marks the job `dropped` (`dropReason: "payload_too_large"`) if even metadata
+mode exceeds 4 MiB. Jobs whose settings were disabled before delivery
+(`disabled`), whose sandbox disappeared (`missing_sandbox`), or whose dispatch
+fence aborted (`dispatch_aborted`) also count as `dropped`. Requests time out
+after five seconds and reject redirects. Transient HTTP `429`, `5xx`, and
+transport errors are retried automatically with exponential backoff (10s base,
+4m cap, deterministic bounded jitter) across up to 8 attempts (~13–15 minutes
+total) before settling as `failed`, while permanent `4xx` errors (such as `400`,
+`401`, `403`) fail fast. Best-effort score delivery performs one quick retry on
+`429`/`5xx` and tracks remaining failures in `jobs.outcome.scoresFailed`
+without failing the trace export. A restart during delivery can replay the same
+stable trace, observation, and score IDs. Disabling may leave an in-flight
 request running. Settings are resolved when the job is claimed.
 
 Deployment requires the Langfuse export migration, the normal encryption key,
