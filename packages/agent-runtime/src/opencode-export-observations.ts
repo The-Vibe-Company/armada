@@ -52,22 +52,22 @@ export function exportedTurnUsage(saved: unknown, baseline: Set<string>) {
     if (!absent(info.time) && (!record(info.time) || (!absent(info.time.completed) && !count(info.time.completed))))
       return missing;
     if (!absent(info.finish) && typeof info.finish !== "string") return missing;
-    const finalized =
-      record(info.time) &&
-      count(info.time.completed) &&
-      typeof info.finish === "string" &&
-      info.finish !== "" &&
-      info.finish !== "error" &&
-      absent(info.error);
-    if (!finalized) {
-      if (absent(info.tokens)) continue;
-      const t = tokenCounts(info.tokens);
-      if (!t || t.input + t.output + t.reasoning + t.cacheRead + t.cacheWrite !== 0) return missing;
-      continue;
-    }
-    const t = tokenCounts(info.tokens);
+    const parsedTokens = absent(info.tokens) ? undefined : tokenCounts(info.tokens);
+    if (!absent(info.tokens) && !parsedTokens) return missing;
+    const completed = record(info.time) && count(info.time.completed) && absent(info.error);
+    const hasValidFinish = typeof info.finish === "string" && info.finish !== "" && info.finish !== "error";
+    const hasNonZeroTokens =
+      parsedTokens !== undefined &&
+      parsedTokens.input +
+        parsedTokens.output +
+        parsedTokens.reasoning +
+        parsedTokens.cacheRead +
+        parsedTokens.cacheWrite >
+        0;
+    const finalized = completed && (hasValidFinish || (absent(info.finish) && hasNonZeroTokens));
+    if (!finalized) continue;
     if (
-      !t ||
+      !parsedTokens ||
       typeof info.providerID !== "string" ||
       !info.providerID ||
       typeof info.modelID !== "string" ||
@@ -76,12 +76,12 @@ export function exportedTurnUsage(saved: unknown, baseline: Set<string>) {
       return missing;
     measured++;
     models.add(`${info.providerID}/${info.modelID}`);
-    totals.inputTokens += t.input;
+    totals.inputTokens += parsedTokens.input;
     // Native OpenCode output excludes reasoning; Armada's output includes that subset.
-    totals.outputTokens += t.output + t.reasoning;
-    totals.reasoningTokens += t.reasoning;
-    totals.cachedTokens += t.cacheRead;
-    totals.cacheWriteTokens += t.cacheWrite;
+    totals.outputTokens += parsedTokens.output + parsedTokens.reasoning;
+    totals.reasoningTokens += parsedTokens.reasoning;
+    totals.cachedTokens += parsedTokens.cacheRead;
+    totals.cacheWriteTokens += parsedTokens.cacheWrite;
     if (Object.values(totals).some((value) => !count(value))) return missing;
   }
   return measured ? { model: models.size === 1 ? [...models][0] : null, ...totals } : missing;

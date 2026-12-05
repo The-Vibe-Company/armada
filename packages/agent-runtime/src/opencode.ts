@@ -16,6 +16,22 @@ import { createOpenCodeRetryObserver } from "./opencode-retry-events.ts";
 import type { Driver, DriverContext, DriverResumeContext, Turn } from "./protocol.ts";
 
 const MAX_STDERR_BYTES = 4096;
+const MAX_STDOUT_BYTES = 32 * 1024 * 1024;
+const MAX_DIAGNOSTIC_PREVIEW_BYTES = 256;
+const MAX_DIAGNOSTIC_SCAN_CHARS = 8192;
+
+function boundUtf8(text: string, maxBytes: number) {
+  if (Buffer.byteLength(text, "utf8") <= maxBytes) return text;
+  let bytes = 0;
+  let end = 0;
+  for (const ch of text) {
+    const size = Buffer.byteLength(ch, "utf8");
+    if (bytes + size > maxBytes) break;
+    bytes += size;
+    end += ch.length;
+  }
+  return text.slice(0, end);
+}
 
 function sanitizeTokensForImport(tokens: unknown) {
   if (!record(tokens) || !Object.hasOwn(tokens, "total")) return tokens;
@@ -65,6 +81,7 @@ export class OpenCodeDriver implements Driver {
       redact(text: string): string;
       redactToolText?(text: string): string;
       createRetryObserver?: typeof createOpenCodeRetryObserver;
+      maxStdoutBytes?: number;
     },
   ) {
     this.acp = new AcpDriver({ ...options, args: ["acp"] });
@@ -72,12 +89,57 @@ export class OpenCodeDriver implements Driver {
   configureReadableVariables(variables: Record<string, string>) {
     this.acp.configureReadableVariables(variables);
   }
-  private path(id: string) {
-    if (!/^[A-Za-z0-9_-]{1,256}$/.test(id)) throw new HarnessError("invalid_harness_protocol");
-    return join(this.options.root, "sessions", `${id}.json`);
+  private get maxStdoutBytes() {
+    return this.options.maxStdoutBytes ?? MAX_STDOUT_BYTES;
   }
   private redactDiagnostic(text: string) {
     return (this.options.redactToolText ?? this.options.redact)(text);
+  }
+  private boundedDiagnosticPreview(text: string) {
+    const sample = text.length > MAX_DIAGNOSTIC_SCAN_CHARS ? text.slice(0, MAX_DIAGNOSTIC_SCAN_CHARS) : text;
+    return boundUtf8(this.redactDiagnostic(sample), MAX_DIAGNOSTIC_PREVIEW_BYTES);
+  }
+  private emitProtocolDiagnostic(
+    emit: DriverContext["emit"] | undefined,
+    data: { command: string; stage: string; stdoutBytes: number } & Record<string, unknown>,
+  ) {
+    emit?.({ kind: "other", type: "harness_diagnostic", data: { harness: "opencode", ...data } });
+  }
+  private emitExportShapeDiagnostic(
+    emit: DriverContext["emit"] | undefined,
+    command: "export" | "import",
+    stdoutBytes: number,
+    saved: unknown,
+    expectedId: string,
+  ) {
+    const savedRecord = record(saved) ? saved : undefined;
+    const savedInfo = savedRecord && record(savedRecord.info) ? savedRecord.info : undefined;
+    this.emitProtocolDiagnostic(emit, {
+      command,
+      stage: "export_shape",
+      stdoutBytes,
+      savedType: Array.isArray(saved) ? "array" : saved === null ? "null" : typeof saved,
+      hasInfo: savedInfo !== undefined,
+      infoIdMatches: savedInfo !== undefined && savedInfo.id === expectedId,
+      infoIdType: savedInfo !== undefined ? typeof savedInfo.id : "missing",
+      hasMessages: savedRecord !== undefined && Array.isArray(savedRecord.messages),
+      messageCount:
+        savedRecord !== undefined && Array.isArray(savedRecord.messages) ? savedRecord.messages.length : null,
+    });
+  }
+  private path(id: string, emit?: DriverContext["emit"], command = "export") {
+    if (!/^[A-Za-z0-9_-]{1,256}$/.test(id)) {
+      this.emitProtocolDiagnostic(emit, {
+        command,
+        stage: "session_id",
+        stdoutBytes: 0,
+        reason: "invalid_format",
+        sessionIdLength: id.length,
+        preview: this.boundedDiagnosticPreview(id),
+      });
+      throw new HarnessError("invalid_harness_protocol");
+    }
+    return join(this.options.root, "sessions", `${id}.json`);
   }
   private async command(args: string[], cwd: string, emit?: DriverContext["emit"]): Promise<string> {
     const child = this.children.spawn(this.options.executable, args, {
@@ -108,9 +170,18 @@ export class OpenCodeDriver implements Driver {
       child.stdin.end();
       const parts: Buffer[] = [];
       let size = 0;
+      const limitBytes = this.maxStdoutBytes;
       for await (const chunk of child.stdout) {
         size += chunk.length;
-        if (size > 32 * 1024 * 1024) throw new HarnessError("invalid_harness_protocol");
+        if (size > limitBytes) {
+          this.emitProtocolDiagnostic(emit, {
+            command: args[0] ?? "unknown",
+            stage: "stdout_limit",
+            stdoutBytes: size,
+            limitBytes,
+          });
+          throw new HarnessError("invalid_harness_protocol");
+        }
         parts.push(Buffer.from(chunk));
       }
       const exitCode = await exited;
@@ -132,19 +203,49 @@ export class OpenCodeDriver implements Driver {
       await readStderr;
     }
   }
-  private async restore(id: string, cwd: string) {
-    const path = this.path(id);
+  private async restore(id: string, cwd: string, emit?: DriverContext["emit"]) {
+    const path = this.path(id, emit, "import");
     const pending = await lstat(`${path}.pending`).catch((error: NodeJS.ErrnoException) => {
       if (error.code === "ENOENT") return undefined;
       throw error;
     });
-    if (pending) throw new HarnessError("invalid_harness_protocol");
-    const info = await lstat(path);
-    if (!info.isFile() || info.isSymbolicLink() || info.size > 32 * 1024 * 1024)
+    if (pending) {
+      this.emitProtocolDiagnostic(emit, { command: "import", stage: "restore_pending", stdoutBytes: 0 });
       throw new HarnessError("invalid_harness_protocol");
-    const saved = JSON.parse(await readFile(path, "utf8"));
-    if (saved?.info?.id !== id || !Array.isArray(saved.messages)) throw new HarnessError("invalid_harness_protocol");
-    await this.command(["import", path], cwd);
+    }
+    const info = await lstat(path);
+    const limitBytes = this.maxStdoutBytes;
+    if (!info.isFile() || info.isSymbolicLink() || info.size > limitBytes) {
+      this.emitProtocolDiagnostic(emit, {
+        command: "import",
+        stage: "restore_file",
+        stdoutBytes: info.size,
+        limitBytes,
+        isFile: info.isFile(),
+        isSymbolicLink: info.isSymbolicLink(),
+      });
+      throw new HarnessError("invalid_harness_protocol");
+    }
+    const raw = await readFile(path, "utf8");
+    const stdoutBytes = Buffer.byteLength(raw, "utf8");
+    let saved: unknown;
+    try {
+      saved = JSON.parse(raw);
+    } catch (error) {
+      this.emitProtocolDiagnostic(emit, {
+        command: "import",
+        stage: "json_parse",
+        stdoutBytes,
+        preview: this.boundedDiagnosticPreview(raw),
+        error: this.boundedDiagnosticPreview(error instanceof Error ? error.message : String(error)),
+      });
+      throw new HarnessError("invalid_harness_protocol");
+    }
+    if (!record(saved) || !record(saved.info) || saved.info.id !== id || !Array.isArray(saved.messages)) {
+      this.emitExportShapeDiagnostic(emit, "import", stdoutBytes, saved, id);
+      throw new HarnessError("invalid_harness_protocol");
+    }
+    await this.command(["import", path], cwd, emit);
     return new Set<string>(
       saved.messages.flatMap((message: unknown) =>
         record(message) && record(message.info) && typeof message.info.id === "string" ? [message.info.id] : [],
@@ -153,36 +254,61 @@ export class OpenCodeDriver implements Driver {
   }
   private async exportSession(id: string, cwd: string, emit?: DriverContext["emit"]) {
     const raw = await this.command(["export", id], cwd, emit);
+    const stdoutBytes = Buffer.byteLength(raw, "utf8");
     let saved: unknown;
     try {
       saved = JSON.parse(raw);
-    } catch {
+    } catch (error) {
+      this.emitProtocolDiagnostic(emit, {
+        command: "export",
+        stage: "json_parse",
+        stdoutBytes,
+        preview: this.boundedDiagnosticPreview(raw),
+        error: this.boundedDiagnosticPreview(error instanceof Error ? error.message : String(error)),
+      });
       throw new HarnessError("invalid_harness_protocol");
     }
-    if (!record(saved) || !record(saved.info) || saved.info.id !== id || !Array.isArray(saved.messages))
+    if (!record(saved) || !record(saved.info) || saved.info.id !== id || !Array.isArray(saved.messages)) {
+      this.emitExportShapeDiagnostic(emit, "export", stdoutBytes, saved, id);
       throw new HarnessError("invalid_harness_protocol");
-    return saved;
+    }
+    return { saved, stdoutBytes };
   }
-  private async persistSession(id: string, cwd: string, saved: Record<string, unknown>, emit?: DriverContext["emit"]) {
-    if (
-      Array.isArray(saved.messages) &&
-      saved.messages.some(
-        (message: unknown) =>
-          record(message) &&
-          Array.isArray(message.parts) &&
-          message.parts.some(
-            (part: unknown) =>
-              record(part) &&
-              part.type === "tool" &&
-              part.tool === "task" &&
-              record(part.state) &&
-              record(part.state.metadata) &&
-              typeof part.state.metadata.sessionId === "string",
-          ),
-      )
-    )
+  private async persistSession(
+    id: string,
+    cwd: string,
+    saved: Record<string, unknown>,
+    emit?: DriverContext["emit"],
+    stdoutBytes = 0,
+  ) {
+    let taskPartCount = 0;
+    if (Array.isArray(saved.messages)) {
+      for (const message of saved.messages) {
+        if (!record(message) || !Array.isArray(message.parts)) continue;
+        for (const part of message.parts) {
+          if (
+            record(part) &&
+            part.type === "tool" &&
+            part.tool === "task" &&
+            record(part.state) &&
+            record(part.state.metadata) &&
+            typeof part.state.metadata.sessionId === "string"
+          )
+            taskPartCount++;
+        }
+      }
+    }
+    if (taskPartCount > 0) {
+      this.emitProtocolDiagnostic(emit, {
+        command: "export",
+        stage: "task_tool_guard",
+        stdoutBytes,
+        messageCount: Array.isArray(saved.messages) ? saved.messages.length : 0,
+        taskPartCount,
+      });
       throw new HarnessError("invalid_harness_protocol");
-    const path = this.path(id);
+    }
+    const path = this.path(id, emit, "import");
     await mkdir(join(this.options.root, "sessions"), { recursive: true, mode: 0o700 });
     const temp = `${path}.${crypto.randomUUID()}.tmp`;
     try {
@@ -255,7 +381,7 @@ export class OpenCodeDriver implements Driver {
     };
     const ready = (async () => {
       const cwd = validateHarnessCwd(c.request.cwd ?? this.options.cwd);
-      const baseline = sessionId ? await this.restore(sessionId, cwd) : new Set<string>();
+      const baseline = sessionId ? await this.restore(sessionId, cwd, c.emit) : new Set<string>();
       c.signal.throwIfAborted();
       await mkdir(join(this.options.root, "sessions"), { recursive: true, mode: 0o700 });
       native = await startNative({
@@ -264,8 +390,9 @@ export class OpenCodeDriver implements Driver {
           if (event.kind !== "other" || event.type !== "armada/turnUsage") c.emit(event);
         },
         session: (id) => {
+          const path = this.path(id, c.emit, "acp");
+          writeFileSync(`${path}.pending`, "", { mode: 0o600, flag: "wx" });
           sessionId = id;
-          writeFileSync(`${this.path(id)}.pending`, "", { mode: 0o600, flag: "wx" });
           c.session(id);
         },
       });
@@ -285,8 +412,9 @@ export class OpenCodeDriver implements Driver {
           if (sessionId) {
             let exported: Record<string, unknown> | null = null;
             try {
-              exported = await this.exportSession(sessionId, cwd, c.emit);
-              await this.persistSession(sessionId, cwd, exported, c.emit);
+              const exportResult = await this.exportSession(sessionId, cwd, c.emit);
+              exported = exportResult.saved;
+              await this.persistSession(sessionId, cwd, exported, c.emit, exportResult.stdoutBytes);
               if (!result.ok && !interrupted) throttle = exportedModelThrottle(exported, throttleBaseline);
               // A retry's init/auth/transport failure may export no new assistant at all.
               // Never mistake the preceding attempt's throttle for fresh evidence.
@@ -331,8 +459,16 @@ export class OpenCodeDriver implements Driver {
                 if (event.kind !== "other" || event.type !== "armada/turnUsage") c.emit(event);
               },
               session: (id) => {
-                if (id !== sessionId) throw new HarnessError("invalid_harness_protocol");
-                writeFileSync(`${this.path(id)}.pending`, "", { mode: 0o600, flag: "wx" });
+                if (id !== sessionId) {
+                  this.emitProtocolDiagnostic(c.emit, {
+                    command: "acp",
+                    stage: "session_id",
+                    stdoutBytes: 0,
+                    reason: "mismatch",
+                  });
+                  throw new HarnessError("invalid_harness_protocol");
+                }
+                writeFileSync(`${this.path(id, c.emit, "acp")}.pending`, "", { mode: 0o600, flag: "wx" });
                 c.session(id);
               },
             });
