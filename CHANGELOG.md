@@ -1,5 +1,19 @@
 # Changelog
 
+## [14.18.0](https://github.com/The-Vibe-Company/armada/compare/v14.17.0...v14.18.0) (2026-12-05)
+
+
+### Features
+
+* **langfuse:** sync full model catalog pricing and surface unmatched warnings ([#4501](https://github.com/The-Vibe-Company/armada/issues/4501)) ([5446720](https://github.com/The-Vibe-Company/armada/commit/5446720cc4573dcd323c6f687c2a0ad37ca84ec5))
+* **langfuse:** upgrade OTLP v4 span fidelity, cost details, hierarchy, and operational scores ([#4505](https://github.com/The-Vibe-Company/armada/issues/4505)) ([7176f5b](https://github.com/The-Vibe-Company/armada/commit/7176f5bc9df473b8619ff43395a87e363df8b65c))
+
+
+### Bug Fixes
+
+* **agent-runtime:** emit OpenCode protocol diagnostics and retain finalized turn usage ([#4500](https://github.com/The-Vibe-Company/armada/issues/4500)) ([5628051](https://github.com/The-Vibe-Company/armada/commit/5628051e4baf8805e79161e7d687d1ad3a899aac))
+* **langfuse:** prevent silent trace drops, scale worker concurrency, and expose diagnostics ([#4504](https://github.com/The-Vibe-Company/armada/issues/4504)) ([e9248cd](https://github.com/The-Vibe-Company/armada/commit/e9248cd7c6f1b5fe67c0c760e4bcbf3ec3039725))
+
 ## [14.17.0](https://github.com/The-Vibe-Company/armada/compare/v14.16.1...v14.17.0) (2026-12-05)
 
 
