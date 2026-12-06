@@ -6,6 +6,7 @@ import {
   parseSnapshotConfig,
   VERSION,
 } from "@armada/core";
+import { deleteDockerSnapshot } from "@armada/core/contract";
 import {
   encodeDockerSnapshotTokens,
   GitHubAuthError,
@@ -34,6 +35,11 @@ export function createDockerSnapshots(
   options: { enabled: boolean; github: GitHubResolveDeps; installationApp: GitHubInstallationApp | null },
 ) {
   async function command(caller: Caller, operation: string, body: Record<string, unknown>) {
+    if (operation === "delete") {
+      const parsed = deleteDockerSnapshot.input.body.safeParse(body);
+      if (!parsed.success) throw invalid();
+      return retireSnapshot(sql, caller, parsed.data);
+    }
     let rebuildOf: string | undefined;
     const org = body.org;
     if (typeof org !== "string" || !uuid.test(org) || !caller.orgs.some((m) => m.orgId === org)) throw invalid();
@@ -45,12 +51,12 @@ export function createDockerSnapshots(
     ).rows[0];
     if (!membership) throw new VaultError("forbidden", "Snapshot access denied.");
     const actor = { orgId: org, userId: caller.userId };
-    const read = async (id?: string) =>
+    const read = async (id?: string, includeRetired = false) =>
       (
         await sql.query<SnapshotRow>(
           `select ${SNAPSHOT_COLUMNS} from public.docker_snapshots s join public.docker_hosts h on h.id=s.host_id and h.org_id=s.org_id
-      where s.org_id=$1 and (s.visibility='org' or s.owner_id=$2) and ($3::uuid is null or s.id=$3) order by s.created_at desc`,
-          [org, caller.userId, id ?? null],
+      where s.org_id=$1 and ($4 or not (s.config ? '_retiredImage')) and (s.visibility='org' or s.owner_id=$2) and ($3::uuid is null or s.id=$3) order by s.created_at desc`,
+          [org, caller.userId, id ?? null, includeRetired],
         )
       ).rows;
     if (operation === "list") {
@@ -132,10 +138,12 @@ export function createDockerSnapshots(
         repos: requestedConfig.repos.map((repo) => ({ ...repo, branch: repo.branch ?? "main" })),
       },
     });
-    const known = (await read(id))[0];
+    const known = (await read(id, true))[0];
     if (known) {
       if (known.owner_id !== caller.userId || (known.request_hash !== digest && known.request_hash !== legacyDigest))
         throw new VaultError("conflict", "Snapshot request changed.");
+      if (Object.hasOwn(known.config, "_retiredImage"))
+        throw new VaultError("conflict", "This snapshot request was retired. Use a new request ID.");
       return { snapshot: snapshotRecord(known) };
     }
     const baseImage = officialSandboxImage();
@@ -231,6 +239,7 @@ export function createDockerSnapshots(
             if (
               previous.owner_id !== caller.userId ||
               previous.org_id !== org ||
+              Object.hasOwn(previous.config, "_retiredImage") ||
               (previous.request_hash !== digest && previous.request_hash !== legacyDigest)
             )
               throw new VaultError("conflict", "Snapshot request changed.");
@@ -316,6 +325,54 @@ export function createDockerSnapshots(
   return { command };
 }
 export type DockerSnapshots = ReturnType<typeof createDockerSnapshots>;
+
+async function retireSnapshot(sql: Sql, caller: Caller, { org, id }: { org: string; id: string }) {
+  if (!caller.orgs.some((m) => m.orgId === org)) throw new VaultError("not_found", "Snapshot not found.");
+  if (!sql.transaction) throw new VaultError("unavailable", "Snapshot retirement unavailable.");
+  return sql.transaction(async (tx) => {
+    const member = (
+      await tx.query<{ role: string }>("select role from public.members where org_id=$1 and user_id=$2 for share", [
+        org,
+        caller.userId,
+      ])
+    ).rows[0];
+    if (!member) throw new VaultError("forbidden", "Snapshot access denied.");
+    const row = (
+      await tx.query<Pick<SnapshotRow, "host_id" | "owner_id">>(
+        "select host_id,owner_id from public.docker_snapshots where id=$1 and org_id=$2 and (owner_id=$3 or visibility='org')",
+        [id, org, caller.userId],
+      )
+    ).rows[0];
+    if (!row) throw new VaultError("not_found", "Snapshot not found.");
+    if (row.owner_id !== caller.userId && member.role !== "admin")
+      throw new VaultError("forbidden", "Only the snapshot owner or an organization administrator can remove it.");
+    // WARNING: Launch reservation, mailbox publication and image collection must share this host lock.
+    await tx.query("select id from public.docker_hosts where id=$1 and org_id=$2 for update", [row.host_id, org]);
+    const snapshot = (
+      await tx.query<{ building: boolean; retired: boolean; used: boolean }>(
+        `select s.status='building' and s.build_expires_at>now() as building, s.config ? '_retiredImage' as retired, exists(
+        select 1 from public.sandboxes b where b.deleted_at is null
+        and (b.docker_snapshot_id=s.id or (b.docker_host_id=s.host_id and b.docker_installation_id=s.installation_id and b.docker_image=s.image_id))
+      ) as used from public.docker_snapshots s where s.id=$1`,
+        [id],
+      )
+    ).rows[0];
+    if (!snapshot) throw new VaultError("not_found", "Snapshot not found.");
+    if (snapshot.retired) return { deleted: true as const };
+    if (snapshot.building || snapshot.used)
+      throw new VaultError(
+        "conflict",
+        snapshot.used ? "A sandbox still uses this snapshot." : "This snapshot is still building.",
+      );
+    await tx.query(
+      `update public.docker_snapshots set status='failed', config=config || jsonb_build_object('_retiredImage',image_id),
+           image_id=null, baseline_version=null
+       where id=$1`,
+      [id],
+    );
+    return { deleted: true as const };
+  });
+}
 
 async function resolveSnapshotBuildToken(
   authorizer: ReturnType<typeof goldenGitHubAdapter>,

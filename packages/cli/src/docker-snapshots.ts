@@ -23,13 +23,13 @@ export async function dockerSnapshotCommand(
   readConfig: () => Promise<GoldenConfig<string | undefined>>,
   waitSeconds: () => number,
 ) {
-  if (operation === "update" || operation === "rm")
+  if (operation === "update")
     throw new GoldenError("invalid_config", `snapshot ${operation} supports Boat and Modal only.`);
   const allowed = new Set([
     "--org",
     "--provider",
     "--json",
-    ...(operation === "rebuild" ? ["--request-id"] : []),
+    ...(operation === "rebuild" ? ["--request-id", "--wait", "--timeout"] : []),
     ...(operation === "new"
       ? ["--host", "--request-id", "--private", "--config", "--repo", "--init", "--wait", "--timeout"]
       : []),
@@ -40,6 +40,22 @@ export async function dockerSnapshotCommand(
   const org = await resolveHostOrganization(client, single(args, "--org"));
   const post = (operation: Parameters<typeof client.dockerSnapshot>[0], body: object, signal?: AbortSignal) =>
     client.control<Record<string, unknown>>(`docker/snapshots/${operation}`, { org, ...body }, signal);
+  async function poll(row: ReturnType<typeof parseSnapshot>, seconds: number) {
+    try {
+      return await waitForSnapshot(
+        row,
+        seconds,
+        sleep,
+        ({ status }) => status === "building",
+        async (signal) => parseSnapshot((await post("get", { id: row.id }, signal)).snapshot),
+      );
+    } catch {
+      throw new GoldenError(
+        "build_failed",
+        `Polling stopped; use snapshot show ${row.id} --provider docker --org ${org}.`,
+      );
+    }
+  }
   if (operation === "ls") {
     if (args.positionals.length) throw new GoldenError("invalid_config", "snapshot ls takes no name.");
     const data = await post("list", {});
@@ -75,37 +91,61 @@ export async function dockerSnapshotCommand(
     return 0;
   }
   if (operation === "rebuild") {
-    const id = args.positionals[0],
-      requestId = single(args, "--request-id") ?? crypto.randomUUID();
+    const id = args.positionals[0]?.toLowerCase(),
+      requestId = (single(args, "--request-id") ?? crypto.randomUUID()).toLowerCase();
     const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
     if (args.positionals.length !== 1 || !id || !uuid.test(id) || !uuid.test(requestId) || id === requestId)
       throw new GoldenError(
         "invalid_config",
         "Use snapshot rebuild SNAPSHOT_UUID --provider docker [--request-id UUID].",
       );
+    const seconds = waitSeconds();
     io.err(
       `Rebuild request ${requestId}. The old snapshot stays usable. Retry with the same --request-id after an unknown outcome.\n`,
     );
-    const row = parseSnapshot((await post("rebuild", { id, requestId })).snapshot);
-    if (row.id !== requestId)
+    const admitted = parseSnapshot((await post("rebuild", { id, requestId })).snapshot);
+    if (admitted.id !== requestId)
       throw new GoldenError(
         "build_failed",
         "Rebuild outcome unknown: the server returned a different snapshot. Inspect the printed request ID before retrying.",
       );
+    const row = await poll(admitted, seconds);
     io.out(
       flag(args, "--json")
         ? JSON.stringify(row, null, 2) + "\n"
         : `New Docker snapshot: ${row.id}\nBuild: ${row.status}\nBuilt on Armada: ${row.builtOnVersion ?? "unknown version"}\n${row.baselineWarning ? `${row.baselineWarning}\n` : ""}Original snapshot unchanged: ${id}\n`,
     );
+    if (row.status === "failed")
+      throw new GoldenError("build_failed", `Docker snapshot ${row.id} failed. Inspect it with snapshot show.`);
     return 0;
   }
-  if (operation === "show") {
+  if (operation === "show" || operation === "rm") {
     if (args.positionals.length !== 1)
-      throw new GoldenError("invalid_config", "snapshot show requires a snapshot UUID.");
-    const id = args.positionals[0];
+      throw new GoldenError("invalid_config", `snapshot ${operation} requires a snapshot UUID.`);
+    const id = args.positionals[0]?.toLowerCase();
     uuid(id, "snapshot ID");
+    if (operation === "rm") {
+      const receipt = await post("delete", { id });
+      if (receipt.deleted !== true) throw new AuthError("Armada returned an invalid deletion receipt.", "unavailable");
+      io.out(flag(args, "--json") ? JSON.stringify(receipt) + "\n" : `Removed Docker snapshot ${id}.\n`);
+      return 0;
+    }
     const row = parseSnapshot((await post("get", { id })).snapshot);
-    io.out(JSON.stringify(row, null, 2) + "\n");
+    io.out(
+      flag(args, "--json")
+        ? JSON.stringify(row, null, 2) + "\n"
+        : [
+            `Docker snapshot ${row.name} (${row.id})`,
+            `Host: ${row.hostName ?? row.hostId}`,
+            `Visibility: ${row.visibility}`,
+            `Build: ${row.status}`,
+            `Built on Armada: ${row.builtOnVersion ?? "unknown version"}`,
+            row.failureReason,
+            row.baselineWarning,
+          ]
+            .filter(Boolean)
+            .join("\n") + "\n",
+    );
     return 0;
   }
   if (args.positionals.length !== 1)
@@ -115,14 +155,14 @@ export async function dockerSnapshotCommand(
     );
   const selector = single(args, "--host");
   if (!selector) throw new GoldenError("invalid_config", "Docker snapshot creation requires --host UUID|NAME.");
-  const requestId = single(args, "--request-id") ?? crypto.randomUUID();
+  const requestId = (single(args, "--request-id") ?? crypto.randomUUID()).toLowerCase();
   if (!/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(requestId))
     throw new GoldenError("invalid_config", "--request-id requires a UUID.");
   const config = await readConfig();
   const seconds = waitSeconds();
   const hostId = await resolveHost(client, org, selector);
   io.err(`Snapshot request ${requestId}. Reuse this --request-id with identical input after an unknown outcome.\n`);
-  let row = parseSnapshot(
+  const admitted = parseSnapshot(
     (
       await post("create", {
         name: args.positionals[0],
@@ -133,25 +173,12 @@ export async function dockerSnapshotCommand(
       })
     ).snapshot,
   );
-  if (row.id !== requestId)
+  if (admitted.id !== requestId)
     throw new GoldenError(
       "build_failed",
       `Build outcome unknown. Inspect ${requestId} with snapshot show before retrying.`,
     );
-  try {
-    row = await waitForSnapshot(
-      row,
-      seconds,
-      sleep,
-      ({ status }) => status === "building",
-      async (signal) => parseSnapshot((await post("get", { id: requestId }, signal)).snapshot),
-    );
-  } catch {
-    throw new GoldenError(
-      "build_failed",
-      `Polling stopped; use snapshot show ${requestId} --provider docker --org ${org}.`,
-    );
-  }
+  const row = await poll(admitted, seconds);
   io.out(
     flag(args, "--json")
       ? JSON.stringify(row, null, 2) + "\n"

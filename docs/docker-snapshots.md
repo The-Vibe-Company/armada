@@ -145,7 +145,7 @@ reports its current server version. For a known older stable version, dashboard
 snapshot details offer **Rebuild** and CLI lists show the exact command:
 
 ```sh
-armada snapshot rebuild SNAPSHOT_UUID --provider docker --org ORG_UUID
+armada snapshot rebuild SNAPSHOT_UUID --provider docker --org ORG_UUID --wait --timeout 60
 # After an uncertain response, repeat with the same printed --request-id UUID.
 ```
 
@@ -163,6 +163,10 @@ offline or the server version changes. The rebuild endpoint accepts only
 `org`, source `id` and a new `requestId`, never caller image/config/version fields.
 Existing scan, unprivileged initialization, publication and epoch checks apply.
 A failed new build does not retire the original snapshot.
+
+### Remove a Docker snapshot
+
+Run `armada snapshot rm SNAPSHOT_UUID --provider docker --org ORG_UUID`. Owners and shared-snapshot org admins can retire a snapshot once its build has ended and no non-deleted sandbox uses it. Retirement is safe to retry by ID. An upgraded daemon collects the unused image during maintenance after reconnecting, preserving images in use or with other tags.
 
 ### Repository history and secret scanning
 

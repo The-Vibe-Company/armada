@@ -1,3 +1,4 @@
+import { DOCKER_LOCAL_IMAGE_LABELS as labels } from "../../core/src/docker-image.ts";
 import type { DockerMachineCli } from "../../core/src/docker-machine.ts";
 import { validId } from "./daemon.ts";
 
@@ -106,5 +107,70 @@ export async function cleanupSnapshotBuilders(cli: DockerMachineCli, installatio
     if (proof.stdout.trim() !== `true ${name}_state`) continue;
     if ((await cli.run(["container", "rm", "--force", id])).exitCode !== 0)
       throw Error("Snapshot builder removal failed");
+  }
+}
+
+type SnapshotImage = { id: string; generation: string; image_id: string };
+
+export async function cleanupSnapshotImages(
+  cli: DockerMachineCli,
+  installationId: string,
+  hostId: string,
+  authorize: (candidates: SnapshotImage[]) => Promise<ReadonlySet<string>>,
+  stopping = () => false,
+) {
+  if (!validId(installationId) || !validId(hostId)) throw Error("Invalid snapshot installation");
+  const prefix = `armada-snapshot-${installationId}-`;
+  const inventory = await cli.run(["image", "ls", "--filter", `reference=${prefix}*`, "--format", "{{.Repository}}"]);
+  if (inventory.exitCode !== 0) throw Error("Snapshot image inventory unavailable");
+  const repositories = [...new Set(inventory.stdout.trim().split("\n"))].filter(
+    (repo) => repo.startsWith(prefix) && validId(repo.slice(prefix.length)),
+  );
+  const format = [
+    "{{json .Id}}",
+    "{{json .RepoTags}}",
+    "{{json .RepoDigests}}",
+    ...[labels.installation, labels.host, labels.snapshot, labels.generation].map(
+      (label) => `{{json (index .Config.Labels "${label}")}}`,
+    ),
+  ].join(",");
+  async function inspectSnapshot(repo: string) {
+    const tag = `${repo}:latest`;
+    const inspected = await cli.run(["image", "inspect", "--format", format, tag]);
+    if (inspected.exitCode !== 0) return;
+    const [digest, tags, digests, installation, host, id, generation]: unknown[] = JSON.parse(`[${inspected.stdout}]`);
+    if (
+      typeof digest === "string" &&
+      imageId.test(digest) &&
+      installation === installationId &&
+      host === hostId &&
+      typeof id === "string" &&
+      id === repo.slice(prefix.length) &&
+      typeof generation === "string" &&
+      validId(generation) &&
+      Array.isArray(tags) &&
+      tags.length === 1 &&
+      tags[0] === tag &&
+      (digests === null || (Array.isArray(digests) && digests.every((ref) => ref === `${repo}@${digest}`)))
+    )
+      return { id, generation, image_id: digest };
+  }
+  for (let offset = 0; offset < repositories.length; offset += 50) {
+    const candidates: SnapshotImage[] = [];
+    for (const repo of repositories.slice(offset, offset + 50)) {
+      if (stopping()) return;
+      const candidate = await inspectSnapshot(repo);
+      if (candidate) candidates.push(candidate);
+    }
+    if (!candidates.length) continue;
+    const approved = await authorize(candidates);
+    for (const candidate of candidates) {
+      if (stopping()) return;
+      if (!approved.has(candidate.id)) continue;
+      const current = await inspectSnapshot(prefix + candidate.id);
+      // WARNING: Removing by tag or with force bypasses Docker's in-use and additional tag protections.
+      if (!stopping() && current?.image_id === candidate.image_id)
+        await cli.run(["image", "rm", "--no-prune", candidate.image_id]);
+    }
   }
 }

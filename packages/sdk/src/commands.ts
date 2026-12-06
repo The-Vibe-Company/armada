@@ -75,7 +75,7 @@ export function commandClient(
     ) {
       return control<T>(`golden/${operation}`, body, signal);
     },
-    dockerSnapshot<T>(operation: "create" | "get" | "list" | "rebuild", body: unknown) {
+    dockerSnapshot<T>(operation: "create" | "delete" | "get" | "list" | "rebuild", body: unknown) {
       return control<T>(`docker/snapshots/${operation}`, body);
     },
     dockerHost<T>(operation: "list" | "limits" | "register-token" | "retention" | "revoke", body: unknown) {

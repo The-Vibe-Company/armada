@@ -37,6 +37,7 @@ async function capture(argv: string[], fetcher: (request: Request) => Promise<Re
       },
     },
     {
+      sleep: async () => {},
       ...(config === undefined ? {} : { readFile: async () => JSON.stringify(config) }),
       auth: {
         out: () => {},
@@ -359,6 +360,45 @@ test("Docker snapshots build through the normal golden command and launch throug
   expect(rebuilt.code).toBe(0);
   expect(rebuilt.out).toContain(`Original snapshot unchanged: ${id}`);
   expect(rebuilt.err).toContain(requestId);
+  const ready = { ...snapshot, id: requestId, status: "ready", image: `sha256:${"b".repeat(64)}` };
+  const observed: string[] = [];
+  const waited = await capture(
+    [
+      "snapshot",
+      "rebuild",
+      id,
+      "--provider",
+      "docker",
+      "--org",
+      org,
+      "--request-id",
+      requestId,
+      "--wait",
+      "--timeout",
+      "1",
+      "--json",
+    ],
+    async (request) => {
+      const operation = new URL(request.url).pathname.split("/").at(-1)!;
+      observed.push(operation);
+      if (operation === "get") expect(await request.json()).toEqual({ org, id: requestId });
+      return Response.json({ snapshot: operation === "rebuild" ? { ...snapshot, id: requestId } : ready });
+    },
+  );
+  expect(observed).toEqual(["rebuild", "get"]);
+  expect(waited.code).toBe(0);
+  expect(JSON.parse(waited.out)).toMatchObject({ id: requestId, status: "ready" });
+  const show = ["snapshot", "show", requestId, "--provider", "docker", "--org", org];
+  const inspect = async () => Response.json({ snapshot: ready });
+  expect((await capture(show, inspect)).out).toContain("Docker snapshot owned");
+  expect(JSON.parse((await capture([...show, "--json"], inspect)).out)).toMatchObject({ status: "ready" });
+  expect(
+    await capture(["snapshot", "rm", id, "--provider", "docker", "--org", org, "--json"], async (request) => {
+      expect(new URL(request.url).pathname).toBe("/api/v1/docker/snapshots/delete");
+      expect(await request.json()).toEqual({ org, id });
+      return Response.json({ deleted: true });
+    }),
+  ).toMatchObject({ code: 0, out: '{"deleted":true}\n' });
   const sourceArgs = args.filter(
     (arg, index) => !["--image", "--host"].includes(arg) && !["--image", "--host"].includes(args[index - 1] ?? ""),
   );

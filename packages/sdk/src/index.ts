@@ -1,5 +1,7 @@
 import { API_FAILURE_HELP, type ApiFailureCode } from "@armada/core";
 import type {
+  DeleteDockerSnapshotInput,
+  DeleteDockerSnapshotResult,
   DockerLaunchInput,
   ExecInput,
   ExecResult,
@@ -37,6 +39,7 @@ import type { ServerFailureCode } from "@armada/core/contract/failures";
 import { streamSandboxEvents } from "@armada/core/contract/sandbox-events";
 import { sandboxOutputOperations } from "@armada/core/contract/sandbox-outputs";
 import { sandboxViewerOperations } from "@armada/core/contract/sandbox-viewer";
+import { DOCKER_SNAPSHOT_DELETE_PATH } from "@armada/core/docker";
 import { sandboxEventStream } from "./events.ts";
 import { apiUrl, jsonPost, type RequestPolicy, requestApi, TEMPLATE_LAUNCH_ROUTE } from "./request.ts";
 import { sandboxClient } from "./sandboxes.ts";
@@ -82,6 +85,8 @@ export const reduceSandboxEvent: (state: SandboxEventState | undefined, event: S
 export type FailureCode = ServerFailureCode | "unknown_response" | "transport_error";
 
 export type {
+  DeleteDockerSnapshotInput,
+  DeleteDockerSnapshotResult,
   DockerLaunchInput,
   ExecInput,
   ExecResult,
@@ -254,6 +259,15 @@ export class Armada {
       Math.max(300000, ((input.timeout_seconds ?? 120) + 30) * 1000),
     );
   }
+  deleteDockerSnapshot(input: DeleteDockerSnapshotInput, options?: RequestOptions) {
+    return this.requestJson<DeleteDockerSnapshotResult>(
+      DOCKER_SNAPSHOT_DELETE_PATH,
+      () => jsonPost(input),
+      false,
+      options,
+    );
+  }
+
   /** Use an Armada client configured with the direct server URL for viewer token minting. */
   async createViewerToken(input: ViewerTokenInput, options?: RequestOptions) {
     if (this.origin === defaultOrigin)

@@ -1,4 +1,6 @@
 import { z } from "zod";
+import { DOCKER_SNAPSHOT_DELETE_PATH } from "../docker-api.ts";
+import { CONTROL_BODY_MAX_BYTES } from "../public-control-routes.ts";
 import { accountBorrowOperations } from "./account-borrows.ts";
 import { accountOperations, antigravityLoginOperations } from "./accounts.ts";
 import type { ServerFailureCode } from "./failures.ts";
@@ -177,7 +179,25 @@ export const createInboundTrigger = {
   errors: ["invalid_request", "unauthorized", "forbidden", "conflict", "dependency_unavailable"],
 } as const satisfies Operation<typeof createInboundTriggerBody, typeof createdInboundTrigger>;
 
+const snapshotUuid = z.string().regex(/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/);
+export const deleteDockerSnapshot = {
+  name: "deleteDockerSnapshot",
+  route: { method: "POST", path: DOCKER_SNAPSHOT_DELETE_PATH },
+  input: { body: z.strictObject({ org: snapshotUuid, id: snapshotUuid }), maxBodyBytes: CONTROL_BODY_MAX_BYTES },
+  output: z.strictObject({ deleted: z.literal(true) }),
+  scopedAuth: ["personalSession", "serviceToken"],
+  readOnly: false,
+  destructive: true,
+  audience: "public",
+  description: "Retire a Docker snapshot and authorize collection of its unused host-local image.",
+  errors: ["invalid", "unauthorized", "forbidden", "not_found", "conflict", "unavailable"],
+} as const satisfies Operation<z.ZodType, z.ZodType>;
+
+export type DeleteDockerSnapshotInput = z.input<typeof deleteDockerSnapshot.input.body>;
+export type DeleteDockerSnapshotResult = z.output<typeof deleteDockerSnapshot.output>;
+
 export const operations = {
+  deleteDockerSnapshot,
   launch,
   ...publicAuthOperations,
   ...githubCallbackOperations,
