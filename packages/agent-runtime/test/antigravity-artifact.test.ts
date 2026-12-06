@@ -4,6 +4,7 @@ import * as fs from "node:fs/promises";
 import { chmod, mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
+import { ANTIGRAVITY_ARTIFACT } from "../src/antigravity-artifact.ts";
 import { prepareAntigravity } from "../src/antigravity-install.ts";
 
 const pin = (bytes: Uint8Array) => ({
@@ -104,5 +105,21 @@ test("preparation verifies a pre-filled executable before using it", async () =>
     await expect(prepareAntigravity(input, offline)).rejects.toThrow("antigravity_executable_mismatch");
   } finally {
     await rm(cacheDir, { recursive: true, force: true });
+  }
+});
+
+test("pinned Antigravity CLI stays at or above 1.5.15 (ACP background-task wake-up fix)", () => {
+  const parts = ANTIGRAVITY_ARTIFACT.version.split(".").map(Number);
+  expect(parts).toHaveLength(3);
+  const [major, minor, patch] = parts as [number, number, number];
+  expect(major > 1 || (major === 1 && (minor > 5 || (minor === 5 && patch >= 15)))).toBe(true);
+  for (const arch of ["x64", "arm64"] as const) {
+    const entry = ANTIGRAVITY_ARTIFACT[arch];
+    expect(entry.url).toContain(`/antigravity-cli/${ANTIGRAVITY_ARTIFACT.version}-`);
+    expect(entry.archive.sha256).toMatch(/^[a-f0-9]{64}$/);
+    expect(entry.executable.sha256).toMatch(/^[a-f0-9]{64}$/);
+    expect(entry.archive.bytes).toBeGreaterThan(0);
+    expect(entry.executable.bytes).toBeGreaterThan(entry.archive.bytes);
+    expect(entry.executable.bytes).toBeLessThanOrEqual(512 * 1024 * 1024);
   }
 });

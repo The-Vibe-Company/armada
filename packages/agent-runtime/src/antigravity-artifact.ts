@@ -1,25 +1,25 @@
 export const ANTIGRAVITY_ARTIFACT = {
-  version: "1.5.13",
+  version: "1.5.25",
   x64: {
-    url: "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.13-5999302598852608/linux-x64/cli_linux_x64.tar.gz",
+    url: "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.25-4542227695927296/linux-x64/cli_linux_x64.tar.gz",
     archive: {
-      bytes: 100548668,
-      sha256: "7fa9cc6df0d09562693d637c406a86c1b0f52ab3364714b1fd2d79cc6060d4b2",
+      bytes: 108905425,
+      sha256: "1b46028b579c9e14ddff352caa5d921a4e9c6bd81cdfa936ab4c48ec5c217210",
     },
     executable: {
-      bytes: 270103240,
-      sha256: "c3fd2c848abf88a243936f33e25bf5970802a7651840b5199318fcd8eb3fdb65",
+      bytes: 318768104,
+      sha256: "f3eb9b40b736feb411c086e41f2bb314af91470c60d4fe1973125482f983e449",
     },
   },
   arm64: {
-    url: "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.13-5999302598852608/linux-arm/cli_linux_arm64.tar.gz",
+    url: "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.25-4542227695927296/linux-arm/cli_linux_arm64.tar.gz",
     archive: {
-      bytes: 91596782,
-      sha256: "36596ad8038531fd75f0e97b5ba8967a30f2fd67f8d9c61959d2e4761d7b215f",
+      bytes: 99467579,
+      sha256: "b0b2245872d8d1663d62567ecb8c58138c92597aca8ebaabcdfa30b03bfb9115",
     },
     executable: {
-      bytes: 253711024,
-      sha256: "235147bb0b58673c6c8d130baab9c220921607220b7b0164dda27dd5e1c97cff",
+      bytes: 299324392,
+      sha256: "95fb63ae0c7768dac430a24f165c40da48f72055c46bf6a9fc63c4de1768e200",
     },
   },
 } as const;

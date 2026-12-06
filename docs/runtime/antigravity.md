@@ -1,11 +1,13 @@
 # Antigravity runtime
 
-Armada pins the Google Antigravity CLI **1.5.13** Linux glibc tarballs for x64 and arm64.
+Armada pins the Google Antigravity CLI **1.5.25** Linux glibc tarballs for x64 and arm64.
 On Modal and Docker, the runtime downloads the tarball directly from the Google
 release URL in the pin when it first prepares Antigravity. Cold starts need
 HTTPS access to `storage.googleapis.com`. The runtime checks the tarball's SHA-256
 and length before extracting it, then verifies the executable on every cache hit.
 The official sandbox image and Armada runtime artifact store omit these tarballs.
+Pinning 1.5.25+ includes the ACP fix (1.5.15) that keeps `session/prompt` open across
+background task and subagent wake-ups instead of finishing early on the initial reply.
 
 ## Launch on Modal or Docker
 
@@ -25,7 +27,7 @@ The token file contains a `token` object with `access_token`, `refresh_token` an
 optional ISO 8601 `expiry`. Keep key and token values out of command arguments.
 
 Use model `default` to accept the account's selection, or pick one of the
-verified Antigravity `1.5.13` Gemini 4 base model IDs (`gemini-4-neon`,
+verified Antigravity `1.5.25` Gemini 4 base model IDs (`gemini-4-neon`,
 `gemini-4-hydrogen`, `gemini-4-argon`, `gemini-4-carbon`) paired with
 `reasoningEffort` (`default`, `low`, `medium`, `high`, plus `xhigh` for
 `default`, `gemini-4-neon`, and `gemini-4-hydrogen`). Armada has no prices for
@@ -56,7 +58,9 @@ account secret is absent from logs, events, and exec output.
 
 ## ACP spike
 
-On Linux x64, using the verified 1.5.13 binary and a fresh empty profile:
+Using the verified 1.5.25 binary (darwin-arm64 spike; Linux x64 318,768,104 bytes
+and arm64 299,324,392 bytes tarballs verified via SHA-512 against the updater manifests)
+with a fresh empty profile:
 
 ```sh
 AGY_CLI_DISABLE_AUTO_UPDATE=1 TMPDIR="$tmp/scratch" \
@@ -64,11 +68,7 @@ AGY_CLI_DISABLE_AUTO_UPDATE=1 TMPDIR="$tmp/scratch" \
 ```
 
 Sent one JSON-RPC line on stdin:
-`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}`.
-The reply arrived **0.112 s** after process start. The extracted executable was
-270,103,240 bytes and the unpack directory used 270,110,720 bytes on disk
-(`du -sB1`). The dedicated `TMPDIR` used 4,096 bytes at initialize, the size of
-the empty scratch directory. That measurement covers startup through initialize.
+`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}`:
 
 ```json
 {
@@ -88,14 +88,16 @@ the empty scratch directory. That measurement covers startup through initialize.
         "close": {},
         "load": {},
         "list": {},
-        "additionalDirectories": {}
+        "additionalDirectories": {},
+        "fork": {}
       },
       "session_capabilities": {
         "resume": {},
         "close": {},
         "load": {},
         "list": {},
-        "additionalDirectories": {}
+        "additionalDirectories": {},
+        "fork": {}
       },
       "auth": {
         "logout": {}
@@ -105,13 +107,14 @@ the empty scratch directory. That measurement covers startup through initialize.
           "tier": true,
           "systemPrompt": {
             "append": true
-          }
+          },
+          "autoReview": true
         }
       }
     },
     "agentInfo": {
       "name": "Antigravity ACP Server",
-      "version": "1.5.13"
+      "version": "1.5.25"
     },
     "authMethods": [
       {
