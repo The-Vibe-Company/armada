@@ -26,6 +26,8 @@ import { createDockerHostStore } from "../src/docker-host-store.ts";
 import { createDockerRuntimeLifecycle } from "../src/docker-runtime-lifecycle.ts";
 import { createDockerSandboxControls } from "../src/docker-sandbox-controls.ts";
 import { createResumeJob } from "../src/jobs/resume.ts";
+import { createStopJob } from "../src/jobs/stop.ts";
+import { createJobsStore } from "../src/jobs/store.ts";
 import { launchCredentials } from "../src/launch-credentials.ts";
 import { observeRequest } from "../src/request-observability.ts";
 import { createRuntimeCommands } from "../src/runtime-commands.ts";
@@ -504,11 +506,14 @@ test("Docker stop during an in-flight create spends its deadline, not attempts, 
   await sql.query("update jobs set deadline_at=now()-interval '1 second' where sandbox_id=$1 and kind='stop'", [
     f.sandbox.id,
   ]);
-  expect(await runDockerStop(sql, key, f.sandbox.id)).toEqual({ status: "fail", reason: "stop_dispatch_deadline" });
+  expect(await runDockerStop(sql, key, f.sandbox.id)).toMatchObject({
+    status: "fail",
+    reason: "stop_dispatch_deadline",
+  });
   expect((await stopJob()).rows).toMatchObject([{ state: "failed" }]);
 });
 
-test("an exit-pending Docker stop waits on its deadline, not attempts, then fails instead of polling every 30 seconds", async () => {
+async function failExitPendingStop(beforeComplete?: (f: Fixture) => Promise<void>) {
   const f = await fixture();
   await ready(f);
   await bindDockerStopFixture(sql, f.sandbox.id);
@@ -528,8 +533,81 @@ test("an exit-pending Docker stop waits on its deadline, not attempts, then fail
   await sql.query("update jobs set deadline_at=now()-interval '1 second' where sandbox_id=$1 and kind='stop'", [
     f.sandbox.id,
   ]);
-  expect(await runDockerStop(sql, key, f.sandbox.id)).toEqual({ status: "fail", reason: "stop_dispatch_deadline" });
+  expect(
+    beforeComplete ? await runStopRacingAck(f, beforeComplete) : await runDockerStop(sql, key, f.sandbox.id),
+  ).toMatchObject({ status: "fail", reason: "stop_dispatch_deadline" });
+  if (!beforeComplete) expect(await lifecycleStatus(f.sandbox.id)).toBe("stopping");
+  return f;
+}
+
+async function runStopRacingAck(f: Fixture, ack: (f: Fixture) => Promise<void>) {
+  await sql.query("update jobs set run_after='-infinity' where sandbox_id=$1 and kind='stop' and state='queued'", [
+    f.sandbox.id,
+  ]);
+  const jobs = createJobsStore(sql, key);
+  const owner = randomUUID();
+  const job = await jobs.claim("stop", owner, 30, 8);
+  if (job?.sandbox_id !== f.sandbox.id) throw new Error("No Docker stop job to run for this sandbox.");
+  const result = await createStopJob(sql, key, () => ({})).run(job, {
+    signal: new AbortController().signal,
+    canDispatch: async (tx) => (await jobs.inspect(job, owner, tx)) === "dispatch",
+    handoffGeneration: (handoff) => jobs.handoffGeneration(job, owner, handoff),
+  });
+  await ack(f);
+  expect(await jobs.complete(job, owner, result)).toBe(true);
+  return result;
+}
+
+async function stopTransitions(id: string) {
+  return (
+    await sql.query<{ to_status: string; code: string }>(
+      "select to_status::text,code from sandbox_transitions where sandbox_id=$1 and to_status in ('stopped','failed') order by id",
+      [id],
+    )
+  ).rows;
+}
+
+test("an exit-pending Docker stop waits on its deadline, not attempts, then fails instead of polling every 30 seconds", async () => {
+  await failExitPendingStop();
+});
+
+test("a late Machine stop ACK settles an exit-pending stop whose job failed at its deadline, once", async () => {
+  const f = await failExitPendingStop();
+  const stop = await pollMachineBootstrap(hosts, f.hostToken, f.installationId);
+  expect(stop?.operation).toBe("stop");
+  const ack = { requestId: stop!.requestId, outcome: "completed" as const, machineId: stopFixtureMachineId };
+  await hosts.complete(f.hostToken, f.installationId, ack);
+  expect(await lifecycleStatus(f.sandbox.id)).toBe("stopped");
+  expect(await stopTransitions(f.sandbox.id)).toEqual([{ to_status: "stopped", code: "docker_stop_completed" }]);
+  await hosts.complete(f.hostToken, f.installationId, ack);
+  expect(await stopTransitions(f.sandbox.id)).toEqual([{ to_status: "stopped", code: "docker_stop_completed" }]);
+});
+
+test("a Machine stop ACK landing while the exit-pending stop job is failing at its deadline still settles", async () => {
+  const f = await failExitPendingStop(async (f) => {
+    const stop = await pollMachineBootstrap(hosts, f.hostToken, f.installationId);
+    await hosts.complete(f.hostToken, f.installationId, {
+      requestId: stop!.requestId,
+      outcome: "completed",
+      machineId: stopFixtureMachineId,
+    });
+    expect(await lifecycleStatus(f.sandbox.id)).toBe("stopping");
+  });
+  expect(await lifecycleStatus(f.sandbox.id)).toBe("stopped");
+  expect(await stopTransitions(f.sandbox.id)).toEqual([{ to_status: "stopped", code: "docker_stop_completed" }]);
+});
+
+test("a late Machine stop ACK for a superseded generation settles nothing", async () => {
+  const f = await failExitPendingStop();
+  const stop = await pollMachineBootstrap(hosts, f.hostToken, f.installationId);
+  await sql.query("update sandboxes set lifecycle_generation=lifecycle_generation+1 where id=$1", [f.sandbox.id]);
+  await hosts.complete(f.hostToken, f.installationId, {
+    requestId: stop!.requestId,
+    outcome: "completed",
+    machineId: stopFixtureMachineId,
+  });
   expect(await lifecycleStatus(f.sandbox.id)).toBe("stopping");
+  expect(await stopTransitions(f.sandbox.id)).toEqual([]);
 });
 
 test("failed/expired cleanup preserves failure facts and unfinished prompt outcome, with confirmed stop of failed compute", async () => {
