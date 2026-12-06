@@ -2,9 +2,11 @@ import { expect, spyOn, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import * as fs from "node:fs/promises";
-import { mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createDockerMachineExecutor } from "../../core/src/docker-machine.ts";
+import { SHARED_ARTIFACT_CACHE_PATH } from "../../core/src/shared-artifact-cache.ts";
 import { dockerRuntimeInstaller, dockerRuntimeStarter } from "../src/runtime-install.ts";
 
 const executable = new TextEncoder().encode("public compiled runtime fixture");
@@ -102,6 +104,9 @@ test("runtime starter delivers only enrolment on private stdin and detaches runt
     await writeFile(fakeBinary, "#!/bin/sh\nexec sha256sum >&3\n", { mode: 0o700 });
     const start = dockerRuntimeStarter(
       {
+        async prepareSharedRuntime() {
+          return false;
+        },
         async installRuntime(target, bytes) {
           expect(target).toEqual(machine);
           expect(bytes).toEqual(executable);
@@ -125,6 +130,10 @@ test("runtime starter delivers only enrolment on private stdin and detaches runt
           expect(result.status).toBe(0);
           expect(result.stderr.toString()).toBe("");
           expect(result.stdout.toString().trim()).toBe(createHash("sha256").update(input.stdin).digest("hex") + "  -");
+          const rejected = spawnSync(program, [...input.command.slice(1, -1), fakeBinary, artifact.sha256], {
+            input: input.stdin,
+          });
+          expect(rejected.status).toBe(1);
         },
       },
       {
@@ -147,3 +156,98 @@ test("runtime starter delivers only enrolment on private stdin and detaches runt
     await rm(directory, { recursive: true, force: true });
   }
 });
+
+test.each(["new", "initialized", "unmounted"] as const)(
+  "runtime starter delivers the right archive and executable to a %s workspace",
+  async (workspace) => {
+    const root = await mkdtemp(join(tmpdir(), "armada-runtime-mount-"));
+    try {
+      const sharedDir = join(root, "artifact-cache");
+      const cacheDir = join(root, "runtime-cache");
+      await mkdir(sharedDir);
+      const installationId = machine.sandboxId;
+      const hostId = machine.generation;
+      const name = `armada-${installationId}-${hostId}-${machine.sandboxId}-${machine.generation}`;
+      const volume = `${name}-home`;
+      const labels = Object.fromEntries(
+        Object.entries({
+          installation: installationId,
+          host: hostId,
+          sandbox: machine.sandboxId,
+          generation: machine.generation,
+          image: machine.image,
+          "ttl-seconds": machine.ttlSeconds,
+          "created-at": 0,
+          "expires-at": 3600000,
+        }).map(([key, value]) => [`dev.armada.machine.${key}`, String(value)]),
+      );
+      const mounts: Record<string, unknown>[] = [{ Type: "volume", Name: volume, Destination: "/home/user", RW: true }];
+      if (workspace !== "unmounted")
+        mounts.push({ Type: "bind", Source: sharedDir, Destination: SHARED_ARTIFACT_CACHE_PATH, RW: false });
+      const copies: Uint8Array[] = [];
+      const executed: string[] = [];
+      const executor = createDockerMachineExecutor({
+        installationId,
+        hostId,
+        now: () => 1000,
+        sharedArtifacts: { dir: sharedDir, ensure: async () => true },
+        cli: {
+          async run(argv, stdin) {
+            const [kind, action] = argv;
+            let stdout = "";
+            if (action === "ls") stdout = JSON.stringify(kind === "volume" ? volume : name);
+            else if (action === "inspect") {
+              stdout = JSON.stringify([
+                kind === "volume"
+                  ? { Name: volume, Driver: "local", Labels: labels }
+                  : {
+                      Name: `/${name}`,
+                      Config: { Image: machine.image, User: "1000:1000", Labels: labels },
+                      HostConfig: { Privileged: false },
+                      State: { Running: true },
+                      Mounts: mounts,
+                    },
+              ]);
+            } else if (kind === "cp" && stdin instanceof Uint8Array) {
+              expect(argv).toEqual(["cp", "--archive", "-", `${name}:/home`]);
+              copies.push(stdin);
+            } else if (action === "exec" && argv.includes("--workdir")) {
+              stdout = workspace === "initialized" ? "yes" : "";
+            } else if (action === "exec" && typeof stdin === "string") {
+              const command = argv.slice(argv.indexOf("armada-runtime-start") + 1);
+              if (workspace !== "unmounted") expect(command[1]).toBe(artifact.sha256);
+              executed.push(command[0]!);
+            } else throw Error("unexpected Docker operation");
+            return { exitCode: 0, stdout };
+          },
+        },
+      });
+      const serverUrl = "https://staging.example";
+      const start = dockerRuntimeStarter(
+        executor,
+        { serverUrl, cacheDir },
+        (async () => new Response(executable)) as unknown as typeof fetch,
+      );
+      await start(machine, { serverUrl, artifact, enrolmentToken: "armada_enrol_" + "b".repeat(64) });
+      const published = join(sharedDir, artifact.sha256);
+      if (workspace === "unmounted") {
+        expect(executed).toEqual(["/home/user/armada-runtime"]);
+        expect(copies[0]?.subarray(1024, 1024 + executable.length)).toEqual(executable);
+        expect(await Bun.file(published).exists()).toBe(false);
+      } else {
+        expect(executed).toEqual([join(SHARED_ARTIFACT_CACHE_PATH, artifact.sha256)]);
+        expect(new Uint8Array(await readFile(published))).toEqual(executable);
+        const stat = await lstat(published);
+        expect(stat.mode & 0o777).toBe(0o555);
+        expect(stat.ino).toBe((await lstat(join(cacheDir, artifact.sha256))).ino);
+        if (workspace === "new") {
+          expect(copies).toHaveLength(1);
+          expect(copies[0]).toHaveLength(1536);
+          expect(new TextDecoder().decode(copies[0]?.subarray(0, 5))).toBe("user/");
+        } else expect(copies).toEqual([]);
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  },
+);
