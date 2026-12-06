@@ -155,7 +155,13 @@ export interface LaunchOptionsResponse {
 }
 
 /** Why a host reports a failed machine operation, when the person can act on it (#1507). */
-export const DOCKER_JOB_FAILURE_REASONS = ["image_unavailable", "snapshot_build_failed", "disk_full"] as const;
+export const DOCKER_HOST_TELEMETRY_FAILURE_REASONS = ["oom_killed", "bootstrap_failed", "docker_unavailable"] as const;
+export const DOCKER_JOB_FAILURE_REASONS: readonly [
+  "image_unavailable",
+  "snapshot_build_failed",
+  "disk_full",
+  ...typeof DOCKER_HOST_TELEMETRY_FAILURE_REASONS,
+] = ["image_unavailable", "snapshot_build_failed", "disk_full", ...DOCKER_HOST_TELEMETRY_FAILURE_REASONS] as const;
 export type DockerJobFailureReason = (typeof DOCKER_JOB_FAILURE_REASONS)[number];
 /** What a sandbox and its launch say when its host could not fetch the image. */
 export const DOCKER_IMAGE_UNAVAILABLE_MESSAGE =

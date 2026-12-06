@@ -15,12 +15,17 @@ import {
   parseDockerHostUpdateReport,
 } from "@armada/core/contract";
 import { isSnapshotBaselineTool, VaultError } from "@armada/core/server";
+import { DOCKER_HOST_TELEMETRY_FAILURE_REASONS } from "../../core/src/docker-api.ts";
 import {
   DOCKER_HOST_CREATE_BOOTSTRAP_HEADER,
   DOCKER_HOST_MACHINE_BOOTSTRAP_HEADER,
+  DOCKER_HOST_PHASES,
   DOCKER_HOST_PREFER_STARTUP_HEADER,
   DOCKER_HOST_RESTORE_RECOVERY_HEADER,
   type DockerHostPollResponse,
+  type DockerHostResultTelemetry,
+  MAX_DOCKER_EXIT_CODE,
+  MAX_DOCKER_HOST_PHASE_MS,
 } from "../../core/src/docker-host-wire.ts";
 import { type DockerHostResources, validDockerAvailability } from "../../core/src/docker-resource-policy.ts";
 import { dockerResourceLimits } from "../../core/src/docker-resources.ts";
@@ -80,6 +85,26 @@ function fields(value: Record<string, unknown>, names: readonly string[]) {
 function string(value: unknown): string {
   if (typeof value !== "string") throw new InvalidInput();
   return value;
+}
+function boundedInteger(value: unknown, max: number) {
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 0 || value > max) throw new InvalidInput();
+  return value;
+}
+function resultTelemetry(body: Record<string, unknown>) {
+  const telemetry: DockerHostResultTelemetry = {};
+  for (const phase of DOCKER_HOST_PHASES)
+    if (phase in body) telemetry[phase] = boundedInteger(body[phase], MAX_DOCKER_HOST_PHASE_MS);
+  if ("containerState" in body) {
+    const state = body.containerState;
+    if (!object(state) || !("oomKilled" in state || "exitCode" in state)) throw new InvalidInput();
+    fields(state, [...("oomKilled" in state ? ["oomKilled"] : []), ...("exitCode" in state ? ["exitCode"] : [])]);
+    if ("oomKilled" in state && typeof state.oomKilled !== "boolean") throw new InvalidInput();
+    telemetry.containerState = {
+      ...(typeof state.oomKilled === "boolean" ? { oomKilled: state.oomKilled } : {}),
+      ...("exitCode" in state ? { exitCode: boundedInteger(state.exitCode, MAX_DOCKER_EXIT_CODE) } : {}),
+    };
+  }
+  return telemetry;
 }
 function deadlinesOf(value: unknown): { sandboxId: string; generation: string; deadline: string }[] {
   if (!Array.isArray(value) || value.length > 4096) throw new InvalidInput();
@@ -366,6 +391,7 @@ export function createDockerHostRoutes(
               ...("baselineTool" in body ? ["baselineTool"] : []),
               ...("missingRefIndex" in body ? ["missingRefIndex"] : []),
               ...("outcome" in body && "retained" in body ? ["retained"] : []),
+              ...("outcome" in body ? [...DOCKER_HOST_PHASES, "containerState"].filter((key) => key in body) : []),
             ]
           : path.endsWith("/poll") && "version" in body
             ? [
@@ -609,11 +635,13 @@ export function createDockerHostRoutes(
         (outcome !== "completed" || machineId !== undefined || !/^[a-f0-9]{64}$/.test(absentMachineId))
       )
         throw new InvalidInput();
-      // A reason explains a failure; it never accompanies a success.
+      // A fused receipt can explain a bootstrap failure after successful allocation.
       const reason = body.reason === undefined ? undefined : string(body.reason);
+      const startupReason = DOCKER_HOST_TELEMETRY_FAILURE_REASONS.some((candidate) => candidate === reason);
       if (
         reason !== undefined &&
-        (outcome !== "failed" || !DOCKER_JOB_FAILURE_REASONS.includes(reason as DockerJobFailureReason))
+        (!DOCKER_JOB_FAILURE_REASONS.includes(reason as DockerJobFailureReason) ||
+          (outcome !== "failed" && !(startupReason && bootstrapOutcome === "failed")))
       )
         throw new InvalidInput();
       const baselineTool = body.baselineTool;
@@ -640,7 +668,9 @@ export function createDockerHostRoutes(
           baselineVersion > 2147483647)
       )
         throw new InvalidInput();
-      await store.complete(token, installationId, {
+      const telemetry = resultTelemetry(body);
+      if (telemetry.containerState && outcome !== "failed" && bootstrapOutcome !== "failed") throw new InvalidInput();
+      const recorded = await store.complete(token, installationId, {
         requestId,
         outcome,
         ...(reason === undefined ? {} : { reason: reason as DockerJobFailureReason }),
@@ -652,7 +682,20 @@ export function createDockerHostRoutes(
         ...(isSnapshotBaselineTool(baselineTool) ? { baselineTool } : {}),
         ...(typeof missingRefIndex === "number" ? { missingRefIndex } : {}),
         ...(body.retained === true ? { retained: true } : {}),
+        ...(Object.keys(telemetry).length ? { telemetry } : {}),
       });
+      if (recorded && (startupReason || Object.keys(telemetry).length)) {
+        (options.log ?? console.info)(
+          JSON.stringify({
+            event: "docker_host_startup_result",
+            ...recorded,
+            outcome,
+            bootstrapOutcome,
+            reason,
+            ...telemetry,
+          }),
+        );
+      }
       return Response.json({ requestId }, { headers });
     } catch (error) {
       if (error instanceof BodyTooLargeError) return fail(413, "invalid", error.message);

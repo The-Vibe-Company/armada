@@ -541,14 +541,28 @@ export function httpApi(
       const baselineVersion = receipt.operation === "buildSnapshot" ? receipt.baselineVersion : undefined;
       const baselineTool = receipt.operation === "buildSnapshot" ? receipt.baselineTool : undefined;
       const missingRefIndex = receipt.operation === "buildSnapshot" ? receipt.missingRefIndex : undefined;
-      if (expired || (!receipt.reason && baselineVersion === undefined)) return void (await postResult(state, body));
-      await postResult(state, {
+      if (expired) return void (await postResult(state, body));
+      const reason = receipt.reason;
+      const { failureReason, ...telemetry } = receipt.telemetry ?? {};
+      const legacy = {
         ...body,
-        ...(receipt.reason ? { reason: receipt.reason } : {}),
+        ...(reason ? { reason } : {}),
         ...(baselineVersion === undefined ? {} : { baselineVersion }),
         ...(baselineTool === undefined ? {} : { baselineTool }),
         ...(missingRefIndex === undefined ? {} : { missingRefIndex }),
-      });
+      };
+      try {
+        await postResult(state, {
+          ...legacy,
+          ...telemetry,
+          ...(failureReason ? { reason: failureReason } : {}),
+        });
+      } catch (error) {
+        if (!(error instanceof HostRequestDenied) || error.status !== 400) throw error;
+        if (receipt.telemetry) await postResult(state, legacy);
+        else if (reason === "image_unavailable") await postResult(state, body);
+        else throw error;
+      }
     },
   };
   return api;

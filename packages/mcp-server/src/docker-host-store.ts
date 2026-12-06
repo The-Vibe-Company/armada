@@ -30,6 +30,7 @@ import {
   type SnapshotBaselineTool,
   VaultError,
 } from "@armada/core/server";
+import { DOCKER_HOST_TELEMETRY_FAILURE_REASONS } from "../../core/src/docker-api.ts";
 import {
   type BootstrapDescriptor,
   canonicalDockerHostJob,
@@ -37,6 +38,7 @@ import {
   dockerMachineJobId,
   parseDockerHostJob,
 } from "../../core/src/docker-host-job.ts";
+import type { DockerHostResultTelemetry } from "../../core/src/docker-host-wire.ts";
 import type { DockerHostResources } from "../../core/src/docker-resources.ts";
 import { type DockerResourceOverrides, dockerResourcePolicy } from "../../core/src/docker-resources.ts";
 import {
@@ -3212,6 +3214,7 @@ export function createDockerHostStore(sql: Sql, key: string) {
         baselineTool?: SnapshotBaselineTool;
         missingRefIndex?: number;
         retained?: true;
+        telemetry?: DockerHostResultTelemetry;
       },
     ) {
       return transaction(async (tx) => {
@@ -3227,10 +3230,13 @@ export function createDockerHostStore(sql: Sql, key: string) {
           ...(result.baselineTool !== undefined ? ["baselineTool"] : []),
           ...(result.missingRefIndex !== undefined ? ["missingRefIndex"] : []),
           ...(result.retained !== undefined ? ["retained"] : []),
+          ...(result.telemetry !== undefined ? ["telemetry"] : []),
         ]);
+        const startupReason = DOCKER_HOST_TELEMETRY_FAILURE_REASONS.some((reason) => reason === result.reason);
         if (
           result.reason !== undefined &&
-          (result.outcome !== "failed" || !DOCKER_JOB_FAILURE_REASONS.includes(result.reason))
+          (!DOCKER_JOB_FAILURE_REASONS.includes(result.reason) ||
+            (result.outcome !== "failed" && !(startupReason && result.bootstrapOutcome === "failed")))
         )
           deny();
         id(result.requestId);
@@ -3280,6 +3286,19 @@ export function createDockerHostStore(sql: Sql, key: string) {
           [host.id, result.requestId],
         );
         const job = jobs.rows[0] ?? deny();
+        const operation = job.bound_operation;
+        const allocation = operation === "create" || operation === "restore";
+        const bootstrapOperation = operation === "bootstrap" || operation === "resume";
+        const telemetry = result.telemetry;
+        if (
+          ((telemetry || startupReason) && (!job.bound_sandbox_id || !(allocation || bootstrapOperation))) ||
+          ((telemetry?.imagePullMs !== undefined || telemetry?.createMs !== undefined) && !allocation) ||
+          (telemetry?.startMs !== undefined && !(allocation || operation === "resume")) ||
+          (telemetry?.bootstrapMs !== undefined && !(bootstrapOperation || result.bootstrapOutcome)) ||
+          (telemetry?.containerState && result.outcome !== "failed" && result.bootstrapOutcome !== "failed") ||
+          (result.reason === "bootstrap_failed" && !(bootstrapOperation || result.bootstrapOutcome === "failed"))
+        )
+          deny();
         const cleanup = isCleanupOperation(job.bound_operation);
         const machineCleanup = cleanup && (await readStoredJob(job)).machineCleanup;
         if (
@@ -3542,6 +3561,13 @@ export function createDockerHostStore(sql: Sql, key: string) {
             await wakeSandboxJobs(tx, job.bound_sandbox_id, ["launch", "resume", "stop"]);
             await broadcastTransactionWake(tx, JOBS_WAKE);
             deferTransactionWake(tx, eventFeedWakeKey(job.bound_sandbox_id));
+            if (telemetry || startupReason)
+              return {
+                hostId: host.id,
+                requestId: job.request_id,
+                sandboxId: job.bound_sandbox_id,
+                operation,
+              };
           }
         }
       });

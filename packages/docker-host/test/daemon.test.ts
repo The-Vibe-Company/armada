@@ -4,7 +4,8 @@ import * as fsp from "node:fs/promises";
 import { chmod, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { DockerDiskFloorError } from "../../core/src/docker-disk-policy.ts";
+import { DOCKER_DISK_FLOOR_BYTES, DockerDiskFloorError } from "../../core/src/docker-disk-policy.ts";
+import { createDockerEngineClient } from "../../core/src/docker-engine-client.ts";
 import type { BootstrapDescriptor } from "../../core/src/docker-host-job.ts";
 import { dockerMachineJobId } from "../../core/src/docker-host-job.ts";
 import { DOCKER_HOST_PREFER_STARTUP_HEADER } from "../../core/src/docker-host-wire.ts";
@@ -23,6 +24,7 @@ import {
   type Store,
   tick,
 } from "../src/daemon.ts";
+import { withDiskFloor } from "../src/disk.ts";
 import { fileStore, hostFailureClass, httpApi, observeRetainedStop, readDockerOutputArchive } from "../src/host.ts";
 
 test("the daemon reports the poll failure class and phase without its message", async () => {
@@ -356,7 +358,7 @@ test("restore replays its frozen predecessor after a lost completion without aut
   const copies: string[] = [];
   executor.restore = async (target, predecessor) => {
     expect(state().receipts.find((receipt) => receipt.requestId === restore.requestId)?.outcome).toBeUndefined();
-    expect(target).toEqual(restore.request);
+    expect(target).toMatchObject(restore.request);
     expect(predecessor.request).toEqual(job.request);
     copies.push(predecessor.machineId);
   };
@@ -664,6 +666,194 @@ test("a failed image fetch is reported with its reason even when the server refu
   }) as typeof fetch);
   await expect(transient.result(f.state(), f.state().receipts[0] ?? fail())).rejects.toThrow("Host request denied");
   expect(sent).toEqual([expect.objectContaining({ reason: "image_unavailable" })]);
+
+  sent.length = 0;
+  const older = httpApi((async (_url, init) => {
+    sent.push(JSON.parse(String(init?.body)));
+    return new Response(null, { status: sent.length === 1 ? 400 : 204 });
+  }) as typeof fetch);
+  const receipt = f.state().receipts[0] ?? fail();
+  await older.result(f.state(), { ...receipt, telemetry: { imagePullMs: 17 } });
+  expect(sent[0]).toMatchObject({ reason: "image_unavailable", imagePullMs: 17 });
+  expect(sent.slice(1)).toEqual([expect.objectContaining({ reason: "image_unavailable" })]);
+  expect(sent[1]).not.toHaveProperty("imagePullMs");
+});
+
+test("allocation times only the Docker pull, create, and start commands", async () => {
+  const f = fixture();
+  const { hostId, installationId } = f.state();
+  const { sandboxId, generation, image, ttlSeconds } = f.job.request;
+  const name = `armada-${installationId}-${hostId}-${sandboxId}-${generation}`;
+  const volumeName = `${name}-home`;
+  let labels: Record<string, string> = {};
+  let clock = 0;
+  let created = false;
+  let running = false;
+  let imagePresent = false;
+  const machine = createDockerMachineExecutor({
+    hostId,
+    installationId,
+    now: () => 1000,
+    monotonicNow: () => clock,
+    cli: {
+      async run(argv) {
+        const [kind, operation] = argv;
+        const result = (value?: unknown) => ({ exitCode: 0, stdout: value === undefined ? "" : JSON.stringify(value) });
+        if (kind === "image" && operation === "inspect") return { exitCode: Number(!imagePresent), stdout: "" };
+        if (kind === "image" && operation === "pull") {
+          imagePresent = true;
+          clock += 17;
+          return result();
+        }
+        if (kind === "volume" && operation === "create") {
+          labels = Object.fromEntries(
+            argv.flatMap((arg, index) => {
+              if (arg !== "--label") return [];
+              const [key, value] = argv[index + 1]!.split("=");
+              return [[key!, value!]];
+            }),
+          );
+          return result();
+        }
+        if (operation === "ls") {
+          clock += 101;
+          if (kind === "volume") return result(Object.keys(labels).length ? volumeName : undefined);
+          return result(created ? name : undefined);
+        }
+        if (kind === "volume" && operation === "inspect")
+          return result([{ Name: volumeName, Driver: "local", Labels: labels }]);
+        if (kind === "container" && operation === "create") {
+          created = true;
+          clock += 23;
+          return result();
+        }
+        if (kind === "container" && operation === "inspect") {
+          expect(labels["dev.armada.machine.ttl-seconds"]).toBe(String(ttlSeconds));
+          return result([
+            {
+              Id: "a".repeat(64),
+              Name: `/${name}`,
+              Config: { Image: image, Labels: labels, User: "1000:1000" },
+              HostConfig: { Privileged: false },
+              Mounts: [{ Type: "volume", Name: volumeName, Destination: "/home/user", RW: true }],
+              State: { Running: running, Status: running ? "running" : "created" },
+            },
+          ]);
+        }
+        if (kind === "container" && operation === "start") {
+          running = true;
+          clock += 11;
+          return result();
+        }
+        throw Error("Unexpected Docker command");
+      },
+    },
+  });
+  await tick(
+    f.store,
+    f.api,
+    withDiskFloor(machine, async () => DOCKER_DISK_FLOOR_BYTES),
+    false,
+    () => 1000,
+  );
+  expect(f.state().receipts[0]).toMatchObject({
+    outcome: "completed",
+    request: f.job.request,
+    telemetry: { imagePullMs: 17, createMs: 23, startMs: 11 },
+  });
+  expect(f.state().receipts[0]?.request).toEqual(f.job.request);
+  const retryTimings = {};
+  await machine.create({ ...f.job.request, timings: retryTimings });
+  expect(retryTimings).toEqual({});
+});
+
+test("Engine create measures the request after proxy preparation, including a rejected request", async () => {
+  const f = fixture();
+  const { hostId, installationId } = f.state();
+  const { sandboxId, generation } = f.job.request;
+  const name = `armada-${installationId}-${hostId}-${sandboxId}-${generation}-home`;
+  let clock = 0;
+  let volume: object | undefined;
+  const machine = createDockerMachineExecutor({
+    hostId,
+    installationId,
+    now: () => 1000,
+    monotonicNow: () => clock,
+    async proxyEnv() {
+      clock += 101;
+      return [];
+    },
+    cli: {
+      async run() {
+        throw Error("Unexpected Docker CLI call");
+      },
+    },
+    engine: createDockerEngineClient("unix:///test.sock", {
+      async fetch(value, init) {
+        const url = new URL(value);
+        if (url.pathname === "/volumes/create") {
+          volume = { ...JSON.parse(String(init.body)), Name: name };
+          return new Response(null, { status: 201 });
+        }
+        if (url.pathname === `/volumes/${name}`)
+          return volume ? Response.json(volume) : new Response(null, { status: 404 });
+        if (url.pathname.startsWith("/images/")) return Response.json({});
+        if (url.pathname === "/containers/create") {
+          clock += 23;
+          return new Response(null, { status: 500 });
+        }
+        return new Response(null, { status: 404 });
+      },
+    }),
+  });
+  const timings = {};
+  await expect(machine.create({ ...f.job.request, timings })).rejects.toThrow("docker_failed");
+  expect(timings).toEqual({ createMs: 23 });
+});
+
+test.each(["bootstrap_failed", "docker_unavailable"] as const)(
+  "reports %s for a standalone bootstrap",
+  async (reason) => {
+    const f = fixture("create", bootstrapDescriptor());
+    let clock = 3;
+    f.executor.startRuntime = async () => {
+      clock += 42;
+      throw Error("private diagnostics");
+    };
+    f.executor.isDockerAvailable = async () => reason !== "docker_unavailable";
+    await tick(f.store, f.api, f.executor, false, Date.now, { monotonicNow: () => clock });
+    const receipt = f.state().receipts[0];
+    expect(receipt?.reason).toBeUndefined();
+    expect(receipt).toMatchObject({ outcome: "failed", telemetry: { bootstrapMs: 42, failureReason: reason } });
+    expect(JSON.stringify(f.state().receipts)).not.toContain("private diagnostics");
+  },
+);
+
+test.each([400, 401, 503])("an additive host result retries only HTTP 400 with its legacy fields", async (status) => {
+  const f = fixture();
+  const sent: unknown[] = [];
+  const api = httpApi((async (_url, init) => {
+    sent.push(JSON.parse(String(init?.body)));
+    return new Response(null, { status: sent.length === 1 ? status : 204 });
+  }) as typeof fetch);
+  const state = f.state();
+  const legacy = {
+    installationId: state.installationId,
+    requestId: f.job.requestId,
+    outcome: "completed" as const,
+    machineId: "a".repeat(64),
+    bootstrapOutcome: "failed" as const,
+  };
+  const telemetry = { startMs: 11, bootstrapMs: 42, containerState: { oomKilled: true, exitCode: 137 } };
+  const result = api.result(state, {
+    ...legacy,
+    operation: "create",
+    request: f.job.request,
+    telemetry: { ...telemetry, failureReason: "oom_killed" },
+  });
+  if (status === 400) await result;
+  else await expect(result).rejects.toThrow("Host request denied");
+  expect(sent).toEqual([{ ...legacy, ...telemetry, reason: "oom_killed" }, ...(status === 400 ? [legacy] : [])]);
 });
 
 test("uncertain execution fails durably, never replays, and TTL sweep still runs on denied polling", async () => {
@@ -1078,6 +1268,7 @@ test("bootstrap executes once with a private descriptor; identity changes and of
     request: f.job.request,
     inputHash: expect.stringMatching(/^[0-9a-f]{64}$/),
     outcome: "completed",
+    telemetry: { bootstrapMs: expect.any(Number) },
   });
   if (f.job.operation !== "bootstrap") throw new Error("Expected bootstrap");
   f.job.bootstrap.enrolmentToken = `armada_enrol_${"d".repeat(64)}`;

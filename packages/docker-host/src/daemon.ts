@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import type { DockerJobFailureReason } from "../../core/src/docker-api.ts";
+import type { DOCKER_HOST_TELEMETRY_FAILURE_REASONS, DockerJobFailureReason } from "../../core/src/docker-api.ts";
 import { DOCKER_DISK_FLOOR_BYTES, DockerDiskFloorError } from "../../core/src/docker-disk-policy.ts";
 import {
   type BootstrapDescriptor,
@@ -8,8 +8,18 @@ import {
   dockerMachineJobId,
   parseDockerHostJob,
 } from "../../core/src/docker-host-job.ts";
-import type { DockerHostPollResponse } from "../../core/src/docker-host-wire.ts";
-import { DockerMachineError, type DockerMachineRequest } from "../../core/src/docker-machine.ts";
+import {
+  type DockerHostPollResponse,
+  type DockerHostResultTelemetry,
+  MAX_DOCKER_EXIT_CODE,
+} from "../../core/src/docker-host-wire.ts";
+import {
+  DockerMachineError,
+  type DockerMachineExecutionRequest,
+  type DockerMachineRequest,
+  type DockerMachineState,
+  dockerPhaseMs,
+} from "../../core/src/docker-machine.ts";
 import type { DockerSandboxLimits } from "../../core/src/docker-resource-policy.ts";
 import {
   DockerSnapshotBaselineError,
@@ -20,11 +30,13 @@ import {
 import type { SnapshotBaselineTool } from "../../core/src/snapshot-baseline.ts";
 
 export type Job = DockerHostJob;
+type StartupFailureReason = (typeof DOCKER_HOST_TELEMETRY_FAILURE_REASONS)[number];
+type LegacyFailureReason = Exclude<DockerJobFailureReason, StartupFailureReason>;
 export type Receipt = {
   requestId: string;
   request: DockerMachineRequest;
   outcome?: "completed" | "failed";
-  reason?: DockerJobFailureReason;
+  reason?: LegacyFailureReason;
   retentionProofPending?: true;
   expired?: true;
   cleaned?: true;
@@ -32,6 +44,7 @@ export type Receipt = {
   expiryOutputsPending?: true;
   physicalExpiresAt?: number;
   bootstrapOutcome?: "completed" | "failed";
+  telemetry?: DockerHostResultTelemetry & { failureReason?: StartupFailureReason };
 } & (
   | { operation: "delete" }
   | { operation: "create"; machineId?: string }
@@ -60,7 +73,7 @@ export type State = {
     machineHash: string,
     operation: Receipt["operation"],
     outcome: "completed" | "failed",
-    reason: DockerJobFailureReason | null,
+    reason: LegacyFailureReason | null,
     imageId: string | null,
     baselineVersion?: number | null,
     baselineTool?: SnapshotBaselineTool | null,
@@ -68,6 +81,7 @@ export type State = {
     machineId?: string | null,
     absentMachineId?: string | null,
     bootstrapOutcome?: Receipt["bootstrapOutcome"],
+    telemetry?: Receipt["telemetry"],
   ][];
   cleanupLimit?: number;
   retention?: {
@@ -122,17 +136,19 @@ export interface Executor {
     job: Extract<Job, { operation: "buildSnapshot" }>,
     recoverOnly?: boolean,
   ): Promise<DockerSnapshotBuildReceipt>;
+  inspectState?(request: DockerMachineRequest): Promise<DockerMachineState | null>;
+  isDockerAvailable?(): Promise<boolean>;
   startRuntime?(request: DockerMachineRequest, bootstrap: BootstrapDescriptor): Promise<unknown>;
-  resume?(request: DockerMachineRequest): Promise<unknown>;
+  resume?(request: DockerMachineExecutionRequest): Promise<unknown>;
   restore?(
-    request: DockerMachineRequest,
+    request: DockerMachineExecutionRequest,
     predecessor: Extract<Job, { operation: "restore" }>["predecessor"],
   ): Promise<unknown>;
   reconcileRestore?(
     request: DockerMachineRequest,
     predecessor: Extract<Job, { operation: "restore" }>["predecessor"],
   ): Promise<string | null>;
-  create(request: DockerMachineRequest): Promise<unknown>;
+  create(request: DockerMachineExecutionRequest): Promise<unknown>;
   stop(request: DockerMachineRequest, machineId?: string): Promise<unknown>;
   delete(request: DockerMachineRequest, target?: { scope: "physical-only"; machineId: string }): Promise<unknown>;
   stopIfExpired(request: DockerMachineRequest): Promise<unknown>;
@@ -338,6 +354,7 @@ export type TickOutcome = "worked" | "held" | "busy" | "idle";
 type IterationPhase = "admission" | "poll" | "resume_claim" | "job_decode" | "job";
 export type TickOptions = {
   phase?: (phase: IterationPhase) => void;
+  monotonicNow?: () => number;
   waitSeconds?: number;
   running?: ReadonlySet<string>;
   sandboxes?: ReadonlySet<string>;
@@ -1041,7 +1058,48 @@ async function admitLocked(
       return error;
     }
   }
+  async function bootstrapRuntime(receipt: Receipt, descriptor: BootstrapDescriptor) {
+    const monotonicNow = options.monotonicNow ?? (() => performance.now());
+    const start = monotonicNow();
+    try {
+      if (!executor.startRuntime) throw new Error("Bootstrap unavailable");
+      await executor.startRuntime(receipt.request, descriptor);
+    } finally {
+      receipt.telemetry = { ...receipt.telemetry, bootstrapMs: dockerPhaseMs(start, monotonicNow()) };
+    }
+  }
+
+  async function diagnoseStartupFailure(receipt: Receipt) {
+    if ((await executor.isDockerAvailable?.().catch(() => undefined)) === false) {
+      receipt.telemetry = { ...receipt.telemetry, failureReason: "docker_unavailable" };
+      return;
+    }
+    const state = await executor.inspectState?.(receipt.request).catch(() => null);
+    if (state) {
+      const { oomKilled, exitCode } = state;
+      const containerState = {
+        ...(typeof oomKilled === "boolean" ? { oomKilled } : {}),
+        ...(typeof exitCode === "number" &&
+        Number.isInteger(exitCode) &&
+        exitCode >= 0 &&
+        exitCode <= MAX_DOCKER_EXIT_CODE
+          ? { exitCode }
+          : {}),
+      };
+      if (Object.keys(containerState).length) receipt.telemetry = { ...receipt.telemetry, containerState };
+    }
+    const failureReason =
+      state?.oomKilled === true
+        ? "oom_killed"
+        : receipt.telemetry?.bootstrapMs !== undefined
+          ? "bootstrap_failed"
+          : undefined;
+    if (failureReason) receipt.telemetry = { ...receipt.telemetry, failureReason };
+  }
+
   async function perform(receipt: Receipt, job: Job, admitted: boolean, refusal: unknown, retryDisk = true) {
+    const timings: NonNullable<DockerMachineExecutionRequest["timings"]> = {};
+    const request = { ...receipt.request, timings };
     try {
       if (refusal) throw refusal;
       if (receipt.operation === "buildSnapshot") {
@@ -1074,12 +1132,12 @@ async function admitLocked(
           throw new Error("Unknown bootstrap outcome");
         if (receipt.operation === "resume") {
           if (!executor.resume) throw new Error("Resume unavailable");
-          await executor.resume(receipt.request);
+          await executor.resume(request);
         }
-        await executor.startRuntime(receipt.request, job.bootstrap);
+        await bootstrapRuntime(receipt, job.bootstrap);
       } else if (receipt.operation === "restore") {
         if (job.operation !== "restore" || !executor.restore) throw Error("Restore unavailable");
-        recordAllocation(receipt, await executor.restore(receipt.request, job.predecessor));
+        recordAllocation(receipt, await executor.restore(request, job.predecessor));
       } else if (receipt.operation === "stop") {
         const key = generationKey(receipt.request);
         const allocation = state.receipts.find(
@@ -1110,7 +1168,7 @@ async function admitLocked(
         )
           receipt.absentMachineId = result.absentMachineId;
       } else if (receipt.operation === "create") {
-        recordAllocation(receipt, await executor.create(receipt.request));
+        recordAllocation(receipt, await executor.create(request));
       } else if (receipt.operation === "deletePhysical") {
         if (job.operation !== "deletePhysical") throw Error("Changed host job");
         await executor.delete(receipt.request, { scope: "physical-only", machineId: job.machineId });
@@ -1120,11 +1178,11 @@ async function admitLocked(
       if (polled?.allocationBootstrap && (receipt.operation === "create" || receipt.operation === "restore")) {
         if (!receipt.machineId) throw new Error("Missing allocation identity");
         try {
-          if (!executor.startRuntime) throw new Error("Bootstrap unavailable");
-          await executor.startRuntime(receipt.request, polled.allocationBootstrap.bootstrap);
+          await bootstrapRuntime(receipt, polled.allocationBootstrap.bootstrap);
           receipt.bootstrapOutcome = "completed";
         } catch {
           receipt.bootstrapOutcome = "failed";
+          await diagnoseStartupFailure(receipt);
         }
       }
       receipt.outcome = "completed";
@@ -1157,8 +1215,19 @@ async function admitLocked(
               : "Snapshot image build failed. Check registry access, repository access, init commands and the secret scan; build output is suppressed to protect secrets."
           }`,
         );
-      } else if (error instanceof DockerMachineError && error.code === "image_unavailable") receipt.reason = error.code;
+      } else if (
+        !refusal &&
+        (receipt.operation === "create" ||
+          receipt.operation === "restore" ||
+          receipt.operation === "resume" ||
+          receipt.operation === "bootstrap")
+      ) {
+        if (error instanceof DockerMachineError && error.code === "image_unavailable") receipt.reason = error.code;
+        else await diagnoseStartupFailure(receipt);
+      }
       receipt.outcome = "failed";
+    } finally {
+      if (Object.keys(timings).length) receipt.telemetry = { ...receipt.telemetry, ...timings };
     }
   }
   async function finish(receipt: Receipt) {
@@ -1348,6 +1417,7 @@ async function admitJob({
         ...(old[11] ? { machineId: old[11] } : {}),
         ...(old[12] ? { absentMachineId: old[12] } : {}),
         ...(old[13] ? { bootstrapOutcome: old[13] } : {}),
+        ...(old[14] ? { telemetry: old[14] } : {}),
       } as Receipt;
       await saveIfChanged();
       reportRetired(replay);
@@ -1519,6 +1589,7 @@ export function compactReceipts(state: State, bytes = Buffer.byteLength(JSON.str
       compacted[12] ??= null;
       compacted[13] = receipt.bootstrapOutcome;
     }
+    if (receipt.telemetry) compacted[14] = receipt.telemetry;
     retired.push(compacted);
     return false;
   });
