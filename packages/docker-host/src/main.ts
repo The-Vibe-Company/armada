@@ -2,6 +2,7 @@
 
 import { createHash } from "node:crypto";
 import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { requireDockerDiskSpace } from "../../core/src/docker-disk-policy.ts";
 import { createDockerEngineClient } from "../../core/src/docker-engine-client.ts";
 import { DOCKER_HOST_PROTOCOL, DOCKER_HOST_PROTOCOL_HEADER } from "../../core/src/docker-host-protocol.ts";
@@ -189,7 +190,8 @@ async function main(args: string[]) {
     console.log("Uninstalled Armada Docker host. Shared images, other workloads and linger settings preserved.");
     return;
   }
-  const unlock = await store.lock();
+  const lockLost = new AbortController();
+  const unlock = await store.lock((error) => lockLost.abort(error));
   let released = false;
   const release = async () => {
     if (!released) {
@@ -361,6 +363,8 @@ async function main(args: string[]) {
     };
     process.once("SIGINT", stop);
     process.once("SIGTERM", stop);
+    if (lockLost.signal.aborted) stop();
+    else lockLost.signal.addEventListener("abort", stop, { once: true });
     const expiry = createPhysicalExpirySweep(store, runtime);
     const outputs = createExpiryOutputSweep(store, api.retainedOutputs, executor.readExpiredOutputs);
     const scans = new Set<Promise<void>>();
@@ -390,7 +394,7 @@ async function main(args: string[]) {
           return updating;
         },
         updateResult: updater?.result,
-        sleep: Bun.sleep,
+        sleep: (ms) => delay(ms, undefined, { signal: lockLost.signal }).catch(() => {}),
         async beforeTick() {
           if (Date.now() < nextImageCleanup) return;
           nextImageCleanup = Date.now() + 60 * 60_000;
@@ -412,6 +416,7 @@ async function main(args: string[]) {
       await Promise.all(scans);
       await Promise.all([expiry.drain(), outputs.drain(), api.stopInventory(), imageCleanup, snapshotCleanup]);
     }
+    lockLost.signal.throwIfAborted();
     if (updating && !stopping && (await updater?.swap())) {
       await release();
       process.exit(RESTART_AFTER_UPDATE);

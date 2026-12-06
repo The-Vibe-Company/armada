@@ -2,7 +2,8 @@ import { expect, test } from "bun:test";
 import type { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
-import { chmod, lstat, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { fstatSync } from "node:fs";
+import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { State } from "../src/daemon.ts";
@@ -182,24 +183,74 @@ function fakeLockHolder() {
   return { calls, spawnLock, crash };
 }
 
-test("darwin daemon lock holds a perl flock child on fd 3 and rejects concurrent daemons", async () => {
-  const directory = await mkdtemp(join(tmpdir(), "armada-launchd-lock-"));
+const lockState = (hostToken: string) =>
+  ({
+    server: "https://armada.example",
+    installationId: "00000000-0000-4000-8000-000000000001",
+    hostId: "00000000-0000-4000-8000-000000000002",
+    hostToken,
+    receipts: [],
+  }) satisfies State;
+
+const fdInode = (fd: unknown) => {
   try {
-    await chmod(directory, 0o700);
-    const { calls, spawnLock, crash } = fakeLockHolder();
-    const store = await fileStore(directory, "darwin", spawnLock);
-    const release = await store.lock();
-    await expect(store.lock()).rejects.toThrow("Docker host already running");
-    await release();
-    await store.lock();
-    crash();
-    const again = await store.lock();
-    await again();
-    expect(calls[0]?.command).toBe("/usr/bin/perl");
-    expect(calls[0]?.args.join(" ")).toContain("flock($l, LOCK_EX | LOCK_NB) or exit 1");
-    expect(typeof calls[0]?.fd).toBe("number");
-    expect((await lstat(join(directory, "daemon.lock"))).mode & 0o777).toBe(0o600);
-  } finally {
-    await rm(directory, { recursive: true, force: true });
+    return fstatSync(fd as number).ino;
+  } catch {
+    return undefined;
   }
-});
+};
+
+for (const platform of ["darwin", "linux"] as const) {
+  const onPlatform = test.skipIf(platform === "linux" && process.platform !== "linux");
+  onPlatform(`${platform} daemon lock keeps its flock fd until unlock, then releases for reacquisition`, async () => {
+    const directory = await mkdtemp(join(tmpdir(), "armada-launchd-lock-"));
+    try {
+      await chmod(directory, 0o700);
+      const { calls, spawnLock } = fakeLockHolder();
+      const lost: Error[] = [];
+      const release = await (await fileStore(directory, platform, spawnLock)).lock((error) => lost.push(error));
+      await expect((await fileStore(directory, platform, spawnLock)).lock()).rejects.toThrow(
+        "Docker host already running",
+      );
+      const lockFile = (await readdir(directory)).find((name) => name.endsWith(".lock")) ?? "";
+      expect(lockFile).toMatch(platform === "darwin" ? /^daemon\.lock$/ : /^daemon-[0-9a-f-]{36}\.lock$/);
+      const lock = await lstat(join(directory, lockFile));
+      expect(lock.mode & 0o777).toBe(0o600);
+      expect(fdInode(calls[0]?.fd)).toBe(lock.ino);
+      await release();
+      expect(fdInode(calls[0]?.fd)).not.toBe(lock.ino);
+      await (await (await fileStore(directory, platform, spawnLock)).lock())();
+      expect(lost).toEqual([]);
+      expect(calls[0]?.command).toBe(platform === "darwin" ? "/usr/bin/perl" : "sh");
+      expect(calls[0]?.args.join(" ")).toContain(
+        platform === "darwin" ? "flock($l, LOCK_EX | LOCK_NB) or exit 1" : "flock --exclusive --nonblock 3",
+      );
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  onPlatform(`${platform} daemon lock fails closed and aborts when its flock holder dies`, async () => {
+    const directory = await mkdtemp(join(tmpdir(), "armada-launchd-lock-"));
+    try {
+      await chmod(directory, 0o700);
+      const { spawnLock, crash } = fakeLockHolder();
+      const first = await fileStore(directory, platform, spawnLock);
+      const lost: Error[] = [];
+      const releaseFirst = await first.lock((error) => lost.push(error));
+      await first.save(lockState("a".repeat(64)));
+      crash();
+      expect(lost.map((error) => error.message)).toEqual(["Docker host lock helper exited; state writes refused"]);
+      const second = await fileStore(directory, platform, spawnLock);
+      const releaseSecond = await second.lock();
+      await second.save(lockState("b".repeat(64)));
+      await expect(first.save(lockState("a".repeat(64)))).rejects.toThrow("Docker host lock helper exited");
+      await expect(first.lock()).rejects.toThrow("Docker host lock helper exited");
+      expect((await second.load()).hostToken).toBe("b".repeat(64));
+      await releaseFirst();
+      await releaseSecond();
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+}
