@@ -4436,6 +4436,7 @@ export type Database = {
           code: string;
           generation: number;
           at: string;
+          docker_startup_diagnostic: Json | null;
         };
         Insert: {
           id: number;
@@ -4446,6 +4447,7 @@ export type Database = {
           code: string;
           generation: number;
           at?: string;
+          docker_startup_diagnostic?: Json | null;
         };
         Update: {
           id?: number;
@@ -4456,6 +4458,7 @@ export type Database = {
           code?: string;
           generation?: number;
           at?: string;
+          docker_startup_diagnostic?: Json | null;
         };
         Relationships: [
           {

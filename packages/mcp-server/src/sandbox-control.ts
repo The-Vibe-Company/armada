@@ -17,6 +17,15 @@ function field<T extends z.ZodType>(schema: T, body: Record<string, unknown>, na
 }
 
 const handlers = {
+  sandboxDockerDetail: async ({ caller, body, options }: ControlRouteContext) => {
+    const { input, output } = sandboxCheckOperations.sandboxDockerDetail;
+    const parsed = input.body.safeParse(body);
+    if (!parsed.success) throw new VaultError("invalid", "A sandbox and organization UUID are required.");
+    if (!options.sandboxDockerDetail) throw new VaultError("unavailable", "Docker sandbox detail is unavailable.");
+    const detail = await options.sandboxDockerDetail(caller, parsed.data);
+    if (!detail) throw new VaultError("not_found", "Sandbox not found.");
+    return output.parse(detail);
+  },
   testSandboxModelConnection: async ({ caller, body, options }: ControlRouteContext) => {
     const { input, output } = sandboxCheckOperations.testSandboxModelConnection;
     const shape = input.body.shape;

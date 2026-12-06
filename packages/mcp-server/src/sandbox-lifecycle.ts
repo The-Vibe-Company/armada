@@ -9,6 +9,8 @@ import type {
   TaskOutcome,
   Visibility,
 } from "@armada/core";
+import type { DockerStartupDiagnostic } from "@armada/core/contract";
+import { DOCKER_STARTUP_FAILURE_HELP } from "@armada/core/docker";
 import {
   decryptSecret,
   type MachineIdentity,
@@ -1290,6 +1292,7 @@ export async function failDockerStartup(
   expectedGeneration: string | number,
   code: "docker_startup_failed" | "docker_host_retired",
   message: string,
+  diagnostic?: DockerStartupDiagnostic,
 ) {
   const fenced = await tx.query<{ generation: string }>(
     `update public.sandboxes set lifecycle_generation=lifecycle_generation+1
@@ -1308,11 +1311,20 @@ export async function failDockerStartup(
     fromStates: dockerStartupStates,
     toState: "failed",
     actor: "docker_host",
-    code,
+    code: diagnostic?.reason ?? code,
     effects: [],
   });
   if (result.kind === "conflict") throw new Error("Docker startup changed while settling its failure.");
-  await tx.query("update public.sandboxes set status_reason=$2 where id=$1", [sandboxId, message]);
+  if (diagnostic)
+    await tx.query(
+      `update public.sandbox_transitions set docker_startup_diagnostic=$3::jsonb
+       where sandbox_id=$1 and generation=$2 and actor='docker_host' and to_status='failed'`,
+      [sandboxId, activation.generation, JSON.stringify(diagnostic)],
+    );
+  await tx.query("update public.sandboxes set status_reason=$2 where id=$1", [
+    sandboxId,
+    diagnostic?.reason ? DOCKER_STARTUP_FAILURE_HELP[diagnostic.reason].hint : message,
+  ]);
   return true;
 }
 

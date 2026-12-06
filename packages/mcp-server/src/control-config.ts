@@ -33,6 +33,7 @@ import { createProviderMetadata } from "./provider-metadata.ts";
 import { resendMailFromEnv } from "./resend-mail.ts";
 import { createSandboxAccountChange } from "./sandbox-account-change.ts";
 import { createSandboxBillingAccount } from "./sandbox-billing-account.ts";
+import { createSandboxDockerDetail } from "./sandbox-docker-detail.ts";
 import { createSandboxListTurns } from "./sandbox-list-turns.ts";
 import { bunSql } from "./sql.ts";
 
@@ -106,6 +107,7 @@ export function controlOptionsFromEnv(env: Record<string, string | undefined>): 
     ...(deviceLogin ? { deviceLogin } : {}),
     ...(env.ARMADA_PUBLIC_URL ? { publicUrl: env.ARMADA_PUBLIC_URL } : {}),
     sandboxListTurns: createSandboxListTurns(sql, encryptionKey),
+    sandboxDockerDetail: createSandboxDockerDetail(sql, encryptionKey),
     sandboxBillingAccount: createSandboxBillingAccount(sql),
     credentialBindingRecovery: createSandboxAccountChange(
       sql,

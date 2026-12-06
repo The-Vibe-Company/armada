@@ -86,6 +86,7 @@ import { createSandboxAccessServices } from "./sandbox-access-services.ts";
 import { createSandboxAccountChange } from "./sandbox-account-change.ts";
 import { createSandboxArmadaAccess } from "./sandbox-armada-access.ts";
 import { createSandboxBillingAccount } from "./sandbox-billing-account.ts";
+import { createSandboxDockerDetail } from "./sandbox-docker-detail.ts";
 import { createSandboxListTurns } from "./sandbox-list-turns.ts";
 import { createSandboxOutputs } from "./sandbox-outputs.ts";
 import sourceIdentity from "./source-identity.json";
@@ -515,6 +516,7 @@ export async function createServerServices(env: Record<string, string | undefine
     publicUrl: config.publicUrl,
     modelAuth,
     sandboxListTurns: createSandboxListTurns(sql, config.encryptionKey),
+    sandboxDockerDetail: createSandboxDockerDetail(sql, config.encryptionKey),
     sandboxBillingAccount: createSandboxBillingAccount(sql),
     credentialBindingRecovery: createSandboxAccountChange(sql, dockerCredentials),
     modelUsage: createModelUsageApi(sql),

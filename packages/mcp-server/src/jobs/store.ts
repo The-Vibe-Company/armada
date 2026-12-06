@@ -46,7 +46,12 @@ export function jobRequestKey(orgId: string, kind: string, ownerId: string, key:
 export async function recordDockerLaunchEvidence(
   tx: Sql,
   jobId: string,
-  evidence: { docker_actor_epoch: string } | { docker_receipt: string },
+  evidence:
+    | {
+        docker_actor_epoch: string;
+        docker_launch_repositories?: import("@armada/core/contract").DockerLaunchRepositories;
+      }
+    | { docker_receipt: string },
 ) {
   await tx.query(
     "update public.jobs set outcome=coalesce(outcome,'{}'::jsonb)||$2::jsonb where id=$1 and kind='launch'",
@@ -181,7 +186,9 @@ export async function recordResumeAuthority(
 export function recordDockerRestoreEvidence(
   tx: Sql,
   jobId: string,
-  evidence: { restoreDelivered: true } | { restoreFailure: string },
+  evidence:
+    | { restoreDelivered: true }
+    | { restoreFailure: string; dockerStartupDiagnostic?: import("@armada/core/contract").DockerStartupDiagnostic },
 ) {
   return tx.query(
     `update public.jobs set outcome=outcome||$2::jsonb where id=$1 and kind='resume' and state in ('queued','leased')`,

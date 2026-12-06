@@ -156,6 +156,21 @@ export interface LaunchOptionsResponse {
 
 /** Why a host reports a failed machine operation, when the person can act on it (#1507). */
 export const DOCKER_HOST_TELEMETRY_FAILURE_REASONS = ["oom_killed", "bootstrap_failed", "docker_unavailable"] as const;
+export const DOCKER_STARTUP_FAILURE_HELP = {
+  oom_killed: {
+    title: "Docker sandbox ran out of memory",
+    hint: "Docker killed the container after it ran out of memory. Increase the available memory or free capacity on the host before retrying.",
+  },
+  bootstrap_failed: {
+    title: "Docker sandbox bootstrap failed",
+    hint: "The Armada runtime could not start in the container. Check the Docker host and launch again.",
+  },
+  docker_unavailable: {
+    title: "Docker is unavailable on the host",
+    hint: "Check that Docker is running and the Armada daemon can reach it, then launch again.",
+  },
+} satisfies Record<(typeof DOCKER_HOST_TELEMETRY_FAILURE_REASONS)[number], { title: string; hint: string }>;
+
 export const DOCKER_JOB_FAILURE_REASONS: readonly [
   "image_unavailable",
   "snapshot_build_failed",

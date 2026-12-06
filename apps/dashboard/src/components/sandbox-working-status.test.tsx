@@ -21,6 +21,7 @@ import { LIVE_FLEET_CHANGE_EVENT, LIVE_FLEET_REFRESH_EVENT, type LiveSandboxes }
 import type { SandboxListMetadata } from "@/lib/sandbox-access";
 import * as supabase from "@/lib/supabase/server";
 import { NavLinks } from "./nav-links";
+import { SandboxAttention } from "./sandbox-attention";
 import { SandboxChat, SandboxThreadStateProvider, ThreadSandboxState } from "./sandbox-chat";
 import { SandboxListRows } from "./sandbox-list";
 import { SandboxListLiveSync } from "./sandbox-list-live-sync";
@@ -81,6 +82,22 @@ function installDom(responder: (input: RequestInfo | URL) => Promise<Response>, 
   /* oxlint-enable landmines-testing/no-test-doubles */
   return { windowEvents, documentEvents, fakeDocument };
 }
+
+test("Sandbox Attention renders the projected Docker OOM reason and exit code", async () => {
+  const attention = await SandboxAttention({
+    sandbox: {
+      id: "failed-docker",
+      status: "failed",
+      provider: "docker",
+      status_reason: "Docker sandbox startup failed.",
+    } as sandboxesData.SandboxDetail,
+    viewer: { id: "owner", email: "owner@example.com", token: null },
+    startupFailure: Promise.resolve({ reason: "oom_killed", oomKilled: true, exitCode: 137 }),
+  });
+  const html = renderToString(<AppRouterContext.Provider value={router}>{attention}</AppRouterContext.Provider>);
+  expect(html).toContain("Docker sandbox ran out of memory");
+  expect(html).toMatch(/Container exit code (?:<!-- -->)?137</);
+});
 
 test("SandboxState shows green pulsing Working across working states and never on idle or non-working states", () => {
   const workingCases: Parameters<typeof SandboxState>[0][] = [

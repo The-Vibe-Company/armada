@@ -8,14 +8,18 @@ import {
   type SandboxCost,
   summarizeLaunch,
 } from "@armada/core";
+import { sandboxCheckOperations } from "@armada/core/contract";
 import { cache } from "react";
 import { isUuid } from "@/lib/action";
 import type { BillingAccountMetadata } from "@/lib/billing-account";
 import { boundedEnrichment } from "@/lib/bounded-enrichment";
+import { ControlError, createControlClient } from "@/lib/control";
+import { mcpUrl } from "@/lib/env";
 import { parseSandboxListMetadata, type SandboxListMetadata, type SkippedSandboxRow } from "@/lib/sandbox-access";
 import { costOfRow } from "@/lib/sandbox-cost";
 import type { Supabase } from "@/lib/supabase/server";
 import { selectedOrganization } from "./selected-org";
+import type { Viewer } from "./viewer";
 
 // Explicit JWT projection: schema additions must be reviewed before becoming dashboard data.
 const SANDBOXES_COLUMNS =
@@ -79,6 +83,23 @@ export async function getSandbox(supabase: Supabase, id: string): Promise<Sandbo
   if (readiness.error) throw new Error(readiness.error.message);
   if (!data || !isHarness(data.harness) || readiness.data === null) return null;
   return { ...data, harness: data.harness, publicStatus: readiness.data };
+}
+
+export async function getDockerSandboxDetail(viewer: Viewer, sandbox: SandboxDetail) {
+  const url = mcpUrl();
+  if (!url || !viewer.token) return null;
+  const { route, output } = sandboxCheckOperations.sandboxDockerDetail;
+  const client = createControlClient({ serverUrl: url, token: viewer.token });
+  try {
+    const body = await client.post<unknown>(route.path.slice("/api/v1/".length), {
+      id: sandbox.id,
+      org: sandbox.org_id,
+    });
+    return output.safeParse(body).data ?? null;
+  } catch (error) {
+    if (error instanceof ControlError) return null;
+    throw error;
+  }
 }
 
 const CREDENTIALS_PAGE_SIZE = 1000;

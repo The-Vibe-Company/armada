@@ -1,4 +1,5 @@
 import { describeSandboxFailure, dockerWorkspaceReclaimedMessage } from "@armada/core";
+import type { DockerStartupDiagnostic } from "@armada/core/contract";
 import { capabilities } from "@armada/core/machine-capabilities";
 import Link from "next/link";
 import {
@@ -20,7 +21,15 @@ import { sandboxAttention, summarizeEvents, type TurnSummary } from "@/lib/sandb
 import { createClient } from "@/lib/supabase/server";
 
 /** One bounded, authorized event read; the highest-priority recovery owns the single banner. */
-export async function SandboxAttention({ sandbox, viewer }: { sandbox: SandboxDetail; viewer: Viewer }) {
+export async function SandboxAttention({
+  sandbox,
+  viewer,
+  startupFailure,
+}: {
+  sandbox: SandboxDetail;
+  viewer: Viewer;
+  startupFailure?: Promise<DockerStartupDiagnostic | null> | undefined;
+}) {
   const gateway = viewerGateway(viewer);
   let turn: TurnSummary | null = null;
   if (gateway) {
@@ -31,6 +40,8 @@ export async function SandboxAttention({ sandbox, viewer }: { sandbox: SandboxDe
       if (!(error instanceof GatewayError)) throw error;
     }
   }
+  const diagnostic = sandbox.status === "failed" ? await startupFailure : null;
+  const dockerReason = diagnostic?.reason ?? (diagnostic?.oomKilled ? "oom_killed" : undefined);
   const view = sandboxAttention(sandbox, turn, new Date());
   const preserved = preservationView(sandbox.preservation_note, sandbox.status, sandbox.id, true);
   let title: string | null = null;
@@ -43,7 +54,7 @@ export async function SandboxAttention({ sandbox, viewer }: { sandbox: SandboxDe
   } else if (sandbox.status === "failed") {
     const hostFailure =
       capabilities(sandbox.provider).launchSource === "host"
-        ? describeSandboxFailure(sandbox.status_reason ?? sandbox.lifecycle_error)
+        ? describeSandboxFailure(dockerReason ?? sandbox.status_reason ?? sandbox.lifecycle_error)
         : null;
     const repositoryAccess =
       hostFailure &&
@@ -143,6 +154,12 @@ export async function SandboxAttention({ sandbox, viewer }: { sandbox: SandboxDe
           <div className="min-w-0 flex-1">
             <p className="font-medium">{title}</p>
             {detail && <p className="mt-1 text-xs text-muted-foreground">{detail}</p>}
+            {diagnostic?.exitCode !== undefined && (
+              <p className="mt-1 text-xs text-muted-foreground">Container exit code {diagnostic.exitCode}</p>
+            )}
+            {diagnostic?.oomKilled === true && dockerReason !== "oom_killed" && (
+              <p className="mt-1 text-xs text-muted-foreground">Docker reported an out-of-memory kill.</p>
+            )}
             {sandbox.status === "failed" && view.state.outcome && (
               <div className="mt-2 space-y-1">
                 <OutcomeBadge outcome={view.state.outcome} />

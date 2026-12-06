@@ -1,4 +1,8 @@
-import { DOCKER_IMAGE_UNAVAILABLE_MESSAGE, DOCKER_LAUNCH_FAILURE_MESSAGES } from "./docker-api.ts";
+import {
+  DOCKER_IMAGE_UNAVAILABLE_MESSAGE,
+  DOCKER_LAUNCH_FAILURE_MESSAGES,
+  DOCKER_STARTUP_FAILURE_HELP,
+} from "./docker-api.ts";
 
 import { RUNTIME_STARTUP_FAILURES } from "./runtime-startup-failure.ts";
 
@@ -86,6 +90,10 @@ const dockerStopRetentionLost = "The Docker host confirmed the sandbox container
 export function describeSandboxFailure(reason: string | null | undefined) {
   if (reason && Object.values(RUNTIME_STARTUP_FAILURES).some((message) => message === reason))
     return { title: "Sandbox startup failed", hint: reason };
+  const docker = Object.entries(DOCKER_STARTUP_FAILURE_HELP).find(
+    ([code, help]) => code === reason || help.hint === reason,
+  );
+  if (docker) return docker[1];
   const native = describePromptFailure(reason);
   if (native) return native;
   if (

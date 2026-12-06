@@ -264,13 +264,18 @@ test("sandbox detail mounts account choices inside Suspense when ready without b
   expect(requests.mock.calls.map(([input]) => new URL(String(input)).pathname)).toContain("/api/v1/creds/list");
 });
 
-test("Docker sandbox detail streams launch/options inside Suspense without blocking top-level SSR", async () => {
+test("Docker sandbox detail streams Docker detail and launch options inside Suspense without blocking top-level SSR", async () => {
   const requests = recordFetch((url) => {
     switch (url.pathname) {
       case "/rest/v1/sandboxes":
         return Response.json([sandboxRow({ provider: "docker", golden_id: null, status: "ready" })]);
       case "/rest/v1/rpc/sandbox_detail_status":
         return Response.json("ready");
+      case "/api/v1/sandbox/docker-detail":
+        return Response.json({
+          startupFailure: null,
+          repositories: [{ owner: "example", repo: "project", branch: "main" }],
+        });
       case "/api/v1/launch/options":
         return Response.json({
           providers: [
@@ -312,6 +317,7 @@ test("Docker sandbox detail streams launch/options inside Suspense without block
   expect(requests.mock.calls.map(([input]) => new URL(String(input)).pathname)).toEqual([
     "/rest/v1/sandboxes",
     "/rest/v1/rpc/sandbox_detail_status",
+    "/api/v1/sandbox/docker-detail",
     "/api/v1/launch/options",
   ]);
 });

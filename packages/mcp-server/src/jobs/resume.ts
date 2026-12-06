@@ -7,6 +7,7 @@ import {
   isSandboxProvider,
   ProviderError,
 } from "@armada/core";
+import { dockerStartupDiagnostic } from "@armada/core/contract";
 import {
   decryptSecret,
   encryptSecret,
@@ -485,6 +486,7 @@ export function createResumeJob(options: {
             docker: boolean;
             actor_epoch: string;
             restore_failure: string | null;
+            docker_startup_diagnostic: unknown;
             boat_restore_dispatched: boolean;
             boat_restore_authority: string | null;
             boat_restore_observed: boolean;
@@ -499,6 +501,7 @@ export function createResumeJob(options: {
                end as ttl,
                s.provider='docker' as docker, j.outcome->>'actorEpoch' as actor_epoch,
                j.outcome->>'restoreFailure' as restore_failure,
+               j.outcome->'dockerStartupDiagnostic' as docker_startup_diagnostic,
                j.outcome ? 'boat_restore_dispatched' as boat_restore_dispatched,
                j.outcome->>'boat_restore_authority' as boat_restore_authority,
                j.outcome ? 'boat_restore_observed' as boat_restore_observed,
@@ -536,6 +539,7 @@ export function createResumeJob(options: {
                 generation,
                 "docker_startup_failed",
                 DOCKER_LAUNCH_FAILURE_MESSAGES.startup,
+                dockerStartupDiagnostic.safeParse(current.docker_startup_diagnostic).data,
               );
             } else await stopUnfinishedResume(tx, id, generation, input.boatMachineId !== undefined);
             if (!input.withoutPrompt) await failTurnReceipt(tx, id, input.requestId);

@@ -72,6 +72,7 @@ import { createRuntimeEvents } from "../src/runtime-events.ts";
 import { createRuntimeGitHub } from "../src/runtime-github.ts";
 import { createRuntimeMcp } from "../src/runtime-mcp.ts";
 import { createRuntimeProgress } from "../src/runtime-progress.ts";
+import { createSandboxDockerDetail, projectDockerLaunchRepositories } from "../src/sandbox-docker-detail.ts";
 import { createServerRoutineScheduler } from "../src/server-routines.ts";
 import { collectTransactionWakes, runtimeWakes } from "../src/wake-bus.ts";
 import { runDockerStop } from "./docker-stop.fixture.ts";
@@ -1637,12 +1638,25 @@ test("revocation between worker read and mailbox admission refuses the old launc
   expect((await counts(f))?.jobs).toBe(0);
 });
 
+test("Docker launch repository projection drops refs containing embedded credentials", () => {
+  const url = "https://github.com/example/project.git";
+  const githubToken = "ghp_" + "x".repeat(36);
+  const runtimeToken = "armada_gh_" + "a".repeat(64);
+  expect(
+    projectDockerLaunchRepositories([
+      { url, branch: "feature/work" },
+      { url, branch: `feature_${githubToken}` },
+      { url, branch: `feature_${runtimeToken}` },
+    ]),
+  ).toEqual([{ owner: "example", repo: "project", branch: "feature/work" }]);
+});
+
 test.each(["completed", "failed", "legacy daemon enrolled despite failure"] as const)(
   "fused create reconciles %s bootstrap in one mailbox delivery",
   async (scenario) => {
-    const f = await fixture();
+    const { f, body } = await repositoryFixture();
     const launch = f.service(sql, true, 10000, officialImage, true);
-    await launch.launch(f.caller, f.body);
+    await launch.launch(f.caller, body);
     f.setDrive(false);
     await launch.runClaim();
     const logs: string[] = [];
@@ -1723,6 +1737,62 @@ test.each(["completed", "failed", "legacy daemon enrolled despite failure"] as c
       expect(JSON.stringify(state.receipts)).not.toContain(allocationBootstrap.bootstrap.enrolmentToken);
     }
     expect((await api.poll(state)).job).toBeNull();
+    const path = "sandbox/docker-detail";
+    const input = { id: f.body.requestId, org: f.actor.orgId };
+    const { post, options, bearer } = restControl(f, { sandboxDockerDetail: createSandboxDockerDetail(sql, key) });
+    if (scenario === "legacy daemon enrolled despite failure")
+      await sql.query(
+        "update public.jobs set outcome=outcome-'docker_launch_repositories' where sandbox_id=$1 and kind='launch'",
+        [input.id],
+      );
+    const detail = await post(path, input);
+    expect(publishedResponse(path, "post", "admin").parse(detail)).toEqual({
+      repositories: [{ owner: "example", repo: "project", branch: "feature/work" }],
+      startupFailure: scenario === "failed" ? { reason: "oom_killed", oomKilled: true, exitCode: 137 } : null,
+    });
+    if (scenario === "failed") {
+      expect(
+        await sql.query("select code from public.sandbox_transitions where sandbox_id=$1 and to_status='failed'", [
+          input.id,
+        ]),
+      ).toMatchObject({ rows: [{ code: "oom_killed" }] });
+      const requestAs = (userId: string, org: string = input.org) =>
+        handleControlRequest(
+          new Request(`https://armada.example/api/v1/${path}`, {
+            method: "POST",
+            headers: { authorization: `Bearer ${bearer}` },
+            body: JSON.stringify({ ...input, org }),
+          }),
+          {
+            ...options,
+            supabase: { ...options.supabase, fetch: async () => Response.json({ id: userId }) },
+          },
+        );
+      const admin = await requestAs(f.admin.userId);
+      expect(admin?.status).toBe(200);
+      expect(await admin?.json()).toEqual(detail);
+      expect((await requestAs(f.otherId))?.status).toBe(404);
+      expect((await requestAs(f.actor.userId, randomUUID()))?.status).toBe(404);
+      expect((await requestAs(f.actor.userId, input.org.toUpperCase()))?.status).toBe(200);
+      await sql.query("update public.jobs set payload_enc=null where sandbox_id=$1 and kind='launch'", [input.id]);
+      expect(await post(path, input)).toEqual(detail);
+
+      await sql.query("update public.members set role='admin' where org_id=$1 and user_id=$2", [
+        input.org,
+        f.actor.userId,
+      ]);
+      await sql.query("update public.members set role='member' where org_id=$1 and user_id=$2", [
+        input.org,
+        f.admin.userId,
+      ]);
+      expect((await requestAs(f.admin.userId))?.status).toBe(404);
+      await sql.query("insert into public.orchestrators(org_id,owner_id,sandbox_id) values($1,$2,$3)", [
+        input.org,
+        f.actor.userId,
+        input.id,
+      ]);
+      expect((await requestAs(f.actor.userId))?.status).toBe(404);
+    }
     const facts = await sql.query(
       `select s.status,j.outcome,j.result_machine_id from sandboxes s join docker_host_jobs j
        on j.bound_sandbox_id=s.id where s.id=$1 order by j.position`,
