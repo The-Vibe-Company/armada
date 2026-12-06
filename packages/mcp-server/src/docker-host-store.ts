@@ -84,6 +84,7 @@ import {
   recordDockerRetentionDeadlines,
   transitionSandbox,
 } from "./sandbox-lifecycle.ts";
+import { enqueueStopOutput } from "./sandbox-outputs.ts";
 import { broadcastTransactionWake, deferTransactionWake, eventFeedWakeKey } from "./wake-bus.ts";
 
 type Actor = { userId: string; orgId: string };
@@ -999,6 +1000,52 @@ export function createDockerHostStore(sql: Sql, key: string) {
       if (operation !== "stop" || receipt.outcome !== "failed" || receipt.cancelled_at || !latest.retain) return latest;
       requestId = dockerMachineJobId(requestId, "stop");
     }
+  }
+  async function stopOutcome(tx: Sql, sandboxId: string, generation: string, intent: DockerStopIntent) {
+    const row = (
+      await tx.query<Sandbox>(
+        `select * from public.sandboxes where id=$1 and provider='docker' and lifecycle_generation=$2
+            and status in ('stopping','stopped','failed') and docker_host_id=$3 and docker_installation_id=$4 and docker_generation=coalesce($5,docker_generation) for update`,
+        [sandboxId, generation, intent.hostId, intent.installationId, intent.daemonGeneration ?? null],
+      )
+    ).rows[0];
+    if (!row) return "unknown";
+    if (row.stopped_at != null) return "stopped";
+    const machineId = await allocationReceipt(tx, row);
+    if (!machineId || (intent.machineId && machineId !== intent.machineId)) return "unknown";
+    const receipt = await machineCleanupReceipt(tx, row, "stop");
+    if (!receipt || receipt.request_id === intent.retryAfter) return "unknown";
+    if (receipt.outcome === "failed" || receipt.cancelled_at) return "refused";
+    if (receipt.outcome !== "completed") return "unknown";
+    if (!receipt.retain) return "refused";
+    if (receipt.absent_machine_id === machineId) return "retention_lost";
+    if (receipt.absent_machine_id || (await physicalRemovalReceipt(tx, row, machineId))) return "refused";
+    if (!receipt.result_machine_id) return "retention_unknown";
+    return receipt.result_machine_id === machineId ? "stopped" : "refused";
+  }
+  async function settleAbandonedStop(tx: Sql, row: Sandbox) {
+    const {
+      rows: [stop],
+    } = await tx.query<{ generation: string; state: string; payload_enc: string | null }>(
+      `select j.generation::text as generation,j.state,encode(j.payload_enc,'hex') as payload_enc from public.jobs j
+       where j.sandbox_id=$1 and j.kind='stop' and j.generation=$2 order by j.created_at desc,j.id desc limit 1`,
+      [row.id, row.lifecycle_generation],
+    );
+    if (stop?.state !== "failed" || !stop.payload_enc) return;
+    const intent = JSON.parse(await decryptSecret(Uint8Array.from(Buffer.from(stop.payload_enc, "hex")), key)) as
+      | DockerStopIntent
+      | { expired: true };
+    if ("expired" in intent) return;
+    const outcome = await stopOutcome(tx, row.id, stop.generation, intent);
+    if (outcome !== "stopped" && outcome !== "retention_lost") return;
+    const settled = await recordDockerCleanupReceipt(
+      tx,
+      row.id,
+      Number(stop.generation),
+      outcome === "stopped" ? "stop" : "stop_retention_lost",
+    );
+    if (settled.kind !== "applied") throw new Error("Docker stop settlement changed generation.");
+    await enqueueStopOutput(tx, createJobsStore(sql, key), row.id, row.org_id, settled.generation);
   }
   async function physicalRemovalReceipt(tx: Sql, row: Sandbox, machineId: string, machineOnly = false) {
     const { rows } = await tx.query<StoredJob>(
@@ -1978,28 +2025,7 @@ export function createDockerHostStore(sql: Sql, key: string) {
       return { machineId, generation: machineGeneration };
     },
     stopOutcome(sandboxId: string, generation: string, intent: DockerStopIntent) {
-      return transaction(async (tx) => {
-        const row = (
-          await tx.query<Sandbox>(
-            `select * from public.sandboxes where id=$1 and provider='docker' and lifecycle_generation=$2
-            and status in ('stopping','stopped','failed') and docker_host_id=$3 and docker_installation_id=$4 and docker_generation=coalesce($5,docker_generation) for update`,
-            [sandboxId, generation, intent.hostId, intent.installationId, intent.daemonGeneration ?? null],
-          )
-        ).rows[0];
-        if (!row) return "unknown";
-        if (row.stopped_at != null) return "stopped";
-        const machineId = await allocationReceipt(tx, row);
-        if (!machineId || (intent.machineId && machineId !== intent.machineId)) return "unknown";
-        const receipt = await machineCleanupReceipt(tx, row, "stop");
-        if (!receipt || receipt.request_id === intent.retryAfter) return "unknown";
-        if (receipt.outcome === "failed" || receipt.cancelled_at) return "refused";
-        if (receipt.outcome !== "completed") return "unknown";
-        if (!receipt.retain) return "refused";
-        if (receipt.absent_machine_id === machineId) return "retention_lost";
-        if (receipt.absent_machine_id || (await physicalRemovalReceipt(tx, row, machineId))) return "refused";
-        if (!receipt.result_machine_id) return "retention_unknown";
-        return receipt.result_machine_id === machineId ? "stopped" : "refused";
-      });
+      return transaction((tx) => stopOutcome(tx, sandboxId, generation, intent));
     },
     machineCleanup(actor: Actor, scope?: MachineHost & { retryAfter?: string }) {
       const unknown = { kind: "unknown" } as const;
@@ -3246,6 +3272,14 @@ export function createDockerHostStore(sql: Sql, key: string) {
               result.absentMachineId ?? null,
             ],
           );
+          if (
+            machineCleanup &&
+            job.bound_operation === "stop" &&
+            result.outcome === "completed" &&
+            logical &&
+            !staleCleanup
+          )
+            await settleAbandonedStop(tx, logical);
           if (job.bound_sandbox_id) {
             await wakeSandboxJobs(tx, job.bound_sandbox_id, ["launch", "resume", "stop"]);
             await broadcastTransactionWake(tx, JOBS_WAKE);

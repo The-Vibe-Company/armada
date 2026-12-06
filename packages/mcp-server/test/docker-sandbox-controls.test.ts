@@ -508,7 +508,7 @@ test("Docker stop during an in-flight create spends its deadline, not attempts, 
   expect((await stopJob()).rows).toMatchObject([{ state: "failed" }]);
 });
 
-test("an exit-pending Docker stop waits on its deadline, not attempts, then fails instead of polling every 30 seconds", async () => {
+async function failExitPendingStop() {
   const f = await fixture();
   await ready(f);
   await bindDockerStopFixture(sql, f.sandbox.id);
@@ -530,6 +530,45 @@ test("an exit-pending Docker stop waits on its deadline, not attempts, then fail
   ]);
   expect(await runDockerStop(sql, key, f.sandbox.id)).toEqual({ status: "fail", reason: "stop_dispatch_deadline" });
   expect(await lifecycleStatus(f.sandbox.id)).toBe("stopping");
+  return f;
+}
+
+async function stopTransitions(id: string) {
+  return (
+    await sql.query<{ to_status: string; code: string }>(
+      "select to_status::text,code from sandbox_transitions where sandbox_id=$1 and to_status in ('stopped','failed') order by id",
+      [id],
+    )
+  ).rows;
+}
+
+test("an exit-pending Docker stop waits on its deadline, not attempts, then fails instead of polling every 30 seconds", async () => {
+  await failExitPendingStop();
+});
+
+test("a late Machine stop ACK settles an exit-pending stop whose job failed at its deadline, once", async () => {
+  const f = await failExitPendingStop();
+  const stop = await pollMachineBootstrap(hosts, f.hostToken, f.installationId);
+  expect(stop?.operation).toBe("stop");
+  const ack = { requestId: stop!.requestId, outcome: "completed" as const, machineId: stopFixtureMachineId };
+  await hosts.complete(f.hostToken, f.installationId, ack);
+  expect(await lifecycleStatus(f.sandbox.id)).toBe("stopped");
+  expect(await stopTransitions(f.sandbox.id)).toEqual([{ to_status: "stopped", code: "docker_stop_completed" }]);
+  await hosts.complete(f.hostToken, f.installationId, ack);
+  expect(await stopTransitions(f.sandbox.id)).toEqual([{ to_status: "stopped", code: "docker_stop_completed" }]);
+});
+
+test("a late Machine stop ACK for a superseded generation settles nothing", async () => {
+  const f = await failExitPendingStop();
+  const stop = await pollMachineBootstrap(hosts, f.hostToken, f.installationId);
+  await sql.query("update sandboxes set lifecycle_generation=lifecycle_generation+1 where id=$1", [f.sandbox.id]);
+  await hosts.complete(f.hostToken, f.installationId, {
+    requestId: stop!.requestId,
+    outcome: "completed",
+    machineId: stopFixtureMachineId,
+  });
+  expect(await lifecycleStatus(f.sandbox.id)).toBe("stopping");
+  expect(await stopTransitions(f.sandbox.id)).toEqual([]);
 });
 
 test("failed/expired cleanup preserves failure facts and unfinished prompt outcome, with confirmed stop of failed compute", async () => {
