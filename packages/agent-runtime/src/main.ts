@@ -53,12 +53,14 @@ async function main(dialout = false) {
   const enrolled = dialout ? await enrolRuntime(input) : undefined;
   const channel = enrolled ? new RuntimeDialout(input.serverUrl, enrolled) : undefined;
   if (channel) {
+    const enrolledReported = channel.progress("enrolled").catch(() => {});
     reportRuntimeFailure = (error) =>
-      channel.progress("runtime_failed", startupReason, runtimeOperatorDiagnostic(error)).catch(() =>
-        // Older servers accept the closed startup reason without the diagnostic extension.
-        channel.progress("runtime_failed", startupReason),
+      enrolledReported.then(() =>
+        channel.progress("runtime_failed", startupReason, runtimeOperatorDiagnostic(error)).catch(() =>
+          // Older servers accept the closed startup reason without the diagnostic extension.
+          channel.progress("runtime_failed", startupReason),
+        ),
       );
-    await channel.progress("enrolled").catch(() => {});
   }
   const config = (enrolled ? enrolled.configuration : input) as {
     root: string;

@@ -1,8 +1,8 @@
-import { chmod, chown, lstat, mkdir, rename, stat, writeFile } from "node:fs/promises";
+import { chmod, chown, lstat, mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { shellQuote as q } from "../../core/src/shell-quote.ts";
 import { githubAcquisitionFailures } from "./github-broker.ts";
-import { githubToolCommands } from "./github-client.ts";
+import { githubGitShim, githubToolCommands } from "./github-client.ts";
 
 /** Trusted runtime process controls only; user readable/exec environments cannot set BASH_ENV. */
 export function githubRuntimeEnvironment(
@@ -90,9 +90,8 @@ export async function installUserGitHubTools(input: {
     gh = await original(input.gh);
   await replace(join(input.root, "shell-env.sh"), githubShellEnvironmentScript(input.root), 0o600);
   const commands = githubToolCommands(input.socket, git, gh, process);
-  for (const name of ["git", "gh"] as const) {
-    await replace(join(bin, name), `#!/bin/sh\n${commands[name]} "$@"\n`, 0o700);
-  }
+  await replace(join(bin, "git"), githubGitShim(commands.git, git), 0o700);
+  await replace(join(bin, "gh"), `#!/bin/sh\n${commands.gh} "$@"\n`, 0o700);
   for (const home of new Set(input.homes)) {
     const homeInfo = await lstat(home);
     if (!homeInfo.isDirectory() || homeInfo.isSymbolicLink() || homeInfo.uid !== directory.uid)
@@ -101,23 +100,18 @@ export async function installUserGitHubTools(input: {
     const existing = await lstat(config).catch(() => undefined);
     if (existing && (existing.isSymbolicLink() || !existing.isFile() || existing.uid !== directory.uid))
       throw Error("github_tools_denied");
-    for (const args of [
-      ...(input.identity
-        ? [
-            ["user.name", input.identity.name],
-            ["user.email", input.identity.email],
-          ]
-        : []),
-      ["--replace-all", "credential.https://github.com.helper", ""],
-      ["--add", "credential.https://github.com.helper", commands.credential],
-      ["credential.https://github.com.useHttpPath", "true"],
-    ]) {
-      const command = Bun.spawn([git, "config", "--file", config, ...args], {
-        env: { HOME: home, PATH: "/usr/bin:/bin", GIT_CONFIG_NOSYSTEM: "1" },
-        stdout: "ignore",
-        stderr: "ignore",
-      });
-      if (await command.exited) throw Error("github_tools_denied");
+    const lock = `${config}.lock`;
+    await writeFile(lock, "", { mode: 0o600, flag: "wx" }).catch(() => {
+      throw Error("github_tools_denied");
+    });
+    try {
+      const current = existing ? await readFile(config, "utf8") : "";
+      await writeFile(lock, mergeManagedGitConfig(current, commands.credential, input.identity));
+      await chmod(lock, existing ? existing.mode & 0o777 : 0o644);
+      await rename(lock, config);
+    } catch {
+      await rm(lock, { force: true });
+      throw Error("github_tools_denied");
     }
   }
   const response = await fetch("http://private/activate", {
@@ -128,6 +122,62 @@ export async function installUserGitHubTools(input: {
   if (!response.ok) throw Error("github_tools_denied");
   await replace(join(input.root, "..", "github-socket"), join(dirname(input.socket), "redact.sock"), 0o600);
   await replace(join(input.root, "..", "github-native-proxy"), `#!/bin/sh\n${commands.native} "$@"\n`, 0o700);
+}
+
+const managedSections = new Map([
+  ["user", new Set(["name", "email"])],
+  ['credential "https://github.com"', new Set(["helper", "usehttppath"])],
+]);
+
+function gitConfigString(value: string) {
+  if (/[\r\n\0]/.test(value)) throw Error("github_tools_denied");
+  return `"${value.replaceAll("\\", "\\\\").replaceAll('"', '\\"')}"`;
+}
+
+export function mergeManagedGitConfig(existing: string, helper: string, identity?: { name: string; email: string }) {
+  const blocks: { section?: string; header: string[]; lines: string[] }[] = [{ header: [], lines: [] }];
+  let continued = false;
+  for (const line of existing.split("\n")) {
+    const block = blocks.at(-1)!;
+    if (continued) {
+      continued = /(^|[^\\])(\\\\)*\\$/.test(line);
+      continue;
+    }
+    const header = /^\s*\[\s*([A-Za-z0-9.-]+)(?:\s+"((?:[^"\\\n]|\\.)*)")?\s*\](.*)$/.exec(line);
+    let body = line;
+    let section = block.section;
+    if (header) {
+      section = `${header[1]!.toLowerCase()}${header[2] === undefined ? "" : ` "${header[2].replace(/\\(.)/g, "$1")}"`}`;
+      blocks.push({ section, header: [line.slice(0, line.length - header[3]!.length)], lines: [] });
+      body = header[3]!;
+      if (!body.trim()) continue;
+    } else if (/^\s*\[/.test(line)) {
+      blocks.push({ section: line, header: [], lines: [line] });
+      continue;
+    }
+    const key = /^\s*([A-Za-z][A-Za-z0-9-]*)\s*(?:=|$|[;#])/.exec(body)?.[1]?.toLowerCase();
+    const managed = managedSections.get(section ?? "");
+    if (key && managed?.has(key) && (section !== "user" || identity)) {
+      continued = /(^|[^\\])(\\\\)*\\$/.test(body);
+      continue;
+    }
+    blocks.at(-1)!.lines.push(body);
+  }
+  const kept = blocks
+    .filter((block) => !managedSections.has(block.section ?? "") || block.lines.some((line) => line.trim()))
+    .flatMap((block) => [...block.header, ...block.lines]);
+  while (kept.length && !kept.at(-1)!.trim()) kept.pop();
+  return [
+    ...kept,
+    ...(identity
+      ? ["[user]", `\tname = ${gitConfigString(identity.name)}`, `\temail = ${gitConfigString(identity.email)}`]
+      : []),
+    '[credential "https://github.com"]',
+    '\thelper = ""',
+    `\thelper = ${gitConfigString(helper)}`,
+    "\tuseHttpPath = true",
+    "",
+  ].join("\n");
 }
 
 const systemPython = "/usr/bin/python3";

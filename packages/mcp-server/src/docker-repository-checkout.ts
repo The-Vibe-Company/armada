@@ -13,26 +13,28 @@ export function dockerRepositoryCheckout(repos: readonly GoldenRepo[], root: str
   url=$1
   branch=$2
   destination=$3
-  # This fetches the remote default and records its tracking ref in one trip.
-  git clone --depth=3 --single-branch --no-checkout -- "$url" "$destination"
+  git init --quiet -- "$destination"
   cd "$destination"
-  default_ref=$(git symbolic-ref HEAD)
-  launch_ref="refs/heads/$branch"
-  if [ "$launch_ref" = "$default_ref" ]; then
-    git checkout --force "$branch"
-    exit
-  fi
-
+  git remote add origin "$url"
+  # A ref advertisement names the remote default; one fetch then carries both tips (no second clone round).
+  default_ref=$(git ls-remote --symref origin HEAD | awk '$1 == "ref:" && $3 == "HEAD" { print $2 }')
+  case "$default_ref" in
+    refs/heads/?*) ;;
+    *) printf '%s\\n' 'Could not resolve the remote default branch.' >&2; exit 1 ;;
+  esac
   default_tracking="refs/remotes/origin/\${default_ref#refs/heads/}"
+  launch_ref="refs/heads/$branch"
   launch_tracking="refs/remotes/origin/$branch"
+  refspecs=("+$default_ref:$default_tracking")
+  if [ "$launch_ref" != "$default_ref" ]; then refspecs+=("+$launch_ref:$launch_tracking"); fi
   for depth in 3 32 128 512; do
     filters=()
     # Both tips are already available after the first round. Fetch commit history cheaply.
     if [ "$depth" -gt 3 ]; then filters=(--filter=tree:0); fi
-    git fetch --no-tags --depth="$depth" "\${filters[@]}" origin "+$default_ref:$default_tracking" "+$launch_ref:$launch_tracking"
+    git fetch --no-tags --depth="$depth" "\${filters[@]}" origin "\${refspecs[@]}"
     if git merge-base "$default_tracking" "$launch_tracking" >/dev/null; then
-      git config --add remote.origin.fetch "+$launch_ref:$launch_tracking"
-      git switch --track -c "$branch" "$launch_tracking"
+      git symbolic-ref refs/remotes/origin/HEAD "$default_tracking"
+      git switch --quiet --track -c "$branch" "$launch_tracking"
       exit
     fi
   done
