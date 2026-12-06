@@ -4,7 +4,7 @@ FROM oven/bun:1.4.2 AS build
 WORKDIR /src
 COPY . .
 RUN bun install --frozen-lockfile --os linux --cpu x64 \
-    && bun scripts/publish-runtime-artifacts.ts
+    && bun scripts/publish-runtime-artifacts.ts --runtime-only
 
 # Use the same installer and checks as snapshot fallback and Modal.
 RUN bun -e 'import { snapshotBaselineInstall, snapshotBaselineVerify } from "./packages/core/src/snapshot-baseline.ts"; console.log(snapshotBaselineInstall()); console.log(snapshotBaselineVerify)' > /snapshot-baseline.sh
