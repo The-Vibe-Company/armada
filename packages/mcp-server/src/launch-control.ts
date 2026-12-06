@@ -23,6 +23,7 @@ import {
   type TemplateService,
   VaultError,
 } from "@armada/core/server";
+import type { z } from "zod";
 import type { Caller } from "./caller.ts";
 import type { ControlOptions } from "./control.ts";
 import { scopedOrg } from "./control-caller.ts";
@@ -271,13 +272,32 @@ function pinnedModalFailure(receipt: Record<string, unknown>) {
   );
 }
 
-function configureHostLaunch(options: ControlOptions, request: Request | undefined) {
+export function configureHostLaunch(options: ControlOptions, request: Request | undefined) {
   if (options.admitHostLaunch && request) options.configureScopedMutationRequest?.(request);
+}
+
+export type DockerSandboxLaunch = Extract<z.output<typeof launchOperation.input.body>, { provider: "docker" }>;
+
+export async function launchDockerSandbox(
+  options: Pick<ControlOptions, "admitHostLaunch" | "encryptionKey" | "store">,
+  caller: Caller,
+  launch: DockerSandboxLaunch,
+) {
+  const { admitHostLaunch, encryptionKey, store } = options;
+  const org = scopedOrg(caller, launch.org);
+  if (!admitHostLaunch) throw new VaultError("unavailable", "Normal Docker launch is not configured.");
+  const organization = await resolveOrg(store, caller.userId, org);
+  const selected = { ...caller, orgs: caller.orgs.filter((item) => item.orgId === organization.id) };
+  if (!encryptionKey) throw new VaultError("unavailable", "Docker launch replay keys are unavailable.");
+  const { idempotencyKey, ...request } = launch;
+  const requestId = dockerLaunchRequestId(encryptionKey, caller.userId, organization.id, idempotencyKey);
+  const { sandbox } = await admitHostLaunch(selected, { ...request, org: organization.id, requestId });
+  return { sandbox: { id: sandbox.id, status: sandbox.status } };
 }
 
 async function handleSandboxLaunch({ caller, body, options, request }: ControlRouteContext) {
   if (usesHostLaunch(body.provider)) configureHostLaunch(options, request);
-  const { store, encryptionKey } = options;
+  const { store } = options;
   const userId = caller.userId;
   const parsed = launchOperation.input.body.safeParse(body);
   if (!parsed.success)
@@ -288,18 +308,7 @@ async function handleSandboxLaunch({ caller, body, options, request }: ControlRo
         : "Invalid launch request. See the sandbox/launch request schema.",
     );
   const launch = parsed.data;
-  if ("hostId" in launch || "snapshotId" in launch) {
-    const org = scopedOrg(caller, launch.org);
-    const { admitHostLaunch } = options;
-    if (!admitHostLaunch) throw new VaultError("unavailable", "Normal Docker launch is not configured.");
-    const organization = await resolveOrg(store, userId, org);
-    const selected = { ...caller, orgs: caller.orgs.filter((item) => item.orgId === organization.id) };
-    if (!encryptionKey) throw new VaultError("unavailable", "Docker launch replay keys are unavailable.");
-    const { idempotencyKey, ...request } = launch;
-    const requestId = dockerLaunchRequestId(encryptionKey, userId, organization.id, idempotencyKey);
-    const { sandbox } = await admitHostLaunch(selected, { ...request, org: organization.id, requestId });
-    return { sandbox: { id: sandbox.id, status: sandbox.status } };
-  }
+  if ("hostId" in launch || "snapshotId" in launch) return launchDockerSandbox(options, caller, launch);
   if ("id" in launch) {
     const template = launch;
     const templateOrg = scopedOrg(caller, template.org);

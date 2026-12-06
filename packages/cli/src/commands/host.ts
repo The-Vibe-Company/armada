@@ -12,6 +12,8 @@ export default {
                                            List or inspect registered Docker hosts
   armada host limits HOST [--cpus N] [--memory SIZE] [--max-sandboxes N | --auto] [--org ORG] [--json]
                                            Update host resource limits or reset with --auto
+  armada host retention HOST DURATION [--org ORG] [--json]
+                                           Set how long your host keeps stopped sandboxes
   armada host rm UUID [--org ORG] [--json] Revoke a Docker host registration`,
   },
   help: `Usage: armada host <command> [arguments]
@@ -20,6 +22,7 @@ Manage Docker machines registered with Armada.
   add      Register a machine and obtain a one-use installer command.
   ls       Inspect registered hosts, or select one by UUID or exact name.
   limits   Update host resource limits by UUID or exact name.
+  retention  Set how long a host you added keeps stopped sandboxes.
   rm       Revoke a host registration by UUID.
 Pass --org UUID for server commands. For install, supply the one-use token on stdin.
 Use armada host <command> --help for options.
@@ -36,6 +39,12 @@ A UUID can identify a revoked host. Use UUIDs when names are ambiguous.
 Supply at least one override or --auto. --auto resets all limits.
 --cpus must be at least 0.01. --max-sandboxes must be a positive integer.
 Container changes apply on the next start or resume. Inspect with armada host ls HOST.
+`,
+    "host retention": `Usage: armada host retention <UUID|name> <duration> [--org UUID] [--json]
+Set how long a Docker host you added keeps stopped sandboxes before local cleanup.
+Duration: 0 (next sweep) up to 365d, for example 90m, 12h or 7d; bare numbers are seconds.
+Only the member who added the host can change it. The daemon applies it at its next check-in.
+Inspect requested and reported retention with armada host ls HOST.
 `,
     "host rm": `Usage: armada host rm <UUID> [--org UUID] [--json]
 Revoke a Docker host registration. Use a UUID from armada host ls.

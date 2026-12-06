@@ -46,6 +46,9 @@ export interface ToolContext {
   sleep(ms: number): Promise<void>;
   launch?: LaunchOptions;
   admitModalLaunch?: import("./modal-launch-admission.ts").AdmitModalLaunch;
+  launchDocker?: (
+    input: import("./launch-control.ts").DockerSandboxLaunch,
+  ) => Promise<import("@armada/core/contract").ModalLaunchReceipt>;
   connections?: LaunchStores["connections"];
   /** Where the real cause of an internal or unavailable tool error goes, redacted. Defaults to stderr. */
   logError?: (line: string) => void;

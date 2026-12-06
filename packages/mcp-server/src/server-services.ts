@@ -50,6 +50,7 @@ import { createResumeJob } from "./jobs/resume.ts";
 import type { JobKind } from "./jobs/runner.ts";
 import { createJobsStore } from "./jobs/store.ts";
 import { createLangfuse } from "./langfuse.ts";
+import { configureHostLaunch, launchDockerSandbox } from "./launch-control.ts";
 import { launchCredentials } from "./launch-credentials.ts";
 import { createMcpHttpIntegration } from "./mcp-http-integration.ts";
 import { createMcpSandboxProviderResolver } from "./mcp-sandbox-provider.ts";
@@ -629,6 +630,10 @@ export async function createServerServices(env: Record<string, string | undefine
     ...(commitSha ? { commitSha } : {}),
     runtimeProviderFor,
     admitModalLaunch: admitModal,
+    launchDocker: (caller, input, request) => {
+      configureHostLaunch(control, request);
+      return launchDockerSandbox(control, caller, input);
+    },
     launch,
     modelAuth,
     publicUrl: config.publicUrl,

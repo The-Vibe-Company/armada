@@ -3,13 +3,20 @@ import {
   configFromFlags,
   type DockerLaunchRequest,
   GoldenError,
+  MAX_EXTERNAL_REF_LENGTH,
   MAX_MCP_CONNECTIONS,
   parseApplicationSecretBindings,
   parseReadableVariableBindings,
   resolveModelChoice,
   validateSkillPins,
 } from "@armada/core";
-import { parseLaunchAdmissionReceipt } from "@armada/core/contract";
+import {
+  DEFAULT_WAIT_SECONDS,
+  dockerHostLaunchFields,
+  MAX_WAIT_SECONDS,
+  parseLaunchAdmissionReceipt,
+  type WaitResult,
+} from "@armada/core/contract";
 import { requireLaunchAgent } from "./agent-validation.ts";
 import { ArmadaApiError } from "./api-responses.ts";
 import { type Args, flag, single, values } from "./args.ts";
@@ -47,6 +54,9 @@ export async function launchDocker(
     "--no-connections",
     "--keep-after-merge",
     "--force",
+    "--external-ref",
+    "--wait",
+    "--timeout",
   ]);
   if ([...args.options.keys()].some((key) => !allowed.has(key)) || args.positionals.length > 1)
     throw new GoldenError("invalid_config", "Docker launch takes at most one prompt and no snapshot or size.");
@@ -79,6 +89,18 @@ export async function launchDocker(
   if (version !== undefined && credentialId === undefined)
     throw new GoldenError("invalid_config", "--credential-version requires --credential-id.");
   const ttl = single(args, "--ttl");
+  const wait = flag(args, "--wait");
+  const timeout = single(args, "--timeout");
+  if (timeout !== undefined && !wait) throw new GoldenError("invalid_config", "Pass --wait to use --timeout.");
+  if (timeout !== undefined && (!/^\d+$/.test(timeout) || Number(timeout) > MAX_WAIT_SECONDS))
+    throw new GoldenError("invalid_config", `--timeout must be 0–${MAX_WAIT_SECONDS} seconds.`);
+  const waitSeconds = timeout === undefined ? DEFAULT_WAIT_SECONDS : Number(timeout);
+  const externalRef = single(args, "--external-ref");
+  if (externalRef !== undefined && !dockerHostLaunchFields.shape.externalRef.safeParse(externalRef).success)
+    throw new GoldenError(
+      "invalid_config",
+      `--external-ref requires 1–${MAX_EXTERNAL_REF_LENGTH} characters without control characters.`,
+    );
   const repos = values(args, "--repo");
   const variables = values(args, "--variable").map((binding) => {
     const [key, variableId, version, extra] = binding.split(":");
@@ -155,26 +177,24 @@ export async function launchDocker(
     ...(skills.length ? { skills } : {}),
     ...(flag(args, "--keep-after-merge") ? { stopWhenWorkMerged: false } : {}),
     ...(flag(args, "--force") ? { force: true } : {}),
+    ...(externalRef === undefined ? {} : { externalRef }),
     ...(flag(args, "--no-connections") ? { connections: [] } : selected ? { connections: selected } : {}),
     ...(version === undefined ? {} : { credentialVersion: Number(version) }),
     ...(ttl === undefined ? {} : { ttlSeconds: parseTtl(ttl) }),
     ...(args.positionals[0] === undefined ? {} : { prompt: args.positionals[0] }),
   };
+  let result: NonNullable<ReturnType<typeof parseLaunchAdmissionReceipt>>;
   try {
     const response = await client.sandboxes.launch<unknown>(body, {
       signal: AbortSignal.timeout(600_000),
     });
-    const result = parseLaunchAdmissionReceipt("docker", response);
-    if (!result)
+    const parsed = parseLaunchAdmissionReceipt("docker", response);
+    if (!parsed)
       throw new AuthError(
         "Docker launch outcome unknown: server did not confirm the requested logical sandbox.",
         "unavailable",
       );
-    if (result.sandbox.status !== "failed" && result.sandbox.status !== "deleted")
-      await rememberSandbox(result.sandbox.id, sandboxFile, io);
-    if (flag(args, "--json")) io.out(`${JSON.stringify(result, null, 2)}\n`);
-    else io.out(`Sandbox: ${result.sandbox.id}\nStatus: ${result.sandbox.status}\n`);
-    return 0;
+    result = parsed;
   } catch (error) {
     if (
       !(
@@ -189,4 +209,26 @@ export async function launchDocker(
       );
     throw error;
   }
+  const { id, status } = result.sandbox;
+  if (status !== "failed" && status !== "deleted") await rememberSandbox(id, sandboxFile, io);
+  const waited =
+    wait && status !== "failed" && status !== "deleted"
+      ? await client.sandboxes
+          .wait<WaitResult>(
+            { id, ...(org === undefined ? {} : { org }), timeout_seconds: waitSeconds },
+            { signal: AbortSignal.timeout((waitSeconds + 15) * 1_000) },
+          )
+          .catch((error: unknown) => {
+            io.err(
+              `Launched sandbox ${id} (${status}), but waiting failed. Run armada info ${id} --wait; do not relaunch.\n`,
+            );
+            throw error;
+          })
+      : undefined;
+  if (flag(args, "--json")) io.out(`${JSON.stringify(waited ? { ...result, wait: waited } : result, null, 2)}\n`);
+  else
+    io.out(
+      `Sandbox: ${id}\nStatus: ${waited?.status ?? status}\n${waited?.timedOut ? `Still working after ${waitSeconds}s; run armada info ${id} --wait to keep waiting.\n` : ""}`,
+    );
+  return 0;
 }

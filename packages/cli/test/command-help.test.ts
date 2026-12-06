@@ -75,7 +75,7 @@ for (const command of [
   });
 }
 
-test("host help shows the five host commands", async () => {
+test("host help shows the six host commands", async () => {
   let stdout = "";
   const fail = () => {
     throw new Error("Help must not perform authenticated or secret I/O");
@@ -91,6 +91,7 @@ test("host help shows the five host commands", async () => {
     "add",
     "ls",
     "limits",
+    "retention",
     "rm",
   ]);
 });

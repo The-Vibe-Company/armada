@@ -130,6 +130,11 @@ export interface HandlerOptions {
   launch?: LaunchOptions;
   launchDiscovery?: LaunchDiscoveryOptions;
   admitModalLaunch?: import("./modal-launch-admission.ts").AdmitModalLaunch;
+  launchDocker?: (
+    caller: Caller,
+    input: import("./launch-control.ts").DockerSandboxLaunch,
+    request: Request,
+  ) => Promise<import("@armada/core/contract").ModalLaunchReceipt>;
   skillDefaults?: import("@armada/core/server").SkillDefaultsService;
   connections?: LaunchStores["connections"];
   /** Where the real cause of a 503 goes. Defaults to stderr. Never given a token or a key. */
@@ -240,6 +245,7 @@ export function createHandler(options: HandlerOptions): (request: Request) => Pr
         sleep,
         logError: log,
         ...(options.admitModalLaunch ? { admitModalLaunch: options.admitModalLaunch } : {}),
+        ...(options.launchDocker ? { launchDocker: (input) => options.launchDocker!(caller, input, request) } : {}),
         ...(options.launch ? { launch: options.launch } : {}),
       },
       VERSION,

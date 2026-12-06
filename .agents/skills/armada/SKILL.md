@@ -69,13 +69,15 @@ any receipt UUID returned. On success, pass `sandbox.id` to subsequent tools.
 - Call MCP `outputs_list` with `id` to list the stored output snapshot. Call `output_read` with `id` and `name` for base64 contents up to 32 KiB. Use the REST output download for larger files.
   MCP `launch` takes a Boat or Modal snapshot in its `golden` field. Choose `provider: "boat"` or `provider: "modal"`,
   specify `harness`, and use `ttlSeconds` and `reasoningEffort` for launch overrides.
+  For Docker, call MCP `launch` with `provider: "docker"`, `harness`, a required `idempotencyKey`, and either
+  `hostId` (optional `repos`) or a Docker `snapshotId`; it returns the same `sandbox.id`/`status` receipt.
   For scoped tokens, omit `org` or use the scoped org UUID.
 - Choose the provider that owns the snapshot. A snapshot built on one provider
   is not automatically available on the other. Check
   `armada api golden/capabilities '{"provider":"boat"}'` (or substitute modal).
 - `POST /api/v1/sandbox/launch` requires an explicit `provider` and `harness`; the server resolves model credentials at launch and returns HTTP 400 (`invalid`) on malformed requests. Personal sessions accept an org slug or UUID; scoped tokens omit `org` or send their org UUID. Check provider availability via `POST /api/v1/launch/options`.
 - `POST /api/v1/sandbox/launch` returns `sandbox.id` and status `starting` before allocation (fresh ordinary Boat REST launches return HTTP 202; keyed replays and Modal/Docker launches return HTTP 200). `POST /api/v1/templates/launch` returns HTTP 200 with a template receipt (`requestId`, top-level `id`, and `status: "starting"`). Follow the sandbox ID via `POST /api/v1/sandbox/status` (which also reports queued prompt admission and Docker `snapshotId`/`hostId`/`image`) or logs while the runtime enrols.
-- Idempotency keys: ordinary Docker launches and pinned Modal templates on `sandbox/launch` require `idempotencyKey` (`armada new --provider docker --idempotency-key KEY`); replay the exact request after an uncertain outcome. Template launches via `POST /api/v1/templates/launch` or `armada template launch` use `requestKey` / `--request-key` — check `"requestId" in result` before reading the receipt.
+- Idempotency keys: ordinary Docker launches and pinned Modal templates on `sandbox/launch` require `idempotencyKey` (`armada new --provider docker --idempotency-key KEY`; add `--external-ref REF` to find it later with `armada ls --ref REF`, and `--wait --timeout 120` to block until the agent settles); replay the exact request after an uncertain outcome. Template launches via `POST /api/v1/templates/launch` or `armada template launch` use `requestKey` / `--request-key` — check `"requestId" in result` before reading the receipt.
 - The TypeScript SDK infers request, response, and error types from the API contract; use `SendInput` for follow-up prompts and `outputs.list` / `outputs.get` for stored outputs.
 - Choose the harness and a model/effort it supports. Launch selections persist
   for later turns. Do not assume provider sizes have equal price or performance.
@@ -236,7 +238,9 @@ generated installer on the existing Docker host. Hosts can run on Linux or macOS
 (x64 or arm64). On macOS, start OrbStack, Docker Desktop, or Colima and run the
 installer as the logged-in Docker user. Check `armada host ls --json`
 for the reported protocol and `upgradeRequired: false`. Use `armada host ls HOST`
-for a particular machine, `armada host limits HOST` for resource settings, and
+for a particular machine, `armada host limits HOST` for resource settings,
+`armada host retention HOST 7d` to set how long a host you added keeps stopped
+sandboxes (0 to 365d; only the member who added it), and
 `armada host rm UUID` for authorized registration revocation. The local Docker
 daemon binary handles status and uninstall on the Docker machine.
 

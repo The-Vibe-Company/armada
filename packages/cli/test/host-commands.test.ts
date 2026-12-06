@@ -255,6 +255,34 @@ test("host limits sends validated partial overrides or an exclusive automatic re
   }
 });
 
+test("host retention sends owner-scoped seconds and confirms the saved value", async () => {
+  for (const [duration, retentionSeconds] of [
+    ["0", 0],
+    ["90m", 5400],
+    ["7d", 604800],
+    ["365d", 31536000],
+  ] as const) {
+    const result = await capture(["host", "retention", "office", duration, "--json"], async (request) => {
+      const path = new URL(request.url).pathname;
+      if (path.endsWith("/hosts/list")) return Response.json({ placement: true, hosts: [summary] });
+      expect(path).toEndWith("/hosts/retention");
+      expect(await request.json()).toEqual({ org, hostId, retentionSeconds });
+      return Response.json({ retentionSeconds });
+    });
+    expect(result.code).toBe(0);
+    expect(JSON.parse(result.out)).toEqual({ hostId, retentionSeconds });
+  }
+  for (const argv of [[hostId], [hostId, "366d"], [hostId, "-1"], [hostId, "1w"], [hostId, "01"]]) {
+    const result = await capture(["host", "retention", ...argv], async () => {
+      throw Error("must not request");
+    });
+    expect(result.code).toBe(2);
+  }
+  const unconfirmed = await capture(["host", "retention", hostId, "1h"], async () => Response.json({}));
+  expect(unconfirmed.code).not.toBe(0);
+  expect(unconfirmed.err).toContain("did not confirm the retention change");
+});
+
 test("host ls with a selector prints reported retention and disk information", async () => {
   const shown = await capture(["host", "ls", hostId], async () =>
     Response.json({
@@ -288,7 +316,7 @@ test("host mutation JSON is a single receipt without prose or registration polli
   }
 });
 
-test.each(["list", "show", "retention", "revoke", "status", "uninstall"])(
+test.each(["list", "show", "update", "revoke", "status", "uninstall"])(
   "host %s is unknown and performs no request",
   async (verb) => {
     let requests = 0;

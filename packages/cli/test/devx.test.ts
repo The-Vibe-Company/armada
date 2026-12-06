@@ -305,6 +305,7 @@ test("noninteractive, JSON and fully specified launches never perform interactiv
     ["app", "--provider", "boat", "--agent", "codex", "--credential-id", "account", "--org", "org"],
     ["app", "--provider", "modal", "--agent", "codex"],
     ["--provider", "docker", "--host", "workstation", "--agent", "codex"],
+    ["--provider", "docker", "--host", "workstation", "--wait", "--force", "--external-ref", "ticket/42"],
   ]) {
     expect(await prepareLaunch(explicit, f.auth)).toEqual(explicit);
   }
