@@ -263,7 +263,6 @@ export function httpApi(
         ...(endpoint === "poll"
           ? {
               "x-armada-docker-host-delete-physical": "1",
-              "x-armada-docker-host-restore": "1",
               [DOCKER_HOST_RESTORE_RECOVERY_HEADER]: "1",
               [DOCKER_HOST_MACHINE_BOOTSTRAP_HEADER]: "1",
             }
@@ -395,6 +394,7 @@ export function httpApi(
             retainedStopProof = response.headers.get("x-armada-docker-retained-stop") === "1";
           },
           {
+            ...(options?.saturated ? {} : { "x-armada-docker-host-restore": "1" }),
             ...(options?.preferStartup ? { [DOCKER_HOST_PREFER_STARTUP_HEADER]: "1" } : {}),
             ...(options?.updateHealth ? { [DOCKER_HOST_UPDATE_HEALTH_HEADER]: "1" } : {}),
             ...(options?.updateResult ? { [DOCKER_HOST_UPDATE_RESULT_HEADER]: options.updateResult } : {}),
@@ -421,7 +421,9 @@ export function httpApi(
       const body = {
         installationId: state.installationId,
         version: VERSION,
-        ...(options?.skipSnapshots && options.waitSeconds === undefined ? { skipSnapshots: true as const } : {}),
+        ...(options?.saturated || (options?.skipSnapshots && options.waitSeconds === undefined)
+          ? { skipSnapshots: true as const }
+          : {}),
       };
       const retention = {
         retentionSeconds: state.retentionSeconds ?? 86400,
@@ -442,7 +444,7 @@ export function httpApi(
       const disk = diskFreeBytes ? { diskFreeBytes: diskSample?.(state) ?? null } : {};
       const stopped = stoppedBytes ? { stoppedSandboxBytes: stoppedSample?.(state) ?? null } : {};
       const sampledResources = resourceSample?.(state) ?? dockerHostResources();
-      const waitSeconds = options?.waitSeconds;
+      const waitSeconds = options?.saturated ? undefined : options?.waitSeconds;
       return await poll(
         {
           ...body,
@@ -452,7 +454,8 @@ export function httpApi(
           ...stopped,
           resources: sampledResources,
           resourcePolicyVersion: 1,
-          ...(waitSeconds === undefined ? {} : { waitSeconds, running: [...(options?.running ?? [])] }),
+          ...(waitSeconds === undefined ? {} : { waitSeconds }),
+          ...(options?.saturated || waitSeconds !== undefined ? { running: [...(options?.running ?? [])] } : {}),
         },
         waitSeconds === undefined ? undefined : waitSeconds * 1000 + 8_000,
       );

@@ -30,6 +30,7 @@ export type Receipt = {
   cleaned?: true;
   expiryReported?: true;
   expiryOutputsPending?: true;
+  physicalExpiresAt?: number;
 } & (
   | { operation: "delete" }
   | { operation: "create"; machineId?: string }
@@ -98,6 +99,7 @@ export interface Api {
     state: State,
     options?: {
       skipSnapshots?: boolean;
+      saturated?: true;
       waitSeconds?: number;
       running?: string[];
       preferStartup?: boolean;
@@ -256,39 +258,78 @@ export async function register(store: Store, api: Api, server: string, token: st
     receipts: [],
   });
 }
-export function createPhysicalExpirySweep(store: Store, executor: Executor) {
-  const pending = new Map<string, Promise<void>>();
+const PHYSICAL_EXPIRY_CONCURRENCY = 4;
+
+export function createPhysicalExpirySweep(store: Store, executor: Executor, now = Date.now) {
+  const pending = new Map<string, Promise<unknown>>();
+  const queued = new Map<string, DockerMachineRequest>();
+  let closed = false;
+
+  function stopIfExpired(request: DockerMachineRequest) {
+    const key = generationKey(request);
+    const existing = pending.get(key);
+    if (existing) return existing;
+    if (closed || pending.size >= PHYSICAL_EXPIRY_CONCURRENCY) return Promise.resolve(false);
+    queued.delete(key);
+    const task: Promise<unknown> = Promise.resolve()
+      .then(() => executor.stopIfExpired(request))
+      .finally(() => {
+        pending.delete(key);
+        pump();
+      });
+    pending.set(key, task);
+    return task;
+  }
+
+  function pump() {
+    for (const request of queued.values()) {
+      if (pending.size >= PHYSICAL_EXPIRY_CONCURRENCY) break;
+      void stopIfExpired(request).catch(() => {});
+    }
+  }
+
   return {
+    stopIfExpired,
+    close() {
+      closed = true;
+      queued.clear();
+    },
     async sweep(): Promise<void> {
       const state = await store.load();
+      if (closed) return;
       const candidates = new Map<string, DockerMachineRequest>();
       const active = state.activeTtl ? new Set(state.activeTtl) : undefined;
+      const deadlines = verifiedPhysicalDeadlines(state);
+      const time = now();
       for (const receipt of state.receipts) {
         if (active && !active.has(receipt.requestId)) continue;
         if (
-          receipt.operation === "create" ||
-          receipt.operation === "bootstrap" ||
-          receipt.operation === "resume" ||
-          receipt.operation === "restore"
+          !receipt.expired &&
+          (receipt.operation === "create" ||
+            receipt.operation === "bootstrap" ||
+            receipt.operation === "resume" ||
+            receipt.operation === "restore")
         ) {
-          if (!receipt.expired) candidates.set(generationKey(receipt.request), receipt.request);
+          const key = generationKey(receipt.request);
+          if (!pending.has(key) && (deadlines.get(key) ?? 0) <= time) candidates.set(key, receipt.request);
         }
       }
-      for (const [key, request] of candidates) {
-        if (pending.has(key)) continue;
-        const task = Promise.resolve()
-          .then(() => executor.stopIfExpired(request))
-          .catch(() => {})
-          .then(() => {
-            pending.delete(key);
-          });
-        pending.set(key, task);
-      }
+      for (const key of queued.keys()) if (!candidates.has(key)) queued.delete(key);
+      for (const [key, request] of candidates) queued.set(key, request);
+      pump();
     },
     async drain(): Promise<void> {
-      await Promise.all(pending.values());
+      while (pending.size) await Promise.allSettled(pending.values());
     },
   };
+}
+
+function verifiedPhysicalDeadlines(state: State) {
+  const deadlines = new Map<string, number>();
+  for (const { request, physicalExpiresAt } of state.receipts) {
+    if (physicalExpiresAt !== undefined) deadlines.set(generationKey(request), physicalExpiresAt);
+  }
+  return deadlines;
 }
 
 export type TickOutcome = "worked" | "held" | "busy" | "idle";
@@ -331,6 +372,8 @@ async function exclusive<T>(store: Store, work: () => Promise<T>): Promise<T> {
   }
 }
 
+type AdmissionLock = { release: () => void; housekeepingDone: Promise<void>; work?: Promise<void> };
+
 export async function tick(
   store: Store,
   api: Api,
@@ -339,15 +382,15 @@ export async function tick(
   now = Date.now,
   options: TickOptions = {},
 ): Promise<TickOutcome> {
-  const step = await admit(store, api, executor, skipSnapshots, now, options);
-  if (typeof step === "string") return step;
-  if (options.dispatch && step.held) {
-    options.dispatch(step.job, step.work());
-    return "worked";
+  const housekeeping = Promise.withResolvers<void>();
+  const lock: AdmissionLock = { release: await acquire(store), housekeepingDone: housekeeping.promise };
+  try {
+    return await admitLocked(store, api, executor, skipSnapshots, now, options, lock);
+  } finally {
+    lock.release();
+    housekeeping.resolve();
+    await lock.work;
   }
-  options.phase?.("job");
-  await step.work();
-  return "worked";
 }
 
 export const DOCKER_HOST_CONCURRENT_JOBS = 4;
@@ -385,10 +428,6 @@ export async function runJobs(
   try {
     while (!loop.stopping()) {
       await loop.beforeTick?.();
-      if (running.size >= DOCKER_HOST_CONCURRENT_JOBS) {
-        await settled();
-        continue;
-      }
       const finishedBefore = finished;
       const excluded = new Set(deferUncertain.keys());
       const preferStartup =
@@ -446,23 +485,6 @@ export async function runJobs(
   }
 }
 
-type Admission = TickOutcome | { job: Job; held: boolean; work: () => Promise<void> };
-async function admit(
-  store: Store,
-  api: Api,
-  executor: Executor,
-  skipSnapshots: boolean,
-  now: () => number,
-  options: TickOptions,
-): Promise<Admission> {
-  const lock = { release: await acquire(store) };
-  try {
-    return await admitLocked(store, api, executor, skipSnapshots, now, options, lock);
-  } finally {
-    lock.release();
-  }
-}
-
 async function admitLocked(
   store: Store,
   api: Api,
@@ -470,8 +492,9 @@ async function admitLocked(
   skipSnapshots: boolean,
   now: () => number,
   options: TickOptions,
-  lock: { release: () => void },
-): Promise<Admission> {
+  lock: AdmissionLock,
+): Promise<TickOutcome> {
+  const saturated = (options.running?.size ?? 0) >= DOCKER_HOST_CONCURRENT_JOBS;
   let state = await store.load();
   state.retention ??= [];
   let baseline = JSON.stringify(state);
@@ -509,7 +532,7 @@ async function admitLocked(
     }
   }
   if (releasedClaim) await store.save(state);
-  if (executor.isStopped) {
+  if (executor.isStopped && !saturated) {
     const candidates = new Map<string, Receipt>();
     const deleted = deletedGenerations(state);
     for (const receipt of state.receipts) {
@@ -578,6 +601,7 @@ async function admitLocked(
   try {
     polled = await api.poll(state, {
       skipSnapshots,
+      ...(saturated ? { saturated: true } : {}),
       ...(updateResult ? { updateResult } : {}),
       ...(options.waitSeconds === undefined
         ? {}
@@ -598,6 +622,19 @@ async function admitLocked(
     state.retention ??= [];
     baseline = JSON.stringify(state);
     expiredGenerations = expired(state);
+  }
+  if (polled) {
+    const at = now();
+    const elapsed = state.lastPollAt ? at - Date.parse(state.lastPollAt) : Number.NaN;
+    if (!(elapsed >= 0 && elapsed < DOCKER_HOST_HEARTBEAT_MS)) state.lastPollAt = new Date(at).toISOString();
+  }
+  if (saturated) {
+    if (pollFailure) {
+      options.phase?.(pollFailure.phase);
+      throw pollFailure.error;
+    }
+    await saveIfChanged();
+    return "busy";
   }
   if (polled?.restoreRecovery && executor.reconcileRestore) {
     const recovery = parseDockerHostJob(polled.restoreRecovery);
@@ -716,10 +753,55 @@ async function admitLocked(
         if (!entry.deleted) entry.deadline = deadline(entry.request, entry.observedStoppedAt!);
       await store.save(state);
     }
-    const at = now();
-    const elapsed = state.lastPollAt ? at - Date.parse(state.lastPollAt) : Number.NaN;
-    if (!(elapsed >= 0 && elapsed < DOCKER_HOST_HEARTBEAT_MS)) state.lastPollAt = new Date(at).toISOString();
   }
+  if (!state.activeTtl) {
+    state.activeTtl = [];
+    const terminal = new Set<string>();
+    const stopped = new Set<string>();
+    const resumed = new Set(
+      state.receipts.filter((r) => r.operation === "resume").map((r) => generationKey(r.request)),
+    );
+    for (const retired of state.retired ?? []) {
+      if ((retired[4] === "stop" || retired[4] === "delete") && retired[5] !== "completed") continue;
+      if (retired[4] === "stop") stopped.add(retired[2]);
+      else if (retired[4] !== "buildSnapshot" && retired[4] !== "deletePhysical") terminal.add(retired[2]);
+    }
+    for (const receipt of state.receipts) {
+      const key = generationKey(receipt.request);
+      if (terminal.has(key) || (stopped.has(key) && !resumed.has(key))) continue;
+      updateActiveTtl(state, receipt);
+    }
+  }
+  const id = state.activeTtl[0];
+  const rotateTtl = state.activeTtl.length > 1;
+  const dispatched = Boolean(options.dispatch && polled?.held);
+  let activeJob: Job | undefined;
+  function inUse(request: DockerMachineRequest) {
+    return activeJob?.request.sandboxId === request.sandboxId || options.sandboxes?.has(request.sandboxId);
+  }
+  const step = await admitJob({
+    store,
+    state,
+    options,
+    job,
+    polled,
+    pollFailure,
+    unacknowledged,
+    restoreHolds,
+    excludedRequestIds,
+    saveIfChanged,
+    prepare,
+    start,
+    now,
+    skipSnapshots,
+    reportRetired(receipt) {
+      serial(exclusive(store, async () => reportReceipt(await store.load(), receipt)));
+    },
+  }).then(
+    (outcome) => ({ outcome }),
+    (error: unknown) => ({ error }),
+  );
+
   const pressure = async () => {
     const bytes = await executor.diskFreeBytes?.();
     return typeof bytes === "number" && Number.isSafeInteger(bytes) && bytes >= 0 && bytes < DOCKER_DISK_FLOOR_BYTES;
@@ -730,6 +812,7 @@ async function admitLocked(
       if (receipt.operation !== "deletePhysical") latest.set(generationKey(receipt.request), receipt);
     for (const [key, receipt] of latest) {
       if (
+        inUse(receipt.request) ||
         !readyForRetention(receipt) ||
         receipt.cleaned ||
         receipt.operation === "delete" ||
@@ -766,6 +849,7 @@ async function admitLocked(
       const key = generationKey(entry.request);
       if (
         entry.deleted ||
+        inUse(entry.request) ||
         claimed.has(key) ||
         protectedByRestore(key) ||
         state.resumeClaims?.some((claim) => claim.active && claim.accepted && generationKey(claim) === key)
@@ -792,7 +876,11 @@ async function admitLocked(
   }
   const deleteAfter = state.retention.findIndex((entry) => entry.requestId === state.retentionDeleteAfter);
   const due = [...state.retention.slice(deleteAfter + 1), ...state.retention.slice(0, deleteAfter + 1)].find(
-    (entry) => !entry.deleted && entry.deadline <= now() && !protectedByRestore(generationKey(entry.request)),
+    (entry) =>
+      !entry.deleted &&
+      entry.deadline <= now() &&
+      !inUse(entry.request) &&
+      !protectedByRestore(generationKey(entry.request)),
   );
   if (due && executor.deleteStopped) {
     try {
@@ -809,26 +897,7 @@ async function admitLocked(
       await store.save(state);
     } catch {}
   }
-  if (!state.activeTtl) {
-    state.activeTtl = [];
-    const terminal = new Set<string>();
-    const stopped = new Set<string>();
-    const resumed = new Set(
-      state.receipts.filter((r) => r.operation === "resume").map((r) => generationKey(r.request)),
-    );
-    for (const retired of state.retired ?? []) {
-      if ((retired[4] === "stop" || retired[4] === "delete") && retired[5] !== "completed") continue;
-      if (retired[4] === "stop") stopped.add(retired[2]);
-      else if (retired[4] !== "buildSnapshot" && retired[4] !== "deletePhysical") terminal.add(retired[2]);
-    }
-    for (const receipt of state.receipts) {
-      const key = generationKey(receipt.request);
-      if (terminal.has(key) || (stopped.has(key) && !resumed.has(key))) continue;
-      updateActiveTtl(state, receipt);
-    }
-  }
-  const id = state.activeTtl[0];
-  if (id && state.activeTtl.length > 1) {
+  if (id && rotateTtl) {
     state.activeTtl.push(state.activeTtl.shift()!);
     try {
       await store.save(state);
@@ -836,7 +905,11 @@ async function admitLocked(
   }
   if (id) {
     const receipt = state.receipts.find((r) => r.requestId === id);
-    if (receipt && !(receipt.operation === "restore" && options.running?.has(receipt.requestId))) {
+    if (
+      receipt &&
+      (verifiedPhysicalDeadlines(state).get(generationKey(receipt.request)) ?? 0) <= now() &&
+      !(receipt.operation === "restore" && (inUse(receipt.request) || options.running?.has(id)))
+    ) {
       try {
         if ((await executor.stopIfExpired(receipt.request)) === true) {
           receipt.expired = true;
@@ -928,7 +1001,7 @@ async function admitLocked(
     const pending = state.receipts.filter((receipt) => receipt.retentionProofPending);
     const after = pending.findIndex((receipt) => receipt.requestId === state.retentionProofAfter);
     const report = [...pending.slice(after + 1), ...pending.slice(0, after + 1)].find(
-      (receipt) => receipt.requestId !== polled?.job?.requestId && !options.sandboxes?.has(receipt.request.sandboxId),
+      (receipt) => receipt.requestId !== polled?.job?.requestId && !inUse(receipt.request),
     );
     if (report) {
       state.retentionProofAfter = report.requestId;
@@ -961,8 +1034,7 @@ async function admitLocked(
       return error;
     }
   }
-  const dispatched = Boolean(options.dispatch && polled?.held);
-  async function perform(receipt: Receipt, job: Job, admitted: boolean, refusal: unknown) {
+  async function perform(receipt: Receipt, job: Job, admitted: boolean, refusal: unknown, retryDisk = true) {
     try {
       if (refusal) throw refusal;
       if (receipt.operation === "buildSnapshot") {
@@ -1000,8 +1072,7 @@ async function admitLocked(
         await executor.startRuntime(receipt.request, job.bootstrap);
       } else if (receipt.operation === "restore") {
         if (job.operation !== "restore" || !executor.restore) throw Error("Restore unavailable");
-        const machineId = allocationMachineId(await executor.restore(receipt.request, job.predecessor));
-        if (machineId !== undefined) receipt.machineId = machineId;
+        recordAllocation(receipt, await executor.restore(receipt.request, job.predecessor));
       } else if (receipt.operation === "stop") {
         const key = generationKey(receipt.request);
         const allocation = state.receipts.find(
@@ -1032,8 +1103,7 @@ async function admitLocked(
         )
           receipt.absentMachineId = result.absentMachineId;
       } else if (receipt.operation === "create") {
-        const machineId = allocationMachineId(await executor.create(receipt.request));
-        if (machineId !== undefined) receipt.machineId = machineId;
+        recordAllocation(receipt, await executor.create(receipt.request));
       } else if (receipt.operation === "deletePhysical") {
         if (job.operation !== "deletePhysical") throw Error("Changed host job");
         await executor.delete(receipt.request, { scope: "physical-only", machineId: job.machineId });
@@ -1043,11 +1113,23 @@ async function admitLocked(
       receipt.outcome = "completed";
     } catch (error) {
       if (isUncertainDockerFailure(receipt.operation, error)) throw error;
-      receipt.outcome = "failed";
       if (receipt.operation === "stop" && !refusal && polled?.retainedStopProof && executor.isRetainedStop)
         receipt.retentionProofPending = true;
-      if (error instanceof DockerDiskFloorError) receipt.reason = "disk_full";
-      else if (receipt.operation === "buildSnapshot") {
+      if (error instanceof DockerDiskFloorError) {
+        if (
+          retryDisk &&
+          executor.diskFreeBytes &&
+          (job.operation === "create" ||
+            job.operation === "resume" ||
+            job.operation === "restore" ||
+            job.operation === "buildSnapshot")
+        ) {
+          await lock.housekeepingDone;
+          await perform(receipt, job, admitted, refusal, false);
+          return;
+        }
+        receipt.reason = "disk_full";
+      } else if (receipt.operation === "buildSnapshot") {
         receipt.reason = "snapshot_build_failed";
         if (error instanceof DockerSnapshotBaselineError) receipt.baselineTool = error.tool;
         if (error instanceof DockerSnapshotMissingRefError) receipt.missingRefIndex = error.index;
@@ -1059,6 +1141,7 @@ async function admitLocked(
           }`,
         );
       } else if (error instanceof DockerMachineError && error.code === "image_unavailable") receipt.reason = error.code;
+      receipt.outcome = "failed";
     }
   }
   async function finish(receipt: Receipt) {
@@ -1080,6 +1163,79 @@ async function admitLocked(
     await store.save(latest);
     Object.assign(state, latest);
   }
+  if ("error" in step) throw step.error;
+  return step.outcome;
+
+  function serial(work: Promise<void>) {
+    lock.work = work;
+    void work.catch(() => {});
+  }
+
+  function start(job: Job, accepted: Receipt, admitted: boolean, refusal: unknown) {
+    if (!accepted.outcome) activeJob = job;
+    async function work() {
+      if (accepted.outcome) await lock.housekeepingDone;
+      else {
+        await perform(accepted, job, admitted, refusal);
+        await exclusive(store, () => finish(accepted));
+      }
+      if (accepted.retentionProofPending && polled?.retainedStopProof) {
+        await exclusive(store, async () => {
+          const latest = await store.load();
+          const saved = latest.receipts.find((item) => item.requestId === accepted.requestId);
+          if (saved?.retentionProofPending) await reportRetainedStop(latest, saved);
+        });
+      } else if (accepted.operation === "stop") {
+        await exclusive(store, async () => {
+          const latest = await store.load();
+          const saved = latest.receipts.find((item) => item.requestId === accepted.requestId) ?? accepted;
+          await reportReceipt(latest, saved);
+        });
+      } else {
+        options.executed?.(job);
+        await api.result(state, accepted);
+      }
+    }
+    if (!dispatched) options.phase?.("job");
+    const running = work();
+    if (options.dispatch && dispatched) options.dispatch(job, running);
+    else serial(running);
+  }
+}
+
+async function admitJob({
+  store,
+  state,
+  options,
+  job,
+  polled,
+  pollFailure,
+  unacknowledged,
+  restoreHolds,
+  excludedRequestIds,
+  saveIfChanged,
+  prepare,
+  start,
+  reportRetired,
+  now,
+  skipSnapshots,
+}: {
+  store: Store;
+  state: State;
+  options: TickOptions;
+  job: Job | undefined;
+  polled: Awaited<ReturnType<Api["poll"]>> | undefined;
+  pollFailure: { phase: "poll" | "resume_claim"; error: unknown } | undefined;
+  unacknowledged: number;
+  restoreHolds: ReadonlyMap<string, string>;
+  excludedRequestIds: string[];
+  saveIfChanged(): Promise<void>;
+  prepare(receipt: Receipt): Promise<unknown>;
+  start(job: Job, receipt: Receipt, admitted: boolean, refusal: unknown): void;
+  reportRetired(receipt: Receipt): void;
+  now(): number;
+  skipSnapshots: boolean;
+}): Promise<TickOutcome> {
   if (pollFailure) {
     options.phase?.(pollFailure.phase);
     throw pollFailure.error;
@@ -1114,6 +1270,7 @@ async function admitLocked(
     return "held";
   }
   if (
+    (options.running?.size ?? 0) >= DOCKER_HOST_CONCURRENT_JOBS ||
     pendingOwner !== undefined ||
     options.deferUncertain?.has(job.requestId) ||
     options.running?.has(job.requestId) ||
@@ -1163,7 +1320,8 @@ async function admitLocked(
         ...(old[11] ? { machineId: old[11] } : {}),
         ...(old[12] ? { absentMachineId: old[12] } : {}),
       } as Receipt;
-      await reportReceipt(state, replay);
+      await saveIfChanged();
+      reportRetired(replay);
       return "worked";
     }
     const oldGeneration = retired.filter((r) => r[2] === generationKey(job.request));
@@ -1216,7 +1374,7 @@ async function admitLocked(
     await store.save(state);
     admitted = true;
   }
-  const accepted = receipt;
+  const accepted = { ...receipt };
   let refusal = accepted.outcome ? undefined : await prepare(accepted);
   if (job.operation === "restore" && !accepted.outcome) {
     const predecessorKey = generationKey(job.predecessor.request);
@@ -1235,32 +1393,18 @@ async function admitLocked(
     )
       refusal = new Error("Restore generation unavailable");
   }
-  return {
-    job,
-    held: polled.held === true,
-    async work() {
-      if (!accepted.outcome) {
-        await perform(accepted, job, admitted, refusal);
-        await exclusive(store, () => finish(accepted));
-      }
-      if (accepted.retentionProofPending && polled?.retainedStopProof) {
-        await exclusive(store, async () => {
-          const latest = await store.load();
-          const saved = latest.receipts.find((item) => item.requestId === accepted.requestId);
-          if (saved?.retentionProofPending) await reportRetainedStop(latest, saved);
-        });
-      } else if (accepted.operation === "stop") {
-        await exclusive(store, async () => {
-          const latest = await store.load();
-          const saved = latest.receipts.find((item) => item.requestId === accepted.requestId) ?? accepted;
-          await reportReceipt(latest, saved);
-        });
-      } else {
-        options.executed?.(job);
-        await api.result(state, accepted);
-      }
-    },
-  };
+  start(job, accepted, admitted, refusal);
+  return "worked";
+}
+
+function recordAllocation(receipt: Extract<Receipt, { operation: "create" | "restore" }>, result: unknown) {
+  const machineId = allocationMachineId(result);
+  if (machineId !== undefined) receipt.machineId = machineId;
+  if (result && typeof result === "object" && "expiresAt" in result) {
+    const { expiresAt } = result;
+    if (typeof expiresAt === "number" && Number.isSafeInteger(expiresAt) && expiresAt > 0)
+      receipt.physicalExpiresAt = expiresAt;
+  }
 }
 
 function allocationMachineId(result: unknown) {

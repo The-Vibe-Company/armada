@@ -4,6 +4,7 @@ import * as fsp from "node:fs/promises";
 import { chmod, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DockerDiskFloorError } from "../../core/src/docker-disk-policy.ts";
 import type { BootstrapDescriptor } from "../../core/src/docker-host-job.ts";
 import { dockerMachineJobId } from "../../core/src/docker-host-job.ts";
 import { DOCKER_HOST_PREFER_STARTUP_HEADER } from "../../core/src/docker-host-wire.ts";
@@ -1974,6 +1975,49 @@ test("expiry report compaction preserves an unobserved allocation across restart
   expect(deleted.sort()).toEqual(expected);
 });
 
+test.each([false, true])(
+  "physical expiry skips future deadlines and caps concurrent checks (closing: %s)",
+  async (closing) => {
+    const { store, api, executor, job } = fixture();
+    job.request.expiresAt = 100_000;
+    executor.create = async () => ({ expiresAt: 60_000 });
+    await tick(store, api, executor, false, () => 0);
+    const state = await store.load();
+    const original = state.receipts[0] ?? fail();
+    state.receipts = Array.from({ length: 9 }, () => ({
+      ...original,
+      requestId: crypto.randomUUID(),
+      request: { ...original.request, generation: crypto.randomUUID() },
+    }));
+    state.activeTtl = state.receipts.map(({ requestId }) => requestId);
+    await store.save(state);
+    let time = 59_999;
+    let calls = 0;
+    let running = 0;
+    let peak = 0;
+    const gate = Promise.withResolvers<void>();
+    executor.stopIfExpired = async () => {
+      calls++;
+      peak = Math.max(peak, ++running);
+      await gate.promise;
+      running--;
+    };
+    const expiry = createPhysicalExpirySweep(store, executor, () => time);
+    await expiry.sweep();
+    expect(calls).toBe(0);
+    time++;
+    await expiry.sweep();
+    await expiry.sweep();
+    expect(calls).toBe(4);
+    expect(await expiry.stopIfExpired(state.receipts[8]?.request ?? fail())).toBe(false);
+    if (closing) expiry.close();
+    gate.resolve();
+    await expiry.drain();
+    expect(calls).toBe(closing ? 4 : 9);
+    expect(peak).toBe(4);
+  },
+);
+
 test("physical expiry stops every generation while create is stalled without racing state persistence", async () => {
   const f = fixture();
   await tick(f.store, f.api, f.executor);
@@ -1986,17 +2030,19 @@ test("physical expiry stops every generation while create is stalled without rac
       { requestId: second.job.requestId, request: second.job.request, operation: "create", outcome: "completed" },
     ],
   });
-  const started = Promise.withResolvers<void>();
   const finish = Promise.withResolvers<void>();
   const slowInspection = Promise.withResolvers<void>();
   const blocked = fixture();
-  f.api.poll = async () => ({ job: blocked.job });
+  f.api.poll = async () => ({ job: blocked.job, held: true });
   f.executor.create = async () => {
-    started.resolve();
     await finish.promise;
   };
-  const pending = tick(f.store, f.api, f.executor);
-  await started.promise;
+  let pending: Promise<void> | undefined;
+  await tick(f.store, f.api, f.executor, false, Date.now, {
+    dispatch: (_job, work) => {
+      pending = work;
+    },
+  });
   const before = structuredClone(f.state());
   const stopped: string[] = [];
   let time = 0;
@@ -2338,7 +2384,7 @@ test("the mailbox loop drains ready jobs without idling and runs another sandbox
         (item) => !acknowledged.includes(item.requestId) && !options?.running?.includes(item.requestId),
       );
       if (job) return { job: structuredClone(job), held: true };
-      await changed.promise;
+      if (acknowledged.length < queue.length) await changed.promise;
       return { job: null, held: true };
     },
     async result(_state, receipt) {
@@ -2431,6 +2477,67 @@ test.each(["create", "bootstrap"] as const)(
     expect(attempted.filter((id) => id === cleanups[0]?.request.sandboxId)).toHaveLength(2);
   },
 );
+
+test("an early disk-floor refusal retries admission after reclaiming a stopped workspace", async () => {
+  const f = fixture();
+  const retained = fixture("stop").job;
+  const state = await f.store.load();
+  state.retention = [{ request: retained.request, requestId: retained.requestId, deadline: 0 }];
+  await f.store.save(state);
+  let reclaimed = false;
+  let attempts = 0;
+  f.executor.diskFreeBytes = async () => (reclaimed ? 20_000_000_000 : 0);
+  f.executor.isStopped = async () => true;
+  f.executor.deleteStopped = async () => {
+    reclaimed = true;
+  };
+  f.executor.create = async () => {
+    attempts++;
+    if (!reclaimed) throw new DockerDiskFloorError();
+  };
+  await tick(f.store, f.api, f.executor);
+  expect(reclaimed).toBe(true);
+  expect(attempts).toBe(2);
+  expect(f.acknowledgements).toEqual(["completed"]);
+});
+
+test("runJobs dispatches before housekeeping and polls at capacity without admitting a fifth job", async () => {
+  const { store, api, executor } = fixture();
+  const jobs = Array.from({ length: 5 }, () => fixture().job);
+  const release = Promise.withResolvers<void>();
+  const started: string[] = [];
+  let polls = 0;
+  let paused = false;
+  api.poll = async (_state, options) => {
+    if (polls === 4) {
+      expect(options?.saturated).toBe(true);
+      expect(options?.running).toEqual(jobs.slice(0, 4).map(({ requestId }) => requestId));
+    }
+    return { job: jobs[polls++] ?? null, held: true };
+  };
+  executor.create = async (request) => {
+    started.push(request.sandboxId);
+    await release.promise;
+  };
+  executor.diskFreeBytes = async () => {
+    expect(polls).toBeLessThanOrEqual(4);
+    expect(started).toHaveLength(polls);
+    return null;
+  };
+  await runJobs(store, api, executor, {
+    stopping: () => paused,
+    async sleep() {
+      paused = true;
+      release.resolve();
+    },
+    failed: (_what, _phase, error) => {
+      throw error;
+    },
+  });
+  expect(polls).toBe(5);
+  expect(started).toEqual(jobs.slice(0, 4).map(({ request }) => request.sandboxId));
+  expect((await store.load()).receipts).toHaveLength(4);
+});
 
 test("runJobs admits the job a held poll returns once its sandbox's running job completed during the hold", async () => {
   const request = {
@@ -2570,6 +2677,28 @@ test("held polls report running work without retrying a refused request", async 
   expect(bodies[0]).not.toHaveProperty("preferStartup");
   expect(bodies[0]).toMatchObject({ waitSeconds: 20, running: [running], resumeClaimProtocol: 1 });
   expect(bodies[0]).not.toHaveProperty("skipSnapshots");
+});
+
+test("a saturated heartbeat uses a short poll without requesting restore delivery", async () => {
+  const {
+    store,
+    job: { requestId },
+  } = fixture();
+  const api = httpApi(
+    Object.assign(
+      async (_url: string | URL | Request, init?: RequestInit) => {
+        const headers = new Headers(init?.headers);
+        expect(headers.get("x-armada-docker-host-restore")).toBeNull();
+        expect(headers.get("x-armada-docker-host-restore-recovery")).toBe("1");
+        const body = JSON.parse(String(init?.body));
+        expect(body).toMatchObject({ skipSnapshots: true, running: [requestId] });
+        expect(body).not.toHaveProperty("waitSeconds");
+        return Response.json({ job: null });
+      },
+      { preconnect: fetch.preconnect },
+    ),
+  );
+  await api.poll(await store.load(), { saturated: true, waitSeconds: 20, running: [requestId] });
 });
 
 test("a ledger that cannot be saved before a held poll never overwrites a completion saved during it", async () => {
