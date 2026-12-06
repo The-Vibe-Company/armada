@@ -48,7 +48,7 @@ test("one-shot stats credit CPU deltas and working set and tolerate a disappeari
       },
     }),
     (error) => failures.push(error),
-    async () => ({ memAvailable: 0, load: 1 }),
+    { platform: "linux", observeLinux: async () => ({ memAvailable: 0, load: 1 }) },
   );
   const state = { installationId: "installation", hostId: "host" } as State;
   const observed = await sample(state);
@@ -59,4 +59,91 @@ test("one-shot stats credit CPU deltas and working set and tolerate a disappeari
   system = 300;
   expect((await sample(state)).availableMemoryBytes).toBe(0);
   expect(failures).toHaveLength(0);
+});
+
+test("macOS bounds host headroom by Docker VM resources even when host load exceeds VM core count", async () => {
+  const paths: string[] = [];
+  const sample = createAvailabilitySampler(
+    createDockerEngineClient("unix:///test.sock", {
+      async fetch(url) {
+        const { pathname } = new URL(url);
+        paths.push(pathname);
+        return Response.json(pathname === "/info" ? { NCPU: 2, MemTotal: 8 * GIB } : []);
+      },
+    }),
+    undefined,
+    {
+      platform: "darwin",
+      resources: () => ({ cpus: 8, memoryBytes: 32 * GIB }),
+      darwinOs: { freemem: () => 12 * GIB, loadavg: () => [3, 10, 20] },
+    },
+  );
+  const state = { installationId: "installation", hostId: "host" } as State;
+  expect(await sample(state)).toEqual({
+    cpus: 2,
+    memoryBytes: 8 * GIB,
+    availableCpus: 2,
+    availableMemoryBytes: 8 * GIB,
+  });
+  expect(paths).toEqual(["/info", "/containers/json"]);
+});
+
+test("macOS caps cached observations after a VM resize during an inventory failure", async () => {
+  let vm = { NCPU: 8, MemTotal: 16 * GIB };
+  let inventoryDown = false;
+  const sample = createAvailabilitySampler(
+    createDockerEngineClient("unix:///test.sock", {
+      async fetch(url) {
+        if (new URL(url).pathname === "/info") return Response.json(vm);
+        return inventoryDown ? new Response(null, { status: 500 }) : Response.json([]);
+      },
+    }),
+    undefined,
+    {
+      platform: "darwin",
+      resources: () => ({ cpus: 12, memoryBytes: 32 * GIB }),
+      darwinOs: { freemem: () => 20 * GIB, loadavg: () => [1, 0, 0] },
+    },
+  );
+  const state = { installationId: "installation", hostId: "host" } as State;
+  expect((await sample(state)).availableMemoryBytes).toBe(16 * GIB);
+  vm = { NCPU: 4, MemTotal: 6 * GIB };
+  inventoryDown = true;
+  expect(await sample(state)).toEqual({
+    cpus: 4,
+    memoryBytes: 6 * GIB,
+    availableCpus: 4,
+    availableMemoryBytes: 6 * GIB,
+  });
+});
+
+test("macOS withholds unknown VM capacity and preserves verified totals if Engine info later fails", async () => {
+  let infoDown = true;
+  const failures: unknown[] = [];
+  const sample = createAvailabilitySampler(
+    createDockerEngineClient("unix:///test.sock", {
+      async fetch(url) {
+        if (new URL(url).pathname !== "/info") return Response.json([]);
+        return infoDown ? new Response(null, { status: 500 }) : Response.json({ NCPU: 2, MemTotal: 8 * GIB });
+      },
+    }),
+    (error) => failures.push(error),
+    {
+      platform: "darwin",
+      resources: () => ({ cpus: 12, memoryBytes: 32 * GIB }),
+      darwinOs: { freemem: () => 20 * GIB, loadavg: () => [1, 0, 0] },
+    },
+  );
+  const state = { installationId: "installation", hostId: "host" } as State;
+  await expect(sample(state)).rejects.toThrow();
+  infoDown = false;
+  expect(await sample(state)).toEqual({
+    cpus: 2,
+    memoryBytes: 8 * GIB,
+    availableCpus: 2,
+    availableMemoryBytes: 8 * GIB,
+  });
+  infoDown = true;
+  expect(await sample(state)).toEqual({ cpus: 2, memoryBytes: 8 * GIB, availableCpus: 0, availableMemoryBytes: 0 });
+  expect(failures).toHaveLength(1);
 });

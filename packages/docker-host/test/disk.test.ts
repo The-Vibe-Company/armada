@@ -2,7 +2,11 @@ import { expect, test } from "bun:test";
 import { mkdtemp, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { DOCKER_DISK_FLOOR_BYTES, DockerDiskFloorError } from "../../core/src/docker-disk-policy.ts";
+import {
+  DOCKER_DISK_FLOOR_BYTES,
+  DockerDiskFloorError,
+  requireDockerDiskSpace,
+} from "../../core/src/docker-disk-policy.ts";
 import { createDockerEngineClient } from "../../core/src/docker-engine-client.ts";
 import type { DockerMachineRequest } from "../../core/src/docker-machine.ts";
 import { dockerDiskFreeBytes, stoppedSandboxBytes, withDiskFloor } from "../src/disk.ts";
@@ -101,7 +105,7 @@ test("concurrent disk checks share an Engine root lookup and refresh it after so
       return Response.json({ DockerRootDir: directory });
     },
   });
-  const sample = () => dockerDiskFreeBytes(engine, socket);
+  const sample = () => dockerDiskFreeBytes(engine, socket, directory);
   try {
     await writeFile(socket, "");
     for (const bytes of await Promise.all([sample(), sample()])) expect(bytes).toBeGreaterThanOrEqual(0);
@@ -115,3 +119,47 @@ test("concurrent disk checks share an Engine root lookup and refresh it after so
     await rm(directory, { recursive: true, force: true });
   }
 });
+
+test.each([
+  { platform: "darwin", rootError: "ENOENT", free: DOCKER_DISK_FLOOR_BYTES, fallback: true, allowed: true },
+  { platform: "darwin", rootError: "ENOENT", free: DOCKER_DISK_FLOOR_BYTES - 1, fallback: true, allowed: false },
+  { platform: "darwin", rootError: "ENOENT", free: null, fallback: true, allowed: false },
+  { platform: "darwin", rootError: "EACCES", free: DOCKER_DISK_FLOOR_BYTES, fallback: false, allowed: false },
+  { platform: "linux", rootError: "ENOENT", free: DOCKER_DISK_FLOOR_BYTES, fallback: false, allowed: false },
+  { platform: "darwin", rootError: null, free: DOCKER_DISK_FLOOR_BYTES - 1, fallback: false, allowed: false },
+  { platform: "linux", rootError: null, free: DOCKER_DISK_FLOOR_BYTES, fallback: false, allowed: true },
+] as const)(
+  "disk floor uses stateDir only for a missing Darwin Docker root (%p)",
+  async ({ platform, rootError, free, fallback, allowed }) => {
+    const directory = await mkdtemp(join(tmpdir(), "armada-disk-test-"));
+    const socket = join(directory, "docker.sock");
+    const root = "/var/lib/docker";
+    const paths: string[] = [];
+    const failures: unknown[] = [];
+    const engine = createDockerEngineClient(`unix://${socket}`, {
+      async fetch(url) {
+        expect(new URL(url).pathname).toBe("/info");
+        return Response.json({ DockerRootDir: root });
+      },
+    });
+    try {
+      await writeFile(socket, "");
+      const bytes = await dockerDiskFreeBytes(engine, socket, directory, (error) => failures.push(error), {
+        platform,
+        async readDisk(path) {
+          paths.push(path);
+          const code = path === root ? rootError : free === null ? "EIO" : null;
+          if (code) throw Object.assign(new Error("statfs failed"), { code });
+          return { bavail: BigInt(free!), bsize: 1n };
+        },
+      });
+      expect(paths).toEqual(fallback ? [root, directory] : [root]);
+      expect(bytes).toBe(rootError && !fallback ? null : free);
+      expect(failures).toHaveLength(bytes === null ? 1 : 0);
+      if (allowed) expect(() => requireDockerDiskSpace(bytes)).not.toThrow();
+      else expect(() => requireDockerDiskSpace(bytes)).toThrow(DockerDiskFloorError);
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  },
+);
