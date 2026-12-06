@@ -11,7 +11,7 @@ const bytes = new TextEncoder().encode("verified host artifact");
 const digest = createHash("sha256").update(bytes).digest("hex");
 const unregistered = { registered: false, connected: false, version: "2.27.0" };
 const registered = { registered: true, connected: true, hostId, version: "2.27.0" };
-function machine() {
+function machine(platform = "linux", arch = "x64") {
   const files = new Map<string, { directory: boolean; file: boolean; symlink: boolean }>();
   for (const path of ["/", "/home", home]) files.set(path, { directory: true, file: false, symlink: false });
   const calls: { program: string; args: string[]; stdin?: string }[] = [];
@@ -24,8 +24,8 @@ function machine() {
   const native: LocalHostIo = {
     readServer: async () => "https://armada.example",
     home,
-    platform: "linux",
-    arch: "x64",
+    platform,
+    arch,
     fetch: async (input, init) => {
       expect(init?.redirect).toBe("error");
       const url = String(input);
@@ -39,7 +39,11 @@ function machine() {
         expect(JSON.parse(String(init?.body))).toEqual({ hostId });
         return Response.json({ hostId, name: "owner-machine" });
       }
-      if (url.endsWith("install.json")) return Response.json({ version: "2.27.0", x64: digest, arm64: digest });
+      if (url.endsWith("install.json"))
+        return Response.json({
+          version: "2.27.0",
+          ...(platform === "darwin" ? { [`darwin-${arch}`]: digest } : { x64: digest, arm64: digest }),
+        });
       return new Response(bytes);
     },
     readStdin: async () => {
@@ -160,20 +164,76 @@ test("host install is login-free, verifies and atomically installs before execut
   expect(result.out).not.toContain("privateCredential");
 });
 
-test("digest mismatch cannot replace or execute an unregistered existing binary", async () => {
-  const m = machine();
-  m.existing();
-  const before = m.files.get(binary);
-  m.native.fetch = async (input) =>
-    String(input).endsWith("install.json")
-      ? Response.json({ version: "2.27.0", x64: digest })
-      : new Response("tampered");
+test.each(["arm64", "x64"])("macOS %s fetches and installs its own verified artifact", async (arch) => {
+  const m = machine("darwin", arch);
+  expect((await m.capture()).code).toBe(0);
+  expect(m.requests).toEqual([
+    "https://armada.example/api/docker-host/install.json",
+    `https://armada.example/api/runtime/artifacts/${digest}`,
+  ]);
+  expect(m.calls[0]).toEqual({
+    program: binary,
+    args: ["install", "--server", "https://armada.example"],
+    stdin: `${token}\n`,
+  });
+});
+
+test("macOS with only a Linux pin refuses to install", async () => {
+  const m = machine("darwin", "arm64");
+  m.native.fetch = async () => Response.json({ version: "2.27.0", arm64: digest });
   const result = await m.capture();
   expect(result.code).toBe(1);
-  expect(result.err).toContain("digest mismatch");
-  expect(m.files.get(binary)).toBe(before);
-  expect(m.calls.map((call) => call.args)).toEqual([["status"]]);
+  expect(result.err).toContain("no Docker host artifact for darwin-arm64");
+  expect(m.calls).toEqual([]);
+  expect(m.files.has(binary)).toBe(false);
 });
+
+test("macOS preserves an existing LaunchAgent with unreadable registration", async () => {
+  const m = machine("darwin", "arm64");
+  for (const dir of ["Library", "Library/LaunchAgents"])
+    m.files.set(`${home}/${dir}`, { directory: true, file: false, symlink: false });
+  m.files.set(`${home}/Library/LaunchAgents/co.thevibecompany.armada-docker-host.plist`, {
+    directory: false,
+    file: true,
+    symlink: false,
+  });
+  const result = await m.capture();
+  expect(result.code).toBe(1);
+  expect(result.inputReads).toBe(0);
+  expect(m.calls).toEqual([]);
+});
+
+test("macOS waits for the launchd service started by a verified upgrade", async () => {
+  const m = machine("darwin", "arm64");
+  m.existing({ ...registered, connected: false });
+  const execute = m.native.execute;
+  m.native.execute = async (program, args, stdin) => {
+    const result = await execute(program, args, stdin);
+    if (args[0] === "upgrade") m.existing(registered);
+    return result;
+  };
+  expect((await m.capture()).code).toBe(0);
+  expect(m.calls.map((call) => call.args[0])).toEqual(["status", "upgrade", "status"]);
+  expect(m.calls.every((call) => call.program.startsWith(binary))).toBe(true);
+});
+
+test.each(["linux", "darwin"])(
+  "%s digest mismatch cannot replace or execute an unregistered existing binary",
+  async (platform) => {
+    const m = machine(platform);
+    m.existing();
+    const before = m.files.get(binary);
+    m.native.fetch = async (input) =>
+      String(input).endsWith("install.json")
+        ? Response.json({ version: "2.27.0", [platform === "darwin" ? "darwin-x64" : "x64"]: digest })
+        : new Response("tampered");
+    const result = await m.capture();
+    expect(result.code).toBe(1);
+    expect(result.err).toContain("digest mismatch");
+    expect(m.files.get(binary)).toBe(before);
+    expect(m.calls.map((call) => call.args)).toEqual([["status"]]);
+  },
+);
 
 test("a stale unregistered binary can be replaced without uninstalling or erasing state", async () => {
   const m = machine();

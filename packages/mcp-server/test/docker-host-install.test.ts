@@ -6,7 +6,7 @@ import { VERSION } from "@armada/core";
 import { createDockerHostInstallRoute } from "../src/docker-host-install.ts";
 
 // The public route is the trust boundary: installer must pin the artifact served by this build.
-test("installer publishes both build digests without credentials and refuses missing artifacts", async () => {
+test("installer publishes platform pins without credentials and refuses missing artifacts", async () => {
   const dir = await mkdtemp(join(tmpdir(), "host-installer-"));
   try {
     const route = createDockerHostInstallRoute(dir, "https://armada.example");
@@ -19,16 +19,24 @@ test("installer publishes both build digests without credentials and refuses mis
     const response = await route(request);
     expect(response?.status).toBe(200);
     const script = await response?.text();
-    expect(script).toContain("x86_64) digest=" + "a".repeat(64));
-    expect(script).toContain("aarch64|arm64) digest=" + "b".repeat(64));
-    expect(script).toContain("for tool in curl sha256sum base64 flock systemctl loginctl docker; do");
-    expect(script).toContain("journalctl --user -u $service");
-    expect(script).toContain(`run $binary uninstall\${instance:+ --instance $instance}`);
-    expect(script).not.toContain("journalctl --user -u armada-docker-host.service");
-    expect(script).not.toContain("run armada-docker-host uninstall");
-    expect(script).toContain("sha256sum --check --status");
-    expect(script).toContain("token=$2");
+    expect(script).toContain("sha256sum");
+    expect(script).toContain("shasum -a 256");
+    expect(script).toContain("curl -q --fail --silent --show-error --proto '=https'");
     expect(Bun.spawnSync(["sh", "-n"], { stdin: new TextEncoder().encode(script) }).exitCode).toBe(0);
+
+    const pins = {
+      x64: "a".repeat(64),
+      arm64: "b".repeat(64),
+      "darwin-x64": "c".repeat(64),
+      "darwin-arm64": "d".repeat(64),
+    };
+    await Bun.write(join(dir, "docker-host.json"), JSON.stringify(pins));
+    expect(await (await route(new Request("https://armada.example/api/docker-host/install.json")))?.json()).toEqual({
+      version: VERSION,
+      ...pins,
+    });
+    await Bun.write(join(dir, "docker-host.json"), JSON.stringify({ ...pins, "darwin-arm64": "invalid" }));
+    expect((await route(request))?.status).toBe(503);
     expect((await route(new Request(request.url, { method: "POST" })))?.status).toBe(405);
   } finally {
     await rm(dir, { recursive: true, force: true });
@@ -48,7 +56,6 @@ test("one-line installer verifies bytes, delivers the one-use token privately an
     for (const command of [
       "sha256sum",
       "sed",
-      "cut",
       "base64",
       "grep",
       "install",
@@ -203,6 +210,48 @@ cat > "$HOME/runner-stdin"
     );
     expect((await readFile(join(home, "runner-stdin"), "utf8")).trim()).toBe("f".repeat(64));
     expect(viaNpx.stdout.toString()).not.toContain("Install the armada command on this machine? [y/N]");
+
+    for (const tool of ["sha256sum", "flock", "loginctl", "systemctl", "base64", "npm", "npx"])
+      await rm(join(tools, tool));
+    await writeFile(join(tools, "base64"), '#!/bin/sh\n[ "$1" = -D ] && exec /usr/bin/base64 -d\n', { mode: 0o700 });
+    await symlink("/usr/bin/shasum", join(tools, "shasum"));
+    await writeFile(join(tools, "uname"), '#!/bin/sh\ncase "$1" in -s) echo Darwin ;; -m) echo arm64 ;; esac\n', {
+      mode: 0o700,
+    });
+    const missingDarwin = run(token);
+    expect(missingDarwin.exitCode).not.toBe(0);
+    expect(missingDarwin.stderr.toString()).toContain("no Docker host artifact for darwin-arm64");
+
+    await Bun.write(
+      join(home, "docker-host.json"),
+      JSON.stringify({ x64: "a".repeat(64), arm64: "b".repeat(64), "darwin-arm64": digest }),
+    );
+    script = await (await route(new Request("http://internal/install-host.sh")))!.text();
+    await rm(join(home, ".local/bin/armada-docker-host"));
+    await rm(join(home, "registration"));
+    await writeFile(join(tools, "docker"), "#!/bin/sh\nexit 1\n", { mode: 0o700 });
+    const stoppedDocker = run(token);
+    expect(stoppedDocker.exitCode).not.toBe(0);
+    expect(stoppedDocker.stderr.toString()).toContain("Docker must be running");
+    await writeFile(join(tools, "docker"), '#!/bin/sh\n[ "$1" = info ]\n', { mode: 0o700 });
+    await writeFile(artifact, host + "# corrupt\n");
+    const tamperedDarwin = run(token);
+    expect(tamperedDarwin.exitCode).not.toBe(0);
+    expect(tamperedDarwin.stderr.toString()).toContain("digest mismatch");
+    expect(await Bun.file(join(home, "registration")).exists()).toBe(false);
+    await writeFile(artifact, host);
+    await mkdir(join(home, "Library"));
+    const agents = join(home, "Library/LaunchAgents");
+    await symlink(tools, agents);
+    const symlinkedAgent = run(token);
+    expect(symlinkedAgent.exitCode).not.toBe(0);
+    expect(symlinkedAgent.stderr.toString()).toContain("Refusing a symbolic link");
+    expect(await Bun.file(join(home, "registration")).exists()).toBe(false);
+    await rm(agents);
+    const darwin = run(token);
+    expect(darwin.exitCode).toBe(0);
+    expect(darwin.stdout.toString()).toContain("connected");
+    expect((await readFile(join(home, "registration"), "utf8")).trim()).toBe(token);
   } finally {
     await rm(home, { recursive: true, force: true });
   }

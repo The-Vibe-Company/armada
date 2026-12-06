@@ -404,6 +404,17 @@ jobs:
           name: official-sandbox-image-${{ needs.release-metadata.outputs.sha }}
           path: packages/core/src
       - run: bun run build --target ${{ matrix.target }}
+      - name: Compile the Docker host daemon
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          host="dist/armada-docker-host-$TARGET"
+          bun build packages/docker-host/src/main.ts --compile --target="bun-$TARGET" --outfile="$host"
+          if [[ "$TARGET" == darwin-* ]]; then
+            codesign --force --sign - "$host"
+            codesign --verify "$host"
+          fi
       - name: npm pack and install
         run: |
           bun scripts/npm.ts --binaries dist --target ${{ matrix.target }}
@@ -416,6 +427,7 @@ jobs:
           path: |
             dist/armada-${{ matrix.target }}
             dist/armada-server-${{ matrix.target }}
+            dist/armada-docker-host-${{ matrix.target }}
           if-no-files-found: error
           overwrite: true
 

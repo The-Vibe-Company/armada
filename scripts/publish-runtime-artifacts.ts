@@ -72,8 +72,8 @@ if (import.meta.main) {
   }
   // Host executable publication is independent of the runtime architecture policy.
   const hostPins: Record<string, string> = {};
-  for (const architecture of ["x64", "arm64"] as const) {
-    const source = join(root, "dist/docker-host-build", architecture);
+  for (const target of ["linux-x64", "linux-arm64", "darwin-x64", "darwin-arm64"]) {
+    const source = join(root, "dist/docker-host-build", target);
     await mkdir(source, { recursive: true });
     const host = join(source, "armada-docker-host");
     const compiledHost = Bun.spawnSync(
@@ -82,19 +82,24 @@ if (import.meta.main) {
         "build",
         join(root, "packages/docker-host/src/main.ts"),
         "--compile",
-        `--target=bun-linux-${architecture}`,
+        `--target=bun-${target}`,
         `--outfile=${host}`,
       ],
       { stdout: "inherit", stderr: "inherit" },
     );
-    if (compiledHost.exitCode !== 0) throw Error(`Host build failed: ${architecture}`);
+    if (compiledHost.exitCode !== 0) throw Error(`Host build failed: ${target}`);
+    if (target === "darwin-x64") {
+      const command = process.platform === "darwin" ? ["codesign", "--force", "--sign", "-"] : ["rcodesign", "sign"];
+      const signed = Bun.spawnSync([...command, host], { stdout: "inherit", stderr: "inherit" });
+      if (signed.exitCode !== 0) throw Error(`Intel macOS host signing failed: ${signed.exitCode}`);
+    }
     const hostDigest = createHash("sha256")
       .update(await Bun.file(host).bytes())
       .digest("hex");
     await mkdir(destination, { recursive: true });
     await copyFile(host, join(destination, hostDigest));
     await chmod(join(destination, hostDigest), 0o444);
-    hostPins[architecture] = hostDigest;
+    hostPins[target.replace(/^linux-/, "")] = hostDigest;
   }
   await Bun.write(join(destination, "docker-host.json"), JSON.stringify(hostPins));
   await chmod(destination, 0o555);

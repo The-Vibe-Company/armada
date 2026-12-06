@@ -210,10 +210,10 @@ Bun-only machines run the npm launcher's Node shebang. The bare globally install
 `armada` launcher requires Node; Bun-only users can use `bun x --bun` instead.
 
 The CLI fetches the public `/api/docker-host/install.json` manifest and the
-selected Linux x64/arm64 artifact from the same HTTPS origin, rejects redirects,
+selected Linux or macOS x64/arm64 artifact from the same HTTPS origin, rejects redirects,
 checks SHA-256 **before execution**, then atomically installs
 `~/.local/bin/armada-docker-host`. Installation paths must not contain symlinks.
-The separate binary owns Docker checks, registration and systemd user-service
+The separate binary owns Docker checks, registration and systemd or launchd user-service
 installation. The CLI waits up to 60 seconds for a connected status; timeout is
 not permission to exchange another registration token blindly.
 
@@ -807,7 +807,7 @@ snapshots retain their launch behavior.
 
 ## Managed owner installation (#1453)
 
-The server image publishes Linux x64/arm64 host executables by SHA-256 alongside
+The server image publishes Linux and macOS x64/arm64 host executables by SHA-256 alongside
 runtime artifacts. `/install-host.sh` serves a script pinned to those
 build digests and the configured public server URL. Deploy all replicas from this
 revision and apply `20261113150000_docker_host_version.sql` through the normal
@@ -815,27 +815,30 @@ operator release process before using it. No deployment or remote migration was
 performed here.
 
 Use **Register a Docker host** in the dashboard or `armada host add --org ORG_UUID`.
-Paste its one command on the Linux Docker machine; the one-use token is included
+Paste its one command on the Linux or macOS Docker machine; the one-use token is included
 under the owner-approved five-minute registration-token exception. Never share
-or persist the command. Requires curl, sha256sum, util-linux flock/loginctl
-and a working systemd user session. The binary is verified before execution,
-registered over stdin and installed as a user service with linger. If the user
-cannot enable linger or use Docker, an administrator must configure linger and
-rootless Docker (or explicitly grant powerful Docker access). No sudo is run.
-Registration is persisted and the installer releases its lock before systemd
-starts the daemon under a separate lock owner.
+or persist the command. The installer verifies SHA-256 before running the daemon
+and passes the token to it on stdin. On Linux, install curl, sha256sum and
+util-linux flock/loginctl and run from a systemd user session. An administrator
+may need to configure linger and Docker access. On macOS, run from the logged-in
+user's session with OrbStack, Docker Desktop, or Colima running. The launchd agent
+loads at login through `~/Library/LaunchAgents/co.thevibecompany.armada-docker-host.plist`.
+The installer releases its registration lock before the user service starts.
 Use the current CLI installer below to safely upgrade an existing registration.
 Failed or uncertain registration must be inspected, never blindly replayed.
 
 `~/.local/bin/armada-docker-host status` reports registration, recent successful
 poll (not inferred runtime health), daemon version and labelled running count.
 The dashboard list displays the reported version; old hosts report unknown.
-`systemctl --user restart armada-docker-host.service` restarts the daemon.
+On Linux, run `systemctl --user restart armada-docker-host.service` to restart
+the daemon. On macOS, use
+`launchctl kickstart -k "gui/$(id -u)/co.thevibecompany.armada-docker-host"`.
+The macOS log is at `~/Library/Logs/armada-docker-host/daemon.log`.
 Kernel-held locks release on process death; legacy manual locks require inspection.
 
 `~/.local/bin/armada-docker-host uninstall` fences new placements, drains through
 normal bound stop/delete jobs and confirmed physical ACKs, revokes, stops/disables
-the service and removes only the verified installation. The host registration's
+the user service (including the launchd plist and daemon log on macOS) and removes the verified installation. The host registration's
 issuer must retain cleanup authority (current admin for other owners' sandboxes).
 Offline/uncertain cleanup, unknown labelled resources and changed managed files
 refuse removal, preserving state for reconciliation. Shared images, other workloads
@@ -1177,7 +1180,8 @@ image proved snapshot launch. Staging and release acceptance exclude Boat.
 The CLI installer keeps an existing legacy installation untouched when installing
 for a different HTTPS server origin. Additional instances use
 `armada-docker-host@<sha256-of-origin>` for their binary and private state
-directory, and the same name plus `.service` for their systemd user unit.
+directory. Their systemd unit uses the same name plus `.service`. On macOS,
+their launchd label is `co.thevibecompany.armada-docker-host.<sha256-of-origin>`.
 Each has independent registration credentials, durable receipts and runtime cache.
 The daemon's existing installation-ID and host-ID ownership labels scope container,
 volume and snapshot operations, including cleanup; shared images remain shared.
