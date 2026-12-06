@@ -41,6 +41,17 @@ test("summary keeps the latest activation in time order with total and slowest s
   ).toMatchObject({ ready: false, totalMs: 5_000, slowest: { stage: "enrolled", ms: 5_000 } });
 });
 
+test("slowest stays within the ready interval for historical launches with late checkout", () => {
+  expect(
+    summarizeLaunch([
+      { activation: 1, stage: "accepted", at: at(0) },
+      { activation: 1, stage: "enrolled", at: at(2) },
+      { activation: 1, stage: "harness_ready", at: at(3) },
+      { activation: 1, stage: "checkout_done", at: at(58) },
+    ]),
+  ).toMatchObject({ ready: true, totalMs: 3_000, slowest: { stage: "enrolled", ms: 2_000 } });
+});
+
 test("formats whole minutes and remaining seconds", () => {
   expect(formatLaunchDuration(95_000)).toBe("1 min 35 s");
 });

@@ -19,7 +19,7 @@ import {
   VaultError,
   VERSION,
 } from "@armada/core";
-import { modalLaunchReceipt } from "@armada/core/contract";
+import { modalLaunchReceipt, sandboxOperations } from "@armada/core/contract";
 import {
   createRoutineService,
   createSqlMcpLeasePort,
@@ -33,6 +33,7 @@ import {
   type TemplateRuntime,
 } from "@armada/core/server";
 import { dockerLaunchBody } from "../../../apps/dashboard/src/lib/docker-launch.ts";
+import { insertSandboxFixture } from "../../core/test/sandbox.fixture.ts";
 import type { State } from "../../docker-host/src/daemon.ts";
 import { httpApi } from "../../docker-host/src/host.ts";
 import { Armada, ArmadaError, type SendInput } from "../../sdk/src/index.ts";
@@ -118,6 +119,7 @@ async function fixture(
     refuseSkillInstall?: boolean;
     failRuntimeStartup?: boolean;
     daemonVersion?: string;
+    beforeRuntimeReply?: (op: string, sandboxId: string) => Promise<void>;
   } = {},
 ) {
   const db = database();
@@ -280,6 +282,7 @@ async function fixture(
       if (next.command) {
         const command = next.command;
         native.push(command);
+        await options.beforeRuntimeReply?.(command.op, body.requestId);
         if (command.op === "health" && options.failRuntimeStartup) {
           const response = await createRuntimeProgress(authority)(
             new Request("https://armada.example/api/runtime/progress", {
@@ -2083,8 +2086,8 @@ async function launchStages(id: string) {
   return rows.map((row) => row.stage);
 }
 
-async function repositoryFixture(checkoutExitCode = 0) {
-  const f = await fixture({ checkoutExitCode });
+async function repositoryFixture(options: Parameters<typeof fixture>[0] = {}) {
+  const f = await fixture(options);
   await database().query(
     `insert into public.github_connections(user_id,github_id,login,name,refresh_token_enc,access_token_enc,access_expires_at)
      values($1,123,'owner','Owner',$2,$3,now()+interval '1 hour')`,
@@ -2093,6 +2096,99 @@ async function repositoryFixture(checkoutExitCode = 0) {
   const repos = [{ url: "https://github.com/example/project.git", branch: "feature/work", dir: "project" }];
   return { f, body: { ...f.body, repos } };
 }
+
+test("Docker status times setup after enrolment and before the initial prompt", async () => {
+  const db = database();
+  const setup = ["configureReadableVariables", "exec", "installSkills", "configureMcp"];
+  const observed: string[] = [];
+  const { f, body: repository } = await repositoryFixture({
+    async beforeRuntimeReply(op, id) {
+      if (setup.includes(op)) {
+        observed.push(op);
+        expect(await launchStages(id)).toContain("enrolled");
+        expect(await launchStages(id)).not.toContain("harness_ready");
+      }
+      if (op === "configureMcp") {
+        expect(await launchStages(id)).toContain("checkout_done");
+        await db.query("update public.sandbox_launch_stages set at=at-interval '1 minute' where sandbox_id=$1", [id]);
+      }
+      if (op === "prompt") {
+        observed.push(op);
+        expect(await launchStages(id)).toContain("harness_ready");
+      }
+    },
+  });
+  const variableId = await seedPersonalVariable(f.actor.orgId, f.actor.userId, "APP_REGION", "offline-region");
+  const remote = await defaultRemote(f);
+  const launched = await f.service().launch(f.caller, {
+    ...repository,
+    variables: [{ key: "APP_REGION", variableId, version: 1 }],
+    skills: ["catalog/repository@1.0.0"],
+    connections: [remote.id],
+  });
+  expect(launched.promptId).toBe(f.receipt.promptId);
+  expect(observed).toEqual([...setup, "prompt"]);
+  expect(f.checkoutStatuses).toEqual(["ready"]);
+  const { launch } = sandboxOperations.sandboxStatus.output.parse(
+    await restControl(f).post("sandbox/status", { id: repository.requestId }),
+  );
+  expect(launch).toMatchObject({ activation: "1", ready: true, slowest: { stage: "harness_ready" } });
+  expect(launch!.totalMs!).toBeGreaterThanOrEqual(60_000);
+  expect(launch!.slowest!.ms).toBeLessThanOrEqual(launch!.totalMs!);
+});
+
+test("a promptless Docker launch records readiness with its receipt", async () => {
+  const f = await fixture();
+  const { prompt: _prompt, ...body } = f.body;
+  const result = await f.service().launch(f.caller, body);
+  expect(result.sandbox.status).toBe("ready");
+  expect(result.promptId).toBeUndefined();
+  expect(await launchStages(f.body.requestId)).toContain("harness_ready");
+});
+
+test("a Docker readiness timing write failure leaves the launch and first prompt admitted", async () => {
+  const db = database();
+  const f = await fixture();
+  await db.exec(`alter table public.sandbox_launch_stages
+    add constraint reject_fixture_readiness check (stage <> 'harness_ready') not valid`);
+  try {
+    const result = await f.service().launch(f.caller, f.body);
+    expect(result.promptId).toBe(f.receipt.promptId);
+    expect(await launchStages(f.body.requestId)).not.toContain("harness_ready");
+  } finally {
+    await db.exec("alter table public.sandbox_launch_stages drop constraint reject_fixture_readiness");
+  }
+});
+
+test.each(["boat", "modal"] as const)("%s status transition still records launch readiness", async (provider) => {
+  const db = database();
+  const f = await fixture();
+  const goldenId = randomUUID(),
+    id = randomUUID();
+  await db.query(
+    `insert into public.goldens (id,org_id,owner_id,provider,name,visibility,modal_workspace,modal_environment,modal_app_id)
+     values($1,$2,$3,$4,'golden','private',$5,$5,$5)`,
+    [goldenId, f.actor.orgId, f.actor.userId, provider, provider === "modal" ? "fixture" : null],
+  );
+  await insertSandboxFixture(sql, {
+    id,
+    goldenId,
+    provider,
+    providerSandboxId: randomUUID(),
+    orgId: f.actor.orgId,
+    ownerId: f.actor.userId,
+    harness: "codex",
+    status: "starting",
+    visibility: "private",
+    model: "gpt-5.4",
+    reasoningEffort: "high",
+  });
+  await db.query("update public.sandboxes set status='ready' where id=$1", [id]);
+  const summary = await createSqlData(sql)(f.caller).sandboxes.launchTiming!(id);
+  expect(summary).toMatchObject({ activation: "1", ready: true, slowest: { stage: "harness_ready" } });
+  expect(summary?.stages.map(({ stage }) => stage)).toEqual(["accepted", "harness_ready"]);
+  expect(summary?.totalMs).toBe(summary?.slowest?.ms);
+});
 
 function configuredGitHubCapability(f: Fixture) {
   const configured = (f.native as { op: string; configuration: { capability: string } }[]).findLast(
@@ -2114,7 +2210,7 @@ function acquireGitHub(f: Fixture, capability: string, repository: string, opera
 
 for (const checkoutExitCode of [0, 1])
   test(`Docker checkout exit ${checkoutExitCode} gates its first prompt`, async () => {
-    const { f, body: repository } = await repositoryFixture(checkoutExitCode);
+    const { f, body: repository } = await repositoryFixture({ checkoutExitCode });
     const remote = await defaultRemote(f);
     const body = {
       ...repository,
@@ -2124,7 +2220,9 @@ for (const checkoutExitCode of [0, 1])
     if (checkoutExitCode !== 0) {
       expect((await f.service().launch(f.caller, body)).sandbox.status).toBe("failed");
       expect((f.native as { op: string }[]).map((c) => c.op)).toEqual(["health", "configureGitHub", "exec"]);
-      expect(await launchStages(body.requestId)).not.toContain("checkout_done");
+      const stages = await launchStages(body.requestId);
+      expect(stages).not.toContain("checkout_done");
+      expect(stages).not.toContain("harness_ready");
       return;
     }
     const launched = await f.service().launch(f.caller, body);

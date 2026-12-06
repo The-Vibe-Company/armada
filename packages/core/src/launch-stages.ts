@@ -12,7 +12,7 @@ export const LAUNCH_STAGES = [
   "provider_claimed",
   /** The machine is running (provider readiness, Docker host completion, or the bootstrap's first report). */
   "machine_started",
-  /** Armada prepared the repository checkout (Boat/Modal launches; Docker images and resumes carry it). */
+  /** Armada prepared or refreshed the repository checkout. */
   "checkout_done",
   /** The Armada runtime bootstrap reported it started inside the machine (runtime paths only). */
   "bootstrap_started",
@@ -72,23 +72,22 @@ export function summarizeLaunch(rows: readonly LaunchStageRow[]): LaunchTiming |
   const ordered = valid
     .filter((row) => BigInt(row.activation) === activation)
     .sort((a, b) => Date.parse(a.at) - Date.parse(b.at) || order(a.stage) - order(b.stage));
-  const launch = ordered.filter((row) => row.stage !== "first_token");
+  const first = ordered.findIndex((row) => row.stage !== "first_token");
+  const ready = ordered.findIndex((row) => row.stage === "harness_ready");
+  const last = ready === -1 ? ordered.findLastIndex((row) => row.stage !== "first_token") : ready;
   let slowest: LaunchTiming["slowest"] = null;
   const stages = ordered.map((row, index) => {
     const previous = ordered[index - 1];
-    const ms = previous ? Math.max(0, Date.parse(row.at) - Date.parse(previous.at)) : null;
-    if (ms !== null && row.stage !== "first_token" && (!slowest || ms > slowest.ms))
+    const ms = previous ? Date.parse(row.at) - Date.parse(previous.at) : null;
+    if (ms !== null && index > first && index <= last && row.stage !== "first_token" && (!slowest || ms > slowest.ms))
       slowest = { stage: row.stage as LaunchStage, ms };
     return { stage: row.stage as LaunchStage, at: new Date(row.at).toISOString(), ms };
   });
-  const first = launch[0];
-  const ready = launch.find((row) => row.stage === "harness_ready");
-  const last = ready ?? launch[launch.length - 1];
   return {
     activation: activation.toString(),
     stages,
-    ready: Boolean(ready),
-    totalMs: first && last && last !== first ? Math.max(0, Date.parse(last.at) - Date.parse(first.at)) : null,
+    ready: ready !== -1,
+    totalMs: first !== -1 && last > first ? Date.parse(ordered[last]!.at) - Date.parse(ordered[first]!.at) : null,
     slowest,
   };
 }
