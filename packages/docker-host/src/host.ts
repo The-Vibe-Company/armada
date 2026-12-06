@@ -553,7 +553,6 @@ export function httpApi(
         ...(!expired && retained && receipt.operation === "stop" && receipt.outcome === "failed" ? { retained } : {}),
         ...(expired ? { expired: true } : { outcome: receipt.outcome! }),
         ...(machineId === undefined ? {} : { machineId }),
-        ...(!expired && receipt.bootstrapOutcome ? { bootstrapOutcome: receipt.bootstrapOutcome } : {}),
         ...(!expired &&
         stopAbsenceSupported &&
         receipt.operation === "stop" &&
@@ -576,18 +575,28 @@ export function httpApi(
         ...(baselineTool === undefined ? {} : { baselineTool }),
         ...(missingRefIndex === undefined ? {} : { missingRefIndex }),
       };
+      const fused = receipt.bootstrapOutcome ? { ...legacy, bootstrapOutcome: receipt.bootstrapOutcome } : legacy;
       try {
         await postResult(state, {
-          ...legacy,
+          ...fused,
           ...telemetry,
           ...(failureReason ? { reason: failureReason } : {}),
         });
+        return;
       } catch (error) {
         if (!(error instanceof HostRequestDenied) || error.status !== 400) throw error;
-        if (receipt.telemetry) await postResult(state, legacy);
-        else if (reason === "image_unavailable") await postResult(state, body);
-        else throw error;
+        if (receipt.telemetry) {
+          try {
+            await postResult(state, fused);
+            return;
+          } catch (retryError) {
+            if (!receipt.bootstrapOutcome || !(retryError instanceof HostRequestDenied) || retryError.status !== 400)
+              throw retryError;
+          }
+        } else if (!receipt.bootstrapOutcome && reason !== "image_unavailable") throw error;
       }
+      if (receipt.bootstrapOutcome === "failed") return "legacy-bootstrap-failure";
+      await postResult(state, receipt.bootstrapOutcome === "completed" ? legacy : body);
     },
   };
   return api;

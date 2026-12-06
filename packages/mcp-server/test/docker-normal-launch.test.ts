@@ -33,8 +33,9 @@ import {
   type TemplateRuntime,
 } from "@armada/core/server";
 import { dockerLaunchBody } from "../../../apps/dashboard/src/lib/docker-launch.ts";
+import { DOCKER_HOST_CREATE_BOOTSTRAP_HEADER } from "../../core/src/docker-host-wire.ts";
 import { insertSandboxFixture } from "../../core/test/sandbox.fixture.ts";
-import { type State, tick } from "../../docker-host/src/daemon.ts";
+import { type Executor, type State, tick } from "../../docker-host/src/daemon.ts";
 import { httpApi } from "../../docker-host/src/host.ts";
 import { Armada, ArmadaError, type SendInput } from "../../sdk/src/index.ts";
 import { createTurnDispatchJob } from "../src/account-turn-dispatch.ts";
@@ -61,7 +62,7 @@ import { createDockerSnapshots } from "../src/docker-snapshots.ts";
 import { createLaunchJob } from "../src/jobs/launch.ts";
 import { createResumeJob } from "../src/jobs/resume.ts";
 import { createJobsRunner } from "../src/jobs/runner.ts";
-import { createJobsStore, JOBS_WAKE } from "../src/jobs/store.ts";
+import { createJobsStore, JOBS_WAKE, recordResumeAuthority } from "../src/jobs/store.ts";
 import { readLaunchAccountDefault } from "../src/launch-account-pool.ts";
 import { launchCredentials } from "../src/launch-credentials.ts";
 import { observeRequest } from "../src/request-observability.ts";
@@ -1732,6 +1733,201 @@ test.each(["completed", "failed", "legacy daemon enrolled despite failure"] as c
       { status, outcome: "completed", result_machine_id: machineId },
       { status, outcome: scenario === "failed" ? "failed" : "completed", result_machine_id: null },
     ]);
+  },
+);
+
+async function queueRollbackRestore(f: Fixture) {
+  expect((await f.service().launch(f.caller, f.body)).sandbox.status).toBe("running");
+  const id = f.body.requestId;
+  const generation = 2;
+  const [sandbox] = (
+    await sql.query<{ expires_at: Date; effective_ttl_seconds: number }>(
+      "update sandboxes set status='starting',lifecycle_generation=$2 where id=$1 returning expires_at,effective_ttl_seconds",
+      [id, generation],
+    )
+  ).rows;
+  if (!sandbox) throw Error("Missing restore target");
+  const jobs = createJobsStore(sql, key);
+  const runnerId = await jobs.enqueue(
+    "resume",
+    id,
+    generation,
+    randomUUID(),
+    {},
+    {
+      orgId: f.actor.orgId,
+      maxAttempts: 2,
+      deadline: new Date(Date.now() + 240_000),
+    },
+  );
+  expect(
+    await recordResumeAuthority(
+      sql,
+      id,
+      generation,
+      randomUUID(),
+      sandbox.expires_at.toISOString(),
+      {},
+      undefined,
+      true,
+    ),
+  ).toBe(true);
+  const claimOwner = randomUUID();
+  const claim = await jobs.claim("resume", claimOwner, 30, 1);
+  if (claim?.id !== runnerId) throw Error("Missing resume runner");
+  const adapter = hosts.machine({
+    actor: f.actor,
+    hostId: f.hostId,
+    installationId: f.installationId,
+    restoreClaim: claim,
+    startup: {
+      runnerId,
+      credentialId: f.body.credentialId,
+      credentialVersion: 2,
+      serverUrl: bootstrapOptions.serverUrl,
+      artifact: bootstrapOptions.manifest.runtime,
+      configuration: {},
+      resumeEpoch: "2",
+    },
+  });
+  const attach = () =>
+    adapter.resume({
+      sandboxId: id,
+      generation,
+      size: null,
+      computeTtlSeconds: sandbox.effective_ttl_seconds,
+      predecessor: { sandboxId: id, generation: 1, kind: "container", ref: "a".repeat(64) },
+    });
+  await expect(attach()).rejects.toThrow("outcome is pending");
+  return { attach, runnerId };
+}
+
+test.each([
+  ["create", "completed"],
+  ["create", "failed"],
+  ["restore", "completed"],
+  ["restore", "failed"],
+] as const)(
+  "persisted fused %s with %s bootstrap settles through the pre-fusion result schema",
+  async (operation, bootstrapOutcome) => {
+    const f = await fixture();
+    const restore = operation === "restore" ? await queueRollbackRestore(f) : undefined;
+    if (!restore) {
+      const launch = f.service(sql, true, 10_000, officialImage, true);
+      await launch.launch(f.caller, f.body);
+      f.setDrive(false);
+      await launch.runClaim();
+    }
+    const route = createDockerHostRoutes(hosts, async () => ({ ok: false }));
+    const { hostId, installationId, hostToken } = f;
+    let persisted = JSON.stringify({
+      hostId,
+      installationId,
+      hostToken,
+      server: "https://armada.example",
+      receipts: [],
+    });
+    const ledger = () => ({
+      async load() {
+        const state: State = JSON.parse(persisted);
+        return state;
+      },
+      async save(next: State) {
+        persisted = JSON.stringify(next);
+      },
+    });
+    const sent: Record<string, unknown>[] = [];
+    const api = (rolledBack: boolean) =>
+      httpApi((async (url, init) => {
+        const request = new Request(String(url), init);
+        if (request.url.endsWith("/results")) {
+          if (!rolledBack) return new Response(null, { status: 503 });
+          const result = (await request.clone().json()) as Record<string, unknown>;
+          sent.push(result);
+          const legacyFields = ["installationId", "requestId", "outcome", "machineId"];
+          if (Object.keys(result).some((key) => !legacyFields.includes(key)))
+            return new Response(null, { status: 400 });
+        }
+        if (rolledBack) request.headers.delete(DOCKER_HOST_CREATE_BOOTSTRAP_HEADER);
+        return (await route(request))!;
+      }) as typeof fetch);
+    const machineId = "c".repeat(64);
+    const failed = bootstrapOutcome === "failed";
+    const allocated: string[] = [];
+    let container = false;
+    let bootstraps = 0;
+    let scopedRemoval: unknown;
+    const allocate = (kind: string) => {
+      allocated.push(kind);
+      container = true;
+      return { machineId };
+    };
+    const executor: Executor = {
+      async create() {
+        return allocate("create");
+      },
+      async restore() {
+        return allocate("restore");
+      },
+      async startRuntime(_request, descriptor) {
+        expect(container).toBe(true);
+        bootstraps++;
+        if (failed) throw Error("Bootstrap failed");
+        if (bootstraps === 2) await authority.enrol(descriptor.enrolmentToken);
+      },
+      async delete(request, target) {
+        const [receipt] = (await ledger().load()).receipts;
+        expect(receipt).toMatchObject({ request, machineId, legacyBootstrapFailure: "acknowledged" });
+        scopedRemoval = target;
+        container = false;
+      },
+      async stop() {
+        throw Error("Unexpected stop");
+      },
+      async stopIfExpired() {
+        return false;
+      },
+    };
+    await expect(tick(ledger(), api(false), executor)).rejects.toThrow("Host request denied");
+    const [receipt] = (await ledger().load()).receipts;
+    expect(receipt).toMatchObject({ operation, outcome: "completed", bootstrapOutcome, machineId });
+    expect(bootstraps).toBe(1);
+    const legacy = api(true);
+    expect(await tick(ledger(), legacy, executor)).toBe("worked");
+    const body = { installationId, requestId: receipt!.requestId, outcome: "completed", machineId };
+    expect(sent).toEqual([
+      { ...body, bootstrapOutcome, bootstrapMs: expect.any(Number), ...(failed ? { reason: "bootstrap_failed" } : {}) },
+      { ...body, bootstrapOutcome },
+      failed ? { installationId, requestId: receipt!.requestId, outcome: "failed" } : body,
+    ]);
+    const facts = await sql.query("select outcome,result_machine_id from docker_host_jobs where request_id=$1", [
+      receipt!.requestId,
+    ]);
+    expect(facts.rows).toEqual([
+      { outcome: failed ? "failed" : "completed", result_machine_id: failed ? null : machineId },
+    ]);
+    const status = async () => (await createDockerSandboxService(sql).get(f.actor, f.body.requestId)).status;
+    expect(await status()).toBe(failed && !restore ? "failed" : "starting");
+    if (failed) {
+      expect(await legacy.poll(await ledger().load())).toMatchObject({ job: null });
+      expect(scopedRemoval).toEqual({ scope: "physical-and-retained", machineId });
+      expect((await ledger().load()).receipts[0]).toMatchObject({ machineId, cleaned: true });
+      if (restore) {
+        expect(
+          (await sql.query("select outcome->>'restoreFailure' failure from jobs where id=$1", [restore.runnerId])).rows,
+        ).toEqual([{ failure: "restore_failed" }]);
+      }
+    } else {
+      if (restore) await restore.attach();
+      expect(await tick(ledger(), legacy, executor)).toBe("worked");
+      expect(await status()).toBe("ready");
+      expect(await legacy.poll(await ledger().load())).toMatchObject({ job: null });
+      expect(scopedRemoval).toBeUndefined();
+      expect(bootstraps).toBe(2);
+    }
+    expect(container).toBe(!failed);
+    expect(allocated).toEqual([operation]);
+    if (restore) await sql.query("delete from jobs where id=$1", [restore.runnerId]);
   },
 );
 

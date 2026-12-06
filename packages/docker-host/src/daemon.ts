@@ -44,6 +44,7 @@ export type Receipt = {
   expiryOutputsPending?: true;
   physicalExpiresAt?: number;
   bootstrapOutcome?: "completed" | "failed";
+  legacyBootstrapFailure?: "pending" | "acknowledged";
   telemetry?: DockerHostResultTelemetry & { failureReason?: StartupFailureReason };
 } & (
   | { operation: "delete" }
@@ -82,6 +83,7 @@ export type State = {
     absentMachineId?: string | null,
     bootstrapOutcome?: Receipt["bootstrapOutcome"],
     telemetry?: Receipt["telemetry"],
+    legacyBootstrapFailure?: true,
   ][];
   cleanupLimit?: number;
   retention?: {
@@ -104,6 +106,7 @@ export type State = {
   activeTtl?: string[];
   expiryReportAfter?: string;
   retentionProofAfter?: string;
+  legacyBootstrapCleanupAfter?: string;
 };
 export interface Store {
   load(): Promise<State>;
@@ -123,7 +126,7 @@ export interface Api {
       updateHealth?: true;
     },
   ): Promise<DockerHostPollResponse & { retainedStopProof?: true | undefined }>;
-  result(state: State, receipt: Receipt, expired?: true, retained?: true): Promise<void>;
+  result(state: State, receipt: Receipt, expired?: true, retained?: true): Promise<void | "legacy-bootstrap-failure">;
   retainedOutputs?(state: State, requestId: string, read: () => Promise<Uint8Array<ArrayBuffer> | null>): Promise<void>;
   claim?(state: State, requestId: string, accepted: boolean): Promise<void>;
   cleaned?(state: State, requestId: string, reason?: "retention_elapsed" | "disk_pressure"): Promise<void>;
@@ -150,7 +153,10 @@ export interface Executor {
   ): Promise<string | null>;
   create(request: DockerMachineExecutionRequest): Promise<unknown>;
   stop(request: DockerMachineRequest, machineId?: string): Promise<unknown>;
-  delete(request: DockerMachineRequest, target?: { scope: "physical-only"; machineId: string }): Promise<unknown>;
+  delete(
+    request: DockerMachineRequest,
+    target?: { scope: "physical-only" | "physical-and-retained"; machineId: string },
+  ): Promise<unknown>;
   stopIfExpired(request: DockerMachineRequest): Promise<unknown>;
   deleteStopped?(request: DockerMachineRequest): Promise<void>;
   isRunning?(request: DockerMachineRequest): Promise<boolean>;
@@ -517,6 +523,16 @@ async function admitLocked(
   let state = await store.load();
   state.retention ??= [];
   let baseline = JSON.stringify(state);
+  function fenceLegacyCleanup(ledger: State) {
+    const generations = new Set(
+      ledger.receipts
+        .filter((receipt) => receipt.legacyBootstrapFailure && !receipt.cleaned)
+        .map((receipt) => generationKey(receipt.request)),
+    );
+    ledger.retention = (ledger.retention ?? []).filter((entry) => !generations.has(generationKey(entry.request)));
+    return generations;
+  }
+  let legacyCleanupGenerations = fenceLegacyCleanup(state);
   const saveIfChanged = async () => {
     if (JSON.stringify(state) === baseline) return;
     await store.save(state);
@@ -559,6 +575,7 @@ async function admitLocked(
     for (const receipt of state.receipts) {
       if (
         receipt.cleaned ||
+        legacyCleanupGenerations.has(generationKey(receipt.request)) ||
         deleted.has(generationKey(receipt.request)) ||
         receipt.operation === "buildSnapshot" ||
         receipt.operation === "delete" ||
@@ -642,6 +659,7 @@ async function admitLocked(
     state = await store.load();
     state.retention ??= [];
     baseline = JSON.stringify(state);
+    legacyCleanupGenerations = fenceLegacyCleanup(state);
     expiredGenerations = expired(state);
   }
   if (polled) {
@@ -657,6 +675,25 @@ async function admitLocked(
     await saveIfChanged();
     return "busy";
   }
+  const afterLegacyCleanup = state.receipts.findIndex((entry) => entry.requestId === state.legacyBootstrapCleanupAfter);
+  const pendingLegacyCleanup = [
+    ...state.receipts.slice(afterLegacyCleanup + 1),
+    ...state.receipts.slice(0, afterLegacyCleanup + 1),
+  ].find(
+    (entry) =>
+      entry.legacyBootstrapFailure &&
+      !entry.cleaned &&
+      entry.requestId !== polled?.job?.requestId &&
+      entry.requestId !== polled?.restoreRecovery?.requestId &&
+      !options.sandboxes?.has(entry.request.sandboxId),
+  );
+  if (pendingLegacyCleanup) {
+    state.legacyBootstrapCleanupAfter = pendingLegacyCleanup.requestId;
+    try {
+      await store.save(state);
+      await settleLegacyBootstrapFailure(state, pendingLegacyCleanup);
+    } catch {}
+  }
   if (polled?.restoreRecovery && executor.reconcileRestore) {
     const recovery = parseDockerHostJob(polled.restoreRecovery);
     if (recovery.operation !== "restore") throw Error("Invalid restore reconciliation");
@@ -667,7 +704,10 @@ async function admitLocked(
       let receipt = state.receipts.find((entry) => entry.requestId === recovery.requestId);
       if (receipt && (receipt.operation !== "restore" || receipt.inputHash !== inputHash))
         throw Error("Changed restore reconciliation");
-      if (!receipt?.outcome) {
+      const retired = state.retired?.find((entry) => entry[0] === recovery.requestId);
+      if (!receipt && retired) {
+        receipt = replayRetired(recovery, inputHash, retired);
+      } else if (!receipt?.outcome) {
         const machineId = await executor.reconcileRestore(recovery.request, recovery.predecessor);
         receipt = {
           requestId: recovery.requestId,
@@ -683,7 +723,7 @@ async function admitLocked(
         updateActiveTtl(state, receipt);
         await store.save(state);
       }
-      await api.result(state, receipt);
+      await reportReceipt(state, receipt, true);
     }
   }
   const restoreHolds = new Map<string, string>();
@@ -819,7 +859,7 @@ async function admitLocked(
     now,
     skipSnapshots,
     reportRetired(receipt) {
-      serial(exclusive(store, async () => reportReceipt(await store.load(), receipt)));
+      serial(exclusive(store, async () => reportReceipt(await store.load(), receipt, true)));
     },
   }).then(
     (outcome) => ({ outcome }),
@@ -839,6 +879,7 @@ async function admitLocked(
         inUse(receipt.request) ||
         !readyForRetention(receipt) ||
         receipt.cleaned ||
+        legacyCleanupGenerations.has(key) ||
         receipt.operation === "delete" ||
         receipt.operation === "buildSnapshot" ||
         claimed.has(key) ||
@@ -972,7 +1013,11 @@ async function admitLocked(
   }
   const after = state.receipts.findIndex((receipt) => receipt.requestId === state.expiryReportAfter);
   const report = [...state.receipts.slice(after + 1), ...state.receipts.slice(0, after + 1)].find(
-    (receipt) => receipt.expired && !receipt.expiryReported && !receipt.cleaned,
+    (receipt) =>
+      receipt.expired &&
+      !receipt.expiryReported &&
+      !receipt.cleaned &&
+      !legacyCleanupGenerations.has(generationKey(receipt.request)),
   );
   if (report) {
     try {
@@ -1000,12 +1045,49 @@ async function admitLocked(
       ledger.retired?.some((entry) => entry[2] === key && entry[4] === "deletePhysical" && entry[5] === "completed")
     );
   }
-  function reportReceipt(ledger: State, receipt: Receipt) {
+  async function reportReceipt(ledger: State, receipt: Receipt, locked = false) {
     if (receipt.operation === "stop" && receipt.machineId && retentionRemoved(ledger, receipt)) {
       const { machineId: _removed, ...exit } = receipt;
-      return api.result(ledger, exit);
+      await api.result(ledger, exit);
+      return;
     }
-    return api.result(ledger, receipt);
+    if (!receipt.legacyBootstrapFailure && (await api.result(ledger, receipt)) !== "legacy-bootstrap-failure") return;
+    if (locked) await settleLegacyBootstrapFailure(ledger, receipt);
+    else await exclusive(store, async () => settleLegacyBootstrapFailure(await store.load(), receipt));
+  }
+  async function settleLegacyBootstrapFailure(ledger: State, delivered: Receipt) {
+    const saved = ledger.receipts.find((entry) => entry.requestId === delivered.requestId);
+    const receipt = saved ?? delivered;
+    if (
+      (receipt.operation !== "create" && receipt.operation !== "restore") ||
+      !receipt.machineId ||
+      receipt.bootstrapOutcome !== "failed"
+    )
+      throw new Error("Missing failed bootstrap allocation identity");
+    const { machineId, request } = receipt;
+    if (!receipt.legacyBootstrapFailure) {
+      if (!saved) {
+        const index = ledger.retired?.findIndex((entry) => entry[0] === receipt.requestId) ?? -1;
+        if (index === -1) throw new Error("Missing durable receipt");
+        ledger.retired?.splice(index, 1);
+        ledger.receipts.push(receipt);
+      }
+      receipt.legacyBootstrapFailure = "pending";
+      if (ledger.retention)
+        ledger.retention = ledger.retention.filter((entry) => generationKey(entry.request) !== generationKey(request));
+      await store.save(ledger);
+    }
+    if (receipt.legacyBootstrapFailure === "pending" || receipt.cleaned) {
+      const { bootstrapOutcome: _bootstrap, reason: _reason, telemetry: _telemetry, ...legacy } = receipt;
+      await api.result(ledger, { ...legacy, outcome: "failed" });
+      if (receipt.cleaned) return;
+      receipt.legacyBootstrapFailure = "acknowledged";
+      await store.save(ledger);
+    }
+    await executor.delete(request, { scope: "physical-and-retained", machineId });
+    receipt.cleaned = true;
+    updateActiveTtl(ledger, receipt);
+    await store.save(ledger);
   }
   async function reportRetainedStop(ledger: State, receipt: Receipt) {
     const key = generationKey(receipt.request);
@@ -1275,11 +1357,11 @@ async function admitLocked(
         await exclusive(store, async () => {
           const latest = await store.load();
           const saved = latest.receipts.find((item) => item.requestId === accepted.requestId) ?? accepted;
-          await reportReceipt(latest, saved);
+          await reportReceipt(latest, saved, true);
         });
       } else {
         options.executed?.(job);
-        await api.result(state, accepted);
+        await reportReceipt(state, accepted);
       }
     }
     if (!dispatched) options.phase?.("job");
@@ -1401,24 +1483,7 @@ async function admitJob({
     const retired = state.retired ?? [];
     const old = retired.find((r) => r[0] === job.requestId);
     if (old) {
-      if (old[1] !== digest(JSON.stringify([job.operation, fingerprint(job), inputHash ?? null])))
-        throw new Error("Changed retired host job");
-      const replay = {
-        requestId: job.requestId,
-        request: job.request,
-        operation: job.operation,
-        ...(inputHash ? { inputHash } : {}),
-        outcome: old[5],
-        ...(old[6] ? { reason: old[6] } : {}),
-        ...(old[7] ? { imageId: old[7] } : {}),
-        ...(old[8] ? { baselineVersion: old[8] } : {}),
-        ...(old[9] ? { baselineTool: old[9] } : {}),
-        ...(old[10] ? { missingRefIndex: old[10] } : {}),
-        ...(old[11] ? { machineId: old[11] } : {}),
-        ...(old[12] ? { absentMachineId: old[12] } : {}),
-        ...(old[13] ? { bootstrapOutcome: old[13] } : {}),
-        ...(old[14] ? { telemetry: old[14] } : {}),
-      } as Receipt;
+      const replay = replayRetired(job, inputHash, old);
       await saveIfChanged();
       reportRetired(replay);
       return "worked";
@@ -1496,6 +1561,29 @@ async function admitJob({
   return "worked";
 }
 
+function replayRetired(job: Job, inputHash: string | undefined, old: NonNullable<State["retired"]>[number]) {
+  if (old[1] !== digest(JSON.stringify([job.operation, fingerprint(job), inputHash ?? null])))
+    throw new Error("Changed retired host job");
+  return {
+    requestId: job.requestId,
+    request: job.request,
+    operation: job.operation,
+    ...(inputHash ? { inputHash } : {}),
+    outcome: old[5],
+    ...(old[6] ? { reason: old[6] } : {}),
+    ...(old[7] ? { imageId: old[7] } : {}),
+    ...(old[8] ? { baselineVersion: old[8] } : {}),
+    ...(old[9] ? { baselineTool: old[9] } : {}),
+    ...(old[10] ? { missingRefIndex: old[10] } : {}),
+    ...(old[11] ? { machineId: old[11] } : {}),
+    ...(old[12] ? { absentMachineId: old[12] } : {}),
+    ...(old[13] ? { bootstrapOutcome: old[13] } : {}),
+    ...(old[14] ? { telemetry: old[14] } : {}),
+    ...(job.operation === "restore" ? { predecessorKey: generationKey(job.predecessor.request) } : {}),
+    ...(old[15] ? { legacyBootstrapFailure: "acknowledged" as const, cleaned: true as const } : {}),
+  } as Receipt;
+}
+
 function recordAllocation(receipt: Extract<Receipt, { operation: "create" | "restore" }>, result: unknown) {
   const machineId = allocationMachineId(result);
   if (machineId !== undefined) receipt.machineId = machineId;
@@ -1543,7 +1631,13 @@ export function compactReceipts(state: State, bytes = Buffer.byteLength(JSON.str
   const covered = new Set([...deleted, ...(state.retention ?? []).map((entry) => generationKey(entry.request))]);
   for (const receipt of state.receipts) if (receipt.cleaned) covered.add(generationKey(receipt.request));
   state.receipts = state.receipts.filter((receipt) => {
-    if (!receipt.outcome || receipt.retentionProofPending || retired.length >= state.cleanupLimit!) return true;
+    if (
+      !receipt.outcome ||
+      receipt.retentionProofPending ||
+      (receipt.legacyBootstrapFailure && !receipt.cleaned) ||
+      retired.length >= state.cleanupLimit!
+    )
+      return true;
     const closed =
       receipt.cleaned ||
       (deleted.has(generationKey(receipt.request)) &&
@@ -1590,6 +1684,7 @@ export function compactReceipts(state: State, bytes = Buffer.byteLength(JSON.str
       compacted[13] = receipt.bootstrapOutcome;
     }
     if (receipt.telemetry) compacted[14] = receipt.telemetry;
+    if (receipt.legacyBootstrapFailure) compacted[15] = true;
     retired.push(compacted);
     return false;
   });
