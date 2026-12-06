@@ -1,4 +1,12 @@
-import { type LaunchTemplate, type OrgSummary, parseMachineSize, templateRefusalHelp, VaultError } from "@armada/core";
+import {
+  isExternalRef,
+  type LaunchTemplate,
+  MAX_EXTERNAL_REF_LENGTH,
+  type OrgSummary,
+  parseMachineSize,
+  templateRefusalHelp,
+  VaultError,
+} from "@armada/core";
 import { flag, parseArgs, single } from "./args.ts";
 import type { AuthIo } from "./auth-commands.ts";
 import { control } from "./control.ts";
@@ -14,8 +22,16 @@ export async function templateCommand(argv: readonly string[], auth: AuthIo): Pr
   if (!ACTIONS.includes(action ?? "")) throw usage();
   const args = parseArgs(
     rest,
-    ["--revision", "--request-key", "--prompt", "--size", "--model-account", "--model-account-version"],
-    ["--keep-after-merge"],
+    [
+      "--revision",
+      "--request-key",
+      "--prompt",
+      "--size",
+      "--model-account",
+      "--model-account-version",
+      "--external-ref",
+    ],
+    ["--keep-after-merge", "--stop-when-work-merged"],
   );
   const allowed = new Set([
     "--org",
@@ -30,7 +46,9 @@ export async function templateCommand(argv: readonly string[], auth: AuthIo): Pr
           "--repo",
           "--model-account",
           "--model-account-version",
+          "--external-ref",
           "--keep-after-merge",
+          "--stop-when-work-merged",
         ]
       : []),
   ]);
@@ -41,7 +59,12 @@ export async function templateCommand(argv: readonly string[], auth: AuthIo): Pr
   if (args.positionals.length !== (action === "list" ? 0 : 1)) throw usage();
   const orgFlag = single(args, "--org");
   const body: Record<string, unknown> = {};
-  if (flag(args, "--keep-after-merge")) body.stopWhenWorkMerged = false;
+  const keepAfterMerge = flag(args, "--keep-after-merge");
+  const stopWhenWorkMerged = flag(args, "--stop-when-work-merged");
+  if (keepAfterMerge && stopWhenWorkMerged)
+    throw usage("Choose either --stop-when-work-merged or --keep-after-merge, not both.");
+  if (keepAfterMerge) body.stopWhenWorkMerged = false;
+  if (stopWhenWorkMerged) body.stopWhenWorkMerged = true;
   if (args.options.has("--revision")) body.revision = positive(single(args, "--revision"));
   if (action === "launch") {
     const key = single(args, "--request-key");
@@ -58,7 +81,8 @@ export async function templateCommand(argv: readonly string[], auth: AuthIo): Pr
     const prompt = single(args, "--prompt"),
       ttl = single(args, "--ttl"),
       size = single(args, "--size"),
-      repo = single(args, "--repo");
+      repo = single(args, "--repo"),
+      externalRef = single(args, "--external-ref");
     if (prompt !== undefined) body.prompt = prompt;
     if (ttl !== undefined) {
       body.ttlSeconds = parseTtl(ttl);
@@ -69,6 +93,11 @@ export async function templateCommand(argv: readonly string[], auth: AuthIo): Pr
       body.size = size;
     }
     if (repo !== undefined) body.repo = repo;
+    if (externalRef !== undefined) {
+      if (!isExternalRef(externalRef))
+        throw usage(`--external-ref requires 1–${MAX_EXTERNAL_REF_LENGTH} characters without control characters.`);
+      body.externalRef = externalRef;
+    }
   }
   const selected = orgFlag ?? (await auth.preferences?.read(await resolveArmadaOrigin(auth)));
   if (!selected) throw usage("Select an organization with --org NAME|UUID or armada login --org NAME|UUID.");

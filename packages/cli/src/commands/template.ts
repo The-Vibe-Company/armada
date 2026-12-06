@@ -40,6 +40,8 @@ Options:
   --repo REPO                            Override the initial repository.
   --model-account UUID                   Select an unpinned model account.
   --model-account-version N              Required with --model-account; positive integer.
+  --external-ref REF                     Tag the sandbox with your own correlation ID (1–200 chars).
+  --stop-when-work-merged                Stop the sandbox automatically once its work merges.
   --keep-after-merge                     Disable automatic stopping after merged work.
   --org NAME|UUID                        Organization selector.
   --json                                 Accepted; launch always emits JSON on stdout.

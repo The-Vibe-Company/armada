@@ -80,6 +80,9 @@ test("template commands use the API contracts for list, get and launch", async (
         "small",
         "--repo",
         "repo",
+        "--external-ref",
+        "ob:tenders/demo:42",
+        "--stop-when-work-merged",
       ],
       action: "launch",
       body: {
@@ -91,6 +94,8 @@ test("template commands use the API contracts for list, get and launch", async (
         ttlSeconds: 1800,
         size: "small",
         repo: "repo",
+        externalRef: "ob:tenders/demo:42",
+        stopWhenWorkMerged: true,
       },
     },
     { args: ["list"], action: "list", body: { org } },
@@ -266,4 +271,28 @@ test("template help does not swallow a literal prompt value", async () => {
   expect(result.requests).toHaveLength(1);
   expect(await result.requests[0]?.json()).toMatchObject({ prompt: "-h" });
   expect((await invoke(["template", "launch", "--help"])).out).toContain("--keep-after-merge");
+  expect((await invoke(["template", "launch", "--help"])).out).toContain("--stop-when-work-merged");
+  expect((await invoke(["template", "launch", "--help"])).out).toContain("--external-ref");
+});
+
+test("template launch rejects invalid --external-ref and conflicting merge-stop flags", async () => {
+  const conflict = await invoke([
+    "template",
+    "launch",
+    id,
+    "--request-key",
+    "run-1",
+    "--stop-when-work-merged",
+    "--keep-after-merge",
+  ]);
+  expect(conflict.code).toBe(2);
+  expect(conflict.err).toContain("Choose either --stop-when-work-merged or --keep-after-merge");
+  expect(conflict.requests).toHaveLength(0);
+
+  for (const badRef of ["", "bad\nref", "a".repeat(201)]) {
+    const res = await invoke(["template", "launch", id, "--request-key", "run-1", "--external-ref", badRef]);
+    expect(res.code).toBe(2);
+    expect(res.err).toContain("--external-ref requires 1–200 characters");
+    expect(res.requests).toHaveLength(0);
+  }
 });
