@@ -1,0 +1,157 @@
+import { expect, test } from "bun:test";
+import { createDockerEngineClient } from "../src/docker-engine-client.ts";
+import { createDockerMachineExecutor } from "../src/docker-machine.ts";
+
+const endpoint = "unix:///run/test-engine.sock";
+const installationId = "11111111-1111-1111-1111-111111111111";
+const hostId = "22222222-2222-2222-2222-222222222222";
+const request = {
+  sandboxId: "33333333-3333-3333-3333-333333333333",
+  generation: "44444444-4444-4444-4444-444444444444",
+  image: `debian@sha256:${"a".repeat(64)}`,
+  ttlSeconds: 60,
+};
+const name = `armada-${installationId}-${hostId}-${request.sandboxId}-${request.generation}`;
+const volume = `/volumes/${name}-home`;
+const container = `/containers/${name}/json`;
+const id = "b".repeat(64);
+const execId = "c".repeat(64);
+const reply = (status: number) => new Response(null, { status });
+const unexpectedCli = { run: () => Promise.reject(Error("Unexpected Docker CLI call")) };
+
+test("only accepts absolute unix endpoints", () => {
+  for (const url of ["tcp://localhost:2375", "http://localhost", "unix://relative", "unix:///a\0b", "unix:///"])
+    expect(() => createDockerEngineClient(url)).toThrow("absolute Unix socket");
+});
+
+test("ownership inspects in parallel and only 404 proves absence", async () => {
+  const calls: string[] = [];
+  const first = Promise.withResolvers<Response>();
+  let failure: "http" | "socket" | "payload" | undefined;
+  const machine = createDockerMachineExecutor({
+    hostId,
+    installationId,
+    cli: unexpectedCli,
+    now: () => 1000,
+    engine: createDockerEngineClient(endpoint, {
+      fetch: async (url, init) => {
+        expect(init?.unix).toBe("/run/test-engine.sock");
+        expect(init?.redirect).toBe("error");
+        const path = new URL(String(url)).pathname;
+        calls.push(path);
+        if (path === volume) return reply(404);
+        if (failure === "socket") throw Error("private socket diagnostic");
+        if (failure === "payload") return Response.json(null);
+        return failure === "http" ? reply(500) : first.promise;
+      },
+    }),
+  });
+  const absent = machine.isAbsent(request);
+  expect(calls).toEqual([container, volume]);
+  first.resolve(reply(404));
+  expect(await absent).toBe(true);
+  for (failure of ["http", "socket", "payload"] as const)
+    await expect(machine.isAbsent(request)).rejects.toMatchObject({ code: "docker_failed" });
+});
+
+test("runs the owned machine lifecycle, exec and streamed archive over the Engine", async () => {
+  let disk: { Name: string; Driver: string; Labels: Record<string, string> } | undefined;
+  let config: Record<string, unknown> | undefined;
+  let status = "created";
+  let exitCode = 0;
+  const attachments: (string | undefined)[] = [];
+  const engine = createDockerEngineClient(endpoint, {
+    async attach(unix, path, stdin) {
+      expect(unix).toBe("/run/test-engine.sock");
+      expect(path).toBe(`/exec/${execId}/start`);
+      attachments.push(stdin);
+      return "";
+    },
+    async fetch(url, init) {
+      const path = new URL(String(url)).pathname;
+      const method = init?.method ?? "GET";
+      if (path === volume && method === "GET") return disk ? Response.json(disk) : reply(404);
+      if (path === container && method === "GET")
+        return config
+          ? Response.json({
+              Id: id,
+              Name: `/${name}`,
+              Config: config,
+              HostConfig: { Privileged: false },
+              Mounts: [{ Type: "volume", Name: `${name}-home`, Destination: "/home/user", RW: true }],
+              State: { Status: status, Running: status === "running" },
+            })
+          : reply(404);
+      if (path === "/volumes/create" && method === "POST") {
+        disk = JSON.parse(String(init?.body));
+        expect(disk).toMatchObject({ Name: `${name}-home`, Driver: "local" });
+      } else if (path.startsWith("/images/") && method === "GET") {
+        return Response.json({ Id: id });
+      } else if (path === "/containers/create" && method === "POST") {
+        expect(new URL(String(url)).searchParams.get("name")).toBe(name);
+        config = JSON.parse(String(init?.body));
+        expect(config).toMatchObject({
+          Image: request.image,
+          Env: ["HTTPS_PROXY=http://proxy.invalid", "https_proxy=http://proxy.invalid"],
+          User: "1000:1000",
+          HostConfig: {
+            Init: true,
+            NanoCpus: 1e9,
+            PidsLimit: 4096,
+            Memory: 512 * 1024 ** 2,
+            MemorySwap: 512 * 1024 ** 2,
+            ShmSize: 128 * 1024 ** 2,
+            Tmpfs: { "/tmp": "rw,nosuid,nodev,size=134217728,mode=1777" },
+            CapDrop: ["ALL"],
+            SecurityOpt: ["no-new-privileges"],
+            Mounts: [{ Type: "volume", Source: `${name}-home`, Target: "/home/user" }],
+          },
+        });
+      } else if (path === `/containers/${id}/start` && method === "POST") status = "running";
+      else if (path === `/containers/${id}/stop` && method === "POST") status = "exited";
+      else if (path === `/containers/${id}/update` && method === "POST") {
+        expect(JSON.parse(String(init?.body))).toMatchObject({ NanoCpus: 1e9, PidsLimit: 4096 });
+      } else if (path === `/containers/${id}/exec` && method === "POST") {
+        expect(JSON.parse(String(init?.body))).toMatchObject({ Cmd: ["/enrol"], User: "1000:1000", AttachStdin: true });
+        return Response.json({ Id: execId });
+      } else if (path === `/exec/${execId}/json` && method === "GET") {
+        return Response.json({ Running: false, ExitCode: exitCode });
+      } else if (path === `/containers/${id}/archive` && method === "PUT") {
+        expect(new URL(String(url)).searchParams.get("copyUIDGID")).toBe("1");
+        expect(init?.body).toBeInstanceOf(ReadableStream);
+        const data = new Uint8Array(await new Response(init?.body).arrayBuffer());
+        expect(data.subarray(1024, 1027)).toEqual(Uint8Array.of(1, 2, 3));
+      } else if (path === `/containers/${id}` && method === "DELETE") config = undefined;
+      else if (path === volume && method === "DELETE") disk = undefined;
+      else throw Error(`Unexpected Engine request ${method} ${path}`);
+      return reply(204);
+    },
+  });
+  const machine = createDockerMachineExecutor({
+    installationId,
+    hostId,
+    engine,
+    proxyEnv: async () => ["HTTPS_PROXY=http://proxy.invalid", "https_proxy=http://proxy.invalid"],
+    cli: unexpectedCli,
+    now: () => 1000,
+    limits: () => ({ cpus: 1, memoryBytes: 512 * 1024 ** 2, pids: 4096 }),
+  });
+
+  expect(await machine.create(request)).toMatchObject({ machineId: id });
+  const input = { command: ["/enrol"], stdin: '{"enrolment":"inert"}' };
+  await machine.bootstrap(request, input);
+  expect(attachments).toEqual([input.stdin]);
+  exitCode = 1;
+  await expect(machine.bootstrap(request, input)).rejects.toMatchObject({ code: "docker_failed" });
+  await machine.installRuntime(request, Uint8Array.of(1, 2, 3));
+  expect(await machine.stop(request)).toEqual({ machineId: id });
+  expect(await machine.isRetainedStop(request)).toBe(true);
+  await machine.resume(request);
+  expect(await machine.isRunning(request)).toBe(true);
+  const labels = disk!.Labels;
+  labels["dev.armada.machine.host"] = installationId;
+  await expect(machine.delete(request)).rejects.toMatchObject({ code: "ownership_mismatch" });
+  labels["dev.armada.machine.host"] = hostId;
+  await machine.delete(request);
+  expect(await machine.isAbsent(request)).toBe(true);
+});
