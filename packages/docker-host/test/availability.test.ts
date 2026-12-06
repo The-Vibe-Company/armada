@@ -1,17 +1,12 @@
 import { expect, test } from "bun:test";
-import {
-  availableForArmada,
-  createAvailabilitySampler,
-  parseArmadaUsage,
-  smoothHeadroom,
-} from "../src/availability.ts";
+import { createDockerEngineClient } from "../../core/src/docker-engine-client.ts";
+import { availableForArmada, createAvailabilitySampler, smoothHeadroom } from "../src/availability.ts";
 import type { State } from "../src/daemon.ts";
 
 const GIB = 1024 ** 3;
 
 test("headroom credits Armada working set and CPU, excludes external use and never exceeds hardware", () => {
-  const own = parseArmadaUsage("2GiB / 4GiB|150.00%\n512MiB / 4GiB|50.00%");
-  expect(own).toEqual({ cpus: 2, memoryBytes: 2.5 * GIB });
+  const own = { cpus: 2, memoryBytes: 2.5 * GIB };
   expect(availableForArmada({ cpus: 8, memoryBytes: 32 * GIB }, 10 * GIB, 5, own)).toEqual({
     availableCpus: 5,
     availableMemoryBytes: 12.5 * GIB,
@@ -20,7 +15,6 @@ test("headroom credits Armada working set and CPU, excludes external use and nev
     availableCpus: 2,
     availableMemoryBytes: 4 * GIB,
   });
-  expect(() => parseArmadaUsage("unknown|?")).toThrow();
 });
 
 test("availability drops immediately and recovers gradually without permanently losing a boundary slot", () => {
@@ -33,22 +27,36 @@ test("availability drops immediately and recovers gradually without permanently 
   expect(value).toEqual(high);
 });
 
-test("a container vanishing during stats preserves the last complete observation", async () => {
-  let missing = false;
+test("one-shot stats credit CPU deltas and working set and tolerate a disappearing container", async () => {
+  let system = 100;
   const failures: unknown[] = [];
+  const Id = "a".repeat(64);
   const sample = createAvailabilitySampler(
-    {
-      async run(args) {
-        if (args[0] === "container") return { exitCode: 0, stdout: "123456789abc" };
-        return missing ? { exitCode: 1, stdout: "" } : { exitCode: 0, stdout: "999999999GiB / 1GiB|999999999%" };
+    createDockerEngineClient("unix:///test.sock", {
+      async fetch(url, init) {
+        expect(init.unix).toBe("/test.sock");
+        if (new URL(url).pathname === "/containers/json")
+          return Response.json([
+            { Id, Labels: { "dev.armada.machine.installation": "installation", "dev.armada.machine.host": "host" } },
+          ]);
+        expect(url).toEndWith(`/${Id}/stats?stream=false&one-shot=true`);
+        if (system === 300) return new Response(null, { status: 404 });
+        return Response.json({
+          cpu_stats: { cpu_usage: { total_usage: system / 2 }, system_cpu_usage: system, online_cpus: 2 },
+          memory_stats: { usage: 1024, stats: { total_inactive_file: 2048, inactive_file: 256 } },
+        });
       },
-    },
+    }),
     (error) => failures.push(error),
+    async () => ({ memAvailable: 0, load: 1 }),
   );
   const state = { installationId: "installation", hostId: "host" } as State;
   const observed = await sample(state);
-  expect(observed.availableMemoryBytes).toBe(observed.memoryBytes);
-  missing = true;
-  expect(await sample(state)).toEqual(observed);
-  expect(failures).toHaveLength(1);
+  expect(observed.availableCpus).toBe(observed.cpus - 1);
+  expect(observed.availableMemoryBytes).toBe(768);
+  system = 200;
+  expect((await sample(state)).availableCpus).toBe(observed.cpus - 0.75);
+  system = 300;
+  expect((await sample(state)).availableMemoryBytes).toBe(0);
+  expect(failures).toHaveLength(0);
 });

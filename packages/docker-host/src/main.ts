@@ -205,13 +205,28 @@ async function main(args: string[]) {
     const failed = (phase: string, error: unknown) => {
       console.error("Docker host maintenance failed.", { phase, errorClass: hostFailureClass(error) });
     };
-    const sampleDisk = () => dockerDiskFreeBytes(dockerCli, (error) => failed("disk_free", error));
+    if (command === "register" || command === "install") {
+      if (await store.exists()) throw new Error("Host already registered");
+      const token = (await Bun.stdin.text()).trim();
+      await register(store, httpApi(), options.get("--server") ?? "", token);
+      if (command === "install") {
+        await release();
+        await installService(await store.load(), instance);
+      }
+      return;
+    }
+    const endpoint = await dockerEngineEndpoint(dockerCli);
+    const engine = createDockerEngineClient(endpoint);
+    process.env.DOCKER_HOST = endpoint;
+    delete process.env.DOCKER_CONTEXT;
+    const sampleDisk = () =>
+      dockerDiskFreeBytes(engine, endpoint.slice("unix://".length), (error) => failed("disk_free", error));
     const api = httpApi(
       fetch,
-      createAvailabilitySampler(dockerCli, (error) => failed("availability", error)),
+      createAvailabilitySampler(engine, (error) => failed("availability", error)),
       sampleDisk,
       async (state) => {
-        const bytes = await stoppedSandboxBytes(dockerCli, state);
+        const bytes = await stoppedSandboxBytes(engine, state);
         if (bytes === null) failed("stopped_usage", new Error("Stopped usage unavailable"));
         return bytes;
       },
@@ -226,16 +241,6 @@ async function main(args: string[]) {
       },
       failed,
     );
-    if (command === "register" || command === "install") {
-      if (await store.exists()) throw new Error("Host already registered");
-      const token = (await Bun.stdin.text()).trim();
-      await register(store, api, options.get("--server") ?? "", token);
-      if (command === "install") {
-        await release();
-        await installService(await store.load(), instance);
-      }
-      return;
-    }
     const state = await store.load();
     let limits = dockerResourceLimits(dockerHostResources());
     const sharedArtifacts = await sharedArtifactDirectory(directory);
@@ -247,10 +252,6 @@ async function main(args: string[]) {
           sharedDir: sharedArtifacts.dir,
         })
       : undefined;
-    const endpoint = await dockerEngineEndpoint(dockerCli);
-    const engine = createDockerEngineClient(endpoint);
-    process.env.DOCKER_HOST = endpoint;
-    delete process.env.DOCKER_CONTEXT;
     const machineOptions = {
       installationId: state.installationId,
       hostId: state.hostId,
