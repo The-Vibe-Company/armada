@@ -12,6 +12,7 @@ import { canonicalDockerHostJob, type DockerHostJob } from "../../core/src/docke
 import type { DockerHostPollResponse } from "../../core/src/docker-host-wire.ts";
 import { DockerMachineError } from "../../core/src/docker-machine.ts";
 import { type Api, type Executor, type State, type Store, tick } from "../../docker-host/src/daemon.ts";
+import { httpApi } from "../../docker-host/src/host.ts";
 import { createTurnDispatchJob } from "../src/account-turn-dispatch.ts";
 import { createAccountTurnQueue } from "../src/account-turn-queue.ts";
 import { admitDockerDisk, DockerHostDraining } from "../src/docker-capacity.ts";
@@ -1163,7 +1164,14 @@ async function restoreFixture() {
   return a;
 }
 
-test.each(["explicit replay", "queued send", "ordinary retained stop", "full host"] as const)(
+test.each([
+  "explicit replay",
+  "queued send",
+  "ordinary retained stop",
+  "full host",
+  "fused resume",
+  "fused resume with late enrolment",
+] as const)(
   "Docker %s admits one shared resume and pins the checkpoint, or refuses before any transition",
   async (scenario) => {
     const a = await prepareRestore(undefined, false, false);
@@ -1194,7 +1202,7 @@ test.each(["explicit replay", "queued send", "ordinary retained stop", "full hos
       throw Error("Admission must only enqueue the shared job.");
     };
     const enrolments = createRuntimeEnrolments(sql, key);
-    let session: Awaited<ReturnType<typeof enrolments.enrol>>;
+    let session!: Awaited<ReturnType<typeof enrolments.enrol>>;
     const conversation = randomUUID();
     await sql.query("update sandboxes set conversation_ids=array[$2::text] where id=$1", [a.sandboxId, conversation]);
     const promptId = randomUUID();
@@ -1238,6 +1246,8 @@ test.each(["explicit replay", "queued send", "ordinary retained stop", "full hos
             artifact: { sha256: "b".repeat(64), bytes: 123 },
             cacheDir: "/tmp",
             configuration: {},
+            credentialId: a.credential,
+            credentialVersion: 1,
           };
         },
       },
@@ -1327,17 +1337,71 @@ test.each(["explicit replay", "queued send", "ordinary retained stop", "full hos
       }
     }
     expect(await run("resume", resume.handler)).toBe("retry");
-    const restore = await a.poll();
-    if (restore?.operation !== "restore") throw Error("Missing Docker restore job.");
-    await store.complete(a.hostToken, a.installationId, {
-      requestId: restore.requestId,
-      outcome: "completed",
-      machineId: "c".repeat(64),
-    });
-    expect(await run("resume", resume.handler)).toBe("retry");
-    const boot = await a.poll([], true, store, true);
-    if (boot?.operation !== "bootstrap") throw Error("Missing restored bootstrap job.");
-    session = await enrolments.enrol(boot.bootstrap.enrolmentToken);
+    if (scenario.startsWith("fused resume")) {
+      const late = scenario === "fused resume with late enrolment";
+      const route = createDockerHostRoutes(store, async () => ({ ok: false }));
+      const calls: string[] = [];
+      const api = httpApi((async (url, init) => {
+        const request = new Request(String(url), init);
+        calls.push(new URL(request.url).pathname.split("/").at(-1)!);
+        return (await route(request))!;
+      }) as typeof fetch);
+      const { hostId, hostToken, installationId } = a;
+      let state: State = { hostId, hostToken, installationId, server: "https://armada.example", receipts: [] };
+      let token = "";
+      let loseFinalSave = true;
+      const ledger: Store = {
+        async load() {
+          return structuredClone(state);
+        },
+        async save(saved) {
+          if (loseFinalSave && saved.receipts.some((receipt) => receipt.bootstrapOutcome))
+            throw Error("Interrupted receipt save");
+          state = structuredClone(saved);
+        },
+      };
+      const unexpected = async () => {
+        throw Error("Unexpected allocation or cleanup");
+      };
+      const executor: Executor = {
+        stopIfExpired: async () => false,
+        create: unexpected,
+        stop: unexpected,
+        delete: unexpected,
+        async restore() {
+          calls.push("restore");
+          return { machineId: "c".repeat(64) };
+        },
+        async startRuntime(_, descriptor) {
+          calls.push("bootstrap");
+          if (token) expect(descriptor.enrolmentToken === token).toBe(true);
+          else if (!late) session = await enrolments.enrol(descriptor.enrolmentToken);
+          token = descriptor.enrolmentToken;
+        },
+      };
+      await expect(tick(ledger, api, executor)).rejects.toThrow("Interrupted receipt save");
+      expect((await lifecycle(a.sandboxId))?.status).toBe("starting");
+      loseFinalSave = false;
+      expect(await tick(ledger, api, executor)).toBe("worked");
+      expect(calls).toEqual(["poll", "restore", "bootstrap", "poll", "restore", "bootstrap", "results"]);
+      expect(JSON.stringify(state)).not.toContain(token);
+      if (late) {
+        expect(await run("resume", resume.handler)).toBe("retry");
+        session = await enrolments.enrol(token);
+      }
+    } else {
+      const restore = await a.poll();
+      if (restore?.operation !== "restore") throw Error("Missing Docker restore job.");
+      await store.complete(a.hostToken, a.installationId, {
+        requestId: restore.requestId,
+        outcome: "completed",
+        machineId: "c".repeat(64),
+      });
+      expect(await run("resume", resume.handler)).toBe("retry");
+      const boot = await a.poll([], true, store, true);
+      if (boot?.operation !== "bootstrap") throw Error("Missing restored bootstrap job.");
+      session = await enrolments.enrol(boot.bootstrap.enrolmentToken);
+    }
     if (scenario === "ordinary retained stop") expect(session.configuration).not.toHaveProperty("restoreCheckpoint");
     else
       expect(session.configuration).toMatchObject({

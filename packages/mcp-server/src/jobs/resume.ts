@@ -88,7 +88,13 @@ function resumeProof(input: Payload) {
   } satisfies Proof;
 }
 type Ticket = Parameters<Parameters<ModalProvider["runtimeResumeMachine"]>[0]["ticket"]>[0];
-type ResumePreparation = Promise<Omit<Descriptor, "enrolmentToken"> & { configuration: Record<string, unknown> }>;
+type ResumePreparation = Promise<
+  Omit<Descriptor, "enrolmentToken"> & {
+    configuration: Record<string, unknown>;
+    credentialId?: string;
+    credentialVersion?: number;
+  }
+>;
 type Descriptor = NonNullable<Awaited<ReturnType<Parameters<ModalProvider["runtimeResumeMachine"]>[0]["ticket"]>>>;
 const conflict = (message = "Resume is pending. Retry with the same request ID.") =>
   new VaultError("conflict", message);
@@ -603,8 +609,14 @@ export function createResumeJob(options: {
             throw conflict("Restored compute does not cover the sandbox lifetime.");
           return physicalDeadline;
         };
-        const docker =
-          current.docker && !isEnrolled ? await dockerHosts.resumeMachineTarget(dockerActor, job) : undefined;
+        const docker = current.docker ? await dockerHosts.resumeMachineTarget(dockerActor, job) : undefined;
+        const resumeConfiguration = (configuration: Record<string, unknown>, physicalDeadline: number) => ({
+          ...configuration,
+          grant: { ...(configuration.grant as object), expiresAt: physicalDeadline },
+          ...(!input.retainedWorkspace && {
+            restoreCheckpoint: { ...checkpoint, model: sandbox.model, reasoningEffort: sandbox.reasoningEffort },
+          }),
+        });
         const binding = {
           recordId: sandbox.providerSandboxId,
           sandboxId: id,
@@ -640,9 +652,10 @@ export function createResumeJob(options: {
               return descriptor;
             }
             if (docker ? !options.docker : !goldenSandbox) throw conflict();
-            const { configuration, ...descriptor } = docker
+            const { configuration, serverUrl, artifact, cacheDir } = docker
               ? await options.docker!.prepareResume(dockerActor, id)
               : await options.prepare(goldenSandbox!);
+            const descriptor = { serverUrl, artifact, cacheDir };
             const physicalDeadline = docker?.expiresAt ?? (await verifyCoverage(request.machineId));
             const result = await authority.issue({
               ownerId: input.ownerId,
@@ -650,13 +663,7 @@ export function createResumeJob(options: {
               expectedGeneration: generation,
               ...(docker ? {} : { expectedProviderSandboxId: sandbox.providerSandboxId }),
               commandGrantExpiresAt: physicalDeadline,
-              configuration: {
-                ...configuration,
-                grant: { ...(configuration.grant as object), expiresAt: physicalDeadline },
-                ...(!input.retainedWorkspace && {
-                  restoreCheckpoint: { ...checkpoint, model: sandbox.model, reasoningEffort: sandbox.reasoningEffort },
-                }),
-              },
+              configuration: resumeConfiguration(configuration, physicalDeadline),
               assertClaim: guard,
               ticketGuard: {
                 async lockPrerequisites(tx) {
@@ -707,7 +714,21 @@ export function createResumeJob(options: {
               return (await target(tx))?.cancelled === false && (await context.canDispatch(tx));
             },
           };
-          const identity = await dockerHosts.machine({ ...scope, restoreClaim: job }).resume({
+          const prepared = docker.queued
+            ? undefined
+            : await options.docker?.prepareResume(dockerActor, id).catch(() => undefined);
+          const startup =
+            prepared?.credentialId && prepared.credentialVersion !== undefined
+              ? {
+                  ...prepared,
+                  runnerId: job.id,
+                  credentialId: prepared.credentialId,
+                  credentialVersion: prepared.credentialVersion,
+                  resumeEpoch: input.target,
+                  configuration: resumeConfiguration(prepared.configuration, docker.expiresAt),
+                }
+              : undefined;
+          const identity = await dockerHosts.machine({ ...scope, restoreClaim: job, startup }).resume({
             sandboxId: id,
             generation,
             size: null,

@@ -26,7 +26,13 @@ import { DataError } from "./data-error.ts";
 import { isDockerPromptRefusal } from "./docker-prompt-refusal.ts";
 import { pruneEventLogBatch } from "./event-feed.ts";
 import type { Job } from "./jobs/runner.ts";
-import { createJobsStore, dockerStopPending, mergeStopOutcome, wakeSandboxJobs } from "./jobs/store.ts";
+import {
+  createJobsStore,
+  dockerLaunchDispatchAllowed,
+  dockerStopPending,
+  mergeStopOutcome,
+  wakeSandboxJobs,
+} from "./jobs/store.ts";
 import {
   installModalLaunchHandoff,
   type ModalLaunchHandoff,
@@ -405,7 +411,7 @@ export async function adoptDockerRestoreForCleanup(
 export async function attachDockerRestorePlacement(
   tx: Sql,
   claim: Pick<Job, "id" | "sandbox_id" | "generation" | "lease_epoch">,
-  placement: { hostId: string; installationId: string; predecessor: string; replacement: string },
+  placement: { hostId: string; installationId: string; predecessor: string; replacement: string; enrolled?: boolean },
 ) {
   const { hostId, installationId, predecessor, replacement } = placement;
   const providerSandboxId = `armada-${installationId}-${hostId}-${claim.sandbox_id}-${replacement}`;
@@ -419,7 +425,7 @@ export async function attachDockerRestorePlacement(
        select s.id,s.docker_generation,s.provider_sandbox_id from public.sandboxes s cross join locked_runner j
        where s.id=$2 and s.lifecycle_generation=$3 and s.provider='docker'
          and s.docker_host_id=$5 and s.docker_installation_id=$6 and s.docker_generation in ($7,$8)
-         and (s.status='starting' or (s.docker_generation=$8 and s.status in ('ready','running')))
+         and (s.status='starting' or ((s.docker_generation=$8 or $10::boolean) and s.status in ('ready','running')))
          and s.stop_requested_at is null and s.deleted_at is null and s.expires_at > clock_timestamp()
          and j.lease_until > clock_timestamp() and j.deadline_at > clock_timestamp()
      ), attached as (
@@ -440,6 +446,7 @@ export async function attachDockerRestorePlacement(
       predecessor,
       replacement,
       providerSandboxId,
+      placement.enrolled ?? false,
     ],
   );
   return rows[0]?.provider_sandbox_id;
@@ -526,7 +533,7 @@ export async function publishRuntimeReadiness(
   tx: Sql,
   sandboxId: string,
   generation: string,
-  enrolment: "bootstrap" | "retained",
+  enrolment: "bootstrap" | "retained" | "allocation",
 ) {
   const { rows } = await tx.query<{
     launch_job_id: string | null;
@@ -548,12 +555,20 @@ export async function publishRuntimeReadiness(
          and j.outcome #>> '{modal_machine,entry,machineId}'=s.provider_sandbox_id
      ) launch on true
      where s.id=$1 and s.status='starting' and s.lifecycle_generation=$3
+       and (s.provider<>'docker' or (s.stop_requested_at is null and s.expires_at>clock_timestamp()
+         and (not $4::boolean or not ${dockerStopPending("s.id", "s.lifecycle_generation")})
+         and ${dockerLaunchDispatchAllowed("s.id", "s.lifecycle_generation")}))
        and (
          (s.provider='docker' and exists(
            select 1 from public.docker_host_jobs j where j.bound_sandbox_id=s.id
            and j.bound_operation='create' and j.outcome='completed'
+         ) and not exists(
+           select 1 from public.docker_machine_bindings b
+           where b.sandbox_id=s.id and b.machine_generation=s.lifecycle_generation
+             and b.host_id=s.docker_host_id and b.installation_id=s.docker_installation_id
+             and b.daemon_generation<>s.docker_generation
          ))
-         or exists(select 1 from public.jobs j where not $2::boolean and j.kind='resume' and j.sandbox_id=s.id
+         or exists(select 1 from public.jobs j where s.provider<>'docker' and not $2::boolean and j.kind='resume' and j.sandbox_id=s.id
            and j.generation=s.lifecycle_generation and j.outcome ? 'bootstrap_ticket_enc' and j.state in ('queued','leased'))
          or launch.id is not null
          or (s.provider='boat' and s.boat_runtime and not $2::boolean and exists(
@@ -564,7 +579,7 @@ export async function publishRuntimeReadiness(
              and j.outcome->>'boat_authority_sha256' is not null
          ))
        )`,
-    [sandboxId, enrolment === "retained", generation],
+    [sandboxId, enrolment === "retained", generation, enrolment === "allocation"],
   );
   const [row] = rows;
   if (!row) return "skipped";

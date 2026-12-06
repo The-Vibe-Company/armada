@@ -12,6 +12,7 @@ import {
 } from "@armada/core/server";
 import type { Route } from "./http.ts";
 import { resumeDispatchBlocked } from "./jobs/resume-authority.ts";
+import { dockerLaunchDispatchAllowed } from "./jobs/store.ts";
 import { recordLaunchStage } from "./launch-stage-record.ts";
 import { usesHostLaunch } from "./provider-runtime-admission.ts";
 import { runtimeHealthMatches } from "./runtime-health.ts";
@@ -172,6 +173,7 @@ export function createRuntimeEnrolments(sql: Sql, encryptionKey: string, options
     expectedProviderSandboxId?: string;
     commandGrantExpiresAt?: number;
     expectedGeneration?: number;
+    dockerAllocationDeadline?: Date;
     assertClaim?: (tx: Sql) => Promise<void>;
     ticketGuard?: RuntimeTicketGuard;
     recordIssued?: (tx: Sql, enrolmentToken: string) => Promise<void>;
@@ -191,6 +193,7 @@ export function createRuntimeEnrolments(sql: Sql, encryptionKey: string, options
       )
         throw new RuntimeEnrolmentDenied();
       if (usesHostLaunch(sandbox.provider) && options.allowDockerIssue !== true) throw new RuntimeEnrolmentDenied();
+      if (input.dockerAllocationDeadline && !usesHostLaunch(sandbox.provider)) throw new RuntimeEnrolmentDenied();
       await input.assertClaim?.(tx);
       await input.ticketGuard?.check(tx);
       const parent = (
@@ -217,7 +220,9 @@ export function createRuntimeEnrolments(sql: Sql, encryptionKey: string, options
       const row = (
         await tx.query<{ epoch: string }>(
           `insert into public.runtime_enrolments as r(sandbox_id,lifecycle_generation,enrolment_hash,enrolment_expires_at,configuration_enc,docker_issuer_fence,pricing_context,correlation_id,command_grant_epoch,command_grant_expires_at)
-         values($1,$2,$3,now()+interval '5 minutes',$4,$5,$6::jsonb,$7,case when $8::timestamptz is not null then 1 end,$8)
+         values($1,$2,$3,case when $9::timestamptz is null then now()+interval '5 minutes'
+           else least($9,$10::timestamptz,now()+interval '10 minutes') end,
+           $4,$5,$6::jsonb,$7,case when $8::timestamptz is not null then 1 end,$8)
          on conflict(sandbox_id) do update set lifecycle_generation=excluded.lifecycle_generation,
          enrolment_hash=excluded.enrolment_hash,enrolment_expires_at=excluded.enrolment_expires_at,
          configuration_enc=excluded.configuration_enc,docker_issuer_fence=excluded.docker_issuer_fence,
@@ -233,6 +238,8 @@ export function createRuntimeEnrolments(sql: Sql, encryptionKey: string, options
             JSON.stringify(pricing),
             currentRequestId() ?? null,
             commandDeadline,
+            input.dockerAllocationDeadline ?? null,
+            sandbox.expires_at,
           ],
         )
       ).rows[0];
@@ -289,11 +296,7 @@ export function createRuntimeEnrolments(sql: Sql, encryptionKey: string, options
           `select case when $5::boolean then configuration_enc end as configuration_enc,lifecycle_generation::text
          from public.runtime_enrolments where sandbox_id=$1 and enrolment_hash=$2
          and lifecycle_generation=$3::bigint and enrolment_expires_at>now()
-         and not exists(select 1 from public.jobs j where j.kind='launch' and j.sandbox_id=$1
-           and j.generation=$3 and j.outcome ? 'docker_actor_epoch'
-           and (j.deadline_at<=clock_timestamp() or j.attempts>j.max_attempts or j.state in ('failed','done') or not exists(
-             select 1 from public.mcp_actor_epochs e where e.org_id=j.org_id and e.user_id=j.request_owner_id
-               and e.epoch::text=j.outcome->>'docker_actor_epoch')))
+         and ${dockerLaunchDispatchAllowed("$1", "$3")}
          and not ${resumeDispatchBlocked("$1", true)}
          and docker_issuer_fence is not distinct from $4::text for update`,
           [sandbox.id, hash, sandbox.lifecycle_generation, sandbox.docker_issuer_fence, supported],

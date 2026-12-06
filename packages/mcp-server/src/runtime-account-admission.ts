@@ -11,6 +11,7 @@ export async function lockRuntimeAccount(
   sandbox: Pick<SandboxView, "id" | "orgId" | "credentialId" | "credentialVersion" | "harness">,
   accountError: string,
   now: () => number = Date.now,
+  allowBorrow = true,
 ): Promise<void> {
   const member = (
     await tx.query("select user_id from public.members where user_id=$1 and org_id=$2 for update", [
@@ -30,7 +31,7 @@ export async function lockRuntimeAccount(
          and c.status='active' and c.kind = any($5::public.credential_kind[])
          and (c.expires_at is null or c.expires_at>$6::timestamptz)
          and ((c.scope='user' and c.owner_id=$3) or (c.scope='org' and c.owner_id=$4)
-           or ${activeBorrowGrantSql("c", "$3::uuid", "$4::uuid", "$6::timestamptz")})
+           or ($7::boolean and ${activeBorrowGrantSql("c", "$3::uuid", "$4::uuid", "$6::timestamptz")}))
        for update of c`,
       [
         sandbox.credentialId,
@@ -39,6 +40,7 @@ export async function lockRuntimeAccount(
         sandbox.orgId,
         [...HARNESS_CATALOG[sandbox.harness].credentialKinds],
         nowIso,
+        allowBorrow,
       ],
     )
   ).rows[0];

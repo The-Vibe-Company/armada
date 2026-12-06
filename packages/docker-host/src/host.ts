@@ -10,6 +10,7 @@ import {
 import type { DockerEngineClient } from "../../core/src/docker-engine-client.ts";
 import { DOCKER_HOST_PROTOCOL, DOCKER_HOST_PROTOCOL_HEADER } from "../../core/src/docker-host-protocol.ts";
 import {
+  DOCKER_HOST_CREATE_BOOTSTRAP_HEADER,
   DOCKER_HOST_MACHINE_BOOTSTRAP_HEADER,
   DOCKER_HOST_PREFER_STARTUP_HEADER,
   DOCKER_HOST_RESTORE_RECOVERY_HEADER,
@@ -267,6 +268,7 @@ export function httpApi(
               "x-armada-docker-host-delete-physical": "1",
               [DOCKER_HOST_RESTORE_RECOVERY_HEADER]: "1",
               [DOCKER_HOST_MACHINE_BOOTSTRAP_HEADER]: "1",
+              [DOCKER_HOST_CREATE_BOOTSTRAP_HEADER]: "1",
             }
           : {}),
         ...headers,
@@ -516,6 +518,7 @@ export function httpApi(
         ...(!expired && retained && receipt.operation === "stop" && receipt.outcome === "failed" ? { retained } : {}),
         ...(expired ? { expired: true } : { outcome: receipt.outcome! }),
         ...(machineId === undefined ? {} : { machineId }),
+        ...(!expired && receipt.bootstrapOutcome ? { bootstrapOutcome: receipt.bootstrapOutcome } : {}),
         ...(!expired &&
         stopAbsenceSupported &&
         receipt.operation === "stop" &&
