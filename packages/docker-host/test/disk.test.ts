@@ -1,7 +1,10 @@
 import { expect, test } from "bun:test";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { DOCKER_DISK_FLOOR_BYTES, DockerDiskFloorError } from "../../core/src/docker-disk-policy.ts";
 import type { DockerMachineRequest } from "../../core/src/docker-machine.ts";
-import { dockerHumanSizeBytes, stoppedSandboxBytes, withDiskFloor } from "../src/disk.ts";
+import { dockerDiskFreeBytes, dockerHumanSizeBytes, stoppedSandboxBytes, withDiskFloor } from "../src/disk.ts";
 
 test("fresh disk proof gates allocating work at the floor but never gates cleanup", async () => {
   const effects: string[] = [];
@@ -139,4 +142,46 @@ test("stopped usage inspects a large inventory in bounded compact chunks", async
   expect(volumeCalls).toBe(1);
   expect(inspectedBytes).toBeLessThan(1024 * 1024);
   expect(volumeOutputBytes).toBeLessThan(1024 * 1024);
+});
+
+test("concurrent and later disk checks reuse the local Docker root probe", async () => {
+  const calls: string[] = [];
+  const cli = {
+    async run([command]: readonly string[]) {
+      calls.push(command!);
+      const stdout = command === "context" ? '"unix:///run/docker.sock"\t"<IN MEMORY>"' : '"/tmp"';
+      return { exitCode: 0, stdout };
+    },
+  };
+  const sample = () => dockerDiskFreeBytes(cli, undefined, {});
+  for (const bytes of await Promise.all([sample(), sample()])) expect(bytes).toBeGreaterThanOrEqual(0);
+  expect(await sample()).toBeGreaterThanOrEqual(0);
+  expect(calls).toEqual(["context", "info"]);
+});
+
+test("changing the configured Docker context invalidates a cached local root", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "armada-disk-test-"));
+  const config = join(directory, "config.json");
+  let local = true;
+  let info = 0;
+  const cli = {
+    async run([command]: readonly string[]) {
+      if (command === "context") {
+        const host = local ? "unix:///run/docker.sock" : "tcp://remote.example:2376";
+        return { exitCode: 0, stdout: `${JSON.stringify(host)}\t"<IN MEMORY>"` };
+      }
+      info++;
+      return { exitCode: 0, stdout: JSON.stringify(directory) };
+    },
+  };
+  const sample = () => dockerDiskFreeBytes(cli, undefined, { DOCKER_CONFIG: directory });
+  try {
+    expect(await sample()).toBeGreaterThanOrEqual(0);
+    local = false;
+    await writeFile(config, '{"currentContext":"remote"}');
+    expect(await sample()).toBeNull();
+    expect(info).toBe(1);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
 });

@@ -29,7 +29,7 @@ import {
   observeRetainedStop,
   readDockerOutputArchive,
 } from "./host.ts";
-import { cleanupOfficialImages } from "./image-retention.ts";
+import { cleanupOfficialImages, cleanupSnapshotBuilders } from "./image-retention.ts";
 import { dockerRuntimeStarter } from "./runtime-install.ts";
 import {
   createManagedUpdater,
@@ -199,19 +199,18 @@ async function main(args: string[]) {
       await updater.beforeStart(await store.load());
       return;
     }
-    const sampleDisk = () => dockerDiskFreeBytes(dockerCli);
-    let stoppedSampleAt = 0;
-    let stoppedSample: number | null = null;
+    const failed = (phase: string, error: unknown) => {
+      console.error("Docker host maintenance failed.", { phase, errorClass: hostFailureClass(error) });
+    };
+    const sampleDisk = () => dockerDiskFreeBytes(dockerCli, (error) => failed("disk_free", error));
     const api = httpApi(
       fetch,
-      createAvailabilitySampler(dockerCli),
+      createAvailabilitySampler(dockerCli, (error) => failed("availability", error)),
       sampleDisk,
       async (state) => {
-        if (Date.now() - stoppedSampleAt >= 60_000) {
-          stoppedSampleAt = Date.now();
-          stoppedSample = await stoppedSandboxBytes(dockerCli, state);
-        }
-        return stoppedSample;
+        const bytes = await stoppedSandboxBytes(dockerCli, state);
+        if (bytes === null) failed("stopped_usage", new Error("Stopped usage unavailable"));
+        return bytes;
       },
       {
         cli: dockerCli,
@@ -222,6 +221,7 @@ async function main(args: string[]) {
           });
         },
       },
+      failed,
     );
     if (command === "register" || command === "install") {
       if (await store.exists()) throw new Error("Host already registered");
@@ -256,13 +256,20 @@ async function main(args: string[]) {
       },
       ...(sharedArtifacts ? { sharedArtifacts } : {}),
     };
+    let imageCleanup: Promise<void> | undefined;
+    const cleanupImages = () =>
+      (imageCleanup ??= cleanupOfficialImages(dockerCli)
+        .catch((error) => failed("image_cleanup", error))
+        .finally(() => {
+          imageCleanup = undefined;
+        }));
     const executor = createDockerMachineExecutor(machineOptions);
     const runtime = withDiskFloor(
       {
         ...executor,
         isRetainedStop: (request) => observeRetainedStop(machineOptions, request),
         diskFreeBytes: sampleDisk,
-        cleanupImages: () => cleanupOfficialImages(dockerCli),
+        cleanupImages,
         configureLimits(next: DockerSandboxLimits | undefined) {
           if (next && next.pids !== 4096) throw new Error("Invalid process policy");
           limits = dockerResourceLimits(dockerHostResources(), next);
@@ -295,6 +302,11 @@ async function main(args: string[]) {
       notified = true;
     });
     if (updater && !notified) await notifyServiceReady();
+    try {
+      await cleanupSnapshotBuilders(dockerCli, state.installationId);
+    } catch (error) {
+      failed("builder_cleanup", error);
+    }
     if (warmSharedArtifacts) void warmCachedRuntimeArtifacts(runtimeCacheDir, warmSharedArtifacts);
     let stopping = false;
     let updating = false;
@@ -336,9 +348,7 @@ async function main(args: string[]) {
         async beforeTick() {
           if (Date.now() < nextImageCleanup) return;
           nextImageCleanup = Date.now() + 60 * 60_000;
-          try {
-            await cleanupOfficialImages(dockerCli);
-          } catch {}
+          void cleanupImages();
         },
         failed(what, phase, error) {
           console.error(
@@ -352,7 +362,7 @@ async function main(args: string[]) {
     } finally {
       clearInterval(expiryTimer);
       await Promise.all(scans);
-      await Promise.all([expiry.drain(), outputs.drain(), api.stopInventory()]);
+      await Promise.all([expiry.drain(), outputs.drain(), api.stopInventory(), imageCleanup]);
     }
     if (updating && !stopping && (await updater?.swap())) {
       await release();

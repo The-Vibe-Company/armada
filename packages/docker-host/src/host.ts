@@ -204,6 +204,28 @@ export function hostFailureClass(error: unknown) {
   return error instanceof Error ? "Error" : "Unknown";
 }
 
+function backgroundSample<T>(sample: (state: State) => Promise<T>, interval: number, failed: (error: unknown) => void) {
+  let value: T | undefined;
+  let pending = false;
+  let next = 0;
+  return (state: State) => {
+    if (!pending && performance.now() >= next) {
+      pending = true;
+      void Promise.resolve()
+        .then(() => sample(state))
+        .then((result) => {
+          value = result;
+        })
+        .catch(failed)
+        .finally(() => {
+          next = performance.now() + interval;
+          pending = false;
+        });
+    }
+    return value;
+  };
+}
+
 type InventoryPhase = "inventory_scan" | "inventory_upload";
 export function httpApi(
   request: typeof fetch = fetch,
@@ -211,7 +233,12 @@ export function httpApi(
   diskFreeBytes?: () => Promise<number | null>,
   stoppedBytes?: (state: State) => Promise<number | null>,
   inventory?: { cli: DockerMachineCli; failed(phase: InventoryPhase, error: unknown): void },
+  probeFailed: (phase: string, error: unknown) => void = () => {},
 ) {
+  const resourceSample = resources && backgroundSample(resources, 0, (error) => probeFailed("availability", error));
+  const diskSample = diskFreeBytes && backgroundSample(diskFreeBytes, 0, (error) => probeFailed("disk_free", error));
+  const stoppedSample =
+    stoppedBytes && backgroundSample(stoppedBytes, 60_000, (error) => probeFailed("stopped_usage", error));
   let stopIdentitySupported = false;
   let stopAbsenceSupported = false;
 
@@ -412,9 +439,9 @@ export function httpApi(
             deadline: new Date(entry.deadline).toISOString(),
           })),
       };
-      const disk = diskFreeBytes ? { diskFreeBytes: await diskFreeBytes() } : {};
-      const stopped = stoppedBytes ? { stoppedSandboxBytes: await stoppedBytes(state) } : {};
-      const sampledResources = resources ? await resources(state) : dockerHostResources();
+      const disk = diskFreeBytes ? { diskFreeBytes: diskSample?.(state) ?? null } : {};
+      const stopped = stoppedBytes ? { stoppedSandboxBytes: stoppedSample?.(state) ?? null } : {};
+      const sampledResources = resourceSample?.(state) ?? dockerHostResources();
       const waitSeconds = options?.waitSeconds;
       return await poll(
         {
