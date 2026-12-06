@@ -41,7 +41,18 @@ import {
 } from "./daemon.ts";
 
 const MAX_STATE_BYTES = 16 * 1024 * 1024;
-export async function fileStore(directory: string) {
+const LOCK_HOLDERS: Partial<Record<NodeJS.Platform, [string, string[]]>> = {
+  linux: ["sh", ["-c", "flock --exclusive --nonblock 3 || exit 1; printf ready; cat >/dev/null"]],
+  darwin: [
+    "/usr/bin/perl",
+    [
+      "-MFcntl=:flock",
+      "-e",
+      'open(my $l, "+<&=3") or exit 1; flock($l, LOCK_EX | LOCK_NB) or exit 1; syswrite(STDOUT, "ready"); my $x; 1 while sysread(STDIN, $x, 4096)',
+    ],
+  ],
+};
+export async function fileStore(directory: string, platform = process.platform, spawnLock = spawn) {
   if (!isAbsolute(directory)) throw new Error("State directory must be absolute");
   directory = resolve(directory);
   for (let path = directory; ; path = dirname(path)) {
@@ -139,7 +150,7 @@ export async function fileStore(directory: string) {
     },
     async lock() {
       let lockName = "daemon.lock";
-      if (process.platform === "linux") {
+      if (platform === "linux") {
         try {
           await lstat(join(directory, "daemon.lock"));
           throw new Error("Legacy daemon lock requires operator inspection");
@@ -151,16 +162,15 @@ export async function fileStore(directory: string) {
         lockName = `daemon-${bootId}.lock`;
       }
       const lockPath = join(directory, lockName);
-      if (process.platform === "linux") {
+      const holder = LOCK_HOLDERS[platform];
+      if (holder) {
         const file = await open(lockPath, constants.O_CREAT | constants.O_RDWR | constants.O_NOFOLLOW, 0o600);
         const info = await file.stat();
         if (!info.isFile() || info.nlink !== 1 || info.uid !== process.getuid?.() || (info.mode & 0o777) !== 0o600) {
           await file.close();
           throw new Error("Unsafe daemon lock");
         }
-        const child = spawn("sh", ["-c", "flock --exclusive --nonblock 3 || exit 1; printf ready; cat >/dev/null"], {
-          stdio: ["pipe", "pipe", "ignore", file.fd],
-        });
+        const child = spawnLock(holder[0], holder[1], { stdio: ["pipe", "pipe", "ignore", file.fd] });
         const ended = new Promise<void>((resolve, reject) => {
           child.once("error", reject);
           child.once("close", () => resolve());

@@ -11,6 +11,7 @@ import { VERSION } from "../../core/src/version.ts";
 import { machineLabelFilters } from "./container-inventory.ts";
 import { type State, type Store, serverOrigin } from "./daemon.ts";
 import { dockerCli } from "./host.ts";
+import { launchctl, launchdPaths, launchdPlist } from "./launchd.ts";
 
 export function instanceName(instance?: string) {
   if (instance !== undefined && !/^[a-f0-9]{64}$/.test(instance)) throw new Error("Invalid Docker host instance.");
@@ -19,11 +20,14 @@ export function instanceName(instance?: string) {
 export const stateDirectory = (home = homedir(), instance?: string) =>
   join(home, ".local/state", instanceName(instance));
 const serviceName = (instance?: string) => `${instanceName(instance)}.service`;
-function paths(home = homedir(), instance?: string) {
+function paths(home = homedir(), instance?: string, platform: NodeJS.Platform = process.platform) {
+  const binary = join(home, ".local/bin", instanceName(instance));
+  if (platform === "darwin") return { binary, ...launchdPaths(home, instanceName(instance), instance) };
   return {
-    binary: join(home, ".local/bin", instanceName(instance)),
+    binary,
     units: join(home, ".config/systemd/user"),
     unit: join(home, ".config/systemd/user", serviceName(instance)),
+    logs: undefined,
   };
 }
 const USER_SERVICE_ERROR = "User service command failed; check systemd user services and linger permissions.";
@@ -33,15 +37,19 @@ async function command(args: string[]) {
   try {
     const child = Bun.spawn(args, { stdin: "ignore", stdout: "pipe", stderr: "ignore" });
     const output = await new Response(child.stdout).text();
-    if ((await child.exited) !== 0) throw new Error(USER_SERVICE_ERROR);
+    if ((await child.exited) !== 0) throw new Error();
     return output.trim();
   } catch {
-    throw new Error(USER_SERVICE_ERROR);
+    throw new Error(
+      process.platform === "darwin" ? "User service command failed; check launchd user agents." : USER_SERVICE_ERROR,
+    );
   }
 }
 interface ServiceIo {
   home: string;
   service(args: string[]): Promise<unknown>;
+  platform?: NodeJS.Platform;
+  uid?: number | undefined;
 }
 export interface ServicePreflightIo extends ServiceIo {
   docker(args: readonly string[]): Promise<{ exitCode: number }>;
@@ -49,7 +57,12 @@ export interface ServicePreflightIo extends ServiceIo {
   execPath: string;
   uid: number | undefined;
 }
-const localService: () => ServiceIo = () => ({ home: homedir(), service: command });
+const localService: () => ServiceIo = () => ({
+  home: homedir(),
+  service: command,
+  platform: process.platform,
+  uid: process.getuid?.(),
+});
 const localPreflight = () => ({
   ...localService(),
   docker: (args: readonly string[]) => dockerCli.run(args),
@@ -57,6 +70,38 @@ const localPreflight = () => ({
   execPath: process.execPath,
   uid: process.getuid?.(),
 });
+function userService(io: ServiceIo, instance?: string) {
+  const platform = io.platform ?? process.platform;
+  const p = paths(io.home, instance, platform);
+  const name = serviceName(instance);
+  const systemctl = async (...args: string[]) => {
+    await io.service(["systemctl", "--user", ...args]);
+  };
+  if (platform === "darwin")
+    return {
+      ...p,
+      platform,
+      ...launchctl(io.service, io.uid ?? process.getuid?.(), p.unit, instance),
+      render: (directory: string) =>
+        launchdPlist({ home: io.home, binary: p.binary, directory, logs: p.logs ?? "" }, instance),
+      installed: "Installed Armada Docker host launchd user agent.",
+    };
+  return {
+    ...p,
+    platform,
+    render: (directory: string) =>
+      `[Unit]\nDescription=Armada Docker host\nAfter=network-online.target\n\n[Service]\nExecStart=${quoted(p.binary)} run --state-dir ${quoted(directory)}\nRestart=on-failure\nRestartSec=10\nTimeoutStopSec=90\nUMask=0077\n\n[Install]\nWantedBy=default.target\n`,
+    async install() {
+      await systemctl("daemon-reload");
+      await systemctl("enable", "--now", name);
+    },
+    start: () => systemctl("start", name),
+    stop: () => systemctl("stop", name),
+    disable: () => systemctl("disable", "--now", name),
+    reload: () => systemctl("daemon-reload"),
+    installed: "Installed Armada Docker host user service with linger. Use armada-docker-host status.",
+  };
+}
 async function runPreflight(service: ServiceIo["service"], args: string[], failureMessage: string) {
   try {
     const output = await service(args);
@@ -66,7 +111,8 @@ async function runPreflight(service: ServiceIo["service"], args: string[], failu
   }
 }
 export async function servicePreflight(instance?: string, io: ServicePreflightIo = localPreflight()) {
-  if (io.platform !== "linux") throw new Error("Linux with systemd user services is required.");
+  if (io.platform !== "linux" && io.platform !== "darwin")
+    throw new Error("Linux with systemd user services or macOS with launchd is required.");
   let dockerReady = false;
   try {
     dockerReady = (await io.docker(["info"])).exitCode === 0;
@@ -75,6 +121,22 @@ export async function servicePreflight(instance?: string, io: ServicePreflightIo
     throw new Error(
       "Docker preflight failed: ensure Docker is installed, the Docker daemon is running and accessible, or ask an administrator for Docker access.",
     );
+  if (io.platform === "darwin") await darwinPreflight(io);
+  else await linuxPreflight(io);
+  const p = paths(io.home, instance, io.platform);
+  if (io.execPath !== p.binary)
+    throw new Error("Run the downloaded binary from its selected ~/.local/bin installation path.");
+  for (const file of [p.unit, join(stateDirectory(io.home, instance), "managed.json")]) {
+    try {
+      await lstat(file);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
+      throw error;
+    }
+    throw new Error("An installation already exists; inspect it rather than overwriting it.");
+  }
+}
+async function linuxPreflight(io: ServicePreflightIo) {
   await runPreflight(
     io.service,
     ["flock", "--version"],
@@ -98,18 +160,19 @@ export async function servicePreflight(instance?: string, io: ServicePreflightIo
     `Failed to verify systemd user lingering: ensure loginctl is available and ${LINGER_ACTION}`,
   );
   if (linger !== "yes") throw new Error(`Systemd user lingering is not enabled: ${LINGER_ACTION}`);
-  const p = paths(io.home, instance);
-  if (io.execPath !== p.binary)
-    throw new Error("Run the downloaded binary from its selected ~/.local/bin installation path.");
-  for (const file of [p.unit, join(stateDirectory(io.home, instance), "managed.json")]) {
-    try {
-      await lstat(file);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
-      throw error;
-    }
-    throw new Error("An installation already exists; inspect it rather than overwriting it.");
-  }
+}
+async function darwinPreflight(io: ServicePreflightIo) {
+  await runPreflight(
+    io.service,
+    ["/usr/bin/perl", "-MFcntl=:flock", "-e", "1"],
+    "Missing required tool '/usr/bin/perl' with Fcntl flock: restore the macOS system perl and retry.",
+  );
+  if (io.uid === undefined) throw new Error("launchd user session unavailable: macOS user ID unavailable.");
+  await runPreflight(
+    io.service,
+    ["launchctl", "print", `gui/${io.uid}`],
+    "launchd user session unavailable: run install from the logged-in macOS user's session.",
+  );
 }
 function quoted(value: string) {
   if (/[\r\n\0]/.test(value)) throw new Error("Unsupported installation path.");
@@ -117,9 +180,10 @@ function quoted(value: string) {
 }
 
 export async function installService(state: State, instance?: string, io = localService()) {
-  const p = paths(io.home, instance);
-  const unit = `[Unit]\nDescription=Armada Docker host\nAfter=network-online.target\n\n[Service]\nExecStart=${quoted(p.binary)} run --state-dir ${quoted(stateDirectory(io.home, instance))}\nRestart=on-failure\nRestartSec=10\nTimeoutStopSec=90\nUMask=0077\n\n[Install]\nWantedBy=default.target\n`;
+  const p = userService(io, instance);
+  const unit = p.render(stateDirectory(io.home, instance));
   await mkdir(p.units, { recursive: true, mode: 0o700 });
+  if (p.logs) await mkdir(p.logs, { recursive: true, mode: 0o700 });
   await writeFile(p.unit, unit, { flag: "wx", mode: 0o600 });
   await writeFile(
     join(stateDirectory(io.home, instance), "managed.json"),
@@ -132,9 +196,8 @@ export async function installService(state: State, instance?: string, io = local
     }),
     { flag: "wx", mode: 0o600 },
   );
-  await io.service(["systemctl", "--user", "daemon-reload"]);
-  await io.service(["systemctl", "--user", "enable", "--now", serviceName(instance)]);
-  console.log("Installed Armada Docker host user service with linger. Use armada-docker-host status.");
+  await p.install();
+  console.log(p.installed);
 }
 
 export async function inventory(state: State) {
@@ -201,8 +264,9 @@ async function readManagedInstallation(
   state: State,
   home = homedir(),
   instance?: string,
+  platform: NodeJS.Platform = process.platform,
 ): Promise<ManagedInstallation> {
-  const p = paths(home, instance);
+  const p = paths(home, instance, platform);
   const directory = stateDirectory(home, instance);
   const marker = JSON.parse((await ownedFile(join(directory, "managed.json"), home)).toString("utf8"));
   const actualDigest = sha256(await ownedFile(p.binary, home, true));
@@ -227,8 +291,13 @@ async function readManagedInstallation(
   return marker;
 }
 
-export async function validateInstallation(state: State, home = homedir(), instance?: string) {
-  const marker = await readManagedInstallation(state, home, instance);
+export async function validateInstallation(
+  state: State,
+  home = homedir(),
+  instance?: string,
+  platform: NodeJS.Platform = process.platform,
+) {
+  const marker = await readManagedInstallation(state, home, instance, platform);
   const directory = stateDirectory(home, instance);
   for (const entry of await readdir(directory)) {
     if (
@@ -286,14 +355,14 @@ async function pinnedUpgrade(
     const arch = process.arch;
     if (arch !== "x64" && arch !== "arm64") throw new Error("Unsupported host architecture.");
     const manifest = (await (await fetchUpgradeFile(io, `${origin}/api/docker-host/install.json`)).json()) as Partial<
-      Record<"version" | "x64" | "arm64", unknown>
+      Record<string, unknown>
     > | null;
     if (offer && manifest?.version !== offer.version) {
       if (typeof manifest?.version === "string" && releasePattern.test(manifest.version))
         throw new UpdateReleaseUnavailable();
       throw new Error("Invalid installer manifest release.");
     }
-    const digest = manifest?.[arch];
+    const digest = manifest?.[(io.platform ?? process.platform) === "darwin" ? `darwin-${arch}` : arch];
     if (typeof digest !== "string" || !digestPattern.test(digest)) throw new Error("Invalid host artifact pin.");
     if (installed.binarySha256 === digest && installed.pendingBinarySha256 === undefined) return { digest };
     const artifact = await fetchUpgradeFile(io, `${origin}/api/runtime/artifacts/${digest}`, !!offer);
@@ -346,8 +415,8 @@ function isNewerRelease(target: unknown, current: string) {
   return (major - a || minor - b || patch - c) > 0;
 }
 
-function updatePaths(home: string, instance?: string) {
-  const { binary, unit } = paths(home, instance);
+function updatePaths(home: string, instance?: string, platform: NodeJS.Platform = process.platform) {
+  const { binary, unit } = paths(home, instance, platform);
   const directory = stateDirectory(home, instance);
   return {
     binary,
@@ -522,10 +591,10 @@ export async function upgradeService(
   const initial = await store.load();
   if (origin !== initial.server)
     throw new Error("Upgrade server does not match the registered host; registration preserved.");
-  const initialMarker = await validateInstallation(initial, io.home, instance);
+  const initialMarker = await validateInstallation(initial, io.home, instance, io.platform);
   if (initialMarker.update?.status === "pending" || initialMarker.update?.status === "starting")
     throw new Error("Docker host self-update is pending; let its service reconcile first.");
-  const p = paths(io.home, instance);
+  const p = userService(io, instance);
   const shellQuote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
   const serverArg = shellQuote(origin);
   const retry =
@@ -538,22 +607,22 @@ export async function upgradeService(
       throw new Error(`Installed Docker host SHA-256 differs from the server pin. Retry: ${retry}`);
   };
   if (!bytes) {
-    await io.service(["systemctl", "--user", "start", serviceName(instance)]);
+    await p.start();
     await verifyInstalled();
     return false;
   }
   try {
-    await io.service(["systemctl", "--user", "stop", serviceName(instance)]);
+    await p.stop();
     const unlock = await store.lock();
     try {
       const state = await store.load();
       if (state.server !== origin || state.installationId !== initial.installationId || state.hostId !== initial.hostId)
         throw new Error("Installation identity changed; registration preserved.");
-      const marker = await validateInstallation(state, io.home, instance);
+      const marker = await validateInstallation(state, io.home, instance, io.platform);
       if (marker.update?.status === "pending" || marker.update?.status === "starting")
         throw new Error("Docker host self-update is pending; let its service reconcile first.");
       if (marker.update) {
-        const { hook } = updatePaths(io.home, instance);
+        const { hook } = updatePaths(io.home, instance, io.platform);
         try {
           await ownedFile(hook, io.home);
           await unlink(hook);
@@ -561,7 +630,7 @@ export async function upgradeService(
         } catch (error) {
           if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
         }
-        await io.service(["systemctl", "--user", "daemon-reload"]);
+        await p.reload();
       }
       const directory = stateDirectory(io.home, instance);
       const markerFile = join(directory, "managed.json");
@@ -586,7 +655,7 @@ export async function upgradeService(
       await unlock();
     }
   } finally {
-    await io.service(["systemctl", "--user", "start", serviceName(instance)]);
+    await p.start();
   }
   await verifyInstalled();
   return true;
@@ -597,10 +666,10 @@ export async function uninstallPreflight(state: State, instance?: string) {
     throw new Error("Host resources remain after drain; preserve registration files and inspect through Armada.");
 }
 export async function stopService(instance?: string) {
-  await command(["systemctl", "--user", "disable", "--now", serviceName(instance)]);
+  await userService(localService(), instance).disable();
 }
 export async function removeInstallation(instance?: string, io = localService()) {
-  const p = paths(io.home, instance);
+  const p = userService(io, instance);
   const directory = stateDirectory(io.home, instance);
   const saved: { path: string; bytes: Uint8Array }[] = await Promise.all(
     [p.unit, join(directory, "state.json"), join(directory, "managed.json")].map(async (path) => ({
@@ -608,7 +677,7 @@ export async function removeInstallation(instance?: string, io = localService())
       bytes: await readFile(path),
     })),
   );
-  const { hook, previous } = updatePaths(io.home, instance);
+  const { hook, previous } = updatePaths(io.home, instance, io.platform);
   try {
     saved.push({ path: hook, bytes: await ownedFile(hook, io.home) });
   } catch (error) {
@@ -617,10 +686,13 @@ export async function removeInstallation(instance?: string, io = localService())
   try {
     if (saved.some((file) => file.path === hook)) await unlink(hook);
     await unlink(p.unit);
-    await io.service(["systemctl", "--user", "daemon-reload"]);
+    await p.reload();
     for (const cache of CACHE_DIRECTORIES) await rm(join(directory, cache), { recursive: true, force: true });
     for (const entry of await readdir(directory)) {
-      if (/^daemon-[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\.lock$/.test(entry)) {
+      if (
+        (p.platform === "darwin" && entry === "daemon.lock") ||
+        /^daemon-[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\.lock$/.test(entry)
+      ) {
         const file = join(directory, entry);
         const stat = await lstat(file);
         if (!stat.isFile() || stat.isSymbolicLink() || stat.uid !== process.getuid?.() || (stat.mode & 0o777) !== 0o600)
@@ -633,6 +705,7 @@ export async function removeInstallation(instance?: string, io = localService())
     await rmdir(directory);
     await unlink(p.binary);
     await rm(previous, { force: true });
+    if (p.logs) await rm(p.logs, { recursive: true, force: true });
   } catch (error) {
     await mkdir(directory, { recursive: true, mode: 0o700 });
     for (const file of saved) {

@@ -64,7 +64,8 @@ const usage = `Usage:
 
 Machine-only Docker host agent. Registration reads a one-use token from stdin;
 never pass a token as an argument. State is private; Docker access is required.
-Install needs Linux, Docker access, systemd user services and permission to enable linger.
+Install needs Docker access plus Linux systemd user services with permission to enable
+linger, or a logged-in macOS user session with launchd.
 Uninstall drains host sandboxes through Armada before revoking and removing its own files.
 Use --help or -h after any command for this usage. Stop the daemon with SIGTERM.`;
 
