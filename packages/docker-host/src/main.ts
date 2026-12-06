@@ -3,6 +3,7 @@
 import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { requireDockerDiskSpace } from "../../core/src/docker-disk-policy.ts";
+import { createDockerEngineClient } from "../../core/src/docker-engine-client.ts";
 import { createDockerMachineExecutor } from "../../core/src/docker-machine.ts";
 import {
   type DockerSandboxLimits,
@@ -23,6 +24,8 @@ import {
 import { dockerDiskFreeBytes, stoppedSandboxBytes, withDiskFloor } from "./disk.ts";
 import {
   dockerCli,
+  dockerEngineEndpoint,
+  dockerProxyEnv,
   fileStore,
   hostFailureClass,
   httpApi,
@@ -244,10 +247,16 @@ async function main(args: string[]) {
           sharedDir: sharedArtifacts.dir,
         })
       : undefined;
+    const endpoint = await dockerEngineEndpoint(dockerCli);
+    const engine = createDockerEngineClient(endpoint);
+    process.env.DOCKER_HOST = endpoint;
+    delete process.env.DOCKER_CONTEXT;
     const machineOptions = {
       installationId: state.installationId,
       hostId: state.hostId,
       cli: dockerCli,
+      engine,
+      proxyEnv: () => dockerProxyEnv(endpoint),
       readArchive: readDockerOutputArchive,
       now: Date.now,
       limits: () => limits,

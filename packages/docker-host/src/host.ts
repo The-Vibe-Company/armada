@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
 import { constants } from "node:fs";
 import { lstat, mkdir, open, readFile, rename, unlink } from "node:fs/promises";
+import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import {
   DOCKER_HOST_UPDATE_HEALTH_HEADER,
@@ -543,27 +544,36 @@ export async function observeRetainedStop(
   options: Parameters<typeof createDockerMachineExecutor>[0],
   request: DockerMachineRequest,
 ) {
-  let exitedContainer = false;
-  const executor = createDockerMachineExecutor({
-    ...options,
-    cli: {
-      async run(args, stdin, runOptions) {
-        const result = await options.cli.run(args, stdin, runOptions);
-        if (args[0] === "container" && args[1] === "inspect" && result.exitCode === 0) {
-          const rows: unknown = JSON.parse(result.stdout);
-          const container = Array.isArray(rows) && rows.length === 1 ? rows[0] : undefined;
-          exitedContainer =
-            typeof container?.Id === "string" &&
-            /^[a-f0-9]{64}$/.test(container.Id) &&
-            container.State?.Status === "exited" &&
-            container.State.Running === false;
-        }
-        return result;
-      },
-    },
-  });
-  return (await executor.isStopped(request)) && exitedContainer;
+  return createDockerMachineExecutor(options).isRetainedStop(request);
 }
+
+export async function dockerEngineEndpoint(cli: DockerMachineCli, env = process.env) {
+  if (env.DOCKER_HOST && !env.DOCKER_CONTEXT) return env.DOCKER_HOST;
+  const result = await cli.run(["context", "inspect", "--format", '{{(index .Endpoints "docker").Host}}']);
+  if (result.exitCode !== 0 || !result.stdout.trim()) throw Error("Docker context unavailable");
+  return result.stdout.trim();
+}
+
+export async function dockerProxyEnv(endpoint: string) {
+  const config = process.env.DOCKER_CONFIG || join(homedir(), ".docker");
+  const proxies = await Bun.file(join(config, "config.json"))
+    .json()
+    .then(
+      (data) => data?.proxies,
+      () => undefined,
+    );
+  const settings = proxies?.[endpoint] ?? proxies?.default;
+  return Object.entries({
+    HTTP_PROXY: settings?.httpProxy,
+    HTTPS_PROXY: settings?.httpsProxy,
+    NO_PROXY: settings?.noProxy,
+    FTP_PROXY: settings?.ftpProxy,
+    ALL_PROXY: settings?.allProxy,
+  }).flatMap(([key, value]) =>
+    typeof value === "string" && value ? [`${key}=${value}`, `${key.toLowerCase()}=${value}`] : [],
+  );
+}
+
 export const dockerCli: DockerMachineCli = {
   run(argv, stdin, options) {
     const env = { ...process.env };
@@ -615,6 +625,7 @@ export async function readDockerOutputArchive(argv: readonly string[]) {
     stdin: "ignore",
     stdout: "pipe",
     stderr: "ignore",
+    env: { ...process.env },
     signal: AbortSignal.timeout(20_000),
     killSignal: "SIGKILL",
   });

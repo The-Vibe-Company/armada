@@ -1,4 +1,5 @@
 import { DOCKER_DEFAULT_IMAGE } from "./docker-api.ts";
+import { type DockerEngineClient, DockerEngineError, dockerContainerPath } from "./docker-engine-client.ts";
 import type { DockerHostJob } from "./docker-host-job.ts";
 import {
   DOCKER_LOCAL_IMAGE_LABELS,
@@ -7,7 +8,12 @@ import {
   parseDockerSnapshotBinding,
 } from "./docker-image.ts";
 import { DOCKER_OUTPUT_ARCHIVE } from "./docker-output-archive.ts";
-import { type DockerSandboxLimits, dockerHostResources, dockerResourceArgs } from "./docker-resources.ts";
+import {
+  type DockerSandboxLimits,
+  dockerHostResources,
+  dockerResourceArgs,
+  dockerResourceLimits,
+} from "./docker-resources.ts";
 import { buildDockerSnapshot } from "./docker-snapshot-build.ts";
 import { officialSandboxImage } from "./official-sandbox-image.ts";
 import { SHARED_ARTIFACT_CACHE_PATH } from "./shared-artifact-cache.ts";
@@ -99,6 +105,8 @@ export function createDockerMachineExecutor(options: {
   installationId: string;
   hostId: string;
   cli: DockerMachineCli;
+  engine?: DockerEngineClient;
+  proxyEnv?: () => Promise<string[]>;
   now: () => number;
   readArchive?: (argv: readonly string[]) => Promise<Uint8Array<ArrayBuffer> | null>;
   limits?: () => DockerSandboxLimits;
@@ -113,7 +121,7 @@ export function createDockerMachineExecutor(options: {
   sharedArtifacts?: { dir: string; ensure(): Promise<boolean> };
 }) {
   if (!uuid.test(options.installationId) || !uuid.test(options.hostId)) fail("invalid_request");
-  const shared = options.sharedArtifacts;
+  const { engine, sharedArtifacts: shared } = options;
   if (shared !== undefined && (!shared.dir.startsWith("/") || /[,"=\0\n\r]/.test(shared.dir))) fail("invalid_request");
   const ensureShared = async () => (shared ? await shared.ensure().catch(() => false) : false);
 
@@ -129,6 +137,28 @@ export function createDockerMachineExecutor(options: {
     const result = await run(argv, stdin);
     if (result.exitCode !== 0) fail("docker_failed");
     return result.stdout;
+  }
+
+  function engineCall<T>(call: Promise<T>) {
+    return call.catch(() => fail("docker_failed"));
+  }
+
+  async function changeContainer(action: "start" | "stop" | "update" | "remove", id: string) {
+    if (action === "update") {
+      const machine = dockerHostResources();
+      const overrides = options.limits?.();
+      if (engine)
+        await engineCall(engine.post(`${dockerContainerPath(id)}/update`, resourceConfig(machine, overrides)));
+      else await checked(["container", "update", ...dockerResourceArgs(machine, overrides), id]);
+    } else if (action === "remove") {
+      if (engine) await engineCall(engine.remove(`${dockerContainerPath(id)}?force=true`));
+      else await checked(["container", "rm", "--force", id]);
+    } else if (engine) {
+      const suffix = action === "stop" ? "stop?t=10" : "start";
+      await engineCall(engine.post(`${dockerContainerPath(id)}/${suffix}`, undefined, true));
+    } else {
+      await checked(["container", action, ...(action === "stop" ? ["--time", "10"] : []), id]);
+    }
   }
 
   function context(request: DockerMachineRequest) {
@@ -173,6 +203,11 @@ export function createDockerMachineExecutor(options: {
   }
 
   async function inspect(kind: "container" | "volume", name: string): Promise<Row | null> {
+    if (engine) {
+      const path = kind === "container" ? `${dockerContainerPath(name)}/json` : `/volumes/${encodeURIComponent(name)}`;
+      const row = await engineCall(engine.inspect(path));
+      return row === null ? null : object(row);
+    }
     // Nonzero inspect does not prove absence: permission and daemon failures also return nonzero.
     const listed = await checked([
       kind,
@@ -225,8 +260,11 @@ export function createDockerMachineExecutor(options: {
     known?: { volume: Row; expiresAt: number } | { container: null },
   ) {
     const ctx = context(request);
-    const container = known && "container" in known ? null : await inspect("container", ctx.containerName);
-    const volume = known && "volume" in known ? known.volume : await inspect("volume", ctx.volumeName);
+    const getContainer = () => (known && "container" in known ? null : inspect("container", ctx.containerName));
+    const getVolume = () => (known && "volume" in known ? known.volume : inspect("volume", ctx.volumeName));
+    const [container, volume] = engine
+      ? await Promise.all([getContainer(), getVolume()])
+      : [await getContainer(), await getVolume()];
     let expiresAt: number | undefined = known && "volume" in known ? known.expiresAt : undefined;
     if (volume && !(known && "volume" in known)) {
       if (
@@ -281,9 +319,10 @@ export function createDockerMachineExecutor(options: {
 
   async function approveLocalImage(image: string, snapshot?: DockerSnapshotBinding) {
     if (!isLocalImage(image)) return;
-    const raw = await checked(["image", "inspect", image]);
+    const raw = engine ? undefined : await checked(["image", "inspect", image]);
+    const inspection = engine ? await engineCall(engine.json(imagePath(image))) : undefined;
     try {
-      const rows: unknown = JSON.parse(raw);
+      const rows: unknown = raw === undefined ? [inspection] : JSON.parse(raw);
       if (!Array.isArray(rows) || rows.length !== 1) fail("ownership_mismatch");
       const row = object(rows[0]);
       const labels = object(object(row.Config).Labels);
@@ -349,7 +388,9 @@ export function createDockerMachineExecutor(options: {
           Math.min(request.expiresAt ?? Number.POSITIVE_INFINITY, created + request.ttlSeconds * 1000),
         ),
       };
-      await checked(["volume", "create", "--driver", "local", ...labelArgs(labels), state.volumeName]);
+      if (engine)
+        await engineCall(engine.post("/volumes/create", { Name: state.volumeName, Driver: "local", Labels: labels }));
+      else await checked(["volume", "create", "--driver", "local", ...labelArgs(labels), state.volumeName]);
       state = await target({ container: null });
       if (!state.volume) fail("docker_failed");
     }
@@ -363,7 +404,9 @@ export function createDockerMachineExecutor(options: {
       // above, and a missing one has no registry to come from (#1523).
       if (
         !isLocalImage(request.image) &&
-        (await run(["image", "inspect", "--format", "{{.Id}}", request.image])).exitCode !== 0
+        (engine
+          ? (await engineCall(engine.inspect(imagePath(request.image)))) === null
+          : (await run(["image", "inspect", "--format", "{{.Id}}", request.image])).exitCode !== 0)
       ) {
         let pulled = false;
         try {
@@ -404,16 +447,50 @@ export function createDockerMachineExecutor(options: {
         "-c",
         "exec sleep infinity",
       ];
+      const create = async (mountShared: boolean) => {
+        if (!engine) return (await run(createArgs(mountShared))).exitCode === 0;
+        try {
+          await engine.post(`/containers/create?name=${encodeURIComponent(state.containerName)}`, {
+            Image: request.image,
+            Env: await options.proxyEnv?.(),
+            Labels: object(state.volume?.Labels),
+            User: "1000:1000",
+            Entrypoint: ["/bin/sh"],
+            Cmd: ["-c", "exec sleep infinity"],
+            HostConfig: {
+              ...resourceConfig(dockerHostResources(), options.limits?.(), true),
+              Init: true,
+              CapDrop: ["ALL"],
+              SecurityOpt: ["no-new-privileges"],
+              Mounts: [
+                {
+                  Type: "volume",
+                  Source: state.volumeName,
+                  Target: "/home/user",
+                  VolumeOptions: { NoCopy: !!predecessor },
+                },
+                ...(mountShared && shared
+                  ? [{ Type: "bind", Source: shared.dir, Target: SHARED_ARTIFACT_CACHE_PATH, ReadOnly: true }]
+                  : []),
+              ],
+            },
+          });
+          return true;
+        } catch (error) {
+          if (!(error instanceof DockerEngineError)) fail("docker_failed");
+          return false;
+        }
+      };
       const mountShared = await ensureShared();
-      let result = await run(createArgs(mountShared));
+      let created = await create(mountShared);
       state = await target(verifiedVolume);
-      if (!state.container && mountShared && result.exitCode !== 0) {
+      if (!state.container && mountShared && !created) {
         // An engine that cannot bind the host cache (confinement, remote engine) launches without it.
-        result = await run(createArgs(false));
+        created = await create(false);
         state = await target(verifiedVolume);
       }
-      if (!state.container) fail(result.exitCode === 0 ? "ownership_mismatch" : "docker_failed");
-      createdContainer = result.exitCode === 0;
+      if (!state.container) fail(created ? "ownership_mismatch" : "docker_failed");
+      createdContainer = created;
     }
     if (state.expiresAt === undefined || state.expiresAt <= now()) fail("expired");
     const machineId = state.container.Id;
@@ -422,17 +499,10 @@ export function createDockerMachineExecutor(options: {
     const status = object(state.container.State);
     if (status.Running !== true) {
       if (status.Status !== "created") fail("ownership_mismatch");
-      if (!createdContainer) {
-        await checked([
-          "container",
-          "update",
-          ...dockerResourceArgs(dockerHostResources(), options.limits?.()),
-          machineId,
-        ]);
-      }
+      if (!createdContainer) await changeContainer("update", machineId);
       await ensureShared();
       if (state.expiresAt <= now()) fail("expired");
-      await checked(["container", "start", machineId]);
+      await changeContainer("start", machineId);
     }
     return { machineId, containerName: state.containerName, volumeName: state.volumeName, expiresAt: state.expiresAt };
   }
@@ -472,7 +542,8 @@ export function createDockerMachineExecutor(options: {
         (status.Status !== "created" && status.Status !== "exited" && status.Status !== "dead")
       )
         fail("docker_failed");
-      await checked(["container", "rm", id]);
+      if (engine) await engineCall(engine.remove(dockerContainerPath(id)));
+      else await checked(["container", "rm", id]);
     }
   }
 
@@ -544,15 +615,10 @@ export function createDockerMachineExecutor(options: {
     // Only the retained, ownership-verified allocation may resume; never recreate it.
     if (status.Running !== true) {
       if (status.Status !== "exited") fail("ownership_mismatch");
-      await checked([
-        "container",
-        "update",
-        ...dockerResourceArgs(dockerHostResources(), options.limits?.()),
-        state.containerName,
-      ]);
+      await changeContainer("update", mutationTarget(state));
       // A retained container with the cache bind cannot start if its source vanished.
       await ensureShared();
-      await checked(["container", "start", state.containerName]);
+      await changeContainer("start", mutationTarget(state));
     }
   }
 
@@ -570,10 +636,12 @@ export function createDockerMachineExecutor(options: {
     if (!state.container || object(state.container.State).Running !== true) fail("not_found");
     if (state.expiresAt === undefined || state.expiresAt <= now()) fail("expired");
     // Trusted fixed host command/arguments only, never forwarded remote exec flags or secrets.
-    await checked(
-      ["container", "exec", "--interactive", "--user", "1000:1000", state.containerName, ...input.command],
-      input.stdin,
-    );
+    if (engine) await engineCall(engine.exec(mutationTarget(state), input.command, input.stdin));
+    else
+      await checked(
+        ["container", "exec", "--interactive", "--user", "1000:1000", state.containerName, ...input.command],
+        input.stdin,
+      );
   }
 
   async function runtimeTarget(request: DockerMachineRequest) {
@@ -588,7 +656,8 @@ export function createDockerMachineExecutor(options: {
     // Only caller-verified public executable bytes belong here, never credentials.
     const archive = runtimeArchive(executable);
     if (state.expiresAt <= now()) fail("expired");
-    await checked(["cp", "--archive", "-", `${state.containerName}:/home`], archive);
+    if (engine) await engineCall(engine.archive(mutationTarget(state), archive));
+    else await checked(["cp", "--archive", "-", `${state.containerName}:/home`], Buffer.concat([...archive]));
   }
 
   async function installRuntime(request: DockerMachineRequest, executable: Uint8Array): Promise<void> {
@@ -603,20 +672,23 @@ export function createDockerMachineExecutor(options: {
     if (!shared || !(state.container.Mounts as unknown[]).some((mount) => object(mount).Type === "bind")) return false;
     await publish(shared.dir);
     if (state.expiresAt <= now()) fail("expired");
-    const initialized = await checked([
-      "container",
-      "exec",
-      "--user",
-      "1000:1000",
-      "--workdir",
-      "/",
-      state.containerName,
+    const command = [
       "/bin/sh",
       "-c",
       "if [ -O /home/user ] && [ -G /home/user ] && [ -w /home/user ] && [ -x /home/user ]; then printf yes; fi",
-    ]);
+    ];
+    const initialized = engine
+      ? await engineCall(engine.exec(mutationTarget(state), command, undefined, "/"))
+      : await checked(["container", "exec", "--user", "1000:1000", "--workdir", "/", state.containerName, ...command]);
     if (initialized !== "yes") await copyRuntimeArchive(state);
     return true;
+  }
+
+  function mutationTarget(state: { container: Row | null; containerName: string }) {
+    if (!engine) return state.containerName;
+    const id = state.container?.Id;
+    if (typeof id !== "string" || !dockerContainerId.test(id)) fail("ownership_mismatch");
+    return id;
   }
 
   async function absentStop(machineId: string | undefined) {
@@ -633,7 +705,7 @@ export function createDockerMachineExecutor(options: {
     if (expectedMachineId !== undefined && machineId !== expectedMachineId) fail("ownership_mismatch");
     const before = object(state.container.State);
     if (before.Running === false && before.Status === "exited") return { machineId };
-    await checked(["container", "stop", "--time", "10", machineId]);
+    await changeContainer("stop", machineId);
     const stopped = await owned(request);
     if (!stopped.container) return absentStop(machineId);
     const status = object(stopped.container.State);
@@ -643,6 +715,8 @@ export function createDockerMachineExecutor(options: {
   }
 
   async function containerIdExists(machineId: string) {
+    if (!dockerContainerId.test(machineId)) fail("ownership_mismatch");
+    if (engine) return (await inspect("container", machineId)) !== null;
     const ids = (await checked(["container", "ls", "--all", "--no-trunc", "--format", "{{.ID}}"]))
       .trim()
       .split("\n")
@@ -662,7 +736,7 @@ export function createDockerMachineExecutor(options: {
     let state = await owned(request);
     if (state.container) {
       if (physicalOnly && state.container.Id !== target.machineId) fail("ownership_mismatch");
-      await checked(["container", "rm", "--force", physicalOnly ? target.machineId : state.containerName]);
+      await changeContainer("remove", physicalOnly ? target.machineId : mutationTarget(state));
       state = await owned(request);
       if (state.container) fail("docker_failed");
     }
@@ -679,7 +753,8 @@ export function createDockerMachineExecutor(options: {
           fail("ownership_mismatch");
         await removeInactiveCopyHelper(state.volumeName, sourceId);
       }
-      await checked(["volume", "rm", state.volumeName]);
+      if (engine) await engineCall(engine.remove(`/volumes/${encodeURIComponent(state.volumeName)}`));
+      else await checked(["volume", "rm", state.volumeName]);
     }
   }
 
@@ -688,7 +763,7 @@ export function createDockerMachineExecutor(options: {
     if (state.expiresAt === undefined || state.expiresAt > now()) return false;
     // A successful inventory proving no container also proves physical execution ended.
     if (!state.container) return true;
-    await checked(["container", "stop", "--time", "10", state.containerName]);
+    await changeContainer("stop", mutationTarget(state));
     return true;
   }
 
@@ -807,6 +882,12 @@ export function createDockerMachineExecutor(options: {
       const finished = state.container ? Date.parse(String(object(state.container.State).FinishedAt)) : NaN;
       return Number.isFinite(finished) && finished > 0 ? finished : null;
     },
+    async isRetainedStop(request: DockerMachineRequest) {
+      const { container } = await owned(request);
+      if (!container || typeof container.Id !== "string" || !dockerContainerId.test(container.Id)) return false;
+      const state = object(container.State);
+      return state.Status === "exited" && state.Running === false;
+    },
     async isStopped(request: DockerMachineRequest): Promise<boolean> {
       const state = await owned(request);
       return !!state.volume && (!state.container || object(state.container.State).Running === false);
@@ -819,16 +900,34 @@ export function createDockerMachineExecutor(options: {
   };
 }
 
+const imagePath = (image: string) => `/images/${encodeURIComponent(image)}/json`;
+
+function resourceConfig(
+  machine: ReturnType<typeof dockerHostResources>,
+  overrides?: DockerSandboxLimits,
+  create = false,
+) {
+  const { cpus, memoryBytes, pids } = dockerResourceLimits(machine, overrides);
+  const config = { NanoCpus: Math.round(cpus * 1e9), Memory: memoryBytes, MemorySwap: memoryBytes, PidsLimit: pids };
+  if (!create) return config;
+  const quarter = Math.floor(memoryBytes / 4);
+  const mib = 1024 ** 2;
+  return {
+    ...config,
+    ShmSize: Math.min(512 * mib, Math.max(64 * mib, quarter), Math.floor(memoryBytes / 2)),
+    Tmpfs: { "/tmp": `rw,nosuid,nodev,size=${Math.min(512 * mib, quarter)},mode=1777` },
+  };
+}
+
 function labelArgs(labels: Row): string[] {
   return Object.entries(labels).flatMap(([key, value]) => ["--label", `${key}=${String(value)}`]);
 }
 
-function runtimeArchive(executable?: Uint8Array): Uint8Array {
+function* runtimeArchive(executable?: Uint8Array): Iterable<Uint8Array> {
   const block = 512;
-  const archive = new Uint8Array((executable ? 4 + Math.ceil(executable.byteLength / block) : 3) * block);
   const encoder = new TextEncoder();
-  function header(offset: number, name: string, size: number, type: "0" | "5") {
-    const bytes = archive.subarray(offset, offset + block);
+  function header(name: string, size: number, type: "0" | "5") {
+    const bytes = new Uint8Array(block);
     const text = (start: number, value: string) => bytes.set(encoder.encode(value), start);
     const octal = (start: number, width: number, value: number) =>
       text(start, `${value.toString(8).padStart(width - 1, "0")}\0`);
@@ -844,11 +943,14 @@ function runtimeArchive(executable?: Uint8Array): Uint8Array {
     text(263, "00");
     const checksum = bytes.reduce((sum, byte) => sum + byte, 0);
     text(148, `${checksum.toString(8).padStart(6, "0")}\0 `);
+    return bytes;
   }
-  header(0, "user/", 0, "5");
+  yield header("user/", 0, "5");
   if (executable) {
-    header(block, "user/armada-runtime", executable.byteLength, "0");
-    archive.set(executable, 2 * block);
+    yield header("user/armada-runtime", executable.byteLength, "0");
+    for (let offset = 0; offset < executable.byteLength; offset += 64 * 1024)
+      yield executable.subarray(offset, offset + 64 * 1024);
   }
-  return archive;
+  const padding = executable ? (block - (executable.byteLength % block)) % block : 0;
+  yield new Uint8Array(2 * block + padding);
 }
