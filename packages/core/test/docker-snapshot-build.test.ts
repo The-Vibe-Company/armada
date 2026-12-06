@@ -5,7 +5,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { DockerHostJob } from "../src/docker-host-job.ts";
 import { createDockerMachineExecutor } from "../src/docker-machine.ts";
-import { encodeDockerSnapshotTokens, parseDockerSnapshotTokens } from "../src/docker-snapshot-build.ts";
+import {
+  encodeDockerSnapshotTokens,
+  parseDockerSnapshotTokens,
+  snapshotBuildProgressParser,
+} from "../src/docker-snapshot-build.ts";
 import { goldenScanScript } from "../src/golden-scan.ts";
 import { shellQuote } from "../src/shell-quote.ts";
 import {
@@ -13,6 +17,19 @@ import {
   snapshotBaselineCachedInstall,
   snapshotBaselineVerify,
 } from "../src/snapshot-baseline.ts";
+
+test("BuildKit progress accepts only complete, build-scoped phase markers", () => {
+  const id = "33333333-3333-4333-8333-333333333333";
+  const phases: string[] = [];
+  const parse = snapshotBuildProgressParser(id, (phase) => phases.push(phase));
+  parse(`#9 0.001 ARMADA_SNAPSHOT_PHASE ${id} checking_`);
+  parse(`out\n#9 1.1 ARMADA_SNAPSHOT_PHASE ${id} running_init private-output\n`);
+  parse(`#9 2.0 ARMADA_SNAPSHOT_PHASE ${id} private_output\n`);
+  parse("#9 3.0 ARMADA_SNAPSHOT_PHASE 11111111-1111-1111-1111-111111111111 running_init\n");
+  parse("x".repeat(512));
+  parse(`#9 4.0 ARMADA_SNAPSHOT_PHASE ${id} running_init\n#9 5.0 ARMADA_SNAPSHOT_PHASE ${id} scanning_secrets\r\n`);
+  expect(phases).toEqual(["checking_out", "scanning_secrets"]);
+});
 
 function builderCommands(installationId: string) {
   const endpoint = "unix:///var/run/docker.sock";
@@ -89,7 +106,10 @@ test("snapshot builds mount credentials privately, publish automatic ownership l
   const builder = builderCommands(installationId);
   let builds = 0,
     directory = "";
+  const progress: unknown[] = [];
+  let monotonicNow = 0;
   const executor = createDockerMachineExecutor({
+    monotonicNow: () => monotonicNow,
     installationId,
     hostId,
     now: () => 1000,
@@ -110,7 +130,11 @@ test("snapshot builds mount credentials privately, publish automatic ownership l
           directory = argv.at(-1)!;
           expect(stdin).toBeUndefined();
           expect(argv.join(" ")).not.toContain(token);
-          expect(timeout).toEqual({ timeoutMs: 60000, githubBuildToken: token });
+          expect(timeout).toMatchObject({ timeoutMs: 60000, githubBuildToken: token });
+          for (const phase of ["checking_out", "running_init", "scanning_secrets", "finalizing", "checking_out"]) {
+            monotonicNow += 1000;
+            timeout?.onBuildStderr?.(`#9 1.0 ARMADA_SNAPSHOT_PHASE ${id} ${phase}\n`);
+          }
           expect(argv).toContain("--load");
           expect(argv[argv.indexOf("--builder") + 1]).toBe(builder.name);
           expect(argv).toContain("id=github,type=env,env=ARMADA_SNAPSHOT_GITHUB_TOKEN");
@@ -206,9 +230,18 @@ test("snapshot builds mount credentials privately, publish automatic ownership l
       },
     },
   });
-  const built = await executor.buildSnapshot(job).catch((error: unknown) => {
-    throw proofFailure ?? error;
-  });
+  const built = await executor
+    .buildSnapshot(job, false, (sample) => progress.push(sample))
+    .catch((error: unknown) => {
+      throw proofFailure ?? error;
+    });
+  expect(progress).toEqual([
+    { phase: "pulling_base", elapsedMs: 0 },
+    { phase: "checking_out", elapsedMs: 1000 },
+    { phase: "running_init", elapsedMs: 2000 },
+    { phase: "scanning_secrets", elapsedMs: 3000 },
+    { phase: "finalizing", elapsedMs: 4000 },
+  ]);
   expect(built).toEqual({ imageId: `sha256:${"b".repeat(64)}`, baselineVersion: SNAPSHOT_BASELINE_VERSION });
   await expect(lstat(directory)).rejects.toMatchObject({ code: "ENOENT" });
   expect(await executor.buildSnapshot(job, true)).toEqual(built);

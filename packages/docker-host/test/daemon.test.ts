@@ -1634,6 +1634,8 @@ for (const [caller, options] of [
     };
     const started = Promise.withResolvers<void>(),
       finish = Promise.withResolvers<{ imageId: string; baselineVersion: number }>();
+    const progressDelivery = Promise.withResolvers<void>();
+    const reports: unknown[] = [];
     let building = false,
       physicalExpiryDuringBuild = false,
       stops = 0,
@@ -1644,6 +1646,10 @@ for (const [caller, options] of [
       },
       poll: async (_state, options) => ({ job: options?.skipSnapshots ? stop : build }),
       result: async () => {},
+      snapshotProgress: async (_state, requestId, generation, progress) => {
+        reports.push({ requestId, generation, progress });
+        return progressDelivery.promise;
+      },
     };
     const executor: Executor = {
       create: async () => {},
@@ -1655,11 +1661,13 @@ for (const [caller, options] of [
         physicalExpiryDuringBuild ||= building;
         return building;
       },
-      buildSnapshot: async () => {
+      buildSnapshot: async (_job, _recoverOnly, report) => {
         builds++;
         building = true;
         started.resolve();
-        return finish.promise;
+        const built = await finish.promise;
+        report?.({ phase: "finalizing", elapsedMs: 12 });
+        return built;
       },
     };
     const interval = globalThis.setInterval,
@@ -1678,7 +1686,15 @@ for (const [caller, options] of [
       expect(physicalExpiryDuringBuild).toBe(true);
       expect(stops).toBe(1);
       finish.resolve({ imageId: `sha256:${"b".repeat(64)}`, baselineVersion: 1 });
-      await running;
+      const nextTurn = new Promise((resolve) => setImmediate(() => resolve("progress still pending")));
+      expect(await Promise.race([running, nextTurn])).toBe("worked");
+      expect(reports).toEqual([
+        {
+          requestId: snapshotId,
+          generation: build.request.generation,
+          progress: { phase: "finalizing", elapsedMs: 12 },
+        },
+      ]);
       expect(state.receipts.find((r) => r.requestId === snapshotId)).toMatchObject({
         operation: "buildSnapshot",
         outcome: "completed",
@@ -1691,6 +1707,7 @@ for (const [caller, options] of [
       await tick(store, api, executor);
       expect(builds).toBe(1);
     } finally {
+      progressDelivery.resolve();
       finish.resolve({ imageId: `sha256:${"b".repeat(64)}`, baselineVersion: 1 });
       await running?.catch(() => {});
       globalThis.setInterval = interval;

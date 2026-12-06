@@ -14,10 +14,20 @@ import {
   useRef,
   useState,
 } from "react";
-import { buildDockerSnapshot, rebuildDockerSnapshot } from "@/app/actions/docker-snapshots";
+import { buildDockerSnapshot, rebuildDockerSnapshot, removeDockerSnapshot } from "@/app/actions/docker-snapshots";
 import { GitHubRepoPickerButton } from "@/components/github-repo-picker";
 import { LaunchDialog } from "@/components/launch-dialog";
 import { LaunchChoice } from "@/components/launch-surface";
+import {
+  AlertDialog,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+  AlertDialogTrigger,
+} from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -38,6 +48,50 @@ import { type DockerHost, hostBuildBlocker } from "@/lib/docker-hosts";
 import { applyRepoSelectionToRows } from "@/lib/github-repos";
 import { goldenRequest, MAX_GOLDEN_REPOS, type RepoRow } from "@/lib/golden-form";
 import { embeddedSnapshotParams } from "@/lib/launch-repositories";
+
+const phaseLabels: Record<NonNullable<DockerSnapshotRecord["progress"]>["phase"], string> = {
+  pulling_base: "Pulling base image",
+  checking_out: "Checking out repositories",
+  running_init: "Running setup commands",
+  scanning_secrets: "Scanning for secrets",
+  finalizing: "Finalizing image",
+};
+
+export function RemoveDockerSnapshot({ orgId, snapshotId, name }: { orgId: string; snapshotId: string; name: string }) {
+  const [result, action, pending] = useMutationState(removeDockerSnapshot);
+  return (
+    <AlertDialog>
+      <AlertDialogTrigger asChild>
+        <Button variant="destructive-outline" size="sm">
+          Remove snapshot
+        </Button>
+      </AlertDialogTrigger>
+      <AlertDialogContent>
+        <AlertDialogHeader>
+          <AlertDialogTitle>Remove {name}?</AlertDialogTitle>
+          <AlertDialogDescription>
+            This removes the snapshot from the list and lets the Docker host delete its local image when unused.
+          </AlertDialogDescription>
+        </AlertDialogHeader>
+        {result && !result.ok && (
+          <p role="alert" className="text-sm text-destructive">
+            {result.error}
+          </p>
+        )}
+        <AlertDialogFooter>
+          <AlertDialogCancel disabled={pending}>Cancel</AlertDialogCancel>
+          <form action={action}>
+            <input type="hidden" name="org" value={orgId} />
+            <input type="hidden" name="snapshotId" value={snapshotId} />
+            <Button type="submit" variant="destructive" disabled={pending} className="w-full">
+              {pending ? "Removing…" : "Remove snapshot"}
+            </Button>
+          </form>
+        </AlertDialogFooter>
+      </AlertDialogContent>
+    </AlertDialog>
+  );
+}
 
 type SnapshotPlacement = {
   value: string;
@@ -607,7 +661,12 @@ function DockerSnapshotForm({
 }
 
 /** A bounded metadata refresh; never resubmits a build. */
-export function SnapshotBuildRefresh({ building }: { building: boolean }) {
+export function SnapshotBuildRefresh({
+  snapshots,
+}: {
+  snapshots: Pick<DockerSnapshotRecord, "id" | "name" | "progress">[];
+}) {
+  const building = snapshots.length > 0;
   const router = useRouter();
   useEffect(() => {
     if (!building) return;
@@ -617,9 +676,21 @@ export function SnapshotBuildRefresh({ building }: { building: boolean }) {
     return () => clearInterval(timer);
   }, [building, router]);
   return building ? (
-    <p role="status" className="text-sm text-muted-foreground">
-      Building on the Docker host. It continues if you close this window.
-    </p>
+    <ul className="space-y-1 text-sm text-muted-foreground wrap-anywhere">
+      {snapshots.map(({ id, name, progress }) => (
+        <li key={id}>
+          <span role="status">
+            {name} · {progress ? phaseLabels[progress.phase] : "Building on the Docker host"}
+          </span>
+          {progress && (
+            <span>
+              {" "}
+              · {Math.floor(progress.elapsedMs / 60000)}m {Math.floor(progress.elapsedMs / 1000) % 60}s elapsed
+            </span>
+          )}
+        </li>
+      ))}
+    </ul>
   ) : null;
 }
 

@@ -1,5 +1,9 @@
 import { createHash } from "node:crypto";
-import type { DOCKER_HOST_TELEMETRY_FAILURE_REASONS, DockerJobFailureReason } from "../../core/src/docker-api.ts";
+import type {
+  DOCKER_HOST_TELEMETRY_FAILURE_REASONS,
+  DockerJobFailureReason,
+  DockerSnapshotBuildProgress,
+} from "../../core/src/docker-api.ts";
 import { DOCKER_DISK_FLOOR_BYTES, DockerDiskFloorError } from "../../core/src/docker-disk-policy.ts";
 import {
   type BootstrapDescriptor,
@@ -25,6 +29,7 @@ import {
   DockerSnapshotBaselineError,
   type DockerSnapshotBuildReceipt,
   DockerSnapshotMissingRefError,
+  type ReportSnapshotBuildProgress,
 } from "../../core/src/docker-snapshot-build.ts";
 
 import type { SnapshotBaselineTool } from "../../core/src/snapshot-baseline.ts";
@@ -127,6 +132,12 @@ export interface Api {
     },
   ): Promise<DockerHostPollResponse & { retainedStopProof?: true | undefined }>;
   result(state: State, receipt: Receipt, expired?: true, retained?: true): Promise<void | "legacy-bootstrap-failure">;
+  snapshotProgress?(
+    state: State,
+    requestId: string,
+    generation: string,
+    progress: DockerSnapshotBuildProgress,
+  ): Promise<void>;
   retainedOutputs?(state: State, requestId: string, read: () => Promise<Uint8Array<ArrayBuffer> | null>): Promise<void>;
   claim?(state: State, requestId: string, accepted: boolean): Promise<void>;
   cleaned?(state: State, requestId: string, reason?: "retention_elapsed" | "disk_pressure"): Promise<void>;
@@ -138,6 +149,7 @@ export interface Executor {
   buildSnapshot?(
     job: Extract<Job, { operation: "buildSnapshot" }>,
     recoverOnly?: boolean,
+    report?: ReportSnapshotBuildProgress,
   ): Promise<DockerSnapshotBuildReceipt>;
   inspectState?(request: DockerMachineRequest): Promise<DockerMachineState | null>;
   isDockerAvailable?(): Promise<boolean>;
@@ -1195,8 +1207,15 @@ async function admitLocked(
               await sweeping;
               sweeping = undefined;
             }, 10000);
+        const report =
+          api.snapshotProgress &&
+          ((progress: DockerSnapshotBuildProgress) => {
+            void Promise.resolve()
+              .then(() => api.snapshotProgress!(state, job.requestId, request.generation, progress))
+              .catch(() => {});
+          });
         try {
-          const built = await executor.buildSnapshot(job, !admitted);
+          const built = await executor.buildSnapshot(job, !admitted, report);
           receipt.imageId = built.imageId;
           if (built.baselineVersion !== null) receipt.baselineVersion = built.baselineVersion;
         } finally {

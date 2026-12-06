@@ -318,6 +318,7 @@ test("a draining snapshot refusal is a typed conflict the dashboard can show, no
   const route = createDockerHostRoutes(f.store, f.authenticate, {
     publicUrl: "https://public.example",
     snapshots: {
+      reportProgress: async () => false,
       command: async () => {
         throw new DockerHostDraining();
       },
@@ -334,7 +335,10 @@ test("snapshot routes record no provider call themselves; the service records ho
   const f = await fixture();
   const route = createDockerHostRoutes(f.store, f.authenticate, {
     publicUrl: "https://public.example",
-    snapshots: { command: async () => ({ snapshots: [], currentVersion: "test" }) },
+    snapshots: {
+      command: async () => ({ snapshots: [], currentVersion: "test" }),
+      reportProgress: async () => false,
+    },
   });
   for (const operation of ["list", "get", "create", "rebuild"]) {
     const records: Record<string, unknown>[] = [];
@@ -1252,10 +1256,11 @@ test("retained-output uploads allow four hosts and serialize each installation",
   }
   expect((await upload(4))?.status).toBe(204);
 });
-test("Postgres notifications wake remote host, jobs and existing event subscribers", async () => {
+test("Postgres notifications reach remote host, jobs, event and snapshot progress subscribers", async () => {
   const wakes = createWakeBus();
   const hostId = randomUUID();
   let notify!: (payload: string) => void;
+  const progress: string[] = [];
   const listener = startEventNotifyListener(
     {
       async listen(channel, receive) {
@@ -1265,12 +1270,16 @@ test("Postgres notifications wake remote host, jobs and existing event subscribe
       },
     },
     wakes,
+    undefined,
+    { onSnapshotProgress: (payload) => progress.push(payload) },
   );
   await listener.ready;
   const keys = [`host:${hostId}`, "jobs", `events:${hostId}`];
   const observed: string[] = [];
   for (const key of keys) wakes.subscribe(key, () => observed.push(key));
   for (const payload of [keys[0]!, keys[1]!, hostId, "host:invalid"]) notify(payload);
+  notify("snapshot-progress:fixture");
   await listener.close();
   expect(observed).toEqual(keys);
+  expect(progress).toEqual(["fixture"]);
 });

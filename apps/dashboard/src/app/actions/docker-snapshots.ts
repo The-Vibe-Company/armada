@@ -6,9 +6,10 @@ import {
   parseSnapshotConfig,
   validateSkillPins,
 } from "@armada/core";
+import { deleteDockerSnapshot } from "@armada/core/contract";
 import { revalidatePath } from "next/cache";
 import { redirect } from "next/navigation";
-import { type ActionResult, fail, formString, isUuid } from "@/lib/action";
+import { type ActionResult, done, fail, formString, isUuid } from "@/lib/action";
 import { CONNECTION_CHOICE_FIELD, launchSelection } from "@/lib/connections";
 import { ControlError, controlPost } from "@/lib/control";
 import { listSelectedConnections } from "@/lib/data/connections";
@@ -211,4 +212,30 @@ export async function rebuildDockerSnapshot(
         : "Rebuild outcome unknown. Retry this same rebuild; do not start another request.",
     );
   }
+}
+
+export async function removeDockerSnapshot(_previous: ActionResult | null, data: FormData) {
+  const selected = await selectedOrganization();
+  const org = formString(data, "org");
+  if (!selected || org !== selected.org.id) return fail("Switch to that organization first.");
+  const request = deleteDockerSnapshot.input.body.safeParse({ org, id: formString(data, "snapshotId") });
+  if (!request.success) return fail("Choose a valid snapshot to remove.");
+  const viewer = await requireViewer();
+  const serverUrl = mcpUrl();
+  if (!viewer.token || !serverUrl) return fail("The Armada server is not configured.");
+  try {
+    const result = await controlPost(
+      { serverUrl, token: viewer.token },
+      deleteDockerSnapshot.route.path,
+      request.data,
+      "removing Docker snapshots",
+    );
+    if (result.deleted === true) {
+      revalidatePath("/snapshots");
+      return done("Snapshot removed.");
+    }
+  } catch (error) {
+    if (error instanceof ControlError && error.status !== undefined && error.status < 500) return fail(error.message);
+  }
+  return fail("Removal could not be confirmed. Retry removing this snapshot.");
 }

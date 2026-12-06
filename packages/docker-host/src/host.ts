@@ -315,7 +315,7 @@ export function httpApi(
       throw new HostRequestDenied(response.status);
     }
     onResponse?.(response);
-    if (endpoint === "results" || endpoint === "container-inventory") {
+    if (endpoint === "results" || endpoint === "container-inventory" || endpoint === "snapshot-progress") {
       await response.body?.cancel();
       return undefined;
     }
@@ -499,6 +499,20 @@ export function httpApi(
         waitSeconds === undefined ? undefined : waitSeconds * 1000 + 8_000,
       );
     },
+    async snapshotProgress(state, requestId, generation, progress) {
+      await post(
+        state.server,
+        "snapshot-progress",
+        state.hostToken,
+        {
+          installationId: state.installationId,
+          requestId,
+          generation,
+          progress,
+        },
+        2000,
+      );
+    },
     async claim(state, requestId, accepted) {
       await postResult(state, {
         installationId: state.installationId,
@@ -653,7 +667,9 @@ export const dockerCli: DockerMachineCli = {
       let buildStderr = "";
       child.stderr.on("data", (data: Buffer) => {
         if (!captureBuildDiagnostic) return;
-        buildStderr = (buildStderr + data.toString("utf8")).slice(-32768);
+        const chunk = data.toString("utf8");
+        options?.onBuildStderr?.(chunk);
+        buildStderr = (buildStderr + chunk).slice(-32768);
       });
       let output = "";
       let bytes = 0;

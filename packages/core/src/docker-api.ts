@@ -284,6 +284,19 @@ export interface DockerSandboxStatus {
 
 export const DOCKER_SNAPSHOT_PROVIDER = "docker";
 export const DOCKER_SNAPSHOT_STATUSES = ["building", "ready", "failed"] as const;
+export const DOCKER_SNAPSHOT_BUILD_PHASES = [
+  "pulling_base",
+  "checking_out",
+  "running_init",
+  "scanning_secrets",
+  "finalizing",
+] as const;
+export const MAX_DOCKER_SNAPSHOT_BUILD_MS = 3_600_000;
+export type DockerSnapshotBuildProgress = {
+  phase: (typeof DOCKER_SNAPSHOT_BUILD_PHASES)[number];
+  elapsedMs: number;
+};
+
 export interface DockerSnapshotRecord {
   /** Frozen server release version; null only for snapshots created before version recording. */
   builtOnVersion: string | null;
@@ -304,6 +317,7 @@ export interface DockerSnapshotRecord {
   definitionHash: string;
   status: (typeof DOCKER_SNAPSHOT_STATUSES)[number];
   image: string | null;
+  progress?: DockerSnapshotBuildProgress;
   /** Safe build diagnostic; absent on older servers. Never contains command output. */
   failureReason?: string | null;
   config: import("./golden-config.ts").GoldenConfig;

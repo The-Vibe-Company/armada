@@ -29,6 +29,7 @@ import {
 } from "../../core/src/docker-host-wire.ts";
 import { type DockerHostResources, validDockerAvailability } from "../../core/src/docker-resource-policy.ts";
 import { dockerResourceLimits } from "../../core/src/docker-resources.ts";
+import { parseDockerSnapshotBuildProgress } from "../../core/src/docker-snapshot.ts";
 import { VERSION } from "../../core/src/version.ts";
 import type { CallerResult } from "./caller.ts";
 import { fail, VAULT_STATUS } from "./control-response.ts";
@@ -46,6 +47,7 @@ import { createProviderReaper } from "./provider-reaper.ts";
 import { withRequestBodyCeiling } from "./request-body-ceiling.ts";
 import { runtimeWakes, waitForTimeout } from "./wake-bus.ts";
 
+const snapshotProgressPath = "/api/docker-host/snapshot-progress";
 const snapshotImagesPath = "/api/docker-host/collect-snapshot-images";
 const deleteSnapshotPath = deleteDockerSnapshot.route.path;
 const inventoryPath = "/api/docker-host/container-inventory";
@@ -54,6 +56,7 @@ const inventoryMaxBytes = 5 * 1024 * 1024;
 const machinePaths = [
   inventoryPath,
   snapshotImagesPath,
+  snapshotProgressPath,
   "/api/docker-host/register",
   "/api/docker-host/poll",
   "/api/docker-host/results",
@@ -314,6 +317,20 @@ export function createDockerHostRoutes(
       }
       const inventoryDeploymentId = (hostId: string, installationId: string) =>
         dockerInventoryDeploymentId(options.publicUrl ?? request.url, hostId, installationId);
+      if (path === snapshotProgressPath) {
+        const body: unknown = JSON.parse(await readBoundedText(request, 1024));
+        if (!object(body) || !options.snapshots) throw new InvalidInput();
+        fields(body, ["installationId", "requestId", "generation", "progress"]);
+        const installationId = string(body.installationId);
+        const requestId = string(body.requestId);
+        const generation = string(body.generation);
+        const progress = parseDockerSnapshotBuildProgress(body.progress);
+        if (!uuid.test(installationId) || !uuid.test(requestId) || !uuid.test(generation) || !progress)
+          throw new InvalidInput();
+        if (!(await options.snapshots.reportProgress(token, installationId, requestId, generation, progress)))
+          throw new DockerHostDenied();
+        return new Response(null, { status: 204, headers });
+      }
       if (path === snapshotImagesPath) {
         const body: unknown = JSON.parse(await readBoundedText(request, 16384));
         if (!object(body)) throw new InvalidInput();

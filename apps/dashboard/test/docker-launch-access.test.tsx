@@ -116,3 +116,24 @@ test("empty Docker machine launch exposes the same authorized tools", async () =
   expect(markup).toContain("Example tool connected");
   expect(markup).toContain('name="connections"');
 });
+
+test("dashboard shows closed snapshot progress and a fallback for hosts without progress", async () => {
+  const { renderToStaticMarkup } = await import("react-dom/server");
+  const { AppRouterContext } = await import("next/dist/shared/lib/app-router-context.shared-runtime");
+  const { SnapshotBuildRefresh } = await import("../src/components/docker-snapshot-forms");
+  const markup = renderToStaticMarkup(
+    createElement(
+      AppRouterContext.Provider,
+      { value: {} as NonNullable<React.ContextType<typeof AppRouterContext>> },
+      createElement(SnapshotBuildRefresh, {
+        snapshots: [
+          { id: "a", name: "Current host", progress: { phase: "scanning_secrets", elapsedMs: 65250 } },
+          { id: "b", name: "Earlier host" },
+        ],
+      }),
+    ),
+  );
+  expect(markup).toContain("Current host · Scanning for secrets");
+  expect(markup).toContain("1m 5s elapsed");
+  expect(markup).toContain("Earlier host · Building on the Docker host");
+});

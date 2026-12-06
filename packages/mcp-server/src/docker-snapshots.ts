@@ -8,6 +8,11 @@ import {
 } from "@armada/core";
 import { deleteDockerSnapshot } from "@armada/core/contract";
 import {
+  DOCKER_SNAPSHOT_BUILD_PHASES,
+  type DockerSnapshotBuildProgress,
+  MAX_DOCKER_SNAPSHOT_BUILD_MS,
+} from "@armada/core/docker";
+import {
   encodeDockerSnapshotTokens,
   GitHubAuthError,
   type GitHubInstallationApp,
@@ -18,6 +23,8 @@ import {
   type Sql,
   VaultError,
 } from "@armada/core/server";
+import { parseDockerSnapshotBuildProgress } from "../../core/src/docker-snapshot.ts";
+import { isRecord } from "../../core/src/record.ts";
 import type { Caller } from "./caller.ts";
 import { admitDockerDisk, DockerHostDraining } from "./docker-capacity.ts";
 import { hostDrainingSql } from "./docker-host-drain.ts";
@@ -26,14 +33,104 @@ import { DockerHostUpgradeRequired, supportsDockerHostProtocol } from "./docker-
 import { SNAPSHOT_COLUMNS, type SnapshotRow, snapshotRecord } from "./docker-snapshot-data.ts";
 import { observeProviderCall } from "./request-observability.ts";
 import { scopedRuntimeSql as scopedSql } from "./runtime-enrolment.ts";
+import { EVENT_NOTIFY_CHANNEL, SNAPSHOT_PROGRESS_NOTIFY_PREFIX } from "./wake-bus.ts";
 
 const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/;
 const invalid = () => new VaultError("invalid", "Invalid snapshot request.");
+const progressById = new Map<
+  string,
+  {
+    generation: string;
+    expiresAt: number;
+    receivedAt: number;
+    progress: DockerSnapshotBuildProgress;
+  }
+>();
+
+export function receiveDockerSnapshotProgress(payload: string) {
+  let value: unknown;
+  try {
+    value = JSON.parse(payload);
+  } catch {
+    return;
+  }
+  if (!isRecord(value)) return;
+  const { id, generation, expiresAt } = value;
+  const progress = parseDockerSnapshotBuildProgress(value.progress);
+  const now = Date.now();
+  if (
+    typeof id !== "string" ||
+    !uuid.test(id) ||
+    typeof generation !== "string" ||
+    !uuid.test(generation) ||
+    typeof expiresAt !== "number" ||
+    !Number.isSafeInteger(expiresAt) ||
+    expiresAt <= now ||
+    !progress
+  )
+    return;
+  const previous = progressById.get(id);
+  if (
+    previous?.generation === generation &&
+    DOCKER_SNAPSHOT_BUILD_PHASES.indexOf(previous.progress.phase) >=
+      DOCKER_SNAPSHOT_BUILD_PHASES.indexOf(progress.phase)
+  )
+    return;
+  for (const [id, report] of progressById) if (report.expiresAt <= now) progressById.delete(id);
+  if (!previous && progressById.size >= 4096) progressById.delete(progressById.keys().next().value!);
+  progressById.set(id, { generation, expiresAt, progress, receivedAt: performance.now() });
+}
+
 export function createDockerSnapshots(
   sql: Sql,
   key: string,
   options: { enabled: boolean; github: GitHubResolveDeps; installationApp: GitHubInstallationApp | null },
 ) {
+  async function reportProgress(
+    token: string,
+    installationId: string,
+    id: string,
+    generation: string,
+    progress: DockerSnapshotBuildProgress,
+  ) {
+    const row = (
+      await sql.query<Pick<SnapshotRow, "build_expires_at">>(
+        `select s.build_expires_at from public.docker_snapshots s
+       join public.docker_hosts h on h.id=s.host_id and h.org_id=s.org_id
+       join public.docker_host_jobs j on j.snapshot_id=s.id and j.host_id=h.id and j.request_id=$1
+       join public.members m on m.org_id=h.org_id and m.user_id=h.owner_id
+       where s.id=$1 and s.generation=$2 and s.installation_id=$3 and h.installation_id=$3
+         and h.hash=$4 and h.revoked_at is null and j.bound_operation='buildSnapshot' and j.outcome is null
+         and s.status='building' and s.build_expires_at>now()`,
+        [id, generation, installationId, createHash("sha256").update(token).digest("hex")],
+      )
+    ).rows[0];
+    if (!row) return false;
+
+    const payload = JSON.stringify({ id, generation, progress, expiresAt: new Date(row.build_expires_at).getTime() });
+    receiveDockerSnapshotProgress(payload);
+    await sql.query("select pg_catalog.pg_notify($1,$2)", [
+      EVENT_NOTIFY_CHANNEL,
+      SNAPSHOT_PROGRESS_NOTIFY_PREFIX + payload,
+    ]);
+    return true;
+  }
+
+  function snapshotWithProgress(row: SnapshotRow) {
+    const snapshot = snapshotRecord(row);
+    if (snapshot.status !== "building") {
+      progressById.delete(row.id);
+      return snapshot;
+    }
+    const latest = progressById.get(row.id);
+    if (!latest || latest.generation !== row.generation) return snapshot;
+    const elapsedMs = Math.min(
+      MAX_DOCKER_SNAPSHOT_BUILD_MS,
+      latest.progress.elapsedMs + Math.floor(performance.now() - latest.receivedAt),
+    );
+    return { ...snapshot, progress: { phase: latest.progress.phase, elapsedMs } };
+  }
+
   async function command(caller: Caller, operation: string, body: Record<string, unknown>) {
     if (operation === "delete") {
       const parsed = deleteDockerSnapshot.input.body.safeParse(body);
@@ -61,7 +158,7 @@ export function createDockerSnapshots(
       ).rows;
     if (operation === "list") {
       if (Object.keys(body).some((k) => !["org"].includes(k))) throw invalid();
-      return { snapshots: (await read()).map(snapshotRecord), currentVersion: VERSION };
+      return { snapshots: (await read()).map(snapshotWithProgress), currentVersion: VERSION };
     }
     if (operation === "get") {
       if (
@@ -72,7 +169,7 @@ export function createDockerSnapshots(
         throw invalid();
       const row = (await read(body.id))[0];
       if (!row) throw new VaultError("not_found", "Snapshot not found.");
-      return { snapshot: snapshotRecord(row), currentVersion: VERSION };
+      return { snapshot: snapshotWithProgress(row), currentVersion: VERSION };
     }
     if (operation === "rebuild") {
       if (
@@ -322,7 +419,7 @@ export function createDockerSnapshots(
     if (!row) throw new VaultError("unavailable", "Snapshot outcome unknown; retry the same request ID.");
     return { snapshot: snapshotRecord(row), currentVersion: VERSION };
   }
-  return { command };
+  return { command, reportProgress };
 }
 export type DockerSnapshots = ReturnType<typeof createDockerSnapshots>;
 
