@@ -1,6 +1,7 @@
 import { expect, spyOn, test } from "bun:test";
-import { randomBytes } from "node:crypto";
-import { chmod, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { createHash, randomBytes } from "node:crypto";
+import * as fsp from "node:fs/promises";
+import { chmod, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { BootstrapDescriptor } from "../../core/src/docker-host-job.ts";
@@ -9,6 +10,7 @@ import { DOCKER_HOST_PREFER_STARTUP_HEADER } from "../../core/src/docker-host-wi
 import { createDockerMachineExecutor, DockerMachineError } from "../../core/src/docker-machine.ts";
 import {
   type Api,
+  COMPACTION_BYTES,
   compactReceipts,
   createExpiryOutputSweep,
   createPhysicalExpirySweep,
@@ -2615,6 +2617,11 @@ test("a ledger that cannot be saved before a held poll never overwrites a comple
     work = running;
   };
   expect(await tick(store, api, executor, false, Date.now, { dispatch })).toBe("worked");
+  const legacy = await f.store.load();
+  legacy.retention = [
+    { request: fixture().job.request, requestId: crypto.randomUUID(), deadline: Date.now() + 3600000 },
+  ];
+  await f.store.save(legacy);
   failNextSave = true;
   const blocked = tick(store, api, executor, false, Date.now, { dispatch, running: new Set([f.job.requestId]) });
   await expect(blocked).rejects.toThrow("disk unavailable");
@@ -2722,4 +2729,267 @@ test("the daemon sends a rollback result on its authenticated poll", async () =>
   );
   await api.poll(await store.load(), { updateResult: "15.0.0;failed" });
   expect(headers[0]?.get("x-armada-docker-host-update-result")).toBe("15.0.0;failed");
+});
+
+test("a failed atomic state write leaves no temporary file and keeps the prior state", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "armada-docker-state-leak-"));
+  const store = await fileStore(directory);
+  const previous = fixture().state();
+  await store.save(previous);
+  // oxlint-disable-next-line landmines-testing/no-test-doubles -- Fail the atomic rename after the temporary file exists; no real filesystem fault is deterministic.
+  const renames = spyOn(fsp, "rename").mockImplementationOnce(async () => {
+    throw new Error("rename failed");
+  });
+  try {
+    await expect(store.save({ ...previous, lastPollAt: new Date(0).toISOString() })).rejects.toThrow("rename failed");
+    expect(await readdir(directory)).toEqual(["state.json"]);
+    expect(await store.load()).toEqual(previous);
+  } finally {
+    renames.mockRestore();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("a state save re-reads the existing file only after another writer changed it", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "armada-docker-state-validate-"));
+  try {
+    const store = await fileStore(directory);
+    const state = fixture().state();
+    await store.save(state);
+    const opens = spyOn(fsp, "open");
+    try {
+      await store.save(state);
+      await store.save(state);
+      expect(opens).toHaveBeenCalledTimes(4);
+      opens.mockClear();
+      await (await fileStore(directory)).save(state);
+      await store.save(state);
+      expect(opens).toHaveBeenCalledTimes(6);
+    } finally {
+      opens.mockRestore();
+    }
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("an idle held poll with an unchanged ledger saves nothing until the status heartbeat is due", async () => {
+  const f = fixture();
+  let saves = 0;
+  const store: Store = {
+    load: () => f.store.load(),
+    async save(next) {
+      saves++;
+      await f.store.save(next);
+    },
+  };
+  let clock = 1_000_000;
+  const seed = await f.store.load();
+  seed.lastPollAt = new Date(clock).toISOString();
+  seed.receipts.push({ ...structuredClone(f.job), operation: "create", outcome: "completed" });
+  seed.activeTtl = [f.job.requestId];
+  seed.cleanupLimit = 17408;
+  await f.store.save(seed);
+  const api: Api = {
+    ...f.api,
+    poll: async () => ({ job: null, held: true }),
+    retainedOutputs: async () => {},
+  };
+  const options = { running: new Set([crypto.randomUUID()]), dispatch: () => {} };
+  for (let i = 0; i < 3; i++) {
+    clock += 8_000;
+    expect(await tick(store, api, f.executor, false, () => clock, options)).toBe("held");
+  }
+  expect(saves).toBe(0);
+  expect(f.swept).toHaveLength(3);
+  clock += 10_000;
+  expect(await tick(store, api, f.executor, false, () => clock, options)).toBe("held");
+  expect(saves).toBe(1);
+  expect(f.state().lastPollAt).toBe(new Date(clock).toISOString());
+});
+
+test("a completed delete compacts its generation's history, keeps replay fences and prunes its claims", async () => {
+  const f = fixture("delete");
+  const request = f.job.request;
+  const other = fixture().job.request;
+  const receipt = (operation: "create" | "delete" | "resume", outcome: "completed" | "failed" = "completed") =>
+    ({
+      requestId: crypto.randomUUID(),
+      request,
+      operation,
+      outcome,
+      inputHash: "d".repeat(64),
+    }) as State["receipts"][number];
+  const create = { ...receipt("create"), machineId: "e".repeat(64) };
+  delete (create as { inputHash?: string }).inputHash;
+  const resume = receipt("resume");
+  const state: State = {
+    ...f.state(),
+    receipts: [create, resume, { requestId: f.job.requestId, request, operation: "delete", outcome: "completed" }],
+    cleanupGenerations: [],
+    resumeClaims: [
+      {
+        requestId: resume.requestId,
+        sandboxId: request.sandboxId,
+        generation: request.generation,
+        accepted: true,
+        active: false,
+      },
+      {
+        requestId: crypto.randomUUID(),
+        sandboxId: other.sandboxId,
+        generation: other.generation,
+        accepted: true,
+        active: false,
+      },
+    ],
+  };
+  const keyOf = (r: { sandboxId: string; generation: string }) =>
+    createHash("sha256")
+      .update(JSON.stringify([r.sandboxId, r.generation]))
+      .digest("hex");
+  state.cleanupGenerations = [keyOf(request), keyOf(other)];
+  compactReceipts(state, COMPACTION_BYTES);
+  expect(state.receipts).toEqual([]);
+  expect(state.retired?.map((entry) => [entry[0], entry[4], entry[5], entry[11] ?? null])).toEqual([
+    [create.requestId, "create", "completed", create.machineId],
+    [resume.requestId, "resume", "completed", null],
+    [f.job.requestId, "delete", "completed", null],
+  ]);
+  expect(state.resumeClaims?.map((claim) => claim.sandboxId)).toEqual([other.sandboxId]);
+  expect(state.cleanupGenerations).toEqual([keyOf(other)]);
+  await f.store.save(state);
+  const replayed: unknown[] = [];
+  f.api.result = async (_state, replay) => {
+    replayed.push([replay.requestId, replay.operation, replay.outcome]);
+  };
+  expect(await tick(f.store, f.api, f.executor)).toBe("worked");
+  expect(replayed).toEqual([[f.job.requestId, "delete", "completed"]]);
+  f.api.poll = async () => ({ job: { requestId: crypto.randomUUID(), operation: "create", request } });
+  await expect(tick(f.store, f.api, f.executor)).rejects.toThrow("Retired machine generation");
+  expect(f.executed).toEqual([]);
+});
+
+test("a server-driven delete ends local retention for its generation and nothing reports it cleaned", async () => {
+  const f = fixture("delete");
+  const cleaned: string[] = [];
+  const reclaimed: string[] = [];
+  let clock = 1_000_000;
+  const seed = await f.store.load();
+  seed.receipts.push({
+    requestId: crypto.randomUUID(),
+    request: f.job.request,
+    operation: "create",
+    outcome: "completed",
+  });
+  seed.retention = [
+    {
+      request: f.job.request,
+      requestId: seed.receipts[0]!.requestId,
+      deadline: clock + 60_000,
+      observedStoppedAt: clock,
+    },
+  ];
+  await f.store.save(seed);
+  let delivered = false;
+  f.api.poll = async () => {
+    if (delivered) return { job: null };
+    delivered = true;
+    return { job: structuredClone(f.job) };
+  };
+  f.api.cleaned = async (_state, requestId) => {
+    cleaned.push(requestId);
+  };
+  f.executor.isAbsent = async () => f.executed.includes("delete");
+  f.executor.isStopped = async () => true;
+  f.executor.deleteStopped = async (request) => {
+    reclaimed.push(request.sandboxId);
+  };
+  expect(await tick(f.store, f.api, f.executor, false, () => clock)).toBe("worked");
+  clock += 120_000;
+  expect(await tick(f.store, f.api, f.executor, false, () => clock)).toBe("idle");
+  expect(await tick(f.store, f.api, f.executor, false, () => clock)).toBe("idle");
+  expect(f.executed).toEqual(["delete"]);
+  expect(f.state().retention).toEqual([]);
+  expect(reclaimed).toEqual([]);
+  expect(cleaned).toEqual([]);
+});
+
+test("runJobs admits a bootstrap the server hands out while the create result is still in flight", async () => {
+  const f = fixture();
+  const create = f.job;
+  const bootstrap: Job = {
+    requestId: crypto.randomUUID(),
+    operation: "bootstrap",
+    bootstrap: bootstrapDescriptor(),
+    request: create.request,
+  };
+  const stop: Job = { requestId: crypto.randomUUID(), operation: "stop", request: create.request };
+  const reporting = Promise.withResolvers<void>();
+  const booted = Promise.withResolvers<void>();
+  const slept = Promise.withResolvers<void>();
+  const createAcked = Promise.withResolvers<void>();
+  const stopAcked = Promise.withResolvers<void>();
+  const acknowledged: string[] = [];
+  let booting = false;
+  let stoppedWhileBooting = false;
+  let bootedBeforeCreateAck = false;
+  let polls = 0;
+  const api: Api = {
+    ...f.api,
+    async poll(_state, options) {
+      polls++;
+      if (polls === 1) return { job: structuredClone(create), held: true };
+      if (polls === 2) {
+        await reporting.promise;
+        return { job: structuredClone(bootstrap), held: true };
+      }
+      if (polls === 3) {
+        await createAcked.promise;
+        await new Promise((resolve) => setImmediate(resolve));
+      }
+      if (options?.running?.includes(stop.requestId)) await stopAcked.promise;
+      if (acknowledged.includes(stop.requestId)) {
+        await new Promise((resolve) => setImmediate(resolve));
+        slept.resolve();
+        return { job: null, held: true };
+      }
+      return { job: structuredClone(stop), held: true };
+    },
+    async result(_state, receipt) {
+      if (receipt.requestId === create.requestId) {
+        reporting.resolve();
+        await Promise.race([booted.promise, slept.promise]);
+        bootedBeforeCreateAck = polls >= 2 && booting;
+      }
+      acknowledged.push(receipt.requestId);
+      if (receipt.requestId === create.requestId) createAcked.resolve();
+      if (receipt.requestId === stop.requestId) stopAcked.resolve();
+    },
+  };
+  const executor: Executor = {
+    ...f.executor,
+    create: async () => {},
+    startRuntime: async () => {
+      booting = true;
+      booted.resolve();
+      await slept.promise;
+      booting = false;
+    },
+    stop: async () => {
+      stoppedWhileBooting = booting;
+    },
+  };
+  const sleeps: number[] = [];
+  await runJobs(f.store, api, executor, {
+    stopping: () => acknowledged.length === 3,
+    async sleep(ms) {
+      sleeps.push(ms);
+      slept.resolve();
+    },
+  });
+  expect(bootedBeforeCreateAck).toBe(true);
+  expect(stoppedWhileBooting).toBe(false);
+  expect(sleeps.length).toBeGreaterThan(0);
+  expect(acknowledged).toEqual([create.requestId, bootstrap.requestId, stop.requestId]);
 });
