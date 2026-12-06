@@ -34,9 +34,29 @@ export async function publishManifest(manifest: PublicationManifest, source: str
   }
 }
 
+export function parsePublishArgs(argv: readonly string[], root: string) {
+  let includeDockerHost = true;
+  let destination: string | undefined;
+  for (const arg of argv) {
+    if (arg === "--runtime-only") {
+      includeDockerHost = false;
+    } else if (arg.startsWith("-")) {
+      throw Error(`Unknown option: ${arg}`);
+    } else if (destination === undefined) {
+      destination = arg;
+    } else {
+      throw Error(`Unexpected argument: ${arg}`);
+    }
+  }
+  return {
+    destination: destination ?? join(root, "dist/runtime-artifacts"),
+    includeDockerHost,
+  };
+}
+
 if (import.meta.main) {
   const root = join(import.meta.dir, "..");
-  const destination = process.argv[2] ?? join(root, "dist/runtime-artifacts");
+  const { destination, includeDockerHost } = parsePublishArgs(process.argv.slice(2), root);
   const manifests = join(root, "dist/runtime-manifests");
   await mkdir(manifests, { recursive: true });
   const require = createRequire(join(root, "packages/agent-runtime/package.json"));
@@ -70,37 +90,39 @@ if (import.meta.main) {
     await publishManifest(manifest, source, destination);
     await Bun.write(join(manifests, `${architecture}.json`), JSON.stringify(manifest, null, 2));
   }
-  // Host executable publication is independent of the runtime architecture policy.
-  const hostPins: Record<string, string> = {};
-  for (const target of ["linux-x64", "linux-arm64", "darwin-x64", "darwin-arm64"]) {
-    const source = join(root, "dist/docker-host-build", target);
-    await mkdir(source, { recursive: true });
-    const host = join(source, "armada-docker-host");
-    const compiledHost = Bun.spawnSync(
-      [
-        process.execPath,
-        "build",
-        join(root, "packages/docker-host/src/main.ts"),
-        "--compile",
-        `--target=bun-${target}`,
-        `--outfile=${host}`,
-      ],
-      { stdout: "inherit", stderr: "inherit" },
-    );
-    if (compiledHost.exitCode !== 0) throw Error(`Host build failed: ${target}`);
-    if (target === "darwin-x64") {
-      const command = process.platform === "darwin" ? ["codesign", "--force", "--sign", "-"] : ["rcodesign", "sign"];
-      const signed = Bun.spawnSync([...command, host], { stdout: "inherit", stderr: "inherit" });
-      if (signed.exitCode !== 0) throw Error(`Intel macOS host signing failed: ${signed.exitCode}`);
+  if (includeDockerHost) {
+    // Host executable publication is independent of the runtime architecture policy.
+    const hostPins: Record<string, string> = {};
+    for (const target of ["linux-x64", "linux-arm64", "darwin-x64", "darwin-arm64"]) {
+      const source = join(root, "dist/docker-host-build", target);
+      await mkdir(source, { recursive: true });
+      const host = join(source, "armada-docker-host");
+      const compiledHost = Bun.spawnSync(
+        [
+          process.execPath,
+          "build",
+          join(root, "packages/docker-host/src/main.ts"),
+          "--compile",
+          `--target=bun-${target}`,
+          `--outfile=${host}`,
+        ],
+        { stdout: "inherit", stderr: "inherit" },
+      );
+      if (compiledHost.exitCode !== 0) throw Error(`Host build failed: ${target}`);
+      if (target === "darwin-x64") {
+        const command = process.platform === "darwin" ? ["codesign", "--force", "--sign", "-"] : ["rcodesign", "sign"];
+        const signed = Bun.spawnSync([...command, host], { stdout: "inherit", stderr: "inherit" });
+        if (signed.exitCode !== 0) throw Error(`Intel macOS host signing failed: ${signed.exitCode}`);
+      }
+      const hostDigest = createHash("sha256")
+        .update(await Bun.file(host).bytes())
+        .digest("hex");
+      await mkdir(destination, { recursive: true });
+      await copyFile(host, join(destination, hostDigest));
+      await chmod(join(destination, hostDigest), 0o444);
+      hostPins[target.replace(/^linux-/, "")] = hostDigest;
     }
-    const hostDigest = createHash("sha256")
-      .update(await Bun.file(host).bytes())
-      .digest("hex");
-    await mkdir(destination, { recursive: true });
-    await copyFile(host, join(destination, hostDigest));
-    await chmod(join(destination, hostDigest), 0o444);
-    hostPins[target.replace(/^linux-/, "")] = hostDigest;
+    await Bun.write(join(destination, "docker-host.json"), JSON.stringify(hostPins));
   }
-  await Bun.write(join(destination, "docker-host.json"), JSON.stringify(hostPins));
   await chmod(destination, 0o555);
 }

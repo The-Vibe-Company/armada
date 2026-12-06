@@ -3,7 +3,24 @@ import { createHash } from "node:crypto";
 import { mkdtemp, readdir, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { publishManifest } from "./publish-runtime-artifacts.ts";
+import { parsePublishArgs, publishManifest } from "./publish-runtime-artifacts.ts";
+
+test("parsePublishArgs supports --runtime-only for sandbox images and rejects unknown options", () => {
+  expect(parsePublishArgs([], "/repo")).toEqual({
+    destination: "/repo/dist/runtime-artifacts",
+    includeDockerHost: true,
+  });
+  expect(parsePublishArgs(["--runtime-only"], "/repo")).toEqual({
+    destination: "/repo/dist/runtime-artifacts",
+    includeDockerHost: false,
+  });
+  expect(parsePublishArgs(["/out", "--runtime-only"], "/repo")).toEqual({
+    destination: "/out",
+    includeDockerHost: false,
+  });
+  expect(() => parsePublishArgs(["--unknown"], "/repo")).toThrow("Unknown option: --unknown");
+  expect(() => parsePublishArgs(["/out", "/extra"], "/repo")).toThrow("Unexpected argument: /extra");
+});
 
 test("publication includes bundled harness digests only and refuses missing or corrupt pinned bytes", async () => {
   const root = await mkdtemp(join(tmpdir(), "publication-"));
