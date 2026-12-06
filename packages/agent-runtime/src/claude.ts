@@ -1,7 +1,7 @@
 import type { Options, SDKUserMessage } from "@anthropic-ai/claude-agent-sdk/core";
 import { query } from "@anthropic-ai/claude-agent-sdk/core";
 import { ChildOwner } from "./children.ts";
-import { ClaudeBackgroundTasks, isMainThreadTurnActivity } from "./claude-background.ts";
+import { ClaudeBackgroundTasks, isMainThreadTurnActivity, isNonHumanResultOrigin } from "./claude-background.ts";
 import { ClaudeMessages } from "./claude-messages.ts";
 import { type ClaudeQuotaProxy, startClaudeQuotaProxy } from "./claude-quota-proxy.ts";
 import { claudeResumeUsage, claudeUsageDelta } from "./claude-resume-usage.ts";
@@ -109,6 +109,7 @@ export class ClaudeDriver implements Driver {
     let interrupted = false;
     let latest = crypto.randomUUID();
     let latestConsumed = false;
+    let latestQueued = false;
     let awaitingSteeredAck = false;
     let privateUsage = false;
     const backgroundTasks = new ClaudeBackgroundTasks();
@@ -135,6 +136,7 @@ export class ClaudeDriver implements Driver {
     const push = (text: string) => {
       latest = crypto.randomUUID();
       latestConsumed = false;
+      latestQueued = false;
       if (/^\/usage(?:\s|$)/.test(text.trim())) privateInputs.add(latest);
       privateUsage = privateInputs.size > 0;
       inputs.push({
@@ -266,6 +268,14 @@ export class ClaudeDriver implements Driver {
     const done = (async () => {
       try {
         for await (const event of q) {
+          if (
+            (event as { type?: unknown }).type === "command_lifecycle" &&
+            (event as { command_uuid?: unknown }).command_uuid === latest
+          ) {
+            const state = (event as { state?: unknown }).state;
+            if (state === "queued") latestQueued = true;
+            else if (state === "completed" || state === "cancelled") latestQueued = false;
+          }
           backgroundTasks.observe(event);
           if (heldFinalResult && event.type !== "result") {
             if (backgroundTasks.hasActive) {
@@ -356,12 +366,17 @@ export class ClaudeDriver implements Driver {
             const consumed = event.user_message_uuids ?? (event.user_message_uuid ? [event.user_message_uuid] : []);
             if (consumed.includes(latest)) {
               latestConsumed = true;
+              latestQueued = false;
               awaitingSteeredAck = false;
             }
+            const nonHumanOrigin = isNonHumanResultOrigin((event as { origin?: unknown }).origin);
             const queuedTurns =
               typeof (event as { queued_turn_count?: unknown }).queued_turn_count === "number" &&
               (event as { queued_turn_count: number }).queued_turn_count > 0;
-            const pendingUserInput = !interrupted && !latestConsumed && (awaitingSteeredAck || consumed.length > 0);
+            const pendingUserInput =
+              !interrupted &&
+              !latestConsumed &&
+              (awaitingSteeredAck || latestQueued || consumed.length > 0 || nonHumanOrigin);
             const waitingForBackground =
               !interrupted &&
               !pendingUserInput &&
@@ -426,7 +441,14 @@ export class ClaudeDriver implements Driver {
 
             for (const id of consumed) privateInputs.delete(id);
             privateUsage = privateInputs.size > 0;
-            if (!interrupted && awaitingSteeredAck && !consumed.length && !queuedTurns)
+            if (
+              !interrupted &&
+              awaitingSteeredAck &&
+              !consumed.length &&
+              !queuedTurns &&
+              !latestQueued &&
+              !nonHumanOrigin
+            )
               throw new HarnessError("invalid_harness_protocol");
             if (pendingUserInput) continue;
             if (waitingForBackground) {

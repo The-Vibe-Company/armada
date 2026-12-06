@@ -575,6 +575,36 @@ nativeTest("Claude settles cleanly if background subagents clear without a follo
   }
 });
 
+nativeTest("Claude ignores a 0-turn task-notification result emitted before the queued user prompt runs", async () => {
+  const driver = new ClaudeDriver({
+    executable: `${import.meta.dir}/fixtures/claude-process.ts`,
+    cwd: import.meta.dir,
+    env: { PATH: process.env.PATH ?? "/usr/bin:/bin" },
+  });
+  const events: DriverEvent[] = [];
+  try {
+    const turn = driver.start({
+      request: { sandboxId: "s", harness: "claude", text: "orphaned-task-notifications" },
+      signal: AbortSignal.timeout(2000),
+      session: () => {},
+      emit: (e) => events.push(e),
+    });
+    expect(await turn.done).toBe("finished");
+    const results = events.filter((e) => e.kind === "other" && e.type === "result");
+    expect(results).toHaveLength(2);
+    expect(results[0]?.kind === "other" ? results[0].data : undefined).toMatchObject({
+      total_cost_usd: null,
+      usageAccounting: { reason: "intermediate_result" },
+    });
+    expect(results[1]?.kind === "other" ? results[1].data : undefined).toMatchObject({
+      result: "Executed the user prompt after orphan notifications.",
+      total_cost_usd: 0.02,
+    });
+  } finally {
+    await driver.close();
+  }
+});
+
 nativeTest("Claude refuses a steer after its stream closed with a replayable refusal", async () => {
   const driver = new ClaudeDriver({
     executable: `${import.meta.dir}/fixtures/claude-process.ts`,

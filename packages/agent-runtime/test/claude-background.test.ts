@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { ClaudeBackgroundTasks, isMainThreadTurnActivity } from "../src/claude-background.ts";
+import { ClaudeBackgroundTasks, isMainThreadTurnActivity, isNonHumanResultOrigin } from "../src/claude-background.ts";
 
 test("background_tasks_changed replaces live hold-back tasks and ignores non-holding/ambient entries", () => {
   const tracker = new ClaudeBackgroundTasks();
@@ -87,4 +87,12 @@ test("isMainThreadTurnActivity separates main-thread wakeup frames from subagent
   expect(isMainThreadTurnActivity({ type: "user", parent_tool_use_id: "toolu_subagent" })).toBe(false);
   expect(isMainThreadTurnActivity({ type: "system", subtype: "task_progress", task_id: "a1" })).toBe(false);
   expect(isMainThreadTurnActivity({ type: "system", subtype: "session_state_changed", state: "idle" })).toBe(false);
+});
+
+test("isNonHumanResultOrigin identifies system/notification turns without flagging human results", () => {
+  expect(isNonHumanResultOrigin({ kind: "task-notification" })).toBe(true);
+  expect(isNonHumanResultOrigin({ kind: "auto-continuation" })).toBe(true);
+  expect(isNonHumanResultOrigin({ kind: "human" })).toBe(false);
+  expect(isNonHumanResultOrigin({ kind: "unclassified" })).toBe(false);
+  expect(isNonHumanResultOrigin(undefined)).toBe(false);
 });

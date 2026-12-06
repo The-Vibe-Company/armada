@@ -142,7 +142,80 @@ createInterface({ input: process.stdin }).on("line", (line) => {
       });
       return;
     }
-    if (m.message.content === "background-subagents" || m.message.content === "background-silent-exit") {
+    if (
+      m.message.content === "orphaned-task-notifications" ||
+      m.message.content === "background-subagents" ||
+      m.message.content === "background-silent-exit"
+    ) {
+      const reply = (id: string, text: string, parent: string | null = null) =>
+        send({
+          type: "assistant",
+          uuid: crypto.randomUUID(),
+          session_id: "fixture-session",
+          parent_tool_use_id: parent,
+          message: {
+            id,
+            type: "message",
+            role: "assistant",
+            model: "claude-opus-5-5",
+            content: [{ type: "text", text }],
+            stop_reason: "end_turn",
+            stop_sequence: null,
+            usage: { input_tokens: 10, output_tokens: 5 },
+          },
+        });
+      const done = (fields: Record<string, unknown>) =>
+        send({
+          type: "result",
+          subtype: "success",
+          is_error: false,
+          uuid: crypto.randomUUID(),
+          session_id: "fixture-session",
+          duration_ms: 10,
+          duration_api_ms: 5,
+          num_turns: 1,
+          usage: { input_tokens: 10, output_tokens: 5 },
+          modelUsage: {},
+          permission_denials: [],
+          ...fields,
+        });
+      if (m.message.content === "orphaned-task-notifications") {
+        send({
+          type: "system",
+          subtype: "task_notification",
+          task_id: "orphan-1",
+          status: "stopped",
+          summary: "Background agent didn't finish before the previous session ended",
+          output_file: "",
+          session_id: "fixture-session",
+          uuid: crypto.randomUUID(),
+        });
+        send({
+          type: "command_lifecycle",
+          command_uuid: m.uuid,
+          state: "queued",
+          session_id: "fixture-session",
+          uuid: crypto.randomUUID(),
+        });
+        done({
+          duration_ms: 35,
+          duration_api_ms: 0,
+          num_turns: 0,
+          result: "",
+          origin: { kind: "task-notification" },
+          queued_turn_count: 0,
+          total_cost_usd: 0,
+        });
+        reply("real-user-reply", "Executed the user prompt after orphan notifications.");
+        done({
+          result: "Executed the user prompt after orphan notifications.",
+          origin: { kind: "human" },
+          total_cost_usd: 0.02,
+          user_message_uuid: m.uuid,
+          user_message_uuids: [m.uuid],
+        });
+        return;
+      }
       const silent = m.message.content === "background-silent-exit";
       const modelUsage = (inputTokens: number, outputTokens: number, costUSD: number) => ({
         "claude-opus-5-5": {
@@ -166,56 +239,16 @@ createInterface({ input: process.stdin }).on("line", (line) => {
           { task_id: "bg-agent-2", task_type: "local_agent", subagent_type: "general-purpose", description: "dir 2" },
         ],
       });
-      send({
-        type: "assistant",
-        uuid: crypto.randomUUID(),
-        session_id: "fixture-session",
-        parent_tool_use_id: null,
-        message: {
-          id: "bg-wait",
-          type: "message",
-          role: "assistant",
-          model: "claude-opus-5-5",
-          content: [{ type: "text", text: "Waiting for 2 background workers." }],
-          stop_reason: "end_turn",
-          stop_sequence: null,
-          usage: { input_tokens: 10, output_tokens: 5 },
-        },
-      });
-      send({
-        type: "result",
-        subtype: "success",
-        is_error: false,
-        uuid: crypto.randomUUID(),
-        session_id: "fixture-session",
-        duration_ms: 10,
-        duration_api_ms: 5,
-        num_turns: 1,
+      reply("bg-wait", "Waiting for 2 background workers.");
+      done({
         result: "Waiting for 2 background workers.",
         total_cost_usd: 0.01,
-        usage: { input_tokens: 10, output_tokens: 5 },
         modelUsage: modelUsage(10, 5, 0.01),
-        permission_denials: [],
         user_message_uuid: m.uuid,
         user_message_uuids: [m.uuid],
       });
       setTimeout(() => {
-        send({
-          type: "assistant",
-          uuid: crypto.randomUUID(),
-          session_id: "fixture-session",
-          parent_tool_use_id: "toolu_bg1",
-          message: {
-            id: "sub-1",
-            type: "message",
-            role: "assistant",
-            model: "claude-opus-5-5",
-            content: [{ type: "text", text: "subagent 1 output" }],
-            stop_reason: "end_turn",
-            stop_sequence: null,
-            usage: { input_tokens: 5, output_tokens: 3 },
-          },
-        });
+        reply("sub-1", "subagent 1 output", "toolu_bg1");
         send({
           type: "system",
           subtype: "background_tasks_changed",
@@ -233,36 +266,12 @@ createInterface({ input: process.stdin }).on("line", (line) => {
           tasks: [],
         });
         if (silent) return;
-        send({
-          type: "assistant",
-          uuid: crypto.randomUUID(),
-          session_id: "fixture-session",
-          parent_tool_use_id: null,
-          message: {
-            id: "bg-done",
-            type: "message",
-            role: "assistant",
-            model: "claude-opus-5-5",
-            content: [{ type: "text", text: "Synthesized both background workers." }],
-            stop_reason: "end_turn",
-            stop_sequence: null,
-            usage: { input_tokens: 20, output_tokens: 10 },
-          },
-        });
-        send({
-          type: "result",
-          subtype: "success",
-          is_error: false,
-          uuid: crypto.randomUUID(),
-          session_id: "fixture-session",
-          duration_ms: 40,
-          duration_api_ms: 25,
+        reply("bg-done", "Synthesized both background workers.");
+        done({
           num_turns: 2,
           result: "Synthesized both background workers.",
           total_cost_usd: 0.05,
-          usage: { input_tokens: 20, output_tokens: 10 },
           modelUsage: modelUsage(40, 20, 0.05),
-          permission_denials: [],
           user_message_uuid: crypto.randomUUID(),
         });
       }, 15);

@@ -76,3 +76,9 @@ export function isMainThreadTurnActivity(event: unknown) {
   }
   return record.type === "system" && record.subtype === "session_state_changed" && record.state === "running";
 }
+
+export function isNonHumanResultOrigin(origin: unknown) {
+  if (!origin || typeof origin !== "object") return false;
+  const kind = (origin as { kind?: unknown }).kind;
+  return typeof kind === "string" && kind !== "human" && kind !== "unclassified";
+}
