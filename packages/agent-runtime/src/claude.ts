@@ -1,6 +1,7 @@
 import type { Options, SDKUserMessage } from "@anthropic-ai/claude-agent-sdk/core";
 import { query } from "@anthropic-ai/claude-agent-sdk/core";
 import { ChildOwner } from "./children.ts";
+import { ClaudeBackgroundTasks, isMainThreadTurnActivity, isNonHumanResultOrigin } from "./claude-background.ts";
 import { ClaudeMessages } from "./claude-messages.ts";
 import { type ClaudeQuotaProxy, startClaudeQuotaProxy } from "./claude-quota-proxy.ts";
 import { claudeResumeUsage, claudeUsageDelta } from "./claude-resume-usage.ts";
@@ -18,6 +19,7 @@ import { ModelRateLimitWait } from "./model-rate-limit.ts";
 import type { Driver, DriverContext, DriverResumeContext, Turn } from "./protocol.ts";
 
 const PLAN_LIMIT_RETRY_CUTOFF_MS = 60_000;
+const DEFAULT_BACKGROUND_SETTLE_MS = 5_000;
 const UNIX_MS_THRESHOLD = 1e12;
 const MAX_UNIX_SECONDS = 253_402_300_799;
 
@@ -33,7 +35,9 @@ export class ClaudeDriver implements Driver {
   private configs = new Set<PrivateMcpFile>();
   private proxies = new Set<ClaudeQuotaProxy>();
   private queries = new Set<ReturnType<typeof query>>();
-  constructor(private options: { cwd: string; executable: string; env: Record<string, string> }) {}
+  constructor(
+    private options: { cwd: string; executable: string; env: Record<string, string>; backgroundSettleMs?: number },
+  ) {}
   configureReadableVariables(variables: Record<string, string>): void {
     Object.assign(this.options.env, variables);
   }
@@ -104,8 +108,20 @@ export class ClaudeDriver implements Driver {
     let closed = false;
     let interrupted = false;
     let latest = crypto.randomUUID();
-    let steered = false;
+    let latestConsumed = false;
+    let latestQueued = false;
+    let awaitingSteeredAck = false;
     let privateUsage = false;
+    const backgroundTasks = new ClaudeBackgroundTasks();
+    let heldFinalResult: Record<string, unknown> | undefined;
+    let backgroundSettled = false;
+    let backgroundSettleTimer: ReturnType<typeof setTimeout> | undefined;
+    const clearBackgroundSettle = () => {
+      if (backgroundSettleTimer) {
+        clearTimeout(backgroundSettleTimer);
+        backgroundSettleTimer = undefined;
+      }
+    };
     // The SDK restores cost-state into its cumulative query ledger. Recover that
     // exact pre-query baseline, never infer it from the first resumed result.
     const baseline = c.sessionId ? claudeResumeUsage(c.sessionId, this.options.env, cwd) : null;
@@ -119,6 +135,8 @@ export class ClaudeDriver implements Driver {
     const inputs: SDKUserMessage[] = [];
     const push = (text: string) => {
       latest = crypto.randomUUID();
+      latestConsumed = false;
+      latestQueued = false;
       if (/^\/usage(?:\s|$)/.test(text.trim())) privateInputs.add(latest);
       privateUsage = privateInputs.size > 0;
       inputs.push({
@@ -221,8 +239,21 @@ export class ClaudeDriver implements Driver {
       throw error;
     }
     this.queries.add(q);
+    const armBackgroundSettle = () => {
+      clearBackgroundSettle();
+      backgroundSettleTimer = setTimeout(() => {
+        backgroundSettleTimer = undefined;
+        if (interrupted || !heldFinalResult || backgroundTasks.hasActive) return;
+        backgroundSettled = true;
+        closed = true;
+        wake?.();
+        q.close();
+      }, this.options.backgroundSettleMs ?? DEFAULT_BACKGROUND_SETTLE_MS);
+    };
     const interrupt = async () => {
       interrupted = true;
+      clearBackgroundSettle();
+      heldFinalResult = undefined;
       rateLimitWait.cancel();
       try {
         await bounded(q.interrupt(), 5000);
@@ -237,6 +268,25 @@ export class ClaudeDriver implements Driver {
     const done = (async () => {
       try {
         for await (const event of q) {
+          if (
+            (event as { type?: unknown }).type === "command_lifecycle" &&
+            (event as { command_uuid?: unknown }).command_uuid === latest
+          ) {
+            const state = (event as { state?: unknown }).state;
+            if (state === "queued") latestQueued = true;
+            else if (state === "completed" || state === "cancelled") latestQueued = false;
+          }
+          backgroundTasks.observe(event);
+          if (heldFinalResult && event.type !== "result") {
+            if (backgroundTasks.hasActive) {
+              clearBackgroundSettle();
+            } else if (isMainThreadTurnActivity(event)) {
+              clearBackgroundSettle();
+              heldFinalResult = undefined;
+            } else if (!backgroundSettleTimer) {
+              armBackgroundSettle();
+            }
+          }
           if ("session_id" in event) {
             if (
               !event.session_id ||
@@ -307,65 +357,105 @@ export class ClaudeDriver implements Driver {
                     ],
                   });
           } else if (event.type === "result") {
+            clearBackgroundSettle();
+            heldFinalResult = undefined;
             if (event.subtype === "success" && !event.is_error) {
               terminalError = undefined;
               rejectedLimit = undefined;
             }
             const consumed = event.user_message_uuids ?? (event.user_message_uuid ? [event.user_message_uuid] : []);
-            const intermediate = !interrupted && !consumed.includes(latest) && (steered || consumed.length > 0);
+            if (consumed.includes(latest)) {
+              latestConsumed = true;
+              latestQueued = false;
+              awaitingSteeredAck = false;
+            }
+            const nonHumanOrigin = isNonHumanResultOrigin((event as { origin?: unknown }).origin);
+            const queuedTurns =
+              typeof (event as { queued_turn_count?: unknown }).queued_turn_count === "number" &&
+              (event as { queued_turn_count: number }).queued_turn_count > 0;
+            const pendingUserInput =
+              !interrupted &&
+              !latestConsumed &&
+              (awaitingSteeredAck || latestQueued || consumed.length > 0 || nonHumanOrigin);
+            const waitingForBackground =
+              !interrupted &&
+              !pendingUserInput &&
+              terminalError === undefined &&
+              event.subtype === "success" &&
+              !event.is_error &&
+              (backgroundTasks.hasActive || queuedTurns);
+            const intermediate = pendingUserInput || waitingForBackground;
             const measured =
               baseline && !usageBaselineUnknown && !privateUsage
                 ? claudeUsageDelta(event.modelUsage, event.total_cost_usd, baseline)
                 : null;
             if (baseline && !privateUsage && !measured) usageBaselineUnknown = true;
+            const finalResultData = privateUsage
+              ? { subtype: event.subtype, is_error: event.is_error }
+              : {
+                  ...event,
+                  ...(measured ?? {}),
+                  ...(usageBaselineUnknown
+                    ? {
+                        // Preserve model identity/metadata, but never substitute the main-loop-only `usage`.
+                        modelUsage: Object.fromEntries(
+                          Object.entries(event.modelUsage ?? {}).map(([model, usage]) => [
+                            model,
+                            {
+                              ...usage,
+                              inputTokens: null,
+                              outputTokens: null,
+                              cacheReadInputTokens: null,
+                              cacheCreationInputTokens: null,
+                              thinkingTokens: null,
+                              reasoningTokens: null,
+                              cacheCreationEphemeral5mInputTokens: null,
+                              cacheCreationEphemeral1hInputTokens: null,
+                              costUSD: null,
+                              webSearchRequests: null,
+                            },
+                          ]),
+                        ),
+                        total_cost_usd: null,
+                        usageAccounting: { reason: c.sessionId ? "resumed_baseline_unverified" : "session_reset" },
+                      }
+                    : {}),
+                };
             c.emit({
               kind: "other",
               type: "result",
               data: privateUsage
-                ? { subtype: event.subtype, is_error: event.is_error }
-                : {
-                    ...event,
-                    ...(measured ?? {}),
-                    ...(intermediate
-                      ? {
-                          // Do not publish measured shares before the final native turn of this prompt.
-                          // A later reset may omit earlier model IDs entirely.
-                          modelUsage: {},
-                          total_cost_usd: null,
-                          usageAccounting: { reason: "intermediate_result" },
-                        }
-                      : usageBaselineUnknown
-                        ? {
-                            // Preserve model identity/metadata, but never substitute the main-loop-only `usage`.
-                            modelUsage: Object.fromEntries(
-                              Object.entries(event.modelUsage ?? {}).map(([model, usage]) => [
-                                model,
-                                {
-                                  ...usage,
-                                  inputTokens: null,
-                                  outputTokens: null,
-                                  cacheReadInputTokens: null,
-                                  cacheCreationInputTokens: null,
-                                  thinkingTokens: null,
-                                  reasoningTokens: null,
-                                  cacheCreationEphemeral5mInputTokens: null,
-                                  cacheCreationEphemeral1hInputTokens: null,
-                                  costUSD: null,
-                                  webSearchRequests: null,
-                                },
-                              ]),
-                            ),
-                            total_cost_usd: null,
-                            usageAccounting: { reason: c.sessionId ? "resumed_baseline_unverified" : "session_reset" },
-                          }
-                        : {}),
-                  },
+                ? finalResultData
+                : intermediate
+                  ? {
+                      ...event,
+                      ...(measured ?? {}),
+                      // Do not publish measured shares before the final native turn of this prompt.
+                      // A later reset may omit earlier model IDs entirely.
+                      modelUsage: {},
+                      total_cost_usd: null,
+                      usageAccounting: { reason: "intermediate_result" },
+                    }
+                  : finalResultData,
             });
 
             for (const id of consumed) privateInputs.delete(id);
             privateUsage = privateInputs.size > 0;
-            if (!interrupted && steered && !consumed.length) throw new HarnessError("invalid_harness_protocol");
-            if (!interrupted && consumed.length && !consumed.includes(latest)) continue;
+            if (
+              !interrupted &&
+              awaitingSteeredAck &&
+              !consumed.length &&
+              !queuedTurns &&
+              !latestQueued &&
+              !nonHumanOrigin
+            )
+              throw new HarnessError("invalid_harness_protocol");
+            if (pendingUserInput) continue;
+            if (waitingForBackground) {
+              heldFinalResult = finalResultData;
+              if (!backgroundTasks.hasActive) armBackgroundSettle();
+              continue;
+            }
             if (terminalError === "rate_limited" && !interrupted) {
               if (
                 rejectedLimit?.resetsAt &&
@@ -394,11 +484,20 @@ export class ClaudeDriver implements Driver {
           } else c.emit({ kind: "other", type: event.type, data: event, rawDiagnostic: true });
         }
         if (interrupted) return "interrupted" as const;
+        if (backgroundSettled && heldFinalResult) {
+          c.emit({ kind: "other", type: "result", data: heldFinalResult });
+          return "finished" as const;
+        }
         throw Error("claude_stream_closed_without_result");
       } catch (error) {
         if (interrupted || c.signal.aborted) return "interrupted" as const;
+        if (backgroundSettled && heldFinalResult) {
+          c.emit({ kind: "other", type: "result", data: heldFinalResult });
+          return "finished" as const;
+        }
         throw error instanceof HarnessError ? error : nativeHarnessError(error, "session/prompt");
       } finally {
+        clearBackgroundSettle();
         closed = true;
         wake?.();
         try {
@@ -436,7 +535,9 @@ export class ClaudeDriver implements Driver {
       steer: async (text) => {
         // Definite pre-side-effect refusal: the stream is closed, so nothing was steered.
         if (closed) throw new RequestRefused("no_running_turn");
-        steered = true;
+        clearBackgroundSettle();
+        heldFinalResult = undefined;
+        awaitingSteeredAck = true;
         push(text);
       },
     };

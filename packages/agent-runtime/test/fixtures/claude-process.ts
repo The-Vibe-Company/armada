@@ -142,6 +142,141 @@ createInterface({ input: process.stdin }).on("line", (line) => {
       });
       return;
     }
+    if (
+      m.message.content === "orphaned-task-notifications" ||
+      m.message.content === "background-subagents" ||
+      m.message.content === "background-silent-exit"
+    ) {
+      const reply = (id: string, text: string, parent: string | null = null) =>
+        send({
+          type: "assistant",
+          uuid: crypto.randomUUID(),
+          session_id: "fixture-session",
+          parent_tool_use_id: parent,
+          message: {
+            id,
+            type: "message",
+            role: "assistant",
+            model: "claude-opus-5-5",
+            content: [{ type: "text", text }],
+            stop_reason: "end_turn",
+            stop_sequence: null,
+            usage: { input_tokens: 10, output_tokens: 5 },
+          },
+        });
+      const done = (fields: Record<string, unknown>) =>
+        send({
+          type: "result",
+          subtype: "success",
+          is_error: false,
+          uuid: crypto.randomUUID(),
+          session_id: "fixture-session",
+          duration_ms: 10,
+          duration_api_ms: 5,
+          num_turns: 1,
+          usage: { input_tokens: 10, output_tokens: 5 },
+          modelUsage: {},
+          permission_denials: [],
+          ...fields,
+        });
+      if (m.message.content === "orphaned-task-notifications") {
+        send({
+          type: "system",
+          subtype: "task_notification",
+          task_id: "orphan-1",
+          status: "stopped",
+          summary: "Background agent didn't finish before the previous session ended",
+          output_file: "",
+          session_id: "fixture-session",
+          uuid: crypto.randomUUID(),
+        });
+        send({
+          type: "command_lifecycle",
+          command_uuid: m.uuid,
+          state: "queued",
+          session_id: "fixture-session",
+          uuid: crypto.randomUUID(),
+        });
+        done({
+          duration_ms: 35,
+          duration_api_ms: 0,
+          num_turns: 0,
+          result: "",
+          origin: { kind: "task-notification" },
+          queued_turn_count: 0,
+          total_cost_usd: 0,
+        });
+        reply("real-user-reply", "Executed the user prompt after orphan notifications.");
+        done({
+          result: "Executed the user prompt after orphan notifications.",
+          origin: { kind: "human" },
+          total_cost_usd: 0.02,
+          user_message_uuid: m.uuid,
+          user_message_uuids: [m.uuid],
+        });
+        return;
+      }
+      const silent = m.message.content === "background-silent-exit";
+      const modelUsage = (inputTokens: number, outputTokens: number, costUSD: number) => ({
+        "claude-opus-5-5": {
+          inputTokens,
+          outputTokens,
+          cacheReadInputTokens: 0,
+          cacheCreationInputTokens: 0,
+          webSearchRequests: 0,
+          costUSD,
+          contextWindow: 200000,
+          maxOutputTokens: 16384,
+        },
+      });
+      send({
+        type: "system",
+        subtype: "background_tasks_changed",
+        session_id: "fixture-session",
+        uuid: crypto.randomUUID(),
+        tasks: [
+          { task_id: "bg-agent-1", task_type: "local_agent", subagent_type: "general-purpose", description: "dir 1" },
+          { task_id: "bg-agent-2", task_type: "local_agent", subagent_type: "general-purpose", description: "dir 2" },
+        ],
+      });
+      reply("bg-wait", "Waiting for 2 background workers.");
+      done({
+        result: "Waiting for 2 background workers.",
+        total_cost_usd: 0.01,
+        modelUsage: modelUsage(10, 5, 0.01),
+        user_message_uuid: m.uuid,
+        user_message_uuids: [m.uuid],
+      });
+      setTimeout(() => {
+        reply("sub-1", "subagent 1 output", "toolu_bg1");
+        send({
+          type: "system",
+          subtype: "background_tasks_changed",
+          session_id: "fixture-session",
+          uuid: crypto.randomUUID(),
+          tasks: [
+            { task_id: "bg-agent-2", task_type: "local_agent", subagent_type: "general-purpose", description: "dir 2" },
+          ],
+        });
+        send({
+          type: "system",
+          subtype: "background_tasks_changed",
+          session_id: "fixture-session",
+          uuid: crypto.randomUUID(),
+          tasks: [],
+        });
+        if (silent) return;
+        reply("bg-done", "Synthesized both background workers.");
+        done({
+          num_turns: 2,
+          result: "Synthesized both background workers.",
+          total_cost_usd: 0.05,
+          modelUsage: modelUsage(40, 20, 0.05),
+          user_message_uuid: crypto.randomUUID(),
+        });
+      }, 15);
+      return;
+    }
     if (m.message.content === "output-limit") {
       // The CLI reports a response cut by the model output limit as an assistant error frame,
       // then a failed result for the same turn.
