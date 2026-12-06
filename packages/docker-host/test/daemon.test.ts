@@ -2937,6 +2937,77 @@ test("an idle held poll with an unchanged ledger saves nothing until the status 
   expect(f.state().lastPollAt).toBe(new Date(clock).toISOString());
 });
 
+test("idle polls persist a server retention override only when it changes", async () => {
+  const { job, store, api, executor } = fixture();
+  const stoppedAt = 1_000_000;
+  let clock = stoppedAt;
+  let retentionSeconds = 3600;
+  const seed = await store.load();
+  seed.lastPollAt = new Date(clock).toISOString();
+  seed.activeTtl = [];
+  seed.retentionSeconds = retentionSeconds;
+  seed.retentionPolicyFromServer = true;
+  seed.retention = [
+    {
+      request: job.request,
+      requestId: job.requestId,
+      observedStoppedAt: stoppedAt,
+      deadline: stoppedAt + retentionSeconds * 1000,
+    },
+  ];
+  await store.save(seed);
+  const save = spyOn(store, "save");
+  api.poll = async () => ({ job: null, held: true, retentionSeconds });
+
+  for (let i = 0; i < 3; i++) {
+    clock += 1000;
+    expect(await tick(store, api, executor, false, () => clock)).toBe("held");
+  }
+  expect(save).toHaveBeenCalledTimes(0);
+
+  retentionSeconds = 7200;
+  clock += 1000;
+  expect(await tick(store, api, executor, false, () => clock)).toBe("held");
+  expect(save).toHaveBeenCalledTimes(1);
+  const reloaded = await store.load();
+  expect(reloaded.lastPollAt).toBe(seed.lastPollAt);
+  expect(reloaded.retentionSeconds).toBe(retentionSeconds);
+  expect(reloaded.retentionPolicyFromServer).toBe(true);
+  expect(reloaded.retention?.[0]).toMatchObject({
+    observedStoppedAt: stoppedAt,
+    deadline: stoppedAt + retentionSeconds * 1000,
+  });
+});
+
+test("a pending start cancels retention durably during job replay with an unchanged override", async () => {
+  const { job, store, api, executor } = fixture();
+  const retained = fixture().job;
+  const clock = 1_000_000;
+  const retentionSeconds = 3600;
+  const seed = await store.load();
+  seed.lastPollAt = new Date(clock).toISOString();
+  seed.activeTtl = [];
+  seed.receipts.push({ request: job.request, requestId: job.requestId, operation: "create", outcome: "completed" });
+  seed.retentionSeconds = retentionSeconds;
+  seed.retentionPolicyFromServer = true;
+  seed.retention = [
+    {
+      request: retained.request,
+      requestId: retained.requestId,
+      observedStoppedAt: clock,
+      deadline: clock + retentionSeconds * 1000,
+    },
+  ];
+  await store.save(seed);
+  api.poll = async () => ({ job, pendingStarts: [retained.request], retentionSeconds });
+  api.result = async () => {
+    expect((await store.load()).retention).toEqual([]);
+  };
+
+  expect(await tick(store, api, executor, false, () => clock)).toBe("worked");
+  expect((await store.load()).retention).toEqual([]);
+});
+
 test("a completed delete compacts its generation's history, keeps replay fences and prunes its claims", async () => {
   const f = fixture("delete");
   const request = f.job.request;

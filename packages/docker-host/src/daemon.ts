@@ -499,7 +499,9 @@ async function admitLocked(
   state.retention ??= [];
   let baseline = JSON.stringify(state);
   const saveIfChanged = async () => {
-    if (JSON.stringify(state) !== baseline) await store.save(state);
+    if (JSON.stringify(state) === baseline) return;
+    await store.save(state);
+    baseline = JSON.stringify(state);
   };
   const retentionSeconds = state.retentionSeconds ?? 86400;
   if (!Number.isSafeInteger(retentionSeconds) || retentionSeconds < 0) throw Error("Invalid retention policy");
@@ -747,11 +749,14 @@ async function admitLocked(
     if (polled.retentionSeconds !== undefined) {
       const seconds = polled.retentionSeconds;
       if (!Number.isSafeInteger(seconds) || seconds < 0) throw Error("Invalid retention policy");
-      state.retentionSeconds = seconds;
-      state.retentionPolicyFromServer = true;
-      for (const entry of state.retention)
-        if (!entry.deleted) entry.deadline = deadline(entry.request, entry.observedStoppedAt!);
-      await store.save(state);
+      if (state.retentionSeconds !== seconds) state.retentionSeconds = seconds;
+      if (!state.retentionPolicyFromServer) state.retentionPolicyFromServer = true;
+      for (const entry of state.retention) {
+        if (entry.deleted) continue;
+        const nextDeadline = deadline(entry.request, entry.observedStoppedAt!);
+        if (entry.deadline !== nextDeadline) entry.deadline = nextDeadline;
+      }
+      await saveIfChanged();
     }
   }
   if (!state.activeTtl) {
