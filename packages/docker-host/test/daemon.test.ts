@@ -2797,7 +2797,7 @@ test("an idle held poll with an unchanged ledger saves nothing until the status 
   };
   const options = { running: new Set([crypto.randomUUID()]), dispatch: () => {} };
   for (let i = 0; i < 3; i++) {
-    clock += 9_000;
+    clock += 8_000;
     expect(await tick(store, api, f.executor, false, () => clock, options)).toBe("held");
   }
   expect(saves).toBe(0);
@@ -2870,24 +2870,48 @@ test("a completed delete compacts its generation's history, keeps replay fences 
   expect(f.executed).toEqual([]);
 });
 
-test("the retention scanner never schedules or reports a generation the server already deleted", async () => {
-  const f = fixture();
+test("a server-driven delete ends local retention for its generation and nothing reports it cleaned", async () => {
+  const f = fixture("delete");
   const cleaned: string[] = [];
+  const reclaimed: string[] = [];
+  let clock = 1_000_000;
   const seed = await f.store.load();
-  seed.receipts.push(
-    { ...structuredClone(f.job), operation: "create", outcome: "completed" },
-    { requestId: crypto.randomUUID(), request: f.job.request, operation: "delete", outcome: "completed" },
-  );
+  seed.receipts.push({
+    requestId: crypto.randomUUID(),
+    request: f.job.request,
+    operation: "create",
+    outcome: "completed",
+  });
+  seed.retention = [
+    {
+      request: f.job.request,
+      requestId: seed.receipts[0]!.requestId,
+      deadline: clock + 60_000,
+      observedStoppedAt: clock,
+    },
+  ];
   await f.store.save(seed);
-  f.api.poll = async () => ({ job: null });
+  let delivered = false;
+  f.api.poll = async () => {
+    if (delivered) return { job: null };
+    delivered = true;
+    return { job: structuredClone(f.job) };
+  };
   f.api.cleaned = async (_state, requestId) => {
     cleaned.push(requestId);
   };
-  f.executor.isAbsent = async () => true;
+  f.executor.isAbsent = async () => f.executed.includes("delete");
   f.executor.isStopped = async () => true;
-  expect(await tick(f.store, f.api, f.executor)).toBe("idle");
-  expect(await tick(f.store, f.api, f.executor)).toBe("idle");
-  expect(f.state().retention ?? []).toEqual([]);
+  f.executor.deleteStopped = async (request) => {
+    reclaimed.push(request.sandboxId);
+  };
+  expect(await tick(f.store, f.api, f.executor, false, () => clock)).toBe("worked");
+  clock += 120_000;
+  expect(await tick(f.store, f.api, f.executor, false, () => clock)).toBe("idle");
+  expect(await tick(f.store, f.api, f.executor, false, () => clock)).toBe("idle");
+  expect(f.executed).toEqual(["delete"]);
+  expect(f.state().retention).toEqual([]);
+  expect(reclaimed).toEqual([]);
   expect(cleaned).toEqual([]);
 });
 
@@ -2900,51 +2924,72 @@ test("runJobs admits a bootstrap the server hands out while the create result is
     bootstrap: bootstrapDescriptor(),
     request: create.request,
   };
+  const stop: Job = { requestId: crypto.randomUUID(), operation: "stop", request: create.request };
   const reporting = Promise.withResolvers<void>();
   const booted = Promise.withResolvers<void>();
   const slept = Promise.withResolvers<void>();
+  const createAcked = Promise.withResolvers<void>();
+  const stopAcked = Promise.withResolvers<void>();
   const acknowledged: string[] = [];
+  let booting = false;
+  let stoppedWhileBooting = false;
   let bootedBeforeCreateAck = false;
   let polls = 0;
   const api: Api = {
     ...f.api,
-    async poll() {
+    async poll(_state, options) {
       polls++;
       if (polls === 1) return { job: structuredClone(create), held: true };
       if (polls === 2) {
         await reporting.promise;
         return { job: structuredClone(bootstrap), held: true };
       }
-      await Promise.race([booted.promise, slept.promise]);
-      return acknowledged.includes(bootstrap.requestId) || polls > 4
-        ? { job: null, held: true }
-        : { job: structuredClone(bootstrap), held: true };
+      if (polls === 3) {
+        await createAcked.promise;
+        await new Promise((resolve) => setImmediate(resolve));
+      }
+      if (options?.running?.includes(stop.requestId)) await stopAcked.promise;
+      if (acknowledged.includes(stop.requestId)) {
+        await new Promise((resolve) => setImmediate(resolve));
+        slept.resolve();
+        return { job: null, held: true };
+      }
+      return { job: structuredClone(stop), held: true };
     },
     async result(_state, receipt) {
       if (receipt.requestId === create.requestId) {
         reporting.resolve();
         await Promise.race([booted.promise, slept.promise]);
-        bootedBeforeCreateAck = !acknowledged.includes(create.requestId) && polls >= 2;
+        bootedBeforeCreateAck = polls >= 2 && booting;
       }
       acknowledged.push(receipt.requestId);
+      if (receipt.requestId === create.requestId) createAcked.resolve();
+      if (receipt.requestId === stop.requestId) stopAcked.resolve();
     },
   };
   const executor: Executor = {
     ...f.executor,
     create: async () => {},
     startRuntime: async () => {
+      booting = true;
       booted.resolve();
+      await slept.promise;
+      booting = false;
+    },
+    stop: async () => {
+      stoppedWhileBooting = booting;
     },
   };
   const sleeps: number[] = [];
   await runJobs(f.store, api, executor, {
-    stopping: () => acknowledged.length === 2 || polls > 4,
+    stopping: () => acknowledged.length === 3,
     async sleep(ms) {
       sleeps.push(ms);
       slept.resolve();
     },
   });
-  expect(sleeps).toEqual([]);
   expect(bootedBeforeCreateAck).toBe(true);
-  expect(acknowledged).toEqual([create.requestId, bootstrap.requestId]);
+  expect(stoppedWhileBooting).toBe(false);
+  expect(sleeps.length).toBeGreaterThan(0);
+  expect(acknowledged).toEqual([create.requestId, bootstrap.requestId, stop.requestId]);
 });

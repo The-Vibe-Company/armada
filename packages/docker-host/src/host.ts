@@ -126,13 +126,13 @@ export async function fileStore(directory: string) {
         await unlink(temporary).catch(() => {});
         throw error;
       }
-      validated = await identity();
       const folder = await open(directory, constants.O_RDONLY);
       try {
         await folder.sync();
       } finally {
         await folder.close();
       }
+      validated = await identity().catch(() => null);
     },
     async lock() {
       let lockName = "daemon.lock";

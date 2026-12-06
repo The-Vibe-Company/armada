@@ -354,7 +354,7 @@ export const DOCKER_HOST_CONCURRENT_JOBS = 4;
 export const DOCKER_HOST_POLL_WAIT_SECONDS = 20;
 const MAX_POLL_EXCLUSIONS = 16;
 export const DOCKER_HOST_IDLE_MS = 20_000;
-export const DOCKER_HOST_HEARTBEAT_MS = 30_000;
+export const DOCKER_HOST_HEARTBEAT_MS = 25_000;
 
 export async function runJobs(
   store: Store,
@@ -1072,7 +1072,7 @@ async function admitLocked(
         (receipt.operation === "resume" && generationKey(claim) === generationKey(receipt.request))
       )
         claim.active = false;
-    if (receipt.operation === "resume" && receipt.outcome === "completed")
+    if ((receipt.operation === "resume" || receipt.operation === "delete") && receipt.outcome === "completed")
       latest.retention = (latest.retention ?? []).filter(
         (entry) => generationKey(entry.request) !== generationKey(receipt.request),
       );
