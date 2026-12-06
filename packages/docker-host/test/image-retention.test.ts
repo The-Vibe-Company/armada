@@ -133,127 +133,135 @@ test("startup reaps only the installation's precisely named builder container", 
   expect(removed).toEqual([["container", "rm", "--force", owned]]);
 });
 
-test("snapshot collection removes only authorized installation images by ID without force", async () => {
-  const repos = [3, 4, 5, 6, 7].map((n) => `armada-snapshot-${uuid(1)}-${uuid(n)}`);
-  const removed: string[][] = [];
-  let authorized = false;
-  await cleanupSnapshotImages(
-    {
-      async run(args) {
-        if (args[1] === "ls") return { exitCode: 0, stdout: repos.join("\n") };
-        if (args[1] === "rm") {
-          removed.push([...args]);
-          return { exitCode: 0, stdout: "" };
-        }
-        const tag = args.at(-1)!;
-        const n = repos.indexOf(tag.replace(":latest", "")) + 3;
-        return {
-          exitCode: 0,
-          stdout: [
-            id(n),
-            n === 5 || (n === 7 && authorized) ? [tag, "keep:latest"] : [tag],
-            n === 4 ? [`${repos[n - 3]}@${id(n)}`] : [],
-            uuid(1),
-            n === 6 ? uuid(9) : uuid(2),
-            uuid(n),
-            uuid(7),
-          ]
-            .map((value) => JSON.stringify(value))
-            .join(","),
-        };
-      },
-    },
-    uuid(1),
-    uuid(2),
-    async (candidates) => {
-      expect(candidates.map(({ id }) => id)).toEqual([uuid(3), uuid(4), uuid(7)]);
-      authorized = true;
-      return new Set([uuid(3), uuid(4), uuid(5), uuid(6), uuid(7)]);
-    },
-  );
-  expect(removed).toEqual([3, 4].map((n) => ["image", "rm", "--no-prune", id(n)]));
-});
+type FakeImage = { tags: string[]; digests?: string[] | null; host?: string; snapshot?: string };
 
-function fakeSnapshotDocker(numbers: number[]) {
+function fakeSnapshotEngine(numbers: number[]) {
   const repo = (n: number) => `armada-snapshot-${uuid(1)}-${uuid(n)}`;
-  const images = new Map(numbers.map((n) => [id(n), `${repo(n)}:latest`]));
-  const containers = new Map<string, string>();
+  const images = new Map<string, FakeImage>(numbers.map((n) => [id(n), { tags: [`${repo(n)}:latest`] }]));
+  const containers = new Map<string, string>([["e".repeat(64), id(99)]]);
+  const stopped = new Set<string>(["e".repeat(64)]);
   const failing = new Set<string>();
-  const calls: string[][] = [];
+  const requests: string[] = [];
   let beforeRemove = (_image: string) => {};
-  const ok = (lines: string[]) => ({ exitCode: 0, stdout: lines.map((line) => `${line}\n`).join("") });
-  const cli = {
-    async run(args: readonly string[]) {
-      calls.push([...args]);
-      const target = args.at(-1)!;
-      if (failing.has(args.slice(0, 2).join(" "))) return { exitCode: 1, stdout: "" };
-      if (args[0] === "container") {
-        if (target.startsWith("ancestor=")) {
-          const image = target.slice("ancestor=".length);
-          return ok([...containers].filter(([, used]) => used === image).map(([container]) => container));
-        }
-        return ok([...containers.values()]);
+  const engine = createDockerEngineClient("unix:///test.sock", {
+    async fetch(url, init) {
+      const { pathname, searchParams } = new URL(url);
+      const method = init.method ?? "GET";
+      requests.push(`${method} ${decodeURIComponent(pathname)}${new URL(url).search}`);
+      const [, kind, ref, action] = decodeURIComponent(pathname).split("/");
+      const filters = JSON.parse(searchParams.get("filters") ?? "{}") as Record<string, string[]>;
+      if (failing.has(`${method} ${kind}`)) return new Response(null, { status: 500 });
+      if (kind === "containers")
+        return Response.json(
+          [...containers]
+            .filter(([container]) => searchParams.get("all") === "1" || !stopped.has(container))
+            .filter(([, image]) => !filters.ancestor || filters.ancestor.includes(image))
+            .map(([Id, ImageID]) => ({ Id, ImageID })),
+        );
+      if (ref === "json") return Response.json([...images].map(([Id, image]) => ({ Id, RepoTags: image.tags })));
+      const found = [...images].find(([image, { tags }]) => image === ref || tags.includes(ref!));
+      if (method === "DELETE") {
+        expect(searchParams.get("noprune")).toBe("1");
+        expect(searchParams.has("force")).toBe(false);
+        beforeRemove(ref!);
+        if (failing.has(ref!) || [...containers.values()].includes(ref!)) return new Response(null, { status: 409 });
+        if (!images.delete(ref!)) return new Response(null, { status: 404 });
+        return Response.json([{ Deleted: ref }]);
       }
-      if (args[1] === "ls" && target === "{{.Repository}}")
-        return ok([...images.values()].map((t) => t.split(":")[0]!));
-      if (args[1] === "ls") return ok([...images].map(([image, tag]) => `${image} ${tag}`));
-      if (args[1] === "rm") {
-        beforeRemove(target);
-        if (failing.has(target) || [...containers.values()].includes(target)) return { exitCode: 1, stdout: "" };
-        images.delete(target);
-        return ok([]);
-      }
-      const image = [...images].find(([, tag]) => tag === target)?.[0];
-      if (!image) return { exitCode: 1, stdout: "" };
-      const fields = [image, [target], null, uuid(1), uuid(2), uuid(Number(image.slice(-2))), uuid(7)];
-      return { exitCode: 0, stdout: fields.map((field) => JSON.stringify(field)).join(",") };
+      if (!found || action !== "json") return new Response(null, { status: 404 });
+      const [image, { tags, digests = null, host = uuid(2), snapshot }] = found;
+      return Response.json({
+        Id: image,
+        RepoTags: tags,
+        RepoDigests: digests,
+        Config: {
+          Labels: {
+            "dev.armada.environment.installation": uuid(1),
+            "dev.armada.environment.host": host,
+            "dev.armada.environment.snapshot": snapshot ?? uuid(Number(image.slice(-2))),
+            "dev.armada.environment.generation": uuid(7),
+          },
+        },
+      });
     },
-  };
+  });
   return {
+    repo,
     images,
     containers,
+    stopped,
     failing,
-    calls,
+    requests,
     onRemove: (hook: (image: string) => void) => {
       beforeRemove = hook;
     },
-    removals: () => calls.filter(([, verb]) => verb === "rm").map((args) => args.at(-1)),
-    sweep: () => cleanupSnapshotImages(cli, uuid(1), uuid(2), async (c) => new Set(c.map((image) => image.id))),
+    removals: () => requests.filter((r) => r.startsWith("DELETE ")).map((r) => r.slice(15, -10)),
+    sweep: (authorize = async (c: { id: string }[]) => new Set(c.map((image) => image.id))) =>
+      cleanupSnapshotImages(engine, uuid(1), uuid(2), authorize),
   };
 }
 
-test("snapshot collection reports persistent removal errors and reclaims in-use images once released", async () => {
-  const docker = fakeSnapshotDocker([3, 4, 5, 6]);
-  docker.containers.set("c".repeat(64), id(4));
-  docker.failing.add(id(5));
+test("snapshot collection removes only authorized installation images by ID on a populated host", async () => {
+  const docker = fakeSnapshotEngine([3, 4, 5, 6, 7, 8]);
+  docker.images.get(id(4))!.digests = [`${docker.repo(4)}@${id(4)}`];
+  docker.images.get(id(5))!.tags.push("keep:latest");
+  docker.images.get(id(6))!.host = uuid(9);
+  docker.images.get(id(8))!.digests = ["foreign@sha256:x"];
+  docker.images.set(id(9), { tags: [`${docker.repo(10)}:latest`] });
+  docker.images.set(id(11), { tags: ["armada-snapshot-other:latest"] });
+  let authorized = false;
   docker.onRemove((image) => {
-    if (image === id(6)) docker.containers.set("d".repeat(64), id(6));
+    if (image === id(3)) docker.images.get(id(7))!.tags.push("keep:latest");
   });
-  await expect(docker.sweep()).rejects.toThrow(new DockerMachineError("docker_failed"));
-  expect(docker.removals()).toEqual([id(3), id(5), id(6)]);
-  expect([...docker.images.keys()]).toEqual([id(4), id(5), id(6)]);
-  expect(docker.calls.filter((args) => args.includes("--force") || (args[1] === "rm" && args[0] !== "image"))).toEqual(
-    [],
+  await docker.sweep(async (candidates) => {
+    expect(candidates.map(({ id }) => id)).toEqual([uuid(3), uuid(4), uuid(7)]);
+    authorized = true;
+    return new Set([uuid(3), uuid(4), uuid(5), uuid(6), uuid(7)]);
+  });
+  expect(authorized).toBe(true);
+  expect(docker.removals()).toEqual([id(3), id(4)]);
+  expect(docker.requests[0]).toBe(
+    `GET /images/json?filters=${encodeURIComponent(JSON.stringify({ reference: [`armada-snapshot-${uuid(1)}-*`] }))}`,
   );
+  expect(docker.requests).toContain("GET /containers/json?all=1");
+});
 
-  docker.failing.delete(id(5));
+test("snapshot collection protects images of running or stopped containers until released", async () => {
+  const docker = fakeSnapshotEngine([3, 4, 5]);
+  docker.containers.set("c".repeat(64), id(4));
+  docker.onRemove((image) => {
+    if (image === id(5)) {
+      docker.containers.set("d".repeat(64), id(5));
+      docker.stopped.add("d".repeat(64));
+    }
+  });
+  await docker.sweep();
+  expect(docker.removals()).toEqual([id(3), id(5)]);
+  expect([...docker.images.keys()]).toEqual([id(4), id(5)]);
+
   docker.containers.clear();
   docker.onRemove(() => {});
-  docker.calls.length = 0;
+  docker.requests.length = 0;
   await docker.sweep();
-  expect(docker.removals()).toEqual([id(4), id(5), id(6)]);
+  expect(docker.removals()).toEqual([id(4), id(5)]);
   expect(docker.images.size).toBe(0);
 });
 
-test("snapshot collection reports a failed removal whose retention cannot be proven", async () => {
-  for (const query of ["container ls", "image ls"]) {
-    const docker = fakeSnapshotDocker([3]);
-    docker.failing.add(id(3));
-    docker.onRemove(() => docker.failing.add(query));
-    await expect(docker.sweep()).rejects.toBeInstanceOf(DockerMachineError);
+test("snapshot collection reports persistent Engine removal errors", async () => {
+  const docker = fakeSnapshotEngine([3, 4]);
+  docker.failing.add(id(3));
+  await expect(docker.sweep()).rejects.toThrow(new DockerMachineError("docker_failed"));
+  expect(docker.removals()).toEqual([id(3), id(4)]);
+  expect([...docker.images.keys()]).toEqual([id(3)]);
+
+  for (const query of ["GET containers", "GET images"]) {
+    const unproven = fakeSnapshotEngine([3]);
+    unproven.failing.add(id(3));
+    unproven.onRemove(() => unproven.failing.add(query));
+    await expect(unproven.sweep()).rejects.toBeInstanceOf(DockerMachineError);
   }
-  const docker = fakeSnapshotDocker([3]);
-  docker.failing.add("container ls");
-  await expect(docker.sweep()).rejects.toThrow("Snapshot container inventory unavailable");
-  expect(docker.removals()).toEqual([]);
+  const blind = fakeSnapshotEngine([3]);
+  blind.failing.add("GET containers");
+  await expect(blind.sweep()).rejects.toBeInstanceOf(DockerEngineError);
+  expect(blind.removals()).toEqual([]);
 });

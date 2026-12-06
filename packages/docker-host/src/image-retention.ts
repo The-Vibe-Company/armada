@@ -66,11 +66,7 @@ export async function cleanupOfficialImages(engine: DockerEngineClient): Promise
       Config: { Labels: Labels ?? {} },
     } satisfies Image;
   });
-  const containers = await engine.json<{ ImageID?: unknown }[]>("/containers/json?all=1");
-  if (!Array.isArray(containers)) throw Error("Invalid container inventory");
-  const used = containers.map((container) => container?.ImageID);
-  if (used.some((id) => typeof id !== "string" || !imageId.test(id))) throw Error("Invalid container image inventory");
-  const candidate = supersededOfficialImages(images, used as string[])[0];
+  const candidate = supersededOfficialImages(images, await containerImages(engine))[0];
   if (candidate) await engine.remove(`/images/${encodeURIComponent(candidate)}`);
 }
 
@@ -112,9 +108,25 @@ export async function cleanupSnapshotBuilders(cli: DockerMachineCli, installatio
 }
 
 type SnapshotImage = { id: string; generation: string; image_id: string };
+type ImageInspect = {
+  Id?: unknown;
+  RepoTags?: unknown;
+  RepoDigests?: unknown;
+  Config?: { Labels?: Record<string, unknown> | null } | null;
+};
+
+async function containerImages(engine: DockerEngineClient) {
+  const containers = await engine.json<{ ImageID?: unknown }[]>("/containers/json?all=1");
+  if (!Array.isArray(containers)) throw Error("Invalid container inventory");
+  const used = containers.map((container) => container?.ImageID);
+  if (used.some((id) => typeof id !== "string" || !imageId.test(id))) throw Error("Invalid container image inventory");
+  return used as string[];
+}
+
+const filters = (value: Record<string, string[]>) => encodeURIComponent(JSON.stringify(value));
 
 export async function cleanupSnapshotImages(
-  cli: DockerMachineCli,
+  engine: DockerEngineClient,
   installationId: string,
   hostId: string,
   authorize: (candidates: SnapshotImage[]) => Promise<ReadonlySet<string>>,
@@ -122,24 +134,26 @@ export async function cleanupSnapshotImages(
 ) {
   if (!validId(installationId) || !validId(hostId)) throw Error("Invalid snapshot installation");
   const prefix = `armada-snapshot-${installationId}-`;
-  const inventory = await cli.run(["image", "ls", "--filter", `reference=${prefix}*`, "--format", "{{.Repository}}"]);
-  if (inventory.exitCode !== 0) throw Error("Snapshot image inventory unavailable");
-  const repositories = [...new Set(inventory.stdout.trim().split("\n"))].filter(
-    (repo) => repo.startsWith(prefix) && validId(repo.slice(prefix.length)),
+  const inventory = await engine.json<{ RepoTags?: unknown }[]>(
+    `/images/json?filters=${filters({ reference: [`${prefix}*`] })}`,
   );
-  const format = [
-    "{{json .Id}}",
-    "{{json .RepoTags}}",
-    "{{json .RepoDigests}}",
-    ...[labels.installation, labels.host, labels.snapshot, labels.generation].map(
-      (label) => `{{json (index .Config.Labels "${label}")}}`,
-    ),
-  ].join(",");
+  if (!Array.isArray(inventory)) throw Error("Snapshot image inventory unavailable");
+  const tags = inventory.flatMap((image) => (Array.isArray(image?.RepoTags) ? image.RepoTags : []));
+  const repositories = [
+    ...new Set(tags.filter((tag) => typeof tag === "string").map((tag) => tag.slice(0, tag.lastIndexOf(":")))),
+  ].filter((repo) => repo.startsWith(prefix) && validId(repo.slice(prefix.length)));
   async function inspectSnapshot(repo: string) {
     const tag = `${repo}:latest`;
-    const inspected = await cli.run(["image", "inspect", "--format", format, tag]);
-    if (inspected.exitCode !== 0) return;
-    const [digest, tags, digests, installation, host, id, generation]: unknown[] = JSON.parse(`[${inspected.stdout}]`);
+    const inspected = await engine.inspect<ImageInspect>(`/images/${encodeURIComponent(tag)}/json`);
+    if (!inspected) return;
+    const { Id: digest, RepoTags: tags, RepoDigests: digests } = inspected;
+    const label = (key: string) => inspected.Config?.Labels?.[key];
+    const [installation, host, id, generation] = [
+      labels.installation,
+      labels.host,
+      labels.snapshot,
+      labels.generation,
+    ].map(label);
     if (
       typeof digest === "string" &&
       imageId.test(digest) &&
@@ -156,24 +170,17 @@ export async function cleanupSnapshotImages(
     )
       return { id, generation, image_id: digest };
   }
-  async function lines(argv: string[]) {
-    const result = await cli.run(argv);
-    return result.exitCode === 0 ? result.stdout.trim().split("\n").filter(Boolean) : undefined;
-  }
   async function retainedByDocker({ id, image_id }: SnapshotImage) {
-    const users = await lines([
-      "container",
-      "ls",
-      "--all",
-      "--quiet",
-      "--no-trunc",
-      "--filter",
-      `ancestor=${image_id}`,
-    ]);
-    const refs = await lines(["image", "ls", "--no-trunc", "--format", "{{.ID}} {{.Repository}}:{{.Tag}}"]);
-    if (!users || !refs) return false;
-    const own = refs.filter((ref) => ref.startsWith(`${image_id} `));
-    return users.length > 0 || own.length !== 1 || own[0] !== `${image_id} ${prefix}${id}:latest`;
+    try {
+      const users = await engine.json<unknown[]>(`/containers/json?all=1&filters=${filters({ ancestor: [image_id] })}`);
+      const image = await engine.inspect<ImageInspect>(`/images/${encodeURIComponent(image_id)}/json`);
+      if (!Array.isArray(users)) return false;
+      if (users.length > 0 || !image) return true;
+      const own = image.RepoTags;
+      return Array.isArray(own) && (own.length !== 1 || own[0] !== `${prefix}${id}:latest`);
+    } catch {
+      return false;
+    }
   }
   let failed = false;
   sweep: for (let offset = 0; offset < repositories.length; offset += 50) {
@@ -185,16 +192,18 @@ export async function cleanupSnapshotImages(
     }
     if (!candidates.length) continue;
     const approved = await authorize(candidates);
-    const used = await lines(["container", "ls", "--all", "--no-trunc", "--format", "{{.ImageID}}"]);
-    if (!used) throw Error("Snapshot container inventory unavailable");
+    const used = await containerImages(engine);
     for (const candidate of candidates) {
       if (stopping()) break sweep;
       if (!approved.has(candidate.id) || used.includes(candidate.image_id)) continue;
       const current = await inspectSnapshot(prefix + candidate.id);
-      // WARNING: Removing by tag or with force bypasses Docker's in-use and additional tag protections.
+      // WARNING: Removing by tag, with force or without noprune bypasses Docker's in-use, tag and parent protections.
       if (stopping() || current?.image_id !== candidate.image_id) continue;
-      const removal = await cli.run(["image", "rm", "--no-prune", candidate.image_id]);
-      if (removal.exitCode !== 0 && !(await retainedByDocker(candidate))) failed = true;
+      try {
+        await engine.remove(`/images/${encodeURIComponent(candidate.image_id)}?noprune=1`);
+      } catch {
+        if (!(await retainedByDocker(candidate))) failed = true;
+      }
     }
   }
   if (failed) throw new DockerMachineError("docker_failed");
