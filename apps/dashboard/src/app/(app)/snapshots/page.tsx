@@ -15,7 +15,12 @@ import { ActionForm, SubmitButton } from "@/components/action-form";
 import { CopyButton } from "@/components/copy-button";
 import { Disclosure } from "@/components/disclosure";
 import { DockerLaunchLimitList } from "@/components/docker-launch-limit-list";
-import { SnapshotBuildRefresh, SnapshotCreateChoice, SnapshotRebuildDialog } from "@/components/docker-snapshot-forms";
+import {
+  RemoveDockerSnapshot,
+  SnapshotBuildRefresh,
+  SnapshotCreateChoice,
+  SnapshotRebuildDialog,
+} from "@/components/docker-snapshot-forms";
 import { EnvironmentTemplates } from "@/components/environment-templates";
 import { GoldenCreateDialog } from "@/components/golden-create-dialog";
 import { GoldenForm } from "@/components/golden-form";
@@ -246,7 +251,11 @@ export default async function GoldensPage({ searchParams }: Props) {
 
   const notices = (
     <>
-      <SnapshotBuildRefresh building={snapshots.some((row) => row.status === "building")} />
+      <SnapshotBuildRefresh
+        snapshots={snapshots.flatMap(({ id, name, status, progress }) =>
+          status === "building" ? [{ id, name, ...(progress ? { progress } : {}) }] : [],
+        )}
+      />
       {snapshotsUnavailable && (
         <Alert variant="destructive">
           <TriangleAlertIcon />
@@ -983,6 +992,15 @@ function dockerSnapshotRow(
             />
           </PanelSection>
         )}
+        {snapshot.status !== "building" &&
+          (snapshot.ownerId === context.viewerId || context.orgs.get(snapshot.orgId)?.role === "admin") && (
+            <RemoveDockerSnapshot
+              key={snapshot.id}
+              orgId={snapshot.orgId}
+              snapshotId={snapshot.id}
+              name={snapshot.name}
+            />
+          )}
         <PanelSection title="Repositories">
           <ul className="space-y-2 text-sm">
             {repos.map((repo) => (

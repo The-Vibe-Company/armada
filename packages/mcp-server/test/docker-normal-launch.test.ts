@@ -14,6 +14,7 @@ import {
   LaunchError,
   officialSandboxImage,
   ProviderError,
+  parseDockerSnapshotRecord,
   type SandboxListMetadata,
   type Sql,
   VaultError,
@@ -3990,6 +3991,76 @@ test("a verified receipt publishes an organization snapshot through the daemon r
   expect(await f.snapshots.command(f.caller, "get", { org: f.actor.orgId, id: requestId })).toMatchObject({
     snapshot: { status: "ready", visibility: "org", baselineVersion: SNAPSHOT_BASELINE_VERSION },
   });
+});
+
+test("snapshot progress is closed, host and generation fenced, and visible only while building", async () => {
+  const f = await snapshotFixture();
+  const org = f.actor.orgId;
+  const id = randomUUID();
+  await f.snapshots.command(f.caller, "create", {
+    org,
+    hostId: f.hostId,
+    requestId: id,
+    name: "progress",
+    config: f.config,
+  });
+  const job = await hosts.poll(f.hostToken, f.installationId, VERSION);
+  if (job?.operation !== "buildSnapshot") throw Error("missing snapshot build");
+  const route = createDockerHostRoutes(
+    hosts,
+    async (request) => ({
+      ok: true,
+      caller: request.headers.has("authorization") ? f.caller : f.adminCaller,
+    }),
+    { snapshots: f.snapshots },
+  );
+  const post = (path: string, body: object, token?: string) =>
+    route(
+      new Request(`https://fixture.example/api/${path}`, {
+        method: "POST",
+        headers: {
+          [DOCKER_HOST_PROTOCOL_HEADER]: String(DOCKER_HOST_PROTOCOL),
+          ...(token ? { authorization: `Bearer ${token}` } : {}),
+        },
+        body: JSON.stringify(body),
+      }),
+    );
+  const body = {
+    installationId: f.installationId,
+    requestId: job.requestId,
+    generation: job.request.generation,
+    progress: { phase: "running_init", elapsedMs: 1200 },
+  };
+  const send = (patch: Partial<typeof body> = {}, token = f.hostToken) =>
+    post("docker-host/snapshot-progress", { ...body, ...patch }, token);
+  expect((await send({ progress: { ...body.progress, phase: "private-output" } }))?.status).toBe(400);
+  expect((await send({ progress: { ...body.progress, elapsedMs: -1 } }))?.status).toBe(400);
+  const extraOutput = { ...body.progress, output: "private-output" };
+  expect((await send({ progress: extraOutput }))?.status).toBe(400);
+  expect((await send({ generation: randomUUID() }))?.status).toBe(401);
+  expect((await send({}, "a".repeat(64)))?.status).toBe(401);
+  expect((await send())?.status).toBe(204);
+  expect((await send({ progress: { phase: "checking_out", elapsedMs: 100 } }))?.status).toBe(204);
+
+  const get = async () => {
+    const response = await post("v1/docker/snapshots/get", { org, id }, "fixture");
+    if (!response?.ok) throw Error("missing snapshot");
+    const { snapshot } = (await response.json()) as { snapshot: unknown };
+    return { record: parseDockerSnapshotRecord(snapshot), wire: snapshot };
+  };
+  expect((await post("v1/docker/snapshots/get", { org, id }))?.status).toBe(404);
+  const { record: reading } = await get();
+  expect(reading.progress).toEqual({ phase: "running_init", elapsedMs: expect.any(Number) });
+  expect(reading.progress?.elapsedMs ?? -1).toBeGreaterThanOrEqual(1200);
+  expect(await (await post("v1/docker/snapshots/list", { org }, "fixture"))?.json()).toMatchObject({
+    snapshots: [{ id, progress: { phase: "running_init" } }],
+  });
+
+  await hosts.complete(f.hostToken, f.installationId, { requestId: id, outcome: "failed" });
+  expect((await send())?.status).toBe(401);
+  const settled = await get();
+  expect(settled.record.status).toBe("failed");
+  expect(settled.wire).not.toHaveProperty("progress");
 });
 
 test("a downgrade after snapshot admission cannot publish an unverified snapshot", async () => {

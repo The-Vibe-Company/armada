@@ -2,6 +2,11 @@ import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import {
+  DOCKER_SNAPSHOT_BUILD_PHASES,
+  type DockerSnapshotBuildProgress,
+  MAX_DOCKER_SNAPSHOT_BUILD_MS,
+} from "./docker-api.ts";
 import { type DockerHostJob, parseDockerHostJob } from "./docker-host-job.ts";
 import { DOCKER_LOCAL_IMAGE_LABELS } from "./docker-image.ts";
 import type { DockerMachineCli } from "./docker-machine.ts";
@@ -26,6 +31,26 @@ import {
 export interface DockerSnapshotBuildReceipt {
   imageId: string;
   baselineVersion: number | null;
+}
+
+export type ReportSnapshotBuildProgress = (progress: DockerSnapshotBuildProgress) => void;
+type BuildPhase = DockerSnapshotBuildProgress["phase"];
+
+export function snapshotBuildProgressParser(buildId: string, report: (phase: BuildPhase) => void) {
+  let pending: string | null = "";
+  return (chunk: string) => {
+    const lines = chunk.split("\n");
+    for (const line of lines.slice(0, -1)) {
+      if (pending !== null) {
+        const marker = /^#\d+ \d+(?:\.\d+)? ARMADA_SNAPSHOT_PHASE ([0-9a-f-]{36}) ([a-z_]+)\r?$/.exec(pending + line);
+        const phase = DOCKER_SNAPSHOT_BUILD_PHASES.find((phase) => phase === marker?.[2]);
+        if (phase && marker?.[1] === buildId) report(phase);
+      }
+      pending = "";
+    }
+    const tail = lines.at(-1)!;
+    pending = pending !== null && pending.length + tail.length <= 160 ? pending + tail : null;
+  };
 }
 
 export class DockerSnapshotBaselineError extends Error {
@@ -140,10 +165,12 @@ export async function buildDockerSnapshot(
     hostId: string;
     cli: DockerMachineCli;
     now(): number;
+    monotonicNow?: () => number;
     limits?: () => DockerSandboxLimits;
   },
   input: Extract<DockerHostJob, { operation: "buildSnapshot" }>,
   recoverOnly = false,
+  report?: ReportSnapshotBuildProgress,
 ): Promise<DockerSnapshotBuildReceipt> {
   const job = parseDockerHostJob(input);
   if (job.operation !== "buildSnapshot") throw Error("Snapshot build denied.");
@@ -163,6 +190,17 @@ export async function buildDockerSnapshot(
       .digest("hex"),
   };
   let directory: string | undefined;
+  const clock = options.monotonicNow ?? (() => performance.now());
+  const startedAt = clock();
+  let reportedIndex = -1;
+  const emit = (phase: BuildPhase) => {
+    const index = DOCKER_SNAPSHOT_BUILD_PHASES.indexOf(phase);
+    if (index <= reportedIndex) return;
+    reportedIndex = index;
+    const elapsedMs = Math.floor(Math.min(MAX_DOCKER_SNAPSHOT_BUILD_MS, Math.max(0, clock() - startedAt)));
+    report?.({ phase, elapsedMs });
+  };
+  const onBuildStderr = report && snapshotBuildProgressParser(job.requestId, emit);
   const remaining = () => (job.request.expiresAt ?? 0) - options.now();
   const checked = async (args: string[], stdin?: string, timeoutMs?: number, githubBuildToken?: string) => {
     const result = await options.cli.run(
@@ -172,7 +210,9 @@ export async function buildDockerSnapshot(
         ? undefined
         : {
             timeoutMs,
-            ...(githubBuildToken === undefined ? {} : { githubBuildToken }),
+            ...(githubBuildToken === undefined
+              ? {}
+              : { githubBuildToken, ...(onBuildStderr ? { onBuildStderr } : {}) }),
           },
     );
     if (result.exitCode !== 0) {
@@ -228,6 +268,7 @@ export async function buildDockerSnapshot(
     if (existing.trim()) return await verify(false);
     if (recoverOnly) throw Error("Snapshot build outcome unknown.");
     if (remaining() <= 0) throw Error("Snapshot build expired.");
+    emit("pulling_base");
     directory = await mkdtemp(join(tmpdir(), "armada-snapshot-"));
     await mkdir(join(directory, "public"), { mode: 0o700 });
     const config = normalizeGitHubGoldenConfig(job.build.config);
@@ -267,6 +308,8 @@ export async function buildDockerSnapshot(
           `{ python3 -I /opt/armada-build/supervise.py /opt/armada-build/init-${index}.sh >/dev/null 2>&1 || { echo 'armada_phase=init armada_init_step=${index + 1}' >&2; exit 1; }; }`,
       )
       .join(" && ");
+    const marker = (phase: BuildPhase) =>
+      `printf 'ARMADA_SNAPSHOT_PHASE %s %s\\n' "$ARMADA_SNAPSHOT_BUILD_ID" ${phase}`;
     const directories = config.repos.map((repo) => `'/home/user/${repo.dir}'`).join(" ");
     const dockerfile = `# syntax=docker/dockerfile:1
 FROM ${job.request.image}
@@ -278,7 +321,7 @@ WORKDIR /home/user
 COPY public/ /opt/armada-build/
 RUN chmod 0755 /opt/armada-build && chmod 0444 /opt/armada-build/*
 ARG ARMADA_SNAPSHOT_BUILD_ID
-RUN --mount=type=secret,id=github,uid=0,gid=0,mode=0400,required=true test -n "$ARMADA_SNAPSHOT_BUILD_ID" && bash /opt/armada-build/checkout.sh && chown -h -R -P -- user:user ${directories} ${initCommands ? `&& ${initCommands}` : ""} && test ! -e /home/user/armada-runtime && test ! -L /home/user/armada-runtime && bash /opt/armada-build/scan.sh
+RUN --mount=type=secret,id=github,uid=0,gid=0,mode=0400,required=true test -n "$ARMADA_SNAPSHOT_BUILD_ID" && ${marker("checking_out")} && bash /opt/armada-build/checkout.sh && chown -h -R -P -- user:user ${directories} ${initCommands ? `&& ${marker("running_init")} && ${initCommands}` : ""} && test ! -e /home/user/armada-runtime && test ! -L /home/user/armada-runtime && ${marker("scanning_secrets")} && bash /opt/armada-build/scan.sh && ${marker("finalizing")}
 USER 1000:1000
 RUN ${snapshotBaselineVerify}
 `;
@@ -309,6 +352,7 @@ RUN ${snapshotBaselineVerify}
       Math.min(3600000, buildRemaining),
       job.build.token,
     );
+    emit("finalizing");
     return await verify(true);
   } catch (error) {
     if (error instanceof DockerSnapshotBaselineError || error instanceof DockerSnapshotMissingRefError) throw error;

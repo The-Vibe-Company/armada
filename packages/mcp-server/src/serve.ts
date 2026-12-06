@@ -1,4 +1,5 @@
 import type { ServerWebSocket } from "bun";
+import { receiveDockerSnapshotProgress } from "./docker-snapshots.ts";
 import { createHandler } from "./http.ts";
 import { assembleServer } from "./modules.ts";
 import type { RelaySocketData } from "./relay-hub.ts";
@@ -132,6 +133,7 @@ export async function startServer(env: Record<string, string | undefined>, optio
     () => createPgNotifyClient(config.databaseUrl),
     runtimeWakes,
     options.logError,
+    { onSnapshotProgress: receiveDockerSnapshotProgress },
   );
   installServerShutdown(server, {
     ...assembly.shutdown,

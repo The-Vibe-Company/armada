@@ -15,7 +15,7 @@ import {
   dockerResourceArgs,
   dockerResourceLimits,
 } from "./docker-resources.ts";
-import { buildDockerSnapshot } from "./docker-snapshot-build.ts";
+import { buildDockerSnapshot, type ReportSnapshotBuildProgress } from "./docker-snapshot-build.ts";
 import { officialSandboxImage } from "./official-sandbox-image.ts";
 import { SHARED_ARTIFACT_CACHE_PATH } from "./shared-artifact-cache.ts";
 
@@ -25,7 +25,7 @@ export interface DockerMachineCli {
   run(
     argv: readonly string[],
     stdin?: string | Uint8Array,
-    options?: { timeoutMs?: number; githubBuildToken?: string },
+    options?: { timeoutMs?: number; githubBuildToken?: string; onBuildStderr?: (chunk: string) => void },
   ): Promise<{ exitCode: number; stdout: string; stderr?: string }>;
 }
 
@@ -943,10 +943,14 @@ export function createDockerMachineExecutor(options: {
       const state = await owned(request);
       return !!state.volume && (!state.container || object(state.container.State).Running === false);
     },
-    async buildSnapshot(job: Extract<DockerHostJob, { operation: "buildSnapshot" }>, recoverOnly = false) {
+    async buildSnapshot(
+      job: Extract<DockerHostJob, { operation: "buildSnapshot" }>,
+      recoverOnly = false,
+      report?: ReportSnapshotBuildProgress,
+    ) {
       context(job.request);
       await approveLocalImage(job.request.image);
-      return buildDockerSnapshot(options, job, recoverOnly);
+      return buildDockerSnapshot(options, job, recoverOnly, report);
     },
   };
 }

@@ -83,9 +83,9 @@ export function withDiskFloor(executor: Executor, sample: () => Promise<number |
     },
     ...(executor.buildSnapshot
       ? {
-          async buildSnapshot(job, recoverOnly) {
+          async buildSnapshot(job, recoverOnly, report) {
             if (!recoverOnly) requireDockerDiskSpace(await sample());
-            return executor.buildSnapshot!(job, recoverOnly);
+            return executor.buildSnapshot!(job, recoverOnly, report);
           },
         }
       : {}),

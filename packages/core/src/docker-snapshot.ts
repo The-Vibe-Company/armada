@@ -1,6 +1,29 @@
-import { DOCKER_SNAPSHOT_PROVIDER, DOCKER_SNAPSHOT_STATUSES, type DockerSnapshotRecord } from "./docker-api.ts";
+import {
+  DOCKER_SNAPSHOT_BUILD_PHASES,
+  DOCKER_SNAPSHOT_PROVIDER,
+  DOCKER_SNAPSHOT_STATUSES,
+  type DockerSnapshotBuildProgress,
+  type DockerSnapshotRecord,
+  MAX_DOCKER_SNAPSHOT_BUILD_MS,
+} from "./docker-api.ts";
 import { parseGoldenConfig } from "./golden-config.ts";
-export function parseDockerSnapshotRecord(input: unknown): DockerSnapshotRecord {
+import { isRecord } from "./record.ts";
+
+export function parseDockerSnapshotBuildProgress(input: unknown): DockerSnapshotBuildProgress | undefined {
+  if (!isRecord(input) || Object.keys(input).length !== 2) return;
+  const { elapsedMs } = input;
+  const phase = DOCKER_SNAPSHOT_BUILD_PHASES.find((phase) => phase === input.phase);
+  if (
+    phase &&
+    typeof elapsedMs === "number" &&
+    Number.isInteger(elapsedMs) &&
+    elapsedMs >= 0 &&
+    elapsedMs <= MAX_DOCKER_SNAPSHOT_BUILD_MS
+  )
+    return { phase, elapsedMs };
+}
+
+export function parseDockerSnapshotRecord(input: unknown) {
   if (!input || typeof input !== "object" || Array.isArray(input)) throw Error("Invalid snapshot response.");
   const r = input as Record<string, unknown>,
     uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/;
@@ -34,7 +57,9 @@ export function parseDockerSnapshotRecord(input: unknown): DockerSnapshotRecord 
     (r.status === "ready" ? typeof r.image !== "string" || !/^sha256:[0-9a-f]{64}$/.test(r.image) : r.image !== null)
   )
     throw Error("Invalid snapshot response.");
+  const progress = r.status === "building" ? parseDockerSnapshotBuildProgress(r.progress) : undefined;
   return {
+    ...(progress ? { progress } : {}),
     builtOnVersion: r.builtOnVersion as string | null,
     baselineVersion: (r.baselineVersion as number | null | undefined) ?? null,
     ...(typeof r.baselineOutdated === "boolean" ? { baselineOutdated: r.baselineOutdated } : {}),
@@ -55,5 +80,5 @@ export function parseDockerSnapshotRecord(input: unknown): DockerSnapshotRecord 
     image: r.image as string | null,
     failureReason: (r.failureReason as string | null | undefined) ?? null,
     config: parseGoldenConfig(r.config),
-  };
+  } satisfies DockerSnapshotRecord;
 }

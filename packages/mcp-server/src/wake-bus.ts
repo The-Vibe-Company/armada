@@ -95,6 +95,7 @@ export async function waitForTimeout(ms: number, signal: AbortSignal, unref = fa
 export const eventFeedWakeKey = (sandboxId: string) => `events:${sandboxId.toLowerCase()}`;
 
 export const EVENT_NOTIFY_CHANNEL = "armada_events";
+export const SNAPSHOT_PROGRESS_NOTIFY_PREFIX = "snapshot-progress:";
 export interface PgNotifyClient {
   listen(
     channel: string,
@@ -114,6 +115,7 @@ export function startEventNotifyListener(
     maxBackoffMs?: number;
     healthCheckMs?: number;
     healthTimeoutMs?: number;
+    onSnapshotProgress?: (payload: string) => void;
     wait?: (ms: number, signal: AbortSignal) => Promise<void>;
   } = {},
 ) {
@@ -153,6 +155,8 @@ export function startEventNotifyListener(
       try {
         const handle = await current.listen(EVENT_NOTIFY_CHANNEL, (p) => {
           if (NOTIFY_UUID.test(p)) wakes.notify(eventFeedWakeKey(p));
+          else if (p.startsWith(SNAPSHOT_PROGRESS_NOTIFY_PREFIX))
+            options.onSnapshotProgress?.(p.slice(SNAPSHOT_PROGRESS_NOTIFY_PREFIX.length));
           else if (p === "jobs") wakes.notify(p);
           else if (p.startsWith("host:") && NOTIFY_UUID.test(p.slice(5))) wakes.notify(p.toLowerCase());
         });
