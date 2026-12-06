@@ -1,10 +1,31 @@
-import { chmod, copyFile, lstat, mkdir, readdir, realpath, rename, rm } from "node:fs/promises";
+import type { Stats } from "node:fs";
+import { chmod, link, lstat, mkdir, readdir, realpath, rename, rm } from "node:fs/promises";
 import { join } from "node:path";
+import { ANTIGRAVITY_ARTIFACT } from "../../agent-runtime/src/antigravity-artifact.ts";
+import { prepareAntigravity } from "../../agent-runtime/src/antigravity-install.ts";
 import { installRuntimeArtifact, type RuntimeArtifact } from "../../agent-runtime/src/artifact-cache.ts";
+import { OPENCODE_ARTIFACT } from "../../agent-runtime/src/opencode-artifact.ts";
 
 const MAX_SET_BYTES = 64 * 1024;
 const MAX_ARTIFACTS = 16;
 const digest = /^[a-f0-9]{64}$/;
+const openCodeDigests = new Set<string>(Object.values(OPENCODE_ARTIFACT.sha256));
+type AntigravityPin = NonNullable<Parameters<typeof prepareAntigravity>[0]["pin"]>;
+const inodeStamp = (stat: Stats) => [stat.dev, stat.ino, stat.ctimeMs, stat.mtimeMs, stat.mode, stat.size].join(":");
+
+export async function publishSharedArtifact(verified: string, sharedDir: string, sha256: string) {
+  const target = join(sharedDir, sha256);
+  const source = await lstat(verified);
+  const published = await lstat(target).catch(() => undefined);
+  if (published?.dev === source.dev && published.ino === source.ino) return;
+  const temporary = join(sharedDir, `.${sha256}.${crypto.randomUUID()}`);
+  try {
+    await link(verified, temporary);
+    await rename(temporary, target);
+  } finally {
+    await rm(temporary, { force: true });
+  }
+}
 
 function pin(value: unknown): RuntimeArtifact {
   const v = value as { sha256?: unknown; bytes?: unknown } | null;
@@ -43,13 +64,14 @@ export async function sharedArtifactDirectory(
 }
 
 export function sharedArtifactWarmer(
-  options: { serverUrl: string; privateDir: string; sharedDir: string },
+  options: { serverUrl: string; privateDir: string; sharedDir: string; antigravityPins?: readonly AntigravityPin[] },
   request: typeof fetch = fetch,
 ) {
   const origin = new URL(options.serverUrl).origin;
   let queue: Promise<void> = Promise.resolve();
   let current: Set<string> = new Set();
   let previous: Set<string> = new Set();
+  const native = new Map<string, string>();
 
   async function warm(runtime: string) {
     const response = await request(new URL(`/api/runtime/artifact-sets/${runtime}`, origin), {
@@ -77,30 +99,45 @@ export function sharedArtifactWarmer(
     const named = new Set(artifacts.map((artifact) => artifact.sha256));
     const changed = named.size !== current.size || [...named].some((sha) => !current.has(sha));
     for (const artifact of artifacts) {
+      const mode = openCodeDigests.has(artifact.sha256) ? 0o555 : 0o444;
       const target = join(options.sharedDir, artifact.sha256);
       const published = await lstat(target).catch(() => undefined);
-      if (!changed && published?.isFile() && published.size === artifact.bytes && (published.mode & 0o777) === 0o444)
+      if (!changed && published?.isFile() && published.size === artifact.bytes && (published.mode & 0o7777) === mode)
         continue;
       const verified = await installRuntimeArtifact(
-        { serverUrl: origin, cacheDir: options.privateDir, artifact },
+        { serverUrl: origin, cacheDir: options.privateDir, artifact, mode },
         request,
       );
-      const temporary = join(options.sharedDir, `.${artifact.sha256}.${crypto.randomUUID()}`);
+      await publishSharedArtifact(verified, options.sharedDir, artifact.sha256);
+    }
+    for (const pin of options.antigravityPins ?? [ANTIGRAVITY_ARTIFACT.x64, ANTIGRAVITY_ARTIFACT.arm64]) {
+      if (!named.has(pin.archive.sha256)) continue;
+      const target = join(options.sharedDir, pin.executable.sha256);
+      const info = await lstat(target).catch(() => undefined);
+      if (info && native.get(target) === inodeStamp(info)) continue;
+      const cacheDir = join(options.privateDir, ".antigravity");
+      await rm(cacheDir, { recursive: true, force: true });
       try {
-        await copyFile(verified, temporary);
-        await chmod(temporary, 0o444);
-        await rename(temporary, target);
+        const verified = await prepareAntigravity({ cacheDir, sharedDir: options.sharedDir, pin }, request);
+        await chmod(verified, 0o555);
+        await publishSharedArtifact(verified, options.sharedDir, pin.executable.sha256);
       } finally {
-        await rm(temporary, { force: true });
+        await rm(cacheDir, { recursive: true, force: true });
       }
+      native.set(target, inodeStamp(await lstat(target)));
     }
     if (!changed) return true;
     if (current.size) previous = current;
     current = named;
-    for (const directory of [options.sharedDir, options.privateDir])
-      for (const name of await readdir(directory).catch(() => [] as string[]))
-        if (!current.has(name) && !previous.has(name))
-          await rm(join(directory, name), { recursive: true, force: true });
+    for (const name of await readdir(options.sharedDir).catch(() => [] as string[])) {
+      if (!digest.test(name) || current.has(name) || previous.has(name)) continue;
+      const path = join(options.sharedDir, name);
+      const info = await lstat(path).catch(() => undefined);
+      if (info?.isFile() && !(info.mode & 0o111)) await rm(path, { force: true });
+    }
+    for (const name of await readdir(options.privateDir).catch(() => [] as string[]))
+      if (!current.has(name) && !previous.has(name))
+        await rm(join(options.privateDir, name), { recursive: true, force: true });
     return true;
   }
 

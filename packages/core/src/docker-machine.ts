@@ -576,17 +576,47 @@ export function createDockerMachineExecutor(options: {
     );
   }
 
-  async function installRuntime(request: DockerMachineRequest, executable: Uint8Array): Promise<void> {
-    if (!(executable instanceof Uint8Array) || executable.byteLength < 1 || executable.byteLength > 512 * 1024 * 1024)
-      fail("invalid_request");
+  async function runtimeTarget(request: DockerMachineRequest) {
     const state = await owned(request);
     if (!state.container || object(state.container.State).Running !== true) fail("not_found");
     if (state.expiresAt === undefined || state.expiresAt <= now()) fail("expired");
+    return { ...state, container: state.container, expiresAt: state.expiresAt };
+  }
+
+  async function copyRuntimeArchive(state: Awaited<ReturnType<typeof runtimeTarget>>, executable?: Uint8Array) {
     // Archive ownership initializes the named-volume root without privileged guest execution.
     // Only caller-verified public executable bytes belong here, never credentials.
     const archive = runtimeArchive(executable);
     if (state.expiresAt <= now()) fail("expired");
     await checked(["cp", "--archive", "-", `${state.containerName}:/home`], archive);
+  }
+
+  async function installRuntime(request: DockerMachineRequest, executable: Uint8Array): Promise<void> {
+    if (!(executable instanceof Uint8Array) || executable.byteLength < 1 || executable.byteLength > 512 * 1024 * 1024)
+      fail("invalid_request");
+    await copyRuntimeArchive(await runtimeTarget(request), executable);
+  }
+
+  async function prepareSharedRuntime(request: DockerMachineRequest, publish: (directory: string) => Promise<void>) {
+    const state = await runtimeTarget(request);
+    // owned() already verified the source, destination and read-only flag of every bind.
+    if (!shared || !(state.container.Mounts as unknown[]).some((mount) => object(mount).Type === "bind")) return false;
+    await publish(shared.dir);
+    if (state.expiresAt <= now()) fail("expired");
+    const initialized = await checked([
+      "container",
+      "exec",
+      "--user",
+      "1000:1000",
+      "--workdir",
+      "/",
+      state.containerName,
+      "/bin/sh",
+      "-c",
+      "if [ -O /home/user ] && [ -G /home/user ] && [ -w /home/user ] && [ -x /home/user ]; then printf yes; fi",
+    ]);
+    if (initialized !== "yes") await copyRuntimeArchive(state);
+    return true;
   }
 
   async function absentStop(machineId: string | undefined) {
@@ -697,6 +727,7 @@ export function createDockerMachineExecutor(options: {
     },
     bootstrap,
     installRuntime,
+    prepareSharedRuntime,
     stop,
     delete: remove,
     stopIfExpired,
@@ -792,10 +823,9 @@ function labelArgs(labels: Row): string[] {
   return Object.entries(labels).flatMap(([key, value]) => ["--label", `${key}=${String(value)}`]);
 }
 
-/** Fixed USTAR members only: no caller-controlled paths, owners, metadata or links. */
-function runtimeArchive(executable: Uint8Array): Uint8Array {
+function runtimeArchive(executable?: Uint8Array): Uint8Array {
   const block = 512;
-  const archive = new Uint8Array(4 * block + Math.ceil(executable.byteLength / block) * block);
+  const archive = new Uint8Array((executable ? 4 + Math.ceil(executable.byteLength / block) : 3) * block);
   const encoder = new TextEncoder();
   function header(offset: number, name: string, size: number, type: "0" | "5") {
     const bytes = archive.subarray(offset, offset + block);
@@ -816,7 +846,9 @@ function runtimeArchive(executable: Uint8Array): Uint8Array {
     text(148, `${checksum.toString(8).padStart(6, "0")}\0 `);
   }
   header(0, "user/", 0, "5");
-  header(block, "user/armada-runtime", executable.byteLength, "0");
-  archive.set(executable, 2 * block);
+  if (executable) {
+    header(block, "user/armada-runtime", executable.byteLength, "0");
+    archive.set(executable, 2 * block);
+  }
   return archive;
 }

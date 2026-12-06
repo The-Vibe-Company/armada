@@ -3,7 +3,9 @@ import { isAbsolute, join } from "node:path";
 import { isHarness } from "@armada/core";
 import { parseAntigravityCredential } from "@armada/core/antigravity-credential";
 import { SHARED_ARTIFACT_CACHE_PATH } from "../../core/src/shared-artifact-cache.ts";
+import { ANTIGRAVITY_ARTIFACT } from "./antigravity-artifact.ts";
 import { prepareAntigravity } from "./antigravity-install.ts";
+import { findSharedExecutable, IMAGE_ARTIFACT_CACHE_PATH } from "./artifact-cache.ts";
 import { configureCodexEndpoint } from "./codex-endpoint.ts";
 import { privateHarnessHome } from "./exec-env.ts";
 import { installSelectedHarness } from "./harness-cache.ts";
@@ -77,7 +79,7 @@ export async function prepareEnrolledHarness(
     antigravityCredential?: unknown;
   },
   fetcher: (url: URL, options: RequestInit) => Promise<Response> = fetch,
-  /** Docker hosts mount their verified digest-named cache here; elsewhere it is simply absent. */
+  /** Prefer the host's digest cache before the image's bundled public artifacts. */
   sharedDir: string = SHARED_ARTIFACT_CACHE_PATH,
 ) {
   const { root: rootPath, selectedHarness } = configuration;
@@ -107,10 +109,15 @@ export async function prepareEnrolledHarness(
   const root = await lstat(rootPath);
   if (!root.isDirectory() || root.isSymbolicLink() || root.mode & 0o077) throw Error("enrolled_root_not_private");
   if (credential) {
-    const executable = await prepareAntigravity(
-      { cacheDir: join(rootPath, "artifacts", "antigravity-cache"), sharedDir },
-      fetcher,
-    );
+    if (process.platform !== "linux" || (process.arch !== "x64" && process.arch !== "arm64"))
+      throw Error("unsupported_antigravity_artifact");
+    const pin = ANTIGRAVITY_ARTIFACT[process.arch];
+    const executable =
+      (await findSharedExecutable([sharedDir, IMAGE_ARTIFACT_CACHE_PATH], pin.executable)) ??
+      (await prepareAntigravity(
+        { cacheDir: join(rootPath, "artifacts", "antigravity-cache"), sharedDir, pin },
+        fetcher,
+      ));
     return {
       antigravity: { executable, credential },
       codexExecutable: "",
@@ -125,6 +132,7 @@ export async function prepareEnrolledHarness(
       serverUrl,
       cacheDir: join(configuration.root, "artifacts", "opencode-cache"),
       sharedDir,
+      fetcher,
     });
     return {
       opencodeExecutable: executable,
