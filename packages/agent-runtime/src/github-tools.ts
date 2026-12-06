@@ -151,6 +151,9 @@ export function mergeManagedGitConfig(existing: string, helper: string, identity
       blocks.push({ section, header: [line.slice(0, line.length - header[3]!.length)], lines: [] });
       body = header[3]!;
       if (!body.trim()) continue;
+    } else if (/^\s*\[/.test(line)) {
+      blocks.push({ section: line, header: [], lines: [line] });
+      continue;
     }
     const key = /^\s*([A-Za-z][A-Za-z0-9-]*)\s*(?:=|$|[;#])/.exec(body)?.[1]?.toLowerCase();
     const managed = managedSections.get(section ?? "");

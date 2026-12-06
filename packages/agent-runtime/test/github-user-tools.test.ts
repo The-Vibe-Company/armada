@@ -42,6 +42,9 @@ test("managed Git config replaces earlier managed keys once and keeps unrelated 
   expect(mergeManagedGitConfig(merged, "!helper 'a b'", identity)).toBe(merged);
   expect(mergeManagedGitConfig(merged, "!helper 'a b'")).toBe(merged);
   expect(() => mergeManagedGitConfig("", "!helper", { name: "a\nb", email: "e" })).toThrow("github_tools_denied");
+  expect(mergeManagedGitConfig("[user]\n[odd:section]\n\tname = kept\n", "!h", identity)).toStartWith(
+    "[odd:section]\n\tname = kept\n",
+  );
 });
 
 test("user GitHub tools write every home's Git config atomically and install the Git fast path", async () => {
