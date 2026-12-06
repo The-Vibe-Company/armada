@@ -1,5 +1,17 @@
 # Changelog
 
+## [14.20.0](https://github.com/The-Vibe-Company/armada/compare/v14.19.0...v14.20.0) (2026-12-06)
+
+
+### Features
+
+* **cli:** add --external-ref and --stop-when-work-merged to template launch ([#4542](https://github.com/The-Vibe-Company/armada/issues/4542)) ([af77c0f](https://github.com/The-Vibe-Company/armada/commit/af77c0fe3d63add505e5a6a0ed68df3df0eaa1eb))
+
+
+### Bug Fixes
+
+* **dashboard:** proxy /api/v1/webhooks through control proxy ([#4541](https://github.com/The-Vibe-Company/armada/issues/4541)) ([07af7cd](https://github.com/The-Vibe-Company/armada/commit/07af7cd07886fb8d0131a91505c6db3e40454e9c))
+
 ## [14.19.0](https://github.com/The-Vibe-Company/armada/compare/v14.18.0...v14.19.0) (2026-12-06)
 
 
