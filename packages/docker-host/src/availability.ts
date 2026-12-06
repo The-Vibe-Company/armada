@@ -10,6 +10,9 @@ import type { State } from "./daemon.ts";
 
 export type Headroom = { availableCpus: number; availableMemoryBytes: number };
 
+const noHeadroom = { availableCpus: 0, availableMemoryBytes: 0 };
+export const unverifiedVmResources = { cpus: 0.01, memoryBytes: 6 * 1024 ** 2, ...noHeadroom };
+
 export function availableForArmada(
   machine: DockerHostResources,
   memAvailable: number,
@@ -110,9 +113,8 @@ export function createAvailabilitySampler(
         capacity = await dockerVmResources(engine, host);
         lastVmCapacity = capacity;
       } catch (error) {
-        if (!lastVmCapacity) throw error;
         failed?.(error);
-        return { ...lastVmCapacity, availableCpus: 0, availableMemoryBytes: 0 };
+        return { ...(lastVmCapacity ?? unverifiedVmResources), ...noHeadroom };
       }
     }
     let fallback: Headroom | undefined;

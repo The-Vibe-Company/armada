@@ -11,6 +11,13 @@ import { dockerMachineJobId } from "../../core/src/docker-host-job.ts";
 import { DOCKER_HOST_PREFER_STARTUP_HEADER } from "../../core/src/docker-host-wire.ts";
 import { createDockerMachineExecutor, DockerMachineError } from "../../core/src/docker-machine.ts";
 import {
+  type DockerHostResources,
+  dockerHostResources,
+  dockerResourcePolicy,
+  GIB,
+} from "../../core/src/docker-resources.ts";
+import { createAvailabilitySampler } from "../src/availability.ts";
+import {
   type Api,
   COMPACTION_BYTES,
   compactReceipts,
@@ -3514,14 +3521,94 @@ test("poll sends cached telemetry while all three refreshes are pending", async 
     () => resources.promise,
     () => disk.promise,
     () => stopped.promise,
+    undefined,
+    undefined,
+    "linux",
   );
   const state = await store.load();
   await api.poll(state);
-  expect(polls[0]).toMatchObject({ diskFreeBytes: null, stoppedSandboxBytes: null });
+  expect(polls[0]).toMatchObject({ resources: dockerHostResources(), diskFreeBytes: null, stoppedSandboxBytes: null });
   resources.resolve({ cpus: 4, memoryBytes: 4 * 1024 ** 3 });
   disk.resolve(42);
   stopped.resolve(6);
   await Promise.all([resources.promise, disk.promise, stopped.promise]);
   await api.poll(state);
   expect(polls[1]).toMatchObject({ resources: { cpus: 4 }, diskFreeBytes: 42, stoppedSandboxBytes: 6 });
+});
+
+test("macOS polls for cleanup while VM capacity is unknown and reports only verified VM headroom", async () => {
+  const { store, job, executor, executed } = fixture("delete");
+  const initialInfo = Promise.withResolvers<Response>();
+  let infoRequests = 0;
+  const sampler = createAvailabilitySampler(
+    createDockerEngineClient("unix:///test.sock", {
+      async fetch(url) {
+        if (new URL(url).pathname !== "/info") return Response.json([]);
+        infoRequests++;
+        if (infoRequests === 1) return initialInfo.promise;
+        if (infoRequests === 3) return Response.json({ NCPU: 2, MemTotal: 8 * GIB });
+        throw new Error("Engine unavailable");
+      },
+    }),
+    undefined,
+    {
+      platform: "darwin",
+      resources: () => ({ cpus: 12, memoryBytes: 24 * GIB }),
+      darwinOs: { freemem: () => 24 * GIB, loadavg: () => [0, 0, 0] },
+    },
+  );
+  const reports: DockerHostResources[] = [];
+  const acknowledged: unknown[] = [];
+  const api = httpApi(
+    (async (url, init) => {
+      const body = JSON.parse(String(init?.body));
+      if (String(url).endsWith("/results")) {
+        acknowledged.push(body);
+        return new Response(null, { status: 204 });
+      }
+      reports.push(body.resources);
+      return Response.json({ job: reports.length === 4 ? job : null });
+    }) as typeof fetch,
+    sampler,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    "darwin",
+  );
+  const poll = async () => api.poll(await store.load());
+  const afterRefresh = () => new Promise((resolve) => setImmediate(resolve));
+  const unverified = { cpus: 0.01, memoryBytes: 6 * 1024 ** 2, availableCpus: 0, availableMemoryBytes: 0 };
+  const verified = { cpus: 2, memoryBytes: 8 * GIB, availableCpus: 2, availableMemoryBytes: 8 * GIB };
+  const verifyReport = (resources: DockerHostResources, capacity: number) => {
+    const report = reports.at(-1)!;
+    expect(report).toEqual(resources);
+    expect(dockerResourcePolicy(report).capacity).toBe(capacity);
+  };
+
+  await poll();
+  await poll();
+  expect(infoRequests).toBe(1);
+  expect(reports).toEqual([unverified, unverified]);
+  verifyReport(unverified, 0);
+  initialInfo.reject(new Error("Engine unavailable"));
+  await afterRefresh();
+
+  await poll();
+  verifyReport(unverified, 0);
+  await afterRefresh();
+  expect(infoRequests).toBe(2);
+
+  await tick(store, api, executor);
+  verifyReport(unverified, 0);
+  expect(executed).toEqual(["delete"]);
+  expect(acknowledged).toEqual([expect.objectContaining({ requestId: job.requestId, outcome: "completed" })]);
+  await afterRefresh();
+  expect(infoRequests).toBe(3);
+
+  await poll();
+  verifyReport(verified, 1);
+  await afterRefresh();
+  await poll();
+  verifyReport({ ...verified, availableCpus: 0, availableMemoryBytes: 0 }, 0);
 });

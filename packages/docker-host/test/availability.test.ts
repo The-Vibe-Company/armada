@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { createDockerEngineClient } from "../../core/src/docker-engine-client.ts";
+import { dockerResourcePolicy } from "../../core/src/docker-resources.ts";
 import { availableForArmada, createAvailabilitySampler, smoothHeadroom } from "../src/availability.ts";
 import type { State } from "../src/daemon.ts";
 
@@ -118,13 +119,16 @@ test("macOS caps cached observations after a VM resize during an inventory failu
 });
 
 test("macOS withholds unknown VM capacity and preserves verified totals if Engine info later fails", async () => {
-  let infoDown = true;
+  let infoRequests = 0;
   const failures: unknown[] = [];
   const sample = createAvailabilitySampler(
     createDockerEngineClient("unix:///test.sock", {
       async fetch(url) {
         if (new URL(url).pathname !== "/info") return Response.json([]);
-        return infoDown ? new Response(null, { status: 500 }) : Response.json({ NCPU: 2, MemTotal: 8 * GIB });
+        infoRequests++;
+        if (infoRequests === 2) return Response.json({ NCPU: 12, MemTotal: 0 });
+        if (infoRequests === 3) return Response.json({ NCPU: 2, MemTotal: 8 * GIB });
+        throw new Error("Engine unavailable");
       },
     }),
     (error) => failures.push(error),
@@ -135,15 +139,17 @@ test("macOS withholds unknown VM capacity and preserves verified totals if Engin
     },
   );
   const state = { installationId: "installation", hostId: "host" } as State;
-  await expect(sample(state)).rejects.toThrow();
-  infoDown = false;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const resources = await sample(state);
+    expect(resources).toEqual({ cpus: 0.01, memoryBytes: 6 * 1024 ** 2, availableCpus: 0, availableMemoryBytes: 0 });
+    expect(dockerResourcePolicy(resources).capacity).toBe(0);
+  }
   expect(await sample(state)).toEqual({
     cpus: 2,
     memoryBytes: 8 * GIB,
     availableCpus: 2,
     availableMemoryBytes: 8 * GIB,
   });
-  infoDown = true;
   expect(await sample(state)).toEqual({ cpus: 2, memoryBytes: 8 * GIB, availableCpus: 0, availableMemoryBytes: 0 });
-  expect(failures).toHaveLength(1);
+  expect(failures).toHaveLength(3);
 });
