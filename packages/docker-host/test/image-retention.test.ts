@@ -47,6 +47,8 @@ test("official image GC reads the Engine inventory in one request and removes on
     Labels: null,
   }));
   images[499]!.Labels = { "dev.armada.environment.snapshot": "snapshot" } as never;
+  images[10]!.ParentId = id(497);
+  images[495]!.RepoDigests.push("<none>@<none>");
   const requests: string[] = [];
   const engine = createDockerEngineClient("unix:///test.sock", {
     async fetch(url, init) {
@@ -63,7 +65,7 @@ test("official image GC reads the Engine inventory in one request and removes on
   expect(requests).toEqual([
     "GET /images/json?all=1",
     "GET /containers/json?all=1",
-    `DELETE /images/${encodeURIComponent(id(497))}`,
+    `DELETE /images/${encodeURIComponent(id(496))}`,
   ]);
 });
 
