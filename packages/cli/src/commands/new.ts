@@ -28,8 +28,9 @@ const run: Command["run"] = async (argv, { io, deps, auth }) => {
       "--variable",
       "--secret",
       "--golden",
+      "--external-ref",
     ],
-    ["--armada-access", "--keep-after-merge", "--force"],
+    ["--armada-access", "--keep-after-merge", "--force", "--wait"],
   );
   if (usesHostLaunch(single(args, "--provider"))) {
     return launchDocker(args, io, { ...auth, fetch: deps.fetch ?? auth.fetch }, deps.sandboxFile);
@@ -147,7 +148,7 @@ export default {
   usage: {
     sandboxes: `  armada new <snapshot> --agent ${agentChoices} --provider boat|modal ["prompt"] [--model <id>] [--reasoning-effort <level>] [--credential-id <id>] [--repo <dir|owner/repo>] [--ttl 4h] [--skill <pin>] [--connections <id,...> | --no-connections] [--keep-after-merge] [--force] [--armada-access [--max-active-children <1..100>]] [--idempotency-key KEY] [--org <org>] [--json]
                                            Fork a snapshot into a sandbox (see new --help)
-  armada new [prompt] --provider docker [--host UUID|NAME | --golden UUID] --agent ${agentChoices} [--credential-id UUID] [--credential-version N] [--repo owner/repo[@branch]] [--variable KEY:UUID:V] [--secret KEY:UUID:V] [--idempotency-key KEY] [--ttl 4h] [--force] [--org ORG] [--json]
+  armada new [prompt] --provider docker [--host UUID|NAME | --golden UUID] --agent ${agentChoices} [--credential-id UUID] [--credential-version N] [--repo owner/repo[@branch]] [--variable KEY:UUID:V] [--secret KEY:UUID:V] [--idempotency-key KEY] [--external-ref REF] [--wait [--timeout S]] [--ttl 4h] [--force] [--org ORG] [--json]
                                            Launch on a registered Docker host (see new --help)`,
   },
   help: `Usage: armada new <snapshot> --provider boat|modal --agent ${agentChoices} ["prompt"] [options]
@@ -177,12 +178,16 @@ Docker form:
     [--secret KEY:UUID:VERSION ...] [--idempotency-key KEY] [--ttl <duration>] [--force] [--json]
     [--model <id>] [--reasoning-effort <level>] [--credential-version <version>]
     [--skill org/slug@version|slug@version ...] [--connections <id,...> | --no-connections]
+    [--external-ref REF] [--wait [--timeout SECONDS]]
 Uses the official Armada environment or an existing host-local snapshot.
 A snapshot cannot be combined with --repo.
 Boat supports Claude, Codex and OpenCode with the server runtime.
 Modal and Docker also support Antigravity.
 --golden is the existing Docker snapshot selector, not a new snapshot command.
 Reuse a saved --idempotency-key with identical input after an uncertain Docker outcome.
+--external-ref tags the sandbox with your own ID; find it later with armada ls --ref REF.
+--wait blocks after admission until the agent settles or --timeout passes (0–600 s, default 60).
+A timed-out wait still exits 0; --json adds a wait object with status and timedOut.
 
 Inactivity can pause Boat and Modal sandboxes. Docker keeps running while idle.
 

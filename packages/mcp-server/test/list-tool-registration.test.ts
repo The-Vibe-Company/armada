@@ -83,10 +83,15 @@ test("owner MCP publishes all agent operations and their descriptions", async ()
     expect(discovery.harnesses).toContainEqual(expect.objectContaining({ id: "codex" }));
     const launch = tools.find((tool) => tool.name === "launch");
     expect(launch?.inputSchema.anyOf).toEqual(
-      ["boat", "modal"].map((provider) =>
+      [
+        ["boat", "golden"],
+        ["modal", "golden"],
+        ["docker", "hostId"],
+        ["docker", "snapshotId"],
+      ].map(([provider, source]) =>
         expect.objectContaining({
           properties: expect.objectContaining({ provider: expect.objectContaining({ const: provider }) }),
-          required: expect.arrayContaining(["provider", "harness", "golden"]),
+          required: expect.arrayContaining(["provider", "harness", source]),
         }),
       ),
     );

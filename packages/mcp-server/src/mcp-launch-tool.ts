@@ -15,11 +15,14 @@ import { observeGoldenLaunch } from "./request-timing.ts";
 import { ToolError } from "./tool-error.ts";
 import type { ToolContext } from "./tools.ts";
 
-const [ordinaryBoatLaunch, , ordinaryModalLaunch] = launch.input.body.options;
+const [ordinaryBoatLaunch, , ordinaryModalLaunch, , , dockerHostLaunch, dockerSnapshotLaunch] =
+  launch.input.body.options;
 const mcpLaunchOmissions = { armadaAccess: true, armadaAccessVersion: true } as const;
 const mcpLaunchInput = z.union([
   ordinaryBoatLaunch.omit(mcpLaunchOmissions),
   ordinaryModalLaunch.omit(mcpLaunchOmissions),
+  dockerHostLaunch,
+  dockerSnapshotLaunch,
 ]);
 const mcpLaunchArguments = z.looseObject({}).meta({
   anyOf: mcpLaunchInput.options.map((variant) => {
@@ -35,12 +38,16 @@ export const mcpLaunchContract = {
   output: modalLaunchReceipt,
 };
 
-export function runMcpLaunch(context: ToolContext, input: unknown) {
+export async function runMcpLaunch(context: ToolContext, input: unknown) {
   const { data } = context;
+  const parsed = mcpLaunchInput.safeParse(input);
+  if (!parsed.success) throw new VaultError("invalid", "Invalid launch request. See the launch tool schema.");
+  const args = parsed.data;
+  if (args.provider === "docker") {
+    if (!context.launchDocker) throw new VaultError("unavailable", "Normal Docker launch is not configured.");
+    return context.launchDocker(args);
+  }
   return observeGoldenLaunch("mcp", async (timing) => {
-    const parsed = mcpLaunchInput.safeParse(input);
-    if (!parsed.success) throw new VaultError("invalid", "Invalid golden launch request. See the launch tool schema.");
-    const args = parsed.data;
     resolveModelChoice(args.harness, { model: args.model, reasoningEffort: args.reasoningEffort });
     const actor = await launchActor(context, args.golden, args.org);
     const chosen: GoldenRecord = await goldenForLaunch(data.goldens, actor, args.golden, args.provider);

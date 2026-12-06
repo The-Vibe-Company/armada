@@ -24,7 +24,7 @@ const VERSION_WARNINGS = {
   unknown: "unrecognized version",
   current: null,
 };
-const HELP = "Usage: armada host add|ls|limits|rm. Run armada host --help for options.\n";
+const HELP = "Usage: armada host add|ls|limits|retention|rm. Run armada host --help for options.\n";
 const invalid = (message: string): never => {
   throw new GoldenError("invalid_config", message);
 };
@@ -102,6 +102,7 @@ export async function hostCommand(argv: readonly string[], auth: AuthIo): Promis
     add: ["--name"],
     ls: [],
     limits: ["--cpus", "--memory", "--max-sandboxes", "--auto"],
+    retention: [],
     rm: [],
   };
   if (!Object.hasOwn(options, operation)) return invalid("Unknown host command. Run armada host --help.");
@@ -110,7 +111,7 @@ export async function hostCommand(argv: readonly string[], auth: AuthIo): Promis
   const count = args.positionals.length;
   if (
     [...args.options.keys()].some((key) => !allowed.includes(key)) ||
-    (operation === "ls" ? count > 1 : count !== (operation === "add" ? 0 : 1))
+    (operation === "ls" ? count > 1 : count !== ({ add: 0, retention: 2 }[operation] ?? 1))
   )
     return invalid(HELP.trim());
   const orgRef = single(args, "--org");
@@ -209,6 +210,27 @@ Next cleanup: ${host.nextCleanupAt ?? "none reported"} (last check-in: ${host.la
       flag(args, "--json")
         ? `${JSON.stringify({ hostId: resolved, ...patch })}\n`
         : "Host limits updated. Use armada host ls HOST to inspect the policy. Container changes apply on the next start or resume.\n",
+    );
+    return 0;
+  }
+  if (operation === "retention") {
+    const match = /^(0|[1-9][0-9]*)([smhd]?)$/.exec(args.positionals[1] ?? "");
+    const retentionSeconds = Number(match?.[1]) * ({ "": 1, s: 1, m: 60, h: 3600, d: 86_400 }[match?.[2] ?? ""] ?? 0);
+    if (!match || !Number.isSafeInteger(retentionSeconds) || retentionSeconds > 31_536_000)
+      return invalid("Retention must be a duration from 0 to 365d, for example 0, 90m, 12h or 7d.");
+    const org = await resolveHostOrganization(client, orgRef);
+    const resolved = await resolveHost(client, org, hostId!);
+    const result = await client.dockerHost<{ retentionSeconds: number }>("retention", {
+      org,
+      hostId: resolved,
+      retentionSeconds,
+    });
+    if (result?.retentionSeconds !== retentionSeconds)
+      return unavailable("The server did not confirm the retention change. Run armada host ls HOST to check.");
+    auth.out(
+      flag(args, "--json")
+        ? `${JSON.stringify({ hostId: resolved, retentionSeconds })}\n`
+        : `Stopped sandboxes on ${resolved} are kept for ${retentionSeconds}s. The host applies it at its next check-in.\n`,
     );
     return 0;
   }

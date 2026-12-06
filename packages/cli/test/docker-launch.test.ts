@@ -97,6 +97,41 @@ test("Docker repository launch accepts a starting receipt without inventing a ru
   });
 });
 
+test("Docker --external-ref tags the launch and --wait reports the settled status after admission", async () => {
+  const calls: Request[] = [];
+  const result = await capture(
+    [...args, "--external-ref", "ticket/42", "--wait", "--timeout", "120", "fix it", "--json"],
+    async (request) => {
+      calls.push(request);
+      if (new URL(request.url).pathname.endsWith("/sandbox/wait"))
+        return Response.json({ id: requestId, status: "ready", settled: true, prompt: null, timedOut: false });
+      return Response.json({ sandbox: { id: requestId, status: "starting" } });
+    },
+  );
+  expect(result.code).toBe(0);
+  expect(await calls[0]?.json()).toMatchObject({ externalRef: "ticket/42", prompt: "fix it" });
+  expect(new URL(calls[1]!.url).pathname).toBe("/api/v1/sandbox/wait");
+  expect(await calls[1]?.json()).toMatchObject({ id: requestId, org, timeout_seconds: 120 });
+  expect(JSON.parse(result.out)).toEqual({
+    sandbox: { id: requestId, status: "starting" },
+    wait: { id: requestId, status: "ready", settled: true, prompt: null, timedOut: false },
+  });
+  const timedOut = await capture([...args, "--wait"], async (request) =>
+    new URL(request.url).pathname.endsWith("/sandbox/wait")
+      ? Response.json({ id: requestId, status: "running", settled: false, prompt: null, timedOut: true })
+      : Response.json({ sandbox: { id: requestId, status: "starting" } }),
+  );
+  expect(timedOut.code).toBe(0);
+  expect(timedOut.out).toContain("Status: running\nStill working after 60s");
+  const waitFailure = await capture([...args, "--wait"], async (request) =>
+    new URL(request.url).pathname.endsWith("/sandbox/wait")
+      ? Response.json({ error: { code: "unavailable", message: "busy" } }, { status: 503 })
+      : Response.json({ sandbox: { id: requestId, status: "starting" } }),
+  );
+  expect(waitFailure.code).not.toBe(0);
+  expect(waitFailure.err).not.toContain("Docker launch key ");
+});
+
 test("Docker incompatible or malformed options fail before HTTP", async () => {
   const calls: Request[] = [];
   for (const flags of [
@@ -113,6 +148,11 @@ test("Docker incompatible or malformed options fail before HTTP", async () => {
     ["--connections", "a"],
     ["--credential-version", "0"],
     ["--host", "x".repeat(65)],
+    ["--timeout", "30"],
+    ["--wait", "--timeout", "601"],
+    ["--wait", "--timeout", "1.5"],
+    ["--external-ref", "x".repeat(201)],
+    ["--external-ref", "line\nbreak"],
     ["one", "two"],
   ]) {
     const result = await capture([...args, ...flags], async (request) => {

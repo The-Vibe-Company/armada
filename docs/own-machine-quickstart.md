@@ -134,7 +134,9 @@ armada stop SANDBOX_ID
 Use the returned sandbox ID, not the host ID. The server chooses the official
 Armada environment; no image flag is required. Preparation may still be running
 when launch returns: follow status/logs until the agent answers. An ambiguous
-host name requires the UUID from `host ls`. See [driving a sandbox](dave-onboarding.md#6-launch-from-the-cli)
+host name requires the UUID from `host ls`. Add `--wait --timeout 300` to block
+until the first turn settles, and `--external-ref REF` to find the sandbox later
+with `armada ls --ref REF`. See [driving a sandbox](dave-onboarding.md#6-launch-from-the-cli)
 for follow-up commands.
 
 ## 4. Optional: a reusable two-repository snapshot
@@ -173,6 +175,8 @@ only admins can publish organization snapshots.
 A snapshot is host-local: it launches on its original host, not Boat/Modal or
 another Docker machine. Launch selects the snapshot instead of `--host`,
 `--image` or `--repo`. It uses the baked workspace without re-running checkout
-or init; build a new snapshot when you need newer contents. Builds require
+or init; build a new snapshot when you need newer contents.
+Stopped sandboxes stay on the host for its retention period (24 hours by default);
+the member who added the host can change it with `armada host retention office 7d`. Builds require
 GitHub access and a secret scan, but not a model account; launching needs one.
 For build failures, retries and updates, see [host-local snapshots](docker-snapshots.md).

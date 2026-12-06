@@ -1272,7 +1272,8 @@ last check-in. No reported deadline means none has been reported, not proof
 that the disk is empty. Offline hosts continue enforcing their saved policy.
 
 The member who added the Docker host can save retention in seconds in the
-Machines → Docker hosts panel. Use 0 for next-sweep cleanup.
+Machines → Docker hosts panel or with `armada host retention HOST 7d`
+(a duration such as `0`, `90m`, `12h` or `7d`). Use 0 for next-sweep cleanup.
 The maximum is 365 days. Other members, including other admins, cannot change
 this machine policy. A saved request is applied and persisted at the daemon's
 next check-in; the panel distinguishes requested from reported settings.
