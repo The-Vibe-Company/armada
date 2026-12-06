@@ -1,19 +1,22 @@
 import type { ProviderInventoryMachine } from "@armada/core";
-import type { DockerMachineCli } from "../../core/src/docker-machine.ts";
+import {
+  type DockerEngineClient,
+  DockerEngineError,
+  dockerContainerPath,
+} from "../../core/src/docker-engine-client.ts";
+import { machineLabelQuery } from "./availability.ts";
 import { type State, validId } from "./daemon.ts";
 
 const labelPrefix = "dev.armada.machine.";
 const containerId = /^[a-f0-9]{64}$/;
-const inspectBatchSize = 50;
+const inspectBatchSize = 32;
 const maxInventoryContainers = 4096;
-const inspectFormat = [
-  "{{json .Id}}",
-  ...["installation", "host", "sandbox", "generation"].map(
-    (key) => `{{json (index .Config.Labels "${labelPrefix}${key}")}}`,
-  ),
-  "{{json .Created}}",
-  "{{json .Name}}",
-].join("\t");
+type Inspection = {
+  Id?: unknown;
+  Created?: unknown;
+  Name?: unknown;
+  Config?: { Labels?: Record<string, unknown> | null };
+};
 
 export function machineLabelFilters(state: Pick<State, "hostId" | "installationId">): string[] {
   if (!validId(state.hostId) || !validId(state.installationId)) throw new Error("Invalid Docker host registration");
@@ -26,51 +29,58 @@ export function machineLabelFilters(state: Pick<State, "hostId" | "installationI
 }
 
 export function createDockerContainerInventory(
-  cli: DockerMachineCli,
+  engine: DockerEngineClient,
   state: Pick<State, "hostId" | "installationId">,
   deploymentId: string,
 ) {
   return {
     async *listInventory(signal?: AbortSignal): AsyncIterable<ProviderInventoryMachine & { containerName: string }> {
       signal?.throwIfAborted();
+      if (!validId(state.hostId) || !validId(state.installationId)) throw new Error("Invalid Docker host registration");
+      const init = () => ({
+        signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(3000)]) : AbortSignal.timeout(3000),
+      });
 
-      async function run(argv: string[]): Promise<string[]> {
-        signal?.throwIfAborted();
-        const result = await cli.run(argv, undefined, { timeoutMs: 3000 });
-        signal?.throwIfAborted();
-        if (result.exitCode !== 0) throw new Error("Docker container inventory unavailable");
-        return result.stdout.trim().split("\n").filter(Boolean);
-      }
-
-      const ids = await run(["container", "ls", "--all", "--quiet", "--no-trunc", ...machineLabelFilters(state)]);
+      const rows = await engine.json<{ Id?: unknown }[]>(`/containers/json?all=1&${machineLabelQuery(state)}`, init());
+      signal?.throwIfAborted();
+      if (!Array.isArray(rows)) throw new Error("Invalid Docker container inventory");
+      const ids = rows.map((row) => row?.Id);
       if (
         ids.length > maxInventoryContainers ||
-        ids.some((id) => !containerId.test(id)) ||
+        ids.some((id) => typeof id !== "string" || !containerId.test(id)) ||
         new Set(ids).size !== ids.length
       )
         throw new Error("Invalid Docker container inventory");
 
       for (let offset = 0; offset < ids.length; offset += inspectBatchSize) {
-        const batch = ids.slice(offset, offset + inspectBatchSize);
-        const remaining = new Set(batch);
-        const lines = await run(["container", "inspect", "--format", inspectFormat, ...batch]);
-        for (const line of lines) {
-          const [machineId, installationId, hostId, sandboxId, generation, created, name]: unknown[] = line
-            .split("\t")
-            .map((field) => JSON.parse(field));
-          if (typeof machineId !== "string" || !remaining.delete(machineId))
-            throw new Error("Unexpected Docker container inspection");
+        const batch = ids.slice(offset, offset + inspectBatchSize) as string[];
+        const inspected = await Promise.all(
+          batch.map((id) =>
+            engine.json<Inspection | null>(`${dockerContainerPath(id)}/json`, init()).catch((error) => {
+              if (error instanceof DockerEngineError && error.status === 404)
+                throw new Error("Incomplete Docker container inspection");
+              throw error;
+            }),
+          ),
+        );
+        signal?.throwIfAborted();
+        for (const [index, row] of inspected.entries()) {
+          const machineId = batch[index]!;
+          if (!row || row.Id !== machineId) throw new Error("Unexpected Docker container inspection");
+          const labels = row.Config?.Labels ?? {};
+          const [installationId, hostId, sandboxId, generation] = ["installation", "host", "sandbox", "generation"].map(
+            (key) => labels[`${labelPrefix}${key}`],
+          );
           if (installationId !== state.installationId || hostId !== state.hostId) continue;
           if (!validId(sandboxId) || !validId(generation)) continue;
-          const createdAt = new Date(typeof created === "string" ? created : NaN);
+          const createdAt = new Date(typeof row.Created === "string" ? row.Created : NaN);
           if (!Number.isFinite(createdAt.getTime())) throw new Error("Invalid Docker container creation time");
-          const containerName = typeof name === "string" ? name.replace(/^\//, "") : "";
+          const containerName = typeof row.Name === "string" ? row.Name.replace(/^\//, "") : "";
           if (!/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,254}$/.test(containerName))
             throw new Error("Invalid Docker container name");
           signal?.throwIfAborted();
           yield { machineId, sandboxId, generation, deploymentId, createdAt, containerName };
         }
-        if (remaining.size) throw new Error("Incomplete Docker container inspection");
       }
     },
   };

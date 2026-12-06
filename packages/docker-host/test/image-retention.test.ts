@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { createDockerEngineClient, DockerEngineError } from "../../core/src/docker-engine-client.ts";
 import {
   cleanupOfficialImages,
   cleanupSnapshotBuilders,
@@ -36,42 +37,72 @@ test("foreign tags and missing registry provenance never authorize image deletio
   ).toEqual([]);
 });
 
-test("large image and container inventories use compact inspections in batches of 50", async () => {
+test("official image GC reads the Engine inventory in one request and removes one superseded image", async () => {
   const images = Array.from({ length: 501 }, (_, index) => ({
-    ...image(index + 1),
-    Created: new Date(index * 1000).toISOString(),
+    Id: id(index + 1),
+    Created: index,
+    ParentId: "",
+    RepoTags: ["<none>:<none>"],
+    RepoDigests: [`ghcr.io/the-vibe-company/armada-sandbox@${id(index + 1)}`],
+    Labels: null,
   }));
-  const removed: string[] = [];
-  const batches: Record<string, number[]> = { image: [], container: [] };
-  await cleanupOfficialImages({
-    async run(args) {
-      const [kind, operation, flag, format, ...ids] = args;
-      let stdout = "";
-      if (operation === "ls") stdout = images.map(({ Id }) => (kind === "image" ? Id : Id.slice(7))).join("\n");
-      if (operation === "inspect") {
-        expect(flag).toBe("--format");
-        expect(format).not.toContain("{{json .}}");
-        if (kind === "image") expect(format).toContain('index . "Parent"');
-        batches[kind!]!.push(ids.length);
-        stdout = ids
-          .map((key) => {
-            if (kind === "container") return key.endsWith("001") ? id(2) : id(1);
-            const row = images.find(({ Id }) => Id === key)!;
-            return (
-              [row.Id, row.Created, [], row.RepoDigests, ""].map((value) => JSON.stringify(value)).join("\t") +
-              "\tfalse"
-            );
-          })
-          .join("\n");
-        expect(Buffer.byteLength(stdout)).toBeLessThan(1024 * 1024);
-      }
-      if (operation === "rm") removed.push(flag!);
-      return { exitCode: 0, stdout };
+  images[499]!.Labels = { "dev.armada.environment.snapshot": "snapshot" } as never;
+  const requests: string[] = [];
+  const engine = createDockerEngineClient("unix:///test.sock", {
+    async fetch(url, init) {
+      expect(init.unix).toBe("/test.sock");
+      const path = new URL(url).pathname + new URL(url).search;
+      requests.push(`${init.method ?? "GET"} ${path}`);
+      if (path === "/images/json?all=1") return Response.json(images);
+      if (path === "/containers/json?all=1")
+        return Response.json([{ ImageID: id(1) }, { ImageID: id(498) }, { ImageID: id(2) }]);
+      return new Response(null, { status: 200 });
     },
   });
-  expect(batches.image).toEqual([...Array(10).fill(50), 1]);
-  expect(batches.container).toEqual(batches.image);
-  expect(removed).toEqual([id(499)]);
+  await cleanupOfficialImages(engine);
+  expect(requests).toEqual([
+    "GET /images/json?all=1",
+    "GET /containers/json?all=1",
+    `DELETE /images/${encodeURIComponent(id(497))}`,
+  ]);
+});
+
+test("official image GC fails closed on malformed Engine inventory", async () => {
+  const respond = (images: unknown, containers: unknown) => {
+    const removed: string[] = [];
+    const engine = createDockerEngineClient("unix:///test.sock", {
+      async fetch(url, init) {
+        if (init.method === "DELETE") removed.push(url);
+        if (url.endsWith("/images/json?all=1")) return Response.json(images);
+        if (url.endsWith("/containers/json?all=1")) return Response.json(containers);
+        return new Response(null, { status: 500 });
+      },
+    });
+    return { removed, run: () => cleanupOfficialImages(engine) };
+  };
+  const row = (n: number) => ({
+    Id: id(n),
+    Created: n,
+    ParentId: "",
+    RepoTags: [],
+    RepoDigests: [`ghcr.io/the-vibe-company/armada-sandbox@${id(n)}`],
+  });
+  const rows = [row(1), row(2), row(3)];
+  for (const [images, containers, message] of [
+    [[{ ...row(1), Id: "bad" }, ...rows], [], "Invalid image inventory"],
+    [[{ ...row(1), ParentId: "bad" }, ...rows], [], "Invalid image parent"],
+    [[{ ...row(1), RepoTags: "tag" }, ...rows], [], "Invalid image references"],
+    [rows, [{ ImageID: "" }], "Invalid container image inventory"],
+    [rows, { message: "nope" }, "Invalid container inventory"],
+  ] as const) {
+    const gc = respond(images, containers);
+    await expect(gc.run()).rejects.toThrow(message);
+    expect(gc.removed).toEqual([]);
+  }
+  const engine = createDockerEngineClient("unix:///test.sock", {
+    fetch: async () => new Response(null, { status: 500 }),
+  });
+  await expect(cleanupOfficialImages(engine)).rejects.toBeInstanceOf(DockerEngineError);
 });
 
 test("startup reaps only the installation's precisely named builder container", async () => {

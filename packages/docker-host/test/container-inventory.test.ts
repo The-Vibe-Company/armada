@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { createDockerEngineClient } from "../../core/src/docker-engine-client.ts";
 import { createDockerContainerInventory } from "../src/container-inventory.ts";
 import type { State } from "../src/daemon.ts";
 import { hostFailureClass, httpApi } from "../src/host.ts";
@@ -19,31 +20,46 @@ const generation = "44444444-4444-4444-4444-444444444444";
 const created = "2026-11-18T15:01:02.123456789Z";
 
 function inspection(machineId: string, installationId: string, hostId: string, sandbox: string) {
-  return [machineId, installationId, hostId, sandbox, generation, created, "/observed-container"]
-    .map((field) => JSON.stringify(field))
-    .join("\t");
+  const labels = { installation: installationId, host: hostId, sandbox, generation };
+  return {
+    Id: machineId,
+    Created: created,
+    Name: "/observed-container",
+    Config: {
+      Labels: Object.fromEntries(Object.entries(labels).map(([key, value]) => [`dev.armada.machine.${key}`, value])),
+    },
+  };
+}
+
+function engine(list: () => Promise<unknown>, inspect: (id: string) => unknown = () => null) {
+  return createDockerEngineClient("unix:///test.sock", {
+    async fetch(url, init) {
+      expect(init.signal).toBeInstanceOf(AbortSignal);
+      const { pathname, searchParams } = new URL(url);
+      if (pathname === "/containers/json") {
+        expect(searchParams.get("all")).toBe("1");
+        expect(JSON.parse(searchParams.get("filters")!)).toEqual({
+          label: [`dev.armada.machine.installation=${state.installationId}`, `dev.armada.machine.host=${state.hostId}`],
+        });
+        return Response.json(await list());
+      }
+      const row = inspect(pathname.split("/")[2]!);
+      return row ? Response.json(row) : Response.json({ message: "No such container" }, { status: 404 });
+    },
+  });
 }
 
 test("lists physical containers for the loaded registration even without local receipts", async () => {
+  const rows = {
+    [owned]: inspection(owned, state.installationId, state.hostId, sandboxId),
+    [foreign]: inspection(foreign, state.installationId, sandboxId, sandboxId),
+    [untagged]: inspection(untagged, state.installationId, state.hostId, ""),
+  };
   const inventory = createDockerContainerInventory(
-    {
-      async run(argv) {
-        if (argv[1] === "ls") {
-          expect(argv).toContain("--all");
-          expect(argv).toContain(`label=dev.armada.machine.installation=${state.installationId}`);
-          expect(argv).toContain(`label=dev.armada.machine.host=${state.hostId}`);
-          return { exitCode: 0, stdout: [owned, foreign, untagged].join("\n") };
-        }
-        return {
-          exitCode: 0,
-          stdout: [
-            inspection(owned, state.installationId, state.hostId, sandboxId),
-            inspection(foreign, state.installationId, sandboxId, sandboxId),
-            inspection(untagged, state.installationId, state.hostId, ""),
-          ].join("\n"),
-        };
-      },
-    },
+    engine(
+      async () => [owned, foreign, untagged].map((Id) => ({ Id })),
+      (id) => rows[id],
+    ),
     state,
     deploymentId,
   );
@@ -62,15 +78,22 @@ test("lists physical containers for the loaded registration even without local r
 
 test("a container disappearing before inspection makes the inventory incomplete", async () => {
   const inventory = createDockerContainerInventory(
-    {
-      async run(argv) {
-        return { exitCode: 0, stdout: argv[1] === "ls" ? owned : "" };
-      },
-    },
+    engine(async () => [{ Id: owned }]),
     state,
     deploymentId,
   );
   await expect(Array.fromAsync(inventory.listInventory())).rejects.toThrow("Incomplete Docker container inspection");
+});
+
+test("a malformed or duplicated Engine listing fails closed before inspection", async () => {
+  for (const rows of [[{ Id: owned }, { Id: owned }], [{ Id: "short" }], { message: "nope" }]) {
+    const inventory = createDockerContainerInventory(
+      engine(async () => rows),
+      state,
+      deploymentId,
+    );
+    await expect(Array.fromAsync(inventory.listInventory())).rejects.toThrow("Invalid Docker container inventory");
+  }
 });
 
 const identityOffers = [
@@ -101,16 +124,14 @@ test.each(identityOffers)("posts authenticated inventory for the %s offer", asyn
     undefined,
     undefined,
     {
-      cli: {
-        async run(argv) {
-          if (argv[1] === "ls") {
-            scans++;
-            await listing.promise;
-            return { exitCode: 0, stdout: owned };
-          }
-          return { exitCode: 0, stdout: inspection(owned, state.installationId, state.hostId, sandboxId) };
+      engine: engine(
+        async () => {
+          scans++;
+          await listing.promise;
+          return [{ Id: owned }];
         },
-      },
+        () => inspection(owned, state.installationId, state.hostId, sandboxId),
+      ),
       failed: () => reports.push("report failed"),
     },
   );
@@ -161,13 +182,11 @@ test("stopping inventory drains the current Docker call and prevents publishing 
     undefined,
     undefined,
     {
-      cli: {
-        async run() {
-          scans++;
-          await listing.promise;
-          return { exitCode: 0, stdout: "" };
-        },
-      },
+      engine: engine(async () => {
+        scans++;
+        await listing.promise;
+        return [];
+      }),
       failed: () => {
         throw new Error("Stopping inventory should not report an error");
       },
@@ -199,7 +218,7 @@ test("inventory reports HTTP refusal as an upload failure without response data"
     undefined,
     undefined,
     {
-      cli: { run: async () => ({ exitCode: 0, stdout: "" }) },
+      engine: engine(async () => []),
       failed(phase, error) {
         failure.resolve({ phase, errorClass: hostFailureClass(error) });
       },

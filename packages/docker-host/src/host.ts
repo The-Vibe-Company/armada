@@ -7,6 +7,7 @@ import {
   DOCKER_HOST_UPDATE_HEALTH_HEADER,
   DOCKER_HOST_UPDATE_RESULT_HEADER,
 } from "../../core/src/contract/docker-host.ts";
+import type { DockerEngineClient } from "../../core/src/docker-engine-client.ts";
 import { DOCKER_HOST_PROTOCOL, DOCKER_HOST_PROTOCOL_HEADER } from "../../core/src/docker-host-protocol.ts";
 import {
   DOCKER_HOST_MACHINE_BOOTSTRAP_HEADER,
@@ -233,7 +234,7 @@ export function httpApi(
   resources?: (state: State) => Promise<DockerHostResources>,
   diskFreeBytes?: () => Promise<number | null>,
   stoppedBytes?: (state: State) => Promise<number | null>,
-  inventory?: { cli: DockerMachineCli; failed(phase: InventoryPhase, error: unknown): void },
+  inventory?: { engine: DockerEngineClient; failed(phase: InventoryPhase, error: unknown): void },
   probeFailed: (phase: string, error: unknown) => void = () => {},
 ) {
   const resourceSample = resources && backgroundSample(resources, 0, (error) => probeFailed("availability", error));
@@ -310,7 +311,7 @@ export function httpApi(
     let phase: InventoryPhase = "inventory_scan";
     try {
       const containers = await Array.fromAsync(
-        createDockerContainerInventory(reporter.cli, state, deploymentId).listInventory(signal),
+        createDockerContainerInventory(reporter.engine, state, deploymentId).listInventory(signal),
       );
       signal.throwIfAborted();
       phase = "inventory_upload";
