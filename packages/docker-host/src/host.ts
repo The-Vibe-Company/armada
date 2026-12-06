@@ -26,7 +26,16 @@ import { type DockerHostResources, dockerHostResources } from "../../core/src/do
 import { OUTPUT_ARCHIVE_LIMIT } from "../../core/src/sandbox-output-limits.ts";
 import { VERSION } from "../../core/src/version.ts";
 import { createDockerContainerInventory } from "./container-inventory.ts";
-import { type Api, compactReceipts, type State, type Store, serverOrigin, validId, validToken } from "./daemon.ts";
+import {
+  type Api,
+  COMPACTION_BYTES,
+  compactReceipts,
+  type State,
+  type Store,
+  serverOrigin,
+  validId,
+  validToken,
+} from "./daemon.ts";
 
 const MAX_STATE_BYTES = 16 * 1024 * 1024;
 export async function fileStore(directory: string) {
@@ -54,6 +63,16 @@ export async function fileStore(directory: string) {
       throw error;
     }
   }
+  let validated: string | null = null;
+  async function identity() {
+    try {
+      const { dev, ino, ctimeMs } = await lstat(path);
+      return `${dev}:${ino}:${ctimeMs}`;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+      throw error;
+    }
+  }
   async function load() {
     const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
     try {
@@ -75,6 +94,7 @@ export async function fileStore(directory: string) {
         !Array.isArray(state.receipts)
       )
         throw new Error("Invalid host state");
+      validated = `${stat.dev}:${stat.ino}:${stat.ctimeMs}`;
       return state;
     } finally {
       await file.close();
@@ -84,19 +104,29 @@ export async function fileStore(directory: string) {
     load,
     exists,
     async save(state) {
-      compactReceipts(state);
-      const serialized = JSON.stringify(state);
+      let serialized = JSON.stringify(state);
+      if (state.cleanupLimit === undefined || Buffer.byteLength(serialized) >= COMPACTION_BYTES) {
+        compactReceipts(state, Buffer.byteLength(serialized));
+        serialized = JSON.stringify(state);
+      }
       if (Buffer.byteLength(serialized) > MAX_STATE_BYTES) throw new Error("Host state capacity reached");
-      if (await exists()) await load();
+      const current = await identity();
+      if (current !== null && current !== validated) await load();
       const temporary = join(directory, `.state-${crypto.randomUUID()}`);
       const file = await open(temporary, "wx", 0o600);
       try {
-        await file.writeFile(serialized);
-        await file.sync();
-      } finally {
-        await file.close();
+        try {
+          await file.writeFile(serialized);
+          await file.sync();
+        } finally {
+          await file.close();
+        }
+        await rename(temporary, path);
+      } catch (error) {
+        await unlink(temporary).catch(() => {});
+        throw error;
       }
-      await rename(temporary, path);
+      validated = await identity();
       const folder = await open(directory, constants.O_RDONLY);
       try {
         await folder.sync();

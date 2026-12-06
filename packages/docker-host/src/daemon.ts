@@ -305,6 +305,7 @@ export type TickOptions = {
   update?: ((state: State, target: string | undefined) => Promise<boolean>) | undefined;
   updateResult?: (() => string | undefined) | undefined;
   dispatch?: (job: Job, work: Promise<void>) => void;
+  executed?: (job: Job) => void;
 };
 
 const ledgers = new WeakMap<Store, Promise<void>>();
@@ -353,6 +354,7 @@ export const DOCKER_HOST_CONCURRENT_JOBS = 4;
 export const DOCKER_HOST_POLL_WAIT_SECONDS = 20;
 const MAX_POLL_EXCLUSIONS = 16;
 export const DOCKER_HOST_IDLE_MS = 20_000;
+export const DOCKER_HOST_HEARTBEAT_MS = 30_000;
 
 export async function runJobs(
   store: Store,
@@ -370,6 +372,12 @@ export async function runJobs(
 ): Promise<void> {
   const running = new Map<string, Promise<void>>();
   const live = { running: new Set<string>(), sandboxes: new Set<string>(), snapshots: new Set<string>() };
+  const sandboxOwners = new Map<string, string>();
+  const releaseSandbox = (job: Job) => {
+    if (sandboxOwners.get(job.request.sandboxId) !== job.requestId) return;
+    sandboxOwners.delete(job.request.sandboxId);
+    live.sandboxes.delete(job.request.sandboxId);
+  };
   let finished = 0;
   const deferUncertain = new Map<string, boolean>();
   const restoreConflicts = new Map<string, string>();
@@ -401,6 +409,7 @@ export async function runJobs(
           restoreConflicts,
           update: loop.update,
           updateResult: loop.updateResult,
+          executed: releaseSandbox,
           dispatch(job, work) {
             const done = work
               .catch((error) => {
@@ -411,13 +420,14 @@ export async function runJobs(
               .finally(() => {
                 running.delete(job.requestId);
                 live.running.delete(job.requestId);
-                live.sandboxes.delete(job.request.sandboxId);
+                releaseSandbox(job);
                 live.snapshots.delete(job.requestId);
                 finished++;
               });
             running.set(job.requestId, done);
             live.running.add(job.requestId);
             live.sandboxes.add(job.request.sandboxId);
+            sandboxOwners.set(job.request.sandboxId, job.requestId);
             if (job.operation === "buildSnapshot") live.snapshots.add(job.requestId);
           },
         });
@@ -464,6 +474,10 @@ async function admitLocked(
 ): Promise<Admission> {
   let state = await store.load();
   state.retention ??= [];
+  let baseline = JSON.stringify(state);
+  const saveIfChanged = async () => {
+    if (JSON.stringify(state) !== baseline) await store.save(state);
+  };
   const retentionSeconds = state.retentionSeconds ?? 86400;
   if (!Number.isSafeInteger(retentionSeconds) || retentionSeconds < 0) throw Error("Invalid retention policy");
   const deadline = (request: DockerMachineRequest, stoppedAt: number) => {
@@ -497,9 +511,11 @@ async function admitLocked(
   if (releasedClaim) await store.save(state);
   if (executor.isStopped) {
     const candidates = new Map<string, Receipt>();
+    const deleted = deletedGenerations(state);
     for (const receipt of state.receipts) {
       if (
         receipt.cleaned ||
+        deleted.has(generationKey(receipt.request)) ||
         receipt.operation === "buildSnapshot" ||
         receipt.operation === "delete" ||
         receipt.operation === "deletePhysical"
@@ -554,7 +570,7 @@ async function admitLocked(
   }
   const excludedRequestIds = [...exclusions].slice(0, MAX_POLL_EXCLUSIONS);
   const reload = Boolean(options.running?.size || api.retainedOutputs);
-  if (reload) await store.save(state);
+  if (reload) await saveIfChanged();
   lock.release();
   const updateResult = options.updateResult?.();
   let polled: Awaited<ReturnType<Api["poll"]>> | undefined;
@@ -580,6 +596,7 @@ async function admitLocked(
   if (reload) {
     state = await store.load();
     state.retention ??= [];
+    baseline = JSON.stringify(state);
     expiredGenerations = expired(state);
   }
   if (polled?.restoreRecovery && executor.reconcileRestore) {
@@ -699,7 +716,9 @@ async function admitLocked(
         if (!entry.deleted) entry.deadline = deadline(entry.request, entry.observedStoppedAt!);
       await store.save(state);
     }
-    state.lastPollAt = new Date().toISOString();
+    const at = now();
+    const elapsed = state.lastPollAt ? at - Date.parse(state.lastPollAt) : Number.NaN;
+    if (!(elapsed >= 0 && elapsed < DOCKER_HOST_HEARTBEAT_MS)) state.lastPollAt = new Date(at).toISOString();
   }
   const pressure = async () => {
     const bytes = await executor.diskFreeBytes?.();
@@ -808,12 +827,14 @@ async function admitLocked(
       updateActiveTtl(state, receipt);
     }
   }
-  const id = state.activeTtl.shift();
-  if (id) {
-    state.activeTtl.push(id);
+  const id = state.activeTtl[0];
+  if (id && state.activeTtl.length > 1) {
+    state.activeTtl.push(state.activeTtl.shift()!);
     try {
       await store.save(state);
     } catch {}
+  }
+  if (id) {
     const receipt = state.receipts.find((r) => r.requestId === id);
     if (receipt && !(receipt.operation === "restore" && options.running?.has(receipt.requestId))) {
       try {
@@ -871,6 +892,7 @@ async function admitLocked(
     return (
       receipt.cleaned ||
       ledger.cleanupGenerations?.includes(key) ||
+      deletedGenerations(ledger).has(key) ||
       ledger.retention?.some(
         (entry) => (entry.deleted || entry.cleanupAuthorized) && generationKey(entry.request) === key,
       ) ||
@@ -1064,7 +1086,7 @@ async function admitLocked(
   }
   if (!polled) throw new Error("Host poll unavailable");
   if (!polled.job) {
-    await store.save(state);
+    await saveIfChanged();
     return polled.held && !unacknowledged ? "held" : "idle";
   }
   if (!job) {
@@ -1088,7 +1110,7 @@ async function admitLocked(
       if (!oldest.done) conflicts.delete(oldest.value);
     }
     conflicts.set(job.requestId, pendingOwner);
-    await store.save(state);
+    await saveIfChanged();
     return "held";
   }
   if (
@@ -1099,7 +1121,7 @@ async function admitLocked(
     options.sandboxes?.has(job.request.sandboxId) ||
     ((options.snapshots ? options.snapshots.size > 0 : skipSnapshots) && job.operation === "buildSnapshot")
   ) {
-    await store.save(state);
+    await saveIfChanged();
     return "busy";
   }
   const inputHash =
@@ -1198,11 +1220,13 @@ async function admitLocked(
   let refusal = accepted.outcome ? undefined : await prepare(accepted);
   if (job.operation === "restore" && !accepted.outcome) {
     const predecessorKey = generationKey(job.predecessor.request);
+    const deleted = deletedGenerations(state);
     if (
       (job.request.expiresAt ?? 0) <= now() ||
       [machineKey, predecessorKey].some(
         (key) =>
           state.cleanupGenerations?.includes(key) ||
+          deleted.has(key) ||
           state.retention?.some(
             (entry) => generationKey(entry.request) === key && (entry.cleanupAuthorized || entry.deleted),
           ) ||
@@ -1232,6 +1256,7 @@ async function admitLocked(
           await reportReceipt(latest, saved);
         });
       } else {
+        options.executed?.(job);
         await api.result(state, accepted);
       }
     },
@@ -1258,21 +1283,28 @@ function digest(value: string): string {
 function generationKey(request: { sandboxId: string; generation: string }): string {
   return digest(JSON.stringify([request.sandboxId, request.generation]));
 }
-export function compactReceipts(state: State): void {
+export const COMPACTION_BYTES = 1024 * 1024;
+function deletedGenerations(state: State) {
+  const keys = new Set<string>();
+  for (const receipt of state.receipts)
+    if (receipt.operation === "delete" && receipt.outcome === "completed") keys.add(generationKey(receipt.request));
+  for (const entry of state.retired ?? []) if (entry[4] === "delete" && entry[5] === "completed") keys.add(entry[2]);
+  return keys;
+}
+export function compactReceipts(state: State, bytes = Buffer.byteLength(JSON.stringify(state))): void {
   state.cleanupLimit ??= Math.max(17408, state.receipts.length + (state.retired?.length ?? 0) + 1024);
-  if (Buffer.byteLength(JSON.stringify(state)) < 1024 * 1024) return;
+  if (bytes < COMPACTION_BYTES) return;
   state.retired ??= [];
   const retired = state.retired;
-  const covered = new Set(state.retention?.map((entry) => generationKey(entry.request)));
-  for (const receipt of state.receipts) {
-    if (receipt.cleaned || (receipt.operation === "delete" && receipt.outcome === "completed")) {
-      covered.add(generationKey(receipt.request));
-    }
-  }
+  const deleted = deletedGenerations(state);
+  const covered = new Set([...deleted, ...(state.retention ?? []).map((entry) => generationKey(entry.request))]);
+  for (const receipt of state.receipts) if (receipt.cleaned) covered.add(generationKey(receipt.request));
   state.receipts = state.receipts.filter((receipt) => {
     if (!receipt.outcome || receipt.retentionProofPending || retired.length >= state.cleanupLimit!) return true;
     const closed =
       receipt.cleaned ||
+      (deleted.has(generationKey(receipt.request)) &&
+        !(receipt.expired && (!receipt.expiryReported || receipt.expiryOutputsPending))) ||
       receipt.operation === "stop" ||
       receipt.operation === "delete" ||
       receipt.operation === "deletePhysical" ||
@@ -1313,4 +1345,12 @@ export function compactReceipts(state: State): void {
     retired.push(compacted);
     return false;
   });
+  const fenced = new Set(
+    retired.filter((entry) => entry[4] === "delete" && entry[5] === "completed").map((entry) => entry[2]),
+  );
+  const live = new Set(state.receipts.map((receipt) => generationKey(receipt.request)));
+  const prunable = (key: string) => fenced.has(key) && !live.has(key);
+  if (state.resumeClaims)
+    state.resumeClaims = state.resumeClaims.filter((c) => c.active || !prunable(generationKey(c)));
+  if (state.cleanupGenerations) state.cleanupGenerations = state.cleanupGenerations.filter((key) => !prunable(key));
 }
