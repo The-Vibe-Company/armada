@@ -9,7 +9,7 @@ test("execs one bounded, foreground command in the sandbox", async () => {
   expect(calls).toHaveLength(1);
   expect(calls[0]?.sandboxId).toBe("bx_1");
   expect(calls[0]?.command).toContain("gh[oprsu]_");
-  expect(calls[0]?.command).toContain("cat-file --batch-all-objects");
+  expect(calls[0]?.command).toContain("cat-file --batch-all-objects --unordered --batch");
   expect(calls[0]?.timeoutSeconds).toBeGreaterThan(0);
 });
 

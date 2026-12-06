@@ -12,12 +12,14 @@ import { type GitHubGoldenConfig, normalizeGitHubGoldenConfig } from "./golden-c
 import { goldenCheckoutScript } from "./golden-create-service.ts";
 import { goldenScanScript } from "./golden-scan.ts";
 import { isRecord } from "./record.ts";
+import { shellQuote } from "./shell-quote.ts";
 import {
   SNAPSHOT_BASELINE_VERSION,
   type SnapshotBaselineTool,
+  snapshotBaselineCachedInstall,
+  snapshotBaselineCacheMounts,
   snapshotBaselineFailure,
   snapshotBaselineFailureMessage,
-  snapshotBaselineInstall,
   snapshotBaselineVerify,
 } from "./snapshot-baseline.ts";
 
@@ -39,6 +41,97 @@ export class DockerSnapshotMissingRefError extends Error {
 }
 
 const baselineLabel = "dev.armada.environment.baseline-version";
+
+async function prepareSnapshotBuilder(
+  cli: DockerMachineCli,
+  installationId: string,
+  limits: DockerSandboxLimits,
+  remaining: () => number,
+) {
+  const run = (args: string[], maxTimeout = 30_000) => {
+    const timeoutMs = Math.min(maxTimeout, remaining());
+    if (timeoutMs <= 0) throw Error("Snapshot build expired.");
+    return cli.run(args, undefined, { timeoutMs });
+  };
+  const context = await run([
+    "context",
+    "inspect",
+    "--format",
+    '{{if eq .Name "default"}}{{(index .Endpoints "docker").Host}}{{else}}{{.Name}}{{end}}',
+  ]);
+  const endpoint = context.stdout.trim();
+  if (context.exitCode !== 0 || !endpoint) throw Error("Docker build context unavailable.");
+  const endpointHash = createHash("sha256").update(endpoint).digest("hex").slice(0, 12);
+  const builder = `armada-builder-${installationId}-${endpointHash}`;
+  const cpuPeriod = 100_000;
+  const cpuQuota = Math.floor(limits.cpus * cpuPeriod);
+  let info = await run(["buildx", "inspect", builder]);
+  if (info.exitCode !== 0) {
+    await run([
+      "buildx",
+      "create",
+      "--name",
+      builder,
+      "--driver",
+      "docker-container",
+      "--driver-opt",
+      `memory=${limits.memoryBytes}`,
+      "--driver-opt",
+      `memory-swap=${limits.memoryBytes}`,
+      "--driver-opt",
+      `cpu-period=${cpuPeriod}`,
+      "--driver-opt",
+      `cpu-quota=${cpuQuota}`,
+    ]);
+    info = await run(["buildx", "inspect", builder]);
+  }
+  const nodes = Array.from(info.stdout.matchAll(/^Name:[ \t]+(\S+)[ \t]*$/gm), (match) => match[1]);
+  if (
+    info.exitCode !== 0 ||
+    !/^Driver:[ \t]+docker-container[ \t]*$/m.test(info.stdout) ||
+    /^Endpoint:[ \t]+(.+)$/m.exec(info.stdout)?.[1]?.trim() !== endpoint ||
+    nodes.length !== 2 ||
+    nodes[0] !== builder ||
+    nodes[1] !== `${builder}0`
+  )
+    throw Error("Snapshot builder registration denied.");
+  // Bootstrap also starts a stopped builder or recreates a missing container using its retained cache volume.
+  const boot = await run(["buildx", "inspect", builder, "--bootstrap"], 300_000);
+  if (boot.exitCode !== 0) throw Error("Snapshot builder unavailable.");
+
+  const expected = {
+    Memory: limits.memoryBytes,
+    MemorySwap: limits.memoryBytes,
+    CpuPeriod: cpuPeriod,
+    CpuQuota: cpuQuota,
+    PidsLimit: limits.pids,
+  };
+  const container = `buildx_buildkit_${builder}0`;
+  const matchesLimits = async () => {
+    const result = await run(["container", "inspect", "--format", "{{json .HostConfig}}", container]);
+    if (result.exitCode !== 0) throw Error("Snapshot builder unavailable.");
+    const config = JSON.parse(result.stdout);
+    return isRecord(config) && Object.entries(expected).every(([key, value]) => config[key] === value);
+  };
+  if (await matchesLimits()) return builder;
+  const update = await run([
+    "container",
+    "update",
+    "--memory",
+    String(expected.Memory),
+    "--memory-swap",
+    String(expected.MemorySwap),
+    "--cpu-period",
+    String(expected.CpuPeriod),
+    "--cpu-quota",
+    String(expected.CpuQuota),
+    "--pids-limit",
+    String(expected.PidsLimit),
+    container,
+  ]);
+  if (update.exitCode !== 0 || !(await matchesLimits())) throw Error("Snapshot builder limits could not be applied.");
+  return builder;
+}
 
 /** BuildKit secret mount and shared golden checkout/init/scan. No credential file or model account. */
 export async function buildDockerSnapshot(
@@ -70,7 +163,7 @@ export async function buildDockerSnapshot(
       .digest("hex"),
   };
   let directory: string | undefined;
-  const builder = `armada-builder-${job.requestId}`;
+  const remaining = () => (job.request.expiresAt ?? 0) - options.now();
   const checked = async (args: string[], stdin?: string, timeoutMs?: number, githubBuildToken?: string) => {
     const result = await options.cli.run(
       args,
@@ -91,6 +184,13 @@ export async function buildDockerSnapshot(
           if (!marker) continue;
           const index = Number(marker[1]);
           if (index <= job.build.config.repos.length) throw new DockerSnapshotMissingRefError(index);
+        }
+        for (const line of (result.stderr ?? "").split("\n")) {
+          const marker = /^#\d+ \d+(?:\.\d+)? (armada_phase=init armada_init_step=([1-9]\d?))$/.exec(line.trim());
+          if (marker && Number(marker[2]) <= job.build.config.init.length) {
+            console.error(`Docker snapshot build ${job.build.id}: ${marker[1]}`);
+            break;
+          }
         }
       }
       throw Error("Snapshot build failed.");
@@ -127,8 +227,7 @@ export async function buildDockerSnapshot(
     ]);
     if (existing.trim()) return await verify(false);
     if (recoverOnly) throw Error("Snapshot build outcome unknown.");
-    const remaining = (job.request.expiresAt ?? 0) - options.now();
-    if (remaining <= 0) throw Error("Snapshot build expired.");
+    if (remaining() <= 0) throw Error("Snapshot build expired.");
     directory = await mkdtemp(join(tmpdir(), "armada-snapshot-"));
     await mkdir(join(directory, "public"), { mode: 0o700 });
     const config = normalizeGitHubGoldenConfig(job.build.config);
@@ -163,14 +262,16 @@ export async function buildDockerSnapshot(
     );
     await writeFile(join(directory, "public", "supervise.py"), SNAPSHOT_INIT_SUPERVISOR, { mode: 0o600, flag: "wx" });
     const initCommands = config.init
-      .map((_, index) => `python3 /opt/armada-build/supervise.py /opt/armada-build/init-${index}.sh >/dev/null 2>&1`)
+      .map(
+        (_, index) =>
+          `{ python3 -I /opt/armada-build/supervise.py /opt/armada-build/init-${index}.sh >/dev/null 2>&1 || { echo 'armada_phase=init armada_init_step=${index + 1}' >&2; exit 1; }; }`,
+      )
       .join(" && ");
     const directories = config.repos.map((repo) => `'/home/user/${repo.dir}'`).join(" ");
     const dockerfile = `# syntax=docker/dockerfile:1
 FROM ${job.request.image}
 USER root
-RUN ${snapshotBaselineInstall()}
-RUN ${snapshotBaselineVerify}
+RUN ${snapshotBaselineCacheMounts} (${snapshotBaselineVerify}) 2>/dev/null || (sh -c ${shellQuote(snapshotBaselineCachedInstall())} && (${snapshotBaselineVerify}))
 RUN (id user >/dev/null 2>&1 || useradd --create-home --uid 1000 user) && mkdir -p /home/user && chown 1000:1000 /home/user
 ENV HOME=/home/user
 WORKDIR /home/user
@@ -183,25 +284,8 @@ RUN ${snapshotBaselineVerify}
 `;
     await writeFile(join(directory, "Dockerfile"), dockerfile, { mode: 0o600, flag: "wx" });
     const limits = dockerResourceLimits(dockerHostResources(), options.limits?.());
-    await checked([
-      "buildx",
-      "create",
-      "--name",
-      builder,
-      "--driver",
-      "docker-container",
-      "--driver-opt",
-      `memory=${limits.memoryBytes}`,
-      "--driver-opt",
-      `memory-swap=${limits.memoryBytes}`,
-      "--driver-opt",
-      "cpu-period=100000",
-      "--driver-opt",
-      `cpu-quota=${Math.floor(limits.cpus * 100000)}`,
-    ]);
-    await checked(["buildx", "inspect", builder, "--bootstrap"], undefined, Math.min(300000, remaining));
-    await checked(["container", "update", "--pids-limit", String(limits.pids), `buildx_buildkit_${builder}0`]);
-    const buildRemaining = (job.request.expiresAt ?? 0) - options.now();
+    const builder = await prepareSnapshotBuilder(options.cli, options.installationId, limits, remaining);
+    const buildRemaining = remaining();
     if (buildRemaining <= 0) throw Error("Snapshot build expired.");
     await checked(
       [
@@ -230,8 +314,6 @@ RUN ${snapshotBaselineVerify}
     if (error instanceof DockerSnapshotBaselineError || error instanceof DockerSnapshotMissingRefError) throw error;
     throw Error("Docker snapshot build failed or outcome unknown.");
   } finally {
-    // Removal is scoped to this request's disposable builder, never the shared Docker builder.
-    await options.cli.run(["buildx", "rm", "--force", builder]).catch(() => {});
     if (directory) await rm(directory, { recursive: true, force: true });
   }
 }
