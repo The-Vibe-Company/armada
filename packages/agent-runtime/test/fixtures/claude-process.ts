@@ -142,6 +142,132 @@ createInterface({ input: process.stdin }).on("line", (line) => {
       });
       return;
     }
+    if (m.message.content === "background-subagents" || m.message.content === "background-silent-exit") {
+      const silent = m.message.content === "background-silent-exit";
+      const modelUsage = (inputTokens: number, outputTokens: number, costUSD: number) => ({
+        "claude-opus-5-5": {
+          inputTokens,
+          outputTokens,
+          cacheReadInputTokens: 0,
+          cacheCreationInputTokens: 0,
+          webSearchRequests: 0,
+          costUSD,
+          contextWindow: 200000,
+          maxOutputTokens: 16384,
+        },
+      });
+      send({
+        type: "system",
+        subtype: "background_tasks_changed",
+        session_id: "fixture-session",
+        uuid: crypto.randomUUID(),
+        tasks: [
+          { task_id: "bg-agent-1", task_type: "local_agent", subagent_type: "general-purpose", description: "dir 1" },
+          { task_id: "bg-agent-2", task_type: "local_agent", subagent_type: "general-purpose", description: "dir 2" },
+        ],
+      });
+      send({
+        type: "assistant",
+        uuid: crypto.randomUUID(),
+        session_id: "fixture-session",
+        parent_tool_use_id: null,
+        message: {
+          id: "bg-wait",
+          type: "message",
+          role: "assistant",
+          model: "claude-opus-5-5",
+          content: [{ type: "text", text: "Waiting for 2 background workers." }],
+          stop_reason: "end_turn",
+          stop_sequence: null,
+          usage: { input_tokens: 10, output_tokens: 5 },
+        },
+      });
+      send({
+        type: "result",
+        subtype: "success",
+        is_error: false,
+        uuid: crypto.randomUUID(),
+        session_id: "fixture-session",
+        duration_ms: 10,
+        duration_api_ms: 5,
+        num_turns: 1,
+        result: "Waiting for 2 background workers.",
+        total_cost_usd: 0.01,
+        usage: { input_tokens: 10, output_tokens: 5 },
+        modelUsage: modelUsage(10, 5, 0.01),
+        permission_denials: [],
+        user_message_uuid: m.uuid,
+        user_message_uuids: [m.uuid],
+      });
+      setTimeout(() => {
+        send({
+          type: "assistant",
+          uuid: crypto.randomUUID(),
+          session_id: "fixture-session",
+          parent_tool_use_id: "toolu_bg1",
+          message: {
+            id: "sub-1",
+            type: "message",
+            role: "assistant",
+            model: "claude-opus-5-5",
+            content: [{ type: "text", text: "subagent 1 output" }],
+            stop_reason: "end_turn",
+            stop_sequence: null,
+            usage: { input_tokens: 5, output_tokens: 3 },
+          },
+        });
+        send({
+          type: "system",
+          subtype: "background_tasks_changed",
+          session_id: "fixture-session",
+          uuid: crypto.randomUUID(),
+          tasks: [
+            { task_id: "bg-agent-2", task_type: "local_agent", subagent_type: "general-purpose", description: "dir 2" },
+          ],
+        });
+        send({
+          type: "system",
+          subtype: "background_tasks_changed",
+          session_id: "fixture-session",
+          uuid: crypto.randomUUID(),
+          tasks: [],
+        });
+        if (silent) return;
+        send({
+          type: "assistant",
+          uuid: crypto.randomUUID(),
+          session_id: "fixture-session",
+          parent_tool_use_id: null,
+          message: {
+            id: "bg-done",
+            type: "message",
+            role: "assistant",
+            model: "claude-opus-5-5",
+            content: [{ type: "text", text: "Synthesized both background workers." }],
+            stop_reason: "end_turn",
+            stop_sequence: null,
+            usage: { input_tokens: 20, output_tokens: 10 },
+          },
+        });
+        send({
+          type: "result",
+          subtype: "success",
+          is_error: false,
+          uuid: crypto.randomUUID(),
+          session_id: "fixture-session",
+          duration_ms: 40,
+          duration_api_ms: 25,
+          num_turns: 2,
+          result: "Synthesized both background workers.",
+          total_cost_usd: 0.05,
+          usage: { input_tokens: 20, output_tokens: 10 },
+          modelUsage: modelUsage(40, 20, 0.05),
+          permission_denials: [],
+          user_message_uuid: crypto.randomUUID(),
+        });
+      }, 15);
+      return;
+    }
     if (m.message.content === "output-limit") {
       // The CLI reports a response cut by the model output limit as an assistant error frame,
       // then a failed result for the same turn.
