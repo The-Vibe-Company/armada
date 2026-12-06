@@ -65,6 +65,18 @@ export function sandboxFailure(path: string, status: number, serverCode: unknown
     Object.hasOwn(bindingReasons, serverMessage)
       ? bindingReasons[serverMessage]
       : undefined;
+  const execReasons: Record<string, string> = {
+    "Application-secret exposed sandboxes cannot execute commands or restore retained disks.":
+      "Application-secret exposed sandboxes cannot execute commands or restore retained disks. Use armada prompt to instruct the running agent, or launch a sandbox without application secrets for shell exec.",
+  };
+  const execReason =
+    path === "/api/v1/sandbox/exec" &&
+    status === 409 &&
+    serverCode === "conflict" &&
+    typeof serverMessage === "string" &&
+    Object.hasOwn(execReasons, serverMessage)
+      ? execReasons[serverMessage]
+      : undefined;
   const controlReason =
     ["sandbox_terminal", "invalid_request", "conflict"].includes(String(serverCode)) &&
     typeof serverMessage === "string" &&
@@ -96,6 +108,7 @@ export function sandboxFailure(path: string, status: number, serverCode: unknown
     message:
       controlReason ??
       bindingReason ??
+      execReason ??
       validationMessage ??
       help[code] ??
       `Sandbox operation failed (${status}). Check access and sandbox status. ${inspect} A mutation may already have been accepted; check its outcome before retrying.`,
