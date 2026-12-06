@@ -1,6 +1,6 @@
 import type { DockerEngineClient } from "../../core/src/docker-engine-client.ts";
 import { DOCKER_LOCAL_IMAGE_LABELS as labels } from "../../core/src/docker-image.ts";
-import type { DockerMachineCli } from "../../core/src/docker-machine.ts";
+import { type DockerMachineCli, DockerMachineError } from "../../core/src/docker-machine.ts";
 import { validId } from "./daemon.ts";
 
 const repository = "ghcr.io/the-vibe-company/armada-sandbox";
@@ -156,22 +156,46 @@ export async function cleanupSnapshotImages(
     )
       return { id, generation, image_id: digest };
   }
-  for (let offset = 0; offset < repositories.length; offset += 50) {
+  async function lines(argv: string[]) {
+    const result = await cli.run(argv);
+    return result.exitCode === 0 ? result.stdout.trim().split("\n").filter(Boolean) : undefined;
+  }
+  async function retainedByDocker({ id, image_id }: SnapshotImage) {
+    const users = await lines([
+      "container",
+      "ls",
+      "--all",
+      "--quiet",
+      "--no-trunc",
+      "--filter",
+      `ancestor=${image_id}`,
+    ]);
+    const refs = await lines(["image", "ls", "--no-trunc", "--format", "{{.ID}} {{.Repository}}:{{.Tag}}"]);
+    if (!users || !refs) return false;
+    const own = refs.filter((ref) => ref.startsWith(`${image_id} `));
+    return users.length > 0 || own.length !== 1 || own[0] !== `${image_id} ${prefix}${id}:latest`;
+  }
+  let failed = false;
+  sweep: for (let offset = 0; offset < repositories.length; offset += 50) {
     const candidates: SnapshotImage[] = [];
     for (const repo of repositories.slice(offset, offset + 50)) {
-      if (stopping()) return;
+      if (stopping()) break sweep;
       const candidate = await inspectSnapshot(repo);
       if (candidate) candidates.push(candidate);
     }
     if (!candidates.length) continue;
     const approved = await authorize(candidates);
+    const used = await lines(["container", "ls", "--all", "--no-trunc", "--format", "{{.ImageID}}"]);
+    if (!used) throw Error("Snapshot container inventory unavailable");
     for (const candidate of candidates) {
-      if (stopping()) return;
-      if (!approved.has(candidate.id)) continue;
+      if (stopping()) break sweep;
+      if (!approved.has(candidate.id) || used.includes(candidate.image_id)) continue;
       const current = await inspectSnapshot(prefix + candidate.id);
       // WARNING: Removing by tag or with force bypasses Docker's in-use and additional tag protections.
-      if (!stopping() && current?.image_id === candidate.image_id)
-        await cli.run(["image", "rm", "--no-prune", candidate.image_id]);
+      if (stopping() || current?.image_id !== candidate.image_id) continue;
+      const removal = await cli.run(["image", "rm", "--no-prune", candidate.image_id]);
+      if (removal.exitCode !== 0 && !(await retainedByDocker(candidate))) failed = true;
     }
   }
+  if (failed) throw new DockerMachineError("docker_failed");
 }
