@@ -222,7 +222,7 @@ async function main(args: string[]) {
     process.env.DOCKER_HOST = endpoint;
     delete process.env.DOCKER_CONTEXT;
     const sampleDisk = () =>
-      dockerDiskFreeBytes(engine, endpoint.slice("unix://".length), (error) => failed("disk_free", error));
+      dockerDiskFreeBytes(engine, endpoint.slice("unix://".length), directory, (error) => failed("disk_free", error));
     const api = httpApi(
       fetch,
       createAvailabilitySampler(engine, (error) => failed("availability", error)),

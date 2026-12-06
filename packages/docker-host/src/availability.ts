@@ -1,5 +1,5 @@
 import { readFile } from "node:fs/promises";
-import { loadavg } from "node:os";
+import { freemem, loadavg } from "node:os";
 import {
   type DockerEngineClient,
   DockerEngineError,
@@ -72,20 +72,58 @@ async function hostLoad() {
   return { memAvailable: Number(memory[1]) * 1024, load: loadavg()[0] ?? 0 };
 }
 
+async function dockerVmResources(engine: DockerEngineClient, host: DockerHostResources) {
+  const { NCPU, MemTotal } = await engine.json<{ NCPU: number; MemTotal: number }>("/info", {
+    signal: AbortSignal.timeout(3000),
+  });
+  if (!Number.isSafeInteger(NCPU) || NCPU < 1 || !Number.isSafeInteger(MemTotal) || MemTotal < 6 * 1024 ** 2)
+    throw Error("Invalid Docker VM resources");
+  return { cpus: Math.min(host.cpus, NCPU), memoryBytes: Math.min(host.memoryBytes, MemTotal) };
+}
+
+function capHeadroom(headroom: Headroom, machine: DockerHostResources) {
+  return {
+    availableCpus: Math.min(machine.cpus, headroom.availableCpus),
+    availableMemoryBytes: Math.min(machine.memoryBytes, headroom.availableMemoryBytes),
+  };
+}
+
 export function createAvailabilitySampler(
   engine: DockerEngineClient,
   failed?: (error: unknown) => void,
-  observe = hostLoad,
+  {
+    platform = process.platform,
+    observeLinux = hostLoad,
+    darwinOs = { freemem, loadavg },
+    resources = dockerHostResources,
+  } = {},
 ) {
   let counters = new Map<string, { cpu: number; system: number }>();
   let previous: Headroom | undefined;
   let observedAt = Number.NEGATIVE_INFINITY;
+  let lastVmCapacity: DockerHostResources | undefined;
   return async (state: State): Promise<DockerHostResources> => {
-    const machine = dockerHostResources();
+    const host = resources();
+    let capacity = host;
+    if (platform === "darwin") {
+      try {
+        capacity = await dockerVmResources(engine, host);
+        lastVmCapacity = capacity;
+      } catch (error) {
+        if (!lastVmCapacity) throw error;
+        failed?.(error);
+        return { ...lastVmCapacity, availableCpus: 0, availableMemoryBytes: 0 };
+      }
+    }
     let fallback: Headroom | undefined;
     try {
-      const { memAvailable, load } = await observe();
-      fallback = availableForArmada(machine, memAvailable, load, { cpus: 0, memoryBytes: 0 });
+      const { memAvailable, load } =
+        platform === "darwin"
+          ? { memAvailable: darwinOs.freemem(), load: darwinOs.loadavg()[0] ?? 0 }
+          : await observeLinux();
+      const cappedHostHeadroom = (own: { cpus: number; memoryBytes: number }) =>
+        capHeadroom(availableForArmada(host, memAvailable, load, own), capacity);
+      fallback = cappedHostHeadroom({ cpus: 0, memoryBytes: 0 });
       const rows = await engine.json<{ Id: string; Labels: Record<string, string> }[]>(
         `/containers/json?${machineLabelQuery(state)}`,
         { signal: AbortSignal.timeout(3000) },
@@ -103,7 +141,7 @@ export function createAvailabilitySampler(
           );
           const cpu = cpu_stats.cpu_usage.total_usage;
           const system = cpu_stats.system_cpu_usage ?? 0;
-          const cores = cpu_stats.online_cpus || cpu_stats.cpu_usage.percpu_usage?.length || machine.cpus;
+          const cores = cpu_stats.online_cpus || cpu_stats.cpu_usage.percpu_usage?.length || capacity.cpus;
           const prior = counters.get(id);
           if (prior && cpu > prior.cpu && system > prior.system)
             own.cpus += ((cpu - prior.cpu) / (system - prior.system)) * cores;
@@ -123,12 +161,13 @@ export function createAvailabilitySampler(
         const failure = batch.find((result) => result.status === "rejected");
         if (failure) throw failure.reason;
       }
-      previous = smoothHeadroom(previous, availableForArmada(machine, memAvailable, load, own));
+      previous = smoothHeadroom(previous, cappedHostHeadroom(own));
       counters = next;
       observedAt = performance.now();
     } catch (error) {
       failed?.(error);
     }
-    return { ...machine, ...(performance.now() - observedAt < 60_000 ? previous : fallback) };
+    const headroom = performance.now() - observedAt < 60_000 ? previous : fallback;
+    return { ...capacity, ...(platform === "darwin" && headroom ? capHeadroom(headroom, capacity) : headroom) };
   };
 }

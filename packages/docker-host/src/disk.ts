@@ -6,6 +6,7 @@ import { machineLabelQuery, ownsContainer } from "./availability.ts";
 import type { Executor } from "./daemon.ts";
 
 const dockerRoots = new WeakMap<DockerEngineClient, { revision: string; root: Promise<string> }>();
+const statFilesystem = (path: string) => statfs(path, { bigint: true });
 
 async function socketRevision(socket: string) {
   const info = await stat(socket, { bigint: true });
@@ -15,7 +16,15 @@ async function socketRevision(socket: string) {
 export async function dockerDiskFreeBytes(
   engine: DockerEngineClient,
   socket: string,
+  stateDir: string,
   failed?: (error: unknown) => void,
+  {
+    platform = process.platform,
+    readDisk = statFilesystem,
+  }: {
+    platform?: NodeJS.Platform;
+    readDisk?: (path: string) => Promise<{ bavail: bigint; bsize: bigint }>;
+  } = {},
 ): Promise<number | null> {
   let entry: ReturnType<typeof dockerRoots.get>;
   try {
@@ -31,7 +40,22 @@ export async function dockerDiskFreeBytes(
       entry = { revision, root };
       dockerRoots.set(engine, entry);
     }
-    const disk = await statfs(await entry.root, { bigint: true });
+    const root = await entry.root;
+    let disk: Awaited<ReturnType<typeof readDisk>>;
+    try {
+      disk = await readDisk(root);
+    } catch (error) {
+      if (
+        platform !== "darwin" ||
+        typeof error !== "object" ||
+        error === null ||
+        !("code" in error) ||
+        error.code !== "ENOENT"
+      )
+        throw error;
+      // WARNING: Fixed-cap VM disk images can still hit ENOSPC inside the VM.
+      disk = await readDisk(stateDir);
+    }
     if ((await socketRevision(socket)) !== revision) throw Error("Docker endpoint changed during disk sampling");
     const bytes = disk.bavail * disk.bsize;
     return bytes >= 0n && bytes <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(bytes) : null;
