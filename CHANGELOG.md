@@ -1,5 +1,51 @@
 # Changelog
 
+## [14.19.0](https://github.com/The-Vibe-Company/armada/compare/v14.18.0...v14.19.0) (2026-12-06)
+
+
+### Features
+
+* **cli:** add Docker wait, external-ref, host retention and MCP launch ([#4535](https://github.com/The-Vibe-Company/armada/issues/4535)) ([60b6731](https://github.com/The-Vibe-Company/armada/commit/60b67312f6d88b5fdd078d72054d0906a328695d))
+* **cli:** support macOS Docker host installers and release binaries ([#4529](https://github.com/The-Vibe-Company/armada/issues/4529)) ([08a604f](https://github.com/The-Vibe-Company/armada/commit/08a604ffe94adb165da512275abb1ff140ecab7f))
+* **dashboard:** improve Docker launch and observability ([#4533](https://github.com/The-Vibe-Company/armada/issues/4533)) ([d9b8bb0](https://github.com/The-Vibe-Company/armada/commit/d9b8bb061cecb898c35f01fcf7fbc942f628dd38))
+* **dashboard:** remove Docker snapshots and show build phase progress ([#4536](https://github.com/The-Vibe-Company/armada/issues/4536)) ([3e16fa4](https://github.com/The-Vibe-Company/armada/commit/3e16fa4eaf421db183092e34ed2984869bfad835))
+* **docker-host:** run the host daemon as a macOS launchd user agent ([#4526](https://github.com/The-Vibe-Company/armada/issues/4526)) ([6a3252b](https://github.com/The-Vibe-Company/armada/commit/6a3252b2f3fdf96dba76ed67178b0b7fb386d5bb))
+* **docker-host:** support macOS VM headroom and disk floor checks ([#4530](https://github.com/The-Vibe-Company/armada/issues/4530)) ([d5230aa](https://github.com/The-Vibe-Company/armada/commit/d5230aaf6e1bfe7bdcbd2eb6d3f0da333b454987))
+* **docker:** fuse allocation and runtime bootstrap ([#4525](https://github.com/The-Vibe-Company/armada/issues/4525)) ([b2b5636](https://github.com/The-Vibe-Company/armada/commit/b2b5636a74bfb893b3efb722017c429e922de3c0))
+* **docker:** report additive startup timings and container OOM diagnostics ([#4531](https://github.com/The-Vibe-Company/armada/issues/4531)) ([5e7fad0](https://github.com/The-Vibe-Company/armada/commit/5e7fad030626893d86aaf1a826af10e32a56bcdc))
+* **docker:** retire snapshots and collect unused images ([#4521](https://github.com/The-Vibe-Company/armada/issues/4521)) ([c45787a](https://github.com/The-Vibe-Company/armada/commit/c45787ad8a4405ce0caa9c6e14e2db8a33ed2f92))
+* **mcp-server:** project Docker OOM diagnostics and launch repos to Sandbox Detail ([#4537](https://github.com/The-Vibe-Company/armada/issues/4537)) ([a651a23](https://github.com/The-Vibe-Company/armada/commit/a651a23f509910ccb0b24b50a79297c631d63bc2))
+
+
+### Bug Fixes
+
+* **core:** include Docker post-enrolment setup in launch timing ([#4527](https://github.com/The-Vibe-Company/armada/issues/4527)) ([b82b3c2](https://github.com/The-Vibe-Company/armada/commit/b82b3c2cb2b32389dfcbc0413bdd00bbc246ffe9))
+* **core:** initialize Docker sandboxes and reuse local helper images ([#4507](https://github.com/The-Vibe-Company/armada/issues/4507)) ([e588003](https://github.com/The-Vibe-Company/armada/commit/e58800302f967e6fc231928bc6997219ae1da0fc))
+* **docker-host:** avoid idle retention state rewrites ([#4523](https://github.com/The-Vibe-Company/armada/issues/4523)) ([72932c3](https://github.com/The-Vibe-Company/armada/commit/72932c3145502f7253b3a30ec9697c017b6c0536))
+* **docker-host:** compact deleted generations, stop idle state rewrites and free sandboxes before ACK ([#4509](https://github.com/The-Vibe-Company/armada/issues/4509)) ([8315c99](https://github.com/The-Vibe-Company/armada/commit/8315c9975526a45f8f3eca45846d397e303dcfde))
+* **docker-host:** decouple telemetry and harden image cleanup ([#4515](https://github.com/The-Vibe-Company/armada/issues/4515)) ([51bbae3](https://github.com/The-Vibe-Company/armada/commit/51bbae3aca00422f77bbbfd0877515a94c0f74b1))
+* **docker-host:** dispatch before housekeeping and preserve heartbeats ([#4516](https://github.com/The-Vibe-Company/armada/issues/4516)) ([9e882f5](https://github.com/The-Vibe-Company/armada/commit/9e882f5bfc2b4fb08006caf76fec212023e05a5a))
+* **docker-host:** fail closed and abort daemon if lock helper exits ([#4532](https://github.com/The-Vibe-Company/armada/issues/4532)) ([bada424](https://github.com/The-Vibe-Company/armada/commit/bada424396475b53bcbdcc4ca2342caf4290e9ec))
+* **docker-host:** prune unreferenced shared executables ([#4519](https://github.com/The-Vibe-Company/armada/issues/4519)) ([6777c61](https://github.com/The-Vibe-Company/armada/commit/6777c614d6b06d81adc6ed5664c6901473b85933))
+* **docker-host:** settle fused startup receipts across server rollback ([#4534](https://github.com/The-Vibe-Company/armada/issues/4534)) ([42d94cf](https://github.com/The-Vibe-Company/armada/commit/42d94cf69a23e6a16895e598bb41777b560acc4e))
+* **docker-host:** surface failed retired-snapshot image removals ([#4528](https://github.com/The-Vibe-Company/armada/issues/4528)) ([fd3434e](https://github.com/The-Vibe-Company/armada/commit/fd3434e856b17b883f3822c39301990474afa84d))
+* **docker-host:** use Engine client for retired-snapshot image GC ([#4538](https://github.com/The-Vibe-Company/armada/issues/4538)) ([137c7ad](https://github.com/The-Vibe-Company/armada/commit/137c7adbcf2b7f1ebcbacce68e3c568a4f0a84e8))
+* **docker-host:** withhold macOS automatic admission until VM capacity is verified ([#4539](https://github.com/The-Vibe-Company/armada/issues/4539)) ([d3053ea](https://github.com/The-Vibe-Company/armada/commit/d3053eaad30a21258738bd5713e8d3d15951e114))
+* **mcp-server:** harden Docker stop, resume, send, exec and snapshot admission ([#4517](https://github.com/The-Vibe-Company/armada/issues/4517)) ([0072fd4](https://github.com/The-Vibe-Company/armada/commit/0072fd4bf22f0e8c61b4ad66e3bcd6c43c2491d8))
+* **mcp-server:** settle late Docker stop ACKs after the stop job fails ([#4520](https://github.com/The-Vibe-Company/armada/issues/4520)) ([1e614d9](https://github.com/The-Vibe-Company/armada/commit/1e614d9f50bf1f49ed4c1fea407da3d4673ffc18))
+
+
+### Performance Improvements
+
+* **agent-runtime:** cut runtime boot and Git checkout round trips ([#4512](https://github.com/The-Vibe-Company/armada/issues/4512)) ([c736e3d](https://github.com/The-Vibe-Company/armada/commit/c736e3ddbd24784f084e48bc1a16c782cbd59c0e))
+* **docker-host:** execute verified artifacts from shared cache ([#4513](https://github.com/The-Vibe-Company/armada/issues/4513)) ([ab57a46](https://github.com/The-Vibe-Company/armada/commit/ab57a46556d5cb262a566910a1fbcb42114553ab))
+* **docker-host:** use Engine socket for host probes ([#4522](https://github.com/The-Vibe-Company/armada/issues/4522)) ([5693d59](https://github.com/The-Vibe-Company/armada/commit/5693d59892f69db84e8d8a775df950a1531f3abd))
+* **docker-host:** use Engine socket for image GC and inventory ([#4524](https://github.com/The-Vibe-Company/armada/issues/4524)) ([2adc8e8](https://github.com/The-Vibe-Company/armada/commit/2adc8e8bac95a3acbdc0c874fa26da1ad9e7958a))
+* **docker-host:** use the Docker Engine socket for machine lifecycle ([#4518](https://github.com/The-Vibe-Company/armada/issues/4518)) ([8cb0e7c](https://github.com/The-Vibe-Company/armada/commit/8cb0e7c00cfb1bb32408629f5626e5569c1e8fbe))
+* **docker:** batch host polls and wake launch work on commit ([#4514](https://github.com/The-Vibe-Company/armada/issues/4514)) ([0a0065e](https://github.com/The-Vibe-Company/armada/commit/0a0065e1defc79e63d28b3ec0dec9286b2e76179))
+* **docker:** index sandbox-bound host job history ([#4511](https://github.com/The-Vibe-Company/armada/issues/4511)) ([1ec9ae6](https://github.com/The-Vibe-Company/armada/commit/1ec9ae65d63e54501f4befb7cdbda51419590b72))
+* **docker:** reuse bounded snapshot build caches ([#4510](https://github.com/The-Vibe-Company/armada/issues/4510)) ([21f5688](https://github.com/The-Vibe-Company/armada/commit/21f56880a000c9c151ff7c0cc1efaab67b86e26f))
+
 ## [14.18.0](https://github.com/The-Vibe-Company/armada/compare/v14.17.0...v14.18.0) (2026-12-05)
 
 
