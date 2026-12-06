@@ -1,5 +1,10 @@
 import { expect, test } from "bun:test";
-import { cleanupOfficialImages, cleanupSnapshotBuilders, supersededOfficialImages } from "../src/image-retention.ts";
+import {
+  cleanupOfficialImages,
+  cleanupSnapshotBuilders,
+  cleanupSnapshotImages,
+  supersededOfficialImages,
+} from "../src/image-retention.ts";
 
 const id = (n: number) => `sha256:${String(n).padStart(64, "0")}`;
 const image = (n: number) => ({
@@ -91,4 +96,46 @@ test("startup reaps only the installation's precisely named builder container", 
     installation,
   );
   expect(removed).toEqual([["container", "rm", "--force", owned]]);
+});
+
+test("snapshot collection removes only authorized installation images by ID without force", async () => {
+  const uuid = (n: number) => `11111111-1111-1111-1111-${String(n).padStart(12, "0")}`;
+  const repos = [3, 4, 5, 6, 7].map((n) => `armada-snapshot-${uuid(1)}-${uuid(n)}`);
+  const removed: string[][] = [];
+  let authorized = false;
+  await cleanupSnapshotImages(
+    {
+      async run(args) {
+        if (args[1] === "ls") return { exitCode: 0, stdout: repos.join("\n") };
+        if (args[1] === "rm") {
+          removed.push([...args]);
+          return { exitCode: 1, stdout: "" };
+        }
+        const tag = args.at(-1)!;
+        const n = repos.indexOf(tag.replace(":latest", "")) + 3;
+        return {
+          exitCode: 0,
+          stdout: [
+            id(n),
+            n === 5 || (n === 7 && authorized) ? [tag, "keep:latest"] : [tag],
+            n === 4 ? [`${repos[n - 3]}@${id(n)}`] : [],
+            uuid(1),
+            n === 6 ? uuid(9) : uuid(2),
+            uuid(n),
+            uuid(7),
+          ]
+            .map((value) => JSON.stringify(value))
+            .join(","),
+        };
+      },
+    },
+    uuid(1),
+    uuid(2),
+    async (candidates) => {
+      expect(candidates.map(({ id }) => id)).toEqual([uuid(3), uuid(4), uuid(7)]);
+      authorized = true;
+      return new Set([uuid(3), uuid(4), uuid(5), uuid(6), uuid(7)]);
+    },
+  );
+  expect(removed).toEqual([3, 4].map((n) => ["image", "rm", "--no-prune", id(n)]));
 });

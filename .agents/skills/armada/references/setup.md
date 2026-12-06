@@ -72,3 +72,6 @@ Inspect metadata before retrying a version conflict. Secret responses contain
 metadata only. Rotation in Armada changes the stored value and leaves the
 upstream service's key as it was. Keep secret values out of command arguments,
 logs, goldens, skills, git repositories, and prompts.
+
+Wait on Docker rebuilds with `armada snapshot rebuild UUID --provider docker --org ORG_UUID --wait --timeout 60`. Inspect status with `armada snapshot show UUID --provider docker --org ORG_UUID` and add `--json` for the structured record.
+Retire an unused snapshot with `armada snapshot rm UUID --provider docker --org ORG_UUID`. Host image cleanup runs asynchronously.

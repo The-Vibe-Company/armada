@@ -24,6 +24,7 @@ Antigravity launches use `harness: "antigravity"`, a compatible `credentialId`, 
 
 For a Docker sandbox launched from a snapshot, `client.status({ id })` reports
 the recorded `snapshotId` alongside the host and image.
+`client.deleteDockerSnapshot({ org, id })` returns an idempotent `{ deleted: true }` receipt for the snapshot UUID. An upgraded host daemon collects the unused image during maintenance.
 
 Read the Armada ID from `result.sandbox.id`. Ordinary Docker launches and Modal golden launches return the minimal `ModalLaunchReceipt` variant of `LaunchResult`, which contains just `sandbox.id` and `sandbox.status`. The launch answers `starting` at admission and can return a later status on replay. Narrow with `"golden" in result` before using the full envelope's fields. In the full envelope, `promptId` and `conversationId` are null when their IDs are unavailable. Read the provider ID from the full envelope's `sandbox.providerSandboxId` or from a later sandbox list response, where it is nullable.
 

@@ -1,5 +1,6 @@
 import {
   Armada,
+  type DeleteDockerSnapshotResult,
   type FailureCode,
   type GoldenLaunchInput,
   type LaunchEnvelope,
@@ -102,3 +103,8 @@ export type LaunchEnvelopeExport = Assert<Equal<Awaited<ReturnType<typeof boat>>
 export type StopInputExport = Assert<Equal<Parameters<Armada["stop"]>[0], StopInput>>;
 export type StopResultExport = Assert<Equal<Awaited<ReturnType<Armada["stop"]>>, StopResult>>;
 export type WaitResultExport = Assert<Equal<Awaited<ReturnType<Armada["wait"]>>, WaitResult>>;
+
+const retireDockerSnapshot = () => client.deleteDockerSnapshot({ org: "org", id: "snapshot" });
+export type DockerSnapshotDeleteContract = Assert<
+  Equal<Awaited<ReturnType<typeof retireDockerSnapshot>>, DeleteDockerSnapshotResult>
+>;

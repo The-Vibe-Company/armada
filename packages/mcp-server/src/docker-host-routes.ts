@@ -9,11 +9,12 @@ import {
 import {
   DOCKER_HOST_UPDATE_HEALTH_HEADER,
   DOCKER_HOST_UPDATE_RESULT_HEADER,
+  deleteDockerSnapshot,
   dockerHostReleasePattern,
   isDockerHostUpdatePolicy,
   parseDockerHostUpdateReport,
 } from "@armada/core/contract";
-import { isSnapshotBaselineTool } from "@armada/core/server";
+import { isSnapshotBaselineTool, VaultError } from "@armada/core/server";
 import {
   DOCKER_HOST_MACHINE_BOOTSTRAP_HEADER,
   DOCKER_HOST_PREFER_STARTUP_HEADER,
@@ -24,7 +25,7 @@ import { type DockerHostResources, validDockerAvailability } from "../../core/sr
 import { dockerResourceLimits } from "../../core/src/docker-resources.ts";
 import { VERSION } from "../../core/src/version.ts";
 import type { CallerResult } from "./caller.ts";
-import { fail } from "./control-response.ts";
+import { fail, VAULT_STATUS } from "./control-response.ts";
 import { DockerHostDraining, DockerLimitsRefused } from "./docker-capacity.ts";
 import { type createDockerHostStore, DockerHostDenied } from "./docker-host-store.ts";
 import {
@@ -39,11 +40,14 @@ import { createProviderReaper } from "./provider-reaper.ts";
 import { withRequestBodyCeiling } from "./request-body-ceiling.ts";
 import { runtimeWakes, waitForTimeout } from "./wake-bus.ts";
 
+const snapshotImagesPath = "/api/docker-host/collect-snapshot-images";
+const deleteSnapshotPath = deleteDockerSnapshot.route.path;
 const inventoryPath = "/api/docker-host/container-inventory";
 const inventoryMaxContainers = 4096;
 const inventoryMaxBytes = 5 * 1024 * 1024;
 const machinePaths = [
   inventoryPath,
+  snapshotImagesPath,
   "/api/docker-host/register",
   "/api/docker-host/poll",
   "/api/docker-host/results",
@@ -56,6 +60,7 @@ const ownerPaths = [
   "/api/v1/docker/snapshots/get",
   "/api/v1/docker/snapshots/create",
   "/api/v1/docker/snapshots/rebuild",
+  deleteSnapshotPath,
   "/api/v1/docker/hosts/list",
   "/api/v1/docker/hosts/limits",
   "/api/v1/docker/hosts/retention",
@@ -155,8 +160,19 @@ export function createDockerHostRoutes(
       let actor: { userId: string; orgId: string } | undefined;
       if (owner) {
         const result = await authenticate(request);
-        if (!result.ok) return Response.json({ error: "unauthorized" }, { status: 401, headers });
-        const body: unknown = JSON.parse(await readBoundedText(request, path.includes("/snapshots/") ? 1048576 : 4096));
+        if (!result.ok)
+          return path === deleteSnapshotPath
+            ? fail(401, "unauthorized", "A personal session or service token is required.")
+            : Response.json({ error: "unauthorized" }, { status: 401, headers });
+        if (path === deleteSnapshotPath && result.caller.via === "mcp")
+          return fail(403, "forbidden", "A personal session or service token is required.");
+        const bodyLimit = path.includes("/snapshots/") ? 1048576 : 4096;
+        const body: unknown = JSON.parse(
+          await readBoundedText(
+            request,
+            path === deleteSnapshotPath ? deleteDockerSnapshot.input.maxBodyBytes : bodyLimit,
+          ),
+        );
         if (!object(body)) throw new InvalidInput();
         if (path.includes("/snapshots/")) {
           if (!options.snapshots) throw new InvalidInput();
@@ -272,6 +288,29 @@ export function createDockerHostRoutes(
       }
       const inventoryDeploymentId = (hostId: string, installationId: string) =>
         dockerInventoryDeploymentId(options.publicUrl ?? request.url, hostId, installationId);
+      if (path === snapshotImagesPath) {
+        const body: unknown = JSON.parse(await readBoundedText(request, 16384));
+        if (!object(body)) throw new InvalidInput();
+        fields(body, ["installationId", "candidates"]);
+        const installationId = string(body.installationId);
+        if (!uuid.test(installationId) || !Array.isArray(body.candidates) || body.candidates.length > 50)
+          throw new InvalidInput();
+        const candidates = body.candidates.map((candidate: unknown) => {
+          if (!object(candidate)) throw new InvalidInput();
+          fields(candidate, ["id", "generation", "image_id"]);
+          const id = string(candidate.id),
+            generation = string(candidate.generation),
+            image_id = string(candidate.image_id);
+          if (!uuid.test(id) || !uuid.test(generation) || !/^sha256:[a-f0-9]{64}$/.test(image_id))
+            throw new InvalidInput();
+          return { id, generation, image_id };
+        });
+        if (new Set(candidates.map(({ id }) => id)).size !== candidates.length) throw new InvalidInput();
+        return Response.json(
+          { ids: await store.collectibleSnapshotImages(token, installationId, candidates) },
+          { headers },
+        );
+      }
       if (path === inventoryPath) {
         const body: unknown = JSON.parse(await readBoundedText(request, inventoryMaxBytes));
         if (!object(body)) throw new InvalidInput();
@@ -608,6 +647,12 @@ export function createDockerHostRoutes(
       return Response.json({ requestId }, { headers });
     } catch (error) {
       if (error instanceof BodyTooLargeError) return fail(413, "invalid", error.message);
+      if (path === deleteSnapshotPath) {
+        if (error instanceof VaultError) return fail(VAULT_STATUS[error.code], error.code, error.message);
+        if (error instanceof InvalidInput || error instanceof SyntaxError)
+          return fail(400, "invalid", "Invalid snapshot request.");
+        return fail(503, "unavailable", "Snapshot retirement unavailable. Retry the same snapshot ID.");
+      }
       if (error instanceof DockerLimitsRefused)
         return Response.json(
           { error: { code: error.code, message: error.message } },

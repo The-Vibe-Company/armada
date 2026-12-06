@@ -1589,6 +1589,27 @@ export function createDockerHostStore(sql: Sql, key: string) {
         },
       } satisfies Required<Pick<Machine, "listInventory">>;
     },
+    async collectibleSnapshotImages(
+      hostToken: string,
+      installationId: string,
+      candidates: { id: string; generation: string; image_id: string }[],
+    ) {
+      return transaction(async (tx) => {
+        const host = await authenticate(tx, hostToken, installationId);
+        const { rows } = await tx.query<{ id: string }>(
+          `update public.docker_snapshots s
+           set config=jsonb_set(s.config,'{_retiredImage}',to_jsonb(c.image_id))
+           from jsonb_to_recordset($4::jsonb) as c(id uuid,generation uuid,image_id text)
+           where s.host_id=$1 and s.org_id=$2 and s.installation_id=$3 and s.id=c.id and s.generation=c.generation
+             and s.status='failed' and s.config ? '_retiredImage' and coalesce(s.config->>'_retiredImage',c.image_id)=c.image_id
+             and not exists(select 1 from public.sandboxes b where b.deleted_at is null
+               and (b.docker_snapshot_id=s.id or (b.docker_host_id=s.host_id and b.docker_installation_id=s.installation_id and b.docker_image=c.image_id)))
+           returning s.id`,
+          [host.id, host.org_id, installationId, JSON.stringify(candidates)],
+        );
+        return rows.map(({ id }) => id);
+      });
+    },
     async inventoryOwnership(hostToken: string, installationId: string, sandboxIds: readonly string[]) {
       return transaction(async (tx) => {
         const host = await authenticate(tx, hostToken, installationId);

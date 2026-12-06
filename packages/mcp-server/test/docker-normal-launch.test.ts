@@ -2839,6 +2839,93 @@ async function seedReadySnapshot(
   return id;
 }
 
+test.each(["private", "org"] as const)(
+  "snapshot retirement preserves history and fences launch for %s snapshots",
+  async (visibility) => {
+    const f = await snapshotFixture();
+    const db = database();
+    const id = await seedReadySnapshot(f, f.config, { visibility });
+    const input = { org: f.actor.orgId, id };
+    const name = "docker/snapshots/delete";
+    const actor = visibility === "org" ? f.adminCaller : f.caller;
+    const route = createDockerHostRoutes(
+      hosts,
+      async (request) => ({
+        ok: true,
+        caller:
+          request.headers.get("authorization") === "Bearer mcp-fixture"
+            ? { ...actor, via: "mcp" }
+            : request.headers.has("authorization")
+              ? actor
+              : visibility === "org"
+                ? f.caller
+                : f.adminCaller,
+      }),
+      { snapshots: f.snapshots },
+    );
+    const post = (path: string, body: object, token?: string) =>
+      route(
+        new Request(`https://fixture.example/api/${path}`, {
+          method: "POST",
+          headers: {
+            [DOCKER_HOST_PROTOCOL_HEADER]: String(DOCKER_HOST_PROTOCOL),
+            ...(token === undefined ? {} : { authorization: `Bearer ${token}` }),
+          },
+          body: JSON.stringify(body),
+        }),
+      );
+    publishedRequest(name).parse(input);
+    expect((await post(`v1/${name}`, input))?.status).toBe(visibility === "org" ? 403 : 404);
+    expect((await post(`v1/${name}`, input, "mcp-fixture"))?.status).toBe(403);
+    const remove = () => post(`v1/${name}`, input, "fixture");
+    const digest = `sha256:${"d".repeat(64)}`;
+    if (visibility === "private") {
+      await f.service().admit(f.caller, { ...f.body, snapshotId: id });
+      expect((await remove())?.status).toBe(409);
+      await db.query("update public.sandboxes set status='deleted',stopped_at=now(),deleted_at=now() where id=$1", [
+        f.body.requestId,
+      ]);
+    } else {
+      await db.query(
+        "update public.docker_snapshots set status='building',image_id=null,baseline_version=null where id=$1",
+        [id],
+      );
+      expect((await remove())?.status).toBe(409);
+      await db.query("update public.docker_snapshots set build_expires_at=now() where id=$1", [id]);
+    }
+    for (const response of [await remove(), await remove()]) {
+      expect(response?.status).toBe(200);
+      expect(publishedResponse(name).parse(await response?.json())).toEqual({ deleted: true });
+    }
+    expect((await post("v1/docker/snapshots/get", input, "fixture"))?.status).toBe(404);
+    const { generation } = (
+      await db.query<{ generation: string }>("select generation from public.docker_snapshots where id=$1", [id])
+    ).rows[0]!;
+    const collect = (generation: string) =>
+      post(
+        "docker-host/collect-snapshot-images",
+        {
+          installationId: f.installationId,
+          candidates: [{ id, generation, image_id: digest }],
+        },
+        f.hostToken,
+      );
+    expect(await (await collect(randomUUID()))?.json()).toEqual({ ids: [] });
+    for (const response of [await collect(generation), await collect(generation)])
+      expect(await response?.json()).toEqual({ ids: [id] });
+    await expect(f.service().admit(f.caller, { ...f.body, requestId: randomUUID(), snapshotId: id })).rejects.toThrow();
+    await expect(
+      createDockerSandboxService(sql).reserve(f.actor, {
+        requestId: randomUUID(),
+        hostId: f.hostId,
+        image: digest,
+        credentialId: f.body.credentialId,
+        credentialVersion: 2,
+      }),
+    ).rejects.toThrow("Docker sandbox denied");
+  },
+);
+
 test.each([
   "private_other",
   "org_private",

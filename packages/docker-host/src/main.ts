@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { requireDockerDiskSpace } from "../../core/src/docker-disk-policy.ts";
 import { createDockerEngineClient } from "../../core/src/docker-engine-client.ts";
+import { DOCKER_HOST_PROTOCOL, DOCKER_HOST_PROTOCOL_HEADER } from "../../core/src/docker-host-protocol.ts";
 import { createDockerMachineExecutor } from "../../core/src/docker-machine.ts";
 import {
   type DockerSandboxLimits,
@@ -32,7 +33,7 @@ import {
   observeRetainedStop,
   readDockerOutputArchive,
 } from "./host.ts";
-import { cleanupOfficialImages, cleanupSnapshotBuilders } from "./image-retention.ts";
+import { cleanupOfficialImages, cleanupSnapshotBuilders, cleanupSnapshotImages } from "./image-retention.ts";
 import { dockerRuntimeStarter } from "./runtime-install.ts";
 import {
   createManagedUpdater,
@@ -272,6 +273,39 @@ async function main(args: string[]) {
         .finally(() => {
           imageCleanup = undefined;
         }));
+    let snapshotCleanup: Promise<void> | undefined;
+    const collectSnapshots = () =>
+      (snapshotCleanup ??= cleanupSnapshotImages(
+        dockerCli,
+        state.installationId,
+        state.hostId,
+        async (candidates) => {
+          const response = await fetch(`${serverOrigin(state.server)}/api/docker-host/collect-snapshot-images`, {
+            method: "POST",
+            redirect: "error",
+            signal: AbortSignal.timeout(8000),
+            headers: {
+              authorization: `Bearer ${state.hostToken}`,
+              "content-type": "application/json",
+              [DOCKER_HOST_PROTOCOL_HEADER]: String(DOCKER_HOST_PROTOCOL),
+            },
+            body: JSON.stringify({ installationId: state.installationId, candidates }),
+          });
+          if (!response.ok) {
+            await response.body?.cancel();
+            if (response.status === 404) return new Set<string>();
+            throw Error("Snapshot image authorization unavailable");
+          }
+          const { ids } = (await response.json()) as { ids: unknown };
+          if (!Array.isArray(ids)) throw Error("Invalid snapshot image authorization");
+          return new Set<string>(ids);
+        },
+        () => stopping || updating,
+      )
+        .catch((error) => failed("snapshot_image_cleanup", error))
+        .finally(() => {
+          snapshotCleanup = undefined;
+        }));
     const executor = createDockerMachineExecutor(machineOptions);
     const runtime = withDiskFloor(
       {
@@ -359,6 +393,7 @@ async function main(args: string[]) {
           if (Date.now() < nextImageCleanup) return;
           nextImageCleanup = Date.now() + 60 * 60_000;
           void cleanupImages();
+          void collectSnapshots();
         },
         failed(what, phase, error) {
           console.error(
@@ -373,7 +408,7 @@ async function main(args: string[]) {
       clearInterval(expiryTimer);
       expiry.close();
       await Promise.all(scans);
-      await Promise.all([expiry.drain(), outputs.drain(), api.stopInventory(), imageCleanup]);
+      await Promise.all([expiry.drain(), outputs.drain(), api.stopInventory(), imageCleanup, snapshotCleanup]);
     }
     if (updating && !stopping && (await updater?.swap())) {
       await release();

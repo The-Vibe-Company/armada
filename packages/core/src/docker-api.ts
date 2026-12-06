@@ -19,6 +19,8 @@ import type { SandboxUsage } from "./sandbox-usage.ts";
 export type { SandboxPlacementProviderId } from "./sandbox-provider.ts";
 
 import type { SandboxPlacementProviderId } from "./sandbox-provider.ts";
+export const DOCKER_SNAPSHOT_DELETE_PATH = "/api/v1/docker/snapshots/delete";
+
 export interface DockerHostResourceSummary {
   machine: { cpus: number; memoryBytes: number; availableCpus?: number; availableMemoryBytes?: number };
   perSandbox: { cpus: number; memoryBytes: number; pids: number };

@@ -202,14 +202,6 @@ export function createDockerSandboxService(sql: Sql) {
         );
         if (!credential.rows.length) deny();
         await authorize?.(tx);
-        const snapshot = snapshotId ? await resolveDockerSnapshot(tx, actor, snapshotId) : undefined;
-        if (
-          snapshot &&
-          (snapshot.host_id !== request.hostId ||
-            snapshot.image_id !== request.image ||
-            snapshot.installation_id !== hint.installation_id)
-        )
-          deny();
         const host =
           (
             await tx.query<{ installation_id: string; draining: boolean }>(
@@ -220,6 +212,26 @@ export function createDockerSandboxService(sql: Sql) {
             )
           ).rows[0] ?? deny();
         if (host.draining) throw new DockerHostDraining();
+        const snapshot = snapshotId ? await resolveDockerSnapshot(tx, actor, snapshotId) : undefined;
+        if (
+          snapshot &&
+          (snapshot.host_id !== request.hostId ||
+            snapshot.image_id !== request.image ||
+            snapshot.installation_id !== hint.installation_id)
+        )
+          deny();
+        if (
+          !snapshot &&
+          request.image.startsWith("sha256:") &&
+          (
+            await tx.query(
+              `select 1 from public.docker_snapshots where host_id=$1 and installation_id=$2
+           and config->>'_retiredImage'=$3 limit 1`,
+              [request.hostId, host.installation_id, request.image],
+            )
+          ).rows.length
+        )
+          deny();
         await admitLaunchPlan(
           () =>
             admitLaunchAccount(

@@ -5,8 +5,8 @@ const usage = {
   new: "armada snapshot new NAME (--config FILE | --repo URL ... [--init CMD ...]) [--wait [--timeout SECONDS]]",
   update:
     "armada snapshot update NAME (--add-repo URL ... | --replace (--config FILE | --repo URL ...)) [--wait [--timeout SECONDS]]",
-  rebuild: "armada snapshot rebuild UUID --provider docker --org UUID [--request-id UUID]",
-  rm: "armada snapshot rm NAME|UUID [--provider boat|modal] [--org ORG]",
+  rebuild: "armada snapshot rebuild UUID --provider docker --org UUID [--request-id UUID] [--wait [--timeout SECONDS]]",
+  rm: "armada snapshot rm NAME|UUID [--provider boat|modal|docker] [--org ORG]",
   show: "armada snapshot show NAME|UUID [--provider boat|modal|docker] [--org ORG]",
 };
 const buildLookup = "armada snapshot show --build JOB_ID [--json]";
@@ -40,9 +40,11 @@ Boat/Modal only. Options: --provider boat|modal, --org ORG, --init CMD, --setup 
 `,
   "snapshot rebuild": `Usage: ${usage.rebuild}
 Build a Docker snapshot on its original host and retain the original. Supports --json.
+--wait observes the admitted build for up to --timeout seconds (default 60, max 600).
 `,
   "snapshot rm": `Usage: ${usage.rm}
-Remove a Boat/Modal snapshot from launch selection. Use the ID from snapshot ls to disambiguate names.
+Remove a snapshot from launch selection. Use the ID from snapshot ls to disambiguate names.
+Docker requires a snapshot UUID and --org UUID.
 `,
   "snapshot show": `Usage: ${usage.show}
    or: ${buildLookup}
