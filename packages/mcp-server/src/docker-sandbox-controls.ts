@@ -596,10 +596,13 @@ export function createDockerSandboxControls(
     try {
       secrets = await exposedSecrets(createSqlVaultStore(sql), key, { userId: caller.userId, orgId: row.org_id });
     } catch {
-      throw failure(
-        "conflict",
-        "The command ran but its result could not be safely published. Check sandbox status before retrying.",
-      );
+      throw new ProviderError({
+        provider: "docker",
+        code: "conflict",
+        retryable: false,
+        message: "The command ran but its result could not be safely published. Check sandbox status before retrying.",
+        details: { runtimeRequestId: requestId, runtimeOutcome: "unknown" },
+      });
     }
     const clip = (text: string) => {
       const safe = redact(text, secrets);
@@ -676,7 +679,7 @@ export function createDockerSandboxControls(
           assertClaim,
         )
         .catch((error) => {
-          if (isTransientDatabaseError(error)) throw error;
+          if (claim && isTransientDatabaseError(error)) throw error;
           throw failure(
             "conflict",
             "Docker prompt admission unavailable. Retry identical input with the same request_id.",
@@ -790,7 +793,7 @@ export function createDockerSandboxControls(
           error instanceof ProviderError ||
           error instanceof DockerHostUpgradeRequired ||
           error instanceof ResumeTurnDeferred ||
-          isTransientDatabaseError(error)
+          (queued?.claim && isTransientDatabaseError(error))
         )
           throw error;
         if (error instanceof VaultError)
