@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import { isAbsolute, resolve } from "node:path";
 import { validateReadableVariables } from "@armada/core";
 import type { ExecEnvironment } from "./protocol.ts";
@@ -38,6 +39,15 @@ export function validateExecReadables(value: unknown, credentialFreeBuilder = fa
   return variables;
 }
 
+const sharedCaches = [
+  ["BUN_INSTALL_CACHE_DIR", ".bun/install/cache"],
+  ["NPM_CONFIG_CACHE", ".npm"],
+  ["PNPM_HOME", ".local/share/pnpm"],
+  ["UV_CACHE_DIR", ".cache/uv"],
+  ["CARGO_HOME", ".cargo"],
+  ["RUSTUP_HOME", ".rustup"],
+] as const;
+
 /** Each harness runs under a private HOME (legacy ~/.claude.json, XDG caches, refreshed native auth).
  * Git's global configuration must stay the exec one: launch writes the owner's identity and the GitHub
  * credential helper there (core `gitSetupCommand` through exec, managed tools through the exec HOME).
@@ -48,8 +58,15 @@ export function privateHarnessHome(
   env: Record<string, string>,
   exec: ExecEnvironment,
   fallbackHome = process.env.HOME ?? "/home/user",
+  exists: (path: string) => boolean = existsSync,
 ): string {
-  env.GIT_CONFIG_GLOBAL ??= exec.GIT_CONFIG_GLOBAL ?? `${exec.HOME ?? fallbackHome}/.gitconfig`;
+  const shared = exec.HOME ?? fallbackHome;
+  env.GIT_CONFIG_GLOBAL ??= exec.GIT_CONFIG_GLOBAL ?? `${shared}/.gitconfig`;
+  for (const [name, path] of sharedCaches)
+    if (env[name] === undefined && exists(`${shared}/${path}`)) env[name] = `${shared}/${path}`;
+  const tools = [`${shared}/.local/bin`, `${shared}/.bun/bin`];
+  const path = (env.PATH ?? "/usr/local/bin:/usr/bin:/bin").split(":");
+  env.PATH = [...tools, ...path.filter((entry) => !tools.includes(entry))].join(":");
   env.HOME = `${root}/${harness}/home`;
   env.XDG_CONFIG_HOME = `${env.HOME}/.config`;
   env.XDG_CACHE_HOME = `${env.HOME}/.cache`;

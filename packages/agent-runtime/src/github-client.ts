@@ -28,6 +28,30 @@ export function githubToolCommands(
   };
 }
 
+const directGitCommands =
+  "add am apply archive bisect blame branch cat-file check-attr check-ignore checkout cherry cherry-pick clean commit commit-tree config count-objects describe diff diff-files diff-index diff-tree for-each-ref format-patch fsck gc grep hash-object help init log ls-files ls-tree merge merge-base mktree mv name-rev notes read-tree rebase reflog repack reset restore rev-list rev-parse revert rm shortlog show show-ref sparse-checkout stash status stripspace switch symbolic-ref tag update-index update-ref var verify-commit version whatchanged worktree write-tree".split(
+    " ",
+  );
+
+export function githubGitShim(runtime: string, git: string) {
+  return `#!/bin/sh
+skip=
+for arg do
+  if [ -n "$skip" ]; then skip=; continue; fi
+  case $arg in
+    -C|-c|--git-dir|--work-tree|--namespace|--config-env) skip=1 ;;
+    --) break ;;
+    -*) ;;
+    ${directGitCommands.join("|")})
+      unset GH_TOKEN GITHUB_TOKEN BUN_BE_BUN BUN_OPTIONS NODE_OPTIONS BUN_CONFIG_VERBOSE_FETCH
+      exec ${shellQuote(git)} "$@" ;;
+    *) break ;;
+  esac
+done
+${runtime} "$@"
+`;
+}
+
 function repository(value: string) {
   const name = value
     .trim()
