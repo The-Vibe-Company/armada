@@ -829,12 +829,20 @@ test.each(["bootstrap_failed", "docker_unavailable"] as const)(
   },
 );
 
-test.each([400, 401, 503])("an additive host result retries only HTTP 400 with its legacy fields", async (status) => {
+test.each([
+  [400, 204],
+  [401, 204],
+  [403, 204],
+  [503, 204],
+  [400, 401],
+  [400, 403],
+  [400, 503],
+])("fused telemetry downgrade with HTTP %i then %i preserves the fused result", async (status, retryStatus) => {
   const f = fixture();
   const sent: unknown[] = [];
   const api = httpApi((async (_url, init) => {
     sent.push(JSON.parse(String(init?.body)));
-    return new Response(null, { status: sent.length === 1 ? status : 204 });
+    return new Response(null, { status: sent.length === 1 ? status : retryStatus });
   }) as typeof fetch);
   const state = f.state();
   const legacy = {
@@ -851,10 +859,99 @@ test.each([400, 401, 503])("an additive host result retries only HTTP 400 with i
     request: f.job.request,
     telemetry: { ...telemetry, failureReason: "oom_killed" },
   });
-  if (status === 400) await result;
+  if (status === 400 && retryStatus === 204) await result;
   else await expect(result).rejects.toThrow("Host request denied");
   expect(sent).toEqual([{ ...legacy, ...telemetry, reason: "oom_killed" }, ...(status === 400 ? [legacy] : [])]);
 });
+
+test.each([403, 503])(
+  "an unacknowledged legacy failure (%i) keeps the container until replay settles",
+  async (status) => {
+    const f = fixture();
+    const machineId = "a".repeat(64);
+    const state = await f.store.load();
+    state.receipts.push({
+      ...f.job,
+      operation: "create",
+      outcome: "completed",
+      machineId,
+      bootstrapOutcome: "failed",
+    });
+    await f.store.save(state);
+    const sent: unknown[] = [];
+    const api = (resultStatus: number, queued = false) =>
+      httpApi((async (url, init) => {
+        if (String(url).endsWith("/poll")) return Response.json({ job: queued ? f.job : null });
+        const body = JSON.parse(String(init?.body));
+        sent.push(body);
+        return new Response(null, { status: body.bootstrapOutcome ? 400 : resultStatus });
+      }) as typeof fetch);
+    let removals = 0;
+    let absent = false;
+    let diskPressure = false;
+    let retentionDeletes = 0;
+    let retentionReports = 0;
+    const executor: Executor = {
+      ...f.executor,
+      async isStopped() {
+        return absent || diskPressure;
+      },
+      async isAbsent() {
+        return absent;
+      },
+      async diskFreeBytes() {
+        return diskPressure ? 0 : Number.MAX_SAFE_INTEGER;
+      },
+      async deleteStopped() {
+        retentionDeletes++;
+      },
+      async delete(request, target) {
+        expect(request).toEqual(f.job.request);
+        expect(target).toEqual({ scope: "physical-and-retained", machineId });
+        expect(f.state().receipts[0]?.legacyBootstrapFailure).toBe("acknowledged");
+        absent = true;
+        if (++removals === 1) throw Error("Interrupted cleanup");
+      },
+    };
+    const offline = api(503);
+    offline.cleaned = async () => {
+      retentionReports++;
+    };
+    const overlapping = {
+      ...offline,
+      async poll() {
+        await expect(tick(f.store, api(status, true), executor)).rejects.toThrow("Host request denied");
+        diskPressure = true;
+        throw Error("Interrupted poll");
+      },
+    };
+    await expect(tick(f.store, overlapping, executor)).rejects.toThrow("Interrupted poll");
+    expect(f.state().receipts[0]).toMatchObject({ machineId, legacyBootstrapFailure: "pending" });
+    expect(removals).toBe(0);
+    await tick(f.store, api(204), executor);
+    expect(f.state().receipts[0]).toMatchObject({ machineId, legacyBootstrapFailure: "acknowledged" });
+    expect(f.state().receipts[0]?.cleaned).toBeUndefined();
+    await tick(f.store, offline, executor);
+    expect(f.state().receipts[0]?.cleaned).toBe(true);
+    expect(retentionReports).toBe(0);
+    expect(retentionDeletes).toBe(0);
+    const compacted = await f.store.load();
+    compactReceipts(compacted, COMPACTION_BYTES);
+    expect(compacted.receipts).toEqual([]);
+    await f.store.save(compacted);
+    await tick(f.store, api(204, true), executor);
+    const legacy = { installationId: state.installationId, requestId: f.job.requestId, outcome: "failed" };
+    expect(sent).toEqual([
+      { ...legacy, outcome: "completed", machineId, bootstrapOutcome: "failed" },
+      legacy,
+      legacy,
+      legacy,
+      legacy,
+    ]);
+    expect(removals).toBe(2);
+    expect(f.executed).toEqual([]);
+  },
+);
 
 test("uncertain execution fails durably, never replays, and TTL sweep still runs on denied polling", async () => {
   const f = fixture();

@@ -759,23 +759,22 @@ export function createDockerMachineExecutor(options: {
 
   async function remove(
     request: DockerMachineRequest,
-    target: { scope: "physical-only"; machineId: string } | { scope: "physical-and-retained" } = {
+    target: { scope: "physical-only"; machineId: string } | { scope: "physical-and-retained"; machineId?: string } = {
       scope: "physical-and-retained",
     },
   ): Promise<void> {
     const physicalOnly = target.scope === "physical-only";
-    if (physicalOnly && !dockerContainerId.test(target.machineId)) fail("invalid_request");
+    const { machineId } = target;
+    if ((physicalOnly || machineId !== undefined) && !dockerContainerId.test(machineId ?? "")) fail("invalid_request");
     let state = await owned(request);
     if (state.container) {
-      if (physicalOnly && state.container.Id !== target.machineId) fail("ownership_mismatch");
-      await changeContainer("remove", physicalOnly ? target.machineId : mutationTarget(state));
+      if (machineId !== undefined && state.container.Id !== machineId) fail("ownership_mismatch");
+      await changeContainer("remove", machineId ?? mutationTarget(state));
       state = await owned(request);
       if (state.container) fail("docker_failed");
     }
-    if (physicalOnly) {
-      if (await containerIdExists(target.machineId)) fail("ownership_mismatch");
-      return;
-    }
+    if (machineId !== undefined && (await containerIdExists(machineId))) fail("ownership_mismatch");
+    if (physicalOnly) return;
     // Successful exact absence observation is required before deleting the exact owned volume.
     if (state.volume) {
       const origin = object(state.volume.Labels)[restoredFrom];

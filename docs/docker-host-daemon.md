@@ -619,6 +619,16 @@ failed create result carries `reason: "image_unavailable"`:
   pulling, the host can show as offline (no poll for more than 60 seconds) until
   a slot frees.
 
+For fused create and restore results, a 400 first removes startup telemetry.
+A 400 on the telemetry-free fused result falls back to the pre-fusion result
+format. Successful bootstrap keeps the allocation's machine ID so the server
+can reconcile enrolment or dispatch standalone bootstrap. Failed bootstrap
+saves the legacy failure in the daemon ledger and reports it to the server.
+After acknowledgement, the daemon removes the recorded allocation and its
+owned volume. The restore predecessor stays intact. The poll loop resumes
+pending reports and cleanup after restart, even after the server stops
+delivering the allocation job. Only HTTP 400 triggers format retries.
+
 The server validates the current host/installation and the original frozen machine
 identity, then records a terminal stop and revokes runtime authority. Server time
 alone never proves compute stopped. Duplicate/delayed facts cannot revive deleted

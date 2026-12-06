@@ -999,23 +999,26 @@ test("absence requires successful owned inventories and container-only loss stil
   await expect(f.executor.isAbsent(request)).rejects.toThrow();
 });
 
-test("physical-only deletion preserves the workspace across replay and refuses a replacement container", async () => {
-  const f = fixture();
-  const { containerName, volumeName } = await f.executor.create(request);
-  const target = { scope: "physical-only", machineId: f.containers.get(containerName).Id } as const;
-  await f.executor.delete(request, target);
-  expect(f.containers.has(containerName)).toBe(false);
-  expect(f.volumes.has(volumeName)).toBe(true);
-  expect(f.calls.find(({ argv }) => argv[0] === "container" && argv[1] === "rm")?.argv.at(-1)).toBe(target.machineId);
+test.each(["physical-only", "physical-and-retained"] as const)(
+  "%s deletion replays and refuses a replacement container",
+  async (scope) => {
+    const f = fixture();
+    const { containerName, volumeName } = await f.executor.create(request);
+    const target = { scope, machineId: f.containers.get(containerName).Id };
+    await f.executor.delete(request, target);
+    expect(f.containers.has(containerName)).toBe(false);
+    expect(f.volumes.has(volumeName)).toBe(scope === "physical-only");
+    expect(f.calls.find(({ argv }) => argv[0] === "container" && argv[1] === "rm")?.argv.at(-1)).toBe(target.machineId);
 
-  await f.executor.delete(request, target);
-  expect(f.volumes.has(volumeName)).toBe(true);
+    await f.executor.delete(request, target);
+    expect(f.volumes.has(volumeName)).toBe(scope === "physical-only");
 
-  await f.executor.create(request);
-  await expect(f.executor.delete(request, target)).rejects.toMatchObject({ code: "ownership_mismatch" });
-  expect(f.containers.has(containerName)).toBe(true);
-  expect(f.volumes.has(volumeName)).toBe(true);
-});
+    await f.executor.create(request);
+    await expect(f.executor.delete(request, target)).rejects.toMatchObject({ code: "ownership_mismatch" });
+    expect(f.containers.has(containerName)).toBe(true);
+    expect(f.volumes.has(volumeName)).toBe(true);
+  },
+);
 
 test("physical-only deletion refuses to confirm absence when the target was renamed", async () => {
   const f = fixture();
