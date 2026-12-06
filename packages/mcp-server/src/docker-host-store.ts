@@ -15,6 +15,8 @@ import {
 import {
   type DockerHostUpdatePolicy,
   type DockerHostUpdateResult,
+  type DockerStartupDiagnostic,
+  dockerStartupDiagnostic,
   isDockerHostUpdateResult,
   type parseDockerHostUpdateReport,
 } from "@armada/core/contract";
@@ -1276,7 +1278,13 @@ export function createDockerHostStore(sql: Sql, key: string) {
     if (!predecessor.rows.length) deny();
     return undefined;
   }
-  async function startupFailed(tx: Sql, row: Sandbox, job: StoredJob, reason?: DockerJobFailureReason) {
+  async function startupFailed(
+    tx: Sql,
+    row: Sandbox,
+    job: StoredJob,
+    reason?: DockerJobFailureReason,
+    diagnostic?: DockerStartupDiagnostic,
+  ) {
     const operation = job.bound_operation;
     const message =
       reason === "disk_full"
@@ -1293,7 +1301,7 @@ export function createDockerHostStore(sql: Sql, key: string) {
       (await runtimeEnrolled(tx, row))
     )
       return false;
-    return failDockerStartup(tx, row.id, row.lifecycle_generation, "docker_startup_failed", message);
+    return failDockerStartup(tx, row.id, row.lifecycle_generation, "docker_startup_failed", message, diagnostic);
   }
   /** Retire queued work the server can no longer dispatch. This is cancellation,
    * never physical evidence: a bound startup becomes failed without stopped_at,
@@ -3232,7 +3240,7 @@ export function createDockerHostStore(sql: Sql, key: string) {
           ...(result.retained !== undefined ? ["retained"] : []),
           ...(result.telemetry !== undefined ? ["telemetry"] : []),
         ]);
-        const startupReason = DOCKER_HOST_TELEMETRY_FAILURE_REASONS.some((reason) => reason === result.reason);
+        const startupReason = DOCKER_HOST_TELEMETRY_FAILURE_REASONS.find((reason) => reason === result.reason);
         if (
           result.reason !== undefined &&
           (!DOCKER_JOB_FAILURE_REASONS.includes(result.reason) ||
@@ -3469,10 +3477,19 @@ export function createDockerHostStore(sql: Sql, key: string) {
             );
           }
         } else if (result.imageId !== undefined) deny();
+        const failedStartup = result.outcome === "failed" || bootstrapped === "failed";
+        const diagnostic =
+          failedStartup && (startupReason || telemetry?.containerState)
+            ? dockerStartupDiagnostic.parse({ ...telemetry?.containerState, reason: startupReason })
+            : undefined;
         if (job.bound_operation === "restore") {
           const runnerJobId = restore?.runnerJobId;
-          if (runnerJobId && (result.outcome === "failed" || bootstrapped === "failed"))
-            await recordDockerRestoreEvidence(tx, runnerJobId, { restoreFailure: result.reason ?? "restore_failed" });
+          const newReceipt = job.outcome === null || job.cancelled_at != null || bootstrap?.outcome === null;
+          if (runnerJobId && newReceipt && failedStartup)
+            await recordDockerRestoreEvidence(tx, runnerJobId, {
+              restoreFailure: result.reason ?? "restore_failed",
+              ...(diagnostic && { dockerStartupDiagnostic: diagnostic }),
+            });
           else if (runnerJobId && bootstrap && !bootstrap.cancelled_at && job.outcome === null && result.machineId) {
             const companion = await readJob(bootstrap);
             if (companion.operation !== "bootstrap") deny();
@@ -3486,8 +3503,9 @@ export function createDockerHostStore(sql: Sql, key: string) {
         const staleRestorePredecessor =
           supersededPlacement || (logical !== undefined && (await supersededLifecycle(tx, job, true)));
         if (logical && !staleRestorePredecessor) {
-          if (result.outcome === "failed") await startupFailed(tx, logical, job, result.reason);
-          else if (bootstrap && bootstrapped === "failed") await startupFailed(tx, logical, bootstrap);
+          if (result.outcome === "failed") await startupFailed(tx, logical, job, result.reason, diagnostic);
+          else if (bootstrap && bootstrapped === "failed")
+            await startupFailed(tx, logical, bootstrap, result.reason, diagnostic);
         }
         // Persist terminal receipts below, but never replay old stop/delete
         // effects onto a lifecycle admitted after that job.

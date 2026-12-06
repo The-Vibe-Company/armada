@@ -28,6 +28,7 @@ import { createJobsStore, JOBS_WAKE, recordResumeAuthority } from "../src/jobs/s
 import { createRuntimeCommands } from "../src/runtime-commands.ts";
 import { createRuntimeEnrolments } from "../src/runtime-enrolment.ts";
 import { createSandboxAccessServices } from "../src/sandbox-access-services.ts";
+import { createSandboxDockerDetail } from "../src/sandbox-docker-detail.ts";
 import { createFinishedDockerCleanup, requestSandboxFinish, selfFinishToken } from "../src/sandbox-finish.ts";
 import { createSandboxOutputs, OUTPUTS_CAPTURE } from "../src/sandbox-outputs.ts";
 import { runtimeWakes, SANDBOX_ADMISSION_WAKE } from "../src/wake-bus.ts";
@@ -1171,6 +1172,7 @@ test.each([
   "full host",
   "fused resume",
   "fused resume with late enrolment",
+  "fused resume failed",
 ] as const)(
   "Docker %s admits one shared resume and pins the checkpoint, or refuses before any transition",
   async (scenario) => {
@@ -1339,6 +1341,7 @@ test.each([
     expect(await run("resume", resume.handler)).toBe("retry");
     if (scenario.startsWith("fused resume")) {
       const late = scenario === "fused resume with late enrolment";
+      const failed = scenario === "fused resume failed";
       const route = createDockerHostRoutes(store, async () => ({ ok: false }));
       const calls: string[] = [];
       const api = httpApi((async (url, init) => {
@@ -1372,8 +1375,12 @@ test.each([
           calls.push("restore");
           return { machineId: "c".repeat(64) };
         },
+        async inspectState() {
+          return { oomKilled: false, exitCode: 0, error: "container_error" };
+        },
         async startRuntime(_, descriptor) {
           calls.push("bootstrap");
+          if (failed) throw Error("fixture bootstrap failure");
           if (token) expect(descriptor.enrolmentToken === token).toBe(true);
           else if (!late) session = await enrolments.enrol(descriptor.enrolmentToken);
           token = descriptor.enrolmentToken;
@@ -1384,6 +1391,18 @@ test.each([
       loseFinalSave = false;
       expect(await tick(ledger, api, executor)).toBe("worked");
       expect(calls).toEqual(["poll", "restore", "bootstrap", "poll", "restore", "bootstrap", "results"]);
+      if (failed) {
+        expect(await run("resume", resume.handler)).toBe("fail");
+        const detail = await createSandboxDockerDetail(sql, key)(
+          { ...caller, via: "supabase" },
+          {
+            id: a.sandboxId,
+            org: caller.orgs[0]!.orgId,
+          },
+        );
+        expect(detail?.startupFailure).toEqual({ reason: "bootstrap_failed", oomKilled: false, exitCode: 0 });
+        return;
+      }
       expect(JSON.stringify(state)).not.toContain(token);
       if (late) {
         expect(await run("resume", resume.handler)).toBe("retry");

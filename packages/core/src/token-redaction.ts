@@ -1,7 +1,7 @@
 import { SKILLPACK_TOKEN_PATTERN } from "./skillpack-token.ts";
 
 /** GitHub tokens, whether or not they were explicitly supplied as launch secrets. */
-const GITHUB_TOKEN = /\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,})/g;
+const GITHUB_TOKEN = /gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}/g;
 export const ARMADA_API_KEY_PATTERN = "armada_sk_[A-Za-z0-9_-]{43}";
 const ARMADA_API_KEY = new RegExp(ARMADA_API_KEY_PATTERN, "g");
 const SKILLPACK_TOKEN = new RegExp(SKILLPACK_TOKEN_PATTERN, "g");
@@ -9,7 +9,15 @@ const SKILLPACK_TOKEN = new RegExp(SKILLPACK_TOKEN_PATTERN, "g");
 /** Masks the union of recognized tokens and exact secrets in the original text. */
 export function redactKnownTokens(text: string, secrets: readonly string[] = []): string {
   const spans: [number, number][] = [];
-  for (const pattern of [GITHUB_TOKEN, /\barmada_gw_[A-Za-z0-9_-]{32,}/g, SKILLPACK_TOKEN, ARMADA_API_KEY]) {
+  for (const pattern of [
+    GITHUB_TOKEN,
+    /armada_(?:mcp|mrt)_[A-Za-z0-9_-]{43}/g,
+    /armada_(?:gh|epoch|enrol|runtime)_[a-f0-9]{64}/g,
+    /armada_(?:gw|viewer|relay|prev)_[A-Za-z0-9_-]{32,}/g,
+    /armada_finish_[A-Za-z0-9_-]+\.[A-Za-z0-9_-]{43}/g,
+    SKILLPACK_TOKEN,
+    ARMADA_API_KEY,
+  ]) {
     for (const match of text.matchAll(pattern)) spans.push([match.index, match.index + match[0].length]);
   }
   for (const secret of secrets) {

@@ -42,6 +42,7 @@ import { readSelectedDockerSnapshots } from "@/lib/data/docker-snapshots";
 import { findGoldenLabel } from "@/lib/data/goldens";
 import {
   credentialMetadata,
+  getDockerSandboxDetail,
   getLaunchTiming,
   getSandbox,
   getSandboxMetadata,
@@ -240,8 +241,11 @@ async function CloudOverviewFacts({
   return <Facts facts={facts} />;
 }
 
+type DockerDetailPromise = ReturnType<typeof getDockerSandboxDetail>;
+
 async function DockerOverviewFacts({
   sandbox,
+  dockerDetail,
   viewer,
   supabase,
   org,
@@ -254,13 +258,15 @@ async function DockerOverviewFacts({
   org: string;
   life: LifecycleView;
   accounts: AccountsPromise;
+  dockerDetail: DockerDetailPromise;
 }) {
-  const [hosts, directory, launchTiming, accountMap, snapshots] = await Promise.all([
+  const [hosts, directory, launchTiming, accountMap, snapshots, detail] = await Promise.all([
     hostListForPage(),
     memberDirectory(supabase, [sandbox.org_id]),
     getLaunchTiming(supabase, sandbox.id),
     accounts,
     sandbox.docker_snapshot_id ? readSelectedDockerSnapshots() : null,
+    dockerDetail,
   ]);
   const billing = billingAccount(sandbox.credential_id, accountMap);
   const host = sandboxHostLabel(hosts, sandbox.docker_host_id);
@@ -269,7 +275,9 @@ async function DockerOverviewFacts({
   const image = dockerImageLabel(sandbox.docker_image);
   const snapshot =
     snapshots?.state === "ready" ? snapshots.snapshots.find(({ id }) => id === sandbox.docker_snapshot_id) : undefined;
-  const repositories = sandboxRepositoryDir(sandbox) ?? snapshot?.config.repos.map(({ dir }) => dir).join(", ");
+  const repositories = detail?.repositories.length
+    ? detail.repositories.map(({ owner, repo, branch }) => `${owner}/${repo} (${branch})`).join(", ")
+    : (sandboxRepositoryDir(sandbox) ?? snapshot?.config.repos.map(({ dir }) => dir).join(", "));
   const executedModels = usageFromRow(sandbox).turns.map((turn) => turn.model);
   const facts: Fact[] = [
     ["Sandbox ID", sandbox.id],
@@ -532,6 +540,7 @@ function DockerSandbox({
   const lifecycle = readLifecycle(sandbox);
   const life = lifecycleView(sandbox.status, lifecycle, new Date());
   const controls = readDockerLaunchOption().then(dockerSandboxControls);
+  const dockerDetail = getDockerSandboxDetail(viewer, sandbox);
   const relayEligible = configured && isSandboxRelayEligible(sandbox);
   const relayInitialStatus = sandbox.stop_requested_at ? "stopping" : sandbox.publicStatus;
   return (
@@ -554,6 +563,7 @@ function DockerSandbox({
           <Suspense fallback={<FactsSkeleton />}>
             <DockerOverviewFacts
               sandbox={sandbox}
+              dockerDetail={dockerDetail}
               viewer={viewer}
               supabase={supabase}
               org={org}
@@ -582,7 +592,7 @@ function DockerSandbox({
         </>
       }
     >
-      <WorkspaceNotices sandbox={sandbox} viewer={viewer} life={life} />
+      <WorkspaceNotices sandbox={sandbox} viewer={viewer} life={life} dockerDetail={dockerDetail} />
       <p className="text-xs text-muted-foreground">Docker host sandboxes have a fixed time limit.</p>
       {ownerCanChange && canShowAccountChoice(sandbox.status) && (
         <Suspense fallback={null}>
@@ -733,7 +743,17 @@ function ThreadHeader({
   );
 }
 
-function WorkspaceNotices({ sandbox, viewer, life }: { sandbox: SandboxDetail; viewer: Viewer; life: LifecycleView }) {
+function WorkspaceNotices({
+  sandbox,
+  viewer,
+  life,
+  dockerDetail,
+}: {
+  sandbox: SandboxDetail;
+  viewer: Viewer;
+  life: LifecycleView;
+  dockerDetail?: DockerDetailPromise;
+}) {
   return (
     <>
       {life.notice && (
@@ -742,7 +762,11 @@ function WorkspaceNotices({ sandbox, viewer, life }: { sandbox: SandboxDetail; v
         </p>
       )}
       <Suspense fallback={null}>
-        <SandboxAttention sandbox={sandbox} viewer={viewer} />
+        <SandboxAttention
+          sandbox={sandbox}
+          viewer={viewer}
+          startupFailure={dockerDetail?.then((detail) => detail?.startupFailure ?? null)}
+        />
       </Suspense>
     </>
   );

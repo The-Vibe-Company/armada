@@ -92,7 +92,13 @@ export function controlRouteKey<Path extends string>(route: { readonly path: `/a
   return route.path.slice("/api/v1/".length) as Path;
 }
 
-export { sandboxCheckOperations } from "./sandbox-checks.ts";
+export {
+  type DockerLaunchRepositories,
+  type DockerStartupDiagnostic,
+  dockerLaunchRepositories,
+  dockerStartupDiagnostic,
+  sandboxCheckOperations,
+} from "./sandbox-checks.ts";
 export { streamSandboxEvents } from "./sandbox-events.ts";
 export { MCP_OUTPUT_MAX_BYTES, sandboxOutputOperations } from "./sandbox-outputs.ts";
 export { launchOptionsOperation, MAX_LOG_PAGES, readLogsOperation } from "./sandbox-reads.ts";

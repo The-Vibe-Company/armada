@@ -50,6 +50,7 @@ export interface ControlOptions {
   configureEventStreamRequest?: (request: Request) => void;
   scopedSandboxData?: (caller: Caller, ref: string) => ScopedData;
   listGoldenRecords?: (caller: Caller, ref: string | undefined) => Promise<GoldenRecord[]>;
+  sandboxDockerDetail?: ReturnType<typeof import("./sandbox-docker-detail.ts").createSandboxDockerDetail>;
   sandboxListTurns?: ReturnType<typeof import("./sandbox-list-turns.ts").createSandboxListTurns>;
   sandboxBillingAccount?: (
     caller: Caller,

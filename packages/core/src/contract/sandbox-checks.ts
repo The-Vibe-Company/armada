@@ -1,4 +1,6 @@
 import { z } from "zod";
+import { DOCKER_HOST_TELEMETRY_FAILURE_REASONS } from "../docker-api.ts";
+import { MAX_DOCKER_EXIT_CODE } from "../docker-host-wire.ts";
 import { MAX_MCP_CONNECTIONS } from "../mcp-launch-selection.ts";
 import { isModelConnectionTestResult, MODEL_CONNECTION_ERROR_CODES } from "../model-connection-test.ts";
 import type { Operation } from "./index.ts";
@@ -15,7 +17,35 @@ const controlErrors = [
   "forbidden",
 ] as const;
 
+export const dockerStartupDiagnostic = z.object({
+  reason: z.enum(DOCKER_HOST_TELEMETRY_FAILURE_REASONS).optional(),
+  oomKilled: z.boolean().optional(),
+  exitCode: z.number().int().min(0).max(MAX_DOCKER_EXIT_CODE).optional(),
+});
+
+export type DockerStartupDiagnostic = z.infer<typeof dockerStartupDiagnostic>;
+
+export const dockerLaunchRepositories = z.array(
+  z.strictObject({ owner: z.string(), repo: z.string(), branch: z.string() }),
+);
+export type DockerLaunchRepositories = z.infer<typeof dockerLaunchRepositories>;
+
 export const sandboxCheckOperations = {
+  sandboxDockerDetail: {
+    name: "sandboxDockerDetail",
+    route: { method: "POST", path: "/api/v1/sandbox/docker-detail" },
+    scopedAuth: ["personalSession"],
+    readOnly: true,
+    destructive: false,
+    audience: "admin",
+    errors: [...controlErrors, "not_found"],
+    description: "Read Docker startup diagnostics and direct-launch repositories with sandbox detail access.",
+    input: { body: z.strictObject({ id: uuid, org: uuid }) },
+    output: z.strictObject({
+      startupFailure: dockerStartupDiagnostic.nullable(),
+      repositories: dockerLaunchRepositories,
+    }),
+  },
   testSandboxModelConnection: {
     name: "testSandboxModelConnection",
     route: { method: "POST", path: "/api/v1/sandbox/test-model-connection" },

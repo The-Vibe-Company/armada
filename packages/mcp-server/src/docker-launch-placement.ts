@@ -81,6 +81,7 @@ import { createRuntimeCommands, readDockerPromptReceipt } from "./runtime-comman
 import { createRuntimeEnrolments, scopedRuntimeSql } from "./runtime-enrolment.ts";
 import { type RuntimeGitHub, RuntimeGitHubConnectionError, RuntimeGitHubDeliveryError } from "./runtime-github.ts";
 import type { RuntimeMcp } from "./runtime-mcp.ts";
+import { projectDockerLaunchRepositories } from "./sandbox-docker-detail.ts";
 import { failDockerStartup, recordRuntimeStartupFailure } from "./sandbox-lifecycle.ts";
 import { broadcastTransactionWake, runtimeWakes, waitForTimeout } from "./wake-bus.ts";
 
@@ -738,7 +739,10 @@ export function createDockerLaunchPlacement(sql: Sql, key: string, options: Opti
             },
             tx,
           );
-          await recordDockerLaunchEvidence(tx, id, { docker_actor_epoch: current.epoch });
+          await recordDockerLaunchEvidence(tx, id, {
+            docker_actor_epoch: current.epoch,
+            docker_launch_repositories: request.snapshotId ? [] : projectDockerLaunchRepositories(request.repos),
+          });
           if (inserted) await broadcastTransactionWake(tx, JOBS_WAKE);
           noteAdmission();
           const reserved = await load(tx, actor, request, hash);
