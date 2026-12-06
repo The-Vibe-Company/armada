@@ -147,11 +147,11 @@ test("runtime starter delivers only enrolment on private stdin and detaches runt
       (async () => new Response(executable)) as unknown as typeof fetch,
     );
     await start(machine, { serverUrl: "https://staging.example", artifact, enrolmentToken: token });
-    expect(events).toEqual([`warm:${artifact.sha256}`, "install", "start"]);
+    expect(events).toEqual(["install", "start", `warm:${artifact.sha256}`]);
     await expect(
       start(machine, { serverUrl: "https://other.example", artifact, enrolmentToken: token }),
     ).rejects.toThrow("Docker runtime bootstrap failed");
-    expect(events).toEqual([`warm:${artifact.sha256}`, "install", "start"]);
+    expect(events).toEqual(["install", "start", `warm:${artifact.sha256}`]);
   } finally {
     await rm(directory, { recursive: true, force: true });
   }
