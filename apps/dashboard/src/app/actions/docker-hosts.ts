@@ -10,11 +10,13 @@ import { listSelectedConnections } from "@/lib/data/connections";
 import { readDockerLaunchOption, readSelectedDockerHosts, viewerDockerHosts } from "@/lib/data/docker-hosts";
 import { listSelectedAccounts } from "@/lib/data/model-accounts";
 import { isSelectedOrganization, selectedOrganization } from "@/lib/data/selected-org";
+import { listSelectedVault } from "@/lib/data/variables";
 import { requireViewer } from "@/lib/data/viewer";
 import {
   connectedHostName,
   dockerHostActionFailure,
   dockerHostLimitsInput,
+  dockerRetentionInput,
   HOSTS_PATH,
   hostNameInput,
 } from "@/lib/docker-hosts";
@@ -22,6 +24,7 @@ import {
   dockerHarnesses,
   dockerLaunchBlocker,
   dockerLaunchBody,
+  dockerLaunchInputs,
   isDockerLaunchKey,
   PREVIOUS_DOCKER_LAUNCH,
   UNKNOWN_DOCKER_LAUNCH,
@@ -116,10 +119,20 @@ export async function revokeDockerHost(_previous: ActionResult | null, data: For
  * answers the new sandbox's id for the dialog to follow. The form's request key is the server's `idempotencyKey`: a retry of the same form
  * (same choices) after an unanswered launch reuses it, so the server reconciles it instead of starting another.
  */
+export async function readDockerLaunchBindings(org: string) {
+  if (!isUuid(org) || !(await isSelectedOrganization(org))) return null;
+  const vault = await listSelectedVault();
+  return vault.state === "ready"
+    ? vault.items
+        .filter(({ status }) => status === "active")
+        .map(({ id, kind, name, scope, version }) => ({ id, kind, name, scope, version }))
+    : null;
+}
+
 export async function launchOnDockerHost(
   _previous: ActionResult | null,
   data: FormData,
-): Promise<ActionResult & { sandboxId?: string }> {
+): Promise<ActionResult & { sandboxId?: string; code?: string }> {
   const org = formString(data, "org");
   const hostId = formString(data, "hostId");
   const idempotencyKey = formString(data, LAUNCH_KEY_FIELD);
@@ -140,7 +153,7 @@ export async function launchOnDockerHost(
   if (hosts.state !== "ready") return fail("Docker hosts are not available right now.");
   const host = hosts.list.hosts.find((candidate) => candidate.id === hostId);
   if (!host) return fail("That host is not in this organization.");
-  const blocker = dockerLaunchBlocker(option, hosts.list.placement, host);
+  const blocker = dockerLaunchBlocker(option, hosts.list.placement, { state: host.state });
   if (blocker) return fail(blocker);
   // A form without an agent is one from before the choice existed: it launched Codex.
   const harness = (formString(data, "harness") || "codex") as Harness;
@@ -180,6 +193,12 @@ export async function launchOnDockerHost(
   const viewer = await requireViewer();
   const serverUrl = mcpUrl();
   if (!serverUrl || !viewer.token) return fail("The Armada server is not configured for this dashboard.");
+  let inputs: ReturnType<typeof dockerLaunchInputs>;
+  try {
+    inputs = dockerLaunchInputs(data);
+  } catch {
+    return fail("Check the repository selections and choose up to 64 variables and secrets with unique names.");
+  }
   const prompt = formString(data, "prompt").trim();
   let id: string;
   try {
@@ -187,6 +206,7 @@ export async function launchOnDockerHost(
       { serverUrl, token: viewer.token },
       {
         ...dockerLaunchBody({
+          ...inputs,
           org,
           hostId,
           harness,
@@ -208,7 +228,10 @@ export async function launchOnDockerHost(
     if (!(error instanceof ControlError)) throw error;
     if (error.outcomeUnknown || error.code === "outcome_unknown")
       return fail(UNKNOWN_DOCKER_LAUNCH, { href: "/sandboxes?owner=me&sort=newest", label: "See newest sandboxes" });
-    return fail(dockerHostActionFailure(error.status, "launch", error.code, error.message));
+    return {
+      ...fail(dockerHostActionFailure(error.status, "launch", error.code, error.message)),
+      ...(error.code ? { code: error.code } : {}),
+    };
   }
   revalidatePath("/sandboxes");
   // The dialog navigates once it has forgotten this launch's request key, so a later launch is a new request.
@@ -246,17 +269,9 @@ export async function updateDockerHostLimits(_previous: ActionResult | null, dat
 export async function updateDockerHostRetention(_previous: ActionResult | null, data: FormData): Promise<ActionResult> {
   const org = formString(data, "org");
   const hostId = formString(data, "hostId");
-  const raw = formString(data, "retentionSeconds");
-  const seconds = Number(raw);
-  if (
-    !isUuid(org) ||
-    !isUuid(hostId) ||
-    raw.trim() === "" ||
-    !Number.isInteger(seconds) ||
-    seconds < 0 ||
-    seconds > 31536000
-  )
-    return fail("Enter retention in seconds, from 0 to 31536000.");
+  const seconds = dockerRetentionInput(data);
+  if (!isUuid(org) || !isUuid(hostId)) return fail("That request is not valid.");
+  if (seconds === null) return fail("Enter a whole duration between 0 and 365 days.");
   if (!(await isSelectedOrganization(org))) return fail("Switch to that organization first.");
   const control = await viewerDockerHosts();
   if (!control) return fail("The Armada server is not configured.");
@@ -287,7 +302,7 @@ export async function configureDockerHostUpdate(_previous: ActionResult | null, 
     if (now) await control.configureUpdate(org, hostId, "now");
     else if (isDockerHostUpdatePolicy(policy)) {
       if (policy === "pinned" && !dockerHostReleasePattern.test(pinnedVersion))
-        return fail("Enter a release version such as 4.0.0.");
+        return fail("Enter the full Docker host release version to pin.");
       await control.configureUpdate(org, hostId, { policy, ...(policy === "pinned" ? { pinnedVersion } : {}) });
     }
     revalidatePath(HOSTS_PATH);

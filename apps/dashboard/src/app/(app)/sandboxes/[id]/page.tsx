@@ -1,4 +1,12 @@
-import { accountBindingAvailability, isSandboxProvider, MODEL_CATALOG, type SandboxProviderId } from "@armada/core";
+import {
+  accountBindingAvailability,
+  formatLaunchDuration,
+  isSandboxProvider,
+  LAUNCH_STAGE_LABELS,
+  type LaunchTiming,
+  MODEL_CATALOG,
+  type SandboxProviderId,
+} from "@armada/core";
 import { capabilities } from "@armada/core/machine-capabilities";
 import { ArrowLeftIcon, ContainerIcon, LockIcon } from "lucide-react";
 import type { Metadata } from "next";
@@ -30,6 +38,7 @@ import { type BillingAccountMetadata, billingAccount } from "@/lib/billing-accou
 import { readAccountChoices } from "@/lib/data/account-recovery";
 import { listSandboxConnections, type SandboxConnections } from "@/lib/data/connections";
 import { hostListForPage, readDockerLaunchOption } from "@/lib/data/docker-hosts";
+import { readSelectedDockerSnapshots } from "@/lib/data/docker-snapshots";
 import { findGoldenLabel } from "@/lib/data/goldens";
 import {
   credentialMetadata,
@@ -151,16 +160,7 @@ export default async function SandboxPage({ params }: Props) {
           <Suspense fallback={<CostSkeleton />}>
             <SandboxCostSection sandbox={sandbox} accounts={accounts} />
           </Suspense>
-          <section aria-label="Skills" className="space-y-2">
-            <h2 className="text-xs font-medium text-muted-foreground">Skills</h2>
-            <InstalledSkills receipts={sandbox.skills} />
-          </section>
-          <section aria-label="Tools" className="space-y-2">
-            <h2 className="text-xs font-medium text-muted-foreground">Tools</h2>
-            <Suspense fallback={<ConnectionsSkeleton />}>
-              <CloudAppliedConnections sandbox={sandbox} />
-            </Suspense>
-          </section>
+          <SandboxSkillsAndTools sandbox={sandbox} />
           {configured && (sandbox.status === "ready" || sandbox.status === "running") && (
             <SandboxCommand sandboxId={sandbox.id} />
           )}
@@ -255,17 +255,21 @@ async function DockerOverviewFacts({
   life: LifecycleView;
   accounts: AccountsPromise;
 }) {
-  const [hosts, directory, launchTiming, accountMap] = await Promise.all([
+  const [hosts, directory, launchTiming, accountMap, snapshots] = await Promise.all([
     hostListForPage(),
     memberDirectory(supabase, [sandbox.org_id]),
     getLaunchTiming(supabase, sandbox.id),
     accounts,
+    sandbox.docker_snapshot_id ? readSelectedDockerSnapshots() : null,
   ]);
   const billing = billingAccount(sandbox.credential_id, accountMap);
   const host = sandboxHostLabel(hosts, sandbox.docker_host_id);
   const launchFact = launchTimingFact(launchTiming);
   const lifecycle = readLifecycle(sandbox);
   const image = dockerImageLabel(sandbox.docker_image);
+  const snapshot =
+    snapshots?.state === "ready" ? snapshots.snapshots.find(({ id }) => id === sandbox.docker_snapshot_id) : undefined;
+  const repositories = sandboxRepositoryDir(sandbox) ?? snapshot?.config.repos.map(({ dir }) => dir).join(", ");
   const executedModels = usageFromRow(sandbox).turns.map((turn) => turn.model);
   const facts: Fact[] = [
     ["Sandbox ID", sandbox.id],
@@ -279,6 +283,7 @@ async function DockerOverviewFacts({
     ["Billing type", billing.billing],
     ["Model", displayedSandboxModel(sandbox.harness, sandbox.model, executedModels) ?? "Provider default"],
     ["Reasoning effort", sandbox.reasoning_effort ?? "Provider default"],
+    ...(repositories ? [["Repository context", repositories] as Fact] : []),
     ["Owner", displayUser(directory, sandbox.owner_id, viewer.id)],
     ["Created", formatDate(sandbox.created_at)],
     ...(launchFact ? [launchFact as Fact] : []),
@@ -298,7 +303,47 @@ async function DockerOverviewFacts({
     ["Conversations", String(sandbox.conversation_ids.length)],
     ["Who can open it", "Owner and organization admins"],
   ];
-  return <Facts facts={facts} />;
+  return (
+    <>
+      <Facts facts={facts} />
+      {launchTiming && <DockerLaunchStages timing={launchTiming} />}
+    </>
+  );
+}
+
+function DockerLaunchStages({ timing }: { timing: LaunchTiming }) {
+  const stages = timing.stages.filter(({ stage }) => stage !== "first_token");
+  const first = stages[0];
+  const last = stages.at(-1);
+  if (!first || !last) return null;
+  const start = Date.parse(first.at);
+  const span = Math.max(1, Date.parse(last.at) - start);
+  return (
+    <section aria-label="Launch stages" className="space-y-2 border-t pt-3 text-xs">
+      <h2 className="font-medium">{timing.activation === "1" ? "Launch stages" : "Resume stages"}</h2>
+      <ol className="space-y-2">
+        {timing.stages.map(({ stage, at, ms }) => (
+          <li key={stage}>
+            <div className="flex justify-between gap-2 text-muted-foreground">
+              <span>{LAUNCH_STAGE_LABELS[stage]}</span>
+              <span className="tabular-nums">{ms === null ? "Start" : formatLaunchDuration(ms)}</span>
+            </div>
+            {ms !== null && stage !== "first_token" && (
+              <div className="mt-1 h-1 rounded-full bg-muted" aria-hidden>
+                <div
+                  className="h-full rounded-full bg-foreground/55"
+                  style={{
+                    marginLeft: `${((Date.parse(at) - start - ms) / span) * 100}%`,
+                    width: `${(ms / span) * 100}%`,
+                  }}
+                />
+              </div>
+            )}
+          </li>
+        ))}
+      </ol>
+    </section>
+  );
 }
 
 async function SandboxAccountChoiceSection({
@@ -320,6 +365,23 @@ async function SandboxAccountChoiceSection({
       choices={choices}
       harnessLabel={HARNESS_LABELS[sandbox.harness] ?? sandbox.harness}
     />
+  );
+}
+
+function SandboxSkillsAndTools({ sandbox }: { sandbox: SandboxDetail }) {
+  return (
+    <>
+      <section aria-label="Skills" className="space-y-2">
+        <h2 className="text-xs font-medium text-muted-foreground">Skills</h2>
+        <InstalledSkills receipts={sandbox.skills} />
+      </section>
+      <section aria-label="Tools" className="space-y-2">
+        <h2 className="text-xs font-medium text-muted-foreground">Tools</h2>
+        <Suspense fallback={<ConnectionsSkeleton />}>
+          <CloudAppliedConnections sandbox={sandbox} />
+        </Suspense>
+      </section>
+    </>
   );
 }
 
@@ -499,6 +561,7 @@ function DockerSandbox({
               accounts={accounts}
             />
           </Suspense>
+          <LifetimeProgress sandbox={sandbox} />
           <ThreadDetails sandbox={sandbox} />
           <Suspense fallback={null}>
             <DockerUnavailableCard controls={controls} />
@@ -510,6 +573,7 @@ function DockerSandbox({
           <Suspense fallback={<CostSkeleton />}>
             <SandboxCostSection sandbox={sandbox} accounts={accounts} />
           </Suspense>
+          <SandboxSkillsAndTools sandbox={sandbox} />
           {configured && (sandbox.publicStatus === "ready" || sandbox.publicStatus === "running") && (
             <Suspense fallback={null}>
               <DockerCommandSection sandbox={sandbox} controls={controls} />
@@ -533,6 +597,7 @@ function DockerSandbox({
 }
 
 function LifetimeProgress({ sandbox }: { sandbox: SandboxDetail }) {
+  const showResumeHint = capabilities(sandbox.provider).launchSource !== "host";
   const { expiresAt, effectiveTtlSeconds } = readLifecycle(sandbox);
   const remaining =
     expiresAt && effectiveTtlSeconds
@@ -550,7 +615,7 @@ function LifetimeProgress({ sandbox }: { sandbox: SandboxDetail }) {
           <div className="h-full rounded-full bg-foreground/55" style={{ width: `${remaining}%` }} />
         </div>
       )}
-      <p>Stopping keeps the disk and the conversation. Send a prompt to resume.</p>
+      {showResumeHint && <p>Stopping keeps the disk and the conversation. Send a prompt to resume.</p>}
     </div>
   );
 }

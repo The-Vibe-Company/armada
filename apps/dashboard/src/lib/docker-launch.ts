@@ -5,7 +5,15 @@ import type {
   LaunchProviderCapabilities,
   LaunchProviderOption,
 } from "@armada/core";
-import { DOCKER_DEFAULT_IMAGE, HARNESSES, isSandboxPlacementProvider } from "@armada/core";
+import {
+  API_FAILURE_HELP,
+  configFromFlags,
+  DOCKER_DEFAULT_IMAGE,
+  HARNESSES,
+  isSandboxPlacementProvider,
+  parseApplicationSecretBindings,
+  parseReadableVariableBindings,
+} from "@armada/core";
 import { capabilities as machineCapabilities } from "@armada/core/machine-capabilities";
 import { isUuid } from "./action.ts";
 import type { DockerHost } from "./docker-hosts.ts";
@@ -102,7 +110,7 @@ export function dockerLaunchOption(payload: unknown): DockerLaunchOption | null 
 export function dockerLaunchBlocker(
   option: DockerLaunchOption | null,
   placement: boolean,
-  host: Pick<DockerHost, "state">,
+  host: Pick<DockerHost, "state"> & Partial<Pick<DockerHost, "upgradeRequired">>,
 ): string | null {
   if (host.state === "revoked") return "This host is revoked.";
   if (host.state === "draining")
@@ -113,6 +121,7 @@ export function dockerLaunchBlocker(
   if (!placement) return "This Armada server does not launch on Docker hosts yet.";
   if (!option.launchSources.includes("image") || option.harnesses.length === 0)
     return "This Armada server does not launch an agent in the official Armada environment on Docker hosts.";
+  if (host.upgradeRequired) return API_FAILURE_HELP.docker_host_upgrade_required;
   if (host.state !== "online") return "The host must be online to launch on it.";
   return null;
 }
@@ -183,7 +192,29 @@ type DockerLaunchArgs = {
   prompt?: string;
   ttlSeconds?: number;
   force?: true;
-};
+} & Pick<DockerLaunchRequest, "repos" | "variables" | "secrets">;
+
+export function dockerLaunchInputs(data: FormData) {
+  const selections = data.getAll("repos");
+  const repos = selections.length
+    ? configFromFlags(
+        selections.map((repo) => {
+          if (typeof repo !== "string" || !/^[\w.-]+\/[\w.-]+(?:@[^\s]+)?$/.test(repo))
+            throw Error("Invalid GitHub repository.");
+          return `https://github.com/${repo}`;
+        }),
+        [],
+      ).repos
+    : [];
+  const variables = parseReadableVariableBindings(data.getAll("variables").map((value) => JSON.parse(String(value))));
+  const secrets = parseApplicationSecretBindings(data.getAll("secrets").map((value) => JSON.parse(String(value))));
+  if (
+    variables.length + secrets.length > 64 ||
+    secrets.some((secret) => variables.some(({ key }) => key === secret.key))
+  )
+    throw Error("Conflicting environment bindings.");
+  return { repos, variables, secrets };
+}
 
 /** The `sandbox/launch` body for a Docker host: an agent in the official Armada environment, private, with no image override. */
 export function dockerLaunchBody(args: DockerLaunchArgs): DockerLaunchRequest {
@@ -199,6 +230,9 @@ export function dockerLaunchBody(args: DockerLaunchArgs): DockerLaunchRequest {
     model: args.model,
     reasoningEffort: args.reasoningEffort,
     visibility: "private",
+    ...(args.repos?.length ? { repos: args.repos } : {}),
+    ...(args.variables?.length ? { variables: args.variables } : {}),
+    ...(args.secrets?.length ? { secrets: args.secrets } : {}),
     ...(args.ttlSeconds === undefined ? {} : { ttlSeconds: args.ttlSeconds }),
     ...(args.prompt ? { prompt: args.prompt } : {}),
     ...(args.force ? { force: true } : {}),

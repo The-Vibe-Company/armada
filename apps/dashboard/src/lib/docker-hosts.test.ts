@@ -3,7 +3,9 @@ import {
   connectedHostName,
   type DockerHost,
   dockerHostActionFailure,
+  dockerHostHeadroom,
   dockerHostLimitsInput,
+  dockerRetentionInput,
   expiryCountdown,
   formatRetentionDuration,
   hostBuildBlocker,
@@ -311,4 +313,41 @@ test("a protocol-compatible host shows the server's outdated daemon warning", ()
   expect(hostVersionWarning(list!.hosts[0]!)).toBe("Outdated daemon");
   expect(hostVersionWarning(host({ versionStatus: "unknown" }))).toBe("Unrecognized daemon version");
   expect(hostVersionWarning(host({ version: null, versionStatus: "unknown" }))).toBeNull();
+});
+
+test("typed Docker launch refusals retain their individual guidance", () => {
+  expect(dockerHostActionFailure(409, "launch", "host_full")).toContain("no free sandbox slots");
+  expect(dockerHostActionFailure(409, "launch", "disk_full")).toContain("10 GB floor");
+  expect(dockerHostActionFailure(409, "launch", "docker_host_upgrade_required")).toContain(
+    "Upgrade the Docker host daemon",
+  );
+});
+
+test("retention uses the selected unit and preserves legacy second precision", () => {
+  const data = new FormData();
+  for (const [duration, unit, seconds] of [
+    ["1", "days", 86_400],
+    ["12", "hours", 43_200],
+    ["43", "seconds", 43],
+    ["0", "days", 0],
+    ["366", "days", null],
+    ["1.5", "hours", null],
+    ["1", "toString", null],
+  ] as const) {
+    data.set("retentionDuration", duration);
+    data.set("retentionUnit", unit);
+    expect(dockerRetentionInput(data)).toBe(seconds);
+  }
+});
+
+test("disk headroom distinguishes hosts below the floor from older telemetry", () => {
+  expect(dockerHostHeadroom(host())).toMatchObject({ disk: null, belowDiskFloor: false });
+  expect(dockerHostHeadroom(host({ diskFreeBytes: 9_500_000_000 }))).toMatchObject({
+    disk: "0.50 GB below the 10 GB launch floor",
+    belowDiskFloor: true,
+  });
+  expect(dockerHostHeadroom(host({ diskFreeBytes: 11_000_000_000 }))).toMatchObject({
+    disk: "1.00 GB above the 10 GB launch floor",
+    belowDiskFloor: false,
+  });
 });

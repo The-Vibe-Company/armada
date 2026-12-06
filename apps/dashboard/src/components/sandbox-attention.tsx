@@ -1,4 +1,4 @@
-import { dockerWorkspaceReclaimedMessage } from "@armada/core";
+import { describeSandboxFailure, dockerWorkspaceReclaimedMessage } from "@armada/core";
 import { capabilities } from "@armada/core/machine-capabilities";
 import Link from "next/link";
 import {
@@ -41,12 +41,25 @@ export async function SandboxAttention({ sandbox, viewer }: { sandbox: SandboxDe
     title = "Workspace reclaimed";
     detail = reclaimed;
   } else if (sandbox.status === "failed") {
-    title = view.state.failure?.title ?? "This sandbox failed.";
+    const hostFailure =
+      capabilities(sandbox.provider).launchSource === "host"
+        ? describeSandboxFailure(sandbox.status_reason ?? sandbox.lifecycle_error)
+        : null;
+    const repositoryAccess =
+      hostFailure &&
+      /^Repository [\w.-]+ (?:needs a GitHub connection with read access|could not be verified as public before launch)\./.test(
+        sandbox.status_reason ?? "",
+      );
+    title = repositoryAccess
+      ? "Repository access needs attention"
+      : (hostFailure?.title ?? view.state.failure?.title ?? "This sandbox failed.");
     detail =
       sandbox.status_reason?.includes("before launching again") ||
       sandbox.status_reason?.startsWith("Runtime credential projection failed.")
         ? sandbox.status_reason
-        : "It takes no new messages. Launch a new sandbox to continue.";
+        : (hostFailure?.hint ?? "It takes no new messages. Launch a new sandbox to continue.");
+    if (repositoryAccess)
+      detail = "Connect GitHub in Settings and grant the Armada GitHub App read access, then launch again.";
     action =
       detail === sandbox.status_reason ? null : (
         <Button asChild size="sm">

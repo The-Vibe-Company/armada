@@ -4,10 +4,12 @@ import { type Harness, MODEL_CATALOG } from "@armada/core";
 import { RocketIcon } from "lucide-react";
 import { useRouter } from "next/navigation";
 import { type ReactNode, useCallback, useEffect, useId, useRef, useState } from "react";
-import { launchOnDockerHost } from "@/app/actions/docker-hosts";
+import { launchOnDockerHost, readDockerLaunchBindings } from "@/app/actions/docker-hosts";
 import { ActionForm } from "@/components/action-form";
+import { GitHubRepoPickerContent } from "@/components/github-repo-picker";
 import { ComposerLocation, ComposerStop, DockerLimits, LaunchChip, LaunchComposer } from "@/components/launch-composer";
 import { type LaunchConnections, LaunchStart } from "@/components/launch-dialog";
+import { LaunchRepositoryContext } from "@/components/launch-repositories";
 import { LaunchAccountNotice, LaunchSentence } from "@/components/launch-sentence";
 import { LaunchDialogContent } from "@/components/launch-surface";
 import { LaunchTools, useLaunchAccess } from "@/components/launch-tools";
@@ -15,6 +17,7 @@ import { SkillPicker } from "@/components/skill-picker";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Dialog, DialogTrigger } from "@/components/ui/dialog";
+import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import type { ActionResult } from "@/lib/action";
 import { CONNECTION_CHOICE_FIELD } from "@/lib/connections";
@@ -26,6 +29,8 @@ import {
   preferredHarness,
   UNKNOWN_DOCKER_LAUNCH,
 } from "@/lib/docker-launch";
+import { repoKey } from "@/lib/github-repos";
+import { listGitHubRepos } from "@/lib/github-repos-action";
 import { launchHoldIds } from "@/lib/launch-composer";
 import { LAUNCH_KEY_FIELD, type LaunchKey, launchKeyFor } from "@/lib/launch-key";
 import { initialLaunchSelection, type LaunchStartTarget } from "@/lib/launch-picker";
@@ -216,7 +221,7 @@ export function DockerLaunchForm({
     }),
     ...(lowQuotaWindow && !forceLaunch ? [lowQuotaAlertId] : []),
   ];
-  return (
+  const content = (
     <div ref={root}>
       <ActionForm
         action={launch}
@@ -296,19 +301,23 @@ export function DockerLaunchForm({
                 </>
               }
               location={
-                <ComposerLocation
-                  name={hostName}
-                  starts={starts}
-                  selectedStart={selectedStart}
-                  onStart={onStart}
-                  folder={false}
-                  repositories={[]}
-                  project=""
-                  onProject={() => {}}
-                />
+                <>
+                  <ComposerLocation
+                    name={hostName}
+                    starts={starts}
+                    selectedStart={selectedStart}
+                    onStart={onStart}
+                    folder={false}
+                    repositories={[]}
+                    project=""
+                    onProject={() => {}}
+                  />
+                  <DockerRepositories />
+                </>
               }
               options={
                 <>
+                  <DockerEnvironment key={orgId} orgId={orgId} />
                   <ComposerStop provider="docker" idleDelaySeconds={idleDelaySeconds} />
                   <DockerLimits unavailable={unavailable} details={dockerLimits} />
                 </>
@@ -322,6 +331,165 @@ export function DockerLaunchForm({
         )}
       />
     </div>
+  );
+  return <LaunchRepositoryContext.Provider value={null}>{content}</LaunchRepositoryContext.Provider>;
+}
+
+function DockerRepositories() {
+  const [open, setOpen] = useState(false);
+  const [repos, setRepos] = useState<{ name: string; branch: string }[]>([]);
+  const defaultBranches = useRef(new Map<string, string>());
+  const load = useCallback(async (input?: Parameters<typeof listGitHubRepos>[0]) => {
+    const result = await listGitHubRepos(input);
+    if (result.ok) {
+      for (const repo of result.data.repositories)
+        defaultBranches.current.set(repoKey(repo.fullName), repo.defaultBranch);
+    }
+    return result;
+  }, []);
+  function toggle(repository: string) {
+    const name = repoKey(repository);
+    setRepos(
+      repos.some((repo) => repo.name === name)
+        ? repos.filter((repo) => repo.name !== name)
+        : [...repos, { name, branch: defaultBranches.current.get(name) ?? "" }],
+    );
+  }
+  return (
+    <>
+      <LaunchChip title="Repositories" label={`Repositories · ${repos.length}`} open={open} onOpenChange={setOpen}>
+        <div className="space-y-2">
+          {repos.map(({ name, branch }) => (
+            <div key={name} className="space-y-1 p-2">
+              <div className="flex items-center justify-between gap-2">
+                <span className="break-all font-mono text-xs">{name}</span>
+                <Button
+                  type="button"
+                  aria-label={`Remove ${name}`}
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => toggle(name)}
+                >
+                  Remove
+                </Button>
+              </div>
+              <Input
+                aria-label={`Branch for ${name}`}
+                placeholder="main"
+                value={branch}
+                onChange={(event) =>
+                  setRepos(repos.map((repo) => (repo.name === name ? { name, branch: event.target.value } : repo)))
+                }
+              />
+            </div>
+          ))}
+          <GitHubRepoPickerContent
+            open={open}
+            selected={repos.map(({ name }) => name)}
+            maxSelected={16}
+            loader={load}
+            onSelect={toggle}
+            onDone={() => setOpen(false)}
+          />
+        </div>
+      </LaunchChip>
+      {repos.map(({ name, branch }) => (
+        <input key={name} type="hidden" name="repos" value={`${name}@${branch.trim() || "main"}`} />
+      ))}
+    </>
+  );
+}
+
+type DockerLaunchBindings = Awaited<ReturnType<typeof readDockerLaunchBindings>>;
+type DockerLaunchBinding = NonNullable<DockerLaunchBindings>[number];
+
+function DockerEnvironment({ orgId }: { orgId: string }) {
+  const [open, setOpen] = useState(false);
+  const [options, setOptions] = useState<DockerLaunchBindings | undefined>();
+  const [selected, setSelected] = useState<DockerLaunchBinding[]>([]);
+  const loading = useRef(false);
+  function load(refresh = false) {
+    if (loading.current) return;
+    loading.current = true;
+    if (refresh) setSelected([]);
+    setOptions(undefined);
+    void readDockerLaunchBindings(orgId)
+      .then(setOptions, () => setOptions(null))
+      .finally(() => {
+        loading.current = false;
+      });
+  }
+  return (
+    <>
+      <LaunchChip
+        title="Variables and secrets"
+        label={`Variables and secrets · ${selected.length}`}
+        open={open}
+        onOpenChange={(next) => {
+          setOpen(next);
+          if (next && options === undefined) load();
+        }}
+      >
+        {options === undefined ? (
+          <p role="status" className="p-2 text-sm">
+            Loading variables and secrets…
+          </p>
+        ) : options === null ? (
+          <div className="space-y-2 p-2 text-sm">
+            <p role="status">Variables and secrets could not be loaded.</p>
+            <Button type="button" variant="outline" size="sm" onClick={() => load(selected.length > 0)}>
+              Retry
+            </Button>
+          </div>
+        ) : (
+          <div className="max-h-60 space-y-3 overflow-y-auto p-2">
+            <Button type="button" variant="outline" size="sm" onClick={() => load(true)}>
+              {selected.length ? "Refresh and clear selections" : "Refresh"}
+            </Button>
+            {options.length === 0 && <p className="text-sm">Add variables or secrets on the Variables page.</p>}
+            {(["variable", "secret"] as const).map((kind) => (
+              <fieldset key={kind} className="space-y-2">
+                <legend className="text-sm font-medium">{kind === "variable" ? "Variables" : "Secrets"}</legend>
+                {options
+                  .filter((item) => item.kind === kind)
+                  .map((item) => {
+                    const checked = selected.some(({ id }) => id === item.id);
+                    return (
+                      <Label key={item.id} className="flex items-center gap-2 text-sm font-normal">
+                        <Checkbox
+                          checked={checked}
+                          disabled={
+                            !checked && (selected.length >= 64 || selected.some(({ name }) => name === item.name))
+                          }
+                          onCheckedChange={(on) =>
+                            setSelected((current) =>
+                              on === true ? [...current, item] : current.filter(({ id }) => id !== item.id),
+                            )
+                          }
+                        />
+                        <span className="break-all font-mono">{item.name}</span>
+                        <span className="text-muted-foreground">{item.scope === "org" ? "Org" : "Personal"}</span>
+                      </Label>
+                    );
+                  })}
+              </fieldset>
+            ))}
+          </div>
+        )}
+      </LaunchChip>
+      {selected
+        .toSorted((a, b) => a.id.localeCompare(b.id))
+        .map(({ id, kind, name, version }) => (
+          <input
+            key={id}
+            type="hidden"
+            name={kind === "variable" ? "variables" : "secrets"}
+            value={JSON.stringify(
+              kind === "variable" ? { key: name, variableId: id, version } : { key: name, secretId: id, version },
+            )}
+          />
+        ))}
+    </>
   );
 }
 

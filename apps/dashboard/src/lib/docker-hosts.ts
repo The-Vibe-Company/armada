@@ -1,4 +1,5 @@
 import {
+  DOCKER_LAUNCH_FAILURE_MESSAGES,
   type DockerHostListResponse,
   type DockerHostSummary,
   launchFailureHelp,
@@ -355,6 +356,13 @@ export function dockerHostActionFailure(
       "The selected model account has 10% or less quota remaining."
     );
   }
+  if (action === "launch") {
+    if (code === "disk_full" || (code === "conflict" && message === DOCKER_LAUNCH_FAILURE_MESSAGES.disk))
+      return DOCKER_LAUNCH_FAILURE_MESSAGES.disk;
+    if (code === "host_full" || code === "docker_host_upgrade_required") {
+      return launchFailureHelp(code) ?? "Check the host and try again.";
+    }
+  }
   // A draining host is a state refusal, not a permission failure: name the uninstall to finish or retry.
   if (code === "host_draining")
     return "This host is draining for uninstall. Finish or retry the uninstall on the machine; it takes new work again only after the uninstall completes.";
@@ -373,7 +381,7 @@ export function dockerHostActionFailure(
   if (action === "register")
     return "Host setup could not be confirmed. Reload Hosts and check Unfinished setup before adding the machine again.";
   if (action === "launch")
-    return "The server could not complete this launch. Reload Hosts and check the host's capacity and model account before trying again.";
+    return "The server could not complete this launch. Reload Hosts and check the host's capacity and model account before trying again. Refresh any selected variables or secrets.";
   return "The host change could not be confirmed. Reload Hosts to check its current state before trying again.";
 }
 
@@ -401,4 +409,37 @@ export function formatRetentionDuration(seconds: number) {
   if (minutes > 0) parts.push(`${minutes}m`);
   if (secs > 0) parts.push(`${secs}s`);
   return parts.join(" ");
+}
+
+export const RETENTION_UNITS = { days: 86_400, hours: 3_600, minutes: 60, seconds: 1 } as const;
+
+export function dockerRetentionInput(data: FormData) {
+  const duration = data.get("retentionDuration");
+  const unit = data.get("retentionUnit");
+  if (
+    typeof duration !== "string" ||
+    !/^[0-9]+$/.test(duration) ||
+    typeof unit !== "string" ||
+    !Object.hasOwn(RETENTION_UNITS, unit)
+  )
+    return null;
+  const seconds = Number(duration) * RETENTION_UNITS[unit as keyof typeof RETENTION_UNITS];
+  return seconds <= 31_536_000 ? seconds : null;
+}
+
+export function dockerHostHeadroom(host: DockerHost) {
+  const machine = host.resources?.machine;
+  const floor = 10_000_000_000;
+  const disk = host.diskFreeBytes == null ? null : host.diskFreeBytes - floor;
+  return {
+    compute:
+      machine?.availableCpus == null || machine.availableMemoryBytes == null
+        ? null
+        : `${machine.availableCpus.toFixed(2)} CPUs · ${(machine.availableMemoryBytes / 1024 ** 3).toFixed(2)} GiB RAM`,
+    disk:
+      disk === null
+        ? null
+        : `${(Math.abs(disk) / 1e9).toFixed(2)} GB ${disk < 0 ? "below" : "above"} the 10 GB launch floor`,
+    belowDiskFloor: disk !== null && disk < 0,
+  };
 }
