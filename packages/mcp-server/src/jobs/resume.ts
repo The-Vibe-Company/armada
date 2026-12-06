@@ -22,6 +22,7 @@ import { failTurnReceipt, resetResumeTurn } from "../account-turn-dispatch.ts";
 import { type AccountTurnQueue, accountTurnInputDigest } from "../account-turn-queue.ts";
 import type { Caller } from "../caller.ts";
 import { createSqlData, type SandboxView } from "../data.ts";
+import { admitDockerCapacity } from "../docker-capacity.ts";
 import { createDockerHostStore } from "../docker-host-store.ts";
 import { DockerHostUpgradeRequired, supportsDockerHostProtocol } from "../docker-host-version.ts";
 import { createDockerLaunchEnvironment } from "../docker-launch-environment.ts";
@@ -158,6 +159,7 @@ export function createResumeJob(options: {
         );
         if (!host.rows.length) throw conflict("The retained Docker host is unavailable.");
         if (!host.rows[0]?.restore_recovery_supported) throw new DockerHostUpgradeRequired();
+        await admitDockerCapacity(tx, found.hostId);
       }
     };
     const admit = async (tx: Sql) => {

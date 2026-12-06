@@ -68,12 +68,13 @@ const bootstrap = createDockerBootstrapService(sql, key, {
   },
   credentials: launchCredentials(createSqlVaultStore(sql), key),
 });
-async function fixture() {
+async function fixture(pendingCreate = false) {
   const db = database();
   const orgId = randomUUID(),
     userId = randomUUID(),
     adminId = randomUUID(),
-    credentialId = randomUUID();
+    credentialId = randomUUID(),
+    secret = `offline-lifecycle-${randomUUID()}`;
   await db.query(`insert into auth.users(id) values($1),($2)`, [userId, adminId]);
   await db.query(`insert into public.orgs(id,name) values($1,$2)`, [orgId, `lifecycle-${orgId}`]);
   await db.query(`insert into public.members(org_id,user_id,role) values($1,$2,'member'),($1,$3,'admin')`, [
@@ -89,7 +90,7 @@ async function fixture() {
   await db.query(`insert into public.credentials(id,scope,owner_id,kind,value_enc) values($1,'user',$2,'openai',$3)`, [
     credentialId,
     userId,
-    await encryptSecret(`offline-lifecycle-${randomUUID()}`, key),
+    await encryptSecret(secret, key),
   ]);
   const { sandbox, target, context } = await queueMachineCreate(
     sql,
@@ -104,6 +105,8 @@ async function fixture() {
     },
     installationId,
   );
+  if (pendingCreate)
+    return { actor, admin, credentialId, secret, sandbox, installationId, ...host, enrol: () => deny() };
   await hosts.complete(host.hostToken, installationId, {
     requestId: sandbox.generation,
     outcome: "completed",
@@ -124,7 +127,7 @@ async function fixture() {
   if (job?.operation !== "bootstrap") throw Error("missing bootstrap");
   await hosts.complete(host.hostToken, installationId, { requestId: job.requestId, outcome: "completed" });
   const enrol = () => authority.enrol(job.bootstrap.enrolmentToken);
-  return { actor, admin, credentialId, sandbox, installationId, ...host, enrol };
+  return { actor, admin, credentialId, secret, sandbox, installationId, ...host, enrol };
 }
 type Fixture = Awaited<ReturnType<typeof fixture>>;
 async function complete(session: Awaited<ReturnType<Fixture["enrol"]>>, payload: unknown, status = 200) {
@@ -147,6 +150,12 @@ async function ready(f: Fixture) {
   return session;
 }
 
+async function lifecycleStatus(id: string) {
+  return (await sql.query<{ status: string }>("select status from sandboxes where id=$1", [id])).rows[0]?.status;
+}
+function deny(): never {
+  throw Error("A pending create has no bootstrap.");
+}
 function caller(actor: { userId: string; orgId: string }, role: "member" | "admin" = "member"): Caller {
   return { userId: actor.userId, orgs: [{ orgId: actor.orgId, role }], via: "supabase" };
 }
@@ -466,6 +475,11 @@ test("owner stop waits for the shared job and concurrent requests reuse its inte
   expect((await runDockerStop(sql, key, f.sandbox.id)).status).toBe("retry");
   const stop = await pollMachineBootstrap(hosts, f.hostToken, f.installationId);
   expect(stop?.operation).toBe("stop");
+  expect(await runDockerStop(sql, key, f.sandbox.id)).toMatchObject({ status: "retry", unattempted: true });
+  await sql.query("update jobs set deadline_at=now()-interval '1 second' where sandbox_id=$1 and kind='stop'", [
+    f.sandbox.id,
+  ]);
+  expect(await runDockerStop(sql, key, f.sandbox.id)).toMatchObject({ status: "retry" });
   await hosts.complete(f.hostToken, f.installationId, {
     requestId: stop!.requestId,
     outcome: "completed",
@@ -474,6 +488,48 @@ test("owner stop waits for the shared job and concurrent requests reuse its inte
   expect((await runDockerStop(sql, key, f.sandbox.id)).status).toBe("done");
   expect(await invoke(who, "stop", { id: f.sandbox.id })).toEqual({ id: f.sandbox.id, status: "stopped" });
   expect(await pollMachineBootstrap(hosts, f.hostToken, f.installationId)).toBeNull();
+});
+
+test("Docker stop during an in-flight create spends its deadline, not attempts, then fails instead of polling", async () => {
+  const f = await fixture(true);
+  expect(await hosts.enqueueStop(f.actor, f.sandbox.id, randomUUID())).toBeString();
+  const stopJob = () =>
+    sql.query<{ state: string; attempts: number }>(
+      "select state,attempts from jobs where sandbox_id=$1 and kind='stop'",
+      [f.sandbox.id],
+    );
+  for (let run = 0; run < 10; run++)
+    expect(await runDockerStop(sql, key, f.sandbox.id)).toMatchObject({ status: "retry", unattempted: true });
+  expect((await stopJob()).rows).toEqual([{ state: "queued", attempts: 0 }]);
+  await sql.query("update jobs set deadline_at=now()-interval '1 second' where sandbox_id=$1 and kind='stop'", [
+    f.sandbox.id,
+  ]);
+  expect(await runDockerStop(sql, key, f.sandbox.id)).toEqual({ status: "fail", reason: "stop_dispatch_deadline" });
+  expect((await stopJob()).rows).toMatchObject([{ state: "failed" }]);
+});
+
+test("an exit-pending Docker stop waits on its deadline, not attempts, then fails instead of polling every 30 seconds", async () => {
+  const f = await fixture();
+  await ready(f);
+  await bindDockerStopFixture(sql, f.sandbox.id);
+  const lost = randomUUID();
+  await queueMailboxStop(sql, key, f.actor, f.sandbox.id, lost);
+  await hosts.complete(f.hostToken, f.installationId, { requestId: lost, outcome: "failed" });
+  expect(await hosts.enqueueStop(f.actor, f.sandbox.id, randomUUID())).toBeString();
+  for (let run = 0; run < 10; run++)
+    expect(await runDockerStop(sql, key, f.sandbox.id)).toMatchObject({ status: "retry", unattempted: true });
+  expect(
+    (
+      await sql.query("select attempts from jobs where sandbox_id=$1 and kind='stop' and state='queued'", [
+        f.sandbox.id,
+      ])
+    ).rows,
+  ).toEqual([{ attempts: 0 }]);
+  await sql.query("update jobs set deadline_at=now()-interval '1 second' where sandbox_id=$1 and kind='stop'", [
+    f.sandbox.id,
+  ]);
+  expect(await runDockerStop(sql, key, f.sandbox.id)).toEqual({ status: "fail", reason: "stop_dispatch_deadline" });
+  expect(await lifecycleStatus(f.sandbox.id)).toBe("stopping");
 });
 
 test("failed/expired cleanup preserves failure facts and unfinished prompt outcome, with confirmed stop of failed compute", async () => {
@@ -824,6 +880,53 @@ test("normal Docker send continues the saved native conversation and retries exa
   await rejected(invoke(caller(f.admin, "admin"), "send", args, controller), "conflict");
 });
 
+test("a transient lock timeout in a queued Docker send stays retryable instead of becoming a refusal", async () => {
+  const f = await fixture(),
+    session = await ready(f);
+  let contended = true;
+  const lockTimeout = (text: string) => {
+    if (!contended || !text.includes("kind = any($5::public.credential_kind[])")) return;
+    contended = false;
+    throw Object.assign(new Error("canceling statement due to lock timeout"), { code: "55P03" });
+  };
+  const contendedSql: Sql = {
+    query: (q, v) => sql.query(q, v),
+    transaction: (work) =>
+      sql.transaction!((tx) =>
+        work({
+          query: async (q, v) => {
+            lockTimeout(q);
+            return tx.query(q, v);
+          },
+        }),
+      ),
+  };
+  const promptId = randomUUID();
+  const controller = createDockerSandboxControls(contendedSql, key, {
+    sendEnabled: true,
+    clock: {
+      now: () => 0,
+      async wait() {
+        await complete(session, { promptId, conversationId: randomUUID(), status: "queued" });
+      },
+    },
+  });
+  const args = { id: f.sandbox.id, request_id: randomUUID(), prompt: "continue" };
+  await rejected(invoke(caller(f.actor), "send", args, controller), "conflict");
+  contended = true;
+  const claim = {
+    canDispatch: async () => true,
+    handoffGeneration: async () => {
+      throw Error("A ready sandbox needs no handoff.");
+    },
+  };
+  await expect(controller.invoke(caller(f.actor), "send", args, { claim })).rejects.toMatchObject({ code: "55P03" });
+  expect(await controller.invoke(caller(f.actor), "send", args, { claim })).toMatchObject({
+    handled: true,
+    result: { id: f.sandbox.id, promptId },
+  });
+});
+
 test("Docker mutations reuse the fenced runtime mailbox and reconcile identical request IDs", async () => {
   const db = database();
   const f = await fixture();
@@ -852,8 +955,8 @@ test("Docker mutations reuse the fenced runtime mailbox and reconcile identical 
               ? {
                   detached: false,
                   exitCode: 0,
-                  stdout: "runtime-output",
-                  stderr: "",
+                  stdout: `runtime-output ${f.secret}`,
+                  stderr: `head${"e".repeat(20_000)}`,
                   timedOut: false,
                   truncated: false,
                 }
@@ -879,10 +982,10 @@ test("Docker mutations reuse the fenced runtime mailbox and reconcile identical 
       {
         id: f.sandbox.id,
         exitCode: 0,
-        stdout: "runtime-output",
-        stderr: "",
+        stdout: expect.not.stringContaining(f.secret),
+        stderr: `...${"e".repeat(20_000)}`,
         timedOut: false,
-        truncated: false,
+        truncated: true,
       },
     ],
   ] as const) {

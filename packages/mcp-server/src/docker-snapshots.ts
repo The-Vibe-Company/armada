@@ -1,5 +1,11 @@
 import { createHash, randomUUID } from "node:crypto";
-import { normalizeGitHubGoldenConfig, officialSandboxImage, parseSnapshotConfig, VERSION } from "@armada/core";
+import {
+  DOCKER_SNAPSHOT_FAILURE_MESSAGES,
+  normalizeGitHubGoldenConfig,
+  officialSandboxImage,
+  parseSnapshotConfig,
+  VERSION,
+} from "@armada/core";
 import {
   encodeDockerSnapshotTokens,
   GitHubAuthError,
@@ -12,7 +18,7 @@ import {
   VaultError,
 } from "@armada/core/server";
 import type { Caller } from "./caller.ts";
-import { DockerHostDraining } from "./docker-capacity.ts";
+import { admitDockerDisk, DockerHostDraining } from "./docker-capacity.ts";
 import { hostDrainingSql } from "./docker-host-drain.ts";
 import { createDockerHostStore } from "./docker-host-store.ts";
 import { DockerHostUpgradeRequired, supportsDockerHostProtocol } from "./docker-host-version.ts";
@@ -231,6 +237,15 @@ export function createDockerSnapshots(
             return;
           }
           if (!supportsDockerHostProtocol(host.daemon_protocol)) throw new DockerHostUpgradeRequired();
+          await admitDockerDisk(tx, hostId);
+          await tx.query(
+            "update public.docker_snapshots set status='failed',image_id=null,failure_reason=$2 where host_id=$1 and status='building' and build_expires_at<=now()",
+            [hostId, DOCKER_SNAPSHOT_FAILURE_MESSAGES.expired],
+          );
+          await tx.query(
+            "update public.docker_host_jobs j set outcome='failed',completed_at=now() from public.docker_snapshots s where j.snapshot_id=s.id and j.host_id=$1 and j.outcome is null and s.status='failed'",
+            [hostId],
+          );
           if (
             (
               await tx.query(

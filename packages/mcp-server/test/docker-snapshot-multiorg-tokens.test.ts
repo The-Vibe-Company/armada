@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { createHash, generateKeyPairSync, randomBytes, randomUUID } from "node:crypto";
-import { DOCKER_HOST_PROTOCOL, type Sql, VERSION } from "@armada/core";
+import { DOCKER_HOST_PROTOCOL, DOCKER_SNAPSHOT_FAILURE_MESSAGES, type Sql, VERSION } from "@armada/core";
 import {
   createSqlVaultStore,
   encryptSecret,
@@ -8,6 +8,7 @@ import {
   parseDockerSnapshotTokens,
   SNAPSHOT_BASELINE_VERSION,
 } from "@armada/core/server";
+import { DOCKER_DISK_FLOOR_MESSAGE } from "../../core/src/docker-disk-policy.ts";
 import type { Caller } from "../src/caller.ts";
 import { createDockerHostStore } from "../src/docker-host-store.ts";
 import { createDockerSnapshots } from "../src/docker-snapshots.ts";
@@ -396,4 +397,32 @@ test("single-org snapshot keeps single-token mode for backward daemon compatibil
   if (polled?.operation !== "buildSnapshot") throw new Error("Expected queued buildSnapshot job");
   expect(polled.build.token).toBe("scoped-inst-101-1");
   expect(parseDockerSnapshotTokens(polled.build.token)).toEqual({ mode: "single", token: "scoped-inst-101-1" });
+});
+
+test("snapshot admission expires an offline host's stale build and refuses a host below the disk floor", async () => {
+  const f = await setupFixture();
+  const create = (name: string) =>
+    f.snapshots.command(f.caller, "create", {
+      org: f.orgId,
+      hostId: f.hostId,
+      requestId: randomUUID(),
+      name,
+      config: { repos: [{ url: "https://github.com/acme-org/web.git" }], init: [] },
+    }) as Promise<{ snapshot: { id: string } }>;
+  const stale = await create("stale-build");
+  await database().query("update docker_snapshots set build_expires_at=now()-interval '1 second' where id=$1", [
+    stale.snapshot.id,
+  ]);
+  await create("fresh-build");
+  const persisted = await database().query(
+    `select s.status,s.failure_reason,j.outcome from docker_snapshots s join docker_host_jobs j on j.snapshot_id=s.id
+     where s.id=$1`,
+    [stale.snapshot.id],
+  );
+  expect(persisted.rows).toEqual([
+    { status: "failed", failure_reason: DOCKER_SNAPSHOT_FAILURE_MESSAGES.expired, outcome: "failed" },
+  ]);
+  await database().query("update docker_hosts set disk_free_bytes=0 where id=$1", [f.hostId]);
+  await expect(create("low-disk")).rejects.toMatchObject({ code: "conflict", message: DOCKER_DISK_FLOOR_MESSAGE });
+  expect((await database().query("select 1 from docker_snapshots where host_id=$1", [f.hostId])).rows).toHaveLength(2);
 });
