@@ -1,5 +1,12 @@
 # Changelog
 
+## [14.20.2](https://github.com/The-Vibe-Company/armada/compare/v14.20.1...v14.20.2) (2026-12-06)
+
+
+### Bug Fixes
+
+* **runtime:** keep Claude turns open across background subagents until wakeup finishes ([#4548](https://github.com/The-Vibe-Company/armada/issues/4548)) ([be3f8e0](https://github.com/The-Vibe-Company/armada/commit/be3f8e0198a09059bf69338bf7e69686cab5abdd))
+
 ## [14.20.1](https://github.com/The-Vibe-Company/armada/compare/v14.20.0...v14.20.1) (2026-12-06)
 
 
