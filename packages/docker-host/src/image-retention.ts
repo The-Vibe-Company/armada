@@ -1,4 +1,5 @@
 import type { DockerMachineCli } from "../../core/src/docker-machine.ts";
+import { validId } from "./daemon.ts";
 
 const repository = "ghcr.io/the-vibe-company/armada-sandbox";
 const imageId = /^sha256:[a-f0-9]{64}$/;
@@ -8,6 +9,7 @@ type Image = {
   RepoTags?: string[];
   RepoDigests?: string[];
   Parent?: string;
+  environment?: boolean;
   Config?: { Labels?: Record<string, string> };
 };
 
@@ -20,6 +22,7 @@ export function supersededOfficialImages(images: Image[], containerImages: strin
         image.RepoDigests?.some((ref) => ref.startsWith(`${repository}@sha256:`)) &&
         image.RepoDigests.every((ref) => ref.startsWith(`${repository}@sha256:`)) &&
         (image.RepoTags ?? []).every((ref) => ref.startsWith(`${repository}:`)) &&
+        !image.environment &&
         !Object.keys(image.Config?.Labels ?? {}).some((key) => key.startsWith("dev.armada.environment.")),
     )
     .sort((a, b) => Date.parse(b.Created) - Date.parse(a.Created) || a.Id.localeCompare(b.Id));
@@ -40,12 +43,68 @@ export async function cleanupOfficialImages(cli: DockerMachineCli): Promise<void
   const ids = (await run(["image", "ls", "--all", "--quiet", "--no-trunc"])).split("\n").filter(Boolean);
   if (!ids.length) return;
   if (ids.some((id) => !imageId.test(id))) throw Error("Invalid image inventory");
-  const images: Image[] = JSON.parse(await run(["image", "inspect", ...new Set(ids)]));
+  async function inspect(kind: "image" | "container", format: string, ids: string[]) {
+    const rows: string[] = [];
+    for (let offset = 0; offset < ids.length; offset += 50) {
+      const chunk = ids.slice(offset, offset + 50);
+      const lines = (await run([kind, "inspect", "--format", format, ...chunk])).split("\n");
+      if (lines.length !== chunk.length) throw Error("Incomplete image retention inventory");
+      rows.push(...lines);
+    }
+    return rows;
+  }
+  const format =
+    '{{json (index . "Id")}}\t{{json (index . "Created")}}\t{{json (index . "RepoTags")}}\t{{json (index . "RepoDigests")}}\t{{json (index . "Parent")}}\t' +
+    '{{$protected := false}}{{with index . "Config"}}{{range $key, $_ := index . "Labels"}}{{if eq (printf "%.23s" $key) "dev.armada.environment."}}{{$protected = true}}{{end}}{{end}}{{end}}{{$protected}}';
+  const images = (await inspect("image", format, [...new Set(ids)])).map((line) => {
+    const [id, created, tags, digests, parent, labels] = line.split("\t");
+    if (labels !== "true" && labels !== "false") throw Error("Invalid image labels");
+    const [Id, Created, RepoTags, RepoDigests, Parent] = [id, created, tags, digests, parent].map((part) =>
+      JSON.parse(part ?? ""),
+    );
+    return { Id, Created, RepoTags, RepoDigests, Parent, environment: labels === "true" } satisfies Image;
+  });
   const containers = (await run(["container", "ls", "--all", "--quiet", "--no-trunc"])).split("\n").filter(Boolean);
   if (containers.some((id) => !/^[a-f0-9]{64}$/.test(id))) throw Error("Invalid container inventory");
-  const used = containers.length
-    ? (JSON.parse(await run(["container", "inspect", ...containers])) as { Image: string }[]).map((c) => c.Image)
-    : [];
+  const used = await inspect("container", "{{.Image}}", containers);
+  if (used.some((id) => !imageId.test(id))) throw Error("Invalid container image inventory");
   const candidate = supersededOfficialImages(images, used)[0];
   if (candidate) await run(["image", "rm", candidate]);
+}
+
+export async function cleanupSnapshotBuilders(cli: DockerMachineCli, installationId: string) {
+  if (!validId(installationId)) throw Error("Invalid builder installation");
+  const prefix = `buildx_buildkit_armada-builder-${installationId}-`;
+  const result = await cli.run([
+    "container",
+    "ls",
+    "--all",
+    "--no-trunc",
+    "--filter",
+    `name=${prefix}`,
+    "--format",
+    "{{.ID}} {{.Names}}",
+  ]);
+  if (result.exitCode !== 0) throw Error("Snapshot builder inventory unavailable");
+  for (const line of result.stdout.trim().split("\n").filter(Boolean)) {
+    const [id, name] = line.split(" ");
+    if (
+      !id ||
+      !/^[a-f0-9]{64}$/.test(id) ||
+      !name?.startsWith(prefix) ||
+      !/^[a-f0-9]{12}0$/.test(name.slice(prefix.length))
+    )
+      continue;
+    const proof = await cli.run([
+      "container",
+      "inspect",
+      "--format",
+      '{{.HostConfig.Privileged}} {{range .Mounts}}{{if and (eq .Type "volume") (eq .Destination "/var/lib/buildkit")}}{{.Name}}{{end}}{{end}}',
+      id,
+    ]);
+    if (proof.exitCode !== 0) throw Error("Snapshot builder ownership check failed");
+    if (proof.stdout.trim() !== `true ${name}_state`) continue;
+    if ((await cli.run(["container", "rm", "--force", id])).exitCode !== 0)
+      throw Error("Snapshot builder removal failed");
+  }
 }

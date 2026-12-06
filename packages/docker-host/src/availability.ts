@@ -54,12 +54,18 @@ export function parseArmadaUsage(output: string) {
   return { cpus, memoryBytes };
 }
 
-export function createAvailabilitySampler(cli: DockerMachineCli) {
+export function createAvailabilitySampler(cli: DockerMachineCli, failed?: (error: unknown) => void) {
   let previous: Headroom | undefined;
+  let observedAt = Number.NEGATIVE_INFINITY;
   return async (state: State): Promise<DockerHostResources> => {
     const machine = dockerHostResources();
-    let current: Headroom;
+    let fallback: Headroom | undefined;
     try {
+      const memory = /\bMemAvailable:\s+(\d+) kB/.exec(await readFile("/proc/meminfo", "utf8"));
+      if (!memory) throw Error("Memory observation unavailable");
+      const memAvailable = Number(memory[1]) * 1024;
+      const load = loadavg()[0] ?? 0;
+      fallback = availableForArmada(machine, memAvailable, load, { cpus: 0, memoryBytes: 0 });
       const listing = await cli.run(
         [
           "container",
@@ -88,13 +94,11 @@ export function createAvailabilitySampler(cli: DockerMachineCli) {
           throw Error("Resource stats unavailable");
         own = parseArmadaUsage(stats.stdout);
       }
-      const memory = /\bMemAvailable:\s+(\d+) kB/.exec(await readFile("/proc/meminfo", "utf8"));
-      if (!memory) throw Error("Memory observation unavailable");
-      current = availableForArmada(machine, Number(memory[1]) * 1024, loadavg()[0] ?? 0, own);
-    } catch {
-      current = { availableCpus: 0, availableMemoryBytes: 0 };
+      previous = smoothHeadroom(previous, availableForArmada(machine, memAvailable, load, own));
+      observedAt = performance.now();
+    } catch (error) {
+      failed?.(error);
     }
-    previous = smoothHeadroom(previous, current);
-    return { ...machine, ...previous };
+    return { ...machine, ...(performance.now() - observedAt < 60_000 ? previous : fallback) };
   };
 }

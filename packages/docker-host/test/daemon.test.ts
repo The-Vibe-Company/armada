@@ -2993,3 +2993,29 @@ test("runJobs admits a bootstrap the server hands out while the create result is
   expect(sleeps.length).toBeGreaterThan(0);
   expect(acknowledged).toEqual([create.requestId, bootstrap.requestId, stop.requestId]);
 });
+
+test("poll sends cached telemetry while all three refreshes are pending", async () => {
+  const { store } = fixture();
+  const resources = Promise.withResolvers<{ cpus: number; memoryBytes: number }>();
+  const disk = Promise.withResolvers<number>();
+  const stopped = Promise.withResolvers<number>();
+  const polls: unknown[] = [];
+  const api = httpApi(
+    (async (_url, init) => {
+      polls.push(JSON.parse(String(init?.body)));
+      return Response.json({ job: null });
+    }) as typeof fetch,
+    () => resources.promise,
+    () => disk.promise,
+    () => stopped.promise,
+  );
+  const state = await store.load();
+  await api.poll(state);
+  expect(polls[0]).toMatchObject({ diskFreeBytes: null, stoppedSandboxBytes: null });
+  resources.resolve({ cpus: 4, memoryBytes: 4 * 1024 ** 3 });
+  disk.resolve(42);
+  stopped.resolve(6);
+  await Promise.all([resources.promise, disk.promise, stopped.promise]);
+  await api.poll(state);
+  expect(polls[1]).toMatchObject({ resources: { cpus: 4 }, diskFreeBytes: 42, stoppedSandboxBytes: 6 });
+});

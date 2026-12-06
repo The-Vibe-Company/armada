@@ -1,26 +1,82 @@
-import { statfs } from "node:fs/promises";
-import { isAbsolute } from "node:path";
+import { stat, statfs } from "node:fs/promises";
+import { homedir } from "node:os";
+import { isAbsolute, join } from "node:path";
 import { requireDockerDiskSpace } from "../../core/src/docker-disk-policy.ts";
 import type { DockerMachineCli } from "../../core/src/docker-machine.ts";
 import type { Executor } from "./daemon.ts";
 
-export async function dockerDiskFreeBytes(cli: DockerMachineCli): Promise<number | null> {
+type DockerRoot = { directory: string | null; watchedPaths: string[]; revision: string };
+const dockerRoots = new WeakMap<DockerMachineCli, { context: string; root: Promise<DockerRoot> }>();
+
+async function pathRevision(paths: string[]) {
+  return (
+    await Promise.all(
+      paths.map(async (path) => {
+        try {
+          const info = await stat(path, { bigint: true });
+          return `${info.dev}:${info.ino}:${info.ctimeNs}`;
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === "ENOENT") return "";
+          throw error;
+        }
+      }),
+    )
+  ).join("|");
+}
+
+async function dockerRoot(cli: DockerMachineCli, host?: string, contextName?: string) {
+  let endpoint: unknown = host;
+  const watchedPaths: string[] = [];
+  if (!host || contextName) {
+    const context = await cli.run([
+      "context",
+      "inspect",
+      "--format",
+      "{{json .Endpoints.docker.Host}}\t{{json .Storage.MetadataPath}}",
+    ]);
+    if (context.exitCode !== 0) throw Error("Docker context unavailable");
+    const [rawEndpoint, rawMetadata] = context.stdout.trim().split("\t");
+    endpoint = JSON.parse(rawEndpoint ?? "");
+    const metadata: unknown = JSON.parse(rawMetadata ?? "");
+    if (typeof metadata === "string" && isAbsolute(metadata)) watchedPaths.push(join(metadata, "meta.json"));
+  }
+  const socket = typeof endpoint === "string" && endpoint.startsWith("unix://") ? endpoint.slice(7) : "";
+  if (!isAbsolute(socket)) return { directory: null, watchedPaths, revision: await pathRevision(watchedPaths) };
+  watchedPaths.push(socket);
+  const revision = await pathRevision(watchedPaths);
+  const info = await cli.run(["info", "--format", "{{json .DockerRootDir}}"]);
+  if (info.exitCode !== 0) throw Error("Docker root unavailable");
+  const directory: unknown = JSON.parse(info.stdout);
+  if (typeof directory !== "string" || !isAbsolute(directory)) throw Error("Invalid Docker root");
+  return { directory, watchedPaths, revision };
+}
+
+export async function dockerDiskFreeBytes(
+  cli: DockerMachineCli,
+  failed?: (error: unknown) => void,
+  env = process.env,
+): Promise<number | null> {
+  let entry: ReturnType<typeof dockerRoots.get>;
   try {
-    let endpoint = process.env.DOCKER_HOST;
-    if (!endpoint || process.env.DOCKER_CONTEXT) {
-      const context = await cli.run(["context", "inspect", "--format", "{{json .Endpoints.docker.Host}}"]);
-      if (context.exitCode !== 0) return null;
-      endpoint = JSON.parse(context.stdout);
+    const config = env.DOCKER_CONFIG || join(env.HOME || homedir(), ".docker");
+    const selection = !env.DOCKER_HOST && !env.DOCKER_CONTEXT ? [join(config, "config.json")] : [];
+    const selectionRevision = await pathRevision(selection);
+    const context = JSON.stringify([env.DOCKER_HOST, env.DOCKER_CONTEXT, config, selectionRevision]);
+    entry = dockerRoots.get(cli);
+    if (entry?.context !== context) {
+      entry = { context, root: dockerRoot(cli, env.DOCKER_HOST, env.DOCKER_CONTEXT) };
+      dockerRoots.set(cli, entry);
     }
-    if (typeof endpoint !== "string" || !endpoint.startsWith("unix://")) return null;
-    const info = await cli.run(["info", "--format", "{{json .DockerRootDir}}"]);
-    if (info.exitCode !== 0) return null;
-    const directory: unknown = JSON.parse(info.stdout);
-    if (typeof directory !== "string" || !isAbsolute(directory)) return null;
+    const { directory, watchedPaths, revision } = await entry.root;
+    if ((await pathRevision(watchedPaths)) !== revision || (await pathRevision(selection)) !== selectionRevision)
+      throw Error("Docker endpoint changed during disk sampling");
+    if (directory === null) return null;
     const disk = await statfs(directory, { bigint: true });
     const bytes = disk.bavail * disk.bsize;
     return bytes >= 0n && bytes <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(bytes) : null;
-  } catch {
+  } catch (error) {
+    if (dockerRoots.get(cli) === entry) dockerRoots.delete(cli);
+    failed?.(error);
     return null;
   }
 }
