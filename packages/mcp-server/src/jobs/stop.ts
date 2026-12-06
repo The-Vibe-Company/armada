@@ -255,6 +255,11 @@ export function createStopJob(
       if (expired) return finish();
       const { signal } = context;
       const retry = (delay = 2_000) => ({ status: "retry", after: new Date(now() + delay) }) satisfies JobResult;
+      const deadlineFailure = {
+        status: "fail",
+        reason: "stop_dispatch_deadline",
+        commit: (tx) => hosts.settleLateStop(tx, sandboxId, generation, intent),
+      } satisfies JobResult;
       const advanced = generation !== String(intent.generation);
       if (advanced || intent.exitPending) {
         const outcome = await hosts.stopOutcome(sandboxId, generation, intent);
@@ -265,7 +270,7 @@ export function createStopJob(
       }
       const mayDispatch = await context.canDispatch();
       if (advanced) return mayDispatch ? { ...retry(), unattempted: true } : retry(30_000);
-      if (!mayDispatch) return { status: "fail", reason: "stop_dispatch_deadline" };
+      if (!mayDispatch) return deadlineFailure;
       if (!job.outcome && !intent.exitPending) {
         if (await hosts.pendingLaunchPrompt(sandboxId, intent)) return { ...retry(), unattempted: true };
         await stageStopOutputs(
@@ -278,7 +283,7 @@ export function createStopJob(
         );
       }
       signal.throwIfAborted();
-      if (!(await context.canDispatch())) return { status: "fail", reason: "stop_dispatch_deadline" };
+      if (!(await context.canDispatch())) return deadlineFailure;
       let target: Awaited<ReturnType<typeof hosts.lockStop>>;
       let retainedWithoutDispatch = false;
       const lockPrerequisites = async (tx: Sql) => {

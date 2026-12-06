@@ -277,6 +277,7 @@ function input(job: Job): string {
  * Only trusted bootstrap tickets and authorized snapshot definitions enter this mailbox; Docker argv is generated on the host, and model credentials never enter build jobs.
  */
 export function createDockerHostStore(sql: Sql, key: string) {
+  const stopJobs = createJobsStore(sql, key);
   async function transaction<T>(work: (tx: Sql) => Promise<T>): Promise<T> {
     try {
       if (!sql.transaction) throw new Error("Docker host store requires transactions");
@@ -1023,29 +1024,34 @@ export function createDockerHostStore(sql: Sql, key: string) {
     if (!receipt.result_machine_id) return "retention_unknown";
     return receipt.result_machine_id === machineId ? "stopped" : "refused";
   }
-  async function settleAbandonedStop(tx: Sql, row: Sandbox) {
-    const {
-      rows: [stop],
-    } = await tx.query<{ generation: string; state: string; payload_enc: string | null }>(
-      `select j.generation::text as generation,j.state,encode(j.payload_enc,'hex') as payload_enc from public.jobs j
-       where j.sandbox_id=$1 and j.kind='stop' and j.generation=$2 order by j.created_at desc,j.id desc limit 1`,
-      [row.id, row.lifecycle_generation],
-    );
-    if (stop?.state !== "failed" || !stop.payload_enc) return;
-    const intent = JSON.parse(await decryptSecret(Uint8Array.from(Buffer.from(stop.payload_enc, "hex")), key)) as
-      | DockerStopIntent
-      | { expired: true };
-    if ("expired" in intent) return;
-    const outcome = await stopOutcome(tx, row.id, stop.generation, intent);
+  async function settleLateStop(tx: Sql, sandboxId: string, generation: string, intent: DockerStopIntent) {
+    const outcome = await stopOutcome(tx, sandboxId, generation, intent);
     if (outcome !== "stopped" && outcome !== "retention_lost") return;
     const settled = await recordDockerCleanupReceipt(
       tx,
-      row.id,
-      Number(stop.generation),
+      sandboxId,
+      Number(generation),
       outcome === "stopped" ? "stop" : "stop_retention_lost",
     );
-    if (settled.kind !== "applied") throw new Error("Docker stop settlement changed generation.");
-    await enqueueStopOutput(tx, createJobsStore(sql, key), row.id, row.org_id, settled.generation);
+    if (settled.kind === "applied")
+      await enqueueStopOutput(tx, stopJobs, sandboxId, intent.actor.orgId, settled.generation, true);
+  }
+  async function settleAbandonedStop(tx: Sql, row: Sandbox) {
+    const {
+      rows: [stop],
+    } = await tx.query<{ generation: string; payload_enc: string }>(
+      `select j.generation::text as generation,encode(j.payload_enc,'hex') as payload_enc from public.jobs j
+       where j.sandbox_id=$1 and j.kind='stop' and j.generation=$2 and j.state='failed' and j.payload_enc is not null
+         and not exists(select 1 from public.jobs l where l.sandbox_id=j.sandbox_id and l.kind='stop'
+           and l.generation=j.generation and l.state in ('queued','leased'))
+       order by j.created_at desc,j.id desc limit 1`,
+      [row.id, row.lifecycle_generation],
+    );
+    if (!stop) return;
+    const intent = JSON.parse(await decryptSecret(Uint8Array.from(Buffer.from(stop.payload_enc, "hex")), key)) as
+      | DockerStopIntent
+      | { expired: true };
+    if (!("expired" in intent)) await settleLateStop(tx, row.id, stop.generation, intent);
   }
   async function physicalRemovalReceipt(tx: Sql, row: Sandbox, machineId: string, machineOnly = false) {
     const { rows } = await tx.query<StoredJob>(
@@ -2027,6 +2033,7 @@ export function createDockerHostStore(sql: Sql, key: string) {
     stopOutcome(sandboxId: string, generation: string, intent: DockerStopIntent) {
       return transaction((tx) => stopOutcome(tx, sandboxId, generation, intent));
     },
+    settleLateStop,
     machineCleanup(actor: Actor, scope?: MachineHost & { retryAfter?: string }) {
       const unknown = { kind: "unknown" } as const;
       return {
