@@ -1,3 +1,4 @@
+import { DOCKER_DEFAULT_IMAGE } from "./docker-api.ts";
 import type { DockerHostJob } from "./docker-host-job.ts";
 import {
   DOCKER_LOCAL_IMAGE_LABELS,
@@ -38,6 +39,12 @@ export interface DockerMachineRequest {
   snapshot?: DockerSnapshotBinding;
 }
 
+export interface DockerMachineState {
+  oomKilled: boolean | null;
+  exitCode: number | null;
+  error: "container_error" | null;
+}
+
 export class DockerMachineError extends Error {
   constructor(
     readonly code:
@@ -58,8 +65,6 @@ const dockerContainerId = /^[a-f0-9]{64}$/;
 const prefix = "dev.armada.machine.";
 const restoredFrom = `${prefix}restored-from`;
 const workspaceCopySeconds = 240;
-const workspaceCopyImage =
-  "docker.io/library/debian@sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d96a961d3376b179bc";
 type Row = Record<string, unknown>;
 type DockerRetainedPredecessor = { request: DockerMachineRequest; machineId: string };
 
@@ -73,6 +78,14 @@ function fail(code: DockerMachineError["code"]): never {
 function object(value: unknown): Row {
   if (!value || typeof value !== "object" || Array.isArray(value)) fail("ownership_mismatch");
   return value as Row;
+}
+
+function helperImage(container: Row) {
+  const id = container.Image;
+  if (isDockerImageReference(id) && isLocalImage(id)) return id;
+  const image = object(container.Config).Image;
+  if (!isDockerImageReference(image)) fail("ownership_mismatch");
+  return image;
 }
 
 /**
@@ -316,12 +329,14 @@ export function createDockerMachineExecutor(options: {
     // An immutable local ID alone is not authorization to consume another host's cache.
     // Approval is checked before any new allocation, never required for retained cleanup/resume.
     if (!state.container) await approveLocalImage(request.image, request.snapshot);
+    let copySource: { id: string; image: string } | undefined;
     if (predecessor && !state.container) {
       const source = await owned(predecessor.request);
       if (!source.container) fail("not_found");
       const status = object(source.container.State);
       if (source.container.Id !== predecessor.machineId || status.Status !== "exited" || status.Running !== false)
         fail("ownership_mismatch");
+      copySource = { id: predecessor.machineId, image: helperImage(source.container) };
       await options.beforeRestoreAllocation?.();
     }
     if (!state.volume) {
@@ -359,15 +374,16 @@ export function createDockerMachineExecutor(options: {
         }
         if (!pulled) fail("image_unavailable");
       }
-      if (predecessor) {
+      if (copySource) {
         if (state.expiresAt <= now()) fail("expired");
-        await copyWorkspace(predecessor.machineId, state.volumeName);
+        await copyWorkspace(copySource.id, state.volumeName, copySource.image);
         if (state.expiresAt <= now()) fail("expired");
       }
       const createArgs = (mountShared: boolean) => [
         "container",
         "create",
-        ...dockerResourceArgs(dockerHostResources(), options.limits?.()),
+        "--init",
+        ...dockerResourceArgs(dockerHostResources(), options.limits?.(), "create"),
         "--name",
         state.containerName,
         "--user",
@@ -421,18 +437,34 @@ export function createDockerMachineExecutor(options: {
     return { machineId, containerName: state.containerName, volumeName: state.volumeName, expiresAt: state.expiresAt };
   }
 
-  async function removeInactiveCopyHelper(name: string, sourceId: string) {
+  async function removeInactiveCopyHelper(volumeName: string, sourceId: string) {
+    const name = `${volumeName}-restore`;
     const helper = await inspect("container", name);
     if (helper) {
       const id = helper.Id;
       const config = object(helper.Config);
       const status = object(helper.State);
+      const volumesFrom = object(helper.HostConfig).VolumesFrom;
+      const mounts = helper.Mounts;
       if (
         helper.Name !== `/${name}` ||
         typeof id !== "string" ||
         !dockerContainerId.test(id) ||
-        config.Image !== workspaceCopyImage ||
-        object(config.Labels)[restoredFrom] !== sourceId
+        !isDockerImageReference(config.Image) ||
+        object(config.Labels)[restoredFrom] !== sourceId ||
+        !Array.isArray(volumesFrom) ||
+        volumesFrom.length !== 1 ||
+        volumesFrom[0] !== `${sourceId}:ro` ||
+        !Array.isArray(mounts) ||
+        !mounts.some((entry) => {
+          const mount = object(entry);
+          return (
+            mount.Type === "volume" &&
+            mount.Name === volumeName &&
+            mount.Destination === "/restore" &&
+            mount.RW === true
+          );
+        })
       )
         fail("ownership_mismatch");
       if (
@@ -444,14 +476,16 @@ export function createDockerMachineExecutor(options: {
     }
   }
 
-  async function copyWorkspace(sourceId: string, volumeName: string) {
+  async function copyWorkspace(sourceId: string, volumeName: string, image: string) {
     const name = `${volumeName}-restore`;
-    await removeInactiveCopyHelper(name, sourceId);
+    await removeInactiveCopyHelper(volumeName, sourceId);
     const result = await options.cli
       .run(
         [
           "run",
           "--rm",
+          "--pull=never",
+          "--no-healthcheck",
           "--name",
           name,
           "--label",
@@ -485,7 +519,7 @@ export function createDockerMachineExecutor(options: {
           `type=volume,src=${volumeName},dst=/restore,volume-nocopy`,
           "--entrypoint",
           "/usr/bin/timeout",
-          workspaceCopyImage,
+          image,
           "--kill-after=2s",
           `${workspaceCopySeconds}s`,
           "/usr/bin/cp",
@@ -613,7 +647,7 @@ export function createDockerMachineExecutor(options: {
         const [generation, sourceId, ...extra] = origin.split("/");
         if (!generation || !uuid.test(generation) || !sourceId || !dockerContainerId.test(sourceId) || extra.length)
           fail("ownership_mismatch");
-        await removeInactiveCopyHelper(`${state.volumeName}-restore`, sourceId);
+        await removeInactiveCopyHelper(state.volumeName, sourceId);
       }
       await checked(["volume", "rm", state.volumeName]);
     }
@@ -679,6 +713,8 @@ export function createDockerMachineExecutor(options: {
       const archive = await options.readArchive([
         "run",
         "--rm",
+        "--pull=never",
+        "--no-healthcheck",
         "--network",
         "none",
         "--read-only",
@@ -698,7 +734,7 @@ export function createDockerMachineExecutor(options: {
         `${containerId}:ro`,
         "--entrypoint",
         "/usr/bin/timeout",
-        officialSandboxImage(),
+        request.image === DOCKER_DEFAULT_IMAGE ? officialSandboxImage() : helperImage(state.container),
         "--kill-after=2s",
         "12s",
         "/usr/bin/python3",
@@ -720,6 +756,16 @@ export function createDockerMachineExecutor(options: {
     async isRunning(request: DockerMachineRequest): Promise<boolean> {
       const state = await owned(request);
       return !!state.container && object(state.container.State).Running === true;
+    },
+    async inspectState(request: DockerMachineRequest) {
+      const state = await owned(request);
+      if (!state.container) return null;
+      const { OOMKilled, ExitCode, Error: stateError } = object(state.container.State);
+      return {
+        oomKilled: typeof OOMKilled === "boolean" ? OOMKilled : null,
+        exitCode: typeof ExitCode === "number" && Number.isSafeInteger(ExitCode) && ExitCode >= 0 ? ExitCode : null,
+        error: typeof stateError === "string" && stateError.length > 0 ? "container_error" : null,
+      } satisfies DockerMachineState;
     },
     async isAbsent(request: DockerMachineRequest): Promise<boolean> {
       const state = await owned(request);

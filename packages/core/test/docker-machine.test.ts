@@ -3,6 +3,7 @@ import { spawnSync } from "node:child_process";
 import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DOCKER_DEFAULT_IMAGE } from "../src/docker-api.ts";
 import { DOCKER_DISK_FLOOR_BYTES, DockerDiskFloorError, requireDockerDiskSpace } from "../src/docker-disk-policy.ts";
 import { DOCKER_LOCAL_IMAGE_LABELS } from "../src/docker-image.ts";
 import {
@@ -10,6 +11,8 @@ import {
   DOCKER_IMAGE_PULL_TIMEOUT_MS,
   type DockerMachineRequest,
 } from "../src/docker-machine.ts";
+import { dockerResourceArgs } from "../src/docker-resources.ts";
+import { officialSandboxImage } from "../src/official-sandbox-image.ts";
 
 const request: DockerMachineRequest = {
   sandboxId: "33333333-3333-3333-3333-333333333333",
@@ -17,6 +20,7 @@ const request: DockerMachineRequest = {
   image: `debian@sha256:${"a".repeat(64)}`,
   ttlSeconds: 60,
 };
+const localImageId = `sha256:${"f".repeat(64)}`;
 
 // Minimal independent Docker state machine: inspect returns stored Docker-shaped records,
 // not receipts or ownership decisions supplied by the executor.
@@ -71,8 +75,12 @@ function fixture(
               Image: argv[argv.indexOf("--entrypoint") + 2],
               Labels: { [label.slice(0, equals)]: label.slice(equals + 1) },
             },
+            HostConfig: { VolumesFrom: [`${sourceId}:ro`] },
             State: { Status: "created", Running: false },
-            Mounts: [{ Name: source.Mounts[0].Name }, { Name: destination }],
+            Mounts: [
+              { ...source.Mounts[0], RW: false },
+              { Type: "volume", Name: destination, Destination: "/restore", RW: true },
+            ],
           });
           return { exitCode: 1, stdout: "" };
         }
@@ -127,6 +135,7 @@ function fixture(
         );
         store.set(name, {
           Id: String(nextContainerId++).padStart(64, "0"),
+          Image: localImageId,
           Name: `/${name}`,
           Config: { Image: argv[argv.indexOf("--entrypoint") + 2], User: value("--user"), Labels: labels },
           HostConfig: { Privileged: false },
@@ -186,6 +195,76 @@ function fixture(
 }
 
 describe("Docker machine executor", () => {
+  test.each([
+    [6, 3, 1.5],
+    [128, 64, 32],
+    [1024, 256, 256],
+    [4096, 512, 512],
+  ])("clamps sandbox shm and tmpfs to the memory budget (%i MiB)", (memory, shm, tmp) => {
+    const mib = 1024 ** 2;
+    const resources = { cpus: 1, memoryBytes: 4 * 1024 * mib };
+    const overrides = { memoryBytes: memory * mib };
+    const updateArgs = dockerResourceArgs(resources, overrides);
+    expect(dockerResourceArgs(resources, overrides, "create")).toEqual([
+      ...updateArgs,
+      "--shm-size",
+      String(shm * mib),
+      "--tmpfs",
+      `/tmp:rw,nosuid,nodev,size=${tmp * mib},mode=1777`,
+    ]);
+  });
+
+  test("inspects typed state only for the owned container and discards Docker error text", async () => {
+    const f = fixture();
+    expect(await f.executor.inspectState(request)).toBeNull();
+    const { containerName } = await f.executor.create(request);
+    const container = f.containers.get(containerName);
+    container.State = { Running: false, Status: "exited", OOMKilled: true, ExitCode: 137, Error: "private input" };
+    expect(await f.executor.inspectState(request)).toEqual({
+      oomKilled: true,
+      exitCode: 137,
+      error: "container_error",
+    });
+    container.State = { Running: false, Status: "exited", OOMKilled: false, ExitCode: 0, Error: "" };
+    expect(await f.executor.inspectState(request)).toEqual({ oomKilled: false, exitCode: 0, error: null });
+    container.State = { Running: false, OOMKilled: "true", ExitCode: -1 };
+    expect(await f.executor.inspectState(request)).toEqual({ oomKilled: null, exitCode: null, error: null });
+    container.Config.Image = "foreign";
+    await expect(f.executor.inspectState(request)).rejects.toThrow("ownership_mismatch");
+  });
+
+  test.each([
+    ["local image ID", request.image, localImageId, localImageId],
+    ["verified original reference", request.image, undefined, request.image],
+    ["cached official collector for the legacy image", DOCKER_DEFAULT_IMAGE, localImageId, officialSandboxImage()],
+  ] as const)("expiry collection uses %s without pulling", async (_mode, image, id, expectedImage) => {
+    const f = fixture();
+    const target = { ...request, image };
+    f.images.set(target.image, { Id: localImageId });
+    const { containerName, expiresAt, machineId } = await f.executor.create(target);
+    f.containers.get(containerName).Image = id;
+    await f.executor.stop(target);
+    f.setTime(expiresAt);
+    const bytes = new Uint8Array([1, 2, 3]);
+    const calls: (readonly string[])[] = [];
+    const executor = createDockerMachineExecutor({
+      installationId: "11111111-1111-1111-1111-111111111111",
+      hostId: "22222222-2222-2222-2222-222222222222",
+      cli: f.cli,
+      now: () => expiresAt,
+      readArchive: async (argv) => {
+        calls.push(argv);
+        return bytes;
+      },
+    });
+    expect(await executor.readExpiredOutputs(target)).toBe(bytes);
+    expect(calls).toHaveLength(1);
+    const argv = calls[0]!;
+    expect(argv).toContain("--pull=never");
+    expect(argv).toContain(`${machineId}:ro`);
+    expect(argv[argv.indexOf("--entrypoint") + 2]).toBe(expectedImage);
+  });
+
   test("stop proves absence of the exact container ID, including renamed containers in its inventory", async () => {
     const f = fixture();
     const { machineId } = await f.executor.create(request);
@@ -237,6 +316,10 @@ describe("Docker machine executor", () => {
     let limits = { cpus: 1, memoryBytes: 1024 ** 3, pids: 4096 };
     const fresh = fixture(() => limits);
     const created = await fresh.executor.create(request);
+    const argv = fresh.calls.find(({ argv }) => argv[0] === "container" && argv[1] === "create")?.argv ?? [];
+    expect(argv).toContain("--init");
+    expect(argv[argv.indexOf("--shm-size") + 1]).toBe(String(256 * 1024 ** 2));
+    expect(argv[argv.indexOf("--tmpfs") + 1]).toBe(`/tmp:rw,nosuid,nodev,size=${256 * 1024 ** 2},mode=1777`);
     expect(fresh.calls.filter(({ argv }) => argv[0] === "container" && argv[1] === "update")).toHaveLength(0);
     expect(fresh.calls.filter(({ argv }) => argv[0] === "volume" && argv[1] === "inspect")).toHaveLength(1);
     expect(fresh.calls.filter(({ argv }) => argv[0] === "container" && argv[1] === "inspect")).toHaveLength(1);
@@ -281,7 +364,12 @@ describe("Docker machine executor", () => {
     const sourceContainer = f.containers.get(source.containerName);
     expect(source.machineId).toBe(sourceContainer.Id);
     const predecessor = { request, machineId: source.machineId };
-    const target = { ...request, generation: "55555555-5555-5555-5555-555555555555" };
+    const target = {
+      ...request,
+      image: `debian@sha256:${"b".repeat(64)}`,
+      generation: "55555555-5555-5555-5555-555555555555",
+    };
+    f.images.set(target.image, { Id: target.image });
     f.workspaces.set(source.volumeName, "retained workspace");
     await f.executor.stop(request);
 
@@ -290,6 +378,9 @@ describe("Docker machine executor", () => {
     free = DOCKER_DISK_FLOOR_BYTES;
     f.fail("copy");
     await expect(f.executor.restore(target, predecessor)).rejects.toThrow("docker_failed");
+    const copy = f.calls.find(({ argv }) => argv[0] === "run")?.argv ?? [];
+    expect(copy).toContain("--pull=never");
+    expect(copy[copy.indexOf("--entrypoint") + 2]).toBe(localImageId);
     expect(f.containers.size).toBe(1);
     await expect(f.executor.create(target)).rejects.toThrow("ownership_mismatch");
 
@@ -352,11 +443,15 @@ describe("Docker machine executor", () => {
     const helper = [...f.containers.values()].find((container) => container.Id !== predecessor.machineId);
     expect(helper).toBeDefined();
     helper.State = { Status: "dead", Running: false };
+    helper.HostConfig.VolumesFrom = [`${"a".repeat(64)}:ro`];
+    await expect(f.executor.delete(target)).rejects.toThrow("ownership_mismatch");
+    helper.HostConfig.VolumesFrom = [`${source.machineId}:ro`];
     f.setTime(2000);
     await expect(f.executor.restore(target, predecessor)).rejects.toThrow("expired");
+    await f.executor.delete(request, { scope: "physical-only", machineId: source.machineId });
     await f.executor.delete(target);
     expect(await f.executor.isAbsent(target)).toBe(true);
-    expect(f.containers.size).toBe(1);
+    expect(f.containers.size).toBe(0);
     expect(f.volumes.size).toBe(1);
     expect(await f.executor.isStopped(request)).toBe(true);
   });
