@@ -122,6 +122,21 @@ test.each(["", canary])("binding refusal preserves only an exact fixed reason (s
   }
 });
 
+test.each(["", canary])("tainted exec refusal preserves only the exact fixed reason (suffix=%s)", async (suffix) => {
+  const message = "Application-secret exposed sandboxes cannot execute commands or restore retained disks.";
+  const result = await capture(["exec", id, "--json", "--", "pwd"], 409, "conflict", message + suffix);
+  const failure = JSON.parse(result.err).error;
+  expect(result.exit).toBe(1);
+  expect(failure.code).toBe("conflict");
+  if (!suffix) {
+    expect(failure.message).toContain(message);
+    expect(failure.message).toContain("armada prompt");
+  } else {
+    expect(failure.message).not.toContain(message);
+    expect(failure.message).toContain("armada ls --json");
+  }
+});
+
 test.each([
   { args: ["new", "web", "--provider", "boat", "--agent", "codex", "hello"] },
   { args: ["prompt", id, "hello"] },
