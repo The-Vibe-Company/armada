@@ -34,7 +34,7 @@ import {
 } from "@armada/core/server";
 import { dockerLaunchBody } from "../../../apps/dashboard/src/lib/docker-launch.ts";
 import { insertSandboxFixture } from "../../core/test/sandbox.fixture.ts";
-import type { State } from "../../docker-host/src/daemon.ts";
+import { type State, tick } from "../../docker-host/src/daemon.ts";
 import { httpApi } from "../../docker-host/src/host.ts";
 import { Armada, ArmadaError, type SendInput } from "../../sdk/src/index.ts";
 import { createTurnDispatchJob } from "../src/account-turn-dispatch.ts";
@@ -1636,7 +1636,7 @@ test("revocation between worker read and mailbox admission refuses the old launc
   expect((await counts(f))?.jobs).toBe(0);
 });
 
-test.each(["completed", "failed", "enrolled despite failure"] as const)(
+test.each(["completed", "failed", "legacy daemon enrolled despite failure"] as const)(
   "fused create reconciles %s bootstrap in one mailbox delivery",
   async (scenario) => {
     const f = await fixture();
@@ -1644,21 +1644,83 @@ test.each(["completed", "failed", "enrolled despite failure"] as const)(
     await launch.launch(f.caller, f.body);
     f.setDrive(false);
     await launch.runClaim();
-    const route = createDockerHostRoutes(hosts, async () => ({ ok: false }));
+    const logs: string[] = [];
+    const route = createDockerHostRoutes(hosts, async () => ({ ok: false }), { log: (line) => logs.push(line) });
     const api = httpApi((async (url, init) => (await route(new Request(String(url), init)))!) as typeof fetch);
     const { hostId, installationId, hostToken } = f;
     const state: State = { hostId, installationId, hostToken, server: "https://armada.example", receipts: [] };
+    const machineId = "a".repeat(64);
+    const failed = scenario !== "completed";
+    let clock = 0;
+    const store = {
+      async load() {
+        return structuredClone(state);
+      },
+      async save(next: State) {
+        Object.assign(state, structuredClone(next));
+      },
+    };
     const { job, allocationBootstrap } = await api.poll(state);
     if (job?.operation !== "create" || !allocationBootstrap) throw Error("Missing fused create");
     if (scenario !== "failed") await authority.enrol(allocationBootstrap.bootstrap.enrolmentToken);
-    const receipt = {
-      ...job,
-      outcome: "completed" as const,
-      machineId: "a".repeat(64),
-      bootstrapOutcome: scenario === "completed" ? ("completed" as const) : ("failed" as const),
-    };
-    await api.result(state, receipt);
-    await api.result(state, receipt);
+    await expect(
+      api.result(state, {
+        ...allocationBootstrap,
+        outcome: "failed",
+        operation: "bootstrap",
+        telemetry: { startMs: 1 },
+        inputHash: "",
+      }),
+    ).rejects.toThrow("Host request denied");
+
+    if (scenario === "legacy daemon enrolled despite failure") {
+      await api.result(state, { ...job, outcome: "completed", machineId, bootstrapOutcome: "failed" });
+      expect(logs).toEqual([]);
+    } else {
+      await tick(
+        store,
+        api,
+        {
+          async create({ timings }) {
+            Object.assign(timings!, { imagePullMs: 0, createMs: 23, startMs: 11 });
+            return { machineId };
+          },
+          async startRuntime() {
+            clock += 42;
+            if (failed) throw Error("private bootstrap error");
+          },
+          async inspectState() {
+            return { oomKilled: true, exitCode: 137, error: "container_error" };
+          },
+          async stop() {},
+          async delete() {},
+          async stopIfExpired() {},
+        },
+        false,
+        Date.now,
+        { monotonicNow: () => clock },
+      );
+      const receipt = state.receipts[0]!;
+      await expect(api.result({ ...state, hostToken: randomBytes(32).toString("hex") }, receipt)).rejects.toThrow();
+      await api.result(state, receipt);
+      expect(logs.map((line) => JSON.parse(line))).toEqual([
+        {
+          event: "docker_host_startup_result",
+          hostId,
+          sandboxId: f.body.requestId,
+          requestId: job.requestId,
+          operation: "create",
+          outcome: "completed",
+          bootstrapOutcome: failed ? "failed" : "completed",
+          imagePullMs: 0,
+          createMs: 23,
+          startMs: 11,
+          bootstrapMs: 42,
+          ...(failed ? { reason: "oom_killed", containerState: { oomKilled: true, exitCode: 137 } } : {}),
+        },
+      ]);
+      expect(JSON.stringify(state.receipts)).not.toContain(allocationBootstrap.bootstrap.enrolmentToken);
+    }
     expect((await api.poll(state)).job).toBeNull();
     const facts = await sql.query(
       `select s.status,j.outcome,j.result_machine_id from sandboxes s join docker_host_jobs j
@@ -1667,7 +1729,7 @@ test.each(["completed", "failed", "enrolled despite failure"] as const)(
     );
     const status = scenario === "failed" ? "failed" : "ready";
     expect(facts.rows).toEqual([
-      { status, outcome: "completed", result_machine_id: receipt.machineId },
+      { status, outcome: "completed", result_machine_id: machineId },
       { status, outcome: scenario === "failed" ? "failed" : "completed", result_machine_id: null },
     ]);
   },

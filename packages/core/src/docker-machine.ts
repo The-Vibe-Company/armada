@@ -1,6 +1,7 @@
 import { DOCKER_DEFAULT_IMAGE } from "./docker-api.ts";
 import { type DockerEngineClient, DockerEngineError, dockerContainerPath } from "./docker-engine-client.ts";
 import type { DockerHostJob } from "./docker-host-job.ts";
+import { type DockerHostTimings, MAX_DOCKER_EXIT_CODE, MAX_DOCKER_HOST_PHASE_MS } from "./docker-host-wire.ts";
 import {
   DOCKER_LOCAL_IMAGE_LABELS,
   type DockerSnapshotBinding,
@@ -49,6 +50,12 @@ export interface DockerMachineState {
   oomKilled: boolean | null;
   exitCode: number | null;
   error: "container_error" | null;
+}
+
+export type DockerMachineExecutionRequest = DockerMachineRequest & { timings?: Omit<DockerHostTimings, "bootstrapMs"> };
+
+export function dockerPhaseMs(start: number, end: number) {
+  return Math.min(MAX_DOCKER_HOST_PHASE_MS, Math.max(0, Math.round(end - start)));
 }
 
 export class DockerMachineError extends Error {
@@ -108,6 +115,7 @@ export function createDockerMachineExecutor(options: {
   engine?: DockerEngineClient;
   proxyEnv?: () => Promise<string[]>;
   now: () => number;
+  monotonicNow?: () => number;
   readArchive?: (argv: readonly string[]) => Promise<Uint8Array<ArrayBuffer> | null>;
   limits?: () => DockerSandboxLimits;
   beforeRestoreAllocation?: () => Promise<void>;
@@ -342,7 +350,23 @@ export function createDockerMachineExecutor(options: {
     }
   }
 
-  async function allocate(request: DockerMachineRequest, predecessor?: DockerRetainedPredecessor) {
+  const monotonicNow = options.monotonicNow ?? (() => performance.now());
+  async function measure<T>(
+    timings: DockerMachineExecutionRequest["timings"],
+    phase: keyof NonNullable<DockerMachineExecutionRequest["timings"]>,
+    work: () => Promise<T>,
+  ) {
+    if (!timings) return work();
+    const start = monotonicNow();
+    try {
+      return await work();
+    } finally {
+      timings[phase] = Math.min(MAX_DOCKER_HOST_PHASE_MS, (timings[phase] ?? 0) + dockerPhaseMs(start, monotonicNow()));
+    }
+  }
+
+  async function allocate(request: DockerMachineExecutionRequest, predecessor?: DockerRetainedPredecessor) {
+    const { timings } = request;
     const restoreIdentity = predecessor && `${predecessor.request.generation}/${predecessor.machineId}`;
     async function target(known?: Parameters<typeof owned>[1]) {
       const state = await owned(request, known);
@@ -411,7 +435,12 @@ export function createDockerMachineExecutor(options: {
         let pulled = false;
         try {
           const pull = ["image", "pull", "--quiet", request.image];
-          pulled = (await options.cli.run(pull, undefined, { timeoutMs: DOCKER_IMAGE_PULL_TIMEOUT_MS })).exitCode === 0;
+          pulled =
+            (
+              await measure(timings, "imagePullMs", () =>
+                options.cli.run(pull, undefined, { timeoutMs: DOCKER_IMAGE_PULL_TIMEOUT_MS }),
+              )
+            ).exitCode === 0;
         } catch {
           // A pull that could not run or outlived its bound is a fetch failure too.
         }
@@ -448,9 +477,9 @@ export function createDockerMachineExecutor(options: {
         "exec sleep infinity",
       ];
       const create = async (mountShared: boolean) => {
-        if (!engine) return (await run(createArgs(mountShared))).exitCode === 0;
+        if (!engine) return (await measure(timings, "createMs", () => run(createArgs(mountShared)))).exitCode === 0;
         try {
-          await engine.post(`/containers/create?name=${encodeURIComponent(state.containerName)}`, {
+          const body = {
             Image: request.image,
             Env: await options.proxyEnv?.(),
             Labels: object(state.volume?.Labels),
@@ -474,7 +503,10 @@ export function createDockerMachineExecutor(options: {
                   : []),
               ],
             },
-          });
+          };
+          await measure(timings, "createMs", () =>
+            engine.post(`/containers/create?name=${encodeURIComponent(state.containerName)}`, body),
+          );
           return true;
         } catch (error) {
           if (!(error instanceof DockerEngineError)) fail("docker_failed");
@@ -502,7 +534,7 @@ export function createDockerMachineExecutor(options: {
       if (!createdContainer) await changeContainer("update", machineId);
       await ensureShared();
       if (state.expiresAt <= now()) fail("expired");
-      await changeContainer("start", machineId);
+      await measure(timings, "startMs", () => changeContainer("start", machineId));
     }
     return { machineId, containerName: state.containerName, volumeName: state.volumeName, expiresAt: state.expiresAt };
   }
@@ -607,7 +639,7 @@ export function createDockerMachineExecutor(options: {
     if (result.exitCode !== 0) fail("docker_failed");
   }
 
-  async function resume(request: DockerMachineRequest): Promise<void> {
+  async function resume(request: DockerMachineExecutionRequest): Promise<void> {
     const state = await owned(request);
     if (!state.container || !state.volume) fail("not_found");
     if (state.expiresAt === undefined || state.expiresAt <= now()) fail("expired");
@@ -618,7 +650,7 @@ export function createDockerMachineExecutor(options: {
       await changeContainer("update", mutationTarget(state));
       // A retained container with the cache bind cannot start if its source vanished.
       await ensureShared();
-      await changeContainer("start", mutationTarget(state));
+      await measure(request.timings, "startMs", () => changeContainer("start", mutationTarget(state)));
     }
   }
 
@@ -769,10 +801,10 @@ export function createDockerMachineExecutor(options: {
 
   return {
     resume,
-    create(request: DockerMachineRequest) {
+    create(request: DockerMachineExecutionRequest) {
       return allocate(request);
     },
-    async restore(request: DockerMachineRequest, predecessor: DockerRetainedPredecessor) {
+    async restore(request: DockerMachineExecutionRequest, predecessor: DockerRetainedPredecessor) {
       if (
         !dockerContainerId.test(predecessor.machineId) ||
         request.sandboxId !== predecessor.request.sandboxId ||
@@ -863,13 +895,33 @@ export function createDockerMachineExecutor(options: {
       const state = await owned(request);
       return !!state.container && object(state.container.State).Running === true;
     },
+    async isDockerAvailable() {
+      try {
+        if (engine) {
+          await engine.json("/version", { signal: AbortSignal.timeout(2000) });
+          return true;
+        }
+        return (
+          (await options.cli.run(["version", "--format", "{{.Server.Version}}"], undefined, { timeoutMs: 2000 }))
+            .exitCode === 0
+        );
+      } catch {
+        return false;
+      }
+    },
     async inspectState(request: DockerMachineRequest) {
       const state = await owned(request);
       if (!state.container) return null;
       const { OOMKilled, ExitCode, Error: stateError } = object(state.container.State);
       return {
         oomKilled: typeof OOMKilled === "boolean" ? OOMKilled : null,
-        exitCode: typeof ExitCode === "number" && Number.isSafeInteger(ExitCode) && ExitCode >= 0 ? ExitCode : null,
+        exitCode:
+          typeof ExitCode === "number" &&
+          Number.isSafeInteger(ExitCode) &&
+          ExitCode >= 0 &&
+          ExitCode <= MAX_DOCKER_EXIT_CODE
+            ? ExitCode
+            : null,
         error: typeof stateError === "string" && stateError.length > 0 ? "container_error" : null,
       } satisfies DockerMachineState;
     },

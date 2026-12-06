@@ -52,6 +52,17 @@ export interface DockerHostPollResponse extends DockerHostVersionOffer {
         generation: string;
     }[];
 }
+export declare const DOCKER_HOST_PHASES: readonly ["imagePullMs", "createMs", "startMs", "bootstrapMs"];
+export declare const MAX_DOCKER_HOST_PHASE_MS: number;
+export declare const MAX_DOCKER_EXIT_CODE: number;
+export type DockerHostTimings = Partial<Record<(typeof DOCKER_HOST_PHASES)[number], number>>;
+export type DockerHostContainerState = {
+    oomKilled?: boolean;
+    exitCode?: number;
+};
+export type DockerHostResultTelemetry = DockerHostTimings & {
+    containerState?: DockerHostContainerState;
+};
 export type DockerHostResultRequest = {
     installationId: string;
     requestId: string;
@@ -63,7 +74,7 @@ export type DockerHostResultRequest = {
     cleanupReason?: "retention_elapsed" | "disk_pressure";
 } | {
     expired: true;
-} | {
+} | (DockerHostResultTelemetry & {
     outcome: "completed" | "failed";
     reason?: DockerJobFailureReason;
     machineId?: string;
@@ -72,7 +83,7 @@ export type DockerHostResultRequest = {
     baselineVersion?: number;
     baselineTool?: SnapshotBaselineTool;
     missingRefIndex?: number;
-});
+}));
 
 import { type DockerSnapshotBinding } from "./docker-image.ts";
 import type { DockerMachineRequest } from "./docker-machine.ts";
@@ -157,7 +168,13 @@ export interface DockerHostVersionOffer {
     targetVersion?: string;
     minimumVersion?: string;
 }
-export declare const DOCKER_JOB_FAILURE_REASONS: readonly ["image_unavailable", "snapshot_build_failed", "disk_full"];
+export declare const DOCKER_HOST_TELEMETRY_FAILURE_REASONS: readonly ["oom_killed", "bootstrap_failed", "docker_unavailable"];
+export declare const DOCKER_JOB_FAILURE_REASONS: readonly [
+    "image_unavailable",
+    "snapshot_build_failed",
+    "disk_full",
+    ...typeof DOCKER_HOST_TELEMETRY_FAILURE_REASONS
+];
 export type DockerJobFailureReason = (typeof DOCKER_JOB_FAILURE_REASONS)[number];
 
 declare const checks: {

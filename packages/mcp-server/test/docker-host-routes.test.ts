@@ -442,6 +442,19 @@ test("opt-in host HTTP routes separate user and host capabilities and never cach
     { ...unknownJob, reason: "unknown_failure" },
     { ...unknownJob, reason: 1 },
     { ...expiry, reason: "image_unavailable" },
+    { ...expiry, bootstrapMs: 1 },
+    { ...unknownJob, createMs: -1 },
+    { ...unknownJob, startMs: 3.5 },
+    { ...unknownJob, imagePullMs: 3_600_001 },
+    { ...unknownJob, bootstrapMs: "1" },
+    { ...unknownJob, containerState: null },
+    { ...unknownJob, containerState: {} },
+    { ...unknownJob, containerState: { oomKilled: 1 } },
+    { ...unknownJob, containerState: { exitCode: -1 } },
+    { ...unknownJob, containerState: { exitCode: 2_147_483_648 } },
+    { ...unknownJob, containerState: { oomKilled: false, error: "private" } },
+    { ...unknownJob, outcome: "completed", reason: "oom_killed" },
+    { ...unknownJob, outcome: "completed", containerState: { oomKilled: true } },
   ])
     expect((await post("/api/docker-host/results", host.hostToken, body)).status).toBe(400);
   const deniedText = await denied.text();

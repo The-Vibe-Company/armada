@@ -39,11 +39,19 @@ export interface DockerHostPollResponse extends DockerHostVersionOffer {
   resumeClaims?: { requestId: string; sandboxId: string; generation: string }[];
 }
 
+export const DOCKER_HOST_PHASES = ["imagePullMs", "createMs", "startMs", "bootstrapMs"] as const;
+export const MAX_DOCKER_HOST_PHASE_MS: number = 3_600_000;
+export const MAX_DOCKER_EXIT_CODE: number = 2_147_483_647;
+
+export type DockerHostTimings = Partial<Record<(typeof DOCKER_HOST_PHASES)[number], number>>;
+export type DockerHostContainerState = { oomKilled?: boolean; exitCode?: number };
+export type DockerHostResultTelemetry = DockerHostTimings & { containerState?: DockerHostContainerState };
+
 export type DockerHostResultRequest = { installationId: string; requestId: string; imageId?: string } & (
   | { claimed: boolean }
   | { cleaned: true; cleanupReason?: "retention_elapsed" | "disk_pressure" }
   | { expired: true }
-  | {
+  | (DockerHostResultTelemetry & {
       outcome: "completed" | "failed";
       reason?: DockerJobFailureReason;
       machineId?: string;
@@ -52,5 +60,5 @@ export type DockerHostResultRequest = { installationId: string; requestId: strin
       baselineVersion?: number;
       baselineTool?: SnapshotBaselineTool;
       missingRefIndex?: number;
-    }
+    })
 );

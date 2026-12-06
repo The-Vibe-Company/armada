@@ -13,7 +13,15 @@ test("Docker daemon wire declarations match the checked-in snapshot", () => {
     ["docker-image.ts", ["DockerSnapshotBinding"]],
     ["docker-resource-policy.ts", ["DockerHostResources", "DockerSandboxLimits"]],
     ["golden-config.ts", ["GoldenConfig", "GoldenRepo"]],
-    ["docker-api.ts", ["DockerHostVersionOffer", "DOCKER_JOB_FAILURE_REASONS", "DockerJobFailureReason"]],
+    [
+      "docker-api.ts",
+      [
+        "DockerHostVersionOffer",
+        "DOCKER_HOST_TELEMETRY_FAILURE_REASONS",
+        "DOCKER_JOB_FAILURE_REASONS",
+        "DockerJobFailureReason",
+      ],
+    ],
     ["snapshot-baseline.ts", ["checks", "SnapshotBaselineTool"]],
   ] as const;
   const actual =
