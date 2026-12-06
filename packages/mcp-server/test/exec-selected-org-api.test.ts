@@ -193,8 +193,13 @@ test("tainted Boat exec refuses retained compute before commands, even when SQL 
       options,
     );
     expect(commands).toBe(0);
-    expect(response?.status).toBe(503);
-    expect(await response?.json()).toMatchObject({ error: { code: "dependency_unavailable" } });
+    expect(response?.status).toBe(409);
+    expect(await response?.json()).toMatchObject({
+      error: {
+        code: "conflict",
+        message: "Application-secret exposed sandboxes cannot execute commands or restore retained disks.",
+      },
+    });
   }
   const row = (
     await db.query<{ status: string; stop_requested_at: unknown }>(

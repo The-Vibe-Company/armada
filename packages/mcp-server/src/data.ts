@@ -484,12 +484,13 @@ export function createSqlData(
             [...scope, id],
           )
         ).rows[0];
-        if (!row) throw new DataError("No such sandbox.");
+        if (!row) throw new DataError("No such sandbox.", "not_found");
         // Refuse all exec, not a racy provider-state sample: Boat commands can
         // restore retained disks without invoking the prompt resume hooks.
         if (row.application_secret_tainted)
           throw new DataError(
             "Application-secret exposed sandboxes cannot execute commands or restore retained disks.",
+            "conflict",
           );
         if (row.stop_requested_at !== null)
           throw new DataError(
