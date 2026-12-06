@@ -114,10 +114,18 @@ export async function fileStore(directory: string, platform = process.platform, 
       await file.close();
     }
   }
-  const store: Store & { lock(): Promise<() => Promise<void>>; exists(): Promise<boolean> } = {
+  let lockLost: Error | undefined;
+  const writable = () => {
+    if (lockLost) throw lockLost;
+  };
+  const store: Store & {
+    lock(onLost?: (error: Error) => void): Promise<() => Promise<void>>;
+    exists(): Promise<boolean>;
+  } = {
     load,
     exists,
     async save(state) {
+      writable();
       let serialized = JSON.stringify(state);
       if (state.cleanupLimit === undefined || Buffer.byteLength(serialized) >= COMPACTION_BYTES) {
         compactReceipts(state, Buffer.byteLength(serialized));
@@ -135,6 +143,7 @@ export async function fileStore(directory: string, platform = process.platform, 
         } finally {
           await file.close();
         }
+        writable();
         await rename(temporary, path);
       } catch (error) {
         await unlink(temporary).catch(() => {});
@@ -148,7 +157,8 @@ export async function fileStore(directory: string, platform = process.platform, 
       }
       validated = await identity().catch(() => null);
     },
-    async lock() {
+    async lock(onLost) {
+      writable();
       let lockName = "daemon.lock";
       if (platform === "linux") {
         try {
@@ -171,26 +181,41 @@ export async function fileStore(directory: string, platform = process.platform, 
           throw new Error("Unsafe daemon lock");
         }
         const child = spawnLock(holder[0], holder[1], { stdio: ["pipe", "pipe", "ignore", file.fd] });
-        const ended = new Promise<void>((resolve, reject) => {
-          child.once("error", reject);
-          child.once("close", () => resolve());
+        let phase: "acquiring" | "held" | "releasing" = "acquiring";
+        let ready = (_error?: Error) => {};
+        const acquired = new Promise<void>((resolve, reject) => {
+          ready = (error) => (error ? reject(error) : resolve());
+        });
+        let ended = () => {};
+        const exited = new Promise<void>((resolve) => {
+          ended = resolve;
+        });
+        const exit = (error?: Error) => {
+          ended();
+          if (phase === "acquiring") ready(error ?? new Error("Docker host already running"));
+          if (phase !== "held" || lockLost) return;
+          lockLost = new Error("Docker host lock helper exited; state writes refused");
+          onLost?.(lockLost);
+        };
+        child.on("error", exit);
+        child.once("close", () => exit());
+        child.stdout?.once("data", () => {
+          phase = "held";
+          ready();
         });
         try {
-          await new Promise<void>((resolve, reject) => {
-            child.stdout?.once("data", () => resolve());
-            child.once("error", reject);
-            child.once("close", () => reject(new Error("Docker host already running")));
-          });
+          await acquired;
         } catch (error) {
           child.stdin?.end();
-          await ended.catch(() => {});
-          throw error;
-        } finally {
+          await exited;
           await file.close();
+          throw error;
         }
         return async () => {
+          phase = "releasing";
           child.stdin?.end();
-          await ended;
+          await exited;
+          await file.close();
         };
       }
       const lock = await open(lockPath, "wx", 0o600);
