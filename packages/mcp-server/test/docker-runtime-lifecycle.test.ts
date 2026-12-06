@@ -20,6 +20,20 @@ import { queueMailboxStop } from "./docker-stop.fixture.ts";
 import { useMigratedDatabase } from "./migrated-database.ts";
 
 const database = useMigratedDatabase();
+
+test("migrated Docker job history has sandbox and host-scoped indexes", async () => {
+  const { rows } = await database().query<{ indexdef: string }>(`
+    select indexdef from pg_indexes
+    where schemaname = 'public' and tablename = 'docker_host_jobs'
+    and indexname in ('docker_host_jobs_bound_sandbox', 'docker_host_jobs_host_bound_sandbox_position')
+    order by indexname
+  `);
+  expect(rows.map(({ indexdef }) => indexdef.split(" USING ")[1])).toEqual([
+    "btree (bound_sandbox_id) WHERE (bound_sandbox_id IS NOT NULL)",
+    'btree (host_id, bound_sandbox_id, "position") WHERE (bound_sandbox_id IS NOT NULL)',
+  ]);
+});
+
 const sql: Sql = {
   query: (q, v) => database().query(q, v),
   transaction: (work) => database().transaction((tx) => work({ query: (q, v) => tx.query(q, v) })),
