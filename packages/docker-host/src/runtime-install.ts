@@ -7,7 +7,7 @@ import {
 } from "../../agent-runtime/src/artifact-cache.ts";
 import type { createDockerMachineExecutor, DockerMachineRequest } from "../../core/src/docker-machine.ts";
 import { SHARED_ARTIFACT_CACHE_PATH } from "../../core/src/shared-artifact-cache.ts";
-import { publishSharedArtifact } from "./artifact-cache.ts";
+import { publishSharedArtifact, type SharedArtifactWarm } from "./artifact-cache.ts";
 
 type Machine = Pick<ReturnType<typeof createDockerMachineExecutor>, "installRuntime">;
 
@@ -85,10 +85,10 @@ const START_RUNTIME =
   VERIFY_MOUNTED_RUNTIME +
   '[ "$(command -v printf)" = printf ] || exit 1; payload=$(cat) || exit 1; (trap "" HUP; command printf "%s" "$payload" | "$1" dialout >/dev/null 2>&1) </dev/null >/dev/null 2>&1 &';
 
-function startSharedWarm(warm: ((runtime: string) => unknown) | undefined, runtime: string) {
+function startSharedWarm(warm: SharedArtifactWarm | undefined, runtime: string, mount?: string) {
   if (!warm) return;
   try {
-    void Promise.resolve(warm(runtime)).catch(() => {});
+    void Promise.resolve(warm(runtime, mount)).catch(() => {});
   } catch {}
 }
 
@@ -97,7 +97,7 @@ export function dockerRuntimeStarter(
   options: {
     serverUrl: string;
     cacheDir: string;
-    warmSharedArtifacts?: (runtime: string) => unknown;
+    warmSharedArtifacts?: SharedArtifactWarm;
   },
   request: typeof fetch = fetch,
 ) {
@@ -115,25 +115,32 @@ export function dockerRuntimeStarter(
         !validRuntimeArtifact(bootstrap.artifact)
       )
         throw new Error("Invalid runtime bootstrap");
-      startSharedWarm(options.warmSharedArtifacts, bootstrap.artifact.sha256);
-      const input = { serverUrl: origin, cacheDir: options.cacheDir, artifact: bootstrap.artifact };
-      const shared = await machine.prepareSharedRuntime(target, async (directory) => {
-        const verified = await installRuntimeArtifact({ ...input, mode: 0o555 }, request);
-        await publishSharedArtifact(verified, directory, input.artifact.sha256);
-      });
-      const executable = shared ? join(SHARED_ARTIFACT_CACHE_PATH, input.artifact.sha256) : "/home/user/armada-runtime";
-      if (!shared) await install({ ...input, machine: target });
-      await machine.bootstrap(target, {
-        command: [
-          "/bin/sh",
-          "-c",
-          START_RUNTIME,
-          "armada-runtime-start",
-          executable,
-          ...(shared ? [input.artifact.sha256] : []),
-        ],
-        stdin: JSON.stringify({ serverUrl: origin, enrolmentToken: bootstrap.enrolmentToken }),
-      });
+      const warm = options.warmSharedArtifacts;
+      const runtime = bootstrap.artifact.sha256;
+      const launch = async (mount?: string) => {
+        const input = { serverUrl: origin, cacheDir: options.cacheDir, artifact: bootstrap.artifact };
+        const shared = await machine.prepareSharedRuntime(target, async (directory) => {
+          const verified = await installRuntimeArtifact({ ...input, mode: 0o555 }, request);
+          await publishSharedArtifact(verified, directory, input.artifact.sha256);
+        });
+        const executable = shared
+          ? join(SHARED_ARTIFACT_CACHE_PATH, input.artifact.sha256)
+          : "/home/user/armada-runtime";
+        if (!shared) await install({ ...input, machine: target });
+        await machine.bootstrap(target, {
+          command: [
+            "/bin/sh",
+            "-c",
+            START_RUNTIME,
+            "armada-runtime-start",
+            executable,
+            ...(shared ? [input.artifact.sha256] : []),
+          ],
+          stdin: JSON.stringify({ serverUrl: origin, enrolmentToken: bootstrap.enrolmentToken }),
+        });
+        startSharedWarm(warm, runtime, mount);
+      };
+      await (warm?.usingRuntime ? warm.usingRuntime(runtime, launch, target) : launch());
     } catch {
       throw new Error("Docker runtime bootstrap failed");
     }

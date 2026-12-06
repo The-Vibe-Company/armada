@@ -11,7 +11,13 @@ import {
   createRuntimeArtifactSetRoute,
   runtimeArtifactSet,
 } from "../../mcp-server/src/runtime-artifacts.ts";
-import { sharedArtifactDirectory, sharedArtifactWarmer, warmCachedRuntimeArtifacts } from "../src/artifact-cache.ts";
+import {
+  publishSharedArtifact,
+  sharedArtifactDirectory,
+  sharedArtifactWarmer,
+  warmCachedRuntimeArtifacts,
+} from "../src/artifact-cache.ts";
+import { dockerRuntimeStarter } from "../src/runtime-install.ts";
 
 const sha = (value: Uint8Array) => createHash("sha256").update(value).digest("hex");
 const codex = new TextEncoder().encode("codex archive fixture");
@@ -42,21 +48,41 @@ async function fixture(
     expect(options?.redirect).toBe("error");
     expect(options?.credentials).toBe("omit");
     const path = new URL(String(url)).pathname;
-    if (path === `/api/runtime/artifact-sets/${runtime}`) return Response.json(set, { status });
+    if (path.startsWith("/api/runtime/artifact-sets/")) return Response.json(set, { status });
     const body = bodies.get(path.slice("/api/runtime/artifacts/".length));
     return body ? new Response(body) : new Response(null, { status: 404 });
   }) as typeof fetch;
-  const warm = sharedArtifactWarmer(
-    { serverUrl: "https://armada.example", privateDir, sharedDir, antigravityPins },
-    request,
-  );
+  const serverUrl = "https://armada.example";
+  const mounts = { rows: new Map<string, string>(), exitCode: 0 };
+  const restartWarmer = (pins = antigravityPins) =>
+    sharedArtifactWarmer({ serverUrl, privateDir, sharedDir, antigravityPins: pins }, request, {
+      async run(argv) {
+        if (argv[1] === "inspect") {
+          expect(argv[3]).toBe("{{.Id}} {{.State.StartedAt}}");
+          return {
+            exitCode: mounts.exitCode,
+            stdout: argv
+              .slice(4)
+              .map((id) => mounts.rows.get(id))
+              .join("\n"),
+          };
+        }
+        expect(argv).toContain("--all");
+        expect(argv).toContain(`volume=${sharedDir}`);
+        return { exitCode: mounts.exitCode, stdout: [...mounts.rows.keys()].join("\n") };
+      },
+    });
   return {
     root,
     shared,
     sharedDir,
     privateDir,
     urls,
-    warm,
+    warm: restartWarmer(),
+    restartWarmer,
+    mounts,
+    request,
+    serverUrl,
     bodies,
     serve: (next: unknown) => {
       set = next;
@@ -89,6 +115,169 @@ test("the host publishes the deployment's verified artifacts read-only by digest
     await f.warm(runtime);
     expect((await readdir(f.sharedDir)).sort()).toEqual([sha(codex), sha(claudeNext)].sort());
     expect(f.urls.filter((url) => url.includes("/artifacts/"))).toHaveLength(3);
+  } finally {
+    await rm(f.root, { recursive: true, force: true });
+  }
+});
+
+test("three deployments reclaim shared executable bytes after Docker releases the last old mount", async () => {
+  const releases = await Promise.all(
+    [codex, claude, claudeNext].map(async (bytes, index) => {
+      const runtime = new TextEncoder().encode(`compiled runtime ${index}`);
+      const archive = await new Bun.Archive({ antigravity: bytes }).bytes();
+      const tool = { url: "https://public.example/antigravity.tar.gz", archive: pin(archive), executable: pin(bytes) };
+      return { runtime, archive, tool };
+    }),
+  );
+  const f = await fixture(
+    {},
+    200,
+    releases.map(({ tool }) => tool),
+  );
+  const sandbox = {
+    sandboxId: "11111111-1111-1111-1111-111111111111",
+    generation: "22222222-2222-2222-2222-222222222222",
+    image: `debian@sha256:${"a".repeat(64)}`,
+    ttlSeconds: 3600,
+  };
+  const cacheDir = join(f.root, "runtime-cache");
+  let warm = f.warm;
+  const start = dockerRuntimeStarter(
+    {
+      async prepareSharedRuntime(_target, publish) {
+        await publish(f.sharedDir);
+        return true;
+      },
+      async bootstrap() {},
+      async installRuntime() {
+        throw Error("unexpected runtime copy");
+      },
+    },
+    {
+      serverUrl: f.serverUrl,
+      cacheDir,
+      warmSharedArtifacts: f.warm,
+    },
+    f.request,
+  );
+  async function expectExecutables(index: number, present: boolean) {
+    const { runtime, tool } = releases[index]!;
+    for (const root of [f.sharedDir, cacheDir]) expect(await Bun.file(join(root, sha(runtime))).exists()).toBe(present);
+    expect(await Bun.file(join(f.sharedDir, tool.executable.sha256)).exists()).toBe(present);
+  }
+  try {
+    const container = "1".repeat(64);
+    f.mounts.rows.set(container, `${container} 2026-12-01T01:00:00.000000001Z`);
+    for (const [index, release] of releases.entries()) {
+      const artifact = pin(release.runtime);
+      f.serve({ runtime: artifact, artifacts: [release.tool.archive] });
+      f.bodies.set(artifact.sha256, release.runtime);
+      f.bodies.set(release.tool.archive.sha256, release.archive);
+      if (index === 0) {
+        await start(sandbox, { artifact, serverUrl: f.serverUrl, enrolmentToken: "armada_enrol_" + "b".repeat(64) });
+        expect(await warm(artifact.sha256)).toBe(true);
+      } else {
+        const file = join(cacheDir, artifact.sha256);
+        await writeFile(file, release.runtime, { mode: 0o555 });
+        await publishSharedArtifact(file, f.sharedDir, artifact.sha256);
+        expect(await warm(artifact.sha256)).toBe(true);
+      }
+      warm = f.restartWarmer();
+    }
+    await expectExecutables(0, true);
+    await expectExecutables(1, true);
+    await expectExecutables(2, true);
+    const current = sha(releases[2]!.runtime);
+    warm = f.restartWarmer([releases[0]!.tool]);
+    expect(await warm(current)).toBe(true);
+    await expectExecutables(1, true);
+    await expectExecutables(2, true);
+    f.mounts.rows.clear();
+    f.mounts.exitCode = 1;
+    expect(await warm(current)).toBe(true);
+    await expectExecutables(0, true);
+    f.mounts.exitCode = 0;
+    f.mounts.rows.set(container, `${container} 2026-12-01T02:00:00.000000001Z`);
+    expect(await warm(current)).toBe(true);
+    await expectExecutables(0, true);
+    f.mounts.rows.clear();
+    expect(await warm(current)).toBe(true);
+    await expectExecutables(0, false);
+    await expectExecutables(1, true);
+    await expectExecutables(2, true);
+  } finally {
+    await rm(f.root, { recursive: true, force: true });
+  }
+});
+
+test("the first warm on an upgraded host retains legacy executables until the next deployment", async () => {
+  const f = await fixture({ runtime: { sha256: runtime, bytes: 1 }, artifacts: [] });
+  const cacheDir = join(f.root, "runtime-cache");
+  const sharedTool = join(f.sharedDir, sha(codex));
+  const sharedRuntime = join(f.sharedDir, sha(claude));
+  const privateRuntime = join(cacheDir, sha(claude));
+  try {
+    await mkdir(cacheDir, { mode: 0o700 });
+    await writeFile(sharedTool, codex, { mode: 0o555 });
+    await writeFile(privateRuntime, claude, { mode: 0o555 });
+    await publishSharedArtifact(privateRuntime, f.sharedDir, sha(claude));
+    expect(await f.warm(runtime)).toBe(true);
+    expect(await f.restartWarmer()(runtime)).toBe(true);
+    for (const path of [sharedTool, sharedRuntime, privateRuntime]) expect(await Bun.file(path).exists()).toBe(true);
+    const next = "b".repeat(64);
+    f.serve({ runtime: { sha256: next, bytes: 1 }, artifacts: [] });
+    expect(await f.warm(next)).toBe(true);
+    for (const path of [sharedTool, sharedRuntime, privateRuntime]) expect(await Bun.file(path).exists()).toBe(false);
+  } finally {
+    await rm(f.root, { recursive: true, force: true });
+  }
+});
+
+test("a prune preserves private and shared runtime paths during a concurrent bootstrap", async () => {
+  const f = await fixture({ runtime: { sha256: runtime, bytes: 1 }, artifacts: [] });
+  const old = "b".repeat(64);
+  const cacheDir = join(f.root, "runtime-cache");
+  const sharedPath = join(f.sharedDir, old);
+  const privatePath = join(cacheDir, old);
+  const bootstrapEntered = Promise.withResolvers<void>();
+  const finishBootstrap = Promise.withResolvers<void>();
+  try {
+    expect(await f.warm(runtime)).toBe(true);
+    await mkdir(cacheDir, { mode: 0o700 });
+    await writeFile(privatePath, codex, { mode: 0o555 });
+    await publishSharedArtifact(privatePath, f.sharedDir, old);
+    const bootstrap = f.warm.usingRuntime(old, async () => {
+      bootstrapEntered.resolve();
+      await finishBootstrap.promise;
+    });
+    await bootstrapEntered.promise;
+    try {
+      expect(await f.warm(runtime)).toBe(true);
+      expect(await Bun.file(sharedPath).exists()).toBe(true);
+      expect(await Bun.file(privatePath).exists()).toBe(true);
+    } finally {
+      finishBootstrap.resolve();
+      await bootstrap;
+    }
+    expect(await f.warm(runtime)).toBe(true);
+    expect(await Bun.file(sharedPath).exists()).toBe(false);
+    expect(await Bun.file(privatePath).exists()).toBe(false);
+  } finally {
+    await rm(f.root, { recursive: true, force: true });
+  }
+});
+
+test("warming across host pin changes preserves an existing verified executable's mode", async () => {
+  const artifact = pin(codex);
+  const f = await fixture({ runtime: { sha256: runtime, bytes: 1 }, artifacts: [artifact] });
+  try {
+    const privatePath = join(f.privateDir, artifact.sha256);
+    const sharedPath = join(f.sharedDir, artifact.sha256);
+    await writeFile(privatePath, codex, { mode: 0o555 });
+    await publishSharedArtifact(privatePath, f.sharedDir, artifact.sha256);
+    expect(await f.warm(runtime)).toBe(true);
+    expect((await lstat(sharedPath)).mode & 0o777).toBe(0o555);
+    expect(await readFile(sharedPath)).toEqual(Buffer.from(codex));
   } finally {
     await rm(f.root, { recursive: true, force: true });
   }
@@ -185,7 +374,7 @@ test.each([true, false])("Antigravity warming verifies the extracted digest (val
     expect(await f.warm(runtime)).toBe(valid);
     expect(new Uint8Array(await readFile(target))).toEqual(valid ? codex : new Uint8Array(artifact.executable.bytes));
     expect((await lstat(target)).mode & 0o777).toBe(0o555);
-    if (valid) expect(await readdir(f.privateDir)).toEqual([artifact.archive.sha256]);
+    if (valid) expect((await readdir(f.privateDir)).sort()).toEqual([".retention.json", artifact.archive.sha256]);
   } finally {
     await rm(f.root, { recursive: true, force: true });
   }
