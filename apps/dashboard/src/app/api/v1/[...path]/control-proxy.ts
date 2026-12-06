@@ -239,12 +239,17 @@ async function forwardRequest(
   const isPublic = publicMethods.includes(method);
   const antigravityLogin =
     (method === "POST" || method === "DELETE") && isAntigravityLoginPath(`${CONTROL_PREFIX}${relative}`);
+  const outboundWebhook =
+    (method === "GET" && (relative === "webhooks" || relative === "webhooks/deliveries")) ||
+    (method === "POST" && relative === "webhooks") ||
+    (method === "DELETE" && path.length === 2 && path[0] === "webhooks" && SANDBOX_ID.test(path[1] ?? ""));
   if (
     !eventStream &&
     !sandboxOutputs &&
     !sandboxDeletion &&
     !sandboxRelayTicket &&
     !antigravityLogin &&
+    !outboundWebhook &&
     !isPublic &&
     !(method === "POST" && PRIVATE_POST_PATHS.has(relative))
   )
@@ -269,6 +274,7 @@ async function forwardRequest(
   if (
     method === "GET" ||
     sandboxDeletion ||
+    outboundWebhook ||
     relative === controlRouteKey(skillpackOperations.listSkillpackCatalog.route) ||
     relative === controlRouteKey(skillpackOperations.listSkillpackVersions.route)
   )

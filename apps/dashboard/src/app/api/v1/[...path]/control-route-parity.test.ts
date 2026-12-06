@@ -162,3 +162,99 @@ test("POST /api/v1/sandboxes/{uuid}/relay-ticket forwards authenticated requests
     else process.env.ARMADA_MCP_URL = previous;
   }
 });
+
+test("outbound webhook routes forward authenticated requests with query params and reject unauthenticated or invalid paths", async () => {
+  const org = "22222222-2222-4222-8222-222222222222";
+  const previous = process.env.ARMADA_MCP_URL;
+  process.env.ARMADA_MCP_URL = "https://control.test/mcp";
+  try {
+    const forwarded: { method: string; url: string; auth: string | null; body: string }[] = [];
+    const send = (
+      method: string,
+      segments: string[],
+      query: string,
+      opts: { bearer?: string | null; body?: string; status?: number } = {},
+    ) => {
+      const bearer = opts.bearer === undefined ? "Bearer webhook-fixture" : opts.bearer;
+      return forwardControl(
+        new Request(`https://dashboard.test/api/v1/${segments.join("/")}${query}`, {
+          method,
+          headers: {
+            ...(bearer ? { authorization: bearer } : {}),
+            ...(opts.body ? { "content-type": "application/json" } : {}),
+          },
+          ...(opts.body ? { body: opts.body } : {}),
+        }),
+        segments,
+        async (target, init) => {
+          const req = new Request(target, init);
+          forwarded.push({
+            method: req.method,
+            url: req.url,
+            auth: req.headers.get("authorization"),
+            body: await req.text(),
+          });
+          return opts.status === 204
+            ? new Response(null, { status: 204 })
+            : Response.json({ ok: true }, { status: opts.status ?? 200 });
+        },
+      );
+    };
+
+    expect((await send("GET", ["webhooks"], `?org=${org}`, { bearer: null })).status).toBe(401);
+    expect((await send("POST", ["webhooks"], `?org=${org}`, { bearer: null, body: "{}" })).status).toBe(401);
+    expect((await send("DELETE", ["webhooks", id], `?org=${org}`, { bearer: null })).status).toBe(401);
+
+    const list = await send("GET", ["webhooks"], `?org=${org}`);
+    expect(list.status).toBe(200);
+    const deliveries = await send("GET", ["webhooks", "deliveries"], `?org=${org}&endpointId=${id}`);
+    expect(deliveries.status).toBe(200);
+    const createBody = JSON.stringify({ url: "https://crispy.example/api/webhooks/armada" });
+    const created = await send("POST", ["webhooks"], `?org=${org}`, { body: createBody, status: 201 });
+    expect(created.status).toBe(201);
+    const removed = await send("DELETE", ["webhooks", id], `?org=${org}`, { status: 204 });
+    expect(removed.status).toBe(204);
+
+    expect(forwarded).toEqual([
+      {
+        method: "GET",
+        url: `https://control.test/api/v1/webhooks?org=${org}`,
+        auth: "Bearer webhook-fixture",
+        body: "",
+      },
+      {
+        method: "GET",
+        url: `https://control.test/api/v1/webhooks/deliveries?org=${org}&endpointId=${id}`,
+        auth: "Bearer webhook-fixture",
+        body: "",
+      },
+      {
+        method: "POST",
+        url: `https://control.test/api/v1/webhooks?org=${org}`,
+        auth: "Bearer webhook-fixture",
+        body: createBody,
+      },
+      {
+        method: "DELETE",
+        url: `https://control.test/api/v1/webhooks/${id}?org=${org}`,
+        auth: "Bearer webhook-fixture",
+        body: "",
+      },
+    ]);
+
+    for (const [method, segments] of [
+      ["POST", ["webhooks", "deliveries"]],
+      ["POST", ["webhooks", id]],
+      ["GET", ["webhooks", id]],
+      ["DELETE", ["webhooks"]],
+      ["DELETE", ["webhooks", "not-a-uuid"]],
+      ["DELETE", ["webhooks", id, "extra"]],
+    ] as const) {
+      expect((await send(method, [...segments], `?org=${org}`)).status).toBe(404);
+    }
+    expect(forwarded).toHaveLength(4);
+  } finally {
+    if (previous === undefined) delete process.env.ARMADA_MCP_URL;
+    else process.env.ARMADA_MCP_URL = previous;
+  }
+});
