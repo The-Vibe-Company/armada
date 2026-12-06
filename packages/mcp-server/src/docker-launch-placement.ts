@@ -64,7 +64,7 @@ import { createDockerSandboxService } from "./docker-sandbox-service.ts";
 import { resolveDockerSnapshot } from "./docker-snapshot-data.ts";
 import { enqueueLaunch } from "./jobs/launch.ts";
 import type { Job, JobContext } from "./jobs/runner.ts";
-import { createJobsStore, recordDockerLaunchEvidence, withJobLease } from "./jobs/store.ts";
+import { createJobsStore, JOBS_WAKE, recordDockerLaunchEvidence, withJobLease } from "./jobs/store.ts";
 import { admitAccount, preparePoolCandidates } from "./launch-account-pool.ts";
 import type { launchCredentials } from "./launch-credentials.ts";
 import { recordLaunchStageQuietly } from "./launch-stage-record.ts";
@@ -82,7 +82,7 @@ import { createRuntimeEnrolments, scopedRuntimeSql } from "./runtime-enrolment.t
 import { type RuntimeGitHub, RuntimeGitHubConnectionError, RuntimeGitHubDeliveryError } from "./runtime-github.ts";
 import type { RuntimeMcp } from "./runtime-mcp.ts";
 import { failDockerStartup, recordRuntimeStartupFailure } from "./sandbox-lifecycle.ts";
-import { runtimeWakes, waitForTimeout } from "./wake-bus.ts";
+import { broadcastTransactionWake, runtimeWakes, waitForTimeout } from "./wake-bus.ts";
 
 type Request = {
   repos?: GoldenRepo[];
@@ -724,7 +724,7 @@ export function createDockerLaunchPlacement(sql: Sql, key: string, options: Opti
           await port.bind(request.requestId, connections);
           const current = await member(tx, actor);
           const receiptKey = dockerJobKey(request.requestId);
-          const { id } = await enqueueLaunch(
+          const { id, inserted } = await enqueueLaunch(
             createJobsStore(sql, key),
             request.requestId,
             1,
@@ -739,6 +739,7 @@ export function createDockerLaunchPlacement(sql: Sql, key: string, options: Opti
             tx,
           );
           await recordDockerLaunchEvidence(tx, id, { docker_actor_epoch: current.epoch });
+          if (inserted) await broadcastTransactionWake(tx, JOBS_WAKE);
           noteAdmission();
           const reserved = await load(tx, actor, request, hash);
           dispatchPossible = true;
@@ -814,64 +815,11 @@ export function createDockerLaunchPlacement(sql: Sql, key: string, options: Opti
       };
       const watches: ReturnType<typeof runtimeWakes.watch>[] = [];
       const watch = (...wakeKeys: string[]) => {
-        if (wakeKeys.length === 1) {
-          const handle = runtimeWakes.watch(wakeKeys[0]!);
-          watches.push(handle);
-          return handle;
-        }
-        let wake = new AbortController();
-        const unsubs = wakeKeys.map((wakeKey) => runtimeWakes.subscribe(wakeKey, () => wake.abort()));
-        const handle: ReturnType<typeof runtimeWakes.watch> = {
-          close() {
-            for (const unsub of unsubs) unsub();
-          },
-          async wait(signal, ms = 0, delay) {
-            if (!wake.signal.aborted && !signal.aborted) {
-              const waiting = AbortSignal.any([signal, wake.signal]);
-              const { promise, resolve } = Promise.withResolvers<void>();
-              const onAbort = () => resolve();
-              waiting.addEventListener("abort", onAbort, { once: true });
-              try {
-                await (delay ? Promise.race([promise, delay(ms, waiting)]) : promise);
-              } finally {
-                waiting.removeEventListener("abort", onAbort);
-              }
-            }
-            const notified = wake.signal.aborted;
-            if (notified) wake = new AbortController();
-            return notified;
-          },
-        };
+        const handle = runtimeWakes.watch(...wakeKeys);
         watches.push(handle);
         return handle;
       };
       try {
-        if (request.repos?.length || manifest.snapshotConfig?.repos.length) {
-          const createDispatched =
-            (
-              await sql.query(
-                `select 1 from public.docker_host_jobs where bound_sandbox_id=$1 and bound_operation='create'
-                 union all
-                 select 1 from public.runtime_enrolments where sandbox_id=$1 and runtime_hash is not null
-                 limit 1`,
-                [request.requestId],
-              )
-            ).rows.length > 0;
-          if (!createDispatched) {
-            reason = "github_preparation";
-            phase = DOCKER_LAUNCH_FAILURE_MESSAGES.github;
-            const repositories = request.repos ?? manifest.snapshotConfig!.repos;
-            await options.credentials.authorizeRepositories?.(
-              { ...actor, role: state.membership.role },
-              {},
-              repositories,
-            );
-            if (request.repos) {
-              if (!options.github) throw failure("unavailable");
-              await options.github.preflightRepositories(caller, request.org, repositories);
-            }
-          }
-        }
         phase = DOCKER_LAUNCH_FAILURE_MESSAGES.startup;
         reason = "machine_start";
         const assertClaim = async (tx: Sql) => {
@@ -965,10 +913,27 @@ export function createDockerLaunchPlacement(sql: Sql, key: string, options: Opti
           worker.context.signal.throwIfAborted();
         }
         const readinessWatch = watch(`enrol:${request.requestId}`, `socket:${request.requestId}`);
-        const startState = await startMachine(actor, request, state.row, worker, assertClaim);
+        const startState = await startMachine(actor, request, state.row, worker, assertClaim, async (fresh) => {
+          if (fresh && (request.repos?.length || manifest.snapshotConfig?.repos.length)) {
+            reason = "github_preparation";
+            phase = DOCKER_LAUNCH_FAILURE_MESSAGES.github;
+            const repositories = request.repos ?? manifest.snapshotConfig!.repos;
+            await options.credentials.authorizeRepositories?.(
+              { ...actor, role: state.membership.role },
+              {},
+              repositories,
+            );
+            if (request.repos) {
+              if (!options.github) throw failure("unavailable");
+              await options.github.preflightRepositories(caller, request.org, repositories);
+            }
+          }
+          phase = DOCKER_LAUNCH_FAILURE_MESSAGES.startup;
+          reason = "machine_start";
+        });
         reason = "runtime_readiness";
         const inlineEnrolDeadline =
-          startState === "enrolled" ? undefined : clock.now() + (startState === "bootstrapped" ? 5_000 : 500);
+          startState === "enrolled" ? undefined : clock.now() + (startState === "bootstrapped" ? 15_000 : 500);
         let receipt: Receipt;
         for (;;) {
           await live();
@@ -1249,6 +1214,7 @@ export function createDockerLaunchPlacement(sql: Sql, key: string, options: Opti
     row: Row,
     { job, context }: { job: Job; context: JobContext },
     assertClaim: (tx: Sql) => Promise<void>,
+    preflight: (fresh: boolean) => Promise<void>,
   ) {
     const { requestId: sandboxId, hostId, image, snapshotId } = request;
     const generation = Number(job.generation);
@@ -1256,19 +1222,27 @@ export function createDockerLaunchPlacement(sql: Sql, key: string, options: Opti
       docker_installation_id: string;
       enrolled: boolean;
       bootstrap_queued: boolean;
+      create_queued: boolean;
     }>(
       `
       select s.docker_installation_id,
         exists(select 1 from public.runtime_enrolments e where e.sandbox_id=s.id
           and e.lifecycle_generation=s.lifecycle_generation and e.runtime_hash is not null) as enrolled,
         exists(select 1 from public.docker_host_jobs b where b.bound_sandbox_id=s.id
-          and b.bound_operation='bootstrap') as bootstrap_queued
+          and b.bound_operation='bootstrap') as bootstrap_queued,
+        exists(select 1 from public.docker_host_jobs b where b.bound_sandbox_id=s.id
+          and b.bound_operation='create') as create_queued
       from public.sandboxes s join public.jobs j on j.id=$2 and j.sandbox_id=s.id and j.generation=s.lifecycle_generation
       where s.id=$1 and s.lifecycle_generation=$3 and s.stop_requested_at is null`,
       [sandboxId, job.id, generation],
     );
     const placement = target.rows[0];
-    if (!placement || !(await context.canDispatch())) throw failure("unavailable");
+    if (!placement) throw failure("unavailable");
+    const [canStart] = await Promise.all([
+      context.canDispatch(),
+      preflight(!placement.create_queued && !placement.enrolled),
+    ]);
+    if (!canStart) throw failure("unavailable");
     if (placement.enrolled) return "enrolled" as const;
     const source = snapshotId ? { kind: "snapshot" as const, ref: snapshotId } : { kind: "image" as const, ref: image };
     const scope = { actor, hostId, installationId: placement.docker_installation_id };
@@ -1279,9 +1253,9 @@ export function createDockerLaunchPlacement(sql: Sql, key: string, options: Opti
     };
     const machine = createDockerHostStore(sql, key).machine({ ...scope, canDispatch });
     const incarnation = { sandboxId, generation, signal: context.signal };
-    const observed = await machine.observe(incarnation);
+    const observed = placement.create_queued ? await machine.observe(incarnation) : undefined;
     const targetMachine =
-      observed.kind === "present"
+      observed?.kind === "present"
         ? observed.machine
         : await machine.create({
             ...incarnation,

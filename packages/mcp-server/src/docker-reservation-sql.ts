@@ -1,4 +1,5 @@
 import type { Sql } from "@armada/core";
+import { shareTransactionWakes } from "./wake-bus.ts";
 
 // PostgreSQL identifiers only; never include messages, detail, hint, SQL or parameters.
 export function reservationDatabaseDiagnostic(error: unknown) {
@@ -15,7 +16,7 @@ export function reservationDatabaseDiagnostic(error: unknown) {
 
 /** The reservation is already inside a transaction; nested services receive this same connection. */
 export function reservationSql(tx: Sql): Sql {
-  return {
+  return shareTransactionWakes(tx, {
     async query<T>(statement: string, params?: unknown[]) {
       // Labels come only from static application SQL, not driver messages or bound values.
       const operation = /^\s*(select|insert|update|delete)\b/i.exec(statement)?.[1]?.toLowerCase() ?? "query";
@@ -31,5 +32,5 @@ export function reservationSql(tx: Sql): Sql {
         throw error;
       }
     },
-  };
+  });
 }

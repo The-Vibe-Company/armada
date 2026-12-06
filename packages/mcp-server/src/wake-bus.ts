@@ -34,11 +34,15 @@ export function createWakeBus() {
     }
   }
   // Subscribe before the database read so a commit during the read is retained.
-  function watch(key: string) {
+  function watch(...keys: string[]) {
     let wake = new AbortController();
-    const close = subscribe(key, () => wake.abort());
+    const unsubscribe = keys.map((key) => subscribe(key, () => wake.abort()));
+    const close = () => {
+      for (const off of unsubscribe) off();
+    };
     return {
       close,
+      [Symbol.dispose]: close,
       async wait(signal: AbortSignal, ms = 0, delay = waitForAbort) {
         if (!wake.signal.aborted && !signal.aborted) {
           const waiting = AbortSignal.any([signal, wake.signal]);
@@ -149,6 +153,8 @@ export function startEventNotifyListener(
       try {
         const handle = await current.listen(EVENT_NOTIFY_CHANNEL, (p) => {
           if (NOTIFY_UUID.test(p)) wakes.notify(eventFeedWakeKey(p));
+          else if (p === "jobs") wakes.notify(p);
+          else if (p.startsWith("host:") && NOTIFY_UUID.test(p.slice(5))) wakes.notify(p.toLowerCase());
         });
         closedClients.delete(current);
         const unlisten = typeof handle === "function" ? handle : () => handle.unlisten();
@@ -270,4 +276,14 @@ export function deferTransactionWake(tx: Sql, key: string) {
   const keys = transactionWakes.get(tx);
   keys?.add(key);
   return keys !== undefined;
+}
+export function shareTransactionWakes(tx: Sql, wrapper: Sql) {
+  const keys = transactionWakes.get(tx);
+  if (keys) transactionWakes.set(wrapper, keys);
+  return wrapper;
+}
+
+export async function broadcastTransactionWake(tx: Sql, key: string) {
+  deferTransactionWake(tx, key);
+  await tx.query("select pg_catalog.pg_notify($1,$2)", [EVENT_NOTIFY_CHANNEL, key]);
 }
