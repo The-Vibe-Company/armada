@@ -1,6 +1,10 @@
 import { readFile } from "node:fs/promises";
 import { loadavg } from "node:os";
-import type { DockerMachineCli } from "../../core/src/docker-machine.ts";
+import {
+  type DockerEngineClient,
+  DockerEngineError,
+  dockerContainerPath,
+} from "../../core/src/docker-engine-client.ts";
 import { type DockerHostResources, dockerHostResources } from "../../core/src/docker-resources.ts";
 import type { State } from "./daemon.ts";
 
@@ -38,63 +42,89 @@ export function smoothHeadroom(previous: Headroom | undefined, current: Headroom
     ),
   };
 }
-export function parseArmadaUsage(output: string) {
-  let cpus = 0,
-    memoryBytes = 0;
-  for (const line of output.trim().split("\n").filter(Boolean)) {
-    const [memory, cpu] = line.split("|");
-    const bytes = /^(\d+(?:\.\d+)?)\s*(B|[kMGT]i?B)\s*\//i.exec(memory ?? "");
-    const percent = /^(\d+(?:\.\d+)?)%$/.exec((cpu ?? "").trim());
-    if (!bytes || !percent) throw Error("Invalid Docker resource stats");
-    const power = ({ b: 0, k: 1, m: 2, g: 3, t: 4 } as Record<string, number>)[bytes[2]![0]!.toLowerCase()]!;
-    memoryBytes += Number(bytes[1]) * (bytes[2]!.includes("i") ? 1024 : 1000) ** power;
-    cpus += Number(percent[1]) / 100;
-  }
-  if (!Number.isFinite(cpus) || !Number.isFinite(memoryBytes)) throw Error("Invalid Docker resource totals");
-  return { cpus, memoryBytes };
+type Owner = Pick<State, "installationId" | "hostId">;
+const ownerLabels = (state: Owner) => ({
+  "dev.armada.machine.installation": state.installationId,
+  "dev.armada.machine.host": state.hostId,
+});
+
+export function ownsContainer(state: Owner, labels: Record<string, string> | null) {
+  return Object.entries(ownerLabels(state)).every(([key, value]) => labels?.[key] === value);
 }
 
-export function createAvailabilitySampler(cli: DockerMachineCli, failed?: (error: unknown) => void) {
+export function machineLabelQuery(state: Owner, status?: string[]) {
+  const label = Object.entries(ownerLabels(state)).map(([key, value]) => `${key}=${value}`);
+  return `filters=${encodeURIComponent(JSON.stringify({ label, status }))}`;
+}
+
+type Stats = {
+  cpu_stats: {
+    cpu_usage: { total_usage: number; percpu_usage?: number[] };
+    system_cpu_usage?: number;
+    online_cpus?: number;
+  };
+  memory_stats: { usage?: number; stats?: Record<string, number> };
+};
+
+async function hostLoad() {
+  const memory = /\bMemAvailable:\s+(\d+) kB/.exec(await readFile("/proc/meminfo", "utf8"));
+  if (!memory) throw Error("Memory observation unavailable");
+  return { memAvailable: Number(memory[1]) * 1024, load: loadavg()[0] ?? 0 };
+}
+
+export function createAvailabilitySampler(
+  engine: DockerEngineClient,
+  failed?: (error: unknown) => void,
+  observe = hostLoad,
+) {
+  let counters = new Map<string, { cpu: number; system: number }>();
   let previous: Headroom | undefined;
   let observedAt = Number.NEGATIVE_INFINITY;
   return async (state: State): Promise<DockerHostResources> => {
     const machine = dockerHostResources();
     let fallback: Headroom | undefined;
     try {
-      const memory = /\bMemAvailable:\s+(\d+) kB/.exec(await readFile("/proc/meminfo", "utf8"));
-      if (!memory) throw Error("Memory observation unavailable");
-      const memAvailable = Number(memory[1]) * 1024;
-      const load = loadavg()[0] ?? 0;
+      const { memAvailable, load } = await observe();
       fallback = availableForArmada(machine, memAvailable, load, { cpus: 0, memoryBytes: 0 });
-      const listing = await cli.run(
-        [
-          "container",
-          "ls",
-          "--filter",
-          `label=dev.armada.machine.installation=${state.installationId}`,
-          "--filter",
-          `label=dev.armada.machine.host=${state.hostId}`,
-          "--format",
-          "{{.ID}}",
-        ],
-        undefined,
-        { timeoutMs: 3000 },
+      const rows = await engine.json<{ Id: string; Labels: Record<string, string> }[]>(
+        `/containers/json?${machineLabelQuery(state)}`,
+        { signal: AbortSignal.timeout(3000) },
       );
-      if (listing.exitCode !== 0) throw Error("Resource inventory unavailable");
-      const ids = listing.stdout.trim().split("\n").filter(Boolean);
-      if (ids.some((id) => !/^[0-9a-f]{12,64}$/.test(id))) throw Error("Invalid resource inventory");
-      let own = { cpus: 0, memoryBytes: 0 };
-      if (ids.length) {
-        const stats = await cli.run(
-          ["stats", "--no-stream", "--format", "{{.MemUsage}}|{{.CPUPerc}}", ...ids],
-          undefined,
-          { timeoutMs: 3000 },
-        );
-        if (stats.exitCode !== 0 || stats.stdout.trim().split("\n").length !== ids.length)
-          throw Error("Resource stats unavailable");
-        own = parseArmadaUsage(stats.stdout);
+      const ids = rows.filter(({ Labels }) => ownsContainer(state, Labels)).map(({ Id }) => Id);
+      if (ids.some((id) => !/^[0-9a-f]{64}$/.test(id)) || new Set(ids).size !== ids.length)
+        throw Error("Invalid resource inventory");
+      const next = new Map<string, { cpu: number; system: number }>();
+      const own = { cpus: 0, memoryBytes: 0 };
+      const sampleStats = async (id: string) => {
+        try {
+          const { cpu_stats, memory_stats } = await engine.json<Stats>(
+            `${dockerContainerPath(id)}/stats?stream=false&one-shot=true`,
+            { signal: AbortSignal.timeout(3000) },
+          );
+          const cpu = cpu_stats.cpu_usage.total_usage;
+          const system = cpu_stats.system_cpu_usage ?? 0;
+          const cores = cpu_stats.online_cpus || cpu_stats.cpu_usage.percpu_usage?.length || machine.cpus;
+          const prior = counters.get(id);
+          if (prior && cpu > prior.cpu && system > prior.system)
+            own.cpus += ((cpu - prior.cpu) / (system - prior.system)) * cores;
+          next.set(id, { cpu, system });
+          const usage = memory_stats.usage ?? 0;
+          const cache = [memory_stats.stats?.total_inactive_file, memory_stats.stats?.inactive_file].find(
+            (value): value is number => value !== undefined && value >= 0 && value < usage,
+          );
+          own.memoryBytes += usage - (cache ?? 0);
+        } catch (error) {
+          if (!(error instanceof DockerEngineError && error.status === 404)) throw error;
+        }
+      };
+      const batchSize = 32;
+      for (let offset = 0; offset < ids.length; offset += batchSize) {
+        const batch = await Promise.allSettled(ids.slice(offset, offset + batchSize).map(sampleStats));
+        const failure = batch.find((result) => result.status === "rejected");
+        if (failure) throw failure.reason;
       }
       previous = smoothHeadroom(previous, availableForArmada(machine, memAvailable, load, own));
+      counters = next;
       observedAt = performance.now();
     } catch (error) {
       failed?.(error);

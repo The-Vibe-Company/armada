@@ -1368,7 +1368,7 @@
     "packages/docker-host/src/availability.ts": 3,
     "packages/docker-host/src/container-inventory.ts": 3,
     "packages/docker-host/src/daemon.ts": 16,
-    "packages/docker-host/src/disk.ts": 4,
+    "packages/docker-host/src/disk.ts": 3,
     "packages/docker-host/src/image-retention.ts": 2,
     "packages/docker-host/src/service.ts": 2,
     "packages/docker-host/test/daemon.test.ts": 1,
