@@ -1,5 +1,14 @@
 # Changelog
 
+## [14.20.1](https://github.com/The-Vibe-Company/armada/compare/v14.20.0...v14.20.1) (2026-12-06)
+
+
+### Bug Fixes
+
+* **cli:** show exact reason when exec is refused on application-secret tainted sandboxes ([#4546](https://github.com/The-Vibe-Company/armada/issues/4546)) ([e225d0c](https://github.com/The-Vibe-Company/armada/commit/e225d0c0bf59c473ec02ad043ef210d609d0fc24))
+* **runtime:** bump pinned Antigravity CLI to 1.5.25 ([#4544](https://github.com/The-Vibe-Company/armada/issues/4544)) ([c3b550e](https://github.com/The-Vibe-Company/armada/commit/c3b550e5bc6b813a0f6a2ec38815253f7386434b))
+* **server:** return 409 conflict instead of 503 dependency_unavailable for tainted exec ([#4545](https://github.com/The-Vibe-Company/armada/issues/4545)) ([37cd8a4](https://github.com/The-Vibe-Company/armada/commit/37cd8a4755d72d86f7993cdc9e3938d5277d66ac))
+
 ## [14.20.0](https://github.com/The-Vibe-Company/armada/compare/v14.19.0...v14.20.0) (2026-12-06)
 
 
