@@ -1,3 +1,4 @@
+import type { DockerEngineClient } from "../../core/src/docker-engine-client.ts";
 import { DOCKER_LOCAL_IMAGE_LABELS as labels } from "../../core/src/docker-image.ts";
 import type { DockerMachineCli } from "../../core/src/docker-machine.ts";
 import { validId } from "./daemon.ts";
@@ -10,8 +11,15 @@ type Image = {
   RepoTags?: string[];
   RepoDigests?: string[];
   Parent?: string;
-  environment?: boolean;
   Config?: { Labels?: Record<string, string> };
+};
+type ImageSummary = {
+  Id?: unknown;
+  Created?: unknown;
+  ParentId?: unknown;
+  RepoTags?: unknown;
+  RepoDigests?: unknown;
+  Labels?: Record<string, string> | null;
 };
 
 export function supersededOfficialImages(images: Image[], containerImages: string[]): string[] {
@@ -23,7 +31,6 @@ export function supersededOfficialImages(images: Image[], containerImages: strin
         image.RepoDigests?.some((ref) => ref.startsWith(`${repository}@sha256:`)) &&
         image.RepoDigests.every((ref) => ref.startsWith(`${repository}@sha256:`)) &&
         (image.RepoTags ?? []).every((ref) => ref.startsWith(`${repository}:`)) &&
-        !image.environment &&
         !Object.keys(image.Config?.Labels ?? {}).some((key) => key.startsWith("dev.armada.environment.")),
     )
     .sort((a, b) => Date.parse(b.Created) - Date.parse(a.Created) || a.Id.localeCompare(b.Id));
@@ -35,42 +42,36 @@ export function supersededOfficialImages(images: Image[], containerImages: strin
     .map((image) => image.Id);
 }
 
-export async function cleanupOfficialImages(cli: DockerMachineCli): Promise<void> {
-  const run = async (args: string[]) => {
-    const result = await cli.run(args);
-    if (result.exitCode !== 0) throw Error("Image retention inventory unavailable");
-    return result.stdout.trim();
+export async function cleanupOfficialImages(engine: DockerEngineClient): Promise<void> {
+  const summaries = await engine.json<ImageSummary[]>("/images/json?all=1");
+  if (!Array.isArray(summaries)) throw Error("Invalid image inventory");
+  if (!summaries.length) return;
+  const references = (refs: unknown, placeholder: string) => {
+    if (refs === null || refs === undefined) return [];
+    if (!Array.isArray(refs) || refs.some((ref) => typeof ref !== "string")) throw Error("Invalid image references");
+    return (refs as string[]).filter((ref) => ref !== placeholder);
   };
-  const ids = (await run(["image", "ls", "--all", "--quiet", "--no-trunc"])).split("\n").filter(Boolean);
-  if (!ids.length) return;
-  if (ids.some((id) => !imageId.test(id))) throw Error("Invalid image inventory");
-  async function inspect(kind: "image" | "container", format: string, ids: string[]) {
-    const rows: string[] = [];
-    for (let offset = 0; offset < ids.length; offset += 50) {
-      const chunk = ids.slice(offset, offset + 50);
-      const lines = (await run([kind, "inspect", "--format", format, ...chunk])).split("\n");
-      if (lines.length !== chunk.length) throw Error("Incomplete image retention inventory");
-      rows.push(...lines);
-    }
-    return rows;
-  }
-  const format =
-    '{{json (index . "Id")}}\t{{json (index . "Created")}}\t{{json (index . "RepoTags")}}\t{{json (index . "RepoDigests")}}\t{{json (index . "Parent")}}\t' +
-    '{{$protected := false}}{{with index . "Config"}}{{range $key, $_ := index . "Labels"}}{{if eq (printf "%.23s" $key) "dev.armada.environment."}}{{$protected = true}}{{end}}{{end}}{{end}}{{$protected}}';
-  const images = (await inspect("image", format, [...new Set(ids)])).map((line) => {
-    const [id, created, tags, digests, parent, labels] = line.split("\t");
-    if (labels !== "true" && labels !== "false") throw Error("Invalid image labels");
-    const [Id, Created, RepoTags, RepoDigests, Parent] = [id, created, tags, digests, parent].map((part) =>
-      JSON.parse(part ?? ""),
-    );
-    return { Id, Created, RepoTags, RepoDigests, Parent, environment: labels === "true" } satisfies Image;
+  const images = summaries.map((summary) => {
+    const { Id, Created, ParentId, Labels, RepoTags, RepoDigests } = summary ?? {};
+    if (typeof Id !== "string" || !imageId.test(Id) || typeof Created !== "number" || !Number.isFinite(Created))
+      throw Error("Invalid image inventory");
+    if (typeof ParentId !== "string" || (ParentId && !imageId.test(ParentId))) throw Error("Invalid image parent");
+    if (Labels !== null && Labels !== undefined && typeof Labels !== "object") throw Error("Invalid image labels");
+    return {
+      Id,
+      Created: new Date(Created * 1000).toISOString(),
+      RepoTags: references(RepoTags, "<none>:<none>"),
+      RepoDigests: references(RepoDigests, "<none>@<none>"),
+      Parent: ParentId,
+      Config: { Labels: Labels ?? {} },
+    } satisfies Image;
   });
-  const containers = (await run(["container", "ls", "--all", "--quiet", "--no-trunc"])).split("\n").filter(Boolean);
-  if (containers.some((id) => !/^[a-f0-9]{64}$/.test(id))) throw Error("Invalid container inventory");
-  const used = await inspect("container", "{{.Image}}", containers);
-  if (used.some((id) => !imageId.test(id))) throw Error("Invalid container image inventory");
-  const candidate = supersededOfficialImages(images, used)[0];
-  if (candidate) await run(["image", "rm", candidate]);
+  const containers = await engine.json<{ ImageID?: unknown }[]>("/containers/json?all=1");
+  if (!Array.isArray(containers)) throw Error("Invalid container inventory");
+  const used = containers.map((container) => container?.ImageID);
+  if (used.some((id) => typeof id !== "string" || !imageId.test(id))) throw Error("Invalid container image inventory");
+  const candidate = supersededOfficialImages(images, used as string[])[0];
+  if (candidate) await engine.remove(`/images/${encodeURIComponent(candidate)}`);
 }
 
 export async function cleanupSnapshotBuilders(cli: DockerMachineCli, installationId: string) {

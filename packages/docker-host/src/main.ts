@@ -232,7 +232,7 @@ async function main(args: string[]) {
         return bytes;
       },
       {
-        cli: dockerCli,
+        engine,
         failed(phase, error) {
           console.error("Docker host container inventory report failed.", {
             phase,
@@ -269,7 +269,7 @@ async function main(args: string[]) {
     };
     let imageCleanup: Promise<void> | undefined;
     const cleanupImages = () =>
-      (imageCleanup ??= cleanupOfficialImages(dockerCli)
+      (imageCleanup ??= cleanupOfficialImages(engine)
         .catch((error) => failed("image_cleanup", error))
         .finally(() => {
           imageCleanup = undefined;
