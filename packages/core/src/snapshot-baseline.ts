@@ -39,10 +39,13 @@ const installFailure = "ARMADA_BASELINE_INSTALL_FAILED";
 const managedBunProvisionLines = [...MANAGED_BUN_PROVISION.split("\n"), "provision_managed_bun_dirs"].map(shellQuote);
 const provisionManagedBun = `/bin/sh -c "$(printf '%s\\n' ${managedBunProvisionLines.join(" ")})"`;
 
-function installSteps(apt: string, reportStep = false) {
+function installSteps(apt: string, reportStep = false, cache = false) {
   return [
     ["apt-get update", "apt-get update"],
-    ["apt-get install", `apt-get install -y --no-install-recommends ${apt}`],
+    [
+      "apt-get install",
+      `apt-get ${cache ? "-o Dir::Cache::archives=/var/cache/armada-apt " : ""}install -y --no-install-recommends ${apt}`,
+    ],
     ["mktemp -d", "work=$(mktemp -d)"],
     [null, "trap 'rm -rf -- \"$work\"' EXIT"],
     ["cd to the temporary directory", 'cd "$work"'],
@@ -61,7 +64,7 @@ function installSteps(apt: string, reportStep = false) {
       "npm install (pnpm)",
       `{ rm -rf /usr/local/lib/node_modules/pnpm /usr/local/bin/pnpm /usr/local/bin/pn /usr/local/bin/pnpx /usr/local/bin/pnx && npm install -g --no-audit --no-fund pnpm@${PNPM}; }`,
     ],
-    ["npm cache clean", "npm cache clean --force"],
+    ...(cache ? [] : ([["npm cache clean", "npm cache clean --force"]] as [string, string][])),
     ["install (Bun directory)", provisionManagedBun],
     [
       "install (Bun executable)",
@@ -73,10 +76,12 @@ function installSteps(apt: string, reportStep = false) {
     ],
     [
       "curl (uv archive)",
-      `curl -fsSL --retry 3 -o uv.tar.gz "https://github.com/astral-sh/uv/releases/download/${UV}/uv-$uv_target.tar.gz"`,
+      cache
+        ? `uv_archive="/var/cache/armada-uv/${UV}-$uv_target.tar.gz"; if ! printf '%s  %s\\n' "$uv_sha" "$uv_archive" | sha256sum -c - >/dev/null 2>&1; then curl -fsSL --retry 3 -o uv.tar.gz "https://github.com/astral-sh/uv/releases/download/${UV}/uv-$uv_target.tar.gz"; else cp -- "$uv_archive" uv.tar.gz; fi`
+        : `curl -fsSL --retry 3 -o uv.tar.gz "https://github.com/astral-sh/uv/releases/download/${UV}/uv-$uv_target.tar.gz"`,
     ],
     ["sha256sum -c (uv archive)", `printf '%s  uv.tar.gz\\n' "$uv_sha" | sha256sum -c -`],
-    ["tar (uv archive)", "tar -xzf uv.tar.gz"],
+    ["tar (uv archive)", cache ? 'tar -xzf uv.tar.gz && cp -- uv.tar.gz "$uv_archive"' : "tar -xzf uv.tar.gz"],
     [
       "install (uv executables)",
       `{ /usr/bin/install -o root -g root -m 755 -T "uv-$uv_target/uv" /usr/local/bin/uv && /usr/bin/install -o root -g root -m 755 -T "uv-$uv_target/uvx" /usr/local/bin/uvx; }`,
@@ -113,11 +118,20 @@ export function snapshotBaselineBuilderInstall() {
   return renderInstall(packages.map(shellQuote).join(" "), true);
 }
 
-function renderInstall(apt: string, reportStep: boolean) {
+export const snapshotBaselineCacheMounts = ["apt", "npm", "uv"]
+  .map((name) => `--mount=type=cache,target=/var/cache/armada-${name},sharing=locked`)
+  .join(" ");
+
+export function snapshotBaselineCachedInstall() {
+  return renderInstall(packages.map(shellQuote).join(" "), false, true);
+}
+
+function renderInstall(apt: string, reportStep: boolean, cache = false) {
   return [
     "set -eu",
     "export PATH=/usr/local/bin:/usr/bin:/bin DEBIAN_FRONTEND=noninteractive",
-    ...installSteps(apt, reportStep).map(([step, command]) =>
+    ...(cache ? ["export npm_config_cache=/var/cache/armada-npm"] : []),
+    ...installSteps(apt, reportStep, cache).map(([step, command]) =>
       reportStep && step !== null
         ? `${command} || { status=$?; echo ${shellQuote(`${installFailure} ${step}`)} >&2; exit "$status"; }`
         : command,

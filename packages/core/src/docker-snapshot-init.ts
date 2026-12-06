@@ -51,7 +51,7 @@ status=125
 try:
     home=os.environ.get('HOME','/home/user')
     child=subprocess.Popen(['/bin/bash','--noprofile','--norc',sys.argv[1]],cwd=home,
-      env={'HOME':home,'PATH':'/usr/local/bin:/usr/bin:/bin','GIT_TERMINAL_PROMPT':'0'},
+      env={'HOME':home,'PATH':':'.join([home+'/.local/bin',home+'/.bun/bin',home+'/.cargo/bin','/usr/local/bin','/usr/bin','/bin']),'GIT_TERMINAL_PROMPT':'0'},
       stdin=subprocess.DEVNULL,preexec_fn=demote)
     status=child.wait()
 finally:

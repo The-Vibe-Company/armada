@@ -1,11 +1,59 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { lstat, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { DockerHostJob } from "../src/docker-host-job.ts";
 import { createDockerMachineExecutor } from "../src/docker-machine.ts";
 import { encodeDockerSnapshotTokens, parseDockerSnapshotTokens } from "../src/docker-snapshot-build.ts";
-import { SNAPSHOT_BASELINE_VERSION } from "../src/snapshot-baseline.ts";
+import { goldenScanScript } from "../src/golden-scan.ts";
+import { shellQuote } from "../src/shell-quote.ts";
+import {
+  SNAPSHOT_BASELINE_VERSION,
+  snapshotBaselineCachedInstall,
+  snapshotBaselineVerify,
+} from "../src/snapshot-baseline.ts";
+
+function builderCommands(installationId: string) {
+  const endpoint = "unix:///var/run/docker.sock";
+  const endpointHash = createHash("sha256").update(endpoint).digest("hex").slice(0, 12);
+  const name = `armada-builder-${installationId}-${endpointHash}`;
+  let registered = false;
+  const config = { Memory: 0, MemorySwap: 0, CpuPeriod: 0, CpuQuota: 0, PidsLimit: 0 };
+  return {
+    name,
+    config,
+    endpoint,
+    run(argv: readonly string[]) {
+      if (argv[0] === "context") return { exitCode: 0, stdout: endpoint };
+      if (argv[0] === "buildx" && argv[1] === "create") {
+        registered = true;
+        return { exitCode: 0, stdout: name };
+      }
+      if (argv[0] === "buildx" && argv[1] === "inspect") {
+        expect(argv[2]).toBe(name);
+        return {
+          exitCode: registered ? 0 : 1,
+          stdout: registered
+            ? `Name: ${name}\nDriver: docker-container\nNodes:\nName: ${name}0\nEndpoint: ${this.endpoint}\n`
+            : "",
+        };
+      }
+      if (argv[0] === "container" && argv[1] === "inspect") return { exitCode: 0, stdout: JSON.stringify(config) };
+      if (argv[0] === "container" && argv[1] === "update") {
+        const value = (flag: string) => Number(argv[argv.indexOf(flag) + 1]);
+        Object.assign(config, {
+          Memory: value("--memory"),
+          MemorySwap: value("--memory-swap"),
+          CpuPeriod: value("--cpu-period"),
+          CpuQuota: value("--cpu-quota"),
+          PidsLimit: value("--pids-limit"),
+        });
+        return { exitCode: 0, stdout: "" };
+      }
+    },
+  };
+}
 
 test("snapshot builds mount credentials privately, publish automatic ownership labels and recover without rebuilding", async () => {
   const installationId = "11111111-1111-1111-1111-111111111111",
@@ -38,6 +86,7 @@ test("snapshot builds mount credentials privately, publish automatic ownership l
   let proofFailure: unknown;
   let failureOutput: string | undefined;
   const commands: (readonly string[])[] = [];
+  const builder = builderCommands(installationId);
   let builds = 0,
     directory = "";
   const executor = createDockerMachineExecutor({
@@ -52,8 +101,8 @@ test("snapshot builds mount credentials privately, publish automatic ownership l
           return { exitCode: 0, stdout: [...images.values()].map((image) => image.Id).join("\n") };
         if (argv[0] === "image" && argv[1] === "inspect")
           return { exitCode: images.has(argv[2]!) ? 0 : 1, stdout: JSON.stringify([images.get(argv[2]!)]) };
-        if (argv[0] === "buildx" || (argv[0] === "container" && argv[1] === "update"))
-          return { exitCode: 0, stdout: "" };
+        const setup = builder.run(argv);
+        if (setup) return setup;
         if (argv[0] !== "build") throw Error("Unexpected Docker operation");
         builds++;
         if (failureOutput) return { exitCode: 1, stdout: "", stderr: failureOutput };
@@ -63,7 +112,7 @@ test("snapshot builds mount credentials privately, publish automatic ownership l
           expect(argv.join(" ")).not.toContain(token);
           expect(timeout).toEqual({ timeoutMs: 60000, githubBuildToken: token });
           expect(argv).toContain("--load");
-          expect(argv).toContain("--builder");
+          expect(argv[argv.indexOf("--builder") + 1]).toBe(builder.name);
           expect(argv).toContain("id=github,type=env,env=ARMADA_SNAPSHOT_GITHUB_TOKEN");
           expect((await lstat(directory)).mode & 0o777).toBe(0o700);
           for (const path of [
@@ -81,7 +130,25 @@ test("snapshot builds mount credentials privately, publish automatic ownership l
           expect(dockerfile).toContain(`FROM ghcr.io/the-vibe-company/armada-sandbox@sha256:${"a".repeat(64)}\n`);
           expect(dockerfile).toContain("uid=0,gid=0,mode=0400");
           const lines = dockerfile.trimEnd().split("\n");
-          expect(lines.find((line) => line.startsWith("RUN set -eu"))).toContain("python3-pip");
+          const baseline = lines.find((line) => line.startsWith("RUN --mount=type=cache"))!;
+          for (const cache of ["apt", "npm", "uv"])
+            expect(baseline).toContain(`target=/var/cache/armada-${cache},sharing=locked`);
+          const probe = baseline
+            .replace(/^RUN (?:--mount=type=cache,\S+ )+/, "")
+            .replaceAll(snapshotBaselineVerify, 'test -f "$1"')
+            .replace(
+              shellQuote(snapshotBaselineCachedInstall()),
+              shellQuote(`printf fallback && touch ${shellQuote(join(directory, "verified"))}`),
+            );
+          const verified = join(directory, "verified");
+          const runBaseline = () => Bun.spawnSync(["/bin/sh", "-c", probe, "_", verified]);
+          const fallback = runBaseline();
+          expect(fallback.exitCode).toBe(0);
+          expect(fallback.stdout.toString()).toBe("fallback");
+          const preinstalled = runBaseline();
+          expect(preinstalled.exitCode).toBe(0);
+          expect(preinstalled.stdout.toString()).toBe("");
+          await rm(verified);
           expect(lines.at(-2)).toBe("USER 1000:1000");
           const verification = lines.at(-1)!;
           expect(verification).toStartWith("RUN ");
@@ -92,7 +159,19 @@ test("snapshot builds mount credentials privately, publish automatic ownership l
           expect(await readFile(join(directory, "public/checkout.sh"), "utf8")).toContain(
             "git clone --depth=1 --branch 'main' --single-branch https://github.com/example/project.git /home/user/project",
           );
-          expect(dockerfile).toContain("python3 /opt/armada-build/supervise.py /opt/armada-build/init-0.sh");
+          const step = "python3 -I /opt/armada-build/supervise.py /opt/armada-build/init-0.sh";
+          const init = dockerfile.match(/\{ python3 -I [^\n]+?armada_init_step=1' >&2; exit 1; \}; \}/)?.[0];
+          expect(init).toBeDefined();
+          const failedInit = Bun.spawnSync([
+            "/bin/sh",
+            "-c",
+            init!.replace(step, "sh -c 'echo private-output >&2; exit 3'"),
+          ]);
+          expect(failedInit.exitCode).toBe(1);
+          expect(failedInit.stdout.toString()).toBe("");
+          expect(failedInit.stderr.toString().trim()).toBe("armada_phase=init armada_init_step=1");
+          const supervisor = await readFile(join(directory, "public/supervise.py"), "utf8");
+          for (const bin of [".local/bin", ".bun/bin", ".cargo/bin"]) expect(supervisor).toContain(`home+'/${bin}'`);
           expect(dockerfile).not.toContain("exit 0");
           expect(dockerfile.indexOf("/opt/armada-build/init-0.sh")).toBeLessThan(
             dockerfile.indexOf("/opt/armada-build/init-1.sh"),
@@ -127,8 +206,9 @@ test("snapshot builds mount credentials privately, publish automatic ownership l
       },
     },
   });
-  const built = await executor.buildSnapshot(job);
-  if (proofFailure) throw proofFailure;
+  const built = await executor.buildSnapshot(job).catch((error: unknown) => {
+    throw proofFailure ?? error;
+  });
   expect(built).toEqual({ imageId: `sha256:${"b".repeat(64)}`, baselineVersion: SNAPSHOT_BASELINE_VERSION });
   await expect(lstat(directory)).rejects.toMatchObject({ code: "ENOENT" });
   expect(await executor.buildSnapshot(job, true)).toEqual(built);
@@ -141,16 +221,24 @@ test("snapshot builds mount credentials privately, publish automatic ownership l
   expect(setup).toContain(`memory-swap=${memory}`);
   expect(setup).toContain("cpu-period=100000");
   expect(Number(setup.find((arg) => arg.startsWith("cpu-quota="))!.slice(10))).toBeGreaterThan(0);
-  const processLimit = commands.findIndex((args) => args[0] === "container" && args[1] === "update");
-  expect(commands[processLimit]).toEqual([
+  const limitUpdate = commands.findIndex((args) => args[0] === "container" && args[1] === "update");
+  expect(commands[limitUpdate]).toEqual([
     "container",
     "update",
+    "--memory",
+    "1073741824",
+    "--memory-swap",
+    "1073741824",
+    "--cpu-period",
+    "100000",
+    "--cpu-quota",
+    "100000",
     "--pids-limit",
     "4096",
-    `buildx_buildkit_armada-builder-${id}0`,
+    `buildx_buildkit_${builder.name}0`,
   ]);
-  expect(processLimit).toBeLessThan(commands.findIndex((args) => args[0] === "build"));
-  expect(commands).toContainEqual(["buildx", "rm", "--force", `armada-builder-${id}`]);
+  expect(limitUpdate).toBeLessThan(commands.findIndex((args) => args[0] === "build"));
+  expect(commands.some((args) => args[0] === "buildx" && args[1] === "rm")).toBe(false);
   const image = [...images.values()][0]!;
   delete image.Config.Labels["dev.armada.environment.baseline-version"];
   expect(await executor.buildSnapshot(job, true)).toEqual({ imageId: built.imageId, baselineVersion: null });
@@ -161,6 +249,12 @@ test("snapshot builds mount credentials privately, publish automatic ownership l
   await expect(executor.buildSnapshot(job, true)).rejects.toThrow("Docker snapshot build failed or outcome unknown.");
   expect(builds).toBe(1);
   images.clear();
+  await executor.buildSnapshot(job);
+  expect(commands.filter((args) => args[0] === "buildx" && args[1] === "create")).toHaveLength(1);
+  expect(commands.filter((args) => args[0] === "container" && args[1] === "update")).toHaveLength(1);
+  images.clear();
+  builder.config.PidsLimit = 0;
+  builder.config.CpuQuota = 200000;
   failureOutput = `#22 0.05 ARMADA_BASELINE_${SNAPSHOT_BASELINE_VERSION}_FAILED jq\nproject output`;
   await expect(executor.buildSnapshot(job)).rejects.toThrow(
     `Snapshot baseline ${SNAPSHOT_BASELINE_VERSION} requires a working jq`,
@@ -170,6 +264,21 @@ test("snapshot builds mount credentials privately, publish automatic ownership l
     message: "Snapshot checkout ref was not found.",
     index: 1,
   });
+  expect(builder.config).toMatchObject({ PidsLimit: 4096, CpuQuota: 100000 });
+  expect(commands.filter((args) => args[0] === "container" && args[1] === "update")).toHaveLength(2);
+  const log = spyOn(console, "error");
+  try {
+    failureOutput =
+      "#21 0.02 armada_phase=init armada_init_step=9\n#21 0.03 private-output\n#21 0.04 armada_phase=init armada_init_step=2\n";
+    await expect(executor.buildSnapshot(job)).rejects.toThrow("Docker snapshot build failed or outcome unknown.");
+    expect(log.mock.calls).toEqual([[`Docker snapshot build ${id}: armada_phase=init armada_init_step=2`]]);
+  } finally {
+    log.mockRestore();
+  }
+  const builtBeforeDrift = builds;
+  builder.endpoint = "unix:///different/docker.sock";
+  await expect(executor.buildSnapshot(job)).rejects.toThrow("Docker snapshot build failed or outcome unknown.");
+  expect(builds).toBe(builtBeforeDrift);
 });
 
 test("multi-org snapshot builds isolate per-installation BuildKit secrets without leaking tokens", async () => {
@@ -205,15 +314,17 @@ test("multi-org snapshot builds isolate per-installation BuildKit secrets withou
   let checkout = "";
   let errOut: string | undefined;
   const images = new Map<string, { Id: string; Config: { Labels: Record<string, string> } }>();
+  const installationId = "11111111-1111-1111-1111-111111111111";
+  const builder = builderCommands(installationId);
   const exec = createDockerMachineExecutor({
-    installationId: "11111111-1111-1111-1111-111111111111",
+    installationId,
     hostId: "22222222-2222-4222-8222-222222222222",
     now: () => 1000,
     cli: {
       async run(argv, _stdin, opts) {
         if (argv[0] === "image" && argv[1] === "inspect")
           return { exitCode: images.has(argv[2]!) ? 0 : 1, stdout: JSON.stringify([images.get(argv[2]!)]) };
-        if (argv[0] !== "build") return { exitCode: 0, stdout: "" };
+        if (argv[0] !== "build") return builder.run(argv) ?? { exitCode: 0, stdout: "" };
         if (errOut) return { exitCode: 1, stdout: "", stderr: errOut };
         expect(opts).toEqual({ timeoutMs: 60000, githubBuildToken: enc });
         const script = join(argv.at(-1)!, "public/checkout.sh");
@@ -252,4 +363,110 @@ test("multi-org snapshot builds isolate per-installation BuildKit secrets withou
   errOut = undefined;
   const badJob = { ...job, build: { ...job.build, token: encode([{ scope: "acme_emu", token: tA }]) } };
   await expect(exec.buildSnapshot(badJob)).rejects.toThrow("Docker snapshot build failed or outcome unknown.");
+});
+
+function scanTestDirectory(directory: string) {
+  let script = goldenScanScript()
+    .replace("roots='/home/user /root /tmp'", `roots=${shellQuote(directory)}`)
+    .replace("/proc/[0-9]*/comm", `${shellQuote(directory)}/proc/[0-9]*/comm`);
+  if (process.platform !== "linux") {
+    const filesystemPass = script.indexOf("\nscan_roots=()");
+    const historyPass = script.search(/\nfor root in "\$\{scan_roots\[@\]\}"; do/);
+    expect(filesystemPass).toBeGreaterThan(0);
+    expect(historyPass).toBeGreaterThan(filesystemPass);
+    script = `${script.slice(0, filesystemPass)}\nscan_roots=("$roots")${script.slice(historyPass)}`;
+  }
+  const result = Bun.spawnSync(["bash", "-c", script]);
+  const output = result.stdout.toString();
+  expect(output + result.stderr.toString()).not.toContain("B".repeat(36));
+  return { status: result.exitCode, output };
+}
+
+test.each(["blob", "tree"])("streaming secret scan rejects a token in a packed Git %s", async (kind) => {
+  const directory = await mkdtemp(join(tmpdir(), "armada-scan-"));
+  const repo = join(directory, "test repo");
+  const token = kind === "tree" ? "ghp_" + "B".repeat(36) : "github_pat_" + "A".repeat(131_050) + "_" + "B".repeat(36);
+  const filename = kind === "tree" ? token : "dev/fixture.txt";
+  const fixture = join(repo, filename);
+  const git = (...args: string[]) => {
+    const result = Bun.spawnSync([
+      "git",
+      "-c",
+      "user.email=test@example.com",
+      "-c",
+      "user.name=Test",
+      "-c",
+      "commit.gpgsign=false",
+      "-C",
+      repo,
+      ...args,
+    ]);
+    expect(result.exitCode).toBe(0);
+    return result.stdout.toString().trim();
+  };
+  try {
+    await mkdir(repo);
+    git("init", "-q");
+    if (kind === "blob") await mkdir(join(repo, "dev"));
+    await writeFile(fixture, kind === "tree" ? "clean" : Buffer.from("\0ghp_" + "B".repeat(36)));
+    if (process.platform === "linux")
+      expect(scanTestDirectory(directory)).toMatchObject({
+        status: 97,
+        output: expect.stringContaining(kind === "tree" ? "path_name" : "file_content"),
+      });
+    if (kind === "blob") await writeFile(fixture, Buffer.from("\0" + token));
+    git("add", "--all");
+    git("commit", "-qm", "add fixture");
+    const commit = git("rev-parse", "HEAD");
+    const object = git("rev-parse", kind === "tree" ? "HEAD^{tree}" : `HEAD:${filename}`);
+    await rm(fixture);
+    git("add", "--all");
+    git("commit", "-qm", "remove fixture");
+    git("gc", "--quiet");
+    const packDir = join(repo, ".git/objects/pack");
+    const pack = (await readdir(packDir)).find((file) => file.endsWith(".pack"));
+    expect(pack).toBeDefined();
+    if (kind === "tree") {
+      const bare = join(directory, "bare");
+      expect(Bun.spawnSync(["git", "clone", "--bare", "--quiet", repo, bare]).exitCode).toBe(0);
+      await rm(repo, { recursive: true });
+    }
+    const result = scanTestDirectory(directory);
+    expect(result.status).toBe(97);
+    const introducing = kind === "blob" && process.platform === "linux" ? ` ${commit}` : "";
+    expect(result.output).toContain(`git_object ${object}${introducing}`);
+    if (kind === "blob") {
+      const index = join(packDir, pack!.replace(/\.pack$/, ".idx"));
+      await rm(index);
+      await writeFile(index, "invalid index");
+      expect(scanTestDirectory(directory).status).toBe(95);
+      if (process.platform === "linux") {
+        await writeFile(join(packDir, "unexpected.keep"), "ghp_" + "A".repeat(36));
+        expect(scanTestDirectory(directory)).toMatchObject({
+          status: 97,
+          output: expect.stringContaining("file_content git_storage"),
+        });
+      }
+    }
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("an invalid nested Git directory fails closed even under a valid repository", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "armada-scan-"));
+  try {
+    expect(Bun.spawnSync(["git", "init", "-q", directory]).exitCode).toBe(0);
+    await mkdir(join(directory, "nested/.git"), { recursive: true });
+    expect(scanTestDirectory(directory).status).toBe(95);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("the release image runs the shared baseline installer and verifier", async () => {
+  const dockerfile = await Bun.file(new URL("../../../images/sandbox/Dockerfile", import.meta.url)).text();
+  expect(dockerfile).toContain("console.log(snapshotBaselineInstall()); console.log(snapshotBaselineVerify)");
+  expect(dockerfile).toContain("from=build,source=/snapshot-baseline.sh,target=/snapshot-baseline.sh");
+  expect(dockerfile).toContain("/bin/sh /snapshot-baseline.sh");
 });

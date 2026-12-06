@@ -26,15 +26,70 @@ export { SKILLPACK_TOKEN_PATTERN } from "./skillpack-token.ts";
 /** Where a token could land: the repos' working trees, root's home (some tooling runs as root) and /tmp. */
 const SCAN_ROOTS = "/home/user /root /tmp";
 
+// Read Git's batch protocol by byte length so object content cannot impersonate a header.
+const scanGitObjects = String.raw`import re
+import subprocess
+import sys
+import threading
+
+pattern = re.compile(sys.argv[1].encode("ascii"))
+partial_pat = re.compile(rb"github_pat_[A-Za-z0-9]{20,}(?:_[A-Za-z0-9]{0,35})?\Z")
+header_pattern = re.compile(rb"([0-9a-f]{40}|[0-9a-f]{64}) (blob|commit|tag|tree) ([0-9]{1,20})\n")
+git = subprocess.Popen(sys.argv[2:], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+git_error = False
+
+def drain_stderr():
+    global git_error
+    while git.stderr.read(65536):
+        git_error = True
+
+drain = threading.Thread(target=drain_stderr)
+drain.start()
+hit = None
+try:
+    while header := git.stdout.readline(128):
+        record = header_pattern.fullmatch(header)
+        if not record:
+            raise ValueError("invalid Git batch header")
+        sha, kind, size = record.groups()
+        remaining = int(size)
+        tail = b""
+        while remaining:
+            count = min(remaining, 65536)
+            chunk = git.stdout.read(count)
+            if len(chunk) != count:
+                raise ValueError("truncated Git object")
+            remaining -= count
+            if hit is None:
+                window = tail + chunk
+                if pattern.search(window):
+                    hit = (sha, kind)
+                else:
+                    tail = window[-512:]
+                    # Preserve the prefix if a long first segment outlives the overlap.
+                    partial = partial_pat.search(window)
+                    if partial and partial.start() < len(window) - len(tail):
+                        tail = b"github_pat_" + tail
+        if git.stdout.read(1) != b"\n":
+            raise ValueError("invalid Git batch delimiter")
+finally:
+    git.stdout.close()
+    status = git.wait()
+    drain.join()
+if status or git_error:
+    sys.exit(95)
+if hit:
+    print(hit[0].decode("ascii"), hit[1].decode("ascii"))
+`;
+
 /**
  * The fail-closed check before a golden builder may be snapshotted: no GitHub token anywhere on
  * its disk. Three exit codes, none of which is a bare 0/1 a future caller could misread: `97` is a
  * token found, `95` is the scan itself failing to run (a permission or I/O error, or git refusing
  * to answer), and anything else (a crash) is also treated as a failure. A real error is never
  * confused with "nothing found": `grep` exits 1 for no match and 2+ for a real failure, and only
- * the latter stops the scan itself; `git`'s own exit code is always checked on its own (via
- * `PIPESTATUS` where `cat-file` is piped straight into `grep`, or a dedicated exit check where it
- * is not), never conflated with grep's. A root we were never granted any access to at
+ * the latter stops the scan itself. The Git batch reader checks framing and Git's own
+ * diagnostics and exit code before reporting a result. A root we were never granted any access to at
  * all (the ordinary case for `/root` under the sandbox's own unprivileged user) is skipped, not an
  * error: there is nothing a process with no access to a tree could have put there, or could have
  * hidden from this scan by chmod-ing one file inside a tree we *do* otherwise own. Only filenames
@@ -115,7 +170,7 @@ export function goldenScanScript(extraRoots: readonly string[] = [], repositoryD
     "    count=${counts[$location]:-0}",
     '    if [ "$count" -gt 0 ]; then printf "ARMADA_SCAN_MATCH %s %s %s\n" "$surface" "$location" "$count"; fi',
     "  done",
-    "  return 0",
+    "  return $((97 * located))",
     "}",
     // The working tree and dotfiles (shell history, credential caches, .git/config and its other
     // plain-text metadata: a credential helper or a remote URL can carry a token) across every
@@ -128,62 +183,64 @@ export function goldenScanScript(extraRoots: readonly string[] = [], repositoryD
     // list it) — grep then exits 2 for "permission denied" on the directory itself, which is not
     // the same as a hidden file inside a root we do own, and must not fail the scan closed: skip a
     // root outright when we cannot even read or search it, the same way a missing one is skipped.
+    "scan_roots=()",
     "for root in $roots; do",
     '  [ -d "$root" ] || continue',
     '  [ -r "$root" ] && [ -x "$root" ] || continue',
+    '  scan_roots+=("$root")',
     // Paths can themselves leak a token; test NUL-separated names without ever printing one.
-    '  find "$root" -print0 2>/dev/null | grep -zEa "$pattern" 2>/dev/null | scan_counts path_name',
+    '  find "$root" -print0 2>/dev/null | LC_ALL=C grep -zEa "$pattern" 2>/dev/null | scan_counts path_name',
     '  path_statuses=("${PIPESTATUS[@]}")',
-    "  path_status=${path_statuses[1]}",
-    '  if [ "${path_statuses[0]}" -ne 0 ] || [ "${path_statuses[2]}" -ne 0 ]; then exit 95; fi',
-    '  if [ "$path_status" -eq 0 ]; then exit 97; fi',
-    '  if [ "$path_status" -gt 1 ]; then exit 95; fi',
-    '  grep -rlaZE --exclude-dir=proc --exclude-dir=sys --exclude-dir=dev "$pattern" "$root" 2>/dev/null | scan_counts file_content',
+    '  if [ "${path_statuses[0]}" -ne 0 ] || [ "${path_statuses[1]}" -gt 1 ]; then exit 95; fi',
+    '  if [ "${path_statuses[2]}" -ne 0 ]; then exit "${path_statuses[2]}"; fi',
+    // Skip indexed Git pack bodies only. Names, pack sidecars and orphan files are still scanned.
+    '  find "$root" -regextype posix-extended \\( -type d \\( -path /proc -o -path /sys -o -path /dev \\) \\) -prune -o \\( -type f -regex \'.*/\\.git/objects/pack/pack-([a-f0-9]{40}|[a-f0-9]{64})\\.pack\' -exec bash -c \'git_dir=${1%/objects/pack/*}; test ! -e "$git_dir/commondir" && test ! -L "$git_dir/commondir" && test -f "${1%.pack}.idx"\' _ {} \\; \\) -o -type f -print0 2>/dev/null |',
+    '    xargs -0r bash -c \'pattern=$1; shift; LC_ALL=C grep -laZE "$pattern" -- "$@" 2>/dev/null; [ "$?" -le 1 ]\' _ "$pattern" | scan_counts file_content',
     '  content_statuses=("${PIPESTATUS[@]}")',
-    "  status=${content_statuses[0]}",
-    '  if [ "${content_statuses[1]}" -ne 0 ]; then exit 95; fi',
-    '  if [ "$status" -eq 0 ]; then exit 97; fi',
-    '  if [ "$status" -gt 1 ]; then exit 95; fi',
+    '  if [ "${content_statuses[0]}" -ne 0 ] || [ "${content_statuses[1]}" -ne 0 ]; then exit 95; fi',
+    '  if [ "${content_statuses[2]}" -ne 0 ]; then exit "${content_statuses[2]}"; fi',
     "done",
-    // Git history, reachable and unreachable objects alike: a token committed, then amended or reset
-    // away, still exists as a loose object until a `git gc` that this flow never runs. `--batch-all-
-    // objects` lists every object in the database directly, not just what `git log` can reach from a
-    // ref, written to its own temp file so the listing command's own exit code is checked on its own.
-    // Blobs, commits and tags are all read as text (trees are skipped: they list other objects' hashes
-    // and names, never file content); each is streamed straight from `cat-file -p` into `grep` over a
-    // pipe, so no expanded plaintext object ever touches disk, and `PIPESTATUS` keeps git's exit code
-    // and grep's distinct rather than conflating them into one combined status.
-    "for gitdir in $(find $roots -maxdepth 8 -type d -name .git 2>/dev/null); do",
-    '  repo=$(dirname "$gitdir")',
-    "  objects_file=$(mktemp)",
-    '  git -c safe.directory="$repo" -C "$repo" cat-file --batch-all-objects --batch-check="%(objectname) %(objecttype)" >"$objects_file" 2>/dev/null',
-    "  list_status=$?",
-    '  if [ "$list_status" -ne 0 ]; then rm -f "$objects_file"; exit 95; fi',
-    '  while IFS=" " read -r sha kind; do',
-    '    case "$kind" in',
-    "      blob|commit|tag) ;;",
-    "      tree) continue ;;",
-    // git itself could not account for this object (reported as e.g. "missing" on a corrupted
-    // database): a scan that cannot inspect every object cannot say the builder is clean.
-    '      *) rm -f "$objects_file"; exit 95 ;;',
+    // Git history includes reachable and unreachable objects alike: material removed by an
+    // amend or reset can remain in loose objects or in a pack with no reference to it.
+    // Tree objects also carry names of paths that no longer exist in the working tree. Scan their
+    // expanded bytes along with the contents of blobs, commit messages, and annotated tags.
+    // The object scan streams expanded bytes in memory and returns only the first matching hash
+    // and type after a successful scan. Warnings from Git also fail closed, because corrupt packs
+    // can be ignored by Git with an otherwise successful exit status.
+    // Looking up an introducing commit is optional diagnostic work after a confirmed hit.
+    'for root in "${scan_roots[@]}"; do',
+    '  find "$root" \\( -name .git \\( -type d -o -type f \\) -o -name HEAD -type f \\) -print0 2>/dev/null |',
+    '  { seen=(); while IFS= read -r -d "" entry; do',
+    "    case $entry in",
+    "      */.git) repo=${entry%/.git}; gitdir=$entry",
+    '        if [ -f "$entry" ]; then',
+    "          LC_ALL=C grep -q '^gitdir: ' \"$entry\" 2>/dev/null || continue",
+    "          gitdir=$(/usr/bin/git rev-parse --resolve-git-dir \"$entry\" 2>/dev/null && printf .) || exit 95; gitdir=${gitdir%$'\\n.'}",
+    "        fi ;;",
+    "      */.git/HEAD) continue ;;",
+    "      */HEAD) gitdir=${entry%/HEAD}; repo=$gitdir",
+    '        [ -d "$gitdir/objects" ] && [ -f "$gitdir/config" ] || continue ;;',
     "    esac",
-    '    git -c safe.directory="$repo" -C "$repo" cat-file -p "$sha" 2>/dev/null | grep -aE "$pattern" >/dev/null 2>/dev/null',
-    '    statuses=("${PIPESTATUS[@]}")',
-    '    if [ "${statuses[0]}" -ne 0 ]; then rm -f "$objects_file"; exit 95; fi',
-    '    if [ "${statuses[1]}" -eq 0 ]; then',
-    "      commit=-",
-    '      if [ "$kind" = commit ]; then commit=$sha; elif [ "$kind" = blob ] && command -v timeout >/dev/null 2>&1; then',
-    '        commits=$(timeout 1s git -c safe.directory="$repo" -C "$repo" log --all --reverse --topo-order --format=%H --find-object="$sha" 2>/dev/null)',
-    "        if [ \"$?\" -eq 0 ]; then commit=${commits%%$'\\n'*}; fi",
-    "      fi",
-    '      [[ "$commit" =~ ^([a-f0-9]{40}|[a-f0-9]{64})$ ]] || commit=-',
-    '      scan_report_location git_object "$repo" "$sha" "$commit"',
-    '      printf "ARMADA_SCAN_MATCH git_object git_storage 1\\n"',
-    '      rm -f "$objects_file"; exit 97',
+    '    if [ -d "$gitdir/objects" ] && { [ -e "$gitdir/commondir" ] || [ -L "$gitdir/commondir" ]; }; then exit 95; fi',
+    '    gitdir=$(cd -P -- "$gitdir" 2>/dev/null && printf "%s." "$PWD") || exit 95; gitdir=${gitdir%.}',
+    '    for scanned in "${seen[@]+"${seen[@]}"}"; do [ "$scanned" != "$gitdir" ] || continue 2; done',
+    '    seen+=("$gitdir")',
+    `    hit=$(GIT_NO_LAZY_FETCH=1 env -u GIT_COMMON_DIR -u GIT_OBJECT_DIRECTORY /usr/bin/python3 -I -S -c ${shellQuote(scanGitObjects)} "$pattern" /usr/bin/git -c safe.directory="$repo" -C "$repo" --git-dir="$gitdir" cat-file --batch-all-objects --unordered --batch 2>/dev/null) || exit 95`,
+    '    [ -n "$hit" ] || continue',
+    '    read -r sha kind <<< "$hit"',
+    "    commit=-",
+    '    if [ "$kind" = commit ]; then commit=$sha; elif [ "$kind" = blob ] && command -v timeout >/dev/null 2>&1; then',
+    '      commits=$(GIT_NO_LAZY_FETCH=1 env -u GIT_COMMON_DIR -u GIT_OBJECT_DIRECTORY timeout 1s /usr/bin/git -c safe.directory="$repo" -C "$repo" --git-dir="$gitdir" log --all --reverse --topo-order --format=%H --find-object="$sha" 2>/dev/null)',
+    "      if [ \"$?\" -eq 0 ]; then commit=${commits%%$'\\n'*}; fi",
     "    fi",
-    '    if [ "${statuses[1]}" -gt 1 ]; then rm -f "$objects_file"; exit 95; fi',
-    '  done <"$objects_file"',
-    '  rm -f "$objects_file"',
+    '    [[ "$commit" =~ ^([a-f0-9]{40}|[a-f0-9]{64})$ ]] || commit=-',
+    '    scan_report_location git_object "$repo" "$sha" "$commit"',
+    '    printf "ARMADA_SCAN_MATCH git_object git_storage 1\\n"',
+    "    exit 97",
+    "  done; }",
+    '  git_statuses=("${PIPESTATUS[@]}")',
+    '  if [ "${git_statuses[1]}" -eq 97 ]; then exit 97; fi',
+    '  if [ "${git_statuses[0]}" -ne 0 ] || [ "${git_statuses[1]}" -ne 0 ]; then exit 95; fi',
     "done",
     "exit 0",
   ].join("\n");
