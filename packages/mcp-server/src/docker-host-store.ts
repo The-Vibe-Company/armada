@@ -64,6 +64,7 @@ import type { DockerStopIntent } from "./jobs/stop.ts";
 import {
   createJobsStore,
   dockerStopPending,
+  JOBS_WAKE,
   jobRequestKey,
   recordDockerRestoreEvidence,
   wakeSandboxJobs,
@@ -80,10 +81,10 @@ import {
   clearMissingDockerRetentionDeadlines,
   failDockerStartup,
   recordDockerCleanupReceipt,
-  recordDockerRetentionDeadline,
+  recordDockerRetentionDeadlines,
   transitionSandbox,
 } from "./sandbox-lifecycle.ts";
-import { deferTransactionWake } from "./wake-bus.ts";
+import { broadcastTransactionWake, deferTransactionWake, eventFeedWakeKey } from "./wake-bus.ts";
 
 type Actor = { userId: string; orgId: string };
 type Job = DockerHostJob;
@@ -424,7 +425,7 @@ export function createDockerHostStore(sql: Sql, key: string) {
     if (inserted.rows.length) {
       // The SQL adapter publishes after the outer transaction commits, including
       // enqueues made through a scoped transaction owned by another service.
-      deferTransactionWake(tx, `host:${hostId}`);
+      await broadcastTransactionWake(tx, `host:${hostId}`);
       noteAdmission();
     }
     return { requestId: job.requestId };
@@ -1202,6 +1203,155 @@ export function createDockerHostStore(sql: Sql, key: string) {
       [hostId],
     );
   }
+  type RetentionReport = {
+    retentionSeconds: number;
+    nextCleanupAt: string | null;
+    deadlines?: { sandboxId: string; generation: string; deadline: string }[];
+  };
+
+  type UpdateReport = ReturnType<typeof parseDockerHostUpdateReport>;
+  async function updateOffer(tx: Sql, host: Host, target: string, report: UpdateReport) {
+    const row = (
+      await tx.query<{
+        update_policy: DockerHostUpdatePolicy;
+        pinned_version: string | null;
+        update_requested: boolean;
+        draining: boolean;
+      }>(
+        `select update_policy,pinned_version,update_requested,(${hostDrainingSql("h")}) as draining
+       from public.docker_hosts h where id=$1`,
+        [host.id],
+      )
+    ).rows[0];
+    if (!row) return deny();
+    if (report) {
+      const result = {
+        ...report,
+        at: report.at ?? new Date().toISOString(),
+        daemonAt: report.at,
+      } satisfies DockerHostUpdateResult & { daemonAt: string | null };
+      await tx.query(
+        `update public.docker_hosts set last_update_result=jsonb_set(
+           $2::jsonb,'{daemonAt}',coalesce(to_jsonb($3::text),last_update_result->'daemonAt','null'::jsonb))
+         where id=$1
+         and (last_update_result->>'daemonAt' is null
+           or (last_update_result->>'daemonAt')::timestamptz < $3::timestamptz
+           or ($3::timestamptz is null and
+             string_to_array($2::jsonb->>'version','.')::integer[] >
+             string_to_array(last_update_result->>'version','.')::integer[]))
+         and (last_update_result - array['at','daemonAt'] is distinct from $2::jsonb - array['at','daemonAt']
+           or ($3::timestamptz is not null and last_update_result->>'daemonAt' is distinct from $2::jsonb->>'daemonAt'))`,
+        [host.id, JSON.stringify(result), report.at],
+      );
+    }
+    const offer =
+      !row.draining &&
+      (row.update_policy === "pinned"
+        ? row.pinned_version === target
+        : row.update_policy === "automatic" || row.update_requested);
+    if (row.update_requested && offer)
+      await tx.query("update public.docker_hosts set update_requested=false where id=$1", [host.id]);
+    return { updatePolicy: row.update_policy, ...(offer ? { targetVersion: target } : {}) };
+  }
+  async function retentionForHost(tx: Sql, host: Host, report?: RetentionReport) {
+    if (report) {
+      await tx.query(
+        "update public.docker_hosts set reported_retention_seconds=$2,next_cleanup_at=case when retention_seconds is null or retention_seconds=$2 then $3::timestamptz else null end where id=$1",
+        [host.id, report.retentionSeconds, report.nextCleanupAt],
+      );
+      // A host that speaks this protocol reports every obligation it holds.
+      // Clear deadlines it no longer holds (resumed, deleted, lost state) so a
+      // stale one cannot fence a resume the daemon would never delete.
+      // Persist the exact deadline the daemon will delete at, keyed to the
+      // generation it belongs to. A stale report for a superseded generation
+      // must not fence a newer one, so match on the current generation.
+      if (report.deadlines) {
+        for (const entry of report.deadlines) {
+          id(entry.sandboxId);
+          id(entry.generation);
+          if (!Number.isFinite(Date.parse(entry.deadline))) deny();
+        }
+        await clearMissingDockerRetentionDeadlines(tx, host.id, report.deadlines);
+        await recordDockerRetentionDeadlines(tx, host.id, report.deadlines);
+      }
+    }
+    const retention = await tx.query<{ retention_seconds: number | null }>(
+      "select retention_seconds from public.docker_hosts where id=$1",
+      [host.id],
+    );
+    return { hostId: host.id, retentionSeconds: retention.rows[0]?.retention_seconds ?? undefined };
+  }
+  async function restoreRecoveryForHost(tx: Sql, host: Host, installationId: string, running: readonly string[]) {
+    const {
+      rows: [row],
+    } = await tx.query<StoredJob>(
+      `select h.* from public.docker_host_jobs h
+       join public.docker_machine_bindings b on b.daemon_generation=h.request_id and b.host_id=h.host_id
+       join public.jobs j on j.sandbox_id=b.sandbox_id and j.generation=b.machine_generation and j.kind='resume'
+       where h.host_id=$1 and h.bound_operation='restore' and h.cancelled_at is not null
+         and b.installation_id=$2 and b.sandbox_id=h.bound_sandbox_id and not(h.request_id=any($3::uuid[]))
+         and coalesce(j.outcome->'evidence',j.outcome)->>'restoreDelivered'='true'
+       order by h.position limit 1`,
+      [host.id, installationId, running],
+    );
+    if (!row) return undefined;
+    const job = await readJob(row);
+    if (job.operation !== "restore") deny();
+    return job;
+  }
+  async function pendingStartsForHost(tx: Sql, host: Host, installationId: string, supportsRestore: boolean) {
+    const rows = (
+      await tx.query<{ bound_sandbox_id: string; docker_generation: string }>(
+        `select distinct s.id as bound_sandbox_id,s.docker_generation
+         from public.docker_host_jobs j join public.sandboxes s on s.id=j.bound_sandbox_id
+         where j.host_id=$1 and j.outcome is null and j.bound_operation ='bootstrap'
+           and s.provider='docker' and s.docker_host_id=$1 and s.docker_installation_id=$2
+         order by s.id`,
+        [host.id, installationId],
+      )
+    ).rows;
+    const pending = new Map(
+      rows.map(({ bound_sandbox_id: sandboxId, docker_generation: generation }) => [
+        `${sandboxId}/${generation}`,
+        { sandboxId, generation },
+      ]),
+    );
+    if (supportsRestore) {
+      const restores = await tx.query<StoredJob>(
+        `select j.* from public.docker_host_jobs j
+         where j.host_id=$1 and j.bound_operation='restore' and j.outcome is null order by j.position`,
+        [host.id],
+      );
+      for (const row of restores.rows) {
+        try {
+          const job = await admitRestore(tx, row, host, installationId);
+          for (const { sandboxId, generation } of [job.request, job.predecessor.request]) {
+            pending.set(`${sandboxId}/${generation}`, { sandboxId, generation });
+          }
+        } catch (error) {
+          if (!(error instanceof DockerHostDenied)) throw error;
+        }
+      }
+    }
+    return [...pending.values()];
+  }
+  async function limitsForHost(tx: Sql, host: Host) {
+    const row = (
+      await tx.query<DockerPolicyRow>(
+        "select machine_cpus,machine_memory_bytes,sandbox_cpus,sandbox_memory_bytes,max_sandboxes,available_cpus,available_memory_bytes from public.docker_hosts where id=$1",
+        [host.id],
+      )
+    ).rows[0]!;
+    try {
+      return hostResourcePolicy(row)?.perSandbox;
+    } catch (error) {
+      if (error instanceof DockerLimitsRefused) return undefined;
+      throw error;
+    }
+  }
+  async function heartbeat(tx: Sql, hostId: string) {
+    await tx.query("update public.docker_hosts set last_seen_at=now() where id=$1", [hostId]);
+  }
   const store = {
     list(actor: Actor): Promise<DockerHostSummary[]> {
       return transaction(async (tx) => {
@@ -1249,7 +1399,7 @@ export function createDockerHostStore(sql: Sql, key: string) {
               when ${hostDrainingSql("h")} then 'draining'
               when h.hash is not null and h.registration_hash is null
                 and exists(select 1 from public.members m where m.org_id=h.org_id and m.user_id=h.owner_id)
-                and h.last_seen_at>=now()-interval '60 seconds' then 'online'
+                and h.last_seen_at>now()-interval '90 seconds' then 'online'
               else 'offline' end as state,
             h.retention_seconds,h.reported_retention_seconds,h.next_cleanup_at,h.disk_free_bytes,h.stopped_sandbox_bytes,h.created_at,h.last_seen_at,h.revoked_at,h.daemon_version,h.daemon_protocol,h.name,h.owner_id,h.resource_policy_version,h.machine_cpus,h.machine_memory_bytes,h.available_cpus,h.available_memory_bytes,h.sandbox_cpus,h.sandbox_memory_bytes,h.max_sandboxes,
             h.update_policy,h.pinned_version,h.update_requested,h.last_update_result - 'daemonAt' as last_update_result,
@@ -1314,55 +1464,25 @@ export function createDockerHostStore(sql: Sql, key: string) {
         }
       });
     },
-    updateOffer(
+    finishPoll(
       hostToken: string,
       installationId: string,
-      target: string,
-      report: ReturnType<typeof parseDockerHostUpdateReport>,
+      supportsRestore: boolean,
+      supportsLimits: boolean,
+      offerRequest?: { target: string; report: UpdateReport },
     ) {
       return transaction(async (tx) => {
-        const host = await authenticate(tx, hostToken, installationId);
-        const row = (
-          await tx.query<{
-            update_policy: DockerHostUpdatePolicy;
-            pinned_version: string | null;
-            update_requested: boolean;
-            draining: boolean;
-          }>(
-            `select update_policy,pinned_version,update_requested,(${hostDrainingSql("h")}) as draining
-           from public.docker_hosts h where id=$1`,
-            [host.id],
-          )
-        ).rows[0];
-        if (!row) return deny();
-        if (report) {
-          const result = {
-            ...report,
-            at: report.at ?? new Date().toISOString(),
-            daemonAt: report.at,
-          } satisfies DockerHostUpdateResult & { daemonAt: string | null };
-          await tx.query(
-            `update public.docker_hosts set last_update_result=jsonb_set(
-               $2::jsonb,'{daemonAt}',coalesce(to_jsonb($3::text),last_update_result->'daemonAt','null'::jsonb))
-             where id=$1
-             and (last_update_result->>'daemonAt' is null
-               or (last_update_result->>'daemonAt')::timestamptz < $3::timestamptz
-               or ($3::timestamptz is null and
-                 string_to_array($2::jsonb->>'version','.')::integer[] >
-                 string_to_array(last_update_result->>'version','.')::integer[]))
-             and (last_update_result - array['at','daemonAt'] is distinct from $2::jsonb - array['at','daemonAt']
-               or ($3::timestamptz is not null and last_update_result->>'daemonAt' is distinct from $2::jsonb->>'daemonAt'))`,
-            [host.id, JSON.stringify(result), report.at],
-          );
-        }
+        const active = offerRequest
+          ? await authenticate(tx, hostToken, installationId).catch((error: unknown) => {
+              if (!(error instanceof DockerHostDenied)) throw error;
+            })
+          : undefined;
+        const host = active ?? (await reconcileHost(tx, hostToken, installationId));
+        const pendingStarts = await pendingStartsForHost(tx, host, installationId, supportsRestore);
+        const limits = supportsLimits ? await limitsForHost(tx, host) : undefined;
         const offer =
-          !row.draining &&
-          (row.update_policy === "pinned"
-            ? row.pinned_version === target
-            : row.update_policy === "automatic" || row.update_requested);
-        if (row.update_requested && offer)
-          await tx.query("update public.docker_hosts set update_requested=false where id=$1", [host.id]);
-        return { updatePolicy: row.update_policy, ...(offer ? { targetVersion: target } : {}) };
+          active && offerRequest ? await updateOffer(tx, host, offerRequest.target, offerRequest.report) : {};
+        return { pendingStarts, limits, offer };
       });
     },
     setRetention(actor: Actor, hostId: string, retentionSeconds: number) {
@@ -1385,45 +1505,10 @@ export function createDockerHostStore(sql: Sql, key: string) {
         return { retentionSeconds };
       });
     },
-    retentionForHost(
-      hostToken: string,
-      installationId: string,
-      report?: {
-        retentionSeconds: number;
-        nextCleanupAt: string | null;
-        /** The daemon's authoritative per-generation local cleanup deadlines. */
-        deadlines?: { sandboxId: string; generation: string; deadline: string }[];
-      },
-    ) {
-      return transaction(async (tx) => {
-        const host = await reconcileHost(tx, hostToken, installationId);
-        if (report) {
-          await tx.query(
-            "update public.docker_hosts set reported_retention_seconds=$2,next_cleanup_at=case when retention_seconds is null or retention_seconds=$2 then $3::timestamptz else null end where id=$1",
-            [host.id, report.retentionSeconds, report.nextCleanupAt],
-          );
-          // A host that speaks this protocol reports every obligation it holds.
-          // Clear deadlines it no longer holds (resumed, deleted, lost state) so a
-          // stale one cannot fence a resume the daemon would never delete.
-          if (report.deadlines) {
-            await clearMissingDockerRetentionDeadlines(tx, host.id, report.deadlines);
-          }
-          // Persist the exact deadline the daemon will delete at, keyed to the
-          // generation it belongs to. A stale report for a superseded generation
-          // must not fence a newer one, so match on the current generation.
-          for (const entry of report.deadlines ?? []) {
-            id(entry.sandboxId);
-            id(entry.generation);
-            if (!Number.isFinite(Date.parse(entry.deadline))) deny();
-            await recordDockerRetentionDeadline(tx, host.id, entry);
-          }
-        }
-        const retention = await tx.query<{ retention_seconds: number | null }>(
-          "select retention_seconds from public.docker_hosts where id=$1",
-          [host.id],
-        );
-        return { hostId: host.id, retentionSeconds: retention.rows[0]?.retention_seconds ?? undefined };
-      });
+    retentionForHost(hostToken: string, installationId: string, report?: RetentionReport) {
+      return transaction(async (tx) =>
+        retentionForHost(tx, await reconcileHost(tx, hostToken, installationId), report),
+      );
     },
     machineInventory(
       hostToken: string,
@@ -1454,6 +1539,7 @@ export function createDockerHostStore(sql: Sql, key: string) {
     async inventoryOwnership(hostToken: string, installationId: string, sandboxIds: readonly string[]) {
       return transaction(async (tx) => {
         const host = await authenticate(tx, hostToken, installationId);
+        await heartbeat(tx, host.id);
         const { rows } = await tx.query<{
           id: string;
           status: SandboxStatus;
@@ -1483,12 +1569,15 @@ export function createDockerHostStore(sql: Sql, key: string) {
       supportsPhysicalDelete = false,
       supportsRestore = false,
       supportsMachineBootstrap = false,
+      supportsLimits = false,
     ): Promise<boolean> {
-      return transaction(async (tx) => {
-        const result = await tx.query<{ found: boolean }>(
+      try {
+        const result = await sql.query<{ found: boolean }>(
           `select exists(select 1 from public.docker_host_jobs j join public.docker_hosts h on h.id=j.host_id
              where h.hash=$1 and h.installation_id=$2 and h.revoked_at is null and j.outcome is null
-               and (not $3::boolean or j.snapshot_id is null) and ${notRunning(4)} and ${eligibleJob(5, 6, 7)}) as found`,
+               and (not $3::boolean or j.snapshot_id is null) and ${notRunning(4)} and ${eligibleJob(5, 6, 7)}
+               and ($8::boolean or j.bound_operation in ('stop','delete')
+                 or (h.sandbox_cpus is null and h.sandbox_memory_bytes is null and h.max_sandboxes is null))) as found`,
           [
             hash(hostToken),
             installationId,
@@ -1497,88 +1586,27 @@ export function createDockerHostStore(sql: Sql, key: string) {
             supportsPhysicalDelete,
             supportsRestore,
             supportsMachineBootstrap,
+            supportsLimits,
           ],
         );
         return result.rows[0]?.found === true;
-      });
+      } catch (error) {
+        throw new DockerHostUnavailable(error);
+      }
     },
     restoreRecoveryForHost(hostToken: string, installationId: string, running: readonly string[]) {
-      return transaction(async (tx) => {
-        const host = await reconcileHost(tx, hostToken, installationId);
-        const {
-          rows: [row],
-        } = await tx.query<StoredJob>(
-          `select h.* from public.docker_host_jobs h
-           join public.docker_machine_bindings b on b.daemon_generation=h.request_id and b.host_id=h.host_id
-           join public.jobs j on j.sandbox_id=b.sandbox_id and j.generation=b.machine_generation and j.kind='resume'
-           where h.host_id=$1 and h.bound_operation='restore' and h.cancelled_at is not null
-             and b.installation_id=$2 and b.sandbox_id=h.bound_sandbox_id and not(h.request_id=any($3::uuid[]))
-             and coalesce(j.outcome->'evidence',j.outcome)->>'restoreDelivered'='true'
-           order by h.position limit 1`,
-          [host.id, installationId, running],
-        );
-        if (!row) return undefined;
-        const job = await readJob(row);
-        if (job.operation !== "restore") deny();
-        return job;
-      });
+      return transaction(async (tx) =>
+        restoreRecoveryForHost(tx, await reconcileHost(tx, hostToken, installationId), installationId, running),
+      );
     },
     /** Every generation with a queued resume/bootstrap, so the daemon fences all of them, not only the head job. */
     pendingStartsForHost(hostToken: string, installationId: string, supportsRestore = false) {
-      return transaction(async (tx) => {
-        const host = await reconcileHost(tx, hostToken, installationId);
-        const rows = (
-          await tx.query<{ bound_sandbox_id: string; docker_generation: string }>(
-            `select distinct s.id as bound_sandbox_id,s.docker_generation
-             from public.docker_host_jobs j join public.sandboxes s on s.id=j.bound_sandbox_id
-             where j.host_id=$1 and j.outcome is null and j.bound_operation ='bootstrap'
-               and s.provider='docker' and s.docker_host_id=$1 and s.docker_installation_id=$2
-             order by s.id`,
-            [host.id, installationId],
-          )
-        ).rows;
-        const pending = new Map(
-          rows.map(({ bound_sandbox_id: sandboxId, docker_generation: generation }) => [
-            `${sandboxId}/${generation}`,
-            { sandboxId, generation },
-          ]),
-        );
-        if (supportsRestore) {
-          const restores = await tx.query<StoredJob>(
-            `select j.* from public.docker_host_jobs j
-             where j.host_id=$1 and j.bound_operation='restore' and j.outcome is null order by j.position`,
-            [host.id],
-          );
-          for (const row of restores.rows) {
-            try {
-              const job = await admitRestore(tx, row, host, installationId);
-              for (const { sandboxId, generation } of [job.request, job.predecessor.request]) {
-                pending.set(`${sandboxId}/${generation}`, { sandboxId, generation });
-              }
-            } catch (error) {
-              if (!(error instanceof DockerHostDenied)) throw error;
-            }
-          }
-        }
-        return [...pending.values()];
-      });
+      return transaction(async (tx) =>
+        pendingStartsForHost(tx, await reconcileHost(tx, hostToken, installationId), installationId, supportsRestore),
+      );
     },
     limitsForHost(hostToken: string, installationId: string) {
-      return transaction(async (tx) => {
-        const host = await reconcileHost(tx, hostToken, installationId);
-        const row = (
-          await tx.query<DockerPolicyRow>(
-            "select machine_cpus,machine_memory_bytes,sandbox_cpus,sandbox_memory_bytes,max_sandboxes,available_cpus,available_memory_bytes from public.docker_hosts where id=$1",
-            [host.id],
-          )
-        ).rows[0]!;
-        try {
-          return hostResourcePolicy(row)?.perSandbox;
-        } catch (error) {
-          if (error instanceof DockerLimitsRefused) return undefined;
-          throw error;
-        }
-      });
+      return transaction(async (tx) => limitsForHost(tx, await reconcileHost(tx, hostToken, installationId)));
     },
     setLimits(actor: Actor, hostId: string, patch: DockerResourceOverrides & { auto?: true }) {
       return transaction(async (tx) => {
@@ -1883,7 +1911,7 @@ export function createDockerHostStore(sql: Sql, key: string) {
               }
             : options),
         };
-        return createJobsStore(sql, key).enqueue(
+        const job = await createJobsStore(sql, key).enqueueWithDisposition(
           "stop",
           sandboxId,
           payload.generation,
@@ -1897,6 +1925,8 @@ export function createDockerHostStore(sql: Sql, key: string) {
           },
           tx,
         );
+        if (job.inserted) await broadcastTransactionWake(tx, JOBS_WAKE);
+        return job.id;
       });
     },
     async pendingLaunchPrompt(sandboxId: string, intent: DockerStopIntent, tx: Sql = sql) {
@@ -1984,7 +2014,7 @@ export function createDockerHostStore(sql: Sql, key: string) {
               scope &&
               !(
                 await tx.query(
-                  `select 1 from public.docker_hosts where id=$1 and last_seen_at>=now()-interval '60 seconds'`,
+                  `select 1 from public.docker_hosts where id=$1 and last_seen_at>now()-interval '90 seconds'`,
                   [host.id],
                 )
               ).rows.length
@@ -2440,7 +2470,7 @@ export function createDockerHostStore(sql: Sql, key: string) {
       }
       return false;
     },
-    async poll(
+    async pollHost(
       hostToken: string,
       installationId: string,
       version?: string,
@@ -2457,66 +2487,22 @@ export function createDockerHostStore(sql: Sql, key: string) {
       preferStartup = false,
       supportsMachineBootstrap = false,
       supportsRestoreRecovery?: boolean,
-    ): Promise<Job | null> {
+      details?: {
+        retention?: RetentionReport | undefined;
+        offer?: { target: string; report: UpdateReport } | undefined;
+        onHost?: ((hostId: string) => void) | undefined;
+        deferIdleResponse?: boolean;
+      },
+    ) {
       const priority = preferStartup
         ? `case when j.bound_operation in ('create','bootstrap') then 0 else 1 end,${dispatchPriority}`
         : dispatchPriority;
-      // A revoked host or a removed owner can never authenticate again. Retire its
-      // undispatchable work in its own committed transaction before the normal
-      // admission path denies, so a queued startup cannot stay starting forever.
-      await transaction(async (tx) => {
-        const hint = (
-          await tx.query<{ id: string; org_id: string; owner_id: string; revoked_at: unknown; member: boolean }>(
-            `select h.id,h.org_id,h.owner_id,h.revoked_at,
-               exists(select 1 from public.members m where m.org_id=h.org_id and m.user_id=h.owner_id) as member
-             from public.docker_hosts h where h.hash=$1 and h.installation_id=$2`,
-            [hash(hostToken), installationId],
-          )
-        ).rows[0];
-        if (!hint || (hint.revoked_at === null && hint.member)) return;
-        // Membership -> host is the shared lock order; the host lock fences enqueue/ACK.
-        await tx.query(`select user_id from public.members where org_id=$1 and user_id=$2 for update`, [
-          hint.org_id,
-          hint.owner_id,
-        ]);
-        const host = (
-          await tx.query<Host>(`select id,org_id,owner_id from public.docker_hosts where id=$1 for update`, [hint.id])
-        ).rows[0];
-        if (host)
-          await retireUndispatchable(tx, host.id, {
-            sandbox: DOCKER_LAUNCH_FAILURE_MESSAGES.hostUnavailable,
-            snapshot: DOCKER_SNAPSHOT_FAILURE_MESSAGES.retired,
-          });
-      });
-      return transaction(async (tx) => {
-        // Cleanup bypasses queued startup/snapshot work. Work the daemon reports as
-        // still executing stays serial per sandbox (and snapshot builds stay serial):
-        // neither it nor any later job of its sandbox is handed out, while other
-        // sandboxes' jobs are, so one slow launch does not delay the next (#2561).
-        // Stop intent fences every later startup, so an absent-resource ACK cannot admit a queued create.
-        // Peek before member/host locks: never acquire a late actor lock behind the host.
-        const hint = (
-          await tx.query<StoredJob>(
-            `select j.* from public.docker_host_jobs j join public.docker_hosts h on h.id=j.host_id
-           where h.hash=$1 and h.installation_id=$2 and j.outcome is null and (not $3::boolean or j.snapshot_id is null) and ${notRunning(4)} and ${eligibleJob(5, 6, 7)} order by ${priority} limit 1`,
-            [
-              hash(hostToken),
-              installationId,
-              skipSnapshots,
-              running,
-              supportsPhysicalDelete,
-              supportsRestore,
-              supportsMachineBootstrap,
-            ],
-          )
-        ).rows[0];
-        const host =
-          hint?.bound_sandbox_id && ["stop", "delete"].includes(hint.bound_operation ?? "")
-            ? await reconcileHost(tx, hostToken, installationId, hint.bound_actor_id ?? undefined)
-            : await authenticate(tx, hostToken, installationId, hint?.bound_actor_id ?? undefined);
+      async function pickup(tx: Sql, host: Host, hint: StoredJob | undefined) {
         await tx.query(
-          `update public.docker_hosts set last_seen_at=now(),daemon_version=$2,resource_policy_version=$3,available_cpus=null,available_memory_bytes=null,disk_free_bytes=$4,stopped_sandbox_bytes=$5,daemon_protocol=coalesce($6::integer,daemon_protocol),
-             restore_recovery_supported=coalesce($7::boolean,restore_recovery_supported) where id=$1`,
+          `update public.docker_hosts set last_seen_at=now(),daemon_version=$2,resource_policy_version=$3,available_cpus=$10,available_memory_bytes=$11,disk_free_bytes=$4,stopped_sandbox_bytes=$5,daemon_protocol=coalesce($6::integer,daemon_protocol),
+             restore_recovery_supported=coalesce($7::boolean,restore_recovery_supported),
+             machine_cpus=coalesce($8::double precision,machine_cpus),machine_memory_bytes=coalesce($9::bigint,machine_memory_bytes)
+             where id=$1`,
           [
             host.id,
             version ?? null,
@@ -2525,20 +2511,12 @@ export function createDockerHostStore(sql: Sql, key: string) {
             stoppedSandboxBytes ?? null,
             protocol ?? null,
             supportsRestoreRecovery ?? null,
+            resources?.cpus ?? null,
+            resources?.memoryBytes ?? null,
+            resources?.availableCpus ?? null,
+            resources?.availableMemoryBytes ?? null,
           ],
         );
-        if (resources) {
-          await tx.query(
-            "update public.docker_hosts set machine_cpus=$2,machine_memory_bytes=$3,available_cpus=$4,available_memory_bytes=$5 where id=$1",
-            [
-              host.id,
-              resources.cpus,
-              resources.memoryBytes,
-              resources.availableCpus ?? null,
-              resources.availableMemoryBytes ?? null,
-            ],
-          );
-        }
         await tx.query(
           "update public.docker_snapshots set status='failed',image_id=null,failure_reason=$2 where host_id=$1 and status='building' and build_expires_at<=now()",
           [host.id, DOCKER_SNAPSHOT_FAILURE_MESSAGES.expired],
@@ -2682,7 +2660,85 @@ export function createDockerHostStore(sql: Sql, key: string) {
           if (!eligible.rows.length) return null;
         }
         return job;
+      }
+      const result = await transaction(async (tx) => {
+        id(installationId);
+        const credential = [hash(hostToken), installationId];
+        const identified =
+          (
+            await tx.query<Host>(
+              "select id,org_id,owner_id from public.docker_hosts where hash=$1 and installation_id=$2",
+              credential,
+            )
+          ).rows[0] ?? deny();
+        details?.onHost?.(identified.id);
+        // Cleanup bypasses queued startup/snapshot work. Work the daemon reports as
+        // still executing stays serial per sandbox (and snapshot builds stay serial):
+        // neither it nor any later job of its sandbox is handed out, while other
+        // sandboxes' jobs are, so one slow launch does not delay the next (#2561).
+        // Stop intent fences every later startup, so an absent-resource ACK cannot admit a queued create.
+        // Peek before member/host locks: never acquire a late actor lock behind the host.
+        const hint = (
+          await tx.query<StoredJob>(
+            `select j.* from public.docker_host_jobs j join public.docker_hosts h on h.id=j.host_id
+           where h.hash=$1 and h.installation_id=$2 and j.outcome is null and (not $3::boolean or j.snapshot_id is null) and ${notRunning(4)} and ${eligibleJob(5, 6, 7)}
+             and (j.bound_operation in ('stop','delete') or
+               (h.revoked_at is null and exists(select 1 from public.members m where m.org_id=h.org_id and m.user_id=h.owner_id)))
+           order by ${priority} limit 1`,
+            [
+              hash(hostToken),
+              installationId,
+              skipSnapshots,
+              running,
+              supportsPhysicalDelete,
+              supportsRestore,
+              supportsMachineBootstrap,
+            ],
+          )
+        ).rows[0];
+        // Membership -> host is the shared lock order; the host lock fences enqueue/ACK.
+        const members = await tx.query<{ user_id: string }>(
+          "select user_id from public.members where org_id=$1 and user_id=any($2::uuid[]) order by user_id for share",
+          [identified.org_id, [identified.owner_id, hint?.bound_actor_id ?? identified.owner_id]],
+        );
+        const host =
+          (
+            await tx.query<Host & { revoked_at: unknown }>(
+              "select id,org_id,owner_id,revoked_at from public.docker_hosts where hash=$1 and installation_id=$2 and id=$3 for update",
+              [...credential, identified.id],
+            )
+          ).rows[0] ?? deny();
+        const active = host.revoked_at === null && members.rows.some(({ user_id }) => user_id === host.owner_id);
+        // A revoked host or a removed owner can no longer pick up new startup work.
+        // Retire jobs under the host lock, keeping stop/delete dispatchable for
+        // retained credentials and preserving already delivered restore recovery.
+        if (!active)
+          await retireUndispatchable(tx, host.id, {
+            sandbox: DOCKER_LAUNCH_FAILURE_MESSAGES.hostUnavailable,
+            snapshot: DOCKER_SNAPSHOT_FAILURE_MESSAGES.retired,
+          });
+        const canDispatch =
+          active || (hint?.bound_sandbox_id && ["stop", "delete"].includes(hint.bound_operation ?? ""));
+        const retention = details
+          ? await retentionForHost(tx, host, details.retention)
+          : { hostId: host.id, retentionSeconds: undefined };
+        const job = canDispatch ? await pickup(tx, host, hint) : null;
+        const restoreRecovery =
+          details && supportsRestoreRecovery
+            ? await restoreRecoveryForHost(tx, host, installationId, running)
+            : undefined;
+        // Deny outside the transaction so retirement of undispatchable jobs commits.
+        if (!canDispatch && !restoreRecovery) return null;
+        const respond = details && (!details.deferIdleResponse || job || restoreRecovery);
+        const pendingStarts = respond ? await pendingStartsForHost(tx, host, installationId, supportsRestore) : [];
+        const limits = respond && resourcePolicyVersion === 1 ? await limitsForHost(tx, host) : undefined;
+        const offer =
+          respond && active && details.offer
+            ? await updateOffer(tx, host, details.offer.target, details.offer.report)
+            : {};
+        return { ...retention, job, restoreRecovery, pendingStarts, limits, offer };
       });
+      return result ?? deny();
     },
     cleaned(
       hostToken: string,
@@ -2698,6 +2754,7 @@ export function createDockerHostStore(sql: Sql, key: string) {
           deny();
         id(result.requestId);
         const host = await reconcileHost(tx, hostToken, installationId);
+        await heartbeat(tx, host.id);
         const job =
           (
             await tx.query<StoredJob>("select * from public.docker_host_jobs where host_id=$1 and request_id=$2", [
@@ -2853,6 +2910,7 @@ export function createDockerHostStore(sql: Sql, key: string) {
         exact(result, ["requestId"]);
         id(result.requestId);
         const host = await reconcileHost(tx, hostToken, installationId);
+        await heartbeat(tx, host.id);
         const job =
           (
             await tx.query<StoredJob>(`select * from public.docker_host_jobs where host_id=$1 and request_id=$2`, [
@@ -2910,7 +2968,7 @@ export function createDockerHostStore(sql: Sql, key: string) {
         // keeps its expiry report and retained-output upload pending across server crashes.
         const jobs = createJobsStore(sql, key);
         const expiryAdvances = ["stopped", "failed"].includes(logical.status) ? 0 : 1;
-        const jobId = await jobs.enqueue(
+        const { id: jobId, inserted } = await jobs.enqueueWithDisposition(
           "stop",
           logical.id,
           requireGenerationHeadroom(logical.lifecycle_generation, expiryAdvances),
@@ -2919,6 +2977,7 @@ export function createDockerHostStore(sql: Sql, key: string) {
           { orgId: logical.org_id, maxAttempts: 8, deadline: new Date(Date.now() + 120_000) },
           tx,
         );
+        if (inserted) await broadcastTransactionWake(tx, JOBS_WAKE);
         const {
           rows: [expiry],
         } = await tx.query<{ state: string }>("select state::text from public.jobs where id=$1", [jobId]);
@@ -2981,6 +3040,7 @@ export function createDockerHostStore(sql: Sql, key: string) {
               installationId,
               peek?.snapshot_id ? (peek.bound_actor_id ?? undefined) : undefined,
             );
+        await heartbeat(tx, host.id);
         const hint =
           (
             await tx.query<StoredJob>(`select * from public.docker_host_jobs where host_id=$1 and request_id=$2`, [
@@ -3188,6 +3248,8 @@ export function createDockerHostStore(sql: Sql, key: string) {
           );
           if (job.bound_sandbox_id) {
             await wakeSandboxJobs(tx, job.bound_sandbox_id, ["launch", "resume", "stop"]);
+            await broadcastTransactionWake(tx, JOBS_WAKE);
+            deferTransactionWake(tx, eventFeedWakeKey(job.bound_sandbox_id));
           }
         }
       });
@@ -3196,6 +3258,9 @@ export function createDockerHostStore(sql: Sql, key: string) {
 
   return {
     ...store,
+    async poll(...args: Parameters<typeof store.pollHost>): Promise<Job | null> {
+      return (await store.pollHost(...args)).job;
+    },
     machine(options: DockerMachineOptions) {
       const { actor, hostId, installationId, inventory, bootstrapDescriptor, restoreClaim } = options;
       const scope = { hostId, installationId, ...(options.canDispatch && { canDispatch: options.canDispatch }) };

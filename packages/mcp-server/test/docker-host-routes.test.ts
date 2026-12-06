@@ -15,7 +15,7 @@ import { createDockerHostRoutes } from "../src/docker-host-routes.ts";
 import { createDockerHostStore } from "../src/docker-host-store.ts";
 import { createDockerMachineGenerationBindings } from "../src/docker-machine-bindings.ts";
 import { observeRequest } from "../src/request-observability.ts";
-import { collectTransactionWakes } from "../src/wake-bus.ts";
+import { collectTransactionWakes, createWakeBus, startEventNotifyListener } from "../src/wake-bus.ts";
 import { queueMachineAllocation } from "./docker-create.fixture.ts";
 import { queueMailboxStop, reportDockerExpiry } from "./docker-stop.fixture.ts";
 import { rowOnlyConnection } from "./row-only-database.ts";
@@ -23,6 +23,7 @@ import { rowOnlyConnection } from "./row-only-database.ts";
 const connection = rowOnlyConnection();
 
 async function fixture() {
+  const activity = { transactions: 0, deadlineWrites: 0 };
   const db = await connection();
   const userId = randomUUID(),
     memberId = randomUUID(),
@@ -39,9 +40,15 @@ async function fixture() {
   const sql: Sql = {
     query: (q, p) => db.query(q, p),
     async transaction(work) {
+      activity.transactions++;
       let publish: (() => void) | undefined;
       const result = await db.transaction((tx) => {
-        const scoped: Sql = { query: (q, p) => tx.query(q, p) };
+        const scoped: Sql = {
+          query(q, p) {
+            if (q.includes("set docker_retention_deadline=held.deadline")) activity.deadlineWrites++;
+            return tx.query(q, p);
+          },
+        };
         publish = collectTransactionWakes(scoped);
         return work(scoped);
       });
@@ -82,7 +89,7 @@ async function fixture() {
     expect(response.headers.get("cache-control")).toBe("no-store");
     return response;
   }
-  return { db, sql, userId, memberId, orgId, store, authenticate, route, post };
+  return { db, sql, userId, memberId, orgId, store, authenticate, route, post, activity };
 }
 
 function inventoryRouteFixture(requestOrigin?: string) {
@@ -102,10 +109,15 @@ function inventoryRouteFixture(requestOrigin?: string) {
     {
       ...store,
       inventoryOwnership: async () => ({ hostId, rows: [] }),
-      retentionForHost: async () => ({ hostId, retentionSeconds: undefined }),
-      updateOffer: async () => ({ targetVersion: VERSION, updatePolicy: "automatic" }),
-      poll: async () => null,
-      pendingStartsForHost: async () => [],
+      pollHost: async () => ({
+        hostId,
+        retentionSeconds: undefined,
+        job: null,
+        pendingStarts: [],
+        restoreRecovery: undefined,
+        limits: undefined,
+        offer: { targetVersion: VERSION, updatePolicy: "automatic" },
+      }),
     },
     async () => ({ ok: false }),
     { publicUrl, log: (line) => records.push(JSON.parse(line)) },
@@ -472,7 +484,7 @@ test("host lists admit current members and expose only scoped safe heartbeat sum
   const timestamp = "2026-01-01T00:00:00.000Z";
   await db.query(`update docker_hosts set created_at=$1`, [timestamp]);
   await db.query(`update docker_hosts set last_seen_at=now() where id in ($1,$2)`, [online.hostId, revoked.hostId]);
-  await db.query(`update docker_hosts set last_seen_at=now()-interval '61 seconds' where id=$1`, [offline.hostId]);
+  await db.query(`update docker_hosts set last_seen_at=now()-interval '91 seconds' where id=$1`, [offline.hostId]);
   for (const [id, version] of [
     [online.hostId, "11.0.0"],
     [offline.hostId, VERSION],
@@ -784,7 +796,7 @@ test("heartbeat availability is validated and drives the public capacity summary
 });
 
 test("a host reporting many retained deadlines still fits the poll body limit", async () => {
-  const { userId, orgId, store, post } = await fixture();
+  const { userId, orgId, store, post, activity } = await fixture();
   const ticket = await store.issueRegistration({ userId, orgId });
   const installationId = randomUUID();
   const host = await store.exchangeRegistration(ticket.registrationToken, installationId);
@@ -794,6 +806,7 @@ test("a host reporting many retained deadlines still fits the poll body limit", 
     generation: randomUUID(),
     deadline: new Date().toISOString(),
   }));
+  activity.transactions = 0;
   const response = await post("/api/docker-host/poll", host.hostToken, {
     installationId,
     version: "2.33.0",
@@ -803,6 +816,9 @@ test("a host reporting many retained deadlines still fits the poll body limit", 
   });
   expect(JSON.stringify({ deadlines }).length).toBeGreaterThan(4096);
   expect(response.status).toBe(200);
+  expect(activity).toEqual({ transactions: 1, deadlineWrites: 1 });
+  expect(await store.mayHaveWork(host.hostToken, installationId, false, [])).toBe(false);
+  expect(activity.transactions).toBe(1);
 });
 
 test("physical-only mailbox delivery requires the capability on the current poll", async () => {
@@ -842,7 +858,16 @@ test("physical-only mailbox delivery requires the capability on the current poll
   const created = await store.poll(host.hostToken, installationId);
   if (created?.operation !== "create") throw new Error("Expected bound create");
   const machineId = "a".repeat(64);
-  await store.complete(host.hostToken, installationId, { requestId: generation, outcome: "completed", machineId });
+  for (const [endpoint, body] of [
+    ["results", { requestId: generation, outcome: "completed", machineId }],
+    ["container-inventory", { containers: [] }],
+  ] as const) {
+    await db.query("update docker_hosts set last_seen_at='epoch' where id=$1", [host.hostId]);
+    expect((await post(`/api/docker-host/${endpoint}`, host.hostToken, { installationId, ...body })).ok).toBe(true);
+    expect(
+      (await db.query("select 1 from docker_hosts where id=$1 and last_seen_at>'epoch'", [host.hostId])).rows,
+    ).toHaveLength(1);
+  }
   await db.query("update sandboxes set status='failed' where id=$1", [sandboxId]);
   const adapter = store.machine({ actor, hostId: host.hostId, installationId });
   await expect(adapter.delete({ sandboxId, generation: 1, machineId, scope: "physical-only" })).rejects.toThrow(
@@ -926,20 +951,25 @@ test("a held host poll answers as soon as work appears and never beyond its hold
   let probes = 0;
   let readyAt = Number.POSITIVE_INFINITY;
   let refused = false;
-  let retentionWrites = 0;
   const running: (readonly string[])[] = [];
   const job = { requestId: randomUUID(), operation: "create" };
   const store = {
-    async retentionForHost() {
-      retentionWrites++;
-      return { hostId: randomUUID(), retentionSeconds: undefined };
-    },
-    updateOffer: async () => ({ targetVersion: VERSION, updatePolicy: "automatic" }),
-    pendingStartsForHost: async () => [],
-    async poll(...args: unknown[]) {
+    async finishPoll() {
       polls++;
-      running.push(args[8] as readonly string[]);
-      return time >= readyAt && !refused ? job : null;
+      return { pendingStarts: [], offer: { targetVersion: VERSION, updatePolicy: "automatic" } };
+    },
+    async pollHost(...args: Parameters<ReturnType<typeof createDockerHostStore>["pollHost"]>) {
+      const hostId = randomUUID();
+      const details = args[15];
+      details?.onHost?.(hostId);
+      polls++;
+      running.push(args[8] ?? []);
+      return {
+        hostId,
+        pendingStarts: [{ sandboxId: randomUUID(), generation: randomUUID() }],
+        offer: { targetVersion: VERSION, updatePolicy: "automatic" },
+        job: time >= readyAt && !refused ? job : null,
+      };
     },
     async mayHaveWork(...args: unknown[]) {
       probes++;
@@ -985,32 +1015,35 @@ test("a held host poll answers as soon as work appears and never beyond its hold
   expect([polls, probes, time]).toEqual([2, 12, 12_000]);
   expect(running).toEqual(Array.from({ length: 14 }, () => [inFlight]));
   // Nothing arrives: the hold is capped at 20 seconds, whatever was asked,
-  // and an idle hold runs the full (writing) poll only once.
+  // and an idle hold uses one acquisition transaction and one final metadata transaction.
   [polls, probes, time, readyAt] = [0, 0, 0, Number.POSITIVE_INFINITY];
-  expect(await poll({ waitSeconds: 600 })).toMatchObject({ status: 200, body: { held: true, job: null } });
-  expect([polls, probes, time]).toEqual([1, 20, 20_000]);
-  // A probe the full poll cannot serve (a refused admission) is not retried
-  // within the hold: one more full poll, not one per second.
+  expect(await poll({ waitSeconds: 600 })).toMatchObject({
+    status: 200,
+    body: { held: true, job: null, pendingStarts: [] },
+  });
+  expect([polls, probes, time]).toEqual([2, 20, 20_000]);
+  // Even when the probed job becomes unavailable, the final transaction can
+  // return fresh metadata without opening a third transaction.
   [polls, probes, time, readyAt, refused] = [0, 0, 0, 0, true];
-  expect(await poll({ waitSeconds: 20 })).toMatchObject({ status: 200, body: { held: true, job: null } });
-  expect([polls, probes, time]).toEqual([2, 1, 20_000]);
+  expect((await poll({ waitSeconds: 20 })).body).not.toHaveProperty("held");
+  expect([polls, probes, time]).toEqual([2, 1, 1000]);
   // Without the opt-in the poll answers at once, as for older daemons.
   [polls, probes, time] = [0, 0, 0];
   expect(await poll({})).toMatchObject({
     status: 200,
     body: {
       job: null,
-      pendingStarts: [],
+      pendingStarts: expect.any(Array),
       resumeClaims: [],
       targetVersion: VERSION,
     },
   });
   expect([polls, time]).toEqual([1, 0]);
-  retentionWrites = 0;
+  polls = 0;
   for (const invalid of [{ waitSeconds: 0 }, { waitSeconds: 1.5 }, { running: ["not-a-uuid"] }, { running: "x" }])
     expect((await poll(invalid)).status).toBe(400);
   // Refused before any write: an older daemon's fallback poll is the only one that writes.
-  expect(retentionWrites).toBe(0);
+  expect(polls).toBe(0);
 });
 
 test("a host poll skips work the daemon reports running and hands out another sandbox's job", async () => {
@@ -1165,4 +1198,66 @@ test("an admin controls the host offer and authenticated polls retain the last u
   await poll(`${VERSION};failed`);
   await poll(`${VERSION};failed;123;startup_failed`);
   expect((await readHost()).lastUpdateResult).toEqual(lastUpdateResult);
+});
+test("retained-output uploads allow four hosts and serialize each installation", async () => {
+  const { store, authenticate, post } = await fixture();
+  const release = Promise.withResolvers<void>();
+  const entered = new Set<string>();
+  const route = createDockerHostRoutes(
+    {
+      ...store,
+      async retainedOutputs(token) {
+        if (entered.has(token) || entered.size >= 4) return 204;
+        entered.add(token);
+        await release.promise;
+        return 204;
+      },
+    },
+    authenticate,
+  );
+  const installations = Array.from({ length: 5 }, () => randomUUID());
+  const upload = (index: number) =>
+    post(
+      "/api/docker-host/retained-outputs",
+      String(index).repeat(64),
+      "archive",
+      {
+        "content-type": "application/x-tar",
+        "x-armada-installation-id": installations[index]!,
+        "x-armada-request-id": randomUUID(),
+      },
+      route,
+    );
+  const uploads = [upload(0)];
+  try {
+    expect((await upload(0))?.status).toBe(503);
+    uploads.push(...[1, 2, 3].map(upload));
+    expect((await upload(4))?.status).toBe(503);
+  } finally {
+    release.resolve();
+    expect((await Promise.all(uploads)).map((reply) => reply?.status)).toEqual([204, 204, 204, 204]);
+  }
+  expect((await upload(4))?.status).toBe(204);
+});
+test("Postgres notifications wake remote host, jobs and existing event subscribers", async () => {
+  const wakes = createWakeBus();
+  const hostId = randomUUID();
+  let notify!: (payload: string) => void;
+  const listener = startEventNotifyListener(
+    {
+      async listen(channel, receive) {
+        expect(channel).toBe("armada_events");
+        notify = receive;
+        return async () => {};
+      },
+    },
+    wakes,
+  );
+  await listener.ready;
+  const keys = [`host:${hostId}`, "jobs", `events:${hostId}`];
+  const observed: string[] = [];
+  for (const key of keys) wakes.subscribe(key, () => observed.push(key));
+  for (const payload of [keys[0]!, keys[1]!, hostId, "host:invalid"]) notify(payload);
+  await listener.close();
+  expect(observed).toEqual(keys);
 });

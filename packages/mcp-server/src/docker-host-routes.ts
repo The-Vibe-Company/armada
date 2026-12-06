@@ -142,7 +142,7 @@ export function createDockerHostRoutes(
   } = {},
 ) {
   const clock = options.clock ?? pollClock;
-  let uploadingOutputs = false;
+  const uploadingOutputs = new Set<string>();
   const route: Route = async (request) => {
     const path = new URL(request.url).pathname;
     const owner = ownerPaths.includes(path);
@@ -253,10 +253,12 @@ export function createDockerHostRoutes(
         const requestId = string(request.headers.get("x-armada-request-id"));
         if (!uuid.test(installationId) || !uuid.test(requestId)) throw new InvalidInput();
         if (request.body && request.headers.get("content-type") !== "application/x-tar") throw new InvalidInput();
-        if (request.body && uploadingOutputs) return new Response(null, { status: 503, headers });
+        const uploadKey = `${installationId.toLowerCase()}:${token}`;
+        if (request.body && (uploadingOutputs.size >= 4 || uploadingOutputs.has(uploadKey)))
+          return new Response(null, { status: 503, headers });
         if (request.body) {
           options.configureRequestTimeout?.(request, 45);
-          uploadingOutputs = true;
+          uploadingOutputs.add(uploadKey);
         }
         try {
           return await withRequestBodyCeiling(request, OUTPUT_ARCHIVE_LIMIT, async (bounded) => {
@@ -265,7 +267,7 @@ export function createDockerHostRoutes(
             return new Response(null, { status, headers });
           });
         } finally {
-          if (request.body) uploadingOutputs = false;
+          if (request.body) uploadingOutputs.delete(uploadKey);
         }
       }
       const inventoryDeploymentId = (hostId: string, installationId: string) =>
@@ -411,19 +413,22 @@ export function createDockerHostRoutes(
           throw new InvalidInput();
         if (holdSeconds > 0) options.configureRequestTimeout?.(request, holdSeconds + 10);
         const holdUntil = clock.now() + holdSeconds * 1000;
-        const { hostId, retentionSeconds } = await store.retentionForHost(
-          token,
-          installationId,
+        const retention =
           "retentionSeconds" in body
             ? {
                 retentionSeconds: body.retentionSeconds as number,
                 nextCleanupAt: body.nextCleanupAt as string | null,
                 ...(deadlines === undefined ? {} : { deadlines }),
               }
-            : undefined,
-        );
-        let job: Awaited<ReturnType<typeof store.poll>>;
-        let restoreRecovery: Awaited<ReturnType<typeof store.restoreRecoveryForHost>>;
+            : undefined;
+        const offerRequest =
+          request.headers.get(DOCKER_HOST_UPDATE_HEALTH_HEADER) === "1"
+            ? undefined
+            : {
+                target: dockerHostVersionOffer.targetVersion,
+                report: parseDockerHostUpdateReport(request.headers.get(DOCKER_HOST_UPDATE_RESULT_HEADER)),
+              };
+        const hasLimits = body.resourcePolicyVersion === 1;
         const supportsRestoreRecovery = request.headers.get(DOCKER_HOST_RESTORE_RECOVERY_HEADER) === "1";
         const skipSnapshots = body.skipSnapshots === true;
         const supportsPhysicalDelete = request.headers.get("x-armada-docker-host-delete-physical") === "1";
@@ -431,89 +436,75 @@ export function createDockerHostRoutes(
         const supportsMachineBootstrap = request.headers.get(DOCKER_HOST_MACHINE_BOOTSTRAP_HEADER) === "1";
         const preferStartup = request.headers.get(DOCKER_HOST_PREFER_STARTUP_HEADER) === "1";
         const runningIds = (running as string[] | undefined) ?? [];
-        let probed = false;
-        const wake = runtimeWakes.watch(`host:${hostId}`);
-        try {
-          for (;;) {
-            let pickupRefusal: DockerHostDenied | undefined;
-            try {
-              job = await store.poll(
-                token,
-                installationId,
-                version,
-                skipSnapshots,
-                body.resources as DockerHostResources | undefined,
-                body.resourcePolicyVersion as 1 | undefined,
-                body.diskFreeBytes as number | null | undefined,
-                body.stoppedSandboxBytes as number | null | undefined,
-                runningIds,
-                protocol,
-                supportsPhysicalDelete,
-                supportsRestore,
-                preferStartup,
-                supportsMachineBootstrap,
-                supportsRestoreRecovery,
-              );
-            } catch (error) {
-              if (!supportsRestoreRecovery || !(error instanceof DockerHostDenied)) throw error;
-              pickupRefusal = error;
-              job = null;
-            }
-            if (supportsRestoreRecovery)
-              restoreRecovery = await store.restoreRecoveryForHost(token, installationId, runningIds);
-            if (pickupRefusal && !restoreRecovery) throw pickupRefusal;
-            if (job || restoreRecovery) break;
+        let wake: ReturnType<typeof runtimeWakes.watch> | undefined;
+        let retried = false;
+        const poll = (initial: boolean) => {
+          retried = !initial;
+          return store.pollHost(
+            token,
+            installationId,
+            version,
+            skipSnapshots,
+            body.resources as DockerHostResources | undefined,
+            body.resourcePolicyVersion as 1 | undefined,
+            body.diskFreeBytes as number | null | undefined,
+            body.stoppedSandboxBytes as number | null | undefined,
+            runningIds,
+            protocol,
+            supportsPhysicalDelete,
+            supportsRestore,
+            preferStartup,
+            supportsMachineBootstrap,
+            supportsRestoreRecovery,
+            {
+              retention: initial ? retention : undefined,
+              offer: request.signal.aborted ? undefined : offerRequest,
+              onHost: (hostId) => {
+                if (holdSeconds) wake ??= runtimeWakes.watch(`host:${hostId}`);
+              },
+              deferIdleResponse: initial && holdSeconds > 0,
+            },
+          );
+        };
+        const { hostId, retentionSeconds, job, restoreRecovery, pendingStarts, limits, offer } = await (async () => {
+          try {
+            const result = await poll(true);
+            if (!wake || result.job || result.restoreRecovery) return result;
             // Recheck every second with a read-only probe; the full poll above
             // (host reconciliation, heartbeat and claim writes) runs again only
             // when something may be ready, not once a second per idle host.
-            let ready = false;
-            while (!ready) {
+            while (!request.signal.aborted) {
               const remaining = holdUntil - clock.now();
-              if (remaining <= 0 || request.signal.aborted) break;
-              // After a false positive, stop periodic reads for this hold. A
-              // fresh local enqueue can still trigger a probe.
-              const notified = await wake.wait(
-                request.signal,
-                probed ? remaining : Math.min(1000, remaining),
-                clock.wait.bind(clock),
-              );
-              if (request.signal.aborted || (probed && !notified)) break;
-              ready = await store.mayHaveWork(
-                token,
-                installationId,
-                skipSnapshots,
-                runningIds,
-                supportsPhysicalDelete,
-                supportsRestore,
-                supportsMachineBootstrap,
-              );
-            }
-            if (!ready) break;
-            probed = true;
-          }
-        } finally {
-          wake.close();
-        }
-        const pendingStarts = await store.pendingStartsForHost(token, installationId, supportsRestore);
-        const limits = body.resourcePolicyVersion === 1 ? await store.limitsForHost(token, installationId) : undefined;
-        const offer =
-          request.signal.aborted || request.headers.get(DOCKER_HOST_UPDATE_HEALTH_HEADER) === "1"
-            ? {}
-            : await store
-                .updateOffer(
+              if (remaining <= 0) break;
+              // Either dispatch after a positive probe or refresh metadata at
+              // timeout. Both paths spend at most one more host transaction.
+              await wake.wait(request.signal, Math.min(1000, remaining), clock.wait.bind(clock));
+              if (request.signal.aborted) break;
+              if (
+                await store.mayHaveWork(
                   token,
                   installationId,
-                  dockerHostVersionOffer.targetVersion,
-                  parseDockerHostUpdateReport(request.headers.get(DOCKER_HOST_UPDATE_RESULT_HEADER)),
+                  skipSnapshots,
+                  runningIds,
+                  supportsPhysicalDelete,
+                  supportsRestore,
+                  supportsMachineBootstrap,
+                  hasLimits,
                 )
-                .catch((error: unknown) => {
-                  if (!(error instanceof DockerHostDenied)) throw error;
-                  return {};
-                });
+              )
+                return poll(false);
+            }
+            if (request.signal.aborted) return result;
+            const details = await store.finishPoll(token, installationId, supportsRestore, hasLimits, offerRequest);
+            return { ...result, ...details };
+          } finally {
+            wake?.close();
+          }
+        })();
         return Response.json(
           {
             ...(retentionSeconds === undefined ? {} : { retentionSeconds }),
-            ...(wait === undefined ? {} : { held: true }),
+            ...(wait !== undefined && (!retried || job || restoreRecovery) ? { held: true } : {}),
             minimumVersion: dockerHostVersionOffer.minimumVersion,
             ...offer,
             containerInventory: 1,

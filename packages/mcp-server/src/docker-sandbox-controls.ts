@@ -48,6 +48,7 @@ import type { RuntimeTurnClaim } from "./runtime-resume.ts";
 import { publicSandboxStatusSql } from "./sandbox-readiness.ts";
 import { ResumeTurnDeferred } from "./tool-error.ts";
 import { withServerCost } from "./turn-pricing.ts";
+import { eventFeedWakeKey, runtimeWakes, waitForTimeout } from "./wake-bus.ts";
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 type Row = {
@@ -143,6 +144,9 @@ export function createDockerSandboxControls(
   } = {},
 ) {
   const clock = options.clock ?? realClock;
+  const waitSignal = new AbortController().signal;
+  const waitForControl = (wake: ReturnType<typeof runtimeWakes.watch>, ms: number) =>
+    options.clock ? clock.wait(ms) : wake.wait(waitSignal, ms, waitForTimeout);
   async function visible(caller: Caller, id: string): Promise<Row> {
     if (!UUID.test(id) || !UUID.test(caller.userId) || caller.orgs.some((org) => !UUID.test(org.orgId))) throw denied();
     const row = (
@@ -471,6 +475,7 @@ export function createDockerSandboxControls(
         ).requestId;
     if (!selected) return result(await visible(caller, row.id));
     const deadline = clock.now() + (options.timeoutMs ?? 45_000);
+    using wake = runtimeWakes.watch(eventFeedWakeKey(row.id));
     for (;;) {
       const {
         rows: [job],
@@ -486,7 +491,7 @@ export function createDockerSandboxControls(
         throw failure("conflict", "Docker sandbox cleanup failed. Use a new request ID to retry.");
       if (clock.now() >= deadline)
         throw failure("conflict", "Docker sandbox cleanup is pending. Retry the same request.");
-      await clock.wait(Math.min(250, deadline - clock.now()));
+      await waitForControl(wake, Math.min(250, deadline - clock.now()));
     }
   }
   async function control(caller: Caller, row: Row, name: string, args: Record<string, unknown>) {
@@ -640,6 +645,7 @@ export function createDockerSandboxControls(
       await options.github?.prepareTurn(caller, row.id, assertClaim);
       if (row.docker_snapshot_id) await options.prepareSnapshotGitHub?.(caller, row.id, assertClaim);
     }
+    using wake = runtimeWakes.watch(`reply:${row.id}:docker_prompt_${requestId}`);
     for (;;) {
       const result = await runtime
         .prompt(
@@ -671,7 +677,7 @@ export function createDockerSandboxControls(
           "unavailable",
           "Docker prompt admission pending. Retry identical input with the same request_id.",
         );
-      await clock.wait(Math.min(250, deadline - clock.now()));
+      await waitForControl(wake, Math.min(250, deadline - clock.now()));
     }
   }
 

@@ -70,7 +70,7 @@ import { createRuntimeGitHub } from "../src/runtime-github.ts";
 import { createRuntimeMcp } from "../src/runtime-mcp.ts";
 import { createRuntimeProgress } from "../src/runtime-progress.ts";
 import { createServerRoutineScheduler } from "../src/server-routines.ts";
-import { runtimeWakes } from "../src/wake-bus.ts";
+import { collectTransactionWakes, runtimeWakes } from "../src/wake-bus.ts";
 import { runDockerStop } from "./docker-stop.fixture.ts";
 import { useMigratedDatabase } from "./migrated-database.ts";
 import { publishedRequest, publishedResponse } from "./published-response.ts";
@@ -3852,13 +3852,30 @@ test("Docker launch runs GitHub preflight only before create is dispatched and w
   );
   const preflightSpy = spyOn(f.github, "preflightRepositories");
   let wakes = 0;
+  let committed = false;
+  const reservationSql: Sql = {
+    ...sql,
+    async transaction(work) {
+      let publish: (() => void) | undefined;
+      const result = await sql.transaction!(async (tx) => {
+        committed = false;
+        publish = collectTransactionWakes(tx);
+        return work(tx);
+      });
+      committed = true;
+      publish?.();
+      return result;
+    },
+  };
   const unsubscribe = runtimeWakes.subscribe(JOBS_WAKE, () => {
+    expect(committed).toBe(true);
     wakes++;
   });
   try {
-    const svc = f.service(sql, true, 10_000, officialImage, true);
+    const svc = f.service(reservationSql, true, 10_000, officialImage, true);
     const body = { ...f.body, repos: [{ url: "https://github.com/example/project.git" }] };
     const admitted = await svc.admit(f.caller, body);
+    expect(wakes).toBe(1);
     expect(admitted.sandbox.status).toBe("starting");
 
     const jobs = createJobsStore(sql, key);

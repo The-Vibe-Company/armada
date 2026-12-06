@@ -172,15 +172,27 @@ export async function clearMissingDockerRetentionDeadlines(
   );
 }
 
-export async function recordDockerRetentionDeadline(
+export async function recordDockerRetentionDeadlines(
   tx: Sql,
   hostId: string,
-  entry: { sandboxId: string; generation: string; deadline: string },
+  entries: readonly { sandboxId: string; generation: string; deadline: string }[],
 ) {
+  if (!entries.length) return;
   await tx.query(
-    `update public.sandboxes set docker_retention_deadline=$3::timestamptz
-               where id=$1 and docker_host_id=$2 and docker_generation=$4 and provider='docker'`,
-    [entry.sandboxId, hostId, entry.deadline, entry.generation],
+    `update public.sandboxes s set docker_retention_deadline=held.deadline
+     from (
+       select distinct on (sandbox_id, generation) sandbox_id,generation,deadline
+       from unnest($2::uuid[],$3::uuid[],$4::timestamptz[]) with ordinality
+         as reported(sandbox_id,generation,deadline,position)
+       order by sandbox_id,generation,position desc
+     ) held
+     where s.id=held.sandbox_id and s.docker_host_id=$1 and s.docker_generation=held.generation and s.provider='docker'`,
+    [
+      hostId,
+      entries.map(({ sandboxId }) => sandboxId),
+      entries.map(({ generation }) => generation),
+      entries.map(({ deadline }) => deadline),
+    ],
   );
 }
 
