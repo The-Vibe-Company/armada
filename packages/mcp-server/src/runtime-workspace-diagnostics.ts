@@ -1,7 +1,8 @@
 import type { AgentEvent } from "@armada/core";
 import type { RuntimeSessionScope } from "./runtime-enrolment.ts";
 
-const commandPattern = /^workspace_(?:health_[a-f0-9-]{36}_[0-9]+|[0-9]+_(?:repository|init)_[0-9]+_[0-9]+)$/;
+const commandPattern =
+  /^(?:workspace_(?:health_[a-f0-9-]{36}_[0-9]+|[0-9]+_(?:repository|init)_[0-9]+_[0-9]+)|docker_checkout_[a-f0-9-]{36})$/;
 
 export function logWorkspaceCommand(
   { sandboxId, epoch }: RuntimeSessionScope,

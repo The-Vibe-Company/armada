@@ -23,7 +23,7 @@ import {
   withUsageTotals,
 } from "@armada/core";
 import { readLogsOperation } from "@armada/core/contract";
-import { decryptSecret, type Sql, VaultError } from "@armada/core/server";
+import { createSqlVaultStore, decryptSecret, redact, type Sql, VaultError } from "@armada/core/server";
 import { z } from "zod";
 import type { Caller } from "./caller.ts";
 import { createSqlData } from "./data.ts";
@@ -31,10 +31,11 @@ import { createDockerHostStore, DockerHostDenied } from "./docker-host-store.ts"
 import { DockerHostUpgradeRequired } from "./docker-host-version.ts";
 import { createDockerLaunchEnvironment } from "./docker-launch-environment.ts";
 import { isDockerPromptRefusal } from "./docker-prompt-refusal.ts";
-import { createDockerRuntimeLifecycle } from "./docker-runtime-lifecycle.ts";
+import { createDockerRuntimeLifecycle, isTransientDatabaseError } from "./docker-runtime-lifecycle.ts";
 import { createDockerSandboxService } from "./docker-sandbox-service.ts";
 import { readEventPages } from "./event-pagination.ts";
 import type { createResumeJob } from "./jobs/resume.ts";
+import { exposedSecrets } from "./launch-credentials.ts";
 import { isPrivateModelEvent } from "./model-usage.ts";
 import { usesHostLaunch } from "./provider-runtime-admission.ts";
 import { observeProviderCall } from "./request-observability.ts";
@@ -88,6 +89,7 @@ function failure(code: "not_found" | "invalid_request" | "conflict" | "unavailab
   return new ProviderError({ provider: "docker", code, message, retryable: code === "unavailable" });
 }
 const denied = () => failure("not_found", "Sandbox not found.");
+const EXEC_OUTPUT_LIMIT = 20_000;
 const dockerLogsInput = readLogsOperation.input.body.pick({ direction: true, all: true, coalesce: true }).extend({
   limit: z.number().int().min(1).max(500).optional(),
   since_cursor: z.string().optional(),
@@ -590,13 +592,27 @@ export function createDockerSandboxControls(
       requestId,
     );
     if (result.detached) throw failure("conflict", "Runtime command outcome is unknown. Retry the same request_id.");
+    let secrets: string[];
+    try {
+      secrets = await exposedSecrets(createSqlVaultStore(sql), key, { userId: caller.userId, orgId: row.org_id });
+    } catch {
+      throw failure(
+        "conflict",
+        "The command ran but its result could not be safely published. Check sandbox status before retrying.",
+      );
+    }
+    const clip = (text: string) => {
+      const safe = redact(text, secrets);
+      return safe.length <= EXEC_OUTPUT_LIMIT ? safe : `...${safe.slice(-EXEC_OUTPUT_LIMIT)}`;
+    };
     return {
       id: row.id,
       exitCode: result.exitCode,
-      stdout: result.stdout,
-      stderr: result.stderr,
+      stdout: clip(result.stdout),
+      stderr: clip(result.stderr),
       timedOut: result.timedOut,
-      truncated: result.truncated,
+      truncated:
+        result.truncated || result.stdout.length > EXEC_OUTPUT_LIMIT || result.stderr.length > EXEC_OUTPUT_LIMIT,
     };
   }
   async function send(caller: Caller, row: Row, args: Record<string, unknown>, claim?: RuntimeTurnClaim) {
@@ -659,7 +675,8 @@ export function createDockerSandboxControls(
           undefined,
           assertClaim,
         )
-        .catch(() => {
+        .catch((error) => {
+          if (isTransientDatabaseError(error)) throw error;
           throw failure(
             "conflict",
             "Docker prompt admission unavailable. Retry identical input with the same request_id.",
@@ -772,7 +789,8 @@ export function createDockerSandboxControls(
         if (
           error instanceof ProviderError ||
           error instanceof DockerHostUpgradeRequired ||
-          error instanceof ResumeTurnDeferred
+          error instanceof ResumeTurnDeferred ||
+          isTransientDatabaseError(error)
         )
           throw error;
         if (error instanceof VaultError)

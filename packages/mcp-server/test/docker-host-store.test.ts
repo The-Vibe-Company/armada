@@ -1163,8 +1163,8 @@ async function restoreFixture() {
   return a;
 }
 
-test.each(["explicit replay", "queued send", "ordinary retained stop"] as const)(
-  "Docker %s admits one shared resume and pins the checkpoint",
+test.each(["explicit replay", "queued send", "ordinary retained stop", "full host"] as const)(
+  "Docker %s admits one shared resume and pins the checkpoint, or refuses before any transition",
   async (scenario) => {
     const a = await prepareRestore(undefined, false, false);
     const requestId = randomUUID();
@@ -1295,6 +1295,22 @@ test.each(["explicit replay", "queued send", "ordinary retained stop"] as const)
       return result.result;
     });
     const input = { id: a.sandboxId, request_id: requestId, prompt: "Continue" };
+    if (scenario === "full host") {
+      await sql.query(
+        "update docker_hosts set machine_cpus=4,machine_memory_bytes=$2,available_cpus=0,available_memory_bytes=0 where id=$1",
+        [a.hostId, 16 * 1024 ** 3],
+      );
+      await expect(controls.invoke(caller, "resume", { id: a.sandboxId, request_id: requestId })).rejects.toMatchObject(
+        {
+          code: "host_full",
+        },
+      );
+      expect(await lifecycle(a.sandboxId)).toMatchObject({ status: "stopped", lifecycle_generation: "1" });
+      expect((await sql.query("select 1 from jobs where kind='resume' and sandbox_id=$1", [a.sandboxId])).rows).toEqual(
+        [],
+      );
+      return;
+    }
     let receipts: Promise<unknown> | undefined;
     if (scenario === "queued send") {
       await queue.accept(caller, input);

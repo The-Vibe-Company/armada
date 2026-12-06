@@ -19,6 +19,25 @@ class DockerRuntimeDenied extends Error {
 function deny(): never {
   throw new DockerRuntimeDenied();
 }
+const TRANSIENT_DATABASE_CODES = new Set([
+  "55P03",
+  "40001",
+  "40P01",
+  "53300",
+  "08000",
+  "08003",
+  "08006",
+  "57P01",
+  "57P03",
+  "ERR_POSTGRES_CONNECTION_CLOSED",
+  "ERR_POSTGRES_CONNECTION_FAILED",
+  "ERR_POSTGRES_CONNECTION_REFUSED",
+  "ERR_POSTGRES_CONNECTION_TIMEOUT",
+]);
+export function isTransientDatabaseError(error: unknown) {
+  const fields = error as { code?: unknown; errno?: unknown } | null;
+  return [fields?.errno, fields?.code].some((code) => TRANSIENT_DATABASE_CODES.has(String(code)));
+}
 function identity(actor: Actor, sandboxId: string) {
   if (
     !actor ||
@@ -66,7 +85,8 @@ export function createDockerRuntimeLifecycle(sql: Sql, key: string) {
     try {
       if (!sql.transaction) deny();
       return await sql.transaction(work);
-    } catch {
+    } catch (error) {
+      if (isTransientDatabaseError(error)) throw error;
       return deny();
     }
   }

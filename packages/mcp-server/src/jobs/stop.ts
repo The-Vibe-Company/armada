@@ -264,8 +264,8 @@ export function createStopJob(
         if (outcome === "refused") return { status: "fail", reason: "stop_receipt_refused" };
       }
       const mayDispatch = await context.canDispatch();
-      if (advanced || (intent.exitPending && !mayDispatch)) return retry(mayDispatch ? 2_000 : 30_000);
       if (!mayDispatch) return { status: "fail", reason: "stop_dispatch_deadline" };
+      if (advanced) return { ...retry(), unattempted: true };
       if (!job.outcome && !intent.exitPending) {
         if (await hosts.pendingLaunchPrompt(sandboxId, intent)) return { ...retry(), unattempted: true };
         await stageStopOutputs(
@@ -323,8 +323,7 @@ export function createStopJob(
         }
       } catch (error) {
         signal.throwIfAborted();
-        if (error instanceof DockerMachinePending)
-          return error.outcome === "pending" ? { ...retry(), unattempted: true } : retry();
+        if (error instanceof DockerMachinePending) return { ...retry(), unattempted: true };
         if (error instanceof DockerHostDenied) return { status: "fail", reason: "stop_authority_changed" };
         throw error;
       }
