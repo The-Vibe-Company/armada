@@ -4,6 +4,7 @@ import type { DockerHostResources, DockerSandboxLimits } from "./docker-resource
 
 import type { SnapshotBaselineTool } from "./snapshot-baseline.ts";
 
+export const DOCKER_HOST_CREATE_BOOTSTRAP_HEADER = "x-armada-docker-host-create-bootstrap";
 export const DOCKER_HOST_MACHINE_BOOTSTRAP_HEADER = "x-armada-docker-host-machine-bootstrap";
 export const DOCKER_HOST_RESTORE_RECOVERY_HEADER = "x-armada-docker-host-restore-recovery";
 export const DOCKER_HOST_PREFER_STARTUP_HEADER = "x-armada-docker-host-prefer-startup";
@@ -27,6 +28,7 @@ export interface DockerHostPollRequest {
 export interface DockerHostPollResponse extends DockerHostVersionOffer {
   updatePolicy?: import("./contract/docker-host.ts").DockerHostUpdatePolicy;
   job: DockerHostJob | null;
+  allocationBootstrap?: Extract<DockerHostJob, { operation: "bootstrap" | "resume" }>;
   containerInventory?: 1;
   containerInventoryDeploymentId?: string;
   held?: true;
@@ -45,6 +47,7 @@ export type DockerHostResultRequest = { installationId: string; requestId: strin
       outcome: "completed" | "failed";
       reason?: DockerJobFailureReason;
       machineId?: string;
+      bootstrapOutcome?: "completed" | "failed";
       absentMachineId?: string;
       baselineVersion?: number;
       baselineTool?: SnapshotBaselineTool;

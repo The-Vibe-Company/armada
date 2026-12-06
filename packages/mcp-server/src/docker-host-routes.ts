@@ -16,6 +16,7 @@ import {
 } from "@armada/core/contract";
 import { isSnapshotBaselineTool, VaultError } from "@armada/core/server";
 import {
+  DOCKER_HOST_CREATE_BOOTSTRAP_HEADER,
   DOCKER_HOST_MACHINE_BOOTSTRAP_HEADER,
   DOCKER_HOST_PREFER_STARTUP_HEADER,
   DOCKER_HOST_RESTORE_RECOVERY_HEADER,
@@ -359,6 +360,7 @@ export function createDockerHostRoutes(
                       : ["outcome"]),
               ...("imageId" in body ? ["imageId"] : []),
               ...("outcome" in body && "machineId" in body ? ["machineId"] : []),
+              ...("outcome" in body && "bootstrapOutcome" in body ? ["bootstrapOutcome"] : []),
               ...("outcome" in body && "absentMachineId" in body ? ["absentMachineId"] : []),
               ...("baselineVersion" in body ? ["baselineVersion"] : []),
               ...("baselineTool" in body ? ["baselineTool"] : []),
@@ -496,6 +498,7 @@ export function createDockerHostRoutes(
             supportsMachineBootstrap,
             supportsRestoreRecovery,
             {
+              createBootstrap: request.headers.get(DOCKER_HOST_CREATE_BOOTSTRAP_HEADER) === "1",
               retention: initial ? retention : undefined,
               offer: request.signal.aborted ? undefined : offerRequest,
               onHost: (hostId) => {
@@ -505,7 +508,7 @@ export function createDockerHostRoutes(
             },
           );
         };
-        const { hostId, retentionSeconds, job, restoreRecovery, pendingStarts, limits, offer } = await (async () => {
+        const delivery = await (async () => {
           try {
             const result = await poll(true);
             if (!wake || result.job || result.restoreRecovery) return result;
@@ -540,6 +543,7 @@ export function createDockerHostRoutes(
             wake?.close();
           }
         })();
+        const { hostId, retentionSeconds, job, restoreRecovery, pendingStarts, limits, offer } = delivery;
         return Response.json(
           {
             ...(retentionSeconds === undefined ? {} : { retentionSeconds }),
@@ -551,6 +555,7 @@ export function createDockerHostRoutes(
             resumeClaims: [],
             ...(restoreRecovery ? { restoreRecovery } : {}),
             job,
+            ...(delivery.allocationBootstrap ? { allocationBootstrap: delivery.allocationBootstrap } : {}),
             // Every generation with a queued resume/bootstrap, so the daemon
             // fences all of them, not only the single job it was handed.
             pendingStarts,
@@ -595,6 +600,9 @@ export function createDockerHostRoutes(
       const machineId = "machineId" in body ? string(body.machineId) : undefined;
       if (machineId !== undefined && (outcome !== "completed" || !/^[a-f0-9]{64}$/.test(machineId)))
         throw new InvalidInput();
+      const bootstrapOutcome = body.bootstrapOutcome;
+      if (bootstrapOutcome !== undefined && bootstrapOutcome !== "completed" && bootstrapOutcome !== "failed")
+        throw new InvalidInput();
       const absentMachineId = "absentMachineId" in body ? string(body.absentMachineId) : undefined;
       if (
         absentMachineId !== undefined &&
@@ -638,6 +646,7 @@ export function createDockerHostRoutes(
         ...(reason === undefined ? {} : { reason: reason as DockerJobFailureReason }),
         ...("imageId" in body ? { imageId: string(body.imageId) } : {}),
         ...(machineId === undefined ? {} : { machineId }),
+        ...(bootstrapOutcome === undefined ? {} : { bootstrapOutcome }),
         ...(absentMachineId === undefined ? {} : { absentMachineId }),
         ...(typeof baselineVersion === "number" ? { baselineVersion } : {}),
         ...(isSnapshotBaselineTool(baselineTool) ? { baselineTool } : {}),

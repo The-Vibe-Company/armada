@@ -31,6 +31,14 @@ export function dockerStopPending(sandboxId: string, generation: string, require
       and stop.kind='stop' and stop.state in ('queued','leased') ${budget})`;
 }
 
+export function dockerLaunchDispatchAllowed(sandboxId: string, generation: string) {
+  return `not exists(select 1 from public.jobs j where j.kind='launch' and j.sandbox_id=${sandboxId}
+           and j.generation=${generation} and j.outcome ? 'docker_actor_epoch'
+           and (j.deadline_at<=clock_timestamp() or j.attempts>j.max_attempts or j.state in ('failed','done') or not exists(
+             select 1 from public.mcp_actor_epochs e where e.org_id=j.org_id and e.user_id=j.request_owner_id
+               and e.epoch::text=j.outcome->>'docker_actor_epoch')))`;
+}
+
 export function jobRequestKey(orgId: string, kind: string, ownerId: string, key: string) {
   return JSON.stringify(["request", orgId, kind, ownerId, key]);
 }
@@ -178,6 +186,13 @@ export function recordDockerRestoreEvidence(
   return tx.query(
     `update public.jobs set outcome=outcome||$2::jsonb where id=$1 and kind='resume' and state in ('queued','leased')`,
     [jobId, JSON.stringify(evidence)],
+  );
+}
+
+export function recordDockerStartupPreparation(tx: Sql, jobId: string, ciphertext: string) {
+  return tx.query(
+    "update public.jobs set outcome=outcome||jsonb_build_object('docker_startup_enc',$2::text) where id=$1 and kind in ('launch','resume')",
+    [jobId, ciphertext],
   );
 }
 
@@ -597,7 +612,7 @@ export function createJobsStore(sql: Sql, encryptionKey?: string) {
     const { rows } = await tx.query(
       `update public.jobs j set state = 'failed', lease_owner = null, lease_until = null,
          outcome = coalesce(case when kind in ('launch','resume') and jsonb_typeof(outcome)='object'
-                                 then outcome - 'bootstrap_ticket_enc' - 'modal_handoff' - 'boat_authority_sha256' else outcome end, '{}'::jsonb) || jsonb_build_object('reason', $6::text)
+                                 then outcome - 'bootstrap_ticket_enc' - 'modal_handoff' - 'boat_authority_sha256' - 'docker_startup_enc' else outcome end, '{}'::jsonb) || jsonb_build_object('reason', $6::text)
        where ${fence} and (j.kind = 'turn_dispatch' or j.generation = $4)
          and (j.generation is distinct from $5 or $6 <> 'stale_generation') returning j.id`,
       [...claimKey(job, owner), generation, reason],
@@ -962,9 +977,10 @@ export function createJobsStore(sql: Sql, encryptionKey?: string) {
                                 then jsonb_build_object('boat_authority_sha256', outcome->'boat_authority_sha256', 'boat_authority', outcome->'boat_authority')
                                 else '{}'::jsonb end
                          when kind = 'launch' and $5 <> 'queued' and jsonb_typeof(outcome) = 'object'
-                           then outcome - 'bootstrap_ticket_enc' - 'modal_handoff' - 'boat_authority_sha256'
+                           then outcome - 'bootstrap_ticket_enc' - 'modal_handoff' - 'boat_authority_sha256' - 'docker_startup_enc'
                          when kind = 'resume' and outcome ? 'restoreDelivered' then
-                           coalesce($6::jsonb, outcome) || jsonb_build_object('restoreDelivered', true)
+                           coalesce($6::jsonb, case when $5='queued' then outcome else outcome - 'docker_startup_enc' end)
+                             || jsonb_build_object('restoreDelivered', true)
                          else coalesce($6::jsonb, outcome) end as evidence
              from public.jobs where id = $1
            ) data`,

@@ -31,6 +31,7 @@ export type Receipt = {
   expiryReported?: true;
   expiryOutputsPending?: true;
   physicalExpiresAt?: number;
+  bootstrapOutcome?: "completed" | "failed";
 } & (
   | { operation: "delete" }
   | { operation: "create"; machineId?: string }
@@ -65,7 +66,8 @@ export type State = {
     baselineTool?: SnapshotBaselineTool | null,
     missingRefIndex?: number | null,
     machineId?: string | null,
-    absentMachineId?: string,
+    absentMachineId?: string | null,
+    bootstrapOutcome?: Receipt["bootstrapOutcome"],
   ][];
   cleanupLimit?: number;
   retention?: {
@@ -1115,6 +1117,16 @@ async function admitLocked(
       } else {
         await executor[receipt.operation](receipt.request);
       }
+      if (polled?.allocationBootstrap && (receipt.operation === "create" || receipt.operation === "restore")) {
+        if (!receipt.machineId) throw new Error("Missing allocation identity");
+        try {
+          if (!executor.startRuntime) throw new Error("Bootstrap unavailable");
+          await executor.startRuntime(receipt.request, polled.allocationBootstrap.bootstrap);
+          receipt.bootstrapOutcome = "completed";
+        } catch {
+          receipt.bootstrapOutcome = "failed";
+        }
+      }
       receipt.outcome = "completed";
     } catch (error) {
       if (isUncertainDockerFailure(receipt.operation, error)) throw error;
@@ -1263,6 +1275,17 @@ async function admitJob({
   const pendingOwner = restoreOwner(machineKey) ?? (restoreKey === undefined ? undefined : restoreOwner(restoreKey));
   if ((job.operation === "bootstrap" || job.operation === "resume") && job.bootstrap.serverUrl !== state.server)
     throw new Error("Wrong bootstrap origin");
+  if (polled.allocationBootstrap) {
+    const bootstrap = parseDockerHostJob(polled.allocationBootstrap);
+    if (
+      (job.operation !== "create" && job.operation !== "restore") ||
+      bootstrap.operation !== "bootstrap" ||
+      bootstrap.bootstrap.serverUrl !== state.server ||
+      bootstrap.requestId !== dockerMachineJobId(job.request.generation, "bootstrap") ||
+      JSON.stringify(bootstrap.request) !== JSON.stringify(job.request)
+    )
+      throw new Error("Invalid allocation bootstrap");
+  }
   if (pendingOwner && polled.held && options.restoreConflicts && !excludedRequestIds.includes(job.requestId)) {
     const conflicts = options.restoreConflicts;
     conflicts.delete(job.requestId);
@@ -1324,6 +1347,7 @@ async function admitJob({
         ...(old[10] ? { missingRefIndex: old[10] } : {}),
         ...(old[11] ? { machineId: old[11] } : {}),
         ...(old[12] ? { absentMachineId: old[12] } : {}),
+        ...(old[13] ? { bootstrapOutcome: old[13] } : {}),
       } as Receipt;
       await saveIfChanged();
       reportRetired(replay);
@@ -1490,6 +1514,10 @@ export function compactReceipts(state: State, bytes = Buffer.byteLength(JSON.str
     if (receipt.operation === "stop" && receipt.absentMachineId) {
       compacted[11] = null;
       compacted[12] = receipt.absentMachineId;
+    }
+    if (receipt.bootstrapOutcome) {
+      compacted[12] ??= null;
+      compacted[13] = receipt.bootstrapOutcome;
     }
     retired.push(compacted);
     return false;

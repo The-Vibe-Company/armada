@@ -1251,7 +1251,14 @@ export function createDockerLaunchPlacement(sql: Sql, key: string, options: Opti
       await assertClaim(tx);
       return true;
     };
-    const machine = createDockerHostStore(sql, key).machine({ ...scope, canDispatch });
+    const startup = placement.create_queued
+      ? undefined
+      : await options.bootstrap!.prepareResume(actor, sandboxId, true).catch(() => undefined);
+    const machine = createDockerHostStore(sql, key).machine({
+      ...scope,
+      canDispatch,
+      startup: startup && { ...startup, runnerId: job.id },
+    });
     const incarnation = { sandboxId, generation, signal: context.signal };
     const observed = placement.create_queued ? await machine.observe(incarnation) : undefined;
     const targetMachine =

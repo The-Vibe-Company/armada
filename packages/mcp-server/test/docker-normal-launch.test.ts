@@ -33,6 +33,7 @@ import {
   type TemplateRuntime,
 } from "@armada/core/server";
 import { dockerLaunchBody } from "../../../apps/dashboard/src/lib/docker-launch.ts";
+import type { State } from "../../docker-host/src/daemon.ts";
 import { httpApi } from "../../docker-host/src/host.ts";
 import { Armada, ArmadaError, type SendInput } from "../../sdk/src/index.ts";
 import { createTurnDispatchJob } from "../src/account-turn-dispatch.ts";
@@ -1631,6 +1632,43 @@ test("revocation between worker read and mailbox admission refuses the old launc
   expect(revoked).toBe(true);
   expect((await counts(f))?.jobs).toBe(0);
 });
+
+test.each(["completed", "failed", "enrolled despite failure"] as const)(
+  "fused create reconciles %s bootstrap in one mailbox delivery",
+  async (scenario) => {
+    const f = await fixture();
+    const launch = f.service(sql, true, 10000, officialImage, true);
+    await launch.launch(f.caller, f.body);
+    f.setDrive(false);
+    await launch.runClaim();
+    const route = createDockerHostRoutes(hosts, async () => ({ ok: false }));
+    const api = httpApi((async (url, init) => (await route(new Request(String(url), init)))!) as typeof fetch);
+    const { hostId, installationId, hostToken } = f;
+    const state: State = { hostId, installationId, hostToken, server: "https://armada.example", receipts: [] };
+    const { job, allocationBootstrap } = await api.poll(state);
+    if (job?.operation !== "create" || !allocationBootstrap) throw Error("Missing fused create");
+    if (scenario !== "failed") await authority.enrol(allocationBootstrap.bootstrap.enrolmentToken);
+    const receipt = {
+      ...job,
+      outcome: "completed" as const,
+      machineId: "a".repeat(64),
+      bootstrapOutcome: scenario === "completed" ? ("completed" as const) : ("failed" as const),
+    };
+    await api.result(state, receipt);
+    await api.result(state, receipt);
+    expect((await api.poll(state)).job).toBeNull();
+    const facts = await sql.query(
+      `select s.status,j.outcome,j.result_machine_id from sandboxes s join docker_host_jobs j
+       on j.bound_sandbox_id=s.id where s.id=$1 order by j.position`,
+      [f.body.requestId],
+    );
+    const status = scenario === "failed" ? "failed" : "ready";
+    expect(facts.rows).toEqual([
+      { status, outcome: "completed", result_machine_id: receipt.machineId },
+      { status, outcome: scenario === "failed" ? "failed" : "completed", result_machine_id: null },
+    ]);
+  },
+);
 
 test("revoking the admitted actor rejects a previously delivered bootstrap ticket", async () => {
   const f = await fixture();

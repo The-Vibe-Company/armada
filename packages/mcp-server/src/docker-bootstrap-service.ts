@@ -42,6 +42,13 @@ export function createDockerBootstrapService(sql: Sql, key: string, options: Opt
   const manifest = structuredClone(options.manifest);
   const serverUrl = options.serverUrl;
   const architecture = options.architecture;
+  function bootstrapOrigin() {
+    if (!/^https:\/\/[^\\/?#]+\/?$/i.test(serverUrl)) deny();
+    const url = new URL(serverUrl);
+    if (url.protocol !== "https:" || url.username || url.password || url.pathname !== "/" || url.search || url.hash)
+      deny();
+    return url.origin;
+  }
   async function phase(tx: Sql, sandboxId: string, requestId: string) {
     return (
       await tx.query<Stored>(
@@ -66,10 +73,7 @@ export function createDockerBootstrapService(sql: Sql, key: string, options: Opt
           )
         ).rows[0] ?? deny();
       const launchActor: GoldenActor = { ...actor, role: member.role };
-      if (!/^https:\/\/[^\\/?#]+\/?$/i.test(serverUrl)) deny();
-      const url = new URL(serverUrl);
-      if (url.protocol !== "https:" || url.username || url.password || url.pathname !== "/" || url.search || url.hash)
-        deny();
+      const origin = bootstrapOrigin();
       const requestId = dockerMachineJobId(snapshot.generation, "bootstrap");
       const known = await phase(sql, sandboxId, requestId);
       if (!known) {
@@ -176,7 +180,7 @@ export function createDockerBootstrapService(sql: Sql, key: string, options: Opt
           if (job.operation !== "bootstrap") deny();
           const artifact = (manifest as { runtime?: { sha256?: unknown; bytes?: unknown } })?.runtime;
           if (
-            job.bootstrap.serverUrl !== url.origin ||
+            job.bootstrap.serverUrl !== origin ||
             job.bootstrap.artifact.sha256 !== artifact?.sha256 ||
             job.bootstrap.artifact.bytes !== artifact?.bytes
           )
@@ -192,7 +196,7 @@ export function createDockerBootstrapService(sql: Sql, key: string, options: Opt
             ownerId: actor.userId,
             configuration: projected.configuration,
           });
-          descriptor = { serverUrl: url.origin, artifact: projected.artifact, enrolmentToken: ticket.enrolmentToken };
+          descriptor = { serverUrl: origin, artifact: projected.artifact, enrolmentToken: ticket.enrolmentToken };
         }
         const hostStore = createDockerHostStore(scoped, key);
         const adapter = hostStore.machine({
@@ -227,7 +231,7 @@ export function createDockerBootstrapService(sql: Sql, key: string, options: Opt
       return deny();
     }
   }
-  async function prepareResume(actor: Actor, sandboxId: string) {
+  async function prepareResume(actor: Actor, sandboxId: string, launch = false) {
     const snapshot = await createDockerSandboxService(sql).get(actor, sandboxId);
     if (snapshot.ownerId !== actor.userId) deny();
     const {
@@ -244,6 +248,7 @@ export function createDockerBootstrapService(sql: Sql, key: string, options: Opt
       snapshot.credentialId,
       snapshot.credentialVersion,
     );
+    if (launch) await options.credentials.admit?.(launchActor, credentials, sandboxId);
     const descriptor = await dockerRuntimeConfiguration({
       actor: launchActor,
       sandbox: snapshot,
@@ -252,7 +257,8 @@ export function createDockerBootstrapService(sql: Sql, key: string, options: Opt
       architecture,
       ...(options.modelAuth ? { modelAuth: options.modelAuth } : {}),
     });
-    return { ...descriptor, serverUrl };
+    const { credentialId, credentialVersion } = snapshot;
+    return { ...descriptor, serverUrl: bootstrapOrigin(), credentialId, credentialVersion };
   }
 
   return { prepareResume, bootstrapMachine };
