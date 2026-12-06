@@ -33,7 +33,14 @@ import { launchAccounts, listSelectedAccounts } from "@/lib/data/model-accounts"
 import { type ProviderSetup, readProviderSetup } from "@/lib/data/provider-setup";
 import { selectedOrganization } from "@/lib/data/selected-org";
 import type { Membership } from "@/lib/data/viewer";
-import { type DockerHost, HOSTS_PATH, hostState, hostVersionWarning, sandboxCount } from "@/lib/docker-hosts";
+import {
+  type DockerHost,
+  dockerHostHeadroom,
+  HOSTS_PATH,
+  hostState,
+  hostVersionWarning,
+  sandboxCount,
+} from "@/lib/docker-hosts";
 import { type DockerLaunchOption, dockerHarnesses, dockerLaunchBlocker, dockerUnavailable } from "@/lib/docker-launch";
 import { hasDockerHost } from "@/lib/docker-snapshots";
 import { CLOUD_PROVIDERS_LABEL, DOCKER_HOSTS_LABEL } from "@/lib/labels";
@@ -399,6 +406,7 @@ function row(
 ): ResourceRow & { bucket: Bucket; actionLabel: string } {
   targetVersion = host.pinnedVersion ?? targetVersion;
   const resources = dockerHostResourceDisplay(host);
+  const headroom = dockerHostHeadroom(host);
   const name = host.name ?? "Unnamed Docker host";
   const blocker = dockerLaunchBlocker(launch.option, launch.placement, host);
   const state = hostState(host, now);
@@ -430,8 +438,12 @@ function row(
         <dd>{resources.usage}</dd>
         <dt>Per sandbox</dt>
         <dd>{resources.limits}</dd>
+        <dt>Host headroom</dt>
+        <dd>{headroom.compute ?? "Unknown"}</dd>
         <dt>Disk free</dt>
-        <dd>{host.diskFreeBytes == null ? "unknown" : `${(host.diskFreeBytes / 1e9).toFixed(2)} GB`}</dd>
+        <dd className={headroom.belowDiskFloor ? "text-warning" : undefined}>
+          {host.diskFreeBytes == null ? "Unknown" : `${(host.diskFreeBytes / 1e9).toFixed(2)} GB · ${headroom.disk}`}
+        </dd>
         <dt>Stopped space</dt>
         <dd>{host.stoppedSandboxBytes == null ? "unknown" : `${(host.stoppedSandboxBytes / 1e9).toFixed(2)} GB`}</dd>
       </dl>
@@ -468,7 +480,13 @@ function row(
         </PanelSection>
         <div className="border-t pt-4">
           <Disclosure summary="Daemon updates" defaultOpen={false}>
-            <HostUpdateSettings key={host.id} orgId={orgId} host={host} isAdmin={isAdmin} />
+            <HostUpdateSettings
+              key={host.id}
+              orgId={orgId}
+              host={host}
+              isAdmin={isAdmin}
+              targetVersion={targetVersion}
+            />
           </Disclosure>
         </div>
         <div className="border-t pt-4">

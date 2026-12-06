@@ -32,6 +32,7 @@ import {
   expiryCountdown,
   formatRetentionDuration,
   HOST_NAME_MAX,
+  RETENTION_UNITS,
   revokeWarning,
 } from "@/lib/docker-hosts";
 import { cn } from "@/lib/utils";
@@ -451,7 +452,17 @@ function HostLimitsForm({ orgId, host, onSaved }: { orgId: string; host: DockerH
   );
 }
 
-export function HostUpdateSettings({ orgId, host, isAdmin }: { orgId: string; host: DockerHost; isAdmin: boolean }) {
+export function HostUpdateSettings({
+  orgId,
+  host,
+  isAdmin,
+  targetVersion,
+}: {
+  orgId: string;
+  host: DockerHost;
+  isAdmin: boolean;
+  targetVersion?: string | undefined;
+}) {
   const preserve = usePreservedActionForm();
   const [state, action, pending] = useMutationState(configureDockerHostUpdate);
   const result = host.lastUpdateResult;
@@ -491,7 +502,7 @@ export function HostUpdateSettings({ orgId, host, isAdmin }: { orgId: string; ho
               id={`pin-${host.id}`}
               name="pinnedVersion"
               defaultValue={host.pinnedVersion ?? ""}
-              placeholder="4.0.0"
+              placeholder={targetVersion ?? host.version ?? undefined}
             />
             <Button type="submit" variant="outline" disabled={pending}>
               Save policy
@@ -515,6 +526,9 @@ export function HostUpdateSettings({ orgId, host, isAdmin }: { orgId: string; ho
 export function HostRetention({ orgId, host }: { orgId: string; host: DockerHost }) {
   const preserve = usePreservedActionForm();
   const [state, action, pending] = useMutationState(updateDockerHostRetention);
+  const retention = host.retentionOverrideSeconds ?? host.retentionSeconds ?? 86_400;
+  const units = Object.entries(RETENTION_UNITS);
+  const [unit, factor] = units.find(([, factor]) => retention % factor === 0) ?? ["seconds", 1];
   return (
     <div className="space-y-3 text-sm">
       <p>
@@ -547,21 +561,32 @@ export function HostRetention({ orgId, host }: { orgId: string; host: DockerHost
         <form ref={preserve} action={action} className="space-y-2">
           <input type="hidden" name="org" value={orgId} />
           <input type="hidden" name="hostId" value={host.id} />
-          <label htmlFor={`retention-${host.id}`}>
-            Retention in seconds (0 removes stopped sandboxes on the next sweep)
-          </label>
-          <Input
-            id={`retention-${host.id}`}
-            name="retentionSeconds"
-            type="number"
-            min="0"
-            max="31536000"
-            step="1"
-            required
-            defaultValue={host.retentionOverrideSeconds ?? host.retentionSeconds ?? 86400}
-          />
+          <Label htmlFor={`retention-${host.id}`}>Retention duration</Label>
+          <div className="flex gap-2">
+            <Input
+              id={`retention-${host.id}`}
+              name="retentionDuration"
+              type="number"
+              min="0"
+              step="1"
+              required
+              defaultValue={retention / factor}
+            />
+            <select
+              name="retentionUnit"
+              aria-label="Retention unit"
+              defaultValue={unit}
+              className="rounded-md border bg-background px-2"
+            >
+              {units.map(([name]) => (
+                <option key={name} value={name}>
+                  {name}
+                </option>
+              ))}
+            </select>
+          </div>
           <p className="text-xs text-muted-foreground">
-            24 hours is 86400 seconds. Changes also adjust existing cleanup deadlines.
+            Changes also adjust existing cleanup deadlines. Zero removes stopped sandboxes on the next sweep.
           </p>
           <Button type="submit" disabled={pending}>
             Save retention

@@ -6,6 +6,7 @@ import {
   dockerImageLabel,
   dockerLaunchBlocker,
   dockerLaunchBody,
+  dockerLaunchInputs,
   dockerLaunchOption,
   dockerSandboxControls,
   dockerUnavailable,
@@ -62,6 +63,9 @@ test("the Docker launch option is read strictly from launch/options; anything un
 test("a host takes a launch only when the server launches an agent in the official Armada environment on Docker and the host is online", () => {
   const ready = dockerLaunchOption(options());
   expect(dockerLaunchBlocker(ready, true, { state: "online" })).toBeNull();
+  expect(dockerLaunchBlocker(ready, true, { state: "offline", upgradeRequired: true })).toContain(
+    "Upgrade the Docker host daemon",
+  );
   expect(dockerLaunchBlocker(null, true, { state: "online" })).toContain("does not launch on Docker");
   expect(dockerLaunchBlocker(ready, false, { state: "online" })).toContain("does not launch on Docker");
   const off = dockerLaunchOption(
@@ -212,4 +216,41 @@ test("a Docker sandbox's image reads as a name, with the full reference kept for
   expect(dockerImageLabel(DIGEST)).toEqual({ label: "buildpack-deps", detail: DIGEST });
   expect(dockerImageLabel(`sha256:${"a".repeat(64)}`)).toMatchObject({ label: `Local image ${"a".repeat(12)}` });
   expect(dockerImageLabel(null)).toEqual({ label: "Unknown", detail: null });
+});
+
+test("Docker host launch sends checkouts and value-free versioned bindings from its form", () => {
+  const data = new FormData();
+  const variable = { key: "APP_REGION", variableId: ORG, version: 3 };
+  const secret = { key: "SERVICE_KEY", secretId: HOST, version: 5 };
+  data.append("repos", "example/app@stable");
+  data.append("repos", "example/infra");
+  data.append("variables", JSON.stringify(variable));
+  data.append("secrets", JSON.stringify(secret));
+  expect(
+    dockerLaunchBody({
+      ...dockerLaunchInputs(data),
+      org: ORG,
+      hostId: HOST,
+      credentialId: ACCOUNT,
+      idempotencyKey: `docker:${REQUEST}`,
+      harness: "codex",
+      model: "gpt-5",
+      reasoningEffort: "medium",
+    }),
+  ).toMatchObject({
+    repos: [
+      { url: "https://github.com/example/app", dir: "app", branch: "stable" },
+      { url: "https://github.com/example/infra", dir: "infra", branch: "main" },
+    ],
+    variables: [variable],
+    secrets: [secret],
+  });
+  data.set("secrets", JSON.stringify({ ...secret, key: variable.key }));
+  expect(() => dockerLaunchInputs(data)).toThrow("Conflicting environment bindings");
+});
+
+test("Docker host launch rejects repository URLs supplied in place of GitHub selections", () => {
+  const data = new FormData();
+  data.append("repos", "https://other.test/example/app");
+  expect(() => dockerLaunchInputs(data)).toThrow("Invalid GitHub repository");
 });
