@@ -542,7 +542,11 @@ export function createDockerSandboxControls(
                   `select id from public.sandboxes where id=$1 and application_secret_tainted=false`,
                   [id],
                 );
-                if (!safe.rows.length) throw failure("conflict", "Docker runtime execution is unavailable.");
+                if (!safe.rows.length)
+                  throw failure(
+                    "conflict",
+                    "Application-secret exposed sandboxes cannot execute commands or restore retained disks.",
+                  );
               }
               return work(fenced, scope);
             },
