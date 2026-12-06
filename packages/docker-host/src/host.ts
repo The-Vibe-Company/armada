@@ -28,6 +28,7 @@ import { DOCKER_OUTPUT_DIRECTORY_MISSING } from "../../core/src/docker-output-ar
 import { type DockerHostResources, dockerHostResources } from "../../core/src/docker-resources.ts";
 import { OUTPUT_ARCHIVE_LIMIT } from "../../core/src/sandbox-output-limits.ts";
 import { VERSION } from "../../core/src/version.ts";
+import { unverifiedVmResources } from "./availability.ts";
 import { createDockerContainerInventory } from "./container-inventory.ts";
 import {
   type Api,
@@ -272,6 +273,7 @@ export function httpApi(
   stoppedBytes?: (state: State) => Promise<number | null>,
   inventory?: { engine: DockerEngineClient; failed(phase: InventoryPhase, error: unknown): void },
   probeFailed: (phase: string, error: unknown) => void = () => {},
+  platform = process.platform,
 ) {
   const resourceSample = resources && backgroundSample(resources, 0, (error) => probeFailed("availability", error));
   const diskSample = diskFreeBytes && backgroundSample(diskFreeBytes, 0, (error) => probeFailed("disk_free", error));
@@ -482,7 +484,8 @@ export function httpApi(
       };
       const disk = diskFreeBytes ? { diskFreeBytes: diskSample?.(state) ?? null } : {};
       const stopped = stoppedBytes ? { stoppedSandboxBytes: stoppedSample?.(state) ?? null } : {};
-      const sampledResources = resourceSample?.(state) ?? dockerHostResources();
+      const sampledResources =
+        resourceSample?.(state) ?? (platform === "darwin" ? unverifiedVmResources : dockerHostResources());
       const waitSeconds = options?.saturated ? undefined : options?.waitSeconds;
       return await poll(
         {
