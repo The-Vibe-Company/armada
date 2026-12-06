@@ -14,6 +14,7 @@ import {
 import { isDockerHostVersionStatus } from "@armada/core/contract";
 import { flag, parseArgs, single } from "./args.ts";
 import type { AuthIo } from "./auth-commands.ts";
+import { parseTtl } from "./operations.ts";
 import { type ArmadaCommandClient, createSdkCommandClient } from "./sdk-session.ts";
 import { formatTableRows } from "./table.ts";
 
@@ -214,9 +215,14 @@ Next cleanup: ${host.nextCleanupAt ?? "none reported"} (last check-in: ${host.la
     return 0;
   }
   if (operation === "retention") {
-    const match = /^(0|[1-9][0-9]*)([smhd]?)$/.exec(args.positionals[1] ?? "");
-    const retentionSeconds = Number(match?.[1]) * ({ "": 1, s: 1, m: 60, h: 3600, d: 86_400 }[match?.[2] ?? ""] ?? 0);
-    if (!match || !Number.isSafeInteger(retentionSeconds) || retentionSeconds > 31_536_000)
+    const duration = args.positionals[1]!;
+    let retentionSeconds = 0;
+    try {
+      if (duration !== "0") retentionSeconds = parseTtl(duration);
+    } catch {
+      retentionSeconds = Number.NaN;
+    }
+    if (!(retentionSeconds <= 31_536_000))
       return invalid("Retention must be a duration from 0 to 365d, for example 0, 90m, 12h or 7d.");
     const org = await resolveHostOrganization(client, orgRef);
     const resolved = await resolveHost(client, org, hostId!);

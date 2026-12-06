@@ -213,10 +213,17 @@ export async function launchDocker(
   if (status !== "failed" && status !== "deleted") await rememberSandbox(id, sandboxFile, io);
   const waited =
     wait && status !== "failed" && status !== "deleted"
-      ? await client.sandboxes.wait<WaitResult>(
-          { id, ...(org === undefined ? {} : { org }), timeout_seconds: waitSeconds },
-          { signal: AbortSignal.timeout((waitSeconds + 15) * 1_000) },
-        )
+      ? await client.sandboxes
+          .wait<WaitResult>(
+            { id, ...(org === undefined ? {} : { org }), timeout_seconds: waitSeconds },
+            { signal: AbortSignal.timeout((waitSeconds + 15) * 1_000) },
+          )
+          .catch((error: unknown) => {
+            io.err(
+              `Launched sandbox ${id} (${status}), but waiting failed. Run armada info ${id} --wait; do not relaunch.\n`,
+            );
+            throw error;
+          })
       : undefined;
   if (flag(args, "--json")) io.out(`${JSON.stringify(waited ? { ...result, wait: waited } : result, null, 2)}\n`);
   else

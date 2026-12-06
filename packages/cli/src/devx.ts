@@ -14,22 +14,21 @@ import { control } from "./control.ts";
 import { listHosts, resolveHostOrganization } from "./host-commands.ts";
 import { createSdkCommandClient, resolveArmadaOrigin } from "./sdk-session.ts";
 import { formatTable } from "./table.ts";
+export const NEW_VALUE_OPTIONS = [
+  "--host",
+  "--golden",
+  "--skill",
+  "--idempotency-key",
+  "--credential-version",
+  "--variable",
+  "--secret",
+  "--max-active-children",
+  "--external-ref",
+];
+export const NEW_FLAG_OPTIONS = ["--armada-access", "--keep-after-merge", "--force", "--wait"];
 export async function prepareLaunch(argv: readonly string[], auth: AuthIo): Promise<readonly string[]> {
   if (!auth.interactive || !auth.chooseLaunch || argv.includes("--json") || argv.includes("--")) return argv;
-  const args = parseArgs(
-    argv,
-    [
-      "--host",
-      "--golden",
-      "--skill",
-      "--idempotency-key",
-      "--credential-version",
-      "--variable",
-      "--secret",
-      "--max-active-children",
-    ],
-    ["--armada-access", "--keep-after-merge"],
-  );
+  const args = parseArgs(argv, NEW_VALUE_OPTIONS, NEW_FLAG_OPTIONS);
   if (single(args, "--provider") && (args.positionals.length || single(args, "--host") || single(args, "--golden")))
     return argv;
   const result = [...argv];

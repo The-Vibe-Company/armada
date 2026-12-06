@@ -4,7 +4,7 @@ import { type ModalLaunchReceipt, parseLaunchAdmissionReceipt } from "@armada/co
 import { requireLaunchAgent } from "../agent-validation.ts";
 import { acceptedOptions, flag, parseArgs, providerFlag, single, usesHostLaunch, values } from "../args.ts";
 import { rememberSandbox } from "../current-sandbox.ts";
-import { prepareLaunch } from "../devx.ts";
+import { NEW_FLAG_OPTIONS, NEW_VALUE_OPTIONS, prepareLaunch } from "../devx.ts";
 import { launchDocker } from "../docker-launch.ts";
 import { parseTtl } from "../operations.ts";
 import { printOptionalResourceAdvice } from "../resource-advice.ts";
@@ -17,21 +17,7 @@ type LaunchWireResult = Omit<LaunchResult, "expiresAt"> & { expiresAt?: string |
 
 const run: Command["run"] = async (argv, { io, deps, auth }) => {
   argv = await prepareLaunch(argv, { ...auth, ...io });
-  const args = parseArgs(
-    argv,
-    [
-      "--skill",
-      "--max-active-children",
-      "--host",
-      "--idempotency-key",
-      "--credential-version",
-      "--variable",
-      "--secret",
-      "--golden",
-      "--external-ref",
-    ],
-    ["--armada-access", "--keep-after-merge", "--force", "--wait"],
-  );
+  const args = parseArgs(argv, NEW_VALUE_OPTIONS, NEW_FLAG_OPTIONS);
   if (usesHostLaunch(single(args, "--provider"))) {
     return launchDocker(args, io, { ...auth, fetch: deps.fetch ?? auth.fetch }, deps.sandboxFile);
   }

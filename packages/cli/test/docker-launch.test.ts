@@ -130,6 +130,7 @@ test("Docker --external-ref tags the launch and --wait reports the settled statu
   );
   expect(waitFailure.code).not.toBe(0);
   expect(waitFailure.err).not.toContain("Docker launch key ");
+  expect(waitFailure.err).toContain(`Launched sandbox ${requestId} (starting), but waiting failed.`);
 });
 
 test("Docker incompatible or malformed options fail before HTTP", async () => {

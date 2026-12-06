@@ -272,7 +272,7 @@ function pinnedModalFailure(receipt: Record<string, unknown>) {
   );
 }
 
-function configureHostLaunch(options: ControlOptions, request: Request | undefined) {
+export function configureHostLaunch(options: ControlOptions, request: Request | undefined) {
   if (options.admitHostLaunch && request) options.configureScopedMutationRequest?.(request);
 }
 

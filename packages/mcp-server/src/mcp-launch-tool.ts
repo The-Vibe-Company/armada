@@ -43,7 +43,7 @@ export async function runMcpLaunch(context: ToolContext, input: unknown) {
   const parsed = mcpLaunchInput.safeParse(input);
   if (!parsed.success) throw new VaultError("invalid", "Invalid launch request. See the launch tool schema.");
   const args = parsed.data;
-  if (args.provider === "docker") {
+  if ("hostId" in args || "snapshotId" in args) {
     if (!context.launchDocker) throw new VaultError("unavailable", "Normal Docker launch is not configured.");
     return context.launchDocker(args);
   }
