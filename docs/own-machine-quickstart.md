@@ -1,20 +1,23 @@
-# Run agents on your own Linux machine
+# Run agents on your own Linux or macOS machine
 
-**Self-hosted compute** means your Linux machine runs the agents' Docker containers;
+**Self-hosted compute** means your machine runs the agents' Docker containers;
 you still sign in to an Armada server and use its dashboard/API. You do **not**
 need to deploy Armada, Supabase or a database. Boat/Modal accounts are not required
 for this path.
 
 ## Before registering
 
-- Use Linux x64 or arm64, with an architecture supported by your Armada server's
-  runtime configuration. Ask the server operator if unsure.
-- Install Docker and its CLI; verify `docker info` works as the Linux user who
+- Use Linux or macOS on x64 (Intel/AMD) or arm64 (including Apple Silicon).
+  Your Armada server must publish a host binary and support the Docker runtime architecture.
+- Install Docker and its CLI; verify `docker info` works as the user who
   will install the host. Snapshot builds also need Docker Buildx with the
   docker-container driver.
-- Have curl, sha256sum, util-linux flock/loginctl, and a working systemd user
-  session. The installer enables linger so the user service survives logout.
-  An administrator may need to configure linger and Docker access first.
+- On Linux, have curl, sha256sum, util-linux flock/loginctl, and a working
+  systemd user session. The installer enables linger so the user service survives
+  logout. An administrator may need to configure linger and Docker access first.
+- On macOS, start OrbStack, Docker Desktop, or Colima and install from the
+  logged-in user's session. The installer uses `shasum -a 256` and a launchd
+  user agent. Keep Docker running and the user logged in to host sandboxes.
 - Allow outbound HTTPS to your Armada server, artifact/image registries, GitHub
   and your model provider. No inbound host port is needed.
 - Use a machine you trust with your code and agents. Docker is **not** a hostile
@@ -78,7 +81,7 @@ armada account limits ACCOUNT_UUID --unlimited
 These are model-account limits, distinct from the host's CPU/memory and
 simultaneous-sandbox capacity.
 
-## 2. Register the Linux machine
+## 2. Register the Docker machine
 
 In **Setup → Machines → Docker hosts**, choose **Register a Docker host**, or run:
 
@@ -86,7 +89,7 @@ In **Setup → Machines → Docker hosts**, choose **Register a Docker host**, o
 armada host add --name office --org ORG_UUID
 ```
 
-Copy the generated one-line command and run it **on the Linux Docker machine**,
+Copy the generated one-line command and run it **on the Linux or macOS Docker machine**,
 as the user with Docker access. It downloads and verifies the managed host binary,
 registers it and installs a user service. The one-time registration command
 contains a sensitive, single-use token that expires in five minutes: do not

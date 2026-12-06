@@ -67,7 +67,7 @@ export function AddHostDialog({ orgId }: { orgId: string }) {
       dismissible={!guarded}
       label="Register a Docker host"
       title="Register a Docker host"
-      description="A Linux machine you own, with Docker installed. Armada runs sandboxes on it as containers."
+      description="A Linux or macOS machine you own with Docker installed. Armada runs sandboxes on it as containers."
       open={open}
       onOpenChange={(next) => {
         setOpen(next);

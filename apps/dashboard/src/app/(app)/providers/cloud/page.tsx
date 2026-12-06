@@ -306,7 +306,7 @@ async function OwnServers({
       <MachinesSection
         key={orgId}
         label={DOCKER_HOSTS_LABEL}
-        description="Self-hosted Linux machines running Docker that connect outbound to Armada."
+        description="Self-hosted Linux and macOS machines running Docker that connect outbound to Armada."
         rows={rows}
         initial={requested}
         empty={
@@ -325,7 +325,7 @@ async function OwnServers({
               : showSetup
                 ? "Your Docker hosts have completed setup or their entries have been unlinked. Choose Docker hosts to see them."
                 : isAdmin
-                  ? "Choose Register a Docker host to connect a Linux machine running Docker. After you run its install command, it appears here."
+                  ? "Choose Register a Docker host to connect a Linux or macOS machine running Docker. After you run its install command, it appears here."
                   : "Ask an organization admin to register a Docker host. It appears here after its install command runs."}
           </Empty>
         }

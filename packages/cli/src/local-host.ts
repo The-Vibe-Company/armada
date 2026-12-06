@@ -115,14 +115,14 @@ const failed = (message: string): never => {
 };
 const HELP = `Usage: armada host install --server HTTPS_ORIGIN
 Install/register the local Docker host daemon, or safely upgrade an existing registration.
-Run on the Docker machine (Linux x64 or arm64); no Armada login or organization selector.
+Run on the Linux or macOS Docker machine (x64 or arm64); no Armada login or organization selector.
 Obtain a one-use registration command with armada host add from your signed-in client.
 The token is supplied on stdin, never as an argument. Protect token files and installer output.
 --server must be an HTTPS origin without credentials, path, query or fragment.
 Downloaded artifacts are digest-verified before execution. An already registered machine
 keeps its registration/name for the same server; another server gets a separate service.
 Do not blindly repeat registration after an uncertain failure.
-Inspect the daemon instance for this server and Docker/systemd access before retrying.
+Inspect the daemon instance and Docker access before retrying.
 Example: armada host install --server https://armada.example < /private/registration-token
 `;
 
@@ -137,6 +137,11 @@ const instanceArgs = (binary: string): string[] => {
   const match = /armada-docker-host@([a-f0-9]{64})(?:\.|$)/.exec(binary);
   return match ? ["--instance", match[1] as string] : [];
 };
+function launchdLabel(binary: string) {
+  const [, instance] = instanceArgs(binary);
+  return `co.thevibecompany.armada-docker-host${instance ? `.${instance}` : ""}`;
+}
+
 function statusCommand(binary: string): string {
   return [shellQuote(binary), "status", ...instanceArgs(binary)].join(" ");
 }
@@ -204,8 +209,12 @@ async function connected(native: LocalHostIo, binary: string, io: Io): Promise<n
     await native.sleep(delay);
     waited += delay;
   }
+  const diagnostic =
+    native.platform === "darwin"
+      ? `launchctl print gui/$(id -u)/${launchdLabel(binary)}`
+      : `journalctl --user -u ${basename(binary)}.service`;
   io.err(
-    `Docker host is still offline. Registration preserved. Check ${statusCommand(binary)} and journalctl --user -u ${basename(binary)}.service. Do not repeat registration.\n`,
+    `Docker host is still offline. Registration preserved. Check ${statusCommand(binary)} and ${diagnostic}. Do not repeat registration.\n`,
   );
   return 1;
 }
@@ -220,7 +229,10 @@ async function downloadHost(native: LocalHostIo, server: string): Promise<Uint8A
   const manifest: unknown = await (await download(client.manifest())).json();
   if (!manifest || typeof manifest !== "object") return failed("Invalid host install manifest.");
   const pins = manifest as Record<string, unknown>;
-  const digest = pins[native.arch];
+  const target = `${native.platform}-${native.arch}`;
+  const digest = pins[native.platform === "darwin" ? target : native.arch];
+  if (native.platform === "darwin" && digest === undefined)
+    return failed(`The server has no Docker host artifact for ${target}.`);
   if (typeof pins.version !== "string" || !pins.version || typeof digest !== "string" || !/^[a-f0-9]{64}$/.test(digest))
     return failed("Invalid host install manifest.");
   const bytes = new Uint8Array(await (await download(client.artifact(digest))).arrayBuffer());
@@ -259,8 +271,9 @@ export async function localHostCommand(argv: readonly string[], io: Io, native: 
     )
       return invalid("--server requires an HTTPS origin without credentials, path, query or fragment.");
     const server = url.origin;
-    if (native.platform !== "linux" || !["x64", "arm64"].includes(native.arch))
-      return invalid("Docker host installation requires Linux x64 or arm64.");
+    const mac = native.platform === "darwin";
+    if ((!mac && native.platform !== "linux") || !["x64", "arm64"].includes(native.arch))
+      return invalid("Docker host installation requires Linux or macOS on x64 or arm64.");
     if (!native.home.startsWith(parse(native.home).root) || !parse(native.home).root)
       return failed("An absolute home directory is required.");
     const legacy = "armada-docker-host";
@@ -349,7 +362,7 @@ export async function localHostCommand(argv: readonly string[], io: Io, native: 
       io.out(
         `This machine is already registered as ${displayName === null ? current.hostId : `${JSON.stringify(displayName)} (${current.hostId})`}.\nExisting Docker host: ${JSON.stringify(current)}\nKeeping its registration; the host binary was checked and upgraded safely.\n`,
       );
-      if (!current.connected) {
+      if (!current.connected && !mac) {
         io.out("Restarting the existing user service and waiting up to 60 seconds for connection.\n");
         if ((await native.execute("systemctl", ["--user", "restart", `${name}.service`])).code !== 0)
           return failed("Could not restart the existing Docker host user service; registration and token preserved.");
@@ -359,7 +372,9 @@ export async function localHostCommand(argv: readonly string[], io: Io, native: 
     for (const path of [
       join(native.home, ".local/state", name, "state.json"),
       join(native.home, ".local/state", name, "managed.json"),
-      join(native.home, ".config/systemd/user", `${name}.service`),
+      mac
+        ? join(native.home, "Library/LaunchAgents", `${launchdLabel(binary)}.plist`)
+        : join(native.home, ".config/systemd/user", `${name}.service`),
     ]) {
       if (await checkPath(native, path))
         return failed(
@@ -390,7 +405,7 @@ export async function localHostCommand(argv: readonly string[], io: Io, native: 
     if (install.code !== 0) {
       const detail = safePreflightLines(install.stderr, token);
       return failed(
-        `${detail ? `${detail} ` : ""}Docker host installation did not complete. Run ${statusCommand(binary)} and inspect systemd/Docker access before retrying.`,
+        `${detail ? `${detail} ` : ""}Docker host installation did not complete. Run ${statusCommand(binary)} and inspect Docker and user service access before retrying.`,
       );
     }
     io.out("Waiting up to 60 seconds for the Docker host to connect…\n");
@@ -405,7 +420,7 @@ export async function localHostCommand(argv: readonly string[], io: Io, native: 
       throw error;
     }
     return failed(
-      "Docker host command failed; private state and credentials were not printed. Check Docker/systemd access and the installed daemon before retrying registration.",
+      "Docker host command failed; private state and credentials were not printed. Check Docker and user service access and the installed daemon before retrying registration.",
     );
   }
 }
