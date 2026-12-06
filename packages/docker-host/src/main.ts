@@ -333,7 +333,8 @@ async function main(args: string[]) {
     const expiryTimer = setInterval(sweep, 10_000);
     try {
       let nextImageCleanup = 0;
-      await runJobs(store, api, runtime, {
+      const jobs = { ...runtime, stopIfExpired: expiry.stopIfExpired };
+      await runJobs(store, api, jobs, {
         stopping: () => stopping || updating,
         async update(state, target) {
           try {
@@ -361,6 +362,7 @@ async function main(args: string[]) {
       });
     } finally {
       clearInterval(expiryTimer);
+      expiry.close();
       await Promise.all(scans);
       await Promise.all([expiry.drain(), outputs.drain(), api.stopInventory(), imageCleanup]);
     }
