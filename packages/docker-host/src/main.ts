@@ -280,7 +280,7 @@ async function main(args: string[]) {
     let snapshotCleanup: Promise<void> | undefined;
     const collectSnapshots = () =>
       (snapshotCleanup ??= cleanupSnapshotImages(
-        dockerCli,
+        engine,
         state.installationId,
         state.hostId,
         async (candidates) => {
