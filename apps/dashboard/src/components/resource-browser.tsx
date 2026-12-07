@@ -16,6 +16,7 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
 } from "react";
 import { createPortal } from "react-dom";
 import { PageHeader } from "@/components/page-header";
@@ -393,51 +394,14 @@ export function ResourceBrowser({
               )}
             </p>
           ) : variant === "table" && columns ? (
-            <>
-              <table
-                aria-label={label}
-                className="hidden w-full border-separate border-spacing-0 rounded-xl border bg-card text-left md:table"
-              >
-                <thead className="bg-muted/60 text-xs text-muted-foreground">
-                  <tr>
-                    {columns.map((column) => (
-                      <th
-                        key={column}
-                        scope="col"
-                        className="px-2 py-2.5 font-medium first:rounded-tl-xl first:pl-3 last:rounded-tr-xl last:pr-3 lg:px-3"
-                      >
-                        {column}
-                      </th>
-                    ))}
-                  </tr>
-                </thead>
-                <tbody>
-                  {shown.map((row) => (
-                    <Row
-                      key={row.key}
-                      row={row}
-                      variant="table"
-                      panelId={panelId}
-                      selected={selected === row.key}
-                      onSelect={() => select(row.key)}
-                    />
-                  ))}
-                </tbody>
-              </table>
-              <ul aria-label={label} className="grid gap-2 md:hidden">
-                {shown.map((row) => (
-                  <Row
-                    key={row.key}
-                    row={row}
-                    columns={columns}
-                    variant="card"
-                    panelId={panelId}
-                    selected={selected === row.key}
-                    onSelect={() => select(row.key)}
-                  />
-                ))}
-              </ul>
-            </>
+            <ResourceTable
+              columns={columns}
+              label={label}
+              rows={shown}
+              panelId={panelId}
+              selected={selected}
+              select={select}
+            />
           ) : (
             <ul
               aria-label={label}
@@ -575,6 +539,75 @@ export function ResourceBrowser({
           )}
       </section>
     </Context.Provider>
+  );
+}
+
+const PHONE = "(width < 48rem)";
+
+function subscribeToTableViewport(onChange: () => void) {
+  const query = window.matchMedia(PHONE);
+  query.addEventListener("change", onChange);
+  return () => query.removeEventListener("change", onChange);
+}
+
+function ResourceTable({
+  columns,
+  label,
+  rows,
+  panelId,
+  selected,
+  select,
+}: {
+  columns: string[];
+  label: string;
+  rows: ResourceRow[];
+  panelId: string;
+  selected: string | null;
+  select: (key: string) => void;
+}) {
+  // SSR and hydration share the table snapshot. A phone switches to cards after hydration.
+  const phone = useSyncExternalStore(
+    subscribeToTableViewport,
+    () => window.matchMedia(PHONE).matches,
+    () => false,
+  );
+  const items = rows.map((row) => (
+    <Row
+      key={row.key}
+      row={row}
+      columns={columns}
+      variant={phone ? "card" : "table"}
+      panelId={panelId}
+      selected={selected === row.key}
+      onSelect={() => select(row.key)}
+    />
+  ));
+  if (phone)
+    return (
+      <ul aria-label={label} className="grid gap-2">
+        {items}
+      </ul>
+    );
+
+  return (
+    <div className="max-md:overflow-x-auto">
+      <table aria-label={label} className="w-full border-separate border-spacing-0 rounded-xl border bg-card text-left">
+        <thead className="bg-muted/60 text-xs text-muted-foreground">
+          <tr>
+            {columns.map((column) => (
+              <th
+                key={column}
+                scope="col"
+                className="px-2 py-2.5 font-medium first:rounded-tl-xl first:pl-3 last:rounded-tr-xl last:pr-3 lg:px-3"
+              >
+                {column}
+              </th>
+            ))}
+          </tr>
+        </thead>
+        <tbody>{items}</tbody>
+      </table>
+    </div>
   );
 }
 

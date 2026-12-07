@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { renderToString } from "react-dom/server";
 import { ResourceBrowser } from "./resource-browser";
 
-test("column-based resources render a desktop table, mobile list items, and page description", () => {
+test("column-based resources render a single responsive row with its selector, native link and column content", () => {
   const html = renderToString(
     <ResourceBrowser
       title="Variables"
@@ -13,6 +13,7 @@ test("column-based resources render a desktop table, mobile list items, and page
       rows={[
         {
           key: "region",
+          attrs: { "data-variable": "region" },
           name: "REGION",
           search: "REGION",
           meta: "Organization",
@@ -29,11 +30,12 @@ test("column-based resources render a desktop table, mobile list items, and page
   );
 
   expect(html).toContain("Manage variables");
-  expect(html).toMatch(/<table[^>]*aria-label="Variables and secrets"[^>]*md:table/);
+  expect(html).toMatch(/<table[^>]*aria-label="Variables and secrets"/);
   expect(html).toMatch(/<th[^>]*scope="col"[^>]*>Kind<\/th>/);
-  expect(html).toMatch(/<ul[^>]*aria-label="Variables and secrets"[^>]*md:hidden[^>]*><li/);
-  expect(html.slice(html.indexOf("<li"))).toContain('href="?scope=org&amp;item=region"');
-  expect(html).toContain(">Variable</dd>");
+  expect(html.match(/data-variable="region"/g)).toHaveLength(1);
+  expect(html.match(/data-select-item="region"/g)).toHaveLength(1);
+  expect(html).toContain('href="?scope=org&amp;item=region"');
+  expect(html.match(/>Variable<\//g)).toHaveLength(1);
 });
 
 test("filtered resource browsers preserve their page header description", () => {
