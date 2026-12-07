@@ -8,18 +8,22 @@ import {
   type TemplateDefinition,
 } from "@armada/core";
 import { capabilities } from "@armada/core/machine-capabilities";
-import { type MachineIdentity, resolveLaunchVariables, type Sql, VaultError } from "@armada/core/server";
+import { resolveLaunchVariables, type Sql, VaultError } from "@armada/core/server";
 import { createModalMachine, type ModalMachineJournal, modalDeploymentId } from "@armada/provider-modal";
 import { ModalClient } from "modal";
 import { type Actor, durableStore, first, token, unavailable, type Wake } from "./durable-agents-store.ts";
 import { admitModalLaunch, type ModalLaunchAdmission } from "./jobs/modal-launch.ts";
-import { DURABLE_ALARM, DURABLE_WAKE, type JobContext, type JobKind, type JobResult } from "./jobs/runner.ts";
+import { DURABLE_ALARM, DURABLE_WAKE, type JobKind, type JobResult } from "./jobs/runner.ts";
 import { readRuntimeCommandSuccess } from "./runtime-commands.ts";
 import { scopedRuntimeSql } from "./runtime-enrolment.ts";
 import { settleModalStop, transitionSandbox } from "./sandbox-lifecycle.ts";
 import type { ServerServices } from "./server-services.ts";
 
-type Source = Pick<Actor, "provider"> & Partial<Pick<Actor, "goldenId" | "templateId" | "templateRevision">>;
+type Source = Pick<Actor, "provider"> & {
+  goldenId?: string | null;
+  templateId?: string | null;
+  templateRevision?: number | null | undefined;
+};
 const done = { status: "done" } as const;
 const pending = `from public.durable_agent_events where actor_id=$1 and org_id=$2 and status in ('queued','dispatched')`;
 type Sandbox = {
@@ -94,16 +98,22 @@ type Services = {
   runtimeCommands: Pick<ServerServices["runtimeCommands"], "call">;
   runtimeMcp: Pick<ServerServices["runtimeMcp"], "bindLaunch">;
 };
-export function durableWorkers({ sql, jobs, config, modal, runtimeCommands, runtimeMcp }: Services, now = Date.now) {
+type ModalConnection = Pick<ModalClient, "apps" | "images" | "sandboxes" | "cpClient" | "volumes" | "close">;
+type ConnectModal = (options: ConstructorParameters<typeof ModalClient>[0]) => ModalConnection;
+export function durableWorkers(
+  { sql, jobs, config, modal, runtimeCommands, runtimeMcp }: Services,
+  now = Date.now,
+  connect: ConnectModal = (options) => new ModalClient(options),
+) {
   const key = config.encryptionKey;
   const store = durableStore(sql, key, jobs);
   const retry = () => ({ status: "retry", after: new Date(now() + 1000), unattempted: true }) satisfies JobResult;
-  async function stopMachine(
+  async function withMachine<T>(
     golden: GoldenRecord,
     ownerId: string,
-    request: MachineIdentity & { signal: AbortSignal },
+    signal: AbortSignal,
     journal: ModalMachineJournal,
-    canDispatch: JobContext["canDispatch"],
+    work: (machine: ReturnType<typeof createModalMachine>) => Promise<T>,
   ) {
     const binding = golden.modal!;
     const { rows } = await sql.query<{ app_name: string }>(
@@ -113,9 +123,8 @@ export function durableWorkers({ sql, jobs, config, modal, runtimeCommands, runt
     const app = rows[0];
     if (!app) throw unavailable();
     const { tokenId, tokenSecret } = await modal.modalTokensFor(golden, { userId: ownerId });
-    const { signal } = request;
     signal.throwIfAborted();
-    const client = new ModalClient({
+    const client = connect({
       tokenId,
       tokenSecret,
       maxThrottleWaitSecs: 0,
@@ -136,11 +145,7 @@ export function durableWorkers({ sql, jobs, config, modal, runtimeCommands, runt
         journal,
         resolveRuntimeTicket: async () => null,
       });
-      if (await canDispatch()) await machine.stop({ ...request, retain: false });
-      else {
-        const observed = await machine.observe(request);
-        if (observed.kind === "unknown" || observed.receipt?.operation !== "stop") throw unavailable();
-      }
+      return await work(machine);
     } finally {
       await client.close();
     }
@@ -150,7 +155,9 @@ export function durableWorkers({ sql, jobs, config, modal, runtimeCommands, runt
     async run(job, context) {
       const scope = job.payload as Wake;
       const actor = await store.read(sql, scope);
-      if (!actor || actor.status === "archived" || !(await context.canDispatch())) return done;
+      if (!actor || !(await context.canDispatch())) return done;
+      const archiving = actor.status === "archived";
+      if (archiving && scope.archiveGeneration !== actor.generation) return done;
       const ids = [actor.id, actor.orgId];
       const sandbox = await sandboxRow(sql, actor);
       const isCurrent = (current: Actor | undefined) =>
@@ -186,7 +193,7 @@ export function durableWorkers({ sql, jobs, config, modal, runtimeCommands, runt
         return readRuntimeCommandSuccess(reply, epoch, requestId);
       };
       try {
-        if (actor.status === "draining") {
+        if (archiving || actor.status === "draining") {
           if (sandbox && !sandbox.stopped_at && (sandbox.machine || !sandbox.launch_failed)) {
             if (!sandbox.allocation || sandbox.status === "stopping") return retry();
             if (
@@ -214,6 +221,18 @@ export function durableWorkers({ sql, jobs, config, modal, runtimeCommands, runt
                   tx,
                 );
             });
+          }
+          if (archiving) {
+            const mayHaveVolume = actor.generation > 1;
+            if (mayHaveVolume) {
+              const { golden } = await durableSource(sql, actor.orgId, actor.ownerId, actor, true);
+              const unusedJournal = { read: async () => undefined, compareAndSet: async () => false };
+              await withMachine(golden, actor.ownerId, context.signal, unusedJournal, async (machine) => {
+                if (!(await context.canDispatch())) throw unavailable();
+                await machine.deleteDurableVolume(actor.volumeName);
+              });
+            }
+            return commit(done, (tx, current) => store.set(tx, current, "archived", null));
           }
           return commit(scope.eventId ? retry() : done, (tx, current) => store.set(tx, current, "sleeping", null));
         }
@@ -372,7 +391,13 @@ export function durableWorkers({ sql, jobs, config, modal, runtimeCommands, runt
           machineId: sandbox.machine,
           signal: context.signal,
         };
-        await stopMachine(golden, actor.ownerId, request, journal, context.canDispatch);
+        await withMachine(golden, actor.ownerId, context.signal, journal, async (machine) => {
+          if (await context.canDispatch()) await machine.stop({ ...request, retain: false });
+          else {
+            const observed = await machine.observe(request);
+            if (observed.kind === "unknown" || observed.receipt?.operation !== "stop") throw unavailable();
+          }
+        });
         return { ...done, commit: (tx) => settleModalStop(tx, sandbox.id, job.generation!, "stopping", false) };
       },
     }) satisfies JobKind;

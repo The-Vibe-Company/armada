@@ -2,6 +2,7 @@ import { createHmac, timingSafeEqual } from "node:crypto";
 import { DelegatedAuthorityDenied, type Sql } from "@armada/core/server";
 import { createDockerHostStore } from "./docker-host-store.ts";
 import { captureDockerStopOutputs } from "./docker-outputs.ts";
+import { durableChildCompleted } from "./durable-agents-children.ts";
 import { unresolvedModalLaunch } from "./modal-launch-handoff.ts";
 import { usesHostLaunch } from "./provider-runtime-admission.ts";
 import { createRuntimeEnrolments, scopedRuntimeSql } from "./runtime-enrolment.ts";
@@ -56,6 +57,7 @@ export async function requestSandboxFinish(sql: Sql, key: string, sandboxId: str
       effects: [],
     });
     if (transition.kind === "conflict") throw new DelegatedAuthorityDenied();
+    await durableChildCompleted(sql, key, row.id, "stopping");
   };
 
   const result = { id: row.id, status: "stopping" };

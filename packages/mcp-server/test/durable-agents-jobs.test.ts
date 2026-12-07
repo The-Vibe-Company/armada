@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { scopeKey } from "@armada/provider-modal";
+import { NotFoundError } from "modal";
 import { durableSource, durableWorkers, requestDurableIdle } from "../src/durable-agents-jobs.ts";
 import { durableStore, first, hash } from "../src/durable-agents-store.ts";
 import { DURABLE_ALARM, DURABLE_WAKE } from "../src/jobs/runner.ts";
@@ -8,7 +9,9 @@ import { rowOnlyDatabase } from "./row-only-database.ts";
 import { bunLikeSql, ENCRYPTION_KEY, PUBLIC_URL } from "./support.ts";
 
 const seeded = rowOnlyDatabase();
-async function fixture() {
+type Connect = NonNullable<Parameters<typeof durableWorkers>[2]>;
+type RuntimeCall = Parameters<typeof durableWorkers>[0]["runtimeCommands"]["call"];
+async function fixture({ connect, call }: { connect?: Connect; call?: RuntimeCall } = {}) {
   const { db, people, sharedGoldenId } = await seeded();
   const sql = bunLikeSql(db);
   const config = { encryptionKey: ENCRYPTION_KEY, publicUrl: PUBLIC_URL };
@@ -37,10 +40,14 @@ async function fixture() {
   const unexpected = async () => {
     throw Error("Unexpected external call.");
   };
-  const modal = { modalTokensFor: unexpected };
-  const runtimeCommands = { call: unexpected };
+  const modal = {
+    modalTokensFor: connect
+      ? async () => ({ tokenId: "fixture-id", tokenSecret: "fixture-secret", scope: "user" as const })
+      : unexpected,
+  };
+  const runtimeCommands = { call: call ?? unexpected };
   const runtimeMcp = { async bindLaunch() {} };
-  const workers = durableWorkers({ sql, jobs, config, modal, runtimeCommands, runtimeMcp }, () => 0);
+  const workers = durableWorkers({ sql, jobs, config, modal, runtimeCommands, runtimeMcp }, () => 0, connect);
   const owner = crypto.randomUUID();
   const claim = (kind: string) => jobs.claim(kind, owner, 30, 1);
   const run = (job: NonNullable<Awaited<ReturnType<typeof claim>>>) =>
@@ -76,7 +83,9 @@ test("wake recovery launches once after the waking intent commits and fences sta
   await expect(f.store.set(f.sql, actor, "error")).rejects.toMatchObject({ code: "conflict" });
   await recover(f);
   expect((await f.read()).activeSandboxId).not.toBeNull();
-  expect((await f.db.query("select id from jobs where kind='launch'")).rows).toHaveLength(1);
+  expect((await f.db.query("select kind from jobs where kind in ('launch','launch_initial_turn')")).rows).toEqual([
+    { kind: "launch" },
+  ]);
 });
 
 test("drain recovery settles an observed exit only under a current lease", async () => {
@@ -113,4 +122,117 @@ test("scheduled alarms use run_after and hand off one event and wake transaction
   expect(alarm?.status).toBe("fired");
   expect((await db.query("select event_type from durable_agent_events")).rows).toEqual([{ event_type: "alarm.fired" }]);
   expect(await claim(DURABLE_WAKE)).toBeDefined();
+});
+
+test("archive waits for the stop and reconciles a lost volume deletion reply", async () => {
+  let removed = false;
+  let calls = 0;
+  const f = await fixture({
+    connect: () =>
+      ({
+        apps: {
+          async fromName() {
+            return { appId: "ap-test" };
+          },
+        },
+        volumes: {
+          async delete(name: string, options: { environment: string }) {
+            expect(name).toBe("fixture-volume");
+            expect(options.environment).toBe("main");
+            calls++;
+            if (removed) throw new NotFoundError("Volume missing");
+            removed = true;
+            throw new Error("Lost volume deletion response.");
+          },
+        },
+        async close() {},
+      }) as unknown as ReturnType<Connect>,
+  });
+  const actor = await f.read();
+  const sandbox = crypto.randomUUID();
+  await f.db.query(
+    `insert into sandboxes(id,golden_id,org_id,owner_id,harness,provider,status,runtime_transport,provider_sandbox_id)
+     values($1,$2,$3,$4,'codex','modal','stopping','dialout','sb-fixture')`,
+    [sandbox, actor.goldenId, actor.orgId, actor.ownerId],
+  );
+  await f.db.query(
+    `insert into modal_server_apps(org_id,authority,authority_scope,authority_owner_id,app_name,app_id,environment)
+     values($1,'owner','user',$2,'fixture','ap-test','main')`,
+    [actor.orgId, actor.ownerId],
+  );
+  await f.store.set(f.sql, actor, "running", sandbox, 1);
+  await f.store.transaction(async (tx) => f.store.archive(tx, (await f.store.read(tx, actor, true))!));
+
+  const waiting = (await f.claim(DURABLE_WAKE))!;
+  const result = await f.run(waiting);
+  expect(result.status).toBe("retry");
+  expect(calls).toBe(0);
+  await f.jobs.complete(waiting, f.owner, result);
+  await f.db.query("update sandboxes set status='stopped',stopped_at=now() where id=$1", [sandbox]);
+  const lost = (await f.claim(DURABLE_WAKE))!;
+  expect((await f.run(lost)).status).toBe("retry");
+  expect(removed).toBe(true);
+  expect((await f.read()).activeSandboxId).toBe(sandbox);
+  await f.db.query("update jobs set lease_until='-infinity' where id=$1", [lost.id]);
+  const replacement = (await f.claim(DURABLE_WAKE))!;
+  const repaired = await f.run(replacement);
+  expect(repaired.status).toBe("done");
+  expect(await f.jobs.complete(replacement, f.owner, repaired)).toBe(true);
+  expect(await f.read()).toMatchObject({ status: "archived", generation: 2, activeSandboxId: null });
+  expect(calls).toBe(2);
+});
+
+test("a lost event ACK settlement reuses the admitted runtime command", async () => {
+  const deliveries = new Map<string, string>();
+  let replays = 0;
+  const f = await fixture({
+    call: async (_owner, request, options) => {
+      if (request.op !== "deliverDurableEvent") throw new Error("Unexpected runtime request.");
+      const { requestId, event } = request;
+      if (deliveries.has(requestId)) replays++;
+      deliveries.set(requestId, event.id);
+      return {
+        epoch: options?.expectedEpoch ?? "",
+        requestId,
+        status: 200,
+        body: {
+          version: 1,
+          requestId,
+          result: { id: event.id, status: "acked" },
+        },
+      };
+    },
+  });
+  const actor = await f.read();
+  const sandbox = crypto.randomUUID();
+  await f.db.query(
+    `insert into sandboxes(id,golden_id,org_id,owner_id,harness,provider,status,runtime_transport,provider_sandbox_id)
+     values($1,$2,$3,$4,'codex','modal','ready','dialout','sb-fixture')`,
+    [sandbox, actor.goldenId, actor.orgId, actor.ownerId],
+  );
+  await f.db.query(
+    "insert into runtime_enrolments(sandbox_id,lifecycle_generation,epoch,runtime_hash) values($1,1,1,$2)",
+    [sandbox, hash("runtime-fixture")],
+  );
+  await f.jobs.enqueue("launch", sandbox, 1, "allocated", null, {
+    orgId: actor.orgId,
+    maxAttempts: 1,
+    deadline: new Date("2100-01-01"),
+    request: { ownerId: actor.ownerId, digest: hash(sandbox) },
+  });
+  const launch = (await f.claim("launch"))!;
+  await f.jobs.complete(launch, f.owner, { status: "done" });
+  await f.store.set(f.sql, actor, "running", sandbox, 1);
+  const queued = await f.store.transaction(async (tx) =>
+    f.store.event(tx, (await f.store.read(tx, actor, true))!, "delivery-replay-key", "test", null),
+  );
+
+  await recover(f);
+
+  expect([...deliveries.values()]).toEqual([queued.id]);
+  expect(replays).toBe(1);
+  const event = await first(
+    f.db.query<{ status: string }>("select status from durable_agent_events where id=$1", [queued.id]),
+  );
+  expect(event?.status).toBe("acked");
 });

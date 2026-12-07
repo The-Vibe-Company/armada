@@ -2,6 +2,7 @@ import { createHmac, randomBytes } from "node:crypto";
 import { Resolver } from "node:dns/promises";
 import { request as httpsRequest } from "node:https";
 import { BodyTooLargeError, readBoundedText } from "@armada/auth";
+import type { SelfEmitRequest } from "@armada/core/contract";
 import { decryptSecret, encryptSecret, type Sql } from "@armada/core/server";
 import type { CallerResult } from "./caller.ts";
 import type { Route } from "./http.ts";
@@ -98,7 +99,7 @@ async function deliver(url: URL, body: string, headers: Record<string, string>, 
   return postPinned(url, address, body, headers, signal);
 }
 
-export async function enqueueDurableActorWebhook(sql: Sql, orgId: string, actorId: string, event: unknown) {
+export async function enqueueDurableActorWebhook(sql: Sql, orgId: string, actorId: string, event: SelfEmitRequest) {
   await sql.query(
     `insert into public.outbound_webhook_deliveries (id,endpoint_id,payload)
      select delivery.id,e.id,jsonb_build_object('id',delivery.id,'type','durable.actor.event',

@@ -6,6 +6,7 @@ import { logRoutes } from "./control-logs.ts";
 import { sandboxToolRoutes } from "./control-tool-routes.ts";
 import { credentialRoutes } from "./credential-control.ts";
 import { deviceLoginRoutes } from "./device-login-control.ts";
+import { durableRoutes } from "./durable-agents-control.ts";
 import { eventStreamRoutes } from "./event-stream.ts";
 import { githubAccountRoutes } from "./github-account.ts";
 import { githubSandboxRoutes } from "./github-rest-controls.ts";
@@ -80,6 +81,7 @@ export const { controlRoutes, assembleServer } = registerServer([
   runtimeModule,
   modalModule,
   mcpModule,
+  ({ mounts }) => mounts.push((services) => [durableRoutes(services)]),
   controlMountModule,
   invitationModule,
   routineModule,

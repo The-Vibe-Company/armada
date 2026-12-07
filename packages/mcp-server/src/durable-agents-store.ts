@@ -1,12 +1,13 @@
-import { createHash, createHmac } from "node:crypto";
-import type { DurableAgent } from "@armada/core/contract";
+import { createHash, createHmac, timingSafeEqual } from "node:crypto";
+import type { createDurableAgentRequest, DurableAgent, SelfAlarmRequest } from "@armada/core/contract";
 import { decryptSecret, encryptSecret, type Sql, toBytea, VaultError } from "@armada/core/server";
-import { type DURABLE_ALARM, DURABLE_WAKE } from "./jobs/runner.ts";
+import type { output } from "zod";
+import { DURABLE_ALARM, DURABLE_WAKE } from "./jobs/runner.ts";
 import { createJobsStore } from "./jobs/store.ts";
 
 export type Actor = DurableAgent & { volumeName: string; tokenHash: string };
 export type Scope = Pick<Actor, "id" | "orgId">;
-export type Wake = Scope & { eventId?: string; idleGeneration?: number };
+export type Wake = Scope & { eventId?: string; idleGeneration?: number; archiveGeneration?: number };
 export const actorColumns = `id,org_id as "orgId",owner_id as "ownerId",external_ref as "externalRef",provider,
  golden_id as "goldenId",template_id as "templateId",template_revision as "templateRevision",entrypoint,
  state_dir as "stateDir",allowed_child_templates as "allowedChildTemplates",idle_timeout_seconds as "idleTimeoutSeconds",
@@ -71,17 +72,102 @@ export function durableStore(sql: Sql, key: string, jobs = createJobsStore(sql, 
     await schedule(tx, DURABLE_WAKE, actor, saved!.id, { eventId: saved!.id });
     return saved!;
   }
+  async function create(
+    tx: Sql,
+    scope: Scope,
+    ownerId: string,
+    input: output<typeof createDurableAgentRequest>,
+    revision: number | null,
+  ) {
+    const { id, orgId } = scope;
+    const actor = await first(
+      tx.query<Actor>(
+        `insert into public.durable_agents(id,org_id,owner_id,external_ref,provider,golden_id,template_id,template_revision,
+        entrypoint,state_dir,volume_name,allowed_child_templates,idle_timeout_seconds,actor_token_hash)
+       values($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10,$11,$12,$13,$14)
+       on conflict(org_id,external_ref) do nothing returning ${actorColumns}`,
+        [
+          id,
+          orgId,
+          ownerId,
+          input.externalRef,
+          input.provider,
+          "goldenId" in input ? input.goldenId : null,
+          "templateId" in input ? input.templateId : null,
+          revision,
+          JSON.stringify(input.entrypoint),
+          input.stateDir,
+          `armada-actor-${id}`,
+          input.allowedChildTemplates,
+          input.idleTimeoutSeconds,
+          hash(token(key, scope, 0)),
+        ],
+      ),
+    );
+    if (!actor) throw new VaultError("conflict", "Durable agent external reference already exists.");
+    return actor;
+  }
+  async function authenticate(tx: Sql, bearer: string, scope: Scope) {
+    const actor = await read(tx, scope, true);
+    if (
+      actor &&
+      ["waking", "running"].includes(actor.status) &&
+      timingSafeEqual(Buffer.from(actor.tokenHash, "hex"), Buffer.from(hash(bearer), "hex"))
+    )
+      return actor;
+  }
+  async function alarm(tx: Sql, actor: Actor, { alarmKey, wakeAt, payload }: SelfAlarmRequest) {
+    const scheduled = await first(
+      tx.query<{ id: string }>(
+        `insert into public.durable_agent_alarms(actor_id,org_id,alarm_key,wake_at,payload_enc)
+       values($1,$2,$3,$4,$5::text::bytea) on conflict(actor_id,alarm_key) do update
+       set id=gen_random_uuid(),wake_at=excluded.wake_at,payload_enc=excluded.payload_enc,status='scheduled',fired_at=null
+       where durable_agent_alarms.org_id=$2 returning id`,
+        [actor.id, actor.orgId, alarmKey, wakeAt, await seal(payload ?? null)],
+      ),
+    );
+    await schedule(tx, DURABLE_ALARM, actor, scheduled!.id, { alarmId: scheduled!.id }, new Date(wakeAt));
+    return { id: scheduled!.id, status: "scheduled" as const };
+  }
+  async function archive(tx: Sql, actor: Actor) {
+    if (actor.status !== "archived") {
+      const archiveGeneration = actor.generation + 1;
+      await set(tx, actor, "archived", actor.activeSandboxId, archiveGeneration);
+      const ids = [actor.id, actor.orgId];
+      await tx.query(
+        `update public.durable_agent_events set status='failed',last_error='actor_archived'
+        where actor_id=$1 and org_id=$2 and status in ('queued','dispatched')`,
+        ids,
+      );
+      await tx.query(
+        `update public.durable_agent_alarms set status='canceled'
+        where actor_id=$1 and org_id=$2 and status='scheduled'`,
+        ids,
+      );
+      await schedule(tx, DURABLE_WAKE, actor, `archive:${actor.id}`, { archiveGeneration });
+    }
+    return { id: actor.id, status: "archived" as const };
+  }
+  const list = (orgId: string) =>
+    sql.query<Actor>(`select ${actorColumns} from public.durable_agents where org_id=$1 order by created_at,id`, [
+      orgId,
+    ]);
   const seal = async (value: unknown) => toBytea(await encryptSecret(JSON.stringify(value), key));
   const unseal = async (bytes: Uint8Array<ArrayBuffer>) => JSON.parse(await decryptSecret(bytes, key));
   return {
     transaction,
+    authenticate,
+    create,
+    list,
+    alarm,
+    archive,
     read,
     set,
     schedule,
     event,
     seal,
     unseal,
-    eventStatus: (tx: Sql, actor: Actor, id: string, status: "dispatched" | "acked" | "failed") =>
+    eventStatus: (tx: Sql, actor: Scope, id: string, status: "dispatched" | "acked" | "failed") =>
       tx.query(
         `update public.durable_agent_events set status=$4,attempts=attempts+($4='dispatched')::int,
        dispatched_at=case when $4='dispatched' then now() else dispatched_at end,

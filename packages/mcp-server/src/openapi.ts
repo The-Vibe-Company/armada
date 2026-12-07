@@ -162,7 +162,7 @@ const OUTPUT_OPERATIONS = {
 /** Project a REST document from the browser-safe operation table. */
 export function generateOpenApi({
   projection = "integration",
-  includeDurableAgents = false,
+  includeDurableAgents = projection === "integration",
   table = includeDurableAgents ? [...Object.values(operations), ...durableOperations] : Object.values(operations),
 }: {
   projection?: "integration" | "admin";

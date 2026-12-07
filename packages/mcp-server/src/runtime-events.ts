@@ -16,6 +16,7 @@ import { recordAccountQuota } from "./account-quota.ts";
 import { completedUsageTurns, unmeasuredUsage } from "./account-spend.ts";
 import { UUID } from "./control-input.ts";
 import { createSqlData } from "./data.ts";
+import { durableChildCompleted } from "./durable-agents-children.ts";
 import type { Route } from "./http.ts";
 import { type createRuntimeEnrolments, RuntimeEnrolmentDenied, runtimeTransaction } from "./runtime-enrolment.ts";
 import { runtimeHttpFailure } from "./runtime-http-failure.ts";
@@ -284,12 +285,14 @@ export function createRuntimeEvents(
         );
       }
       for (const item of fresh) {
-        if (item.kind === "prompt" && item.promptId && ["finished", "failed", "interrupted"].includes(item.status))
+        if (item.kind === "prompt" && item.promptId && ["finished", "failed", "interrupted"].includes(item.status)) {
           await tx.query("select public.enqueue_webhook_turn($1::uuid,$2,$3)", [
             scope.sandboxId,
             item.promptId,
             item.status,
           ]);
+          await durableChildCompleted(tx, key, scope.sandboxId, item.status);
+        }
       }
       await recordAccountExhaustion(tx, scope.sandboxId, fresh);
       await recordAccountQuota(tx, scope.sandboxId, fresh);
