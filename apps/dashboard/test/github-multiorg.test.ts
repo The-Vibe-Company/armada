@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { NextRequest } from "next/server";
 import { captureGitHubAuditLogs } from "../../../scripts/test-support/github-audit.ts";
+import { GITHUB_RECONNECT_WARNING, GitHubReconnectButton } from "../src/app/(app)/settings/github-reconnect-button.tsx";
 import { createControlClient } from "../src/lib/control.ts";
 import * as gh from "../src/lib/github.ts";
 import { proxy } from "../src/proxy.ts";
@@ -166,5 +167,8 @@ describe("multi-org GitHub dashboard UX", () => {
     expect(gh.githubInstallationsSummary([ORG_A, ORG_B, USER_ACC])).toBe(
       "Connected to 2 GitHub organizations and 1 personal account.",
     );
+    expect(typeof GitHubReconnectButton).toBe("function");
+    expect(GITHUB_RECONNECT_WARNING).toContain("invalidates GitHub credentials in currently running sandboxes");
+    expect(GITHUB_RECONNECT_WARNING).toContain("Connect GitHub organization");
   });
 });

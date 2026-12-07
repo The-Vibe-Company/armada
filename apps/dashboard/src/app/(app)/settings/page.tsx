@@ -27,6 +27,7 @@ import {
   syncGitHubStatus,
 } from "@/lib/github";
 import { createClient } from "@/lib/supabase/server";
+import { GitHubReconnectButton } from "./github-reconnect-button";
 import { GitHubSyncButton } from "./github-sync-button";
 
 export const metadata: Metadata = { title: "Your connections" };
@@ -112,11 +113,7 @@ export default async function SettingsPage({ searchParams }: { searchParams: Pro
                 </details>
               </div>
               <div className="flex items-center gap-2">
-                {configured && (
-                  <Button variant="outline" size="sm" asChild>
-                    <a href="/github/connect">Reconnect</a>
-                  </Button>
-                )}
+                {configured && <GitHubReconnectButton />}
                 <ConfirmedAction
                   action={disconnectGitHub}
                   trigger="Disconnect"
