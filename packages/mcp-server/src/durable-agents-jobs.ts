@@ -3,13 +3,12 @@ import {
   GOLDEN_SELECT,
   type GoldenRecord,
   type GoldenRow,
-  type MachineIdentity,
   mapGoldenRow,
   resolveModelChoice,
   type TemplateDefinition,
 } from "@armada/core";
 import { capabilities } from "@armada/core/machine-capabilities";
-import { resolveLaunchVariables, type Sql, VaultError } from "@armada/core/server";
+import { type MachineIdentity, resolveLaunchVariables, type Sql, VaultError } from "@armada/core/server";
 import { createModalMachine, type ModalMachineJournal, modalDeploymentId } from "@armada/provider-modal";
 import { ModalClient } from "modal";
 import { type Actor, durableStore, first, token, unavailable, type Wake } from "./durable-agents-store.ts";

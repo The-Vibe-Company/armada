@@ -109,7 +109,9 @@ test("scheduled alarms use run_after and hand off one event and wake transaction
   const fired = (await claim(DURABLE_ALARM))!;
   await run(fired);
   await run(fired);
-  expect(await first(db.query("select status from durable_agent_alarms"))).toEqual({ status: "fired" });
+  expect(await first(db.query<{ status: string }>("select status from durable_agent_alarms"))).toEqual({
+    status: "fired",
+  });
   expect((await db.query("select event_type from durable_agent_events")).rows).toEqual([{ event_type: "alarm.fired" }]);
   expect(await claim(DURABLE_WAKE)).toBeDefined();
 });
