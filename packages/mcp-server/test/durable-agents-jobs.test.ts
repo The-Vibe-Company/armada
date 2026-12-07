@@ -128,11 +128,33 @@ test("archive waits for the stop and reconciles a lost volume deletion reply", a
   let removed = false;
   let calls = 0;
   const f = await fixture({
-    connect: () =>
+    connect: (options) =>
       ({
         apps: {
-          async fromName() {
-            return { appId: "ap-test" };
+          async fromName(request: string) {
+            const middleware = options?.grpcMiddleware?.[0];
+            if (!middleware) throw new Error("Missing Modal gRPC middleware.");
+            const response = { appId: "ap-test" };
+            const result = await middleware(
+              {
+                method: {
+                  path: "/modal.client.ModalClient/AppGetOrCreate",
+                  requestStream: false,
+                  responseStream: false,
+                  options: {},
+                },
+                request,
+                requestStream: false,
+                responseStream: false,
+                async *next() {
+                  yield* [];
+                  return response;
+                },
+              },
+              {},
+            ).next();
+            expect(result).toEqual({ done: true, value: response });
+            return result.value;
           },
         },
         volumes: {

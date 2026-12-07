@@ -35,9 +35,16 @@ export async function bootstrapModalRuntime(
   serverUrl: string,
   ticket: RuntimeTicket,
   failureMessage: string,
+  durableStateDir?: string,
 ) {
   const lock = `/run/armada-runtime-${createHash("sha256").update(JSON.stringify(machineId)).digest("hex")}.lock`;
-  const baseScript = runtimeBootstrapScript(serverUrl, ticket.artifact, ticket.cacheDir, SHARED_ARTIFACT_CACHE_PATH);
+  const baseScript = runtimeBootstrapScript(
+    serverUrl,
+    ticket.artifact,
+    ticket.cacheDir,
+    SHARED_ARTIFACT_CACHE_PATH,
+    durableStateDir,
+  );
   const stdio = "stdio:['pipe','ignore','ignore']";
   if (!baseScript.includes(stdio)) throw refusal("unavailable", "Modal bootstrap could not pass its runtime lock.");
   const script = baseScript.replace(stdio, "stdio:['pipe','ignore','ignore',9]");

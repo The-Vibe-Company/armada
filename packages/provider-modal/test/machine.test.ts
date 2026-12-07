@@ -360,6 +360,7 @@ function createDirectMachineHarness(options: {
     snapshot: 0,
   };
   const createParams: CreateParams[] = [];
+  const execCommands: string[][] = [];
   let tags: Record<string, string> = {};
   let exited = false;
   let failBootstrap = options.failBootstrapOnce ?? false;
@@ -379,8 +380,9 @@ function createDirectMachineHarness(options: {
       counts.snapshot++;
       throw new Error("Unexpected snapshot");
     },
-    exec: async () => {
+    exec: async (command: string[]) => {
       counts.exec++;
+      execCommands.push(command);
       if (failBootstrap) {
         failBootstrap = false;
         throw new Error("Transient bootstrap exec failure");
@@ -462,6 +464,7 @@ function createDirectMachineHarness(options: {
     open,
     counts,
     createParams,
+    execCommands,
     request: {
       sandboxId: "sandbox-1",
       generation: 1,
@@ -544,6 +547,20 @@ test("Modal machine retries actor volume provisioning and mounts it alongside re
     [SHARED_ARTIFACT_CACHE_PATH]: artifacts.withMountOptions({ readOnly: true }),
     [DEFAULT_DURABLE_STATE_DIR]: actorState.withMountOptions({ readOnly: false }),
   });
+});
+
+test("Modal durable bootstrap passes the journaled custom mount to the root runtime script", async () => {
+  const mountPath = "/data/custom-actor-state";
+  const actorState = new Volume("vo_actor_state");
+  const harness = createDirectMachineHarness({
+    volumeLookup: async (name) => {
+      if (name === durableVolume.name) return actorState;
+      throw new NotFoundError("No shared artifact volume");
+    },
+  });
+  const created = await harness.machine.create({ ...harness.request, durableVolume: { ...durableVolume, mountPath } });
+  await harness.open().bootstrap({ ...created, bindingRef: "runtime-binding" });
+  expect(harness.execCommands[0]?.at(-1)).toContain(JSON.stringify(mountPath));
 });
 
 test("Modal durable hibernation confirms exit without snapshotting and preserves state through compute deletion", async () => {

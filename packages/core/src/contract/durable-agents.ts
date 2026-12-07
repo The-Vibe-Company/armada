@@ -34,7 +34,7 @@ const reservedMounts = [
   "/sys",
   "/usr",
 ];
-const stateDir = z
+export const durableStateDir = z
   .string()
   .max(4095)
   .regex(/^(?:\/[A-Za-z0-9._-]{1,255})+$/, "Use an absolute POSIX path with nonempty components.")
@@ -59,7 +59,7 @@ const createFields = {
   externalRef,
   provider,
   entrypoint,
-  stateDir: stateDir.default(DEFAULT_DURABLE_STATE_DIR),
+  stateDir: durableStateDir.default(DEFAULT_DURABLE_STATE_DIR),
   allowedChildTemplates: z.array(id).default([]),
   idleTimeoutSeconds: positiveInt.default(DEFAULT_DURABLE_IDLE_TIMEOUT_SECONDS),
 };
@@ -78,7 +78,7 @@ export const durableAgent = z.strictObject({
   templateId: id.nullable(),
   templateRevision: positiveInt.nullable(),
   entrypoint,
-  stateDir,
+  stateDir: durableStateDir,
   allowedChildTemplates: z.array(id),
   idleTimeoutSeconds: positiveInt,
   status: z.enum(["sleeping", "waking", "running", "draining", "error", "archived"]),
