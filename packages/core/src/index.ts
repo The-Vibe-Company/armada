@@ -175,6 +175,7 @@ export {
   githubInstallationAppFromEnv,
   gitIdentity,
   gitSetupCommand,
+  isGitHubSlug,
   refreshGitHubToken,
   resolveGitHubAccess,
   type StoredGitHubConnection,

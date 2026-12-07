@@ -1,9 +1,5 @@
-import {
-  type GitHubReposRequest,
-  type GitHubReposResponse,
-  githubReposRequest,
-  githubReposResponse,
-} from "@armada/core/contract";
+import { isGitHubSlug, isRecord } from "@armada/core";
+import type { GitHubReposRequest, GitHubReposResponse } from "@armada/core/contract";
 
 export type GitHubReposFailureKind = "disconnected" | "revoked" | "unauthorized" | "unavailable" | "error";
 export type GitHubReposLoadResult =
@@ -134,14 +130,132 @@ export function classifyGitHubReposFailure(status?: number, code?: string, messa
   return fail("error", "GitHub repositories could not be loaded. Retry or type owner/repo.");
 }
 
+function hasOnlyFields(value: Record<string, unknown>, fields: readonly string[]) {
+  for (const key in value) {
+    if (!fields.includes(key)) return false;
+  }
+  return true;
+}
+
+function readSlug(value: unknown) {
+  const slug = typeof value === "string" ? value.trim() : "";
+  return isGitHubSlug(slug) ? slug : null;
+}
+
+function parseReposRequest(value: unknown) {
+  if (!isRecord(value) || !hasOnlyFields(value, ["account", "query", "limit"])) return null;
+  const { account, query, limit } = value;
+  const slug = account === undefined ? undefined : readSlug(account);
+  if (slug === null) return null;
+  if (query !== undefined && (typeof query !== "string" || query.length > 200)) return null;
+  if (limit !== undefined && (typeof limit !== "number" || !Number.isInteger(limit) || limit < 1 || limit > 500)) {
+    return null;
+  }
+  return {
+    ...("account" in value ? { account: slug } : {}),
+    ...("query" in value ? { query } : {}),
+    ...("limit" in value ? { limit } : {}),
+  } satisfies GitHubReposRequest;
+}
+
+const SCOPE_FIELDS = ["accountLogin", "accountType", "repositorySelection"];
+const INSTALLATION_FIELDS = [...SCOPE_FIELDS, "id", "appId", "appSlug"];
+const REPOSITORY_FIELDS = [
+  ...SCOPE_FIELDS,
+  "id",
+  "owner",
+  "name",
+  "fullName",
+  "private",
+  "defaultBranch",
+  "installationId",
+  "archived",
+  "pushedAt",
+];
+
+function readScope({ accountLogin, accountType, repositorySelection }: Record<string, unknown>) {
+  const login = readSlug(accountLogin);
+  if (!login || (accountType !== "User" && accountType !== "Organization")) return null;
+  if (repositorySelection !== "all" && repositorySelection !== "selected") return null;
+  return { accountLogin: login, accountType, repositorySelection } as const;
+}
+
+const isId = (id: unknown): id is number => typeof id === "number" && Number.isSafeInteger(id) && id > 0;
+const isText = (value: unknown, max: number): value is string =>
+  typeof value === "string" && value.length > 0 && value.length <= max;
+
+function parseInstallation(value: unknown) {
+  if (!isRecord(value) || !hasOnlyFields(value, INSTALLATION_FIELDS)) return null;
+  const { id, appId, appSlug } = value;
+  const scope = readScope(value);
+  const slug = readSlug(appSlug);
+  if (!scope || !slug || !isId(id) || !isId(appId)) return null;
+  return { id, appId, appSlug: slug, ...scope } satisfies GitHubReposResponse["installations"][number];
+}
+
+function parseRepository(value: unknown) {
+  if (!isRecord(value) || !hasOnlyFields(value, REPOSITORY_FIELDS)) return null;
+  const { id, owner, name, fullName, private: isPrivate, defaultBranch, installationId, archived, pushedAt } = value;
+  const scope = readScope(value);
+  const ownerSlug = readSlug(owner);
+  if (
+    !scope ||
+    !ownerSlug ||
+    !isId(id) ||
+    !isId(installationId) ||
+    !isText(name, 200) ||
+    !isText(fullName, 301) ||
+    !isText(defaultBranch, 255) ||
+    typeof isPrivate !== "boolean" ||
+    typeof archived !== "boolean" ||
+    (pushedAt !== null && typeof pushedAt !== "string")
+  ) {
+    return null;
+  }
+  return {
+    id,
+    owner: ownerSlug,
+    name,
+    fullName,
+    private: isPrivate,
+    defaultBranch,
+    installationId,
+    archived,
+    pushedAt,
+    ...scope,
+  } satisfies GitHubReposResponse["repositories"][number];
+}
+
+function parseList<T>(value: unknown, parse: (entry: unknown) => T | null) {
+  if (!Array.isArray(value)) return null;
+  const entries = [];
+  for (const entry of value) {
+    const parsed = parse(entry);
+    if (parsed === null) return null;
+    entries.push(parsed);
+  }
+  return entries;
+}
+
+function parseReposResponse(value: unknown) {
+  if (!isRecord(value) || !hasOnlyFields(value, ["installations", "repositories", "truncated"])) return null;
+  const { truncated } = value;
+  if (typeof truncated !== "boolean") return null;
+  const installations = parseList(value.installations, parseInstallation);
+  const repositories = parseList(value.repositories, parseRepository);
+  return installations && repositories
+    ? ({ installations, repositories, truncated } satisfies GitHubReposResponse)
+    : null;
+}
+
 export async function fetchGitHubReposWith(
   post: (route: string, body: Record<string, unknown>) => Promise<unknown>,
   input?: GitHubReposRequest,
 ) {
-  const req = githubReposRequest.safeParse(input ?? {});
-  if (!req.success) return fail("error", "That GitHub repository filter is not valid.");
-  const res = githubReposResponse.safeParse(await post("github/repos", req.data));
-  return res.success
-    ? ({ ok: true, data: res.data } satisfies GitHubReposLoadResult)
+  const request = parseReposRequest(input ?? {});
+  if (!request) return fail("error", "That GitHub repository filter is not valid.");
+  const data = parseReposResponse(await post("github/repos", request));
+  return data
+    ? ({ ok: true, data } satisfies GitHubReposLoadResult)
     : fail("error", "GitHub repositories sent an unreadable response. Type owner/repo instead.");
 }
