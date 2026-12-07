@@ -18,6 +18,7 @@ import { lockRuntimeAccount } from "./runtime-account-admission.ts";
 import { runtimeAgentFor } from "./runtime-agent.ts";
 import type { createRuntimeCommands } from "./runtime-commands.ts";
 import { createRuntimeEnrolments, runtimeTransaction } from "./runtime-enrolment.ts";
+import type { RuntimeGitHub } from "./runtime-github.ts";
 import type { RuntimeMcp } from "./runtime-mcp.ts";
 import { RuntimeReconciliationConflict } from "./runtime-reconciliation-conflict.ts";
 import type { RuntimeTurnClaim } from "./runtime-resume.ts";
@@ -62,6 +63,7 @@ export function createRuntimeFollowup(
   prepareMcp?: RuntimeMcp["prepare"],
   restoreScopedAccess?: RestoreScopedRuntimeAccess,
   wakeResume?: ReturnType<typeof createResumeJob>["wake"],
+  prepareGitHub?: RuntimeGitHub["prepare"],
 ) {
   const authority = createRuntimeEnrolments(sql, key);
   const environment = createGoldenRuntimeEnvironment(sql, key);
@@ -236,6 +238,7 @@ export function createRuntimeFollowup(
             reconciling: boolean;
             extending: boolean;
             mcp_unchanged: boolean;
+            github_needs_refresh: boolean;
             saved_epoch: string | null;
             saved_finished: boolean;
             has_checkpoint: boolean;
@@ -278,6 +281,17 @@ export function createRuntimeFollowup(
                    ))
                  )
                )) as mcp_unchanged,
+               exists(
+                 select 1 from public.runtime_github_capabilities rgc
+                 join public.github_connections gc on gc.user_id=s.owner_id and gc.revoked_at is null
+                 where rgc.sandbox_id=s.id and rgc.epoch=$2::bigint
+                   and rgc.binding->>'githubId'=gc.github_id::text
+                   and (
+                     rgc.binding->>'connectionEpoch' is distinct from gc.connection_epoch::text
+                     or rgc.delivered_at is null
+                     or (rgc.expires_at<=now() and s.expires_at>now())
+                   )
+               ) as github_needs_refresh,
                rc.epoch::text as saved_epoch,
                coalesce(rc.result_enc is not null, false) as saved_finished,
                exists(select 1 from public.runtime_checkpoints p where p.sandbox_id=s.id and p.epoch=$2::bigint) as has_checkpoint
@@ -338,6 +352,7 @@ export function createRuntimeFollowup(
             epoch: scope.epoch,
             replay: true,
             mcpUnchanged: lease.mcp_unchanged,
+            githubNeedsRefresh: false,
             freshClaim: false,
             commandSaved: true,
           };
@@ -358,6 +373,7 @@ export function createRuntimeFollowup(
             epoch: scope.epoch,
             replay: false,
             mcpUnchanged: lease.mcp_unchanged,
+            githubNeedsRefresh: lease.github_needs_refresh,
             freshClaim: false,
             commandSaved: Boolean(saved),
           };
@@ -376,6 +392,7 @@ export function createRuntimeFollowup(
           epoch: scope.epoch,
           replay: false,
           mcpUnchanged: lease.mcp_unchanged,
+          githubNeedsRefresh: lease.github_needs_refresh,
           freshClaim: true,
           commandSaved: false,
         };
@@ -429,6 +446,7 @@ export function createRuntimeFollowup(
             : (await commands.result(caller.userId, found.id, commandId, admitted.epoch)).state === "missing";
         if (commandMissing) {
           if (!admitted.mcpUnchanged) await prepareMcp?.(caller, found.id, signal, commandGuard);
+          if (admitted.githubNeedsRefresh) await prepareGitHub?.(caller, found.id, undefined, commandGuard);
           if (found.boatRuntime || found.modalTransport === "dialout")
             await restoreScopedAccess?.(
               caller.userId,

@@ -453,6 +453,7 @@ export async function createServerServices(env: Record<string, string | undefine
     runtimeMcp.prepare,
     sandboxArmadaAccess.restoreEnrolled,
     resume.wake,
+    runtimeGitHub?.prepare,
   );
   const dockerControls =
     env.ARMADA_DOCKER_HOSTS === "1"
