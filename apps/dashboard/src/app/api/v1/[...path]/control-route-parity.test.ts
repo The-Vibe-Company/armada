@@ -6,6 +6,71 @@ import { forwardControl } from "./control-proxy.ts";
 
 const id = "11111111-1111-4111-8111-111111111111";
 
+test("Durable Agent and actor self routes preserve authenticated requests through the proxy", async () => {
+  const org = "22222222-2222-4222-8222-222222222222";
+  const query = `?org=${org}`;
+  const bearer = "Bearer durable-agent-fixture";
+  const previous = process.env.ARMADA_MCP_URL;
+  process.env.ARMADA_MCP_URL = "https://control.test/mcp";
+  const forwarded: Request[] = [];
+  const send = (method: string, route: string, search = "") =>
+    forwardControl(
+      new Request(`https://dashboard.test/api/v1/${route}${search}`, {
+        method,
+        headers: { authorization: bearer },
+        ...(method === "POST" ? { body: "{}" } : {}),
+      }),
+      route.split("/"),
+      async (target, options) => {
+        forwarded.push(new Request(target, options));
+        return new Response(null, { status: 204 });
+      },
+    );
+
+  try {
+    for (const [method, route, search] of [
+      ["GET", "durable-agents", query],
+      ["POST", "durable-agents", query],
+      ["GET", `durable-agents/${id}`, query],
+      ["POST", `durable-agents/${id}/events`, query],
+      ["POST", `durable-agents/${id}/archive`, query],
+      ["POST", "actors/self/alarms", ""],
+      ["POST", "actors/self/emit", ""],
+      ["POST", "actors/self/children", ""],
+      ["POST", "actors/self/idle", ""],
+    ] as const) {
+      const request = `${method} ${route}`;
+      expect((await send(method, route, search)).status, request).toBe(204);
+      expect(forwarded).toHaveLength(1);
+      const upstream = forwarded.pop();
+      expect(upstream?.url).toBe(`https://control.test/api/v1/${route}${search}`);
+      expect(upstream?.method).toBe(method);
+      expect(upstream?.headers.get("authorization")).toBe(bearer);
+      expect(await upstream?.text()).toBe(method === "POST" ? "{}" : "");
+    }
+
+    for (const [method, route] of [
+      ["GET", "durable-agents/not-a-uuid"],
+      ["POST", "durable-agents/not-a-uuid/events"],
+      ["POST", "durable-agents/not-a-uuid/archive"],
+      ["POST", `durable-agents/${id}`],
+      ["GET", `durable-agents/${id}/events`],
+      ["POST", `durable-agents/${id}/archive/extra`],
+      ["DELETE", "durable-agents"],
+      ["PATCH", `durable-agents/${id}`],
+      ["GET", "actors/self/idle"],
+      ["POST", "actors/other/emit"],
+      ["POST", "actors/self/unknown"],
+    ] as const) {
+      expect((await send(method, route)).status, `${method} ${route}`).toBe(404);
+    }
+    expect(forwarded).toHaveLength(0);
+  } finally {
+    if (previous === undefined) delete process.env.ARMADA_MCP_URL;
+    else process.env.ARMADA_MCP_URL = previous;
+  }
+});
+
 test("user POST operations reach the dashboard proxy and direct-server POSTs stay outside it", async () => {
   const previous = process.env.ARMADA_MCP_URL;
   process.env.ARMADA_MCP_URL = "https://control.test/mcp";

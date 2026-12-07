@@ -110,7 +110,7 @@ const PRIVATE_POST_PATHS: ReadonlySet<string> = new Set([
 ]);
 
 type ControlVerb = "GET" | "POST" | "DELETE";
-const SANDBOX_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 /** Failures the proxy raises itself use the API's typed envelope, so integrations decode one shape. */
 const PROXY_FAILURE_CODE = {
@@ -226,12 +226,12 @@ async function forwardRequest(
     if (cursor) forwardedHeaders.set("last-event-id", cursor);
   }
   const sandboxDeletion =
-    method === "DELETE" && path.length === 2 && path[0] === "sandboxes" && SANDBOX_ID.test(path[1] ?? "");
+    method === "DELETE" && path.length === 2 && path[0] === "sandboxes" && UUID.test(path[1] ?? "");
   const sandboxRelayTicket =
     method === "POST" &&
     path.length === 3 &&
     path[0] === "sandboxes" &&
-    SANDBOX_ID.test(path[1] ?? "") &&
+    UUID.test(path[1] ?? "") &&
     path[2] === "relay-ticket";
   const publicMethods: readonly string[] = Object.hasOwn(PUBLIC_CONTROL_ROUTES, relative)
     ? (PUBLIC_CONTROL_ROUTES[relative] ?? [])
@@ -242,7 +242,14 @@ async function forwardRequest(
   const outboundWebhook =
     (method === "GET" && (relative === "webhooks" || relative === "webhooks/deliveries")) ||
     (method === "POST" && relative === "webhooks") ||
-    (method === "DELETE" && path.length === 2 && path[0] === "webhooks" && SANDBOX_ID.test(path[1] ?? ""));
+    (method === "DELETE" && path.length === 2 && path[0] === "webhooks" && UUID.test(path[1] ?? ""));
+  const durableAgentId = path[0] === "durable-agents" && UUID.test(path[1] ?? "");
+  const durableAgent =
+    ((method === "GET" || method === "POST") && relative === "durable-agents") ||
+    (method === "GET" && durableAgentId && path.length === 2) ||
+    (method === "POST" &&
+      ((durableAgentId && path.length === 3 && (path[2] === "events" || path[2] === "archive")) ||
+        /^actors\/self\/(alarms|emit|children|idle)$/.test(relative)));
   if (
     !eventStream &&
     !sandboxOutputs &&
@@ -250,6 +257,7 @@ async function forwardRequest(
     !sandboxRelayTicket &&
     !antigravityLogin &&
     !outboundWebhook &&
+    !durableAgent &&
     !isPublic &&
     !(method === "POST" && PRIVATE_POST_PATHS.has(relative))
   )
@@ -275,6 +283,7 @@ async function forwardRequest(
     method === "GET" ||
     sandboxDeletion ||
     outboundWebhook ||
+    durableAgent ||
     relative === controlRouteKey(skillpackOperations.listSkillpackCatalog.route) ||
     relative === controlRouteKey(skillpackOperations.listSkillpackVersions.route)
   )
