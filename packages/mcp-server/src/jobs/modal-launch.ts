@@ -639,6 +639,7 @@ export function createModalInitialTurnJob(
       const { epoch } = target;
       const actor = { userId: target.owner_id, orgId: target.org_id, role: target.role };
       let lockContendedError: unknown;
+      let lastCommandError: unknown;
       const trackLockContention = <T>(work: () => Promise<T>) =>
         work().catch((error: unknown) => {
           if (isLockContended(error)) lockContendedError = error;
@@ -646,7 +647,10 @@ export function createModalInitialTurnJob(
         });
       const retryLockContended = (phase: string, error: unknown) => {
         if (context.signal.aborted) return null;
-        const contended = lockContendedError ?? (isLockContended(error) ? error : undefined);
+        const contended =
+          lockContendedError ??
+          (isLockContended(lastCommandError) ? lastCommandError : undefined) ??
+          (isLockContended(error) ? error : undefined);
         if (!contended) return null;
         recordOperatorDiagnostic(`modal.launch_setup.${phase}`, failureDiagnostic(contended), {
           sandboxId,
@@ -720,12 +724,19 @@ export function createModalInitialTurnJob(
       };
       const agent = runtimeAgentFor(
         {
-          call: (owner, command, options) =>
-            commands.call(owner, command, {
-              ...options,
-              assertClaim,
-              ...(needsSkillpackKey && command.op === "installSkills" ? { resolveSkillpackKey } : {}),
-            }),
+          call: (owner, command, options) => {
+            lastCommandError = undefined;
+            return commands
+              .call(owner, command, {
+                ...options,
+                assertClaim,
+                ...(needsSkillpackKey && command.op === "installSkills" ? { resolveSkillpackKey } : {}),
+              })
+              .catch((error: unknown) => {
+                lastCommandError = error;
+                throw error;
+              });
+          },
         },
         actor.userId,
         {
@@ -781,7 +792,7 @@ export function createModalInitialTurnJob(
           (error instanceof ProviderError && !error.details?.runtimeRequestId)
         )
           return { status: "fail", reason: "modal_initial_turn_workspace_refused" };
-        recordOperatorDiagnostic("modal.launch_setup.workspace", failureDiagnostic(error), {
+        recordOperatorDiagnostic("modal.launch_setup.workspace", failureDiagnostic(lastCommandError ?? error), {
           sandboxId,
           code:
             error instanceof RuntimeGitHubDeliveryError
