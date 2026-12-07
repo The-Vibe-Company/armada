@@ -126,6 +126,31 @@ test("boots with in-memory env, polls /health via fake clock, handles failures, 
   for (const p of [...bad, { controlUrl: "ftp://x" }, { actorToken: "" }, { extra: 1 }])
     expect(() => rt.parseDurableActorConfiguration({ ...valid, ...p })).toThrow();
 });
+test.each([
+  { base: "/usr/bin", actor: undefined, expected: "/usr/local/bin:/usr/bin" },
+  { base: "/custom/bin:/usr/local/bin:/usr/bin", actor: undefined, expected: "/custom/bin:/usr/local/bin:/usr/bin" },
+  { base: undefined, actor: undefined, expected: "/usr/local/bin:/usr/bin:/bin" },
+  { base: "/usr/local/bin:/usr/bin", actor: "/actor/bin", expected: "/usr/local/bin:/actor/bin" },
+])("provides the local tool directory in actor PATH ($expected)", ({ base, actor, expected }) => {
+  const config = cfg("/var/lib/armada-state");
+  const env = actor === undefined ? config.env : { ...config.env, PATH: actor };
+  expect(rt.buildDurableActorEnv({ ...config, env }, { PATH: base }).PATH).toBe(expected);
+});
+test("logs the native spawn error code when the actor executable is missing", async () => {
+  const root = await mkdtemp("/tmp/armada-durable-spawn-");
+  tempDirs.push(root);
+  const driver = new rt.DurableActorDriver(
+    { ...cfg("/var/lib/armada-state"), entrypoint: [join(root, "missing-actor")] },
+    { clock: { now: () => 0, after: () => () => {} }, fetch: async () => new Response(null, { status: 503 }) },
+  );
+  const stderr = spyOn(process.stderr, "write");
+  try {
+    await expect(driver.start()).rejects.toThrow("durable_actor_exited_before_ready");
+    expect(stderr.mock.calls).toEqual([['durable_actor_exited_before_ready: "spawn_error: ENOENT"\n']]);
+  } finally {
+    stderr.mockRestore();
+  }
+});
 test("logs one redacted stderr diagnostic when the actor exits before readiness", async () => {
   const crashed = fakeProc("manual");
   crashed.exit(1);

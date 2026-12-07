@@ -24,7 +24,7 @@ function makeFixture(mode: "warm" | "shared" | "download-failure") {
 
   const events: string[] = [];
   const pendingProgress: { stage: string; resolve: () => void }[] = [];
-  const spawned: { path: string; args: string[]; stdin: string }[] = [];
+  const spawned: { path: string; args: string[]; stdin: string; env: Record<string, string> }[] = [];
   const processObj = { exitCode: 0 };
   const enoent = () => Object.assign(new Error("ENOENT"), { code: "ENOENT" });
   const script = runtimeBootstrapScript(
@@ -101,14 +101,14 @@ function makeFixture(mode: "warm" | "shared" | "download-failure") {
         if (module === "node:fs/promises") return fsPromises;
         if (module === "node:child_process")
           return {
-            spawn(path: string, args: string[]) {
+            spawn(path: string, args: string[], { env }: { env: Record<string, string> }) {
               events.push("spawn");
               return {
                 once: (event: string, handler: () => void) => event === "spawn" && handler(),
                 stdin: {
                   once: () => {},
                   end: (data: string, done: () => void) => {
-                    spawned.push({ path, args, stdin: data });
+                    spawned.push({ path, args, stdin: data, env });
                     done();
                   },
                 },
@@ -151,6 +151,7 @@ describe("runtimeBootstrapScript", () => {
             path: f.targetPath,
             args: ["dialout"],
             stdin: JSON.stringify({ serverUrl: "https://armada.example", enrolmentToken: "tok" }),
+            env: { HOME: "/home/user", PATH: "/usr/local/bin:/usr/bin:/bin" },
           },
         ]);
         expect(f.pendingProgress.map((p) => p.stage)).toEqual(["bootstrap_started", "artifact_verified"]);
