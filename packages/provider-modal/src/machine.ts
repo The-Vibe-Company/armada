@@ -389,7 +389,7 @@ export function createModalMachine(options: ModalMachineOptions) {
   }
 
   return {
-    create: (request) => allocate(request, "create"),
+    create: (request: Create) => allocate(request, "create"),
     async bootstrap(request) {
       request.signal?.throwIfAborted();
       const entry = await current(request, "adopt-create");
