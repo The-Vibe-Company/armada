@@ -1,5 +1,5 @@
 import { isRecord, type SandboxStatus } from "@armada/core";
-import { streamSandboxEvents } from "@armada/core/contract";
+import { isSandboxEventId, SANDBOX_EVENT_STREAM_PATH } from "@armada/core/sandbox-statuses";
 import { type ChatEvent, isSandboxStatus, normalizeEvent } from "./events.ts";
 
 const CONNECT_TIMEOUT_MS = 8_000;
@@ -24,21 +24,19 @@ function parseFrame(rawData: unknown, lastEventId: string) {
     return null;
   }
   if (!isRecord(parsed)) return null;
-  const id = streamSandboxEvents.input.headers["Last-Event-ID"].safeParse(
-    lastEventId || (typeof parsed.id === "string" ? parsed.id : ""),
-  );
-  if (!id.success || !id.data) return null;
+  const id = lastEventId || (typeof parsed.id === "string" ? parsed.id : "");
+  if (!isSandboxEventId(id)) return null;
   const sequence = typeof parsed.sequence === "string" ? parsed.sequence : null;
   if (parsed.kind === "runtime_event") {
     const event = normalizeEvent(parsed.event) ?? undefined;
-    return { id: id.data, sequence, kind: "runtime_event", ...(event ? { event } : {}) } satisfies ChatStreamFrame;
+    return { id, sequence, kind: "runtime_event", ...(event ? { event } : {}) } satisfies ChatStreamFrame;
   }
   if (parsed.kind === "transition") {
     const status = isSandboxStatus(parsed.status) ? parsed.status : undefined;
     const statusReason =
       typeof parsed.statusReason === "string" || parsed.statusReason === null ? parsed.statusReason : undefined;
     return {
-      id: id.data,
+      id,
       sequence,
       kind: "transition",
       ...(status ? { status } : {}),
@@ -72,7 +70,7 @@ export function chatEventStream(sandboxId: string, handlers: ChatStreamHandlers)
       if (source || typeof EventSource === "undefined" || Date.now() < retryAt) return;
       const fromTail = eventLogCursor === null;
       const query = new URLSearchParams({ sandbox: sandboxId, cursor: eventLogCursor ?? "tail" });
-      const connection = new EventSource(`${streamSandboxEvents.route.path}?${query}`);
+      const connection = new EventSource(`${SANDBOX_EVENT_STREAM_PATH}?${query}`);
       source = connection;
       opened = false;
       const unavailable = () => {

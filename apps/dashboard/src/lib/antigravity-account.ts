@@ -1,4 +1,3 @@
-import { antigravityLoginOperations } from "@armada/core/contract";
 import { modelAccountFailure } from "./model-accounts";
 
 export const ANTIGRAVITY_METHODS = [
@@ -15,9 +14,7 @@ export const GOOGLE_CODE_ERROR = "Enter the code or callback URL from Google.";
 export function googleCode(value: unknown) {
   if (typeof value !== "string") return null;
   const code = value.trim();
-  return !/\s/.test(code) && antigravityLoginOperations.completeAntigravityLogin.input.body.safeParse({ code }).success
-    ? code
-    : null;
+  return code.length > 0 && code.length <= 8192 && !/\s/.test(code) ? code : null;
 }
 
 export function googleSignInFailure(stage: "start" | "complete", status?: number, code?: string) {

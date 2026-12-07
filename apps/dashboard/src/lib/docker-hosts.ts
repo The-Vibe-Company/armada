@@ -11,7 +11,7 @@ import {
   isDockerHostUpdatePolicy,
   isDockerHostUpdateResult,
   isDockerHostVersionStatus,
-} from "@armada/core/contract";
+} from "@armada/core/docker-host";
 import { relativeAge } from "./relative-time.ts";
 import type { ResourceState } from "./resource-list.ts";
 

@@ -3,6 +3,7 @@
   "version": "14.21.1",
   "private": true,
   "type": "module",
+  "sideEffects": false,
   "exports": {
     ".": "./src/index.ts",
     "./account-borrows": "./src/account-borrows.ts",
@@ -18,12 +19,14 @@
     "./contract/sandbox-viewer": "./src/contract/sandbox-viewer.ts",
     "./contract/tokens": "./src/contract/tokens.ts",
     "./docker": "./src/docker-api.ts",
+    "./docker-host": "./src/contract/docker-host.ts",
     "./harnesses": "./src/harnesses.ts",
     "./launch-workdir": "./src/launch-workdir.ts",
     "./machine-capabilities": "./src/machine-capabilities.ts",
     "./model-quota": "./src/model-quota.ts",
     "./relay": "./src/relay-protocol.ts",
     "./runtime": "./src/runtime-startup-failure.ts",
+    "./sandbox-statuses": "./src/sandbox-statuses.ts",
     "./server": "./src/server.ts",
     "./zai-coding-plan": "./src/zai-coding-plan.ts"
   },
