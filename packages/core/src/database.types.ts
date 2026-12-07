@@ -5121,6 +5121,42 @@ export type Database = {
         };
         Returns: SandboxListMetadata[];
       };
+      sandbox_list_metadata_page: {
+        Args: {
+          target_org: string;
+          include_deleted?: boolean | null;
+          target_statuses?: string[] | null;
+          target_providers?: string[] | null;
+          target_harnesses?: string[] | null;
+          target_models?: string[] | null;
+          target_owners?: string[] | null;
+          target_sizes?: string[] | null;
+          search_query?: string | null;
+          activity_tab?: string | null;
+          working_ids?: string[] | null;
+          waiting_ids?: string[] | null;
+          sort_order?: string | null;
+          row_limit?: number | null;
+          row_offset?: number | null;
+        };
+        Returns: SandboxListMetadata[];
+      };
+      sandbox_list_summary: {
+        Args: {
+          target_org: string;
+          include_deleted?: boolean | null;
+          target_statuses?: string[] | null;
+          target_providers?: string[] | null;
+          target_harnesses?: string[] | null;
+          target_models?: string[] | null;
+          target_owners?: string[] | null;
+          target_sizes?: string[] | null;
+          search_query?: string | null;
+          working_ids?: string[] | null;
+          waiting_ids?: string[] | null;
+        };
+        Returns: Json;
+      };
       sandbox_launch_percentiles: {
         Args: { target_org: string };
         Returns: { provider: string; kind: "launch" | "resume"; count: number; p50Ms: number; p90Ms: number }[];

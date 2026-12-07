@@ -275,3 +275,76 @@ test("updated policies plan JWT identity as an InitPlan", async () => {
     }
   });
 });
+
+test("sandbox_list_metadata_page and sandbox_list_summary paginate, filter, aggregate, and isolate viewers", async () => {
+  await asViewer(owner, async (tx) => {
+    const newest = await tx.query<{ id: string; status: string; canOpen: boolean }>(
+      `select id,status,"canOpen" from public.sandbox_list_metadata_page($1,row_limit=>1,row_offset=>0)`,
+      [org],
+    );
+    expect(newest.rows).toEqual([{ id: pending, status: "starting", canOpen: true }]);
+
+    const page2 = await tx.query<{ id: string; status: string; canOpen: boolean }>(
+      `select id,status,"canOpen" from public.sandbox_list_metadata_page($1,row_limit=>1,row_offset=>1)`,
+      [org],
+    );
+    expect(page2.rows).toEqual([{ id: ready, status: "ready", canOpen: false }]);
+
+    const oldest = await tx.query<{ id: string }>(
+      `select id from public.sandbox_list_metadata_page($1,include_deleted=>true,sort_order=>'oldest',row_limit=>1,row_offset=>0)`,
+      [org],
+    );
+    expect(oldest.rows).toEqual([{ id: deleted }]);
+
+    const needTab = await tx.query<{ id: string }>(
+      `select id from public.sandbox_list_metadata_page($1,activity_tab=>'need',waiting_ids=>$2::uuid[])`,
+      [org, [ready]],
+    );
+    expect(needTab.rows).toEqual([{ id: ready }]);
+
+    const summary = (
+      await tx.query<{ summary: Record<string, unknown> }>(
+        `select public.sandbox_list_summary($1,working_ids=>$2::uuid[],waiting_ids=>$3::uuid[]) as summary`,
+        [org, [pending], [ready]],
+      )
+    ).rows[0]?.summary;
+    expect(summary).toEqual({
+      inventoryTotal: 2,
+      total: 2,
+      counts: { all: 2, active: 2, need: 1, stopped: 0, failed: 0 },
+      facets: {
+        status: { starting: 1, ready: 1, deleted: 1 },
+        provider: { boat: 2 },
+        harness: { codex: 2 },
+        model: { unknown: 2 },
+        owner: { [owner]: 1, [member]: 1 },
+        size: { unknown: 2 },
+      },
+    });
+  });
+
+  await asViewer(formerMember, async (tx) => {
+    const deniedPage = await tx.query("select id from public.sandbox_list_metadata_page($1)", [org]);
+    expect(deniedPage.rows).toEqual([]);
+    const deniedSummary = (
+      await tx.query<{ summary: Record<string, unknown> }>("select public.sandbox_list_summary($1) as summary", [org])
+    ).rows[0]?.summary;
+    expect(deniedSummary).toMatchObject({
+      inventoryTotal: 0,
+      total: 0,
+      counts: { all: 0, active: 0, need: 0, stopped: 0, failed: 0 },
+    });
+  });
+
+  const anonError = await database
+    .get()
+    .transaction(async (tx) => {
+      await tx.exec("set local role anon");
+      return tx.query("select public.sandbox_list_summary($1)", [org]);
+    })
+    .then(
+      () => null,
+      (error: unknown) => error,
+    );
+  expect(anonError).not.toBeNull();
+});

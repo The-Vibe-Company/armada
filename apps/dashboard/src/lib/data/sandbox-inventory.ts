@@ -4,9 +4,16 @@ import { headers } from "next/headers";
 import { cache } from "react";
 import type { ControlClient } from "../control";
 import { parseSandboxListMetadata, type SandboxListMetadata } from "../sandbox-access";
-import { type RecordedTurn, sandboxActivityPage } from "../sandbox-activity";
+import {
+  classifySandboxTurns,
+  type RecordedTurn,
+  type SandboxActivity,
+  sandboxActivityPage,
+} from "../sandbox-activity";
 import {
   canPushDownDeletedSearch,
+  FACETS,
+  type Facet,
   filterSandboxes,
   matchesSandboxSearch,
   type parseSandboxFilters,
@@ -21,9 +28,21 @@ import { createClient, type Supabase } from "../supabase/server";
 import type { Database } from "../supabase/types";
 
 type ScopedMetadataFunction = Generated["public"]["Functions"]["sandbox_list_metadata_scoped"];
+type PageMetadataFunction = Generated["public"]["Functions"]["sandbox_list_metadata_page"];
+type SummaryFunction = Generated["public"]["Functions"]["sandbox_list_summary"];
 type MetadataDatabase = Database & {
-  public: { Functions: { sandbox_list_metadata_scoped: ScopedMetadataFunction } };
+  public: {
+    Functions: {
+      sandbox_list_metadata_scoped: ScopedMetadataFunction;
+      sandbox_list_metadata_page: PageMetadataFunction;
+      sandbox_list_summary: SummaryFunction;
+    };
+  };
 };
+
+const PAGE_SIZE = 50;
+const TURN_CANDIDATE_STATUSES = ["starting", "ready", "running"];
+const ACTIVITIES = new Set<SandboxActivity>(["all", "active", "need", "stopped", "failed"]);
 
 export function scopedSandboxMetadata(
   supabase: Supabase,
@@ -31,6 +50,183 @@ export function scopedSandboxMetadata(
   options?: { head?: boolean; get?: boolean; count?: "exact" },
 ) {
   return (supabase as SupabaseClient<MetadataDatabase>).rpc("sandbox_list_metadata_scoped", args, options);
+}
+
+function pageSandboxMetadata(supabase: Supabase, args: PageMetadataFunction["Args"]) {
+  return (supabase as SupabaseClient<MetadataDatabase>).rpc("sandbox_list_metadata_page", args);
+}
+
+function summarizeSandboxList(supabase: Supabase, args: SummaryFunction["Args"]) {
+  return (supabase as SupabaseClient<MetadataDatabase>).rpc("sandbox_list_summary", args);
+}
+
+export function canUseServerSandboxList(filters: SandboxFilters) {
+  return (
+    (filters.sort === "newest" || filters.sort === "oldest") && (!filters.q || canPushDownDeletedSearch(filters.q))
+  );
+}
+
+function parseActivity(value: string | string[] | undefined) {
+  return typeof value === "string" && ACTIVITIES.has(value as SandboxActivity)
+    ? (value as SandboxActivity)
+    : ("all" satisfies SandboxActivity);
+}
+
+function serverFilterArgs(orgId: string, filters: SandboxFilters, viewerId: string) {
+  const owners = filters.owner.length
+    ? [...new Set(filters.owner.map((value) => (value === "me" ? viewerId : value)))]
+    : null;
+  return {
+    target_org: orgId,
+    include_deleted: sandboxInventoryIncludesDeleted(filters),
+    target_statuses: filters.status.length ? filters.status : null,
+    target_providers: filters.provider.length ? filters.provider : null,
+    target_harnesses: filters.harness.length ? filters.harness : null,
+    target_models: filters.model.length ? filters.model : null,
+    target_owners: owners,
+    target_sizes: filters.size.length ? filters.size : null,
+    search_query: filters.q || null,
+  };
+}
+
+const asRecord = (value: unknown) =>
+  value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : null;
+const asCount = (value: unknown) => (typeof value === "number" && Number.isFinite(value) ? value : 0);
+
+function numberRecord(value: unknown) {
+  const map = new Map<string, number>();
+  for (const [key, count] of Object.entries(asRecord(value) ?? {})) {
+    if (typeof count === "number" && Number.isFinite(count)) map.set(key, count);
+  }
+  return map;
+}
+
+function parseSummary(raw: unknown) {
+  const value = asRecord(raw);
+  if (!value) throw new Error("The sandbox list summary did not match its contract.");
+  const countsObj = asRecord(value.counts) ?? {};
+  const facetsObj = asRecord(value.facets) ?? {};
+  const counts = Object.fromEntries(
+    (["all", "active", "need", "stopped", "failed"] as const).map((key) => [key, asCount(countsObj[key])]),
+  ) as Record<SandboxActivity, number>;
+  const facets = Object.fromEntries(FACETS.map((key) => [key, numberRecord(facetsObj[key])])) as Record<
+    Facet,
+    Map<string, number>
+  >;
+  return { inventoryTotal: asCount(value.inventoryTotal), total: asCount(value.total), counts, facets };
+}
+
+async function readLiveTurnCandidates(supabase: Supabase, orgId: string) {
+  const rows: SandboxListMetadata[] = [];
+  for (let from = 0; ; from += 500) {
+    const { data, error } = await scopedSandboxMetadata(supabase, {
+      target_org: orgId,
+      include_deleted: false,
+      target_statuses: TURN_CANDIDATE_STATUSES,
+    })
+      .order("id")
+      .range(from, from + 499);
+    if (error?.code === "PGRST103") break;
+    if (error) throw new Error(error.message);
+    const parsed = parseSandboxListMetadata(data);
+    rows.push(...parsed.rows);
+    if (parsed.rows.length + parsed.skipped.length < 500) break;
+  }
+  return rows;
+}
+
+async function fetchMetadataPage(
+  supabase: Supabase,
+  filterArgs: ReturnType<typeof serverFilterArgs>,
+  activity: SandboxActivity,
+  sort: "newest" | "oldest",
+  page: number,
+  workingIds: string[],
+  waitingIds: string[],
+) {
+  const { data, error } = await pageSandboxMetadata(supabase, {
+    ...filterArgs,
+    activity_tab: activity,
+    working_ids: workingIds.length ? workingIds : null,
+    waiting_ids: waitingIds.length ? waitingIds : null,
+    sort_order: sort,
+    row_limit: PAGE_SIZE,
+    row_offset: (page - 1) * PAGE_SIZE,
+  });
+  if (error) throw new Error(error.message);
+  return parseSandboxListMetadata(data);
+}
+
+async function loadServerSandboxInventory(
+  supabase: Supabase,
+  orgId: string,
+  filters: SandboxFilters,
+  viewerId: string,
+  requestedActivity: string | string[] | undefined,
+  control: ControlClient | null,
+) {
+  const activity = parseActivity(requestedActivity);
+  const sort = filters.sort === "oldest" ? "oldest" : "newest";
+  const filterArgs = serverFilterArgs(orgId, filters, viewerId);
+  const pageIndependentOfTurns = activity === "all" || activity === "failed";
+
+  const turnsRead = readRecordedTurns(orgId, control);
+  const liveCandidatesRead = readLiveTurnCandidates(supabase, orgId);
+  const eagerPageRead = pageIndependentOfTurns
+    ? fetchMetadataPage(supabase, filterArgs, activity, sort, filters.page, [], [])
+    : null;
+
+  const [turns, liveCandidates] = await Promise.all([turnsRead, liveCandidatesRead]);
+  const liveIds = new Set(liveCandidates.map((row) => row.id));
+  const missingQueuedIds = Object.entries(turns)
+    .filter(([id, state]) => state === "queued" && !liveIds.has(id))
+    .map(([id]) => id);
+  let queuedStopped: SandboxListMetadata[] = [];
+  if (missingQueuedIds.length) {
+    const { data, error } = await scopedSandboxMetadata(supabase, {
+      target_org: orgId,
+      include_deleted: false,
+      target_statuses: ["stopped"],
+    }).in("id", missingQueuedIds);
+    if (error) throw new Error(error.message);
+    queuedStopped = parseSandboxListMetadata(data).rows;
+  }
+
+  const now = new Date();
+  const filteredCandidates = filterSandboxes([...liveCandidates, ...queuedStopped], filters, viewerId);
+  const { workingIds, waitingIds } = classifySandboxTurns(filteredCandidates, viewerId, turns, now);
+  const workingList = [...workingIds];
+  const waitingList = [...waitingIds];
+
+  const summaryRead = summarizeSandboxList(supabase, {
+    ...filterArgs,
+    working_ids: workingList.length ? workingList : null,
+    waiting_ids: waitingList.length ? waitingList : null,
+  });
+  const initialPageRead =
+    eagerPageRead ?? fetchMetadataPage(supabase, filterArgs, activity, sort, filters.page, workingList, waitingList);
+  const [summaryResponse, initialPage] = await Promise.all([summaryRead, initialPageRead]);
+  if (summaryResponse.error) throw new Error(summaryResponse.error.message);
+  const summary = parseSummary(summaryResponse.data);
+  const page = Math.min(filters.page, Math.max(1, Math.ceil(summary.counts[activity] / PAGE_SIZE)));
+  const finalPage =
+    page === filters.page
+      ? initialPage
+      : await fetchMetadataPage(supabase, filterArgs, activity, sort, page, workingList, waitingList);
+
+  return {
+    rows: finalPage.rows,
+    activity,
+    counts: summary.counts,
+    page,
+    workingIds,
+    waitingIds,
+    now,
+    total: summary.total,
+    inventoryTotal: summary.inventoryTotal,
+    skipped: finalPage.skipped.length,
+    facets: summary.facets,
+  };
 }
 
 const DELETED_SEARCH_COLUMNS = "id,providerSandboxId,displayLabel,harness,createdAt";
@@ -70,12 +266,17 @@ export async function loadSandboxInventory(
   viewerId: string,
   requestedActivity: string | string[] | undefined,
   control: ControlClient | null,
-  metadata: ReturnType<typeof readSandboxMetadata>,
+  metadata?: ReturnType<typeof readSandboxMetadata> | (() => ReturnType<typeof readSandboxMetadata>),
 ) {
+  if ((!metadata || typeof metadata === "function") && canUseServerSandboxList(filters)) {
+    return loadServerSandboxInventory(supabase, orgId, filters, viewerId, requestedActivity, control);
+  }
   const turnsRead = readRecordedTurns(orgId, control);
   const includeDeleted = sandboxInventoryIncludesDeleted(filters);
+  const resolvedMetadata =
+    typeof metadata === "function" ? metadata() : (metadata ?? readSandboxMetadata(supabase, orgId, includeDeleted));
   const [{ inventory, skipped }, turns, deletedFacetCount] = await Promise.all([
-    metadata,
+    resolvedMetadata,
     turnsRead,
     includeDeleted ? null : countDeletedSandboxes(supabase, orgId, filters, viewerId),
   ]);

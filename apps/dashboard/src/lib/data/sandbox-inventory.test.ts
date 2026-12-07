@@ -462,3 +462,80 @@ test("only sandbox list requests share metadata with the shell, using full inven
   expect(canPushDownDeletedSearch("Nov 24")).toBe(false);
   expect(canPushDownDeletedSearch("v1.2")).toBe(false);
 });
+
+test("server-paginated sandbox inventory fetches only one page and SQL summary instead of scanning all sandboxes", async () => {
+  const liveReady = sandbox(1, "ready");
+  const wakingStopped = { ...sandbox(2, "stopped"), expiresAt: "2099-01-01T00:00:00Z" };
+  const rpcCalls: string[] = [];
+  const pageOffsets: number[] = [];
+  const supabase = createClient<Database, "public">("https://metadata.test", "placeholder", {
+    global: {
+      fetch: Object.assign(
+        async (input: RequestInfo | URL, init?: RequestInit) => {
+          const url = new URL(String(input));
+          rpcCalls.push(url.pathname);
+          if (url.pathname === "/rest/v1/rpc/sandbox_list_metadata_scoped") {
+            const body = JSON.parse(String(init?.body)) as { target_statuses?: string[] };
+            if (body.target_statuses?.includes("stopped")) return Response.json([wakingStopped]);
+            expect(body.target_statuses).toEqual(["starting", "ready", "running"]);
+            return Response.json([liveReady]);
+          }
+          if (url.pathname === "/rest/v1/rpc/sandbox_list_metadata_page") {
+            const body = JSON.parse(String(init?.body)) as { row_limit: number; row_offset: number };
+            expect(body.row_limit).toBe(50);
+            pageOffsets.push(body.row_offset);
+            return Response.json([liveReady, wakingStopped]);
+          }
+          if (url.pathname === "/rest/v1/rpc/sandbox_list_summary") {
+            const body = JSON.parse(String(init?.body)) as { working_ids?: string[]; waiting_ids?: string[] };
+            expect(body.working_ids).toEqual(["2"]);
+            expect(body.waiting_ids).toEqual(["1"]);
+            return Response.json({
+              inventoryTotal: 6998,
+              total: 6998,
+              counts: { all: 6998, active: 2, need: 1, stopped: 6995, failed: 1 },
+              facets: {
+                status: { ready: 1, stopped: 6996, failed: 1, deleted: 3329 },
+                provider: { modal: 6998 },
+                harness: { codex: 6998 },
+                model: { unknown: 6998 },
+                owner: { viewer: 6998 },
+                size: { unknown: 6998 },
+              },
+            });
+          }
+          throw new Error(`Unexpected RPC ${url.pathname}`);
+        },
+        { preconnect: fetch.preconnect },
+      ),
+    },
+  });
+  const control = createControlClient({
+    serverUrl: "https://armada.test",
+    token: "placeholder",
+    fetch: Object.assign(async () => Response.json({ "1": "finished", "2": "queued" }), {
+      preconnect: fetch.preconnect,
+    }),
+  });
+  let fallbackCalled = false;
+  const result = await loadSandboxInventory(
+    supabase,
+    "org",
+    parseSandboxFilters({ page: "999" }),
+    "viewer",
+    "all",
+    control,
+    () => {
+      fallbackCalled = true;
+      return Promise.resolve({ inventory: [], skipped: 0 });
+    },
+  );
+  expect(fallbackCalled).toBe(false);
+  expect(result.inventoryTotal).toBe(6998);
+  expect(result.page).toBe(140);
+  expect(pageOffsets).toEqual([49900, 6950]);
+  expect(result.facets.status.get("deleted")).toBe(3329);
+  expect([...result.workingIds]).toEqual(["2"]);
+  expect([...result.waitingIds]).toEqual(["1"]);
+  expect(rpcCalls.filter((path) => path === "/rest/v1/rpc/sandbox_list_summary")).toHaveLength(1);
+});
