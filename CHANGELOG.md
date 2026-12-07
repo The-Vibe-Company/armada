@@ -1,5 +1,25 @@
 # Changelog
 
+## [14.21.2](https://github.com/The-Vibe-Company/armada/compare/v14.21.1...v14.21.2) (2026-12-07)
+
+
+### Bug Fixes
+
+* **dashboard:** confirm before reconnecting an active GitHub connection ([#4562](https://github.com/The-Vibe-Company/armada/issues/4562)) ([e16ac5c](https://github.com/The-Vibe-Company/armada/commit/e16ac5c5f95574579071d7d6fcb704f60eb1b4e1))
+* **mcp-server:** refresh stale GitHub capability on follow-up turns ([#4561](https://github.com/The-Vibe-Company/armada/issues/4561)) ([ebfc0f1](https://github.com/The-Vibe-Company/armada/commit/ebfc0f1dec3f78e60ae3a65ecff0cadb5f497c84))
+* **quota:** drop Claude extra-usage tracking and keep only 5h/7d windows ([#4581](https://github.com/The-Vibe-Company/armada/issues/4581)) ([995fe65](https://github.com/The-Vibe-Company/armada/commit/995fe65fb56d7ccb555e4720a3116e7b0810db87))
+* **templates:** report exact body and prompt size limit on oversized requests ([#4583](https://github.com/The-Vibe-Company/armada/issues/4583)) ([97b1f3d](https://github.com/The-Vibe-Company/armada/commit/97b1f3d86b328d30739bf80e4fc0500540a417a5))
+
+
+### Performance Improvements
+
+* **core:** strip zod and the contract barrel from dashboard client bundles ([#4584](https://github.com/The-Vibe-Company/armada/issues/4584)) ([7489017](https://github.com/The-Vibe-Company/armada/commit/7489017c973d6011e125ef86f78dc336b3e163ce))
+* **dashboard:** batch chat streaming and coalesce runtime polling ([#4582](https://github.com/The-Vibe-Company/armada/issues/4582)) ([fd9557f](https://github.com/The-Vibe-Company/armada/commit/fd9557f4c6befe048ce1bc4b63f658141851375e))
+* **dashboard:** cut prefetch and defer snapshot and template usage reads ([#4580](https://github.com/The-Vibe-Company/armada/issues/4580)) ([9a5ad60](https://github.com/The-Vibe-Company/armada/commit/9a5ad603bb06f1049b721dcc5d09d02cf21eaac3))
+* **dashboard:** split cmdk and heavy dialogs out of shared layout and route bundles ([#4586](https://github.com/The-Vibe-Company/armada/issues/4586)) ([027c4b1](https://github.com/The-Vibe-Company/armada/commit/027c4b165a4835b295c767e0baee887dc35c5f4a))
+* **db:** index dashboard reads, scope sandbox metadata, and optimize RLS ([#4576](https://github.com/The-Vibe-Company/armada/issues/4576)) ([f8ef911](https://github.com/The-Vibe-Company/armada/commit/f8ef9119bd7b20683e0afab4a2fe2fb53e3158d0))
+* **mcp-server:** eliminate dashboard hot-read query overhead ([#4579](https://github.com/The-Vibe-Company/armada/issues/4579)) ([8c0544c](https://github.com/The-Vibe-Company/armada/commit/8c0544c756c151782cf79f876955e84716b3b0a5))
+
 ## [14.21.1](https://github.com/The-Vibe-Company/armada/compare/v14.21.0...v14.21.1) (2026-12-07)
 
 
