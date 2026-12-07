@@ -60,7 +60,7 @@ function pricingRate(value: unknown): string | null {
 
 function pricingModels(data: Parameters<typeof providerModels>[0]): Snapshot["models"] {
   const models: Snapshot["models"] = {};
-  for (const provider of ["anthropic", "openai"]) {
+  for (const provider of ["anthropic", "openai", "google", "morph"]) {
     const entries = providerModels(data, provider);
     for (const id of Object.keys(entries).sort()) {
       const model = entries[id]!;

@@ -4,6 +4,7 @@ import {
   isRecord,
   MODEL_CATALOG,
   MORPH_MODEL_IDS,
+  type PriceProvider,
   presetModels,
   resolvePrice,
 } from "@armada/core/server";
@@ -56,7 +57,7 @@ export class LangfuseModelsError extends Error {
 }
 
 type CatRef =
-  | { kind: "provider"; provider: "anthropic" | "openai"; model: string }
+  | { kind: "provider"; provider: PriceProvider; model: string }
   | { kind: "preset"; preset: ConnectionPresetId; model: string };
 type Spec = {
   id: string;
@@ -79,13 +80,13 @@ const MORPH: Record<string, [string, string, readonly string[], CatRef]> = {
     "Morph DeepSeek V4.1 Flash",
     "(?i)^(armada/)?morph-dsv41flash(-1017)?$",
     DEEPSEEK_FLASH_REFS,
-    { kind: "preset", preset: "deepseek", model: "deepseek-flash" },
+    { kind: "provider", provider: "morph", model: "morph-dsv41flash" },
   ],
   "morph-kimik31": [
     "Morph Kimi K3.1",
     "(?i)^(armada/)?morph-kimik31$",
     ["kimi-k3.1-pro", "kimi-k3.1", "moonshotai/kimi-k3.1-pro"],
-    { kind: "preset", preset: "openrouter", model: "moonshotai/kimi-k3.1-pro" },
+    { kind: "provider", provider: "morph", model: "morph-kimik31" },
   ],
 };
 const esc = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -191,7 +192,7 @@ function buildAntigravitySpecs() {
       const refs = n
         ? ["gemini-4-neon", "google/gemini-4-neon", "gemini-4-argon", "gemini-4-carbon"]
         : [id, `google/${id}`];
-      const cat: CatRef = { kind: "preset", preset: "openrouter", model: n ? "google/gemini-4-argon" : `google/${id}` };
+      const cat: CatRef = { kind: "provider", provider: "google", model: id };
       return { id, label, group: "antigravity", samples: [id], pattern: `(?i)^${esc(id)}$`, refs, cat } satisfies Spec;
     });
 }

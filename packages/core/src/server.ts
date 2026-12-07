@@ -133,8 +133,10 @@ export {
 } from "./sandbox-outputs.ts";
 export {
   createUsagePricingContext,
+  isPriceProviderForHarness,
   type PriceContext,
   type PricedTurn,
+  type PriceProvider,
   type PriceSnapshot,
   priceTurn,
   resolvePrice,

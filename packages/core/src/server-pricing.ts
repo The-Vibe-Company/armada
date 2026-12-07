@@ -8,9 +8,16 @@ import type { TurnTokenUsage } from "./sandbox-usage.ts";
 import type { UsagePricingContext } from "./usage-pricing.ts";
 
 export type { TokenRates } from "./pricing/rates.ts";
+export type PriceProvider = "anthropic" | "openai" | "google" | "morph";
+export function isPriceProviderForHarness(harness: Harness, provider: unknown): provider is PriceProvider {
+  if (harness === "claude") return provider === "anthropic" || provider === "morph";
+  if (harness === "codex" || harness === "opencode") return provider === "openai" || provider === "morph";
+  if (harness === "antigravity") return provider === "google";
+  return false;
+}
 export interface PriceSnapshot {
   schemaVersion: 1;
-  provider: "anthropic" | "openai";
+  provider: PriceProvider;
   model: string;
   source: "models.dev" | "connection";
   revision: string;
@@ -34,6 +41,11 @@ function anthropicCatalogCandidates(model: string) {
   return [...new Set([model, normalized, withoutWindow, withoutDate])];
 }
 
+function morphCatalogCandidates(model: string) {
+  const stripped = model.startsWith("armada/") ? model.slice("armada/".length) : model;
+  return stripped === model ? [model] : [model, stripped];
+}
+
 /** Resolve once at admission and persist the returned value; no live network or viewer credentials. */
 export function resolvePrice(context: PriceContext): PriceSnapshot | null {
   if (!context.model) return null;
@@ -52,7 +64,12 @@ export function resolvePrice(context: PriceContext): PriceSnapshot | null {
   }
   if (context.customEndpoint) return null;
   const models = catalog.snapshot.models as Record<string, { rates: TokenRates; unsupported: boolean }>;
-  const candidates = context.provider === "anthropic" ? anthropicCatalogCandidates(context.model) : [context.model];
+  const candidates =
+    context.provider === "anthropic"
+      ? anthropicCatalogCandidates(context.model)
+      : context.provider === "morph"
+        ? morphCatalogCandidates(context.model)
+        : [context.model];
   let entry: { rates: TokenRates; unsupported: boolean } | undefined;
   for (const candidate of candidates) {
     const key = `${context.provider}/${candidate}`;
@@ -108,23 +125,22 @@ export function priceTurn(
   cacheWriteTtl: "5m" | "30m" | "other" | null = null,
 ): PricedTurn {
   // Copy so neither a subsequent connection edit nor caller mutation changes this result's provenance.
-  const frozen = snapshot && harness !== "antigravity" ? { ...snapshot, rates: { ...snapshot.rates } } : null;
+  const frozen = snapshot ? { ...snapshot, rates: { ...snapshot.rates } } : null;
   const unknown = (reason: PricedTurn["unknown"]): PricedTurn => ({ usd: null, unknown: reason, snapshot: frozen });
   if (
     !frozen ||
     !validRates(frozen.rates) ||
     turn.model !== frozen.model ||
-    frozen.provider !== (harness === "claude" ? "anthropic" : "openai")
+    !isPriceProviderForHarness(harness, frozen.provider)
   )
     return unknown("price");
   const { inputTokens: input, outputTokens: output, cachedTokens: cached } = turn;
   const rawWrite = turn.cacheWriteTokens;
   const write =
     rawWrite == null &&
-    harness === "codex" &&
     frozen.source === "models.dev" &&
-    frozen.provider === "openai" &&
-    frozen.rates.cacheWrite === null
+    frozen.rates.cacheWrite === null &&
+    (harness === "codex" || harness === "antigravity" || frozen.provider === "morph")
       ? 0
       : rawWrite;
   if (!count(input) || !count(output) || !count(cached) || !count(write)) return unknown("tokens");
@@ -178,14 +194,31 @@ export function createUsagePricingContext(input: {
   modelPrices?: ModelPriceOverrides;
   customEndpoint: boolean;
 }): UsagePricingContext {
-  const provider = input.harness === "claude" ? "anthropic" : "openai";
+  const isMorph = input.credentialKind === "morph";
+  const customEndpoint = isMorph ? false : input.customEndpoint;
+  const provider: PriceProvider = isMorph
+    ? "morph"
+    : input.harness === "antigravity"
+      ? "google"
+      : input.harness === "claude"
+        ? "anthropic"
+        : "openai";
   const prices: Record<string, PriceSnapshot> = {};
-  if (!input.customEndpoint && (input.harness === "claude" || input.harness === "codex")) {
+  if (
+    !customEndpoint &&
+    (isMorph || input.harness === "claude" || input.harness === "codex" || input.harness === "antigravity")
+  ) {
     for (const key of Object.keys(catalog.snapshot.models)) {
       if (!key.startsWith(`${provider}/`)) continue;
       const model = key.slice(provider.length + 1);
       const snapshot = resolvePrice({ provider, model, customEndpoint: false });
-      if (snapshot) prices[model] = snapshot;
+      if (snapshot) {
+        prices[model] = snapshot;
+        if (isMorph && input.harness === "opencode") {
+          const prefixed = `armada/${model}`;
+          prices[prefixed] = { ...snapshot, model: prefixed };
+        }
+      }
     }
   }
   // Connection overrides are exact-model and tied to the admitted credential version.
@@ -194,7 +227,7 @@ export function createUsagePricingContext(input: {
       const snapshot = resolvePrice({
         provider,
         model,
-        customEndpoint: input.customEndpoint,
+        customEndpoint,
         connection: { id: input.credentialId, revision: String(input.credentialVersion), rates },
       });
       if (snapshot) prices[model] = snapshot;
@@ -205,7 +238,8 @@ export function createUsagePricingContext(input: {
     capturedAt: new Date().toISOString(),
     catalogRevision: catalog.snapshot.sha256,
     provider,
-    basis: input.harness === "opencode" && !input.customEndpoint ? "api_equivalent" : costBasis(input.credentialKind),
+    basis:
+      input.harness === "opencode" && !customEndpoint && !isMorph ? "api_equivalent" : costBasis(input.credentialKind),
     ...(input.credentialKind === "codex_auth" ||
     input.credentialKind === "claude_oauth" ||
     input.credentialKind === "zai"
@@ -215,7 +249,7 @@ export function createUsagePricingContext(input: {
         : {}),
     credentialId: input.credentialId ?? null,
     credentialVersion: input.credentialVersion ?? null,
-    customEndpoint: input.customEndpoint,
+    customEndpoint,
     prices,
   };
 }
