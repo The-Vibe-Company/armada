@@ -5,12 +5,12 @@ import { HARNESSES, isSandboxProvider, MODEL_CATALOG, SANDBOX_PLACEMENT_LABELS a
 import { runtimeHarnessSupported } from "@armada/core/harnesses";
 import { capabilities, openCodeRequiresRuntimeDiscovery } from "@armada/core/machine-capabilities";
 import { RocketIcon } from "lucide-react";
+import dynamic from "next/dynamic";
 import Link from "next/link";
 import { type ReactNode, useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { launchFromDockerSnapshot } from "@/app/actions/docker-snapshots";
 import { launchFromGolden, readLaunchDialogOptions } from "@/app/actions/sandboxes";
 import { ActionForm } from "@/components/action-form";
-import { DockerLaunchForm } from "@/components/docker-launch";
 import {
   ComposerLocation,
   ComposerStop,
@@ -19,15 +19,12 @@ import {
   LaunchChip,
   LaunchComposer,
 } from "@/components/launch-composer";
+import { LaunchDialogContent, LaunchDialogHeader } from "@/components/launch-dialog-shell";
 import { LaunchRepositoryContext, RepositoryPicker, WithoutRepository } from "@/components/launch-repositories";
 import { LaunchAccountNotice, LaunchSentence } from "@/components/launch-sentence";
-import { LaunchSnapshotBuild } from "@/components/launch-snapshot-build";
-import { LaunchDialogContent } from "@/components/launch-surface";
 import { LaunchTools, useLaunchAccess } from "@/components/launch-tools";
 import { MachineSizeField } from "@/components/machine-size-field";
 import type { ModelCatalog } from "@/components/model-fields";
-import { SkillPicker } from "@/components/skill-picker";
-import { TemplateLaunchForm } from "@/components/templates";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Dialog, DialogTrigger } from "@/components/ui/dialog";
@@ -53,6 +50,29 @@ import {
   type LaunchAccounts,
 } from "@/lib/model-accounts";
 import { type TemplateLaunchTarget, templatePlacementId } from "@/lib/template-launch";
+
+function LaunchFormLoading() {
+  return <LaunchDialogHeader title="Launch a sandbox" description="Loading launch options…" />;
+}
+
+const DockerLaunchForm = dynamic(
+  () => import("@/components/docker-launch-form").then((module) => module.DockerLaunchForm),
+  { ssr: false, loading: LaunchFormLoading },
+);
+
+const LaunchSnapshotBuild = dynamic(
+  () => import("@/components/launch-snapshot-build").then((module) => module.LaunchSnapshotBuild),
+  { ssr: false },
+);
+
+const TemplateLaunchForm = dynamic(
+  () => import("@/components/template-forms").then((module) => module.TemplateLaunchForm),
+  { ssr: false, loading: LaunchFormLoading },
+);
+
+const SkillPicker = dynamic(() => import("@/components/skill-picker").then((module) => module.SkillPicker), {
+  ssr: false,
+});
 
 /** The selected org's connections for the launch dialog, or why they are not listed. */
 export type LaunchConnections = { connections: McpConnection[] } | { unavailable: string };
@@ -103,16 +123,15 @@ export type LaunchProps = {
  * admins (#680).
  */
 export function LaunchDialog(props: LaunchProps) {
+  const [open, setOpen] = useState(false);
   return (
-    <Dialog>
+    <Dialog open={open} onOpenChange={setOpen}>
       <DialogTrigger asChild>
         <Button size="sm" aria-label={`Launch from ${props.golden} on ${PROVIDER_LABELS[props.provider]}`}>
           <RocketIcon /> Launch
         </Button>
       </DialogTrigger>
-      <LaunchDialogContent>
-        <LaunchStart {...props} />
-      </LaunchDialogContent>
+      <LaunchDialogContent>{open && <LaunchStart {...props} />}</LaunchDialogContent>
     </Dialog>
   );
 }
@@ -183,12 +202,22 @@ export function DiscoveredLaunchStart({
   );
 }
 
+function observeFocus(root: HTMLElement | null, apply: () => boolean) {
+  if (!root || apply()) return;
+  const observer = new MutationObserver(() => {
+    if (apply()) observer.disconnect();
+  });
+  observer.observe(root, { childList: true, subtree: true });
+  return () => observer.disconnect();
+}
+
 export function LaunchStart(
   props: (LaunchProps | HostLaunchStart) & {
     initialOptions?: Awaited<ReturnType<typeof readLaunchDialogOptions>>;
     initialTargetId?: string;
     initialTask?: string | undefined;
     initialTemplate?: TemplateLaunchTarget | undefined;
+    autoFocusTask?: boolean | undefined;
   },
 ) {
   const [options, setOptions] = useState<Awaited<ReturnType<typeof readLaunchDialogOptions>> | null>(
@@ -234,28 +263,45 @@ export function LaunchStart(
   const startRoot = useRef<HTMLDivElement>(null);
   const focusStart = useRef(false);
   const focusedTask = useRef<HTMLTextAreaElement | null>(null);
-  const focusTaskOnMount = Boolean(props.initialOptions);
-  useLayoutEffect(() => {
-    if (focusTaskOnMount) startRoot.current?.querySelector<HTMLTextAreaElement>('textarea[name="prompt"]')?.focus();
-  }, [focusTaskOnMount]);
-  useLayoutEffect(() => {
-    const previousTask = focusedTask.current;
-    if (previousTask) {
-      focusedTask.current = null;
-      const nextTask = startRoot.current?.querySelector<HTMLTextAreaElement>('textarea[name="prompt"]');
-      if (nextTask && nextTask !== previousTask) {
-        nextTask.focus({ preventScroll: true });
-        nextTask.setSelectionRange(
-          previousTask.selectionStart,
-          previousTask.selectionEnd,
-          previousTask.selectionDirection,
-        );
+  const focusTaskOnMount = Boolean(props.initialOptions || props.autoFocusTask);
+  useLayoutEffect(
+    () =>
+      focusTaskOnMount
+        ? observeFocus(startRoot.current, () => {
+            const prompt = startRoot.current?.querySelector<HTMLTextAreaElement>('textarea[name="prompt"]');
+            prompt?.focus();
+            return Boolean(prompt);
+          })
+        : undefined,
+    [focusTaskOnMount],
+  );
+  useLayoutEffect(() =>
+    observeFocus(startRoot.current, () => {
+      const previousTask = focusedTask.current;
+      const nextTask = previousTask
+        ? startRoot.current?.querySelector<HTMLTextAreaElement>('textarea[name="prompt"]')
+        : null;
+      if (previousTask && nextTask) {
+        focusedTask.current = null;
+        if (nextTask !== previousTask) {
+          nextTask.focus({ preventScroll: true });
+          nextTask.setSelectionRange(
+            previousTask.selectionStart,
+            previousTask.selectionEnd,
+            previousTask.selectionDirection,
+          );
+        }
       }
-    }
-    if (!focusStart.current) return;
-    focusStart.current = false;
-    startRoot.current?.querySelector<HTMLButtonElement>('[data-launch-chip="From"]')?.focus();
-  });
+      const chip = focusStart.current
+        ? startRoot.current?.querySelector<HTMLButtonElement>('[data-launch-chip="From"]')
+        : null;
+      if (chip) {
+        focusStart.current = false;
+        chip.focus();
+      }
+      return (!previousTask || Boolean(nextTask)) && (!focusStart.current || Boolean(chip));
+    }),
+  );
   const [templateId, setTemplateId] = useState(props.initialTemplate?.id ?? "");
   const [repository, setRepository] = useState("");
   const [useDefaultFolder, setUseDefaultFolder] = useState(true);

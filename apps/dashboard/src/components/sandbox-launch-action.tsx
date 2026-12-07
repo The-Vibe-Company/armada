@@ -5,7 +5,7 @@ import dynamic from "next/dynamic";
 import Link from "next/link";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { readLaunchDialogOptions } from "@/app/actions/sandboxes";
-import { LaunchDialogContent } from "@/components/launch-surface";
+import { LaunchDialogContent } from "@/components/launch-dialog-shell";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogDescription, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
 import { Kbd } from "@/components/ui/kbd";
@@ -83,7 +83,6 @@ export function SandboxLaunchAction({ shortcut = false }: { shortcut?: boolean }
           aria-label="Launch a sandbox"
           variant={shortcut ? "ghost" : "default"}
           className={cn(shortcut && "w-full justify-start group-data-[state=collapsed]:justify-center")}
-          onMouseEnter={prefetchLaunch}
           onFocus={prefetchLaunch}
         >
           <RocketIcon />
