@@ -1,6 +1,5 @@
 import { ORG_PROVIDER_CREDENTIAL_MAX_LENGTH, orgProvider } from "@armada/core/contract";
 import {
-  CREDENTIAL_KINDS,
   ProviderError,
   parseCredentialValue,
   parseModalTokenPair,
@@ -54,17 +53,10 @@ export const validateOrgProvider: ProviderValidator = async (provider, value) =>
 
 export async function orgProviderStatus(store: VaultStore, caller: Caller, ref: string | undefined) {
   const org = await authorizedOrg(store, caller, ref);
-  const rows = await store.listCredentials("org", org.id);
   // The Boat key lives on the organization itself under credentials_org_boat_chk.
-  const providers = await Promise.all(
-    orgProvider.options.map(async (provider) => ({
-      provider,
-      configured:
-        CREDENTIAL_KINDS[provider].orgStorage === "org-boat-key"
-          ? await store.hasOrgBoatKey(org.id)
-          : rows.some((row) => row.kind === provider),
-    })),
-  );
+  const presence = await store.orgProviderPresence(caller.userId, org.id);
+  if (!presence) throw new VaultError("not_found", "You are not a member of that org.");
+  const providers = orgProvider.options.map((provider) => ({ provider, configured: presence[provider] }));
   return { org, ready: providers.some((provider) => provider.configured), providers };
 }
 

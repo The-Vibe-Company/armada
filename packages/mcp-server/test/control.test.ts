@@ -72,6 +72,45 @@ test("Skillpack connection reports only visible metadata and never advertises un
 });
 
 describe("armada org and armada account against the control API", () => {
+  test("provider status reads presence only for the selected org and ignores inactive Modal credentials", async () => {
+    await withServer(async ({ db, options }) => {
+      const org = await options.store.createOrg("Target", STAN);
+      const other = await options.store.createOrg("Other", STAN);
+      const enc = await encryptSecret("fixture-credential", KEY);
+      await options.store.setOrgBoatKey(org.id, enc);
+      await options.store.upsertCredential("org", org.id, "modal", enc);
+      await options.store.upsertCredential("org", other.id, "modal", enc);
+      await db.query("update credentials set status='revoked' where owner_id=$1 and kind='modal'", [org.id]);
+      const queries: string[] = [];
+      options.store = createSqlVaultStore(bunLikeSql(db, (statement) => queries.push(statement)));
+      const status = async () => {
+        const session = `eyJhbGciOiJIUzI1NiJ9.${btoa(JSON.stringify({ sub: STAN })).replace(/=+$/, "")}.sig`;
+        const response = await handleControlRequest(
+          new Request("https://armada.test/api/v1/org/provider/status", {
+            method: "POST",
+            headers: { authorization: `Bearer ${session}` },
+            body: JSON.stringify({ org: org.id }),
+          }),
+          options,
+        );
+        expect(response?.status).toBe(200);
+        return publishedResponse("org/provider/status", "post", "admin").parse(await response?.json());
+      };
+      expect(await status()).toMatchObject({
+        ready: true,
+        providers: [
+          { provider: "boat", configured: true },
+          { provider: "modal", configured: false },
+        ],
+      });
+      expect(queries).toHaveLength(2);
+      expect(queries[1]).toContain("exists (");
+      expect(queries.join("\n")).not.toMatch(/model_counts|running_agents|waiting_agents|c\.value_enc/);
+      await db.query("update credentials set status='active' where owner_id=$1 and kind='modal'", [org.id]);
+      expect(await status()).toMatchObject({ providers: [{ configured: true }, { configured: true }] });
+    });
+  });
+
   test("organization setup is org-only, live-authorized, validated and encrypted through CLI/API", async () => {
     await withServer(async ({ db, options, cli }) => {
       const admin = cli(STAN);

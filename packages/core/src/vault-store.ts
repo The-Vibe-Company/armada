@@ -511,6 +511,20 @@ export function createSqlVaultStore(
       return result.rows[0]?.present === true;
     },
 
+    async orgProviderPresence(userId, orgId) {
+      const result = await sql.query<{ boat: boolean; modal: boolean }>(
+        `select o.boat_api_key_enc is not null as boat, exists (
+           select 1 from public.credentials c
+           where c.scope='org' and c.owner_id=o.id and c.kind='modal' and c.status='active'
+         ) as modal
+         from public.orgs o
+         join public.members m on m.org_id=o.id and m.user_id=$1
+         where o.id=$2`,
+        [userId, orgId],
+      );
+      return result.rows[0] ?? null;
+    },
+
     async credentials(scope: CredentialScope, ownerId: string) {
       const result = await sql.query<{
         id: string;
