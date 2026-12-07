@@ -1,6 +1,6 @@
 import { headers } from "next/headers";
 import { type ControlClient, createControlClient } from "./control";
-import { listSandboxMetadata, readRecordedTurns } from "./data/sandbox-inventory";
+import { listSandboxMetadata, readRecordedTurns, scopedSandboxMetadata } from "./data/sandbox-inventory";
 import { readViewer } from "./data/viewer";
 import { mcpUrl } from "./env";
 import { INLINE_LIVE_LIMIT, LIVE_STATUSES, type LiveSandboxes } from "./live-sandbox-view";
@@ -25,11 +25,13 @@ async function resolveControl(control: ControlClient | null | undefined) {
   return serverUrl && viewer?.token ? createControlClient({ serverUrl, token: viewer.token }) : null;
 }
 
-function liveMetadataQuery(supabase: Supabase, organizationId: string, count?: "exact") {
-  return supabase
-    .rpc("sandbox_list_metadata", {}, count ? { count, get: true } : { get: true })
+function liveMetadataQuery(supabase: Supabase, organizationId: string, statuses: string[], count?: "exact") {
+  return scopedSandboxMetadata(
+    supabase,
+    { target_org: organizationId, include_deleted: false, target_statuses: statuses },
+    count ? { count, get: true } : { get: true },
+  )
     .select(LIVE_COLUMNS)
-    .eq("orgId", organizationId)
     .eq("canOpen", true)
     .order("createdAt", { ascending: false })
     .order("id");
@@ -42,7 +44,7 @@ export async function queryLiveSandboxes(
   now = new Date(),
 ) {
   const [liveQuery, turns] = await Promise.all([
-    liveMetadataQuery(supabase, organizationId, "exact").in("status", LIVE_STATUSES).limit(INLINE_LIVE_LIMIT),
+    liveMetadataQuery(supabase, organizationId, LIVE_STATUSES, "exact").limit(INLINE_LIVE_LIMIT),
     readRecordedTurns(organizationId, control),
   ]);
   if (liveQuery.error || liveQuery.count === null) return null;
@@ -52,7 +54,7 @@ export async function queryLiveSandboxes(
     .filter(([id, state]) => state === "queued" && !presentIds.has(id))
     .map(([id]) => id);
   const stoppedRows = missingQueuedIds.length
-    ? (((await liveMetadataQuery(supabase, organizationId).eq("status", "stopped").in("id", missingQueuedIds)).data ??
+    ? (((await liveMetadataQuery(supabase, organizationId, ["stopped"]).in("id", missingQueuedIds)).data ??
         []) as unknown as LiveMetadataRow[])
     : [];
   const wakingRows = stoppedRows.filter((row) =>

@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { createClient } from "@supabase/supabase-js";
 import { createControlClient } from "./control";
 import { readRecordedTurns } from "./data/sandbox-inventory";
-import { liveSandboxLook } from "./live-sandbox-view";
+import { INLINE_LIVE_LIMIT, liveSandboxLook } from "./live-sandbox-view";
 import { queryLiveSandboxes } from "./live-sandboxes";
 import type { Database } from "./supabase/types";
 
@@ -19,17 +19,26 @@ const row = (id: string, status: string, createdAt = "2026-11-25T11:00:00Z", exp
 const makeFetch = (fn: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>) =>
   Object.assign(fn, { preconnect: fetch.preconnect });
 
-function fakeSupabase(liveRows: unknown[], stoppedRows: unknown[] = []) {
+function fakeSupabase(liveRows: unknown[], stoppedRows: unknown[] = [], total = liveRows.length) {
   return createClient<Database, "public">("https://metadata.test", "placeholder", {
     global: {
-      fetch: makeFetch(async (input) => {
+      fetch: makeFetch(async (input, init) => {
         const url = new URL(String(input));
-        expect(url.pathname).toBe("/rest/v1/rpc/sandbox_list_metadata");
-        return url.searchParams.get("status") === "eq.stopped"
-          ? Response.json(stoppedRows)
-          : Response.json(liveRows, {
-              headers: { "content-range": `0-${Math.max(0, liveRows.length - 1)}/${liveRows.length}` },
-            });
+        expect(url.pathname).toBe("/rest/v1/rpc/sandbox_list_metadata_scoped");
+        expect(url.searchParams.get("target_org")).toBe("org-1");
+        expect(url.searchParams.get("include_deleted")).toBe("false");
+        expect(url.searchParams.get("canOpen")).toBe("eq.true");
+        expect(url.searchParams.get("row_limit")).toBeNull();
+        if (url.searchParams.get("target_statuses") === "{stopped}") {
+          expect(url.searchParams.get("id")).toBe("in.(stopped-waking,stopped-expired)");
+          return Response.json(stoppedRows);
+        }
+        expect(url.searchParams.get("target_statuses")).toBe("{starting,ready,running,stopping}");
+        expect(url.searchParams.get("limit")).toBe(String(INLINE_LIVE_LIMIT));
+        expect(new Headers(init?.headers).get("prefer")).toContain("count=exact");
+        return Response.json(liveRows, {
+          headers: { "content-range": `0-${Math.max(0, liveRows.length - 1)}/${total}` },
+        });
       }),
     },
   });
@@ -46,6 +55,7 @@ test("queryLiveSandboxes enriches live fleet with sandbox/list-turns, wakes stop
       row("stopped-waking", "stopped", "2026-11-25T11:40:00Z", "2026-11-25T12:30:00Z"),
       row("stopped-expired", "stopped", "2026-11-25T11:35:00Z", "2026-11-25T11:50:00Z"),
     ],
+    12,
   );
   const calls: string[] = [];
   const control = createControlClient({
@@ -64,7 +74,7 @@ test("queryLiveSandboxes enriches live fleet with sandbox/list-turns, wakes stop
     }),
   });
   expect(await queryLiveSandboxes(supabase, "org-1", control, now)).toEqual({
-    total: 4,
+    total: 13,
     rows: [
       { id: "stopped-waking", label: "sb-stopped-waking", status: "stopped", working: true },
       { id: "ready-working", label: "sb-ready-working", status: "ready", working: true },

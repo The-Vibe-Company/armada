@@ -45,7 +45,7 @@ export type TemplateDefinition = DisplayDefinition<CoreTemplateDefinition>;
 export type TemplateRevision = { id: string; revision: number; definition: TemplateDefinition };
 
 /** A template with its current revision, or null when that revision could not be read. */
-export type TemplateItem = TemplateHeader & { revision: TemplateRevision | null };
+export type TemplateItem = TemplateHeader & { revision: Omit<TemplateRevision, "id"> | null };
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 export const MAX_TEMPLATE_NAME = 200;
@@ -84,8 +84,13 @@ export function parseTemplate(value: unknown): TemplateHeader | null {
 
 /** A `get`'s `revision`: only the four choices are copied, never anything else the server might add. */
 export function parseRevision(value: unknown): TemplateRevision | null {
-  if (!isRecord(value) || !isId(value.id) || !isCount(value.revision) || !isRecord(value.definition)) return null;
-  const d = value.definition;
+  if (!isRecord(value) || !isId(value.id) || !isCount(value.revision)) return null;
+  const definition = parseTemplateDefinition(value.definition);
+  return definition ? { id: value.id, revision: value.revision, definition } : null;
+}
+
+function parseTemplateDefinition(d: unknown) {
+  if (!isRecord(d)) return null;
   const provider = d.provider;
   if (!isSandboxPlacementProvider(provider)) return null;
   let placement:
@@ -129,20 +134,24 @@ export function parseRevision(value: unknown): TemplateRevision | null {
   const modelAccount =
     account && isId(account.id) && isCount(account.version) ? { id: account.id, version: account.version } : undefined;
   return {
-    id: value.id,
-    revision: value.revision,
-    definition: {
-      ...placement,
-      harness: d.harness,
-      model: d.model,
-      reasoningEffort: d.reasoningEffort,
-      connections: [...d.connections],
-      variables,
-      ...(secrets.length ? { secrets } : {}),
-      skills,
-      ...(modelAccount ? { modelAccount } : {}),
-    },
-  };
+    ...placement,
+    harness: d.harness,
+    model: d.model,
+    reasoningEffort: d.reasoningEffort,
+    connections: [...d.connections],
+    variables,
+    ...(secrets.length ? { secrets } : {}),
+    skills,
+    ...(modelAccount ? { modelAccount } : {}),
+  } satisfies TemplateDefinition;
+}
+
+export function parseListedTemplate(value: unknown) {
+  if (!isRecord(value)) return null;
+  const header = parseTemplate(value);
+  if (!header) return null;
+  const definition = parseTemplateDefinition(value.currentDefinition);
+  return { ...header, revision: definition ? { revision: header.currentRevision, definition } : null };
 }
 
 /** What a template refers to, as the viewer sees it now. A list that could not be read is null: nothing is judged. */

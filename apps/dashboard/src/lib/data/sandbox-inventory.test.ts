@@ -37,12 +37,14 @@ test("the Sandboxes list reads activity once for the organization without per-sa
       fetch: Object.assign(
         async (input: RequestInfo | URL, init?: RequestInit) => {
           const url = new URL(String(input));
-          expect(url.pathname).toBe("/rest/v1/rpc/sandbox_list_metadata");
+          expect(url.pathname).toBe("/rest/v1/rpc/sandbox_list_metadata_scoped");
           if (init?.method === "HEAD") {
-            expect(url.searchParams.get("status")).toBe("eq.deleted");
+            expect(url.searchParams.get("target_org")).toBe("org");
+            expect(url.searchParams.get("include_deleted")).toBe("true");
+            expect(url.searchParams.get("target_statuses")).toBe("{deleted}");
             return new Response(null, { headers: { "content-range": "*/0" } });
           }
-          expect(url.searchParams.get("status")).toBe("neq.deleted");
+          expect(JSON.parse(String(init?.body))).toEqual({ target_org: "org", include_deleted: false });
           const offset = Number(url.searchParams.get("offset"));
           metadataOffsets.push(offset);
           return Response.json(rows.slice(offset, offset + 500));
@@ -82,35 +84,35 @@ test("the Sandboxes list reads activity once for the organization without per-sa
 const inventoryScopeCases: Array<{
   name: string;
   params: Record<string, string | string[] | undefined>;
-  statusQuery: string | null;
+  includeDeleted: boolean;
   expectedTotal: number;
   visibleId: string | undefined;
 }> = [
   {
     name: "default",
     params: {},
-    statusQuery: "neq.deleted",
+    includeDeleted: false,
     expectedTotal: 1,
     visibleId: "0",
   },
   {
     name: "non-deleted status filter",
     params: { status: "ready" },
-    statusQuery: "neq.deleted",
+    includeDeleted: false,
     expectedTotal: 1,
     visibleId: "0",
   },
   {
     name: "explicit deleted",
     params: { status: "deleted" },
-    statusQuery: null,
+    includeDeleted: true,
     expectedTotal: 505,
     visibleId: "1",
   },
   {
     name: "mixed status with deleted",
     params: { status: ["ready", "deleted"] },
-    statusQuery: null,
+    includeDeleted: true,
     expectedTotal: 506,
     visibleId: "1",
   },
@@ -118,32 +120,34 @@ const inventoryScopeCases: Array<{
 
 test.each(inventoryScopeCases)(
   "$name inventory keeps exact status counts with the expected row scope",
-  async ({ params, statusQuery, expectedTotal, visibleId }) => {
+  async ({ params, includeDeleted, expectedTotal, visibleId }) => {
     const deleted = 505;
     const active = sandbox(0);
     const history = Array.from({ length: deleted }, (_, index) => ({
       ...sandbox(index + 1, "deleted"),
       createdAt: "2026-11-24T00:00:00Z",
     }));
-    const rowReads: Array<{ offset: number; status: string | null }> = [];
+    const rowReads: Array<{ offset: number; includeDeleted: boolean }> = [];
     const countReads: string[] = [];
     const supabase = createClient<Database, "public">("https://metadata.test", "placeholder", {
       global: {
         fetch: Object.assign(
           async (input: RequestInfo | URL, init?: RequestInit) => {
             const url = new URL(String(input));
-            expect(url.pathname).toBe("/rest/v1/rpc/sandbox_list_metadata");
-            expect(url.searchParams.get("orgId")).toBe("eq.org");
-            const status = url.searchParams.get("status");
+            expect(url.pathname).toBe("/rest/v1/rpc/sandbox_list_metadata_scoped");
             if (init?.method === "HEAD") {
               expect(new Headers(init.headers).get("prefer")).toContain("count=exact");
-              countReads.push(String(status));
+              expect(url.searchParams.get("target_org")).toBe("org");
+              expect(url.searchParams.get("include_deleted")).toBe("true");
+              countReads.push(String(url.searchParams.get("target_statuses")));
               return new Response(null, { headers: { "content-range": `*/${deleted}` } });
             }
             const offset = Number(url.searchParams.get("offset"));
             const limit = Number(url.searchParams.get("limit"));
-            rowReads.push({ status, offset });
-            const rows = status === "neq.deleted" ? [active] : [active, ...history];
+            const args = JSON.parse(String(init?.body));
+            expect(args).toEqual({ target_org: "org", include_deleted: includeDeleted });
+            rowReads.push({ includeDeleted: args.include_deleted, offset });
+            const rows = includeDeleted ? [active, ...history] : [active];
             return Response.json(rows.slice(offset, offset + limit));
           },
           { preconnect: fetch.preconnect },
@@ -158,18 +162,18 @@ test.each(inventoryScopeCases)(
       "viewer",
       undefined,
       null,
-      readSandboxMetadata(supabase, "org", !statusQuery),
+      readSandboxMetadata(supabase, "org", includeDeleted),
     );
 
     expect(rowReads).toEqual(
-      statusQuery
-        ? [{ offset: 0, status: statusQuery }]
-        : [
-            { offset: 0, status: null },
-            { offset: 500, status: null },
-          ],
+      includeDeleted
+        ? [
+            { offset: 0, includeDeleted: true },
+            { offset: 500, includeDeleted: true },
+          ]
+        : [{ offset: 0, includeDeleted: false }],
     );
-    expect(countReads).toEqual(statusQuery ? ["eq.deleted"] : []);
+    expect(countReads).toEqual(includeDeleted ? [] : ["{deleted}"]);
     expect(result.activity).toBe("all");
     expect(result.total).toBe(expectedTotal);
     expect(result.rows[0]?.id).toBe(visibleId);
@@ -181,18 +185,18 @@ test.each(inventoryScopeCases)(
 test("structured facet filters count deleted sandboxes via HEAD without downloading deleted rows", async () => {
   const otherOwner = "00000000-0000-4000-8000-000000000009";
   const headParams: URLSearchParams[] = [];
-  const rowStatuses: Array<string | null> = [];
+  const rowScopes: unknown[] = [];
   const supabase = createClient<Database, "public">("https://metadata.test", "placeholder", {
     global: {
       fetch: Object.assign(
         async (input: RequestInfo | URL, init?: RequestInit) => {
           const url = new URL(String(input));
-          expect(url.pathname).toBe("/rest/v1/rpc/sandbox_list_metadata");
+          expect(url.pathname).toBe("/rest/v1/rpc/sandbox_list_metadata_scoped");
           if (init?.method === "HEAD") {
             headParams.push(url.searchParams);
             return new Response(null, { headers: { "content-range": "*/17" } });
           }
-          rowStatuses.push(url.searchParams.get("status"));
+          rowScopes.push(JSON.parse(String(init?.body)));
           return Response.json([sandbox(0)]);
         },
         { preconnect: fetch.preconnect },
@@ -216,9 +220,11 @@ test("structured facet filters count deleted sandboxes via HEAD without download
     readSandboxMetadata(supabase, "org", false),
   );
 
-  expect(rowStatuses).toEqual(["neq.deleted"]);
+  expect(rowScopes).toEqual([{ target_org: "org", include_deleted: false }]);
   expect(headParams).toHaveLength(1);
-  expect(headParams[0]?.get("status")).toBe("eq.deleted");
+  expect(headParams[0]?.get("target_org")).toBe("org");
+  expect(headParams[0]?.get("include_deleted")).toBe("true");
+  expect(headParams[0]?.get("target_statuses")).toBe("{deleted}");
   expect(headParams[0]?.get("provider")).toBe("in.(modal)");
   expect(headParams[0]?.get("harness")).toBe("in.(codex)");
   expect(headParams[0]?.get("ownerId")).toBe(`in.(viewer,${otherOwner})`);
@@ -245,18 +251,18 @@ test("structured facet filters count deleted sandboxes via HEAD without download
 
 test("non-fallback text search counts deleted sandboxes via HEAD without downloading deleted rows", async () => {
   const headParams: URLSearchParams[] = [];
-  const rowStatuses: Array<string | null> = [];
+  const rowScopes: unknown[] = [];
   const supabase = createClient<Database, "public">("https://metadata.test", "placeholder", {
     global: {
       fetch: Object.assign(
         async (input: RequestInfo | URL, init?: RequestInit) => {
           const url = new URL(String(input));
-          expect(url.pathname).toBe("/rest/v1/rpc/sandbox_list_metadata");
+          expect(url.pathname).toBe("/rest/v1/rpc/sandbox_list_metadata_scoped");
           if (init?.method === "HEAD") {
             headParams.push(url.searchParams);
             return new Response(null, { headers: { "content-range": "*/4" } });
           }
-          rowStatuses.push(url.searchParams.get("status"));
+          rowScopes.push(JSON.parse(String(init?.body)));
           return Response.json([sandbox(0)]);
         },
         { preconnect: fetch.preconnect },
@@ -274,9 +280,11 @@ test("non-fallback text search counts deleted sandboxes via HEAD without downloa
     readSandboxMetadata(supabase, "org", false),
   );
 
-  expect(rowStatuses).toEqual(["neq.deleted"]);
+  expect(rowScopes).toEqual([{ target_org: "org", include_deleted: false }]);
   expect(headParams).toHaveLength(1);
-  expect(headParams[0]?.get("status")).toBe("eq.deleted");
+  expect(headParams[0]?.get("target_org")).toBe("org");
+  expect(headParams[0]?.get("include_deleted")).toBe("true");
+  expect(headParams[0]?.get("target_statuses")).toBe("{deleted}");
   expect(headParams[0]?.get("provider")).toBe("in.(modal)");
   expect(headParams[0]?.getAll("or")).toEqual([
     "(displayLabel.ilike.*bx\\_worker-42*,providerSandboxId.ilike.*bx\\_worker-42*)",
@@ -285,7 +293,7 @@ test("non-fallback text search counts deleted sandboxes via HEAD without downloa
 });
 
 test("fallback-matching text search keeps shared inventory active-only and pages narrow deleted rows cleanly", async () => {
-  const rowRequests: URLSearchParams[] = [];
+  const rowRequests: unknown[] = [];
   const deletedSearchRequests: Array<{ offset: number; select: string | null; provider: string | null }> = [];
   const pageOne = Array.from({ length: 500 }, (_, index) => ({
     id: `row-${index}`,
@@ -306,9 +314,11 @@ test("fallback-matching text search keeps shared inventory active-only and pages
       fetch: Object.assign(
         async (input: RequestInfo | URL, init?: RequestInit) => {
           const url = new URL(String(input));
-          expect(url.pathname).toBe("/rest/v1/rpc/sandbox_list_metadata");
+          expect(url.pathname).toBe("/rest/v1/rpc/sandbox_list_metadata_scoped");
           expect(init?.method).not.toBe("HEAD");
-          if (url.searchParams.get("status") === "eq.deleted") {
+          const args = JSON.parse(String(init?.body));
+          if (args.target_statuses) {
+            expect(args).toEqual({ target_org: "org", include_deleted: true, target_statuses: ["deleted"] });
             const offset = Number(url.searchParams.get("offset"));
             deletedSearchRequests.push({
               offset,
@@ -323,7 +333,7 @@ test("fallback-matching text search keeps shared inventory active-only and pages
             }
             return Response.json(pageOne);
           }
-          rowRequests.push(url.searchParams);
+          rowRequests.push(args);
           return Response.json([sandbox(0)]);
         },
         { preconnect: fetch.preconnect },
@@ -341,8 +351,7 @@ test("fallback-matching text search keeps shared inventory active-only and pages
     readSandboxMetadata(supabase, "org", false),
   );
 
-  expect(rowRequests).toHaveLength(1);
-  expect(rowRequests[0]?.get("status")).toBe("neq.deleted");
+  expect(rowRequests).toEqual([{ target_org: "org", include_deleted: false }]);
   expect(deletedSearchRequests).toEqual([
     { offset: 0, select: "id,providerSandboxId,displayLabel,harness,createdAt", provider: "in.(modal)" },
     { offset: 500, select: "id,providerSandboxId,displayLabel,harness,createdAt", provider: "in.(modal)" },
@@ -350,14 +359,13 @@ test("fallback-matching text search keeps shared inventory active-only and pages
   expect(result.facets.status.get("deleted")).toBe(1);
 });
 
-test("listSandboxEnrichment reads readable rows and credential kinds in parallel without a serial round-trip", async () => {
+test("listSandboxEnrichment only reads credential kinds used by readable sandbox rows", async () => {
   const readable = "10000000-0000-4000-8000-000000000001";
   const restricted = "10000000-0000-4000-8000-000000000002";
   const host = "10000000-0000-4000-8000-000000000003";
   const credentialId = "10000000-0000-4000-8000-000000000004";
   const requests: URL[] = [];
   const sandboxReply = Promise.withResolvers<Response>();
-  const credentialsStarted = Promise.withResolvers<void>();
   const supabase = createClient<Database, "public">("https://metadata.test", "placeholder", {
     global: {
       fetch: Object.assign(
@@ -366,7 +374,6 @@ test("listSandboxEnrichment reads readable rows and credential kinds in parallel
           requests.push(url);
           if (url.pathname === "/rest/v1/sandboxes") return sandboxReply.promise;
           if (url.pathname === "/rest/v1/credentials") {
-            credentialsStarted.resolve();
             return Response.json([{ id: credentialId, kind: "openai" }]);
           }
           throw new Error(`Unexpected request ${url.pathname}`);
@@ -381,9 +388,6 @@ test("listSandboxEnrichment reads readable rows and credential kinds in parallel
     { id: restricted, canOpen: false },
     { id: "malformed", canOpen: true },
   ]);
-
-  await credentialsStarted.promise;
-  expect(requests.map((url) => url.pathname)).toEqual(["/rest/v1/sandboxes", "/rest/v1/credentials"]);
 
   sandboxReply.resolve(
     Response.json([
@@ -409,6 +413,9 @@ test("listSandboxEnrichment reads readable rows and credential kinds in parallel
   expect(requests[0]?.searchParams.get("select")).not.toContain("*");
   expect(requests[1]?.pathname).toBe("/rest/v1/credentials");
   expect(requests[1]?.searchParams.get("select")).toBe("id,kind");
+  expect(requests[1]?.searchParams.get("id")).toBe(`in.(${credentialId})`);
+  expect(await listSandboxEnrichment(supabase, "org", [{ id: restricted, canOpen: false }])).toEqual(new Map());
+  expect(requests).toHaveLength(2);
   expect([...result.keys()]).toEqual([readable]);
   expect(result.get(readable)).toMatchObject({
     cost: { computeSeconds: 20, basis: "estimated" },

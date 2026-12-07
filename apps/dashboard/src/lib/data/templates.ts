@@ -1,9 +1,9 @@
 import { isSandboxProvider } from "@armada/core";
 import { cache } from "react";
-import { ControlError, createTemplateControl } from "@/lib/control";
+import { ControlError, controlPost, createTemplateControl } from "@/lib/control";
 import { mcpUrl } from "@/lib/env";
 import { createClient } from "@/lib/supabase/server";
-import type { TemplateItem, TemplateLookups } from "@/lib/templates";
+import { parseListedTemplate, type TemplateItem, type TemplateLookups } from "@/lib/templates";
 import { type ConnectionList, listSelectedConnections } from "./connections";
 import { readSelectedDockerHosts } from "./docker-hosts";
 import { readSelectedDockerSnapshots } from "./docker-snapshots";
@@ -28,30 +28,22 @@ export type TemplateList =
   | { state: "unsupported"; message: string }
   | { state: "error"; message: string };
 
-/**
- * The selected org's templates the viewer may see, each with its current revision so the list shows its four
- * choices at a glance. The revisions are read in parallel; one that cannot be read leaves its row without details
- * instead of failing the page.
- */
+/** The selected org's visible templates and the current definitions embedded in the list response. */
 export const listSelectedTemplates = cache(async (): Promise<TemplateList> => {
   const [viewer, selected] = await Promise.all([requireViewer(), selectedOrganization()]);
   if (!selected) return { state: "no-org" };
-  const control = await viewerTemplates();
-  if (!control) return { state: "not-configured" };
+  const serverUrl = mcpUrl();
+  if (!serverUrl || !viewer.token) return { state: "not-configured" };
   const org = selected.org.id;
   try {
-    const headers = await control.list(org);
-    const items = await Promise.all(
-      headers.map(async (header): Promise<TemplateItem> => {
-        try {
-          const { revision } = await control.get({ org, id: header.id, revision: header.currentRevision });
-          return { ...header, revision };
-        } catch (error) {
-          if (!(error instanceof ControlError)) throw error;
-          return { ...header, revision: null };
-        }
-      }),
+    const { items: raw } = await controlPost(
+      { serverUrl, token: viewer.token },
+      "/api/v1/templates/list",
+      { org },
+      "templates",
     );
+    if (!Array.isArray(raw)) throw new ControlError("The Armada server sent no template list.");
+    const items = raw.map(parseListedTemplate).filter((item): item is TemplateItem => item?.orgId === org);
     return { state: "ready", userId: viewer.id, items };
   } catch (error) {
     if (!(error instanceof ControlError)) throw error;

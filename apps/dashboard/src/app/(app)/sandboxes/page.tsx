@@ -59,6 +59,7 @@ import { displayedSandboxModel, isDefaultModelAlias } from "@/lib/sandbox-model"
 import { TONE_BADGE } from "@/lib/status-tone";
 import { createClient } from "@/lib/supabase/server";
 import { cn } from "@/lib/utils";
+import { SandboxRowLink } from "./sandbox-row-link";
 
 export const metadata: Metadata = { title: "Sandboxes" };
 export const dynamic = "force-dynamic";
@@ -520,9 +521,8 @@ function SandboxName({ sandbox, quiet = false }: { sandbox: SandboxListMetadata;
   const name = sandboxListName(sandbox);
   if (sandbox.canOpen)
     return (
-      <Link
+      <SandboxRowLink
         href={`/sandboxes/${sandbox.id}`}
-        prefetch={false}
         // The link covers its whole row (the row is the target), and its focus ring is drawn around the row.
         className={cn(
           "flex min-w-0 items-center gap-1.5 text-sm font-medium outline-none after:absolute after:inset-0 after:content-[''] focus-visible:after:ring-2 focus-visible:after:ring-ring focus-visible:after:ring-inset",
@@ -533,7 +533,7 @@ function SandboxName({ sandbox, quiet = false }: { sandbox: SandboxListMetadata;
           {name}
         </span>
         <LinkPendingIcon />
-      </Link>
+      </SandboxRowLink>
     );
   return (
     <span className="flex min-w-0 items-center gap-1.5 text-sm text-muted-foreground" data-restricted>

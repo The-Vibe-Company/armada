@@ -12,10 +12,12 @@ import type { Database } from "@/lib/supabase/types";
 import { listBoundGoldenLabels } from "./goldens";
 import { listSelectedAccounts, readConnectionTestChoices } from "./model-accounts";
 import { readSandboxConversation } from "./sandbox-conversation";
+import { getSandboxMetadata } from "./sandboxes";
+import { listSelectedTemplates } from "./templates";
 
 const viewer = { id: "owner", email: "owner@example.test", token: "viewer" };
 let activeViewer: typeof viewer | null = viewer;
-const selected = { org: { id: "org", name: "Org" }, role: "admin" };
+const selected = { org: { id: "00000000-0000-4000-8000-000000000010", name: "Org" }, role: "admin" };
 const origin = "https://dashboard.test";
 const timestamp = "2026-11-01T00:00:00Z";
 const firstId = "00000000-0000-4000-8000-000000000001";
@@ -133,6 +135,73 @@ test("template usage rejects stale organization and invalid filters before makin
   expect(requests).not.toHaveBeenCalled();
   expect(await readTemplateUsage(selected.org.id, "skills")).toEqual({ partial: false, matches: [] });
   expect(requests).toHaveBeenCalledTimes(1);
+});
+
+test("template lists use embedded definitions with one viewer-authenticated request", async () => {
+  const header = {
+    id: firstId,
+    orgId: selected.org.id,
+    ownerId: secondId,
+    scope: "org",
+    name: "Nightly",
+    currentRevision: 3,
+    status: "active",
+    createdAt: timestamp,
+    updatedAt: timestamp,
+  };
+  const definition = {
+    provider: "modal",
+    goldenId: secondId,
+    harness: "codex",
+    model: "gpt-6.2-sol",
+    reasoningEffort: "high",
+    connections: [],
+    variables: [],
+    skills: [],
+  };
+  const requests = recordFetch((url, init) => {
+    expect(url.pathname).toBe("/api/v1/templates/list");
+    expect(JSON.parse(String(init?.body))).toEqual({ org: selected.org.id });
+    expect(new Headers(init?.headers).get("authorization")).toBe(`Bearer ${viewer.token}`);
+    return Response.json({
+      items: [
+        { ...header, currentDefinition: { ...definition, goldenBinding: { internal: "excluded" } } },
+        { ...header, id: secondId, currentDefinition: { provider: "invalid" } },
+        { ...header, orgId: requestId, currentDefinition: definition },
+      ],
+    });
+  });
+
+  const result = await listSelectedTemplates();
+  expect(result.state === "ready" && result.items.map(({ id, revision }) => [id, revision])).toEqual([
+    [firstId, { revision: 3, definition }],
+    [secondId, null],
+  ]);
+  expect(requests).toHaveBeenCalledTimes(1);
+});
+
+test("sandbox detail metadata scopes the RPC to the selected organization and requested sandbox", async () => {
+  const client = createClient<Database>(origin, "anon", {
+    accessToken: async () => viewer.token,
+    global: {
+      fetch: Object.assign(
+        async (input: RequestInfo | URL, init?: RequestInit) => {
+          const url = new URL(String(input));
+          expect(url.pathname).toBe("/rest/v1/rpc/sandbox_list_metadata_scoped");
+          expect(new Headers(init?.headers).get("authorization")).toBe(`Bearer ${viewer.token}`);
+          expect(JSON.parse(String(init?.body))).toEqual({
+            target_org: selected.org.id,
+            include_deleted: true,
+            target_id: firstId,
+            row_limit: 1,
+          });
+          return Response.json([]);
+        },
+        { preconnect: fetch.preconnect },
+      ),
+    },
+  });
+  expect(await getSandboxMetadata(client, firstId)).toBeNull();
 });
 
 test("connection checks batch eligible accounts and keep each account's recent current-version sandboxes", async () => {
