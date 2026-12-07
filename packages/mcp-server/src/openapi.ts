@@ -166,7 +166,6 @@ export function generateOpenApi({
   table = includeDurableAgents ? [...Object.values(operations), ...durableOperations] : Object.values(operations),
 }: {
   projection?: "integration" | "admin";
-  // Enable with the mounted routes in the durable agents module.
   includeDurableAgents?: boolean;
   table?: readonly OpenApiOperation[];
 } = {}) {

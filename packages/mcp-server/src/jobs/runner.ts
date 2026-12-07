@@ -57,7 +57,6 @@ export interface JobKind {
 export const DURABLE_WAKE = "durable_wake";
 export const DURABLE_ALARM = "durable_alarm";
 
-/** The durable agent module supplies these handlers to the shared runner. */
 export type DurableJobHandlers = Record<typeof DURABLE_WAKE | typeof DURABLE_ALARM, JobKind>;
 
 const LEASE_SECONDS = 30;

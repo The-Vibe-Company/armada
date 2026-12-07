@@ -93,7 +93,6 @@ export function createRuntimeEnvironmentDelivery(sql: Sql, key: string, clock?: 
   };
 }
 
-/** The ticket channel encrypts this configuration and clears it on the one-use exchange. */
 export async function prepareDurableActorRuntime(
   sql: Sql,
   key: string,
@@ -127,7 +126,6 @@ export async function prepareDurableActorRuntime(
       grant: { expiresAt },
       artifactManifest: manifest,
       durableActor: parseDurableActorConfiguration({ ...actor, env: { ...variables, ...secrets } }),
-      // Runtime journal redaction also covers bindings whose names do not indicate a secret.
       nativeAuthSecrets: Object.values(secrets),
     },
   };
