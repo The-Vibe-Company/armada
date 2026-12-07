@@ -47,7 +47,7 @@ All methods accept a final `{ signal, timeoutMs }` request option. The per-call 
 
 `ArmadaError` exposes a typed `code`, HTTP `status`, optional original `serverCode`, `outcomeUnknown`, and `retryAfterSeconds` when the server asked for a delay. Recognized server codes come from the operation contract and shared API failures. Codes with a dedicated help message use the core’s safe text. Unknown codes are preserved separately; untrusted server messages and details never enter errors. A transport failure (including a connection that fails or times out while a successful response body is being read) is `transport_error`; a successful JSON endpoint response that is not a JSON object is `unknown_response`. A transport failure or server failure during a mutation can mean the operation was accepted: inspect status/receipts before retrying.
 
-For individual JSON requests, automatic retries default to zero. Set `readRetries` (maximum 3) to replay only read-only status, wait, logs, list and outputs after HTTP 429/502/503/504. For these requests, the client performs no retries when the server asks for a delay (a `Retry-After` header, or `retryAfterSeconds` in the failure body such as a provider rate limit). The caller owns delayed scheduling: wait at least `error.retryAfterSeconds` before trying again. A draining server refuses with HTTP 503 before dispatching anything: that error has code `unavailable` and `outcomeUnknown: false`, so a mutation can be sent again after the delay. These requests never retry transport failures or mutations automatically. A request's timeout and abort signal cover all attempts.
+For individual JSON requests, automatic retries default to zero. Set `readRetries` (maximum 3) to replay only read-only status, wait, logs, list, outputs and durable agent reads after HTTP 429/502/503/504. For these requests, the client performs no retries when the server asks for a delay (a `Retry-After` header, or `retryAfterSeconds` in the failure body such as a provider rate limit). The caller owns delayed scheduling: wait at least `error.retryAfterSeconds` before trying again. A draining server refuses with HTTP 503 before dispatching anything: that error has code `unavailable` and `outcomeUnknown: false`, so a mutation can be sent again after the delay. These requests never retry transport failures or mutations automatically. A request's timeout and abort signal cover all attempts.
 
 `list({ status, externalRef, page, limit })` returns a page of sandbox metadata and a `nextPage` when more results are available. Use `steer({ id, text, request_id })` and `interrupt({ id, request_id })` on the current turn. Use `exec({ id, command, cwd, timeout_seconds, request_id })` to run a command. Inspect its `exitCode`, `timedOut` and `truncated` fields. For runtime operations, keep the same request ID and input if replaying an uncertain result.
 
@@ -74,6 +74,41 @@ The checked-in [OpenAPI 3.1 description](../packages/mcp-server/openapi.json) pr
 `Armada.logs({ id })` pages sandbox history by ID. Status and wait report pending prompt admission as `prompt.state: "queued"`. The SDK types request bodies and responses from the operation schemas. In particular, `logs.settled` is optional.
 
 Run `bun scripts/generate-openapi.ts` after contract changes. The generator reads the operation schemas and uses the HTTP field names for launch and logs. The drift test compares the checked-in artifact with the generated document.
+
+### Durable agents
+
+Use `client.durableAgents` on an `Armada` (also exported as `ArmadaClient`) configured with
+the [direct Armada server origin](dave-onboarding.md). All five methods accept an optional
+`org` selector and the standard request options. For a scoped token, omit `org` or use
+its organization UUID.
+
+```ts
+const { id } = await client.durableAgents.create({
+  externalRef: "triage",
+  provider: "modal",
+  templateId,
+  templateRevision: 1,
+  entrypoint: ["/usr/bin/node", "/app/actor.mjs"],
+});
+const { agents } = await client.durableAgents.list();
+const agent = await client.durableAgents.get({ id });
+const event = await client.durableAgents.send({
+  id, type: "triage.requested", payload: { ticket: 123 }, idempotencyKey: savedEventKey,
+});
+```
+
+Creation registers a sleeping agent from either a snapshot UUID (`goldenId`) or a launch
+template UUID (`templateId`, optionally pinned with `templateRevision`). The provider must
+support durable volumes. The entrypoint takes an executable followed by zero or more arguments. The server
+defaults to `/var/lib/armada-state` and a 45-second idle timeout. Optional
+`allowedChildTemplates` lists permitted child template UUIDs. After an uncertain create,
+check the list for the agent's external reference before submitting again.
+
+`send` queues a JSON value and returns an event ID and delivery status. Save the 16–128
+character idempotency key before sending and reuse it with the same agent, organization
+and event body after uncertain delivery. `archive({ id })` returns an archived receipt and
+schedules permanent removal of the state volume. Owners and organization admins can send
+events and archive agents.
 
 ### Stream sandbox events
 

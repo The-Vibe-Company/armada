@@ -1,3 +1,4 @@
+import { durableAgentClient } from "./durable-agents.ts";
 import {
   apiUrl,
   jsonPost,
@@ -46,6 +47,9 @@ export function commandClient(
   return {
     request,
     control,
+    durableAgents: durableAgentClient((path, init, _readOnly, options) =>
+      request(path, { ...init, ...(options?.signal ? { signal: options.signal } : {}) }),
+    ),
     sandboxes: sandboxClient((route, body, _readOnly, options) => control(route, body, options?.signal)),
     launchFromTemplate<T>(body: unknown, signal: AbortSignal) {
       return control<T>(TEMPLATE_LAUNCH_ROUTE, body, signal);

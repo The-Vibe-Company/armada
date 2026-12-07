@@ -129,6 +129,27 @@ defaults; other configuration changes require a new published revision. Pass `--
 (or up to `24h`) on `armada new` or `armada template launch` to stop one-shot or secret-bearing
 sandboxes once their turn settles instead of holding them until TTL expiry.
 
+## Durable agents
+
+Use the direct Armada server origin with a login bound to that server or with
+`ARMADA_URL` and a scoped token. Create a sleeping agent from a snapshot UUID or
+a launch template UUID on a provider with durable volumes (currently Modal).
+
+```sh
+armada durable create --external-ref triage --provider modal --template-id TEMPLATE_UUID --entrypoint /usr/bin/node --entrypoint-arg /app/actor.mjs --org ORG_UUID --json
+armada durable ls --org ORG_UUID --json
+armada durable get AGENT_UUID --org ORG_UUID --json
+armada durable send AGENT_UUID --type triage.requested --payload '{"ticket":123}' --idempotency-key SAVED_EVENT_KEY_0001 --org ORG_UUID --json
+```
+
+Use the ID from create or list. If creation is uncertain, check the list for the
+external reference before creating another agent. For an uncertain send, replay the
+same agent, organization, event body and saved key. Use `--payload -` with redirected
+stdin for payloads that should stay out of arguments. A queue receipt gives the
+event ID and delivery status. With explicit authorization,
+`armada durable archive AGENT_UUID --yes --org ORG_UUID --json` archives the
+agent and schedules permanent deletion of its state volume.
+
 ## Scheduled routines
 
 Manage schedules in Dashboard **Routines**. A routine pins a template version
