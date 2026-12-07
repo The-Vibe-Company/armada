@@ -129,7 +129,6 @@ function SignOut({ compact = false }: { compact?: boolean }) {
   );
 }
 
-// Share the live read between the sidebar and palette within this server render.
 const readShellFleet = cache(async (organizationId: string | null) =>
   organizationId ? readLiveSandboxes(await createClient(), organizationId) : null,
 );
