@@ -198,18 +198,26 @@ export function ResourceBrowser({
   const restoreHistoryFocus = useCallback(() => {
     if (selected !== null) return;
     const key = resourceReturnFocus();
-    const row = key && firstVisibleControl(rootRef.current, `[data-select-item="${CSS.escape(key)}"]`);
+    const row = key && keys.has(key) && firstVisibleControl(rootRef.current, `[data-select-item="${CSS.escape(key)}"]`);
     if (!row) return;
     if (returnedRow.current !== row || document.activeElement === document.body) row.focus();
     returnedRow.current = row;
-  }, [selected]);
+  }, [keys, selected]);
   // Re-run for a new destination tree; the post-commit frame also follows the
   // old FocusScope cleanup. Never keep forcing focus after user interaction.
-  useLayoutEffect(restoreHistoryFocus);
+  useLayoutEffect(restoreHistoryFocus, [restoreHistoryFocus]);
   useEffect(() => {
-    const frame = requestAnimationFrame(restoreHistoryFocus);
-    return () => cancelAnimationFrame(frame);
-  });
+    let frame = requestAnimationFrame(restoreHistoryFocus);
+    function scheduleRestore() {
+      cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(restoreHistoryFocus);
+    }
+    window.addEventListener("popstate", scheduleRestore);
+    return () => {
+      cancelAnimationFrame(frame);
+      window.removeEventListener("popstate", scheduleRestore);
+    };
+  }, [restoreHistoryFocus]);
   useEffect(() => {
     document.addEventListener("pointerdown", clearResourceReturnFocus, true);
     document.addEventListener("keydown", clearResourceReturnFocus, true);
@@ -269,12 +277,28 @@ export function ResourceBrowser({
     };
   }, []);
 
-  const inCategory = (row: ResourceRow, key: string) =>
-    key === "all" || (key === "attention" ? row.catalog?.attention : row.catalog?.group === key);
-  const tabs = catalogFilters ?? (filters ? [{ key: "all", label: "All" }, ...filters] : undefined);
-  const matchesFilter = (row: ResourceRow, key: string) =>
-    catalogFilters ? inCategory(row, key) : key === "all" || row.filters?.includes(key);
-  const shown = rows.filter((row) => (!query || matchesQuery(row.search, query)) && matchesFilter(row, filter));
+  const tabs = useMemo(
+    () => catalogFilters ?? (filters ? [{ key: "all", label: "All" }, ...filters] : undefined),
+    [catalogFilters, filters],
+  );
+  const matchesFilter = useCallback(
+    (row: ResourceRow, key: string) =>
+      key === "all" ||
+      (catalogFilters
+        ? key === "attention"
+          ? row.catalog?.attention
+          : row.catalog?.group === key
+        : row.filters?.includes(key)),
+    [catalogFilters],
+  );
+  const tabCounts = useMemo(
+    () => new Map(tabs?.map(({ key }) => [key, rows.filter((row) => matchesFilter(row, key)).length])),
+    [matchesFilter, rows, tabs],
+  );
+  const shown = useMemo(
+    () => rows.filter((row) => (!query || matchesQuery(row.search, query)) && matchesFilter(row, filter)),
+    [filter, matchesFilter, query, rows],
+  );
   const current = rows.find((row) => row.key === selected) ?? null;
   const currentIndex = shown.findIndex((row) => row.key === selected);
   const move = (delta: number) => {
@@ -318,9 +342,7 @@ export function ResourceBrowser({
                       className={cn("h-7 gap-1.5 px-2.5 text-[13px]", filter === item.key && "bg-card shadow-xs")}
                     >
                       {item.label}
-                      <span className="font-mono text-[11px] text-muted-foreground">
-                        {rows.filter((row) => matchesFilter(row, item.key)).length}
-                      </span>
+                      <span className="font-mono text-[11px] text-muted-foreground">{tabCounts.get(item.key)}</span>
                     </Button>
                   ))}
                 </fieldset>

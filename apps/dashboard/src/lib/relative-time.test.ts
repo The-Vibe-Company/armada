@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { relativeAge } from "./relative-time.ts";
+import { exactLocalTime, relativeAge } from "./relative-time.ts";
 
 const NOW = Date.parse("2026-11-09T12:00:00Z");
 
@@ -20,4 +20,18 @@ test("a creation time reads as its age, never negative and never NaN", () => {
     ["", null],
   ];
   expect(cases.map(([iso]) => [iso, relativeAge(iso, NOW)])).toEqual(cases);
+});
+
+test("exact times reuse the formatter's time zone across calls", () => {
+  const originalZone = process.env.TZ;
+  const iso = "2026-11-09T12:00:00Z";
+  const formatted = exactLocalTime(iso);
+  try {
+    process.env.TZ = formatted?.endsWith("(Pacific/Honolulu)") ? "UTC" : "Pacific/Honolulu";
+    expect(exactLocalTime(iso)).toBe(formatted);
+    expect(exactLocalTime("invalid")).toBeNull();
+  } finally {
+    if (originalZone === undefined) delete process.env.TZ;
+    else process.env.TZ = originalZone;
+  }
 });

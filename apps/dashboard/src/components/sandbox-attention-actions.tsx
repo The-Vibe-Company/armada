@@ -5,8 +5,10 @@ import { ClockPlusIcon, PlayIcon, RotateCcwIcon } from "lucide-react";
 import { useRouter } from "next/navigation";
 import { useEffect, useState, useTransition } from "react";
 import { extendSandbox, sendToSandbox, steerSandbox } from "@/app/actions/sandboxes";
+import { useThreadSandboxStatus } from "@/components/sandbox-thread-state";
 import { Button } from "@/components/ui/button";
 import { useMutationState } from "@/components/use-mutation-state";
+import { isActiveStatus } from "@/lib/events";
 import { type Attention, CONTINUE_PROMPT } from "@/lib/sandbox-attention";
 
 /** The existing shortcuts; reply/steer, stop, PR/recovery links already live in this sandbox's conversation/header. */
@@ -166,6 +168,16 @@ export function AddSandboxTime({
       )}
     </form>
   );
+}
+
+export function SandboxAttentionUpdates({ initialStatus }: { initialStatus: SandboxStatus }) {
+  const router = useRouter();
+  const status = useThreadSandboxStatus(initialStatus);
+  const active = isActiveStatus(status);
+  useEffect(() => {
+    if (status !== initialStatus && (!active || !isActiveStatus(initialStatus))) router.refresh();
+  }, [active, initialStatus, router, status]);
+  return active ? <SandboxAttentionRefresh /> : null;
 }
 
 /** Keep the old visible-page minute refresh: deadlines/attention can change without a machine-status transition. */

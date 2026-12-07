@@ -17,7 +17,7 @@ import {
 } from "lucide-react";
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
-import { type ComponentProps, useEffect, useRef, useState } from "react";
+import { type ComponentProps, useEffect, useEffectEvent, useRef, useState } from "react";
 import { LinkPendingIcon } from "@/components/link-pending";
 import { StatusDot } from "@/components/status-badge";
 import {
@@ -64,21 +64,31 @@ function useLiveSandboxes(
   initialLive: LiveSandboxes | null | undefined,
   enabled: boolean,
 ) {
+  const initialFingerprint = liveSandboxesFingerprint(initialLive);
   const [update, setUpdate] = useState<{ initial: typeof initialLive; organizationId: string; live: LiveSandboxes }>();
+  const live = update?.initial === initialLive && update?.organizationId === organizationId ? update.live : initialLive;
+  const readSnapshot = useEffectEvent(() => ({ initial: initialLive, live }));
+  const available = initialLive !== undefined;
+  const needsInitialPoll = initialLive === null;
   useEffect(() => {
-    if (!enabled || !organizationId || initialLive === undefined) return;
+    if (!enabled || !organizationId || !available) return;
     const scope = organizationId;
     const url = `/api/fleet/live?organizationId=${encodeURIComponent(organizationId)}`;
     let pending: AbortController | undefined;
     let queuedRefresh = false;
-    let lastFingerprint = liveSandboxesFingerprint(initialLive);
+    const snapshot = readSnapshot();
+    let lastSeed = snapshot.initial;
+    let lastFingerprint =
+      snapshot.live === snapshot.initial ? initialFingerprint : liveSandboxesFingerprint(snapshot.live);
+    let lastCompletedAt = -Infinity;
     const active = () => document.visibilityState === "visible" && document.hasFocus();
-    async function poll() {
-      if (!active()) return;
+    async function poll(refresh = false) {
+      if (!active() || (!refresh && Date.now() - lastCompletedAt < 2_000)) return;
       if (pending) {
-        queuedRefresh = true;
+        queuedRefresh ||= refresh;
         return;
       }
+      const { initial } = readSnapshot();
       const request = new AbortController();
       pending = request;
       queuedRefresh = false;
@@ -89,12 +99,16 @@ function useLiveSandboxes(
         const rawTotal = response.headers.get("X-Live-Count");
         const parsedTotal = rawTotal === null ? Number.NaN : Number(rawTotal);
         const total = Number.isFinite(parsedTotal) ? parsedTotal : rows.length;
-        if (active() && !request.signal.aborted) {
+        if (active() && !request.signal.aborted && readSnapshot().initial === initial) {
+          if (lastSeed !== initial) {
+            lastSeed = initial;
+            lastFingerprint = liveSandboxesFingerprint(initial);
+          }
           const next = { rows, total };
-          setUpdate({ initial: initialLive, organizationId: scope, live: next });
           const nextFingerprint = liveSandboxesFingerprint(next);
           if (nextFingerprint !== lastFingerprint) {
             lastFingerprint = nextFingerprint;
+            setUpdate({ initial, organizationId: scope, live: next });
             window.dispatchEvent(
               new CustomEvent(LIVE_FLEET_CHANGE_EVENT, { detail: { organizationId: scope, live: next } }),
             );
@@ -105,7 +119,8 @@ function useLiveSandboxes(
       } finally {
         if (pending === request) {
           pending = undefined;
-          if (queuedRefresh && active() && !request.signal.aborted) void poll();
+          lastCompletedAt = Date.now();
+          if (queuedRefresh && !request.signal.aborted) void poll(true);
         }
       }
     }
@@ -118,24 +133,23 @@ function useLiveSandboxes(
       }
     }
 
-    if (initialLive === null) void poll();
-    const interval = window.setInterval(poll, 30_000);
+    const onRefresh = () => void poll(true);
+    if (needsInitialPoll) void poll();
+    const interval = window.setInterval(() => void poll(), 30_000);
     window.addEventListener("focus", onActivity);
     window.addEventListener("blur", onActivity);
-    window.addEventListener(LIVE_FLEET_REFRESH_EVENT, onActivity);
+    window.addEventListener(LIVE_FLEET_REFRESH_EVENT, onRefresh);
     document.addEventListener("visibilitychange", onActivity);
     return () => {
       window.clearInterval(interval);
       window.removeEventListener("focus", onActivity);
       window.removeEventListener("blur", onActivity);
-      window.removeEventListener(LIVE_FLEET_REFRESH_EVENT, onActivity);
+      window.removeEventListener(LIVE_FLEET_REFRESH_EVENT, onRefresh);
       document.removeEventListener("visibilitychange", onActivity);
       pending?.abort();
     };
-  }, [enabled, initialLive, organizationId]);
-  return update && update.initial === initialLive && update.organizationId === organizationId
-    ? update.live
-    : initialLive;
+  }, [available, enabled, initialFingerprint, needsInitialPoll, organizationId]);
+  return live;
 }
 
 function IntentLink({
