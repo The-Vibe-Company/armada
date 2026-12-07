@@ -10,7 +10,9 @@ export function IngredientLink({ href, children }: { href: string; children: Rea
       variant="outline"
       className="min-h-8 min-w-0 max-w-full shrink justify-start overflow-visible py-1 whitespace-normal [overflow-wrap:anywhere]"
     >
-      <Link href={href}>{children}</Link>
+      <Link href={href} prefetch={false}>
+        {children}
+      </Link>
     </Badge>
   );
 }

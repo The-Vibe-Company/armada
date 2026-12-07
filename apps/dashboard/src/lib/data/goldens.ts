@@ -1,4 +1,5 @@
 import type { Golden } from "@armada/core";
+import { cache } from "react";
 import { boundedEnrichment } from "@/lib/bounded-enrichment";
 import type { Supabase } from "@/lib/supabase/server";
 import { selectedOrganization } from "./selected-org";
@@ -17,7 +18,7 @@ export type GoldenRow = Omit<Golden, "boat_snapshot_id" | "boat_sandbox_id"> & {
  * The goldens of the selected org that can still be used: the Goldens page, launch and rebuild choose from these.
  * A removed golden is filtered here, in the query; row level security keeps tombstones readable.
  */
-export async function listGoldens(supabase: Supabase): Promise<GoldenRow[]> {
+export const listGoldens = cache(async (supabase: Supabase): Promise<GoldenRow[]> => {
   const selected = await selectedOrganization();
   if (!selected) return [];
   const { data, error } = await supabase
@@ -28,13 +29,13 @@ export async function listGoldens(supabase: Supabase): Promise<GoldenRow[]> {
     .order("name");
   if (error) throw new Error(error.message);
   return data;
-}
+});
 
 /**
  * Every golden of the selected org the viewer may read, removed ones included: for naming the golden of a sandbox
  * (and filtering by it), which must not lose its history when the golden is retired. Never a source for launch.
  */
-export async function listGoldenHistory(supabase: Supabase): Promise<GoldenRow[]> {
+export const listGoldenHistory = cache(async (supabase: Supabase): Promise<GoldenRow[]> => {
   const selected = await selectedOrganization();
   if (!selected) return [];
   const { data, error } = await supabase
@@ -44,6 +45,19 @@ export async function listGoldenHistory(supabase: Supabase): Promise<GoldenRow[]
     .order("name");
   if (error) throw new Error(error.message);
   return data;
+});
+
+export async function listBoundGoldenLabels(supabase: Supabase, ids: readonly string[]) {
+  if (ids.length === 0) return [];
+  const selected = await selectedOrganization();
+  if (!selected) return [];
+  return boundedEnrichment("listBoundGoldenLabels", ids, (batch) =>
+    supabase
+      .from("goldens")
+      .select("id,name,visibility,provider,removed_at")
+      .eq("org_id", selected.org.id)
+      .in("id", batch),
+  );
 }
 
 /** The selected-org label for a sandbox's golden, including readable tombstones. RLS still owns visibility. */

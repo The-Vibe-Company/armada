@@ -195,6 +195,7 @@ async function SandboxesContent({ searchParams }: Props) {
               {waitingCount > 0 && (
                 <Link
                   href={waitingHref}
+                  prefetch={false}
                   className="inline-flex items-center gap-1.5 text-warning underline-offset-4 hover:underline focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-ring"
                 >
                   <StatusDot tone="warning" />
@@ -521,6 +522,7 @@ function SandboxName({ sandbox, quiet = false }: { sandbox: SandboxListMetadata;
     return (
       <Link
         href={`/sandboxes/${sandbox.id}`}
+        prefetch={false}
         // The link covers its whole row (the row is the target), and its focus ring is drawn around the row.
         className={cn(
           "flex min-w-0 items-center gap-1.5 text-sm font-medium outline-none after:absolute after:inset-0 after:content-[''] focus-visible:after:ring-2 focus-visible:after:ring-ring focus-visible:after:ring-inset",

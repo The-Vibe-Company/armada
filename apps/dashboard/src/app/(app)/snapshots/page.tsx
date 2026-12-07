@@ -9,12 +9,11 @@ import { CircleCheckIcon, FolderGit2Icon, GitBranchIcon, LayersIcon, TriangleAle
 import type { Metadata } from "next";
 import Link from "next/link";
 import { redirect } from "next/navigation";
-import { type ComponentProps, cache, Fragment, Suspense } from "react";
+import { cache, Fragment, Suspense } from "react";
 import { setGoldenVisibility } from "@/app/actions/goldens";
 import { ActionForm, SubmitButton } from "@/components/action-form";
 import { CopyButton } from "@/components/copy-button";
 import { Disclosure } from "@/components/disclosure";
-import { DockerLaunchLimitList } from "@/components/docker-launch-limit-list";
 import {
   RemoveDockerSnapshot,
   SnapshotBuildRefresh,
@@ -24,34 +23,35 @@ import {
 import { EnvironmentTemplates } from "@/components/environment-templates";
 import { GoldenCreateDialog } from "@/components/golden-create-dialog";
 import { GoldenForm } from "@/components/golden-form";
-import { type LaunchConnections, type LaunchProps, LaunchStart } from "@/components/launch-dialog";
-import { LaunchDialogContent } from "@/components/launch-surface";
+import type { LaunchConnections } from "@/components/launch-dialog";
 import { Empty } from "@/components/page-header";
 import { ProviderMark } from "@/components/provider-mark";
 import { RemoveGolden } from "@/components/remove-golden";
 import { ResourceBrowser, type ResourceRow, SelectItem } from "@/components/resource-browser";
 import { SizeDefaults } from "@/components/size-defaults";
+import { SnapshotLaunchDialog } from "@/components/snapshot-launch-dialog";
 import { PanelSection, StateCell } from "@/components/state-cell";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
-import { Dialog, DialogTrigger } from "@/components/ui/dialog";
 import { isUuid } from "@/lib/action";
-import { CAPABILITIES_TIMEOUT_MS, createControlClient, readGoldenCapabilities } from "@/lib/control";
+import {
+  CAPABILITIES_TIMEOUT_MS,
+  createControlClient,
+  type GoldenCapabilities,
+  readGoldenCapabilities,
+} from "@/lib/control";
 import { listSelectedConnections } from "@/lib/data/connections";
 import { readDockerLaunchOption, readSelectedDockerHosts } from "@/lib/data/docker-hosts";
 import { readSelectedDockerSnapshots } from "@/lib/data/docker-snapshots";
 import { getGitHubConnection } from "@/lib/data/github";
-import { findRemovedGolden, type GoldenRow, listGoldenHistory, listGoldens } from "@/lib/data/goldens";
-import { readLaunchOptions } from "@/lib/data/launch-options";
+import { findRemovedGolden, type GoldenRow, listBoundGoldenLabels, listGoldens } from "@/lib/data/goldens";
 import { launchAccounts, listSelectedAccounts } from "@/lib/data/model-accounts";
 import { readProviderSetup } from "@/lib/data/provider-setup";
 import { selectedOrganization } from "@/lib/data/selected-org";
-import { listSelectedTemplates, lookupsFrom, type TemplateList } from "@/lib/data/templates";
-import { listSelectedVault } from "@/lib/data/variables";
 import { displayUser, listMemberships, type Membership, memberDirectory, requireViewer } from "@/lib/data/viewer";
 import type { DockerHostState } from "@/lib/docker-hosts";
-import { dockerHarnesses, dockerLaunchBlocker, dockerUnavailable } from "@/lib/docker-launch";
+import { dockerLaunchBlocker } from "@/lib/docker-launch";
 import { hasDockerHost, snapshotLaunchEnabled, snapshotRebuildAvailable, snapshotState } from "@/lib/docker-snapshots";
 import { mcpUrl } from "@/lib/env";
 import { capacityParts, environmentState } from "@/lib/environments";
@@ -67,15 +67,12 @@ import {
   providerCapacity,
 } from "@/lib/golden-form";
 import { DOCKER_HOST_LABEL, dockerHostGroup } from "@/lib/labels";
-import { boatOpenCodeAvailable } from "@/lib/launch-options";
 import { goldenSizing, sizePolicyBlocker } from "@/lib/machine-size";
 import { CLOUD_PROVIDERS_PATH, connectedProviders } from "@/lib/provider-setup";
 import { relativeAge } from "@/lib/relative-time";
 import { goldenRepositoryDirs } from "@/lib/repository-context";
 import { type Bucket, ITEM_PARAM, sortResources } from "@/lib/resource-list";
 import { createClient } from "@/lib/supabase/server";
-import { launchTarget, type TemplateLaunchTarget } from "@/lib/template-launch";
-import type { TemplateLookups } from "@/lib/templates";
 import { cn } from "@/lib/utils";
 
 export const metadata: Metadata = { title: "Snapshots" };
@@ -103,40 +100,32 @@ export default async function GoldensPage({ searchParams }: Props) {
   // another. Existing goldens and builds the page already tracks stay manageable without it; an org with neither is
   // sent to Settings to connect one. Null: the status could not be read, a retryable error rather than "none".
   const setupRead = selected ? readProviderSetup(selected.org.id) : Promise.resolve(null);
+  const serverUrl = mcpUrl();
   const pending = listMemberships(supabase, viewer.id).then((items) =>
     items.filter((item) => item.org.id === selected?.org.id),
   );
-  const serverUrl = mcpUrl();
   const hostsRead = readSelectedDockerHosts();
   const snapshotsRead = readSelectedDockerSnapshots();
-  // Docker discovery determines inventory readiness only when there is a host or snapshot to show.
-  // Cloud-only inventories must not wait for the launch dialog's harness discovery.
-  const dockerOptionRead = Promise.all([hostsRead, snapshotsRead]).then(([hosts, snapshots]) =>
-    (hosts.state === "ready" && hosts.list.hosts.some((host) => host.state !== "revoked")) ||
-    (snapshots.state === "ready" && snapshots.snapshots.length > 0)
-      ? readDockerLaunchOption()
-      : null,
-  );
-  const [setup, hostRead, snapshotRead, dockerOption, goldens, memberships, directory, github, removed] =
-    await Promise.all([
-      setupRead,
-      hostsRead,
-      snapshotsRead,
-      dockerOptionRead,
-      listGoldens(supabase),
-      pending,
-      pending.then((items) =>
-        memberDirectory(
-          supabase,
-          items.map((item) => item.org.id),
-        ),
+  // Start discovery with inventory, but a cloud-only organization does not wait for it.
+  const dockerOptionRead = selected ? readDockerLaunchOption().catch(() => null) : null;
+  const [setup, hostRead, snapshotRead, goldens, memberships, directory, removed] = await Promise.all([
+    setupRead,
+    hostsRead,
+    snapshotsRead,
+    listGoldens(supabase),
+    pending,
+    pending.then((items) =>
+      memberDirectory(
+        supabase,
+        items.map((item) => item.org.id),
       ),
-      getGitHubConnection(supabase).catch(() => null),
-      removedRead,
-    ]);
+    ),
+    removedRead,
+  ]);
   const hosts = hostRead.state === "ready" ? hostRead.list.hosts.filter((host) => host.state !== "revoked") : [];
   const snapshots = snapshotRead.state === "ready" ? snapshotRead.snapshots : [];
   const hasDocker = hasDockerHost(hosts) || snapshots.length > 0;
+  const dockerOption = hasDocker ? await dockerOptionRead : null;
   const dockerPlacement = hostRead.state === "ready" && hostRead.list.placement;
   const canBuildDocker = dockerPlacement && Boolean(dockerOption?.enabled && dockerOption.capabilities.goldens);
   const setupPending = selected !== null && setup?.state === "pending";
@@ -151,7 +140,6 @@ export default async function GoldensPage({ searchParams }: Props) {
     redirect(CLOUD_PROVIDERS_PATH);
   const orgs = new Map(memberships.map((item) => [item.org.id, item]));
   const serverReady = serverUrl !== null;
-  const githubConnected = Boolean(github && !github.revoked_at);
   const context: RowContext = {
     orgs,
     directory,
@@ -180,18 +168,20 @@ export default async function GoldensPage({ searchParams }: Props) {
     .map(({ id, name, visibility }) => ({ id, name, visibility }));
   const capacity =
     selected && connected?.length
-      ? readSnapshotCapacity(supabase, serverUrl, viewer.token, selected.org.id, connected)
+      ? readSnapshotCapacity(supabase, goldens, allCapabilities(serverUrl, viewer.token, selected.org.id, connected))
       : null;
   // A tracked build reopens the dialog even if a provider was disconnected.
   const create = selected && (canStart || createTracked) ? renderCreateDialog(selected) : undefined;
 
   function renderCreateDialog({ org, role }: Membership) {
     async function CreateOptions() {
-      const [connections, accounts, available] = await Promise.all([
+      const [connections, accounts, available, github] = await Promise.all([
         readSnapshotConnections(),
         readSnapshotAccounts(),
         capacity,
+        getGitHubConnection(supabase).catch(() => null),
       ]);
+      const githubConnected = Boolean(github && !github.revoked_at);
       const launch = { orgId: org.id, catalog: MODEL_CATALOG, connections, accounts };
       const providers = connected ?? [];
       return (
@@ -369,20 +359,8 @@ export default async function GoldensPage({ searchParams }: Props) {
     const blocker = host
       ? dockerLaunchBlocker(dockerOption, dockerPlacement, host)
       : "This Docker host is no longer connected. Register it again from Docker hosts.";
-    const agents = dockerHarnesses(dockerOption);
     const action =
-      selected && host && !blocker ? (
-        <DeferredLaunch>
-          <EmptyHostLaunchStart
-            orgId={selected.org.id}
-            hostId={host.id}
-            hostName={name}
-            unavailable={dockerOption ? dockerUnavailable(dockerOption) : []}
-            harnesses={agents.offered}
-            initialHarness={agents.initial ?? "codex"}
-          />
-        </DeferredLaunch>
-      ) : null;
+      selected && host && !blocker ? <SnapshotLaunchDialog orgId={selected.org.id} targetId={host.id} /> : null;
     rows.push(
       {
         catalog: { group: "docker", attention: !!blocker, footer: name },
@@ -443,66 +421,48 @@ export default async function GoldensPage({ searchParams }: Props) {
   );
 }
 
-async function readSnapshotConnections(): Promise<LaunchConnections> {
+const readSnapshotConnections = cache(async (): Promise<LaunchConnections> => {
   const listed = await listSelectedConnections();
   return listed.state === "ready"
     ? { connections: listed.connections }
     : { unavailable: listed.state === "error" ? listed.message : "The Armada server is not configured." };
-}
-
-const readSnapshotAccounts = cache(async () => launchAccounts(await listSelectedAccounts(), Date.now()));
-const readSnapshotTemplateChoices = cache(async (goldens: GoldenRow[]) => {
-  const [list, connections, vault] = await Promise.all([
-    listSelectedTemplates(),
-    listSelectedConnections(),
-    listSelectedVault(),
-  ]);
-  return launchTemplates(list, goldens, lookupsFrom(goldens, connections, vault));
 });
 
-async function EmptyHostLaunchStart(
-  props: Omit<Extract<ComponentProps<typeof LaunchStart>, { hostId: string }>, "accounts">,
-) {
-  const accounts = await readSnapshotAccounts();
-  return (
-    <EnvironmentLaunchDialog>
-      <LaunchStart {...props} accounts={accounts} />
-    </EnvironmentLaunchDialog>
-  );
-}
+const readSnapshotAccounts = cache(async () => launchAccounts(await listSelectedAccounts(), Date.now()));
 
 async function readSnapshotCapacity(
   supabase: Awaited<ReturnType<typeof createClient>>,
-  serverUrl: string | null,
-  token: string | null,
-  orgId: string,
-  providers: SandboxProviderId[],
+  goldens: GoldenRow[],
+  capabilitiesRead: ReturnType<typeof allCapabilities>,
 ) {
-  const [history, capabilities] = await Promise.all([
-    listGoldenHistory(supabase),
-    allCapabilities(serverUrl, token, orgId, providers),
-  ]);
+  const capabilities = await capabilitiesRead;
+  const activeIds = new Set(goldens.map(({ id }) => id));
+  const missingBindings = capabilities
+    .flatMap(([, read]) => (read.ok ? (read.bindings ?? []).map(({ goldenId }) => goldenId) : []))
+    .filter((id) => !activeIds.has(id));
+  // A capped history scan can omit active rows. Keep the active inventory and read only missing bound snapshots.
+  const boundGoldens = [...goldens, ...(await listBoundGoldenLabels(supabase, missingBindings))];
   const entries = capabilities.map(([provider, read]) => {
     const bound = new Set(
       read.ok ? read.bindings?.filter((b) => b.relation === "current_backend").map((b) => b.goldenId) : [],
     );
-    const removed = history.filter(
+    const removed = boundGoldens.filter(
       (golden) => golden.provider === provider && golden.removed_at && bound.has(golden.id),
     ).length;
-    return { provider, state: providerCapacity(history, read, provider), removed };
+    return { provider, state: providerCapacity(goldens, read, provider), removed };
   });
   const capacities = Object.fromEntries(entries.map(({ provider, state }) => [provider, state]));
-  return { history, capabilities: Object.fromEntries(capabilities), capacities, entries };
+  return { boundGoldens, capabilities: Object.fromEntries(capabilities), capacities, entries };
 }
 
 type CapacityRead = ReturnType<typeof readSnapshotCapacity>;
 
 async function SnapshotCapacityNotices({ capacity }: { capacity: CapacityRead }) {
-  const { capabilities, history } = await capacity;
+  const { capabilities, boundGoldens } = await capacity;
   return GOLDEN_PROVIDERS.map((provider) => {
     const read = capabilities[provider];
     if (!read?.ok) return null;
-    const reconcile = history.filter(
+    const reconcile = boundGoldens.filter(
       (g) =>
         !g.removed_at &&
         g.provider === provider &&
@@ -522,7 +482,7 @@ async function allCapabilities(
   token: string | null,
   org: string,
   providers: readonly SandboxProviderId[],
-) {
+): Promise<(readonly [SandboxProviderId, GoldenCapabilities])[]> {
   const read = (provider: SandboxProviderId) =>
     !serverUrl || !token
       ? Promise.resolve({ ok: false as const, reason: "The Armada server is not configured for this dashboard." })
@@ -536,7 +496,13 @@ async function allCapabilities(
 
 /** Visible goldens with a verified current-backend reservation. */
 
-function LegacyConflict({ provider, goldens }: { provider: SandboxProviderId; goldens: GoldenRow[] }) {
+function LegacyConflict({
+  provider,
+  goldens,
+}: {
+  provider: SandboxProviderId;
+  goldens: Pick<GoldenRow, "id" | "name" | "visibility">[];
+}) {
   const label = PROVIDER_LABELS[provider];
   return (
     <Alert data-legacy-conflict={provider}>
@@ -644,17 +610,10 @@ function environmentRow(golden: GoldenRow, context: RowContext, now: number): En
     return [];
   });
 
+  // Both triggers point at the same source; launch choices are loaded by the open dialog.
   const action =
     state.action === "launch" ? (
-      <SnapshotLaunchDialog
-        golden={golden.name}
-        provider={golden.provider}
-        orgId={golden.org_id}
-        catalog={MODEL_CATALOG}
-        repositories={directories}
-        templateSource={{ goldens: context.all, goldenId: golden.id }}
-        {...(sizing.kind === "ready" ? { sizing: { policy: sizing.policy } } : {})}
-      />
+      <SnapshotLaunchDialog orgId={golden.org_id} targetId={golden.id} />
     ) : state.action === "snapshot" ? (
       <SelectItem item={golden.id} variant="outline" size="sm" aria-label={`Build ${twinLabel}`}>
         Build
@@ -683,7 +642,7 @@ function environmentRow(golden: GoldenRow, context: RowContext, now: number): En
           </AlertDescription>
         </Alert>
       ))}
-      <EnvironmentTemplates goldenId={golden.id} provider={golden.provider} />
+      <EnvironmentTemplates orgId={golden.org_id} goldenId={golden.id} provider={golden.provider} />
       <PanelSection title="Repositories">
         {repos.length === 0 ? (
           <p className="text-sm text-muted-foreground">No repository recorded in this snapshot.</p>
@@ -881,16 +840,6 @@ function VisibilityControl({ golden, viewerId, isAdmin }: { golden: GoldenRow; v
   );
 }
 
-/** The templates of the list as launch choices; one whose revision could not be read is not offered. */
-function launchTemplates(
-  list: TemplateList,
-  goldens: readonly GoldenRow[],
-  lookups: TemplateLookups,
-): TemplateLaunchTarget[] {
-  if (list.state !== "ready") return [];
-  return list.items.flatMap((item) => launchTarget(item, goldens, lookups) ?? []);
-}
-
 /** Host artifacts use the shared snapshot list and launch dialog, not a second Docker launch surface. */
 function dockerSnapshotRow(
   snapshot: DockerSnapshotRecord,
@@ -907,17 +856,7 @@ function dockerSnapshotRow(
     canBuild,
   );
   const action =
-    state.bucket === "ready" ? (
-      <SnapshotLaunchDialog
-        golden={snapshot.name}
-        snapshotId={snapshot.id}
-        hostName={snapshot.hostName ?? DOCKER_HOST_LABEL}
-        provider="docker"
-        orgId={snapshot.orgId}
-        catalog={MODEL_CATALOG}
-        repositories={[]}
-      />
-    ) : null;
+    state.bucket === "ready" ? <SnapshotLaunchDialog orgId={snapshot.orgId} targetId={snapshot.id} /> : null;
   const organization = context.orgs.get(snapshot.orgId)?.org.name ?? "Organization";
   const age = relativeAge(snapshot.createdAt, Date.now());
   const scope = snapshot.visibility === "private" ? "only you" : organization;
@@ -1058,66 +997,5 @@ function IdentifierDetails({ children }: { children: import("react").ReactNode }
       </div>
       <CollapsibleContent className="pt-3">{children}</CollapsibleContent>
     </Collapsible>
-  );
-}
-
-type SnapshotLaunchProps = Omit<LaunchProps, "accounts" | "connections" | "templates"> & {
-  templateSource?: { goldens: GoldenRow[]; goldenId: string };
-};
-
-function SnapshotLaunchDialog(props: SnapshotLaunchProps) {
-  return (
-    <DeferredLaunch>
-      <SnapshotLaunchStart {...props} />
-    </DeferredLaunch>
-  );
-}
-async function SnapshotLaunchStart({ templateSource, ...props }: SnapshotLaunchProps) {
-  const [connections, accounts, templates, boatOptions] = await Promise.all([
-    readSnapshotConnections(),
-    readSnapshotAccounts(),
-    templateSource ? readSnapshotTemplateChoices(templateSource.goldens) : [],
-    props.provider === "boat" ? readLaunchOptions() : null,
-  ]);
-  return (
-    <EnvironmentLaunchDialog>
-      <LaunchStart
-        {...props}
-        connections={connections}
-        accounts={accounts}
-        templates={
-          templateSource ? templates.filter((template) => template.definition.goldenId === templateSource.goldenId) : []
-        }
-        boatOpenCodeAvailable={boatOptions !== null && boatOpenCodeAvailable(boatOptions)}
-        dockerLimits={<DockerLaunchLimitList />}
-      />
-    </EnvironmentLaunchDialog>
-  );
-}
-
-function DeferredLaunch({ children }: { children: import("react").ReactNode }) {
-  return (
-    <Suspense
-      fallback={
-        <Button variant="outline" size="sm" disabled>
-          Loading launch options…
-        </Button>
-      }
-    >
-      {children}
-    </Suspense>
-  );
-}
-
-function EnvironmentLaunchDialog({ children }: { children: import("react").ReactNode }) {
-  return (
-    <Dialog>
-      <DialogTrigger asChild>
-        <Button variant="outline" size="sm">
-          Launch
-        </Button>
-      </DialogTrigger>
-      <LaunchDialogContent>{children}</LaunchDialogContent>
-    </Dialog>
   );
 }

@@ -84,7 +84,8 @@ export default async function SkillsContent() {
         keys={list.keys}
       />
       <TemplateUsage
-        uses={(definition) => definition.skills.length > 0}
+        orgId={selected.org.id}
+        filter={{ kind: "skills" }}
         title="Templates using skills"
         empty="No visible templates include skills."
         note="You pick skills in a template or at launch, not here."

@@ -13,12 +13,14 @@ import * as selectedOrg from "@/lib/data/selected-org";
 import * as templates from "@/lib/data/templates";
 import * as vault from "@/lib/data/variables";
 import * as viewer from "@/lib/data/viewer";
+import { dockerLaunchOption } from "@/lib/docker-launch";
 import * as env from "@/lib/env";
 import * as supabase from "@/lib/supabase/server";
 import GoldensPage from "./page";
 
 test("cloud and Docker snapshots render while dialog reads are pending", async () => {
   const deferred = Promise.withResolvers<void>();
+  const hostsReady = Promise.withResolvers<Awaited<ReturnType<typeof dockerHosts.readSelectedDockerHosts>>>();
   const createdAt = "2025-01-01T00:00:00Z";
   const org = { id: "org", name: "Example", created_at: createdAt };
   const membership = { org, role: "admin" } as const;
@@ -49,15 +51,30 @@ test("cloud and Docker snapshots render while dialog reads are pending", async (
   spyOn(selectedOrg, "selectedOrganization").mockResolvedValue(membership);
   spyOn(supabase, "createClient").mockResolvedValue({} as supabase.Supabase);
   spyOn(env, "mcpUrl").mockReturnValue("https://example.test");
-  spyOn(github, "getGitHubConnection").mockResolvedValue(null);
+  const githubRead = spyOn(github, "getGitHubConnection").mockImplementation(async () => {
+    await deferred.promise;
+    return null;
+  });
   spyOn(providerSetup, "readProviderSetup").mockResolvedValue({
     state: "ready",
     status: { org: { ...org, role: "admin" }, ready: true, providers: [{ provider: "modal", configured: true }] },
   });
   spyOn(goldens, "listGoldens").mockResolvedValue([golden]);
-  spyOn(goldens, "listGoldenHistory").mockResolvedValue([golden]);
-  spyOn(dockerHosts, "readSelectedDockerHosts").mockResolvedValue({ state: "disabled" });
-  spyOn(dockerHosts, "readDockerLaunchOption").mockResolvedValue(null);
+  const historyRead = spyOn(goldens, "listGoldenHistory").mockResolvedValue([golden]);
+  spyOn(dockerHosts, "readSelectedDockerHosts").mockReturnValue(hostsReady.promise);
+  const launchOptionRead = spyOn(dockerHosts, "readDockerLaunchOption").mockResolvedValue(
+    dockerLaunchOption({
+      providers: [
+        {
+          id: "docker",
+          enabled: true,
+          harnesses: ["codex"],
+          launchSources: ["golden"],
+          capabilities: { launch: true, goldens: true },
+        },
+      ],
+    }),
+  );
   spyOn(dockerSnapshots, "readSelectedDockerSnapshots").mockResolvedValue({
     state: "ready",
     currentVersion: null,
@@ -86,12 +103,11 @@ test("cloud and Docker snapshots render while dialog reads are pending", async (
     await deferred.promise;
     return { ok: true, maxGoldens: null };
   });
-  for (const read of [
-    spyOn(connections, "listSelectedConnections"),
-    spyOn(accounts, "listSelectedAccounts"),
-    spyOn(templates, "listSelectedTemplates"),
-    spyOn(vault, "listSelectedVault"),
-  ]) {
+  const connectionsRead = spyOn(connections, "listSelectedConnections");
+  const accountsRead = spyOn(accounts, "listSelectedAccounts");
+  const templatesRead = spyOn(templates, "listSelectedTemplates");
+  const vaultRead = spyOn(vault, "listSelectedVault");
+  for (const read of [connectionsRead, accountsRead, templatesRead, vaultRead]) {
     read.mockImplementation(async () => {
       await deferred.promise;
       return { state: "not-configured" };
@@ -99,8 +115,13 @@ test("cloud and Docker snapshots render while dialog reads are pending", async (
   }
   /* oxlint-enable landmines-testing/no-test-doubles */
   try {
+    const page = GoldensPage({ searchParams: Promise.resolve({}) });
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(launchOptionRead).toHaveBeenCalledTimes(1);
+    expect(githubRead).not.toHaveBeenCalled();
+    hostsReady.resolve({ state: "ready", list: { hosts: [], placement: true, skipped: 0 } });
     const settledReadsDrained = new Promise<null>((resolve) => setImmediate(() => resolve(null)));
-    const rendering = GoldensPage({ searchParams: Promise.resolve({}) }).then((element) =>
+    const rendering = page.then((element) =>
       renderToReadableStream(
         <html lang="en">
           <head />
@@ -122,14 +143,18 @@ test("cloud and Docker snapshots render while dialog reads are pending", async (
     }
     expect(html).toContain("Cloud snapshot");
     expect(html).toContain("Docker snapshot");
-    expect(html).toContain("Loading launch options…");
+    expect(html.match(/>Launch<\/button>/g)).toHaveLength(2);
     expect(html).not.toContain("Modal has no snapshot limit.");
     deferred.resolve();
     for (let chunk = await reader.read(); !chunk.done; chunk = await reader.read()) {
       html += decoder.decode(chunk.value, { stream: true });
     }
     expect(html).toContain("Modal has no snapshot limit.");
+    expect(historyRead).not.toHaveBeenCalled();
+    expect(templatesRead).not.toHaveBeenCalled();
+    expect(vaultRead).not.toHaveBeenCalled();
   } finally {
+    hostsReady.resolve({ state: "disabled" });
     deferred.resolve();
     mock.restore();
   }

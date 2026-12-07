@@ -354,7 +354,11 @@ export function RoutineHistory({ id, orgId, version }: { id: string; orgId: stri
                 {run.state === "succeeded" && <span>Agent {run.taskState ?? "state not observed"}</span>}
                 {run.missedIntervals > 0 && <span>{run.missedIntervals} missed intervals</span>}
                 {run.sandboxId && (
-                  <Link className="text-foreground underline underline-offset-4" href={`/sandboxes/${run.sandboxId}`}>
+                  <Link
+                    className="text-foreground underline underline-offset-4"
+                    href={`/sandboxes/${run.sandboxId}`}
+                    prefetch={false}
+                  >
                     Open sandbox
                   </Link>
                 )}

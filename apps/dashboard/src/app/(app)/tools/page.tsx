@@ -119,7 +119,7 @@ export default async function ToolsPage({ searchParams }: Props) {
     const canManage = connection.scope === "personal" || isAdmin;
     const serviceLabel = services.find((service) => service.id === connection.catalogId)?.label;
     const state = toolState(connection, canManage);
-    return { ...connectionRow(connection, state, canManage, serviceLabel), status: state, connection };
+    return { ...connectionRow(org.orgId, connection, state, canManage, serviceLabel), status: state, connection };
   });
   const rows = sortResources<ResourceRow & { bucket: Bucket }>(connectionRows);
 
@@ -189,6 +189,7 @@ export default async function ToolsPage({ searchParams }: Props) {
 
 /** One connection as a row: who uses it, its state, its identity and tool count, and the fix it needs. */
 function connectionRow(
+  orgId: string,
   connection: McpConnection,
   state: ToolState,
   canManage: boolean,
@@ -241,7 +242,7 @@ function connectionRow(
     detail: (
       <div className="space-y-4">
         <ToolPanel connection={connection} canManage={canManage} serviceLabel={serviceLabel} />
-        <TemplateUsage uses={(definition) => definition.connections.includes(connection.id)} />
+        <TemplateUsage orgId={orgId} filter={{ kind: "connection", id: connection.id }} />
       </div>
     ),
     attrs: { "data-connection": connection.name },

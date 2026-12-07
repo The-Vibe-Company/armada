@@ -1,48 +1,83 @@
-import { type ComponentProps, Suspense } from "react";
-import { IngredientLink } from "@/components/ingredient-link";
-import { PanelSection } from "@/components/state-cell";
-import { listSelectedTemplates } from "@/lib/data/templates";
-import type { TemplateDefinition } from "@/lib/templates";
+"use client";
 
-type Props = ComponentProps<"section"> & {
-  uses: (definition: TemplateDefinition) => boolean;
+import { type ComponentProps, useEffect, useState } from "react";
+import { readTemplateUsage, type TemplateUsageFilter } from "@/app/actions/template-usage";
+import { Disclosure } from "@/components/disclosure";
+import { IngredientLink } from "@/components/ingredient-link";
+import { useResourceSelected } from "@/components/resource-browser";
+import { PanelSection } from "@/components/state-cell";
+
+type Props = ComponentProps<"div"> & {
+  orgId: string;
+  filter: TemplateUsageFilter;
   empty?: string;
   note?: string;
 };
 
-/** Caller-visible current revisions, including blocked launches; missing reads never become zero usage. */
+/** Usage is scoped to the viewer's current revisions. Unreadable revisions are reported as partial results. */
 export function TemplateUsage(props: Props) {
-  return (
-    <Suspense
-      fallback={
-        <p role="status" className="text-xs text-muted-foreground">
-          Loading template usage…
-        </p>
-      }
-    >
+  const { filter, orgId } = props;
+  if (filter.kind === "skills") return <SkillsUsage key={orgId} {...props} />;
+  const itemKey = filter.kind === "secret" || filter.kind === "variable" ? `${filter.kind}-${filter.id}` : filter.id;
+  return <DrawerUsage key={`${orgId}:${itemKey}`} {...props} itemKey={itemKey} />;
+}
+
+function DrawerUsage({ itemKey, title = "Templates", ...props }: Props & { itemKey: string }) {
+  const selected = useResourceSelected(itemKey);
+  return selected ? (
+    <PanelSection title={title}>
       <Usage {...props} />
-    </Suspense>
+    </PanelSection>
+  ) : null;
+}
+
+function SkillsUsage({ title = "Templates using skills", ...props }: Props) {
+  const [open, setOpen] = useState(false);
+  return (
+    <Disclosure summary={title} defaultOpen={false} open={open} onOpenChange={setOpen}>
+      {open && <Usage {...props} />}
+    </Disclosure>
   );
 }
 
-async function Usage({
-  uses,
-  title = "Templates",
-  empty = "No visible templates use this resource.",
-  note,
-  ...props
-}: Props) {
-  const list = await listSelectedTemplates();
-  if (list.state !== "ready")
-    return (
-      <PanelSection title={title} {...props}>
-        <p className="text-xs text-muted-foreground">Template usage could not be read.</p>
-      </PanelSection>
+type Result = Awaited<ReturnType<typeof readTemplateUsage>>;
+
+function Usage({ orgId, filter, empty = "No visible templates use this resource.", note, ...props }: Props) {
+  const { kind } = filter;
+  const id = "id" in filter ? filter.id : undefined;
+  const provider = kind === "snapshot" ? filter.provider : undefined;
+  const [result, setResult] = useState<Result | undefined>(undefined);
+  useEffect(() => {
+    let active = true;
+    void readTemplateUsage(orgId, kind, id, provider).then(
+      (next) => {
+        if (active) setResult(next);
+      },
+      () => {
+        if (active) setResult(null);
+      },
     );
-  const partial = list.items.some((item) => item.revision === null);
-  const matches = list.items.filter((item) => item.revision && uses(item.revision.definition));
+    return () => {
+      active = false;
+    };
+  }, [orgId, kind, id, provider]);
+
+  if (result === undefined)
+    return (
+      <p role="status" className="text-xs text-muted-foreground">
+        Loading template usage…
+      </p>
+    );
+  if (result === null)
+    return (
+      <p role="status" className="text-xs text-muted-foreground">
+        Template usage could not be read.
+      </p>
+    );
+
+  const { matches, partial } = result;
   return (
-    <PanelSection title={title} data-template-usage {...props}>
+    <div className="space-y-2" data-template-usage {...props}>
       {note && <p className="text-xs text-muted-foreground">{note}</p>}
       <p className="text-xs text-muted-foreground">
         {matches.length
@@ -61,6 +96,6 @@ async function Usage({
         </ul>
       )}
       {partial && <p className="text-xs text-muted-foreground">Some template revisions could not be read.</p>}
-    </PanelSection>
+    </div>
   );
 }

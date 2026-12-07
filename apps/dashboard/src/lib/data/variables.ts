@@ -1,3 +1,4 @@
+import { cache } from "react";
 import { ControlError, createVaultControl } from "@/lib/control";
 import { mcpUrl } from "@/lib/env";
 import type { VaultItem } from "@/lib/variables";
@@ -21,7 +22,7 @@ export type VaultList =
   | { state: "error"; message: string };
 
 /** The selected org's variables and secrets the viewer may see: their own personal ones and the org's. */
-export async function listSelectedVault(): Promise<VaultList> {
+export const listSelectedVault = cache(async (): Promise<VaultList> => {
   const [viewer, selected] = await Promise.all([requireViewer(), selectedOrganization()]);
   if (!selected) return { state: "no-org" };
   const vault = await viewerVault();
@@ -34,4 +35,4 @@ export async function listSelectedVault(): Promise<VaultList> {
       return { state: "unsupported", message: error.message };
     return { state: "error", message: error.message };
   }
-}
+});

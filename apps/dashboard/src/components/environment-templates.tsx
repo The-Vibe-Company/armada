@@ -1,10 +1,19 @@
 import type { SandboxProviderId } from "@armada/core";
 import { TemplateUsage } from "@/components/template-usage";
 
-export function EnvironmentTemplates({ goldenId, provider }: { goldenId: string; provider: SandboxProviderId }) {
+export function EnvironmentTemplates({
+  orgId,
+  goldenId,
+  provider,
+}: {
+  orgId: string;
+  goldenId: string;
+  provider: SandboxProviderId;
+}) {
   return (
     <TemplateUsage
-      uses={(definition) => definition.goldenId === goldenId && definition.provider === provider}
+      orgId={orgId}
+      filter={{ kind: "snapshot", id: goldenId, provider }}
       empty="No visible templates use this snapshot."
       data-environment-templates
     />
