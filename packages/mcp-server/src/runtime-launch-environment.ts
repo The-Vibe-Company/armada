@@ -1,7 +1,11 @@
+import { type DurableActorConfiguration, parseDurableActorConfiguration } from "@armada/agent-runtime";
 import { type ApplicationSecretBinding, type Harness, validateReadableVariables } from "@armada/core";
+import { capabilities } from "@armada/core/machine-capabilities";
 import { resolveLaunchSecrets, type Sql, VaultError } from "@armada/core/server";
 import { usesHostLaunch } from "./provider-runtime-admission.ts";
+import { runtimeArtifactSet } from "./runtime-artifacts.ts";
 import { createRuntimeCommands } from "./runtime-commands.ts";
+import type { RuntimeConfigurationTarget } from "./runtime-configuration.ts";
 import { createRuntimeEnrolments, scopedRuntimeSql } from "./runtime-enrolment.ts";
 
 type RuntimeClock = Parameters<typeof createRuntimeCommands>[2];
@@ -86,5 +90,45 @@ export function createRuntimeEnvironmentDelivery(sql: Sql, key: string, clock?: 
     if (reply.status !== 200 || !accepts(reply.body))
       throw new VaultError("unavailable", "Runtime variable delivery is unavailable.");
     return reply.epoch;
+  };
+}
+
+/** The ticket channel encrypts this configuration and clears it on the one-use exchange. */
+export async function prepareDurableActorRuntime(
+  sql: Sql,
+  key: string,
+  sandbox: RuntimeConfigurationTarget,
+  manifest: unknown,
+  actor: DurableActorConfiguration,
+  bindings: readonly ApplicationSecretBinding[],
+) {
+  const set = runtimeArtifactSet(manifest);
+  const expiresAt = new Date(sandbox.expiresAt ?? "").getTime();
+  const repo = sandbox.repositoryDir;
+  if (
+    sandbox.provider !== "modal" ||
+    !capabilities(sandbox.provider).durableVolume ||
+    sandbox.credentialId != null ||
+    sandbox.credentialVersion != null ||
+    !set ||
+    !Number.isFinite(expiresAt) ||
+    expiresAt <= Date.now() ||
+    (repo !== null && (!repo || repo === "." || repo === ".." || /[/\\\0]/.test(repo)))
+  )
+    throw new VaultError("unavailable", "Durable actor runtime configuration is unavailable.");
+  const variables = validateReadableVariables(actor.env ?? {});
+  const secrets = await resolveLaunchSecrets(sql, { userId: sandbox.ownerId, orgId: sandbox.orgId }, bindings, key);
+  return {
+    artifact: set.runtime,
+    cacheDir: "/home/user/.armada-runtime-bootstrap",
+    configuration: {
+      root: `/home/user/.armada-runtime/${sandbox.id}`,
+      cwd: repo === null ? "/home/user" : `/home/user/${repo}`,
+      grant: { expiresAt },
+      artifactManifest: manifest,
+      durableActor: parseDurableActorConfiguration({ ...actor, env: { ...variables, ...secrets } }),
+      // Runtime journal redaction also covers bindings whose names do not indicate a secret.
+      nativeAuthSecrets: Object.values(secrets),
+    },
   };
 }

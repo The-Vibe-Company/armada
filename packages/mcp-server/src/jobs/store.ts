@@ -16,7 +16,7 @@ import {
 import type { ModalLaunchHandoff } from "../modal-launch-handoff.ts";
 import { unresolvedResume } from "../modal-launch-handoff.ts";
 import { deferTransactionWake, runtimeWakes } from "../wake-bus.ts";
-import type { Job, JobStore } from "./runner.ts";
+import { DURABLE_WAKE, type Job, type JobStore } from "./runner.ts";
 
 export const JOBS_WAKE = "jobs";
 
@@ -832,6 +832,30 @@ export function createJobsStore(sql: Sql, encryptionKey?: string) {
       }
       return modalMachineJournal(job, job.id, undefined, () => undefined, "{modal_machine}", createIfAuthorized);
     },
+    modalDurableVolumeJournal(job: Job, allocationJobId = job.id) {
+      const wake = job.kind === DURABLE_WAKE && allocationJobId === job.id;
+      if ((!wake && (job.kind !== "stop" || allocationJobId === job.id)) || !job.sandbox_id || !job.generation)
+        throw new Error("Modal durable volume journal requires a wake or stop claim.");
+      return modalMachineJournal(
+        job,
+        allocationJobId,
+        async (tx) => {
+          const { rows } = await tx.query(
+            `select 1 from public.sandboxes s join public.jobs claim on claim.sandbox_id=s.id
+             join public.jobs allocation on allocation.sandbox_id=s.id and allocation.org_id=claim.org_id
+             where s.provider='modal' and s.org_id=claim.org_id and claim.id=$1 and allocation.id=$2
+               and ($3 or (
+                 allocation.kind in ('launch', $4) and allocation.state='done'
+                 and allocation.generation in (claim.generation, claim.generation-1)
+                 and allocation.outcome #>> '{modal_machine,entry,durableVolume}'='ready'
+               )) for update of allocation`,
+            [job.id, allocationJobId, wake, DURABLE_WAKE],
+          );
+          return rows.length > 0;
+        },
+        () => undefined,
+      );
+    },
     modalFailedLaunchJournal(
       job: Job,
       launchJobId: string,
@@ -965,7 +989,9 @@ export function createJobsStore(sql: Sql, encryptionKey?: string) {
         }
         const { rows } = await db.query<{ completed: boolean }>(
           `select public.complete_job($1,$2,$3,$4,$5,
-             case when $5 = 'failed' and evidence ? 'docker_actor_epoch'
+             case when $5 = 'failed' and kind = '${DURABLE_WAKE}'
+                  then coalesce(evidence, '{}'::jsonb) || jsonb_build_object('reason', $8::text)
+                  when $5 = 'failed' and evidence ? 'docker_actor_epoch'
                   then evidence || jsonb_build_object('reason', $8::text)
                   when $5 = 'failed' and kind = 'stop' then
                     (case when boat_stop then coalesce(evidence, '{}'::jsonb) else '{}'::jsonb end)
@@ -983,6 +1009,10 @@ export function createJobsStore(sql: Sql, encryptionKey?: string) {
                            case when $5 = 'queued' and outcome ? 'boat_authority_sha256'
                                 then jsonb_build_object('boat_authority_sha256', outcome->'boat_authority_sha256', 'boat_authority', outcome->'boat_authority')
                                 else '{}'::jsonb end
+                         when kind = '${DURABLE_WAKE}' and $6::jsonb is not null
+                           then jsonb_build_object('result', $6::jsonb) ||
+                             case when outcome->'modal_machine' is null then '{}'::jsonb
+                                  else jsonb_build_object('modal_machine', outcome->'modal_machine') end
                          when kind = 'launch' and $5 <> 'queued' and jsonb_typeof(outcome) = 'object'
                            then outcome - 'bootstrap_ticket_enc' - 'modal_handoff' - 'boat_authority_sha256' - 'docker_startup_enc'
                          when kind = 'resume' and outcome ? 'restoreDelivered' then
@@ -1024,6 +1054,7 @@ export function createJobsStore(sql: Sql, encryptionKey?: string) {
     enqueue: (...args: Parameters<typeof enqueueWithDisposition>) => Promise<string>;
     enqueueWithDisposition: typeof enqueueWithDisposition;
     modalLaunchJournal: (job: Job, createIfAuthorized?: AuthorizeJournalCreate) => ModalMachineJournal;
+    modalDurableVolumeJournal: (job: Job, allocationJobId?: string) => ModalMachineJournal;
     modalFailedLaunchJournal: (
       job: Job,
       launchJobId: string,

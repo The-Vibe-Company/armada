@@ -418,7 +418,7 @@ export function createModalIntegration(options: {
     launchCleanupJob: wrapMachineJob(createModalLaunchCleanupJob(options.sql, openMachine)),
     launchJob: (
       prepare: Parameters<typeof createModalLaunchJob>[3],
-      cache?: Pick<ReturnType<typeof createModalArtifactCache>, "beginWarming">,
+      cache?: Pick<ReturnType<typeof createModalArtifactCache>, "beginWarming"> & { manifest?: unknown },
       logError?: (line: string) => void,
     ) =>
       wrapMachineJob(
@@ -432,6 +432,7 @@ export function createModalIntegration(options: {
               cache ? (binding) => cache.beginWarming(binding, logError ?? console.error) : undefined,
             ),
           prepare,
+          cache?.manifest ? { manifest: cache.manifest, serverUrl: options.publicUrl } : undefined,
         ),
       ),
     inventoryReaper,

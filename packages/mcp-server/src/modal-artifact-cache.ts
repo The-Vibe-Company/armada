@@ -99,6 +99,7 @@ export function createModalArtifactCache(
   }
 
   return {
+    manifest,
     warm,
     beginWarming(binding: ModalArtifactBinding, logError: (line: string) => void) {
       if (inFlight.has(bindingKey(binding))) return;
