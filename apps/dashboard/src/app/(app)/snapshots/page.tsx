@@ -1058,6 +1058,7 @@ function SnapshotLaunchDialog(props: SnapshotLaunchProps) {
 }
 
 async function SnapshotLaunchDefaults(props: SnapshotLaunchProps) {
+  // LaunchStart preserves selections through discovery, so its first mount needs the saved account and model defaults.
   const [accounts, connections, boatOptions] = await Promise.all([
     readSnapshotAccounts(),
     "hostId" in props ? null : readSnapshotConnections(),
