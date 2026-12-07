@@ -25,10 +25,8 @@ test("concurrent claims share one JWKS request, refresh on key rotation, and exp
   expect(await concurrent).toEqual([{ jwks: { keys: [oldKey] } }, { jwks: { keys: [oldKey] } }]);
   expect(await claimsOptions(old, env, options)).toEqual({ jwks: { keys: [oldKey] } });
   expect(requests).toHaveLength(1);
-
   expect(await claimsOptions(newToken, env, options)).toEqual({ jwks: { keys: [newKey] } });
   expect(requests).toHaveLength(2);
-
   await claimsOptions(newToken, env, { fetcher, now: 600_000 });
   expect(requests).toHaveLength(2);
   await claimsOptions(newToken, env, { fetcher, now: 600_001 });
@@ -37,14 +35,14 @@ test("concurrent claims share one JWKS request, refresh on key rotation, and exp
 
 test("symmetric and malformed tokens use native auth, as do missing public keys", async () => {
   const env = { url: "https://fallback.example.test", anonKey: "public" };
-  const requests: string[] = [];
-  const fetcher = async (url: string) => {
-    requests.push(url);
+  let requests = 0;
+  const fetcher = async () => {
+    requests++;
     return Response.json({ keys: [] });
   };
   expect(await claimsOptions(token("HS256", "legacy"), env, { fetcher })).toEqual({});
   expect(await claimsOptions("malformed", env, { fetcher })).toEqual({});
-  expect(requests).toHaveLength(0);
+  expect(requests).toBe(0);
   expect(await claimsOptions(token("ES256", "unknown"), env, { fetcher })).toEqual({});
-  expect(requests).toHaveLength(1);
+  expect(requests).toBe(1);
 });

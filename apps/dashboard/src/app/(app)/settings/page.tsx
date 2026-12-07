@@ -66,7 +66,7 @@ export default async function SettingsPage({ searchParams }: { searchParams: Pro
           <Link href="/settings/api-keys">Armada API keys</Link>
         </Button>
       </PageHeader>
-      <Suspense fallback={<SettingsGitHubCards {...github} />}>
+      <Suspense fallback={<SettingsGitHubCards {...github} reconciling />}>
         {control ? <ReconciledGitHubCards {...github} control={control} /> : <SettingsGitHubCards {...github} />}
       </Suspense>
       <PersonalProviderKeys owner={viewer.id} rows={personalKeys} />
@@ -104,7 +104,8 @@ function SettingsGitHubCards({
   configured,
   envInstallUrl,
   liveStatus,
-}: GitHubCardsProps & { liveStatus?: LiveGitHubStatus | null }) {
+  reconciling = false,
+}: GitHubCardsProps & { liveStatus?: LiveGitHubStatus | null; reconciling?: boolean }) {
   const result = resultName ? GITHUB_RESULT_MESSAGES[resultName] : null;
   const view = resolveSettingsGitHubView({
     dbConnection: connection,
@@ -114,14 +115,15 @@ function SettingsGitHubCards({
   });
   const connected = view.state === "connected" && connection !== null;
   const revoked = view.state === "revoked";
-  const { installations, installUrl } = view;
+  const { installations } = view;
+  const installUrl = reconciling ? null : view.installUrl;
   return (
     <>
       {result && (
         <Alert variant={result.ok ? "default" : "destructive"} data-github-result={resultName}>
           <AlertDescription className="flex flex-wrap items-center justify-between gap-3">
             <span>{result.text}</span>
-            {resultName === "requested" && connected && <GitHubSyncButton label="Refresh status" />}
+            {!reconciling && resultName === "requested" && connected && <GitHubSyncButton label="Refresh status" />}
           </AlertDescription>
         </Alert>
       )}
@@ -153,13 +155,13 @@ function SettingsGitHubCards({
                   </span>
                   <ConnectionBadge state="connected" />
                 </p>
-                <details className="text-xs break-all text-muted-foreground">
+                <details className={reconciling ? "hidden" : "text-xs break-all text-muted-foreground"}>
                   <summary className="cursor-pointer">Technical details</summary>
                   {connection.github_id}+{connection.login}@users.noreply.github.com, since{" "}
                   {new Date(connection.created_at).toISOString().slice(0, 10)}
                 </details>
               </div>
-              <div className="flex items-center gap-2">
+              <div className={reconciling ? "hidden" : "flex items-center gap-2"}>
                 {configured && <GitHubReconnectButton />}
                 <ConfirmedAction
                   action={disconnectGitHub}
@@ -188,7 +190,7 @@ function SettingsGitHubCards({
                     : "Sandboxes have no GitHub identity until you connect it."}
                 </p>
               </div>
-              {configured && (
+              {!reconciling && configured && (
                 <Button asChild size="sm">
                   <a id="github-connect" href="/github/connect">
                     {revoked ? "Reconnect GitHub" : "Connect GitHub"}
@@ -217,11 +219,11 @@ function SettingsGitHubCards({
                 </a>
               </Button>
             )}
-            {connected && <GitHubSyncButton />}
+            {!reconciling && connected && <GitHubSyncButton />}
           </div>
         </CardHeader>
         <CardContent className="space-y-4">
-          {connected && installations.length === 0 && (
+          {!reconciling && connected && installations.length === 0 && (
             <Alert variant="destructive" data-github-installations="missing">
               <AlertDescription>
                 The Armada GitHub App is not installed on any GitHub account or organization you can access: sandboxes
@@ -266,7 +268,7 @@ function SettingsGitHubCards({
                           : "Selected repositories only"}
                       </p>
                     </div>
-                    {manage && (
+                    {!reconciling && manage && (
                       <Button variant="outline" size="sm" asChild>
                         <a
                           href={manage}
@@ -286,7 +288,9 @@ function SettingsGitHubCards({
           )}
 
           <div className="space-y-1 text-xs text-muted-foreground">
-            <p>{githubInstallationsSummary(installations)}</p>
+            <p role={reconciling ? "status" : undefined}>
+              {reconciling ? "Checking GitHub status…" : githubInstallationsSummary(installations)}
+            </p>
             {connected && view.liveSync === "fallback" && (
               <p data-github-installations-sync="fallback">
                 Showing saved installations; live sync with GitHub is temporarily unavailable.

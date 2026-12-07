@@ -314,24 +314,19 @@ export async function removeAccount(_previous: ActionResult | null, data: FormDa
   return done("Account removed.");
 }
 
-/** A tiny runtime check: no secret input and no automatic machine launch/resume. */
 export async function loadConnectionTestChoices(orgId: string, accountId: string, version: number) {
   const unavailable = { state: "unavailable" } satisfies ConnectionTestChoices;
   if (!isUuid(accountId) || !Number.isInteger(version) || version < 1) return unavailable;
   const selected = await selectedOrganization();
   if (!selected || selected.org.id !== orgId) return unavailable;
   const list = await listSelectedAccounts();
-  const account = list.state === "ready" ? list.accounts.find((item) => item.id === accountId) : undefined;
-  if (
-    !account ||
-    account.version !== version ||
-    account.borrowed ||
-    (account.scope === "org" && selected.role !== "admin")
-  )
-    return unavailable;
+  if (list.state !== "ready") return unavailable;
+  const account = list.accounts.find((item) => item.id === accountId && item.version === version);
+  if (!account || account.borrowed || (account.scope === "org" && selected.role !== "admin")) return unavailable;
   return readConnectionTestChoices([account]);
 }
 
+/** A tiny runtime check: no secret input and no automatic machine launch/resume. */
 export async function testAccountConnection(_previous: ActionResult | null, data: FormData): Promise<ActionResult> {
   const context = await scoped(data);
   if (!isScoped(context)) return context;

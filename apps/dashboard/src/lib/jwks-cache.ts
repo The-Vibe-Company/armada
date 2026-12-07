@@ -15,10 +15,8 @@ const { cached, pending } = processScope[cacheKey];
 
 function signingKeyId(token: string) {
   try {
-    const { alg, kid } = JSON.parse(Buffer.from(token.split(".", 1)[0] ?? "", "base64url").toString()) as {
-      alg?: unknown;
-      kid?: unknown;
-    };
+    const header = Buffer.from(token.split(".", 1)[0] ?? "", "base64url").toString();
+    const { alg, kid } = JSON.parse(header) as { alg?: unknown; kid?: unknown };
     if ((alg === "RS256" || alg === "ES256") && typeof kid === "string" && kid) return kid;
   } catch {
     return undefined;
@@ -53,9 +51,7 @@ export async function claimsOptions(
   if (!kid || !globalThis.crypto?.subtle) return fallback;
   const endpoint = `${url.replace(/\/$/, "")}/auth/v1/.well-known/jwks.json`;
   const entry = cached.get(endpoint);
-  if (entry && entry.expiresAt > now && entry.jwks.keys.some((key) => key.kid === kid)) {
-    return { jwks: entry.jwks };
-  }
+  if (entry && entry.expiresAt > now && entry.jwks.keys.some((key) => key.kid === kid)) return { jwks: entry.jwks };
   let refill = pending.get(endpoint);
   if (!refill) {
     refill = fetchKeys(endpoint, anonKey, fetcher, now).finally(() => pending.delete(endpoint));

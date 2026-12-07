@@ -113,12 +113,12 @@ test("settings returns saved GitHub state and scoped personal keys before live r
   const [header, github, personalKeys] = page.props.children;
   expect(header.props.title).toBe("Your connections");
   expect(github.type).toBe(Suspense);
+  expect(github.props.fallback.props.reconciling).toBe(true);
   expect(github.props.fallback.props.connection.login).toBe("octocat");
   expect(personalKeys.props.owner).toBe(viewer.id);
   const reconcile = github.props.children;
-  const updated = reconcile.type(reconcile.props);
   live.resolve(Response.json({ connection: { status: "needs_reconnect" } }));
-  expect((await updated).props.liveStatus.status).toBe("needs_reconnect");
+  expect((await reconcile.type(reconcile.props)).props.liveStatus.status).toBe("needs_reconnect");
   expect(credentialQueries).toHaveLength(1);
   expect(credentialQueries[0]?.get("scope")).toBe("eq.user");
   expect(credentialQueries[0]?.get("owner_id")).toBe(`eq.${viewer.id}`);
