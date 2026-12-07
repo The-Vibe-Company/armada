@@ -90,7 +90,7 @@ export default async function VariablesContent({ searchParams }: Props) {
   const viewer = { userId: list.userId, admin: isAdmin };
   const now = Date.now();
   const rows = sortResources<ResourceRow & { bucket: Bucket; tie: string }>(
-    list.items.map((item) => row(item, orgName, canManage(item, viewer), now)),
+    list.items.map((item) => row(item, selected.org.id, orgName, canManage(item, viewer), now)),
   );
   const requested = typeof query[ITEM_PARAM] === "string" ? query[ITEM_PARAM] : null;
 
@@ -132,6 +132,7 @@ function vaultValueLabel(item: Pick<VaultItem, "kind" | "status">) {
 /** One variable or secret as a row: its kind and scope, whether it is active, and who can use it. */
 function row(
   item: VaultItem,
+  orgId: string,
   orgName: string,
   manage: boolean,
   now: number,
@@ -174,13 +175,7 @@ function row(
     detail: (
       <div className="space-y-4">
         <VaultPanel item={item} orgName={orgName} canManage={manage} now={now} />
-        <TemplateUsage
-          uses={(definition) =>
-            item.kind === "variable"
-              ? definition.variables.some((binding) => binding.variableId === item.id)
-              : (definition.secrets ?? []).some((binding) => binding.secretId === item.id)
-          }
-        />
+        <TemplateUsage orgId={orgId} filter={{ kind: item.kind, id: item.id }} />
       </div>
     ),
     attrs: { "data-vault-item": item.name, "data-vault-kind": item.kind },

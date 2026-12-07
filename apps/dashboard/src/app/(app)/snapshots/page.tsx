@@ -9,7 +9,7 @@ import { CircleCheckIcon, FolderGit2Icon, GitBranchIcon, LayersIcon, TriangleAle
 import type { Metadata } from "next";
 import Link from "next/link";
 import { redirect } from "next/navigation";
-import { type ComponentProps, cache, Fragment, Suspense } from "react";
+import { cache, Fragment, Suspense } from "react";
 import { setGoldenVisibility } from "@/app/actions/goldens";
 import { ActionForm, SubmitButton } from "@/components/action-form";
 import { CopyButton } from "@/components/copy-button";
@@ -23,19 +23,17 @@ import {
 import { EnvironmentTemplates } from "@/components/environment-templates";
 import { GoldenCreateDialog } from "@/components/golden-create-dialog";
 import { GoldenForm } from "@/components/golden-form";
-import { DockerLimitList } from "@/components/launch-composer";
-import { type LaunchConnections, type LaunchProps, LaunchStart } from "@/components/launch-dialog";
-import { LaunchDialogContent } from "@/components/launch-surface";
+import type { LaunchConnections } from "@/components/launch-dialog";
 import { Empty } from "@/components/page-header";
 import { ProviderMark } from "@/components/provider-mark";
 import { RemoveGolden } from "@/components/remove-golden";
 import { ResourceBrowser, type ResourceRow, SelectItem } from "@/components/resource-browser";
 import { SizeDefaults } from "@/components/size-defaults";
+import { SnapshotLaunchDialog } from "@/components/snapshot-launch-dialog";
 import { PanelSection, StateCell } from "@/components/state-cell";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
-import { Dialog, DialogTrigger } from "@/components/ui/dialog";
 import { isUuid } from "@/lib/action";
 import {
   CAPABILITIES_TIMEOUT_MS,
@@ -48,13 +46,12 @@ import { readDockerLaunchOption, readSelectedDockerHosts } from "@/lib/data/dock
 import { readSelectedDockerSnapshots } from "@/lib/data/docker-snapshots";
 import { getGitHubConnection } from "@/lib/data/github";
 import { findRemovedGolden, type GoldenRow, listBoundGoldenLabels, listGoldens } from "@/lib/data/goldens";
-import { readLaunchOptions } from "@/lib/data/launch-options";
 import { launchAccounts, listSelectedAccounts } from "@/lib/data/model-accounts";
 import { readProviderSetup } from "@/lib/data/provider-setup";
 import { selectedOrganization } from "@/lib/data/selected-org";
 import { displayUser, listMemberships, type Membership, memberDirectory, requireViewer } from "@/lib/data/viewer";
 import type { DockerHostState } from "@/lib/docker-hosts";
-import { dockerHarnesses, dockerLaunchBlocker, dockerUnavailable } from "@/lib/docker-launch";
+import { dockerLaunchBlocker } from "@/lib/docker-launch";
 import { hasDockerHost, snapshotLaunchEnabled, snapshotRebuildAvailable, snapshotState } from "@/lib/docker-snapshots";
 import { mcpUrl } from "@/lib/env";
 import { capacityParts, environmentState } from "@/lib/environments";
@@ -70,7 +67,6 @@ import {
   providerCapacity,
 } from "@/lib/golden-form";
 import { DOCKER_HOST_LABEL, dockerHostGroup } from "@/lib/labels";
-import { boatOpenCodeAvailable } from "@/lib/launch-options";
 import { goldenSizing, sizePolicyBlocker } from "@/lib/machine-size";
 import { CLOUD_PROVIDERS_PATH, connectedProviders } from "@/lib/provider-setup";
 import { relativeAge } from "@/lib/relative-time";
@@ -130,7 +126,6 @@ export default async function GoldensPage({ searchParams }: Props) {
   const snapshots = snapshotRead.state === "ready" ? snapshotRead.snapshots : [];
   const hasDocker = hasDockerHost(hosts) || snapshots.length > 0;
   const dockerOption = hasDocker ? await dockerOptionRead : null;
-  const dockerLimits = dockerOption && hosts.length > 0 ? dockerUnavailable(dockerOption) : [];
   const dockerPlacement = hostRead.state === "ready" && hostRead.list.placement;
   const canBuildDocker = dockerPlacement && Boolean(dockerOption?.enabled && dockerOption.capabilities.goldens);
   const setupPending = selected !== null && setup?.state === "pending";
@@ -153,7 +148,6 @@ export default async function GoldensPage({ searchParams }: Props) {
     serverReady,
     connected,
     rebuildsTracked,
-    dockerLimits,
     hostStates: new Map((hostRead.state === "ready" ? hostRead.list.hosts : []).map((host) => [host.id, host.state])),
   };
 
@@ -365,19 +359,8 @@ export default async function GoldensPage({ searchParams }: Props) {
     const blocker = host
       ? dockerLaunchBlocker(dockerOption, dockerPlacement, host)
       : "This Docker host is no longer connected. Register it again from Docker hosts.";
-    const agents = dockerHarnesses(dockerOption);
     const action =
-      selected && host && !blocker ? (
-        <SnapshotLaunchDialog
-          orgId={selected.org.id}
-          initialTargetId={host.id}
-          hostId={host.id}
-          hostName={name}
-          unavailable={dockerLimits}
-          harnesses={agents.offered}
-          initialHarness={agents.initial ?? "codex"}
-        />
-      ) : null;
+      selected && host && !blocker ? <SnapshotLaunchDialog orgId={selected.org.id} targetId={host.id} /> : null;
     rows.push(
       {
         catalog: { group: "docker", attention: !!blocker, footer: name },
@@ -557,7 +540,6 @@ type RowContext = {
   rebuildsTracked: Set<string>;
   /** Listed host states, so a draining host reads as draining rather than merely unavailable. */
   hostStates: Map<string, DockerHostState>;
-  dockerLimits: ReturnType<typeof dockerUnavailable>;
 };
 
 type EnvironmentRow = ResourceRow & {
@@ -628,18 +610,10 @@ function environmentRow(golden: GoldenRow, context: RowContext, now: number): En
     return [];
   });
 
+  // Both triggers point at the same source; launch choices are loaded by the open dialog.
   const action =
     state.action === "launch" ? (
-      <SnapshotLaunchDialog
-        golden={golden.name}
-        provider={golden.provider}
-        orgId={golden.org_id}
-        catalog={MODEL_CATALOG}
-        repositories={directories}
-        initialTargetId={golden.id}
-        unavailable={context.dockerLimits}
-        {...(sizing.kind === "ready" ? { sizing: { policy: sizing.policy } } : {})}
-      />
+      <SnapshotLaunchDialog orgId={golden.org_id} targetId={golden.id} />
     ) : state.action === "snapshot" ? (
       <SelectItem item={golden.id} variant="outline" size="sm" aria-label={`Build ${twinLabel}`}>
         Build
@@ -668,7 +642,7 @@ function environmentRow(golden: GoldenRow, context: RowContext, now: number): En
           </AlertDescription>
         </Alert>
       ))}
-      <EnvironmentTemplates goldenId={golden.id} provider={golden.provider} />
+      <EnvironmentTemplates orgId={golden.org_id} goldenId={golden.id} provider={golden.provider} />
       <PanelSection title="Repositories">
         {repos.length === 0 ? (
           <p className="text-sm text-muted-foreground">No repository recorded in this snapshot.</p>
@@ -882,19 +856,7 @@ function dockerSnapshotRow(
     canBuild,
   );
   const action =
-    state.bucket === "ready" ? (
-      <SnapshotLaunchDialog
-        golden={snapshot.name}
-        initialTargetId={snapshot.id}
-        unavailable={context.dockerLimits}
-        snapshotId={snapshot.id}
-        hostName={snapshot.hostName ?? DOCKER_HOST_LABEL}
-        provider="docker"
-        orgId={snapshot.orgId}
-        catalog={MODEL_CATALOG}
-        repositories={[]}
-      />
-    ) : null;
+    state.bucket === "ready" ? <SnapshotLaunchDialog orgId={snapshot.orgId} targetId={snapshot.id} /> : null;
   const organization = context.orgs.get(snapshot.orgId)?.org.name ?? "Organization";
   const age = relativeAge(snapshot.createdAt, Date.now());
   const scope = snapshot.visibility === "private" ? "only you" : organization;
@@ -1035,55 +997,5 @@ function IdentifierDetails({ children }: { children: import("react").ReactNode }
       </div>
       <CollapsibleContent className="pt-3">{children}</CollapsibleContent>
     </Collapsible>
-  );
-}
-
-type SnapshotLaunchProps = { initialTargetId: string } & (
-  | Omit<LaunchProps, "accounts" | "connections">
-  | Omit<Extract<ComponentProps<typeof LaunchStart>, { hostId: string }>, "accounts">
-);
-
-function SnapshotLaunchDialog(props: SnapshotLaunchProps) {
-  return (
-    <Suspense
-      fallback={
-        <Button variant="outline" size="sm" disabled>
-          Loading launch options…
-        </Button>
-      }
-    >
-      <SnapshotLaunchDefaults {...props} />
-    </Suspense>
-  );
-}
-
-async function SnapshotLaunchDefaults(props: SnapshotLaunchProps) {
-  // LaunchStart preserves selections through discovery, so its first mount needs the saved account and model defaults.
-  const [accounts, connections, boatOptions] = await Promise.all([
-    readSnapshotAccounts(),
-    "hostId" in props ? null : readSnapshotConnections(),
-    "provider" in props && props.provider === "boat" ? readLaunchOptions() : null,
-  ]);
-  return (
-    <Dialog>
-      <DialogTrigger asChild>
-        <Button variant="outline" size="sm">
-          Launch
-        </Button>
-      </DialogTrigger>
-      <LaunchDialogContent>
-        {"hostId" in props ? (
-          <LaunchStart {...props} accounts={accounts} />
-        ) : (
-          <LaunchStart
-            {...props}
-            accounts={accounts}
-            connections={connections ?? { unavailable: "The Armada server is not configured." }}
-            boatOpenCodeAvailable={boatOpenCodeAvailable(boatOptions)}
-            dockerLimits={<DockerLimitList unavailable={props.unavailable ?? []} />}
-          />
-        )}
-      </LaunchDialogContent>
-    </Dialog>
   );
 }

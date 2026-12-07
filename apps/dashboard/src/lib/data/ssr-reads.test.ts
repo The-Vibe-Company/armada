@@ -4,6 +4,7 @@ import { Suspense } from "react";
 import SandboxPage from "@/app/(app)/sandboxes/[id]/page";
 import { disconnectGitHub } from "@/app/actions/github";
 import { execSandbox, interruptSandbox, sendToSandbox, steerSandbox, stopSandbox } from "@/app/actions/sandboxes";
+import { readTemplateUsage } from "@/app/actions/template-usage";
 import { GET as getSandboxEvents } from "@/app/api/sandboxes/[id]/events/route";
 import { SEND_KEY_FIELD } from "@/lib/composer";
 import { type ModelAccount, parseAccount } from "@/lib/model-accounts";
@@ -117,6 +118,21 @@ test("snapshot capacity enrichment only reads selected-org bindings missing from
   expect(queries).toHaveLength(1);
   expect(queries[0]?.get("org_id")).toBe(`eq.${selected.org.id}`);
   expect(queries[0]?.get("id")).toBe(`in.(${secondId})`);
+});
+
+test("template usage rejects stale organization and invalid filters before making template requests", async () => {
+  const requests = recordFetch((url, init) => {
+    expect(url.pathname).toBe("/api/v1/templates/list");
+    expect(JSON.parse(String(init?.body))).toEqual({ org: selected.org.id });
+    expect(new Headers(init?.headers).get("authorization")).toBe(`Bearer ${viewer.token}`);
+    return Response.json({ items: [] });
+  });
+
+  expect(await readTemplateUsage("previous-org", "skills")).toBeNull();
+  expect(await readTemplateUsage(selected.org.id, "connection", "invalid")).toBeNull();
+  expect(requests).not.toHaveBeenCalled();
+  expect(await readTemplateUsage(selected.org.id, "skills")).toEqual({ partial: false, matches: [] });
+  expect(requests).toHaveBeenCalledTimes(1);
 });
 
 test("connection checks batch eligible accounts and keep each account's recent current-version sandboxes", async () => {
