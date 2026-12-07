@@ -1064,6 +1064,225 @@ export type Database = {
           },
         ];
       };
+      durable_agent_alarms: {
+        Row: {
+          id: string;
+          actor_id: string;
+          org_id: string;
+          alarm_key: string;
+          wake_at: string;
+          payload_enc: string | null;
+          status: string;
+          created_at: string;
+          fired_at: string | null;
+        };
+        Insert: {
+          id?: string;
+          actor_id: string;
+          org_id: string;
+          alarm_key: string;
+          wake_at: string;
+          payload_enc?: string | null;
+          status?: string;
+          created_at?: string;
+          fired_at?: string | null;
+        };
+        Update: {
+          id?: string;
+          actor_id?: string;
+          org_id?: string;
+          alarm_key?: string;
+          wake_at?: string;
+          payload_enc?: string | null;
+          status?: string;
+          created_at?: string;
+          fired_at?: string | null;
+        };
+        Relationships: [
+          {
+            foreignKeyName: "durable_agent_alarms_actor_id_org_id_fkey";
+            columns: ["actor_id", "org_id"];
+            isOneToOne: false;
+            referencedRelation: "durable_agents";
+            referencedColumns: ["id", "org_id"];
+          },
+          {
+            foreignKeyName: "durable_agent_alarms_org_id_fkey";
+            columns: ["org_id"];
+            isOneToOne: false;
+            referencedRelation: "orgs";
+            referencedColumns: ["id"];
+          },
+        ];
+      };
+      durable_agent_events: {
+        Row: {
+          id: string;
+          actor_id: string;
+          org_id: string;
+          idempotency_key: string;
+          event_type: string;
+          payload_enc: string;
+          status: string;
+          attempts: number;
+          last_error: string | null;
+          created_at: string;
+          dispatched_at: string | null;
+          acked_at: string | null;
+        };
+        Insert: {
+          id?: string;
+          actor_id: string;
+          org_id: string;
+          idempotency_key: string;
+          event_type: string;
+          payload_enc: string;
+          status?: string;
+          attempts?: number;
+          last_error?: string | null;
+          created_at?: string;
+          dispatched_at?: string | null;
+          acked_at?: string | null;
+        };
+        Update: {
+          id?: string;
+          actor_id?: string;
+          org_id?: string;
+          idempotency_key?: string;
+          event_type?: string;
+          payload_enc?: string;
+          status?: string;
+          attempts?: number;
+          last_error?: string | null;
+          created_at?: string;
+          dispatched_at?: string | null;
+          acked_at?: string | null;
+        };
+        Relationships: [
+          {
+            foreignKeyName: "durable_agent_events_actor_id_org_id_fkey";
+            columns: ["actor_id", "org_id"];
+            isOneToOne: false;
+            referencedRelation: "durable_agents";
+            referencedColumns: ["id", "org_id"];
+          },
+          {
+            foreignKeyName: "durable_agent_events_org_id_fkey";
+            columns: ["org_id"];
+            isOneToOne: false;
+            referencedRelation: "orgs";
+            referencedColumns: ["id"];
+          },
+        ];
+      };
+      durable_agents: {
+        Row: {
+          id: string;
+          org_id: string;
+          owner_id: string;
+          external_ref: string;
+          golden_id: string | null;
+          template_id: string | null;
+          template_revision: number | null;
+          provider: string;
+          entrypoint: Json;
+          state_dir: string;
+          volume_name: string;
+          allowed_child_templates: string[];
+          status: string;
+          active_sandbox_id: string | null;
+          generation: number;
+          idle_timeout_seconds: number;
+          actor_token_hash: string;
+          last_event_at: string | null;
+          last_error: string | null;
+          created_at: string;
+          updated_at: string;
+        };
+        Insert: {
+          id?: string;
+          org_id: string;
+          owner_id: string;
+          external_ref: string;
+          golden_id?: string | null;
+          template_id?: string | null;
+          template_revision?: number | null;
+          provider: string;
+          entrypoint: Json;
+          state_dir?: string;
+          volume_name: string;
+          allowed_child_templates?: string[];
+          status?: string;
+          active_sandbox_id?: string | null;
+          generation?: number;
+          idle_timeout_seconds?: number;
+          actor_token_hash: string;
+          last_event_at?: string | null;
+          last_error?: string | null;
+          created_at?: string;
+          updated_at?: string;
+        };
+        Update: {
+          id?: string;
+          org_id?: string;
+          owner_id?: string;
+          external_ref?: string;
+          golden_id?: string | null;
+          template_id?: string | null;
+          template_revision?: number | null;
+          provider?: string;
+          entrypoint?: Json;
+          state_dir?: string;
+          volume_name?: string;
+          allowed_child_templates?: string[];
+          status?: string;
+          active_sandbox_id?: string | null;
+          generation?: number;
+          idle_timeout_seconds?: number;
+          actor_token_hash?: string;
+          last_event_at?: string | null;
+          last_error?: string | null;
+          created_at?: string;
+          updated_at?: string;
+        };
+        Relationships: [
+          {
+            foreignKeyName: "durable_agents_active_sandbox_id_fkey";
+            columns: ["active_sandbox_id"];
+            isOneToOne: false;
+            referencedRelation: "sandboxes";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "durable_agents_golden_id_fkey";
+            columns: ["golden_id"];
+            isOneToOne: false;
+            referencedRelation: "goldens";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "durable_agents_org_id_fkey";
+            columns: ["org_id"];
+            isOneToOne: false;
+            referencedRelation: "orgs";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "durable_agents_owner_id_fkey";
+            columns: ["owner_id"];
+            isOneToOne: false;
+            referencedRelation: "users";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "durable_agents_template_id_fkey";
+            columns: ["template_id"];
+            isOneToOne: false;
+            referencedRelation: "launch_templates";
+            referencedColumns: ["id"];
+          },
+        ];
+      };
       event_log: {
         Row: {
           id: number;
