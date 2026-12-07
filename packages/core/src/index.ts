@@ -252,6 +252,7 @@ export {
   summarizeLaunch,
 } from "./launch-stages.ts";
 export { resolveLaunchWorkdir } from "./launch-workdir.ts";
+export { assertDurableVolumeSupported, capabilities, type MachineCapabilities } from "./machine-capabilities.ts";
 export * from "./machine-size.ts";
 export { MCP_CATALOG, type McpCatalogId } from "./mcp-catalog.ts";
 export * from "./mcp-launch-selection.ts";
