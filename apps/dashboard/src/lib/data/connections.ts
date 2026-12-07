@@ -38,7 +38,7 @@ export type ServiceCatalog =
   | { state: "unavailable"; message: string };
 
 /** The curated services the Armada server offers the selected org. A failed read leaves custom servers usable. */
-export async function listSelectedCatalog(orgId: string): Promise<ServiceCatalog> {
+export const listSelectedCatalog = cache(async (orgId: string): Promise<ServiceCatalog> => {
   const control = await viewerControl();
   if (!control) return { state: "unavailable", message: "The Armada server is not configured." };
   try {
@@ -47,7 +47,7 @@ export async function listSelectedCatalog(orgId: string): Promise<ServiceCatalog
     if (error instanceof ControlError) return { state: "unavailable", message: error.message };
     throw error;
   }
-}
+});
 
 export type SandboxConnections =
   | { state: "ready"; connections: McpConnection[] }

@@ -8,6 +8,7 @@ import { GET as getSandboxEvents } from "@/app/api/sandboxes/[id]/events/route";
 import { SEND_KEY_FIELD } from "@/lib/composer";
 import { type ModelAccount, parseAccount } from "@/lib/model-accounts";
 import type { Database } from "@/lib/supabase/types";
+import { listBoundGoldenLabels } from "./goldens";
 import { listSelectedAccounts, readConnectionTestChoices } from "./model-accounts";
 import { readSandboxConversation } from "./sandbox-conversation";
 
@@ -90,6 +91,32 @@ afterEach(() => {
   activeViewer = viewer;
   revalidatedPaths.length = 0;
   mock.restore();
+});
+
+test("snapshot capacity enrichment only reads selected-org bindings missing from the active inventory", async () => {
+  const retired = {
+    id: secondId,
+    name: "Retired snapshot",
+    removed_at: timestamp,
+    visibility: "org",
+    provider: "modal",
+  } as const;
+  const queries: URLSearchParams[] = [];
+  recordFetch((url) => {
+    expect(url.pathname).toBe("/rest/v1/goldens");
+    queries.push(url.searchParams);
+    return Response.json([retired]);
+  });
+  const client = createClient<Database>(origin, "anon", {
+    accessToken: async () => viewer.token,
+    global: { fetch },
+  });
+
+  expect(await listBoundGoldenLabels(client, [])).toEqual([]);
+  expect(await listBoundGoldenLabels(client, [secondId, secondId])).toEqual([retired]);
+  expect(queries).toHaveLength(1);
+  expect(queries[0]?.get("org_id")).toBe(`eq.${selected.org.id}`);
+  expect(queries[0]?.get("id")).toBe(`in.(${secondId})`);
 });
 
 test("connection checks batch eligible accounts and keep each account's recent current-version sandboxes", async () => {

@@ -49,5 +49,8 @@ const { listTeamSubscriptions, listCreditBorrows } = accountBorrowOperations;
 export const loadTeamSubscriptions = cache(() =>
   readBorrow(listTeamSubscriptions.route.path, "team subscriptions", {}, parseTeamSubscriptions),
 );
+const readCreditBorrows = cache((role?: "incoming" | "outgoing" | "all", status?: CreditBorrowStatus) =>
+  readBorrow(listCreditBorrows.route.path, "credit borrowing", { role, status }, parseCreditBorrows),
+);
 export const loadCreditBorrows = (options?: { role?: "incoming" | "outgoing" | "all"; status?: CreditBorrowStatus }) =>
-  readBorrow(listCreditBorrows.route.path, "credit borrowing", options ?? {}, parseCreditBorrows);
+  readCreditBorrows(options?.role, options?.status);

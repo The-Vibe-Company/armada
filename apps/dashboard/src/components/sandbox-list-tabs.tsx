@@ -78,6 +78,7 @@ export function SandboxListTabs({
                 <Button variant="outline" asChild>
                   <Link
                     href={href("all")}
+                    prefetch={false}
                   >{`View all ${counts.all} ${counts.all === 1 ? "sandbox" : "sandboxes"}`}</Link>
                 </Button>
               )}
@@ -132,7 +133,9 @@ export function SandboxListTabs({
 function PageButton({ label, href }: { label: string; href: string | null }) {
   return href ? (
     <Button variant="outline" size="sm" asChild>
-      <Link href={href}>{label}</Link>
+      <Link href={href} prefetch={false}>
+        {label}
+      </Link>
     </Button>
   ) : (
     <Button variant="outline" size="sm" disabled>

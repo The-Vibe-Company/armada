@@ -1,3 +1,4 @@
+import { cache } from "react";
 import { ControlError, createRoutineControl } from "@/lib/control";
 import { mcpUrl } from "@/lib/env";
 import { type RoutineItem, routineFailure } from "@/lib/routines";
@@ -13,7 +14,7 @@ type RoutineList =
   | { state: "ready"; userId: string; items: RoutineItem[] }
   | { state: "no-org" | "not-configured" }
   | { state: "error" | "unsupported"; message: string };
-export async function listSelectedRoutines(): Promise<RoutineList> {
+export const listSelectedRoutines = cache(async (): Promise<RoutineList> => {
   const [viewer, selected] = await Promise.all([requireViewer(), selectedOrganization()]);
   if (!selected) return { state: "no-org" };
   const control = await viewerRoutines();
@@ -34,4 +35,4 @@ export async function listSelectedRoutines(): Promise<RoutineList> {
         : routineFailure(error.status),
     };
   }
-}
+});

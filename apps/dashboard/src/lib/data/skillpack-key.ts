@@ -1,3 +1,4 @@
+import { cache } from "react";
 import { ControlError, controlPost } from "@/lib/control";
 import { mcpUrl } from "@/lib/env";
 import {
@@ -38,7 +39,7 @@ type SkillpackKeyState =
   | { state: "error"; message: string };
 
 /** The viewer's own key and the selected organization's, as stored: dates and state only. */
-export async function readSelectedSkillpackKeys(): Promise<SkillpackKeyState> {
+export const readSelectedSkillpackKeys = cache(async (): Promise<SkillpackKeyState> => {
   const selected = await selectedOrganization();
   if (!selected) return { state: "no-org" };
   const control = await viewerSkillpackKey();
@@ -49,4 +50,4 @@ export async function readSelectedSkillpackKeys(): Promise<SkillpackKeyState> {
     if (error instanceof ControlError) return { state: "error", message: error.message };
     throw error;
   }
-}
+});
