@@ -121,7 +121,6 @@ const agentInput = { ...orgInput, path: { id } };
 const errors = ["invalid", "unauthorized", "forbidden", "not_found", "conflict", "unavailable", "internal"] as const;
 const orgOperation = {
   audience: "public",
-  directServer: true,
   destructive: false,
   errors,
 } as const;

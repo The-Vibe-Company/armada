@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { Socket } from "node:net";
 import { durableActorEvent } from "@armada/core/contract/durable-agents";
 import { DURABLE_ACTOR_PROTOCOL, type DurableActorEvent, durableActorHttpRoutes } from "@armada/core/durable-agents";
 import { RequestRefused } from "./errors.ts";
@@ -8,6 +9,8 @@ const { health: HEALTH, events: EVENTS, drain: DRAIN } = durableActorHttpRoutes;
 const RESERVED = "/bin,/dev,/etc,/home/user,/lib,/lib64,/opt/armada,/proc,/run,/sbin,/sys,/usr".split(",");
 const CONFIG_KEYS = new Set(["actorId", "entrypoint", "stateDir", "port", "controlUrl", "actorToken", "env"]);
 const SECRET_ENV = /TOKEN|KEY|SECRET|PASSWORD|CREDENTIAL|AUTH/i;
+const STARTUP_STDERR_BYTES = 1024;
+const EXITED_BEFORE_READY = "durable_actor_exited_before_ready";
 const isObj = (v: unknown): v is Record<string, unknown> => Boolean(v) && typeof v === "object" && !Array.isArray(v);
 const isCleanStr = (v: unknown): v is string => typeof v === "string" && !v.includes("\0");
 export const pathsOverlap = (a: string, b: string) => a === b || a.startsWith(`${b}/`) || b.startsWith(`${a}/`);
@@ -23,6 +26,7 @@ export interface DurableActorConfiguration {
 export interface DurableActorIo {
   spawn?: (req: { command: string; args: string[]; cwd: string; env: Record<string, string> }) => {
     readonly exited: Promise<number | null>;
+    readonly startupStderr?: { read(): Promise<string>; discard(): void };
     terminate(signal: "SIGTERM" | "SIGKILL"): void;
   };
   fetch?: (url: string, init: RequestInit) => Promise<Response>;
@@ -41,7 +45,36 @@ const nativeClock: NonNullable<DurableActorIo["clock"]> = {
   },
 };
 const nativeSpawn: NonNullable<DurableActorIo["spawn"]> = (req) => {
-  const child = spawn(req.command, req.args, { cwd: req.cwd, env: req.env, detached: true, stdio: "ignore" });
+  const child = spawn(req.command, req.args, {
+    cwd: req.cwd,
+    env: req.env,
+    detached: true,
+    stdio: ["ignore", "ignore", "pipe"],
+  });
+  if (child.stderr instanceof Socket) child.stderr.unref();
+  let stderr: Buffer = Buffer.alloc(0);
+  let truncated = false;
+  const capture = (chunk: Buffer) => {
+    truncated ||= stderr.length + chunk.length > STARTUP_STDERR_BYTES;
+    stderr = Buffer.concat([stderr, chunk.subarray(-STARTUP_STDERR_BYTES)]).subarray(-STARTUP_STDERR_BYTES);
+  };
+  child.stderr.on("data", capture);
+  const discard = () => {
+    child.stderr.off("data", capture);
+    child.stderr.resume();
+    stderr = Buffer.alloc(0);
+  };
+  child.stderr.on("error", discard);
+  const startupStderr = {
+    async read() {
+      if (!child.stderr.readableEnded) await new Promise<void>((done) => setImmediate(done));
+      const firstCompleteLine = truncated ? stderr.indexOf("\n") + 1 : 0;
+      const tail = truncated && !firstCompleteLine ? "" : stderr.subarray(firstCompleteLine).toString();
+      discard();
+      return tail;
+    },
+    discard,
+  };
   const { promise: exited, resolve } = Promise.withResolvers<number | null>();
   child.once("exit", resolve);
   child.once("error", () => resolve(null));
@@ -54,7 +87,7 @@ const nativeSpawn: NonNullable<DurableActorIo["spawn"]> = (req) => {
       } catch {}
     }
   };
-  return { exited, terminate };
+  return { exited, startupStderr, terminate };
 };
 export function parseDurableActorConfiguration(value: unknown) {
   const err = () => Error("invalid_durable_actor_configuration");
@@ -157,6 +190,7 @@ export class DurableActorDriver implements DurableActorHandler {
         await p.res.body?.cancel().catch(() => {});
         if (p.res.ok && !this.exited) {
           this.state = "ready";
+          this.child.startupStderr?.discard();
           return;
         }
       }
@@ -165,10 +199,17 @@ export class DurableActorDriver implements DurableActorHandler {
       await this.waitOrExit(waitMs, signal);
     }
     const err = this.exited
-      ? "durable_actor_exited_before_ready"
+      ? EXITED_BEFORE_READY
       : signal?.aborted
         ? "durable_actor_start_aborted"
         : "durable_actor_health_timeout";
+    if (err === EXITED_BEFORE_READY) {
+      const tail = await this.child.startupStderr?.read();
+      const detail = tail ? this.redact(tail).trim().replace(/\s+/g, " ").slice(0, STARTUP_STDERR_BYTES) : "";
+      process.stderr.write(detail ? `${err}: ${JSON.stringify(detail)}\n` : `${err}\n`);
+    } else {
+      this.child.startupStderr?.discard();
+    }
     await this.stopChild();
     this.state = "closed";
     throw Error(err);

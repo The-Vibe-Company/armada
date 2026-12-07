@@ -80,6 +80,7 @@ test("durable actor handlers scope membership, queue idempotently, and reuse sig
   const created = await request(base, owner, input);
   expect(created?.status).toBe(201);
   const actor = ops.create.output.parse(await created?.json());
+  expect(actor.allowedChildTemplates).toEqual([templateId]);
   const path = `${base}/${actor.id}`;
   expect((await request(path, outsider))?.status).toBe(404);
   expect(ops.get.output.parse(await (await request(path, sameOrgMember))?.json())).toEqual(actor);
