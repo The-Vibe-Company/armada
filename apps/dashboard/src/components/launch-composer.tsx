@@ -6,8 +6,8 @@ import { ArrowUpIcon, CheckIcon, ChevronDownIcon, CircleAlertIcon, Loader2Icon, 
 import Link from "next/link";
 import { createContext, memo, type ReactNode, useContext, useEffect, useRef, useState } from "react";
 import { useFormStatus } from "react-dom";
+import { useLaunchViewport } from "@/components/launch-dialog-shell";
 import { LaunchRepositoryContext } from "@/components/launch-repositories";
-import { useLaunchViewport } from "@/components/launch-surface";
 import { SubmitShortcut } from "@/components/mod-key";
 import { Button } from "@/components/ui/button";
 import { Command, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList } from "@/components/ui/command";

@@ -8,7 +8,7 @@ import {
   invitationCookieOptions,
   isInvitationToken,
 } from "@/lib/invitations";
-import { claimsOptions } from "@/lib/jwks-cache";
+import { verifySessionClaims } from "@/lib/jwks-cache";
 import { hasSessionCookie, isFront, isLanding, isPublicPath, LANDING_PATH } from "@/lib/routes";
 import { SANDBOX_INVENTORY_HEADER, sandboxInventoryScope } from "@/lib/sandbox-filters";
 import type { Database } from "@/lib/supabase/types";
@@ -87,8 +87,8 @@ export async function proxy(request: NextRequest) {
 
   const { data: stored } = await supabase.auth.getSession();
   const token = stored.session?.access_token;
-  const claims = token ? await supabase.auth.getClaims(token, await claimsOptions(token, { url, anonKey })) : null;
-  const signedIn = Boolean(claims?.data?.claims.sub);
+  const claims = token ? await verifySessionClaims(supabase.auth, token, { url, anonKey }) : null;
+  const signedIn = Boolean(claims?.sub);
   const { pathname, search } = request.nextUrl;
 
   const redirect = (target: URL) => {

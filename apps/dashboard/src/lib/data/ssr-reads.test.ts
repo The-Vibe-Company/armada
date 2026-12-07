@@ -15,7 +15,7 @@ import type { TemplateDefinition } from "@/lib/templates";
 import { listBoundGoldenLabels } from "./goldens";
 import { listSelectedAccounts, readConnectionTestChoices } from "./model-accounts";
 import { readSandboxConversation } from "./sandbox-conversation";
-import { getSandboxMetadata } from "./sandboxes";
+import { getSandboxMetadata, listSandboxEnrichment } from "./sandboxes";
 import { listSelectedTemplates } from "./templates";
 
 const viewer = { id: "owner", email: "owner@example.test", token: "viewer" };
@@ -39,6 +39,7 @@ const account = {
 const revalidatedPaths: string[] = [];
 
 const actualViewer = await import("./viewer");
+const realListMemberships = actualViewer.listMemberships;
 const realMemberDirectory = actualViewer.memberDirectory;
 const realDisplayUser = actualViewer.displayUser;
 
@@ -671,4 +672,84 @@ test("disconnectGitHub calls POST /api/v1/github/disconnect instead of deleting 
   expect(await disconnectGitHub()).toEqual({ ok: true, message: "GitHub disconnected." });
   expect(apiCalls).toEqual([{ path: "/api/v1/github/disconnect", body: {} }]);
   expect(revalidatedPaths).toEqual(["/settings"]);
+});
+
+test("membership reads use one user-JWT query with an inner join filtered to the viewer", async () => {
+  const requests: string[] = [];
+  const org = { ...selected.org, created_at: timestamp };
+  recordFetch((url, init) => {
+    requests.push(url.pathname);
+    expect(new Headers(init?.headers).get("authorization")).toBe(`Bearer ${viewer.token}`);
+    expect(url.searchParams.get("select")).toBe("id,name,created_at,members!inner(role)");
+    expect(url.searchParams.get("members.user_id")).toBe(`eq.${viewer.id}`);
+    expect(url.searchParams.get("order")).toBe("name.asc");
+    return Response.json([{ ...org, members: [{ role: "member" }] }]);
+  });
+  const client = createClient<Database>(origin, "anon", { accessToken: async () => viewer.token, global: { fetch } });
+
+  expect(await realListMemberships(client, viewer.id)).toEqual([{ org, role: "member" }]);
+  expect(requests).toEqual(["/rest/v1/orgs"]);
+});
+
+test("sandbox enrichment starts a scoped credential read before sandbox rows arrive", async () => {
+  const sandboxReply = Promise.withResolvers<Response>();
+  const requests = new Map<string, URLSearchParams>();
+  recordFetch((url, init) => {
+    expect(new Headers(init?.headers).get("authorization")).toBe(`Bearer ${viewer.token}`);
+    if (url.pathname === "/rest/v1/credentials") {
+      const scope = url.searchParams.get("scope");
+      requests.set(scope ?? "", url.searchParams);
+      return Response.json(scope === "eq.user" ? [{ id: account.id, kind: account.kind }] : []);
+    }
+    requests.set(url.pathname, url.searchParams);
+    expect(url.pathname).toBe("/rest/v1/sandboxes");
+    return sandboxReply.promise;
+  });
+  const client = createClient<Database>(origin, "anon", { accessToken: async () => viewer.token, global: { fetch } });
+  const result = listSandboxEnrichment(client, selected.org.id, [
+    { id: firstId, canOpen: true },
+    { id: secondId, canOpen: true },
+    { id: requestId, canOpen: false },
+    { id: "malformed", canOpen: true },
+  ]);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  const orgQuery = requests.get("eq.org");
+  const viewerQuery = requests.get("eq.user");
+  sandboxReply.resolve(
+    Response.json([
+      sandboxRow({
+        credential_id: account.id,
+        usage_runtime_seconds: 20,
+        docker_host_id: requestId,
+        goldens: { name: "Nightly" },
+      }),
+      sandboxRow({ id: secondId, credential_id: "unreadable" }),
+    ]),
+  );
+
+  expect(await result).toEqual(
+    new Map([
+      [
+        firstId,
+        expect.objectContaining({
+          cost: expect.objectContaining({ computeSeconds: 20, basis: "estimated" }),
+          hostId: requestId,
+          snapshot: "Nightly",
+        }),
+      ],
+      [secondId, expect.objectContaining({ cost: expect.objectContaining({ basis: "api_equivalent" }) })],
+    ]),
+  );
+  expect(orgQuery?.get("select")).toBe("id,kind");
+  expect(orgQuery?.get("owner_id")).toBe(`eq.${selected.org.id}`);
+  expect(viewerQuery?.get("select")).toBe("id,kind");
+  expect(viewerQuery?.get("owner_id")).toBe(`eq.${viewer.id}`);
+  const sandboxQuery = requests.get("/rest/v1/sandboxes");
+  expect(sandboxQuery?.get("id")).toBe(`in.(${firstId},${secondId})`);
+  expect(sandboxQuery?.get("org_id")).toBe(`eq.${selected.org.id}`);
+  expect(sandboxQuery?.get("goldens.org_id")).toBe(`eq.${selected.org.id}`);
+  expect(sandboxQuery?.get("select")).not.toContain("*");
+  requests.clear();
+  expect(await listSandboxEnrichment(client, selected.org.id, [{ id: requestId, canOpen: false }])).toEqual(new Map());
+  expect(requests.size).toBe(0);
 });

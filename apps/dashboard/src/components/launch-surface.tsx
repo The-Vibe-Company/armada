@@ -2,14 +2,12 @@
 
 import { CheckIcon, ChevronDownIcon } from "lucide-react";
 import { useEffect, useState } from "react";
-import { LaunchDialogContent, LaunchDialogHeader, useLaunchViewport } from "@/components/launch-dialog-shell";
+import { useLaunchViewport } from "@/components/launch-dialog-shell";
 import { Button } from "@/components/ui/button";
 import { Command, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList } from "@/components/ui/command";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Sheet, SheetContent, SheetTitle, SheetTrigger } from "@/components/ui/sheet";
 import { cn } from "@/lib/utils";
-
-export { LaunchDialogContent, LaunchDialogHeader, useLaunchViewport };
 
 export function LaunchChoice({
   presentation = "picker",
