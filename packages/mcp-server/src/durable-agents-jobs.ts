@@ -1,0 +1,381 @@
+import type { RunnerRequest } from "@armada/agent-runtime";
+import {
+  GOLDEN_SELECT,
+  type GoldenRecord,
+  type GoldenRow,
+  type MachineIdentity,
+  mapGoldenRow,
+  resolveModelChoice,
+  type TemplateDefinition,
+} from "@armada/core";
+import { capabilities } from "@armada/core/machine-capabilities";
+import { resolveLaunchVariables, type Sql, VaultError } from "@armada/core/server";
+import { createModalMachine, type ModalMachineJournal, modalDeploymentId } from "@armada/provider-modal";
+import { ModalClient } from "modal";
+import { type Actor, durableStore, first, token, unavailable, type Wake } from "./durable-agents-store.ts";
+import { admitModalLaunch, type ModalLaunchAdmission } from "./jobs/modal-launch.ts";
+import { DURABLE_ALARM, DURABLE_WAKE, type JobContext, type JobKind, type JobResult } from "./jobs/runner.ts";
+import { readRuntimeCommandSuccess } from "./runtime-commands.ts";
+import { scopedRuntimeSql } from "./runtime-enrolment.ts";
+import { settleModalStop, transitionSandbox } from "./sandbox-lifecycle.ts";
+import type { ServerServices } from "./server-services.ts";
+
+type Source = Pick<Actor, "provider"> & Partial<Pick<Actor, "goldenId" | "templateId" | "templateRevision">>;
+const done = { status: "done" } as const;
+const pending = `from public.durable_agent_events where actor_id=$1 and org_id=$2 and status in ('queued','dispatched')`;
+type Sandbox = {
+  id: string;
+  status: string;
+  machine: string | null;
+  generation: string;
+  stopped_at: Date | null;
+  epoch: string | null;
+  allocation: string | null;
+  launch_failed: boolean;
+};
+async function sandboxRow(tx: Sql, actor: Actor) {
+  if (!actor.activeSandboxId) return;
+  const { rows } = await tx.query<Sandbox>(
+    `select s.id,s.status,s.provider_sandbox_id as machine,s.lifecycle_generation::text as generation,s.stopped_at,
+      r.epoch::text,case when j.state='done' then j.id end as allocation,j.state='failed' as launch_failed
+     from public.sandboxes s left join public.jobs j on j.org_id=s.org_id and j.sandbox_id=s.id and j.kind='launch'
+     left join public.runtime_enrolments r on r.sandbox_id=s.id
+       and r.lifecycle_generation=s.lifecycle_generation and r.runtime_hash is not null
+     where s.id=$1 and s.org_id=$2 and s.owner_id=$3`,
+    [actor.activeSandboxId, actor.orgId, actor.ownerId],
+  );
+  return rows[0];
+}
+
+export async function durableSource(tx: Sql, orgId: string, userId: string, source: Source, archived = false) {
+  if (!capabilities(source.provider).durableVolume)
+    throw new VaultError("invalid", "Provider does not support durable volumes.");
+  const { rows } = await tx.query<GoldenRow & { revision: number | null; definition: TemplateDefinition | null }>(
+    `with template as (
+       select r.revision,r.definition from public.launch_templates t join public.launch_template_revisions r
+       on r.template_id=t.id and r.revision=coalesce($5,t.current_revision)
+       where t.id=$4 and t.org_id=$2 and (t.scope='org' or t.owner_id=$3) and (t.status='active' or $6)
+     ), golden as (
+       select ${GOLDEN_SELECT} from public.goldens
+       where id=coalesce($1::uuid,(select (definition->>'goldenId')::uuid from template))
+         and org_id=$2 and (visibility='org' or owner_id=$3) and (removed_at is null or $6)
+     ) select golden.*,template.revision,template.definition from golden left join template on true`,
+    [source.goldenId ?? null, orgId, userId, source.templateId ?? null, source.templateRevision ?? null, archived],
+  );
+  const row = rows[0];
+  if (!row || (source.templateId && !row.revision))
+    throw new VaultError("not_found", "Durable launch source not found.");
+  const { definition, revision } = row;
+  const golden = mapGoldenRow(row);
+  const binding = definition?.goldenBinding;
+  const sameEnvironment =
+    !definition || (binding?.appId === golden.modal?.appId && binding?.environment === golden.modal?.environment);
+  if (
+    golden.provider !== source.provider ||
+    !golden.modal ||
+    !sameEnvironment ||
+    (!archived && !golden.providerSnapshotId)
+  )
+    throw new VaultError("invalid", "Durable launch requires a compatible provider and snapshot binding.");
+  return { golden, definition, revision };
+}
+
+export async function requestDurableIdle(tx: Sql, store: ReturnType<typeof durableStore>, actor: Actor) {
+  if (actor.status !== "running" || (await first(tx.query(`select 1 ${pending} limit 1`, [actor.id, actor.orgId]))))
+    throw new VaultError("conflict", "Durable agent is busy.");
+  await store.set(tx, actor, "draining");
+  await store.schedule(tx, DURABLE_WAKE, actor, `drain:${actor.generation}`);
+}
+
+type Services = {
+  sql: Sql;
+  jobs: ServerServices["jobs"];
+  config: Pick<ServerServices["config"], "encryptionKey" | "publicUrl">;
+  modal: Pick<ServerServices["modal"], "modalTokensFor">;
+  runtimeCommands: Pick<ServerServices["runtimeCommands"], "call">;
+  runtimeMcp: Pick<ServerServices["runtimeMcp"], "bindLaunch">;
+};
+export function durableWorkers({ sql, jobs, config, modal, runtimeCommands, runtimeMcp }: Services, now = Date.now) {
+  const key = config.encryptionKey;
+  const store = durableStore(sql, key, jobs);
+  const retry = () => ({ status: "retry", after: new Date(now() + 1000), unattempted: true }) satisfies JobResult;
+  async function stopMachine(
+    golden: GoldenRecord,
+    ownerId: string,
+    request: MachineIdentity & { signal: AbortSignal },
+    journal: ModalMachineJournal,
+    canDispatch: JobContext["canDispatch"],
+  ) {
+    const binding = golden.modal!;
+    const { rows } = await sql.query<{ app_name: string }>(
+      "select app_name from public.modal_server_apps where org_id=$1 and app_id=$2 and environment=$3",
+      [golden.orgId, binding.appId, binding.environment],
+    );
+    const app = rows[0];
+    if (!app) throw unavailable();
+    const { tokenId, tokenSecret } = await modal.modalTokensFor(golden, { userId: ownerId });
+    const { signal } = request;
+    signal.throwIfAborted();
+    const client = new ModalClient({
+      tokenId,
+      tokenSecret,
+      maxThrottleWaitSecs: 0,
+      grpcMiddleware: [
+        async function* (call, options) {
+          const bounded = { ...options, signal, retries: 0 };
+          yield* call.next(call.request, bounded);
+        },
+      ],
+    });
+    try {
+      const deploymentId = modalDeploymentId(binding.environment, config.publicUrl);
+      const machine = createModalMachine({
+        client,
+        binding,
+        appName: app.app_name,
+        deploymentId,
+        journal,
+        resolveRuntimeTicket: async () => null,
+      });
+      if (await canDispatch()) await machine.stop({ ...request, retain: false });
+      else {
+        const observed = await machine.observe(request);
+        if (observed.kind === "unknown" || observed.receipt?.operation !== "stop") throw unavailable();
+      }
+    } finally {
+      await client.close();
+    }
+  }
+  const wake: JobKind = {
+    concurrency: 1,
+    async run(job, context) {
+      const scope = job.payload as Wake;
+      const actor = await store.read(sql, scope);
+      if (!actor || actor.status === "archived" || !(await context.canDispatch())) return done;
+      const ids = [actor.id, actor.orgId];
+      const sandbox = await sandboxRow(sql, actor);
+      const isCurrent = (current: Actor | undefined) =>
+        current?.status === actor.status &&
+        current.generation === actor.generation &&
+        current.activeSandboxId === actor.activeSandboxId;
+      const commit = (result: JobResult, work: (tx: Sql, current: Actor) => Promise<void>) => ({
+        ...result,
+        async commit(tx: Sql) {
+          const current = await store.read(tx, actor, true);
+          if (current && isCurrent(current)) await work(tx, current);
+        },
+      });
+      const call = async (
+        requestId: string,
+        request:
+          | Omit<Extract<RunnerRequest, { op: "deliverDurableEvent" }>, "version" | "requestId" | "sandboxId">
+          | { op: "health" | "drainDurableActor" },
+      ) => {
+        if (!sandbox?.epoch) return;
+        const epoch = sandbox.epoch;
+        const assertClaim = async (tx: Sql) => {
+          if (!(await context.canDispatch(tx)) || !isCurrent(await store.read(tx, actor))) throw unavailable();
+        };
+        const timeoutMs = request.op === "deliverDurableEvent" ? 65_000 : 15_000;
+        const command = { version: 1 as const, sandboxId: sandbox.id, requestId, ...request };
+        const reply = await runtimeCommands.call(actor.ownerId, command, {
+          expectedEpoch: epoch,
+          signal: context.signal,
+          timeoutMs,
+          assertClaim,
+        });
+        return readRuntimeCommandSuccess(reply, epoch, requestId);
+      };
+      try {
+        if (actor.status === "draining") {
+          if (sandbox && !sandbox.stopped_at && (sandbox.machine || !sandbox.launch_failed)) {
+            if (!sandbox.allocation || sandbox.status === "stopping") return retry();
+            if (
+              typeof (await call(`actor-drain-${actor.generation}`, { op: "drainDurableActor" }))?.drained !== "boolean"
+            )
+              return retry();
+            return commit(retry(), async (tx) => {
+              const stopped = await transitionSandbox(tx, {
+                sandboxId: sandbox.id,
+                expectedGeneration: sandbox.generation,
+                fromStates: ["ready", "running"],
+                toState: "stopping",
+                actor: "finish",
+                code: "agent_finished",
+                effects: [],
+              });
+              if (stopped.kind === "applied")
+                await jobs.enqueue(
+                  "stop",
+                  sandbox.id,
+                  stopped.generation,
+                  `actor:${actor.id}`,
+                  { durableActor: scope, allocation: sandbox.allocation },
+                  { orgId: actor.orgId, maxAttempts: 8, deadline: new Date(now() + 120_000) },
+                  tx,
+                );
+            });
+          }
+          return commit(scope.eventId ? retry() : done, (tx, current) => store.set(tx, current, "sleeping", null));
+        }
+        if (scope.idleGeneration !== undefined) {
+          const idleSince = new Date(actor.lastEventAt ?? 0).getTime();
+          if (
+            scope.idleGeneration !== actor.generation ||
+            actor.status !== "running" ||
+            idleSince + actor.idleTimeoutSeconds * 1000 > now()
+          )
+            return done;
+          const hasPending = (tx: Sql) => first(tx.query(`select 1 ${pending} limit 1`, ids));
+          if (await hasPending(sql)) return done;
+          return commit(retry(), async (tx, current) => {
+            if (!(await hasPending(tx))) await store.set(tx, current, "draining");
+          });
+        }
+        const event = await first(
+          sql.query<{ id: string; idempotency_key: string; event_type: string; payload_enc: Uint8Array<ArrayBuffer> }>(
+            `select id,idempotency_key,event_type,payload_enc ${pending} and id=$3`,
+            [...ids, scope.eventId],
+          ),
+        );
+        if (!event) return done;
+        if (actor.status === "sleeping" || actor.status === "error")
+          return commit(retry(), (tx, current) => store.set(tx, current, "waking", null, current.generation + 1));
+        if ((!sandbox && job.attempts > 3) || sandbox?.stopped_at || (sandbox?.launch_failed && !sandbox.machine))
+          return commit(done, async (tx, current) => {
+            await store.set(tx, current, "error", null);
+            await store.eventStatus(tx, actor, event.id, "failed");
+          });
+        if (!sandbox)
+          return commit(retry(), async (tx, current) => {
+            const { golden, definition } = await durableSource(tx, actor.orgId, actor.ownerId, actor);
+            const ttl = 3600;
+            const owner = { orgId: actor.orgId, userId: actor.ownerId };
+            const env = await resolveLaunchVariables(tx, owner, definition?.variables ?? []);
+            const size = {
+              version: 1,
+              requested: null,
+              effective: null,
+              source: "legacy",
+              repositoryDir: null,
+              capacity: null,
+            } as const;
+            const input: ModalLaunchAdmission = {
+              orgId: actor.orgId,
+              ownerId: actor.ownerId,
+              maxAttempts: 3,
+              connections: [],
+              deadline: new Date(now() + 900000),
+              sandbox: {
+                goldenId: golden.id,
+                harness: definition?.harness ?? "codex",
+                ...resolveModelChoice(definition?.harness ?? "codex", definition ?? {}),
+                effectiveTtlSeconds: ttl,
+                visibility: "private",
+                stopWhenWorkMerged: false,
+                machineSize: size,
+              },
+              allocation: {
+                source: { kind: "snapshot", ref: golden.providerSnapshotId! },
+                computeTtlSeconds: ttl,
+                durableVolume: { name: actor.volumeName, mountPath: actor.stateDir },
+              },
+              durableActor: {
+                actorId: actor.id,
+                actorToken: token(key, actor, actor.generation),
+                stateDir: actor.stateDir,
+                entrypoint: actor.entrypoint,
+                port: 8080,
+                controlUrl: config.publicUrl,
+                env,
+              },
+              ...(definition?.secrets && { durableActorSecretBindings: definition.secrets }),
+            };
+            const { sandbox: launched } = await admitModalLaunch(scopedRuntimeSql(tx), key, input, runtimeMcp);
+            await store.set(tx, current, "waking", launched.id);
+          });
+        if (!sandbox.allocation) return retry();
+        if (actor.status === "waking") {
+          const health = await call(`actor-health-${job.lease_epoch}`, { op: "health" });
+          if (health?.ready !== true || (health.durableActor as { actorId?: string } | undefined)?.actorId !== actor.id)
+            return retry();
+          return commit(retry(), (tx, current) => store.set(tx, current, "running"));
+        }
+        await store.transaction(async (tx) => {
+          if (!(await context.canDispatch(tx)) || !isCurrent(await store.read(tx, actor, true))) throw unavailable();
+          await store.eventStatus(tx, actor, event.id, "dispatched");
+        });
+        const receipt = await call(`actor-event-${event.id}`, {
+          op: "deliverDurableEvent",
+          event: {
+            id: event.id,
+            idempotencyKey: event.idempotency_key,
+            type: event.event_type,
+            payload: await store.unseal(event.payload_enc),
+          },
+        });
+        if (receipt?.id !== event.id || !["acked", "failed"].includes(String(receipt.status))) return retry();
+        return commit(done, async (tx) => {
+          await store.eventStatus(tx, actor, event.id, receipt.status === "acked" ? "acked" : "failed");
+          const idleAt = new Date(now() + actor.idleTimeoutSeconds * 1000);
+          await store.schedule(
+            tx,
+            DURABLE_WAKE,
+            actor,
+            `idle:${event.id}`,
+            { idleGeneration: actor.generation },
+            idleAt,
+          );
+        });
+      } catch {
+        context.signal.throwIfAborted();
+        return retry();
+      }
+    },
+  };
+  const alarm: JobKind = {
+    concurrency: 4,
+    run: (job, context) =>
+      store.transaction(async (tx) => {
+        const scope = job.payload as Wake & { alarmId: string };
+        const actor = await store.read(tx, scope, true);
+        if (!actor || actor.status === "archived" || !(await context.canDispatch(tx))) return done;
+        const fired = await first(
+          tx.query<{ payload_enc: Uint8Array<ArrayBuffer>; alarm_key: string }>(
+            `update public.durable_agent_alarms set status='fired',fired_at=now() where actor_id=$1 and org_id=$2
+        and id=$3 and status='scheduled' and wake_at<=now() returning alarm_key,payload_enc`,
+            [actor.id, actor.orgId, scope.alarmId],
+          ),
+        );
+        if (fired)
+          await store.event(tx, actor, scope.alarmId, "alarm.fired", {
+            alarmKey: fired.alarm_key,
+            payload: await store.unseal(fired.payload_enc),
+          });
+        return done;
+      }),
+  };
+  const stop = (ordinary: JobKind) =>
+    ({
+      ...ordinary,
+      async run(job, context) {
+        const payload = job.payload as { durableActor?: Wake; allocation: string } | null;
+        if (!payload?.durableActor) return ordinary.run(job, context);
+        const actor = await store.read(sql, payload.durableActor);
+        if (!actor || !job.generation || actor.activeSandboxId !== job.sandbox_id) return done;
+        const sandbox = await sandboxRow(sql, actor);
+        if (!sandbox?.machine || sandbox.status !== "stopping") return retry();
+        const { golden } = await durableSource(sql, actor.orgId, actor.ownerId, actor, true);
+        const journal = jobs.modalDurableVolumeJournal(job, payload.allocation);
+        const request = {
+          sandboxId: sandbox.id,
+          generation: Number(job.generation) - 1,
+          machineId: sandbox.machine,
+          signal: context.signal,
+        };
+        await stopMachine(golden, actor.ownerId, request, journal, context.canDispatch);
+        return { ...done, commit: (tx) => settleModalStop(tx, sandbox.id, job.generation!, "stopping", false) };
+      },
+    }) satisfies JobKind;
+  return { [DURABLE_WAKE]: wake, [DURABLE_ALARM]: alarm, stop };
+}
