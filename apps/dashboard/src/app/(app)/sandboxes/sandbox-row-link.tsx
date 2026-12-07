@@ -30,7 +30,7 @@ export function SandboxRowLink({
       className={className}
       prefetch={prefetchEnabled}
       onPointerMove={(event) => {
-        if (event.pointerType !== "touch" && (event.movementX !== 0 || event.movementY !== 0)) prefetch();
+        if (event.pointerType !== "touch") prefetch();
       }}
       onPointerLeave={(event) => {
         if (document.activeElement !== event.currentTarget) cancel();
