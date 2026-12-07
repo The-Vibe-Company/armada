@@ -3,6 +3,7 @@ import { parseApplicationSecretBindings } from "./application-secret-bindings.ts
 import type { ApplicationVaultActor } from "./application-vault.ts";
 import type { ModalLaunchReceipt } from "./contract/launch-response.ts";
 import { launchTemplateOperation } from "./contract/resources.ts";
+import type { TemplateListItem } from "./contract/templates.ts";
 import { HARNESS_KINDS } from "./credentials.ts";
 import type { DockerLaunchResult } from "./docker-api.ts";
 import type { GoldenActor, GoldenRecord } from "./golden.ts";
@@ -450,6 +451,29 @@ export function createTemplateService(sql: Sql, encryptionKey?: string) {
     ).rows[0]!;
     return { item: dto(h), revision: r };
   }
+  async function listTemplates(actor: ApplicationVaultActor, org: string) {
+    if (!actor.orgs.some((o) => o.orgId === org)) throw new VaultError("forbidden", "Template access denied.");
+    const { rows } = await sql
+      .query<(Header & { definition: TemplateDefinition }) | { id: null }>(
+        `select item.* from public.members m
+         left join lateral (
+           select t.*, r.definition from public.launch_templates t
+           join public.launch_template_revisions r on r.template_id=t.id and r.revision=t.current_revision
+           where t.org_id=m.org_id and (t.scope='org' or t.owner_id=m.user_id) and t.status='active'
+         ) item on true
+         where m.org_id=$1 and m.user_id=$2
+         order by item.name,item.id`,
+        [org, actor.userId],
+      )
+      .catch(() => {
+        throw new VaultError("unavailable", "Template service unavailable.");
+      });
+    if (!rows.length) throw new VaultError("forbidden", "Template access denied.");
+    const items = rows
+      .filter((row) => row.id !== null)
+      .map((row) => ({ ...dto(row), currentDefinition: row.definition }));
+    return { items } satisfies { items: TemplateListItem[] };
+  }
   async function command(
     actor: ApplicationVaultActor,
     operation: string,
@@ -467,6 +491,7 @@ export function createTemplateService(sql: Sql, encryptionKey?: string) {
     if (!allowed[operation]) invalid();
     fields(input, allowed[operation]!);
     const org = id(input.org);
+    if (operation === "list") return listTemplates(actor, org);
     if (operation === "launch") {
       try {
         return await launch(actor, org, input, runtime);
@@ -485,15 +510,6 @@ export function createTemplateService(sql: Sql, encryptionKey?: string) {
     }
     return transaction(async (tx) => {
       const a = await member(tx, actor, org);
-      if (operation === "list")
-        return {
-          items: (
-            await tx.query<Header>(
-              "select * from public.launch_templates where org_id=$1 and (scope='org' or owner_id=$2) and status='active' order by name,id",
-              [org, a.userId],
-            )
-          ).rows.map(dto),
-        };
       if (operation === "create") {
         if (input.scope !== "personal" && input.scope !== "org") invalid();
         if (input.scope === "org" && a.role !== "admin")

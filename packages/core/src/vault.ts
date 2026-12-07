@@ -113,6 +113,7 @@ export interface VaultStore extends CredentialReader, GitHubConnectionStore {
   /** Null clears the key. */
   setOrgBoatKey(orgId: string, valueEnc: Uint8Array | null): Promise<void>;
   hasOrgBoatKey(orgId: string): Promise<boolean>;
+  orgProviderPresence(userId: string, orgId: string): Promise<{ boat: boolean; modal: boolean } | null>;
 }
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;

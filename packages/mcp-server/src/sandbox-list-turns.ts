@@ -34,7 +34,8 @@ export function createSandboxListTurns(sql: Sql, key: string) {
          select c.accepted_prompt_id,c.result_enc is null as awaiting_receipt
          from public.runtime_enrolments r
          join public.runtime_commands c on c.sandbox_id=r.sandbox_id and c.epoch=r.epoch
-         where s.provider='docker' and r.sandbox_id=s.id and r.lifecycle_generation=s.lifecycle_generation
+         where s.provider='docker' and s.status in ('ready','running')
+           and r.sandbox_id=s.id and r.lifecycle_generation=s.lifecycle_generation
            and starts_with(c.request_id,'docker_prompt_')
            and (c.result_enc is null or c.accepted_prompt_id is not null)
          order by c.sequence desc limit 1
@@ -43,7 +44,10 @@ export function createSandboxListTurns(sql: Sql, key: string) {
        left join public.runtime_idle_turns t on t.sandbox_id=s.id and t.prompt_id=current_turn.id
        left join public.langfuse_turn_exports f on f.sandbox_id=s.id and f.prompt_id=current_turn.id
        where s.org_id=$1 and (s.owner_id=m.user_id or m.role='admin')
-         and s.status in ('starting','ready','running','stopped') and s.stop_requested_at is null
+         and (s.status in ('starting','ready','running') or (s.status='stopped' and exists(
+           select 1 from public.account_turn_queue q where q.sandbox_id=s.id and q.state in ('queued','dispatching')
+         )))
+         and s.stop_requested_at is null
          and not exists(select 1 from public.orchestrators o where o.sandbox_id=s.id)`,
       [orgId, caller.userId],
     );

@@ -3,7 +3,6 @@ import type { Sql } from "./golden-store.ts";
 import { MCP_CATALOG, type McpCatalogId } from "./mcp-catalog.ts";
 import { mcpLaunchSelection } from "./mcp-launch-selection.ts";
 import { McpStdioError, parsePinnedMcpStdio } from "./mcp-stdio.ts";
-import { canAccessSandboxInterior } from "./sandbox-access.ts";
 import { VaultError } from "./vault-error.ts";
 
 export interface McpConnectionDto {
@@ -72,7 +71,12 @@ export interface McpRegistry {
   ): Promise<McpConnectionDto>;
   configureStdio(userId: string, orgId: string, id: string): Promise<McpConnectionDto>;
   setEnabled(userId: string, orgId: string, id: string, enabled: boolean): Promise<McpConnectionDto>;
-  sandboxConnections(userId: string, orgId: string, sandboxId: string): Promise<McpConnectionDto[]>;
+  sandboxConnections(
+    userId: string,
+    orgId: string,
+    sandboxId: string,
+    requireGolden?: boolean,
+  ): Promise<McpConnectionDto[]>;
   revoke(userId: string, orgId: string, id: string, remove?: boolean): Promise<void>;
 }
 type Row = {
@@ -305,30 +309,26 @@ export function createSqlMcpRegistry(
       );
       return dto(await get(user, org, id));
     },
-    async sandboxConnections(user, org, sandboxId) {
-      await member(user, org);
-      const visible = await sql.query<{ id: string; owner_id: string; role: "admin" | "member" }>(
-        `select s.id,s.owner_id,m.role from public.sandboxes s
-        join public.members m on m.org_id=s.org_id and m.user_id=$3::uuid
-        where s.id=$1::uuid and s.org_id=$2::uuid
-        and not exists(select 1 from public.orchestrators o where o.sandbox_id=s.id)`,
-        [sandboxId, org, user],
+    async sandboxConnections(user, org, sandboxId, requireGolden = false) {
+      const { rows } = await sql.query<(Row | { id: null }) & { sandbox_id: string | null }>(
+        `select s.id as sandbox_id, connection.* from public.members m
+         left join public.sandboxes s on s.id=$1::uuid and s.org_id=m.org_id
+           and (s.owner_id=m.user_id or m.role='admin')
+           and (not $4::boolean or s.golden_id is not null)
+           and not exists(select 1 from public.orchestrators o where o.sandbox_id=s.id)
+         left join lateral (
+           select ${columns} from public.mcp_bindings b
+           join public.mcp_connections c on c.id=b.connection_id
+           join public.mcp_grants g on g.id=b.grant_id and g.connection_id=c.id
+           where b.sandbox_id=s.id and c.org_id=m.org_id and (c.scope='org' or c.owner_id=m.user_id)
+         ) connection on true
+         where m.org_id=$2::uuid and m.user_id=$3::uuid order by connection.name,connection.id`,
+        [sandboxId, org, user, requireGolden],
       );
-      const sandbox = visible.rows[0];
-      if (
-        !sandbox ||
-        !canAccessSandboxInterior({ ownerId: sandbox.owner_id }, { userId: user, currentRole: sandbox.role })
-      )
-        throw new VaultError("not_found", "No such sandbox.");
-      const result = await sql.query<Row>(
-        `select ${columns} from public.mcp_bindings b
-        join public.mcp_connections c on c.id=b.connection_id
-        join public.mcp_grants g on g.id=b.grant_id and g.connection_id=c.id
-        where b.sandbox_id=$1::uuid and c.org_id=$2::uuid
-          and (c.scope='org' or c.owner_id=$3::uuid) order by c.name,c.id`,
-        [sandboxId, org, user],
-      );
-      return result.rows.map(dto);
+      if (!rows.length && !requireGolden)
+        throw new VaultError("forbidden", "Organization membership or administrator permission required.");
+      if (!rows[0]?.sandbox_id) throw new VaultError("not_found", "No such sandbox.");
+      return rows.filter((row) => row.id !== null).map(dto);
     },
     async revoke(user, org, id, remove = false) {
       await get(user, org, id, true);

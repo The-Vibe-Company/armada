@@ -107,7 +107,6 @@ export async function dispatchMcp(
   }
   const id = required(body, "id");
   if (!UUID.test(id)) throw new VaultError("invalid", "id must be a connection UUID.");
-  if (action === "sandbox-connections") return { connections: await registry.sandboxConnections(userId, orgId, id) };
   if (action === "set-enabled") {
     if (typeof body.enabled !== "boolean") throw new VaultError("invalid", "enabled must be a boolean.");
     return { connection: await registry.setEnabled(userId, orgId, id, body.enabled) };
@@ -160,15 +159,23 @@ export async function dispatchMcp(
 
 async function mcpCommand({ route, caller, body, options, request }: ControlRouteContext) {
   const org = scopedOrg(caller, optional(body, "org"));
-  if (route === "mcp/sandbox-connections") {
-    const id = required(body, "id");
-    if (!UUID.test(id)) throw new VaultError("invalid", "id must be a sandbox UUID.");
-    if (options.data) {
-      const sandbox = await options.data(caller).sandboxes.get(id);
-      if (!sandbox || sandbox.orgId !== org) throw new VaultError("not_found", "No such sandbox.");
-    }
-  }
   return dispatchMcp(route.slice(4), caller.userId, { ...body, org }, options, request?.signal);
+}
+
+async function sandboxConnections({ caller, body, options }: ControlRouteContext) {
+  const org = scopedOrg(caller, optional(body, "org"));
+  const id = required(body, "id");
+  if (!UUID.test(id)) throw new VaultError("invalid", "id must be a sandbox UUID.");
+  if (!org || !UUID.test(org)) {
+    if (options.data) throw new VaultError("not_found", "No such sandbox.");
+    throw new VaultError("invalid", "org must be an organization UUID.");
+  }
+  if (!caller.orgs.some(({ orgId }) => orgId === org)) {
+    if (options.data) throw new VaultError("not_found", "No such sandbox.");
+    throw new VaultError("forbidden", "Organization membership required.");
+  }
+  if (!options.mcp) throw new VaultError("unavailable", "MCP registry is not configured on this server.");
+  return { connections: await options.mcp.registry.sandboxConnections(caller.userId, org, id, Boolean(options.data)) };
 }
 
 export const mcpRoutes = defineRoutes("mcp", {
@@ -177,7 +184,7 @@ export const mcpRoutes = defineRoutes("mcp", {
   "mcp/list": mcpCommand,
   "mcp/create": mcpCommand,
   "mcp/update": mcpCommand,
-  "mcp/sandbox-connections": mcpCommand,
+  "mcp/sandbox-connections": sandboxConnections,
   "mcp/set-enabled": mcpCommand,
   "mcp/delete": mcpCommand,
   "mcp/revoke": mcpCommand,
