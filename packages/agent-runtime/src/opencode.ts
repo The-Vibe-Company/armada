@@ -141,17 +141,13 @@ export class OpenCodeDriver implements Driver {
     }
     return join(this.options.root, "sessions", `${id}.json`);
   }
-  private async command(args: string[], cwd: string, emit?: DriverContext["emit"]): Promise<string> {
-    const child = this.children.spawn(this.options.executable, args, {
-      cwd,
-      env: this.options.env,
-    });
-    const readStderr = (async () => {
+  private readBoundedStderr(stderr: NodeJS.ReadableStream) {
+    return (async () => {
       let text = "";
       let bytes = 0;
       let truncated = false;
-      child.stderr.setEncoding("utf8");
-      for await (const chunk of child.stderr) {
+      stderr.setEncoding("utf8");
+      for await (const chunk of stderr) {
         if (truncated) continue;
         bytes += Buffer.byteLength(chunk);
         if (bytes > MAX_STDERR_BYTES) {
@@ -161,6 +157,28 @@ export class OpenCodeDriver implements Driver {
       }
       return { text, truncated };
     })().catch(() => ({ text: "", truncated: true }));
+  }
+  private failCommand(
+    args: string[],
+    exitCode: number | null,
+    stderr: { text: string; truncated: boolean },
+    emit?: DriverContext["emit"],
+  ): never {
+    if (emit && (stderr.truncated || stderr.text || exitCode !== null)) {
+      const redacted = stderr.truncated || !stderr.text ? "" : this.redactDiagnostic(stderr.text);
+      const data = stderr.truncated
+        ? { command: args[0], exitCode, truncated: true }
+        : { command: args[0], exitCode, ...(redacted ? { text: redacted } : {}), truncated: false };
+      emit({ kind: "other", type: "harness_stderr", data });
+    }
+    throw new HarnessError("harness_failed");
+  }
+  private async command(args: string[], cwd: string, emit?: DriverContext["emit"]) {
+    const child = this.children.spawn(this.options.executable, args, {
+      cwd,
+      env: this.options.env,
+    });
+    const readStderr = this.readBoundedStderr(child.stderr);
     const exited = new Promise<number | null>((resolve) => {
       child.once("exit", resolve);
       child.once("error", () => resolve(null));
@@ -186,21 +204,76 @@ export class OpenCodeDriver implements Driver {
       }
       const exitCode = await exited;
       const stderr = await readStderr;
-      if (exitCode !== 0) {
-        if (emit && (stderr.truncated || stderr.text || exitCode !== null)) {
-          const redacted = stderr.truncated || !stderr.text ? "" : this.redactDiagnostic(stderr.text);
-          const data = stderr.truncated
-            ? { command: args[0], exitCode, truncated: true }
-            : { command: args[0], exitCode, ...(redacted ? { text: redacted } : {}), truncated: false };
-          emit({ kind: "other", type: "harness_stderr", data });
-        }
-        throw new HarnessError("harness_failed");
-      }
+      if (exitCode !== 0) this.failCommand(args, exitCode, stderr, emit);
       return Buffer.concat(parts).toString("utf8");
     } finally {
       clearTimeout(timer);
       await this.children.release(child);
       await readStderr;
+    }
+  }
+  private async exportCommand(args: string[], cwd: string, emit?: DriverContext["emit"]) {
+    const sessionsDir = join(this.options.root, "sessions");
+    await mkdir(sessionsDir, { recursive: true, mode: 0o700 });
+    const outPath = join(sessionsDir, `.export-${crypto.randomUUID()}.tmp`);
+    let child: ReturnType<ChildOwner["spawnWithStdoutFd"]> | undefined;
+    let readStderr: Promise<{ text: string; truncated: boolean }> | undefined;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let sizeGuard: ReturnType<typeof setInterval> | undefined;
+    try {
+      const handle = await open(outPath, "wx", 0o600);
+      try {
+        child = this.children.spawnWithStdoutFd(
+          this.options.executable,
+          args,
+          { cwd, env: this.options.env },
+          handle.fd,
+        );
+      } finally {
+        await handle.close();
+      }
+      readStderr = this.readBoundedStderr(child.stderr);
+      const exited = new Promise<number | null>((resolve) => {
+        child!.once("exit", resolve);
+        child!.once("error", () => resolve(null));
+      });
+      const limitBytes = this.maxStdoutBytes;
+      let exceededBytes: number | null = null;
+      timer = setTimeout(() => child?.kill("SIGKILL"), 30_000);
+      sizeGuard = setInterval(() => {
+        void lstat(outPath)
+          .then((info) => {
+            if (info.size > limitBytes) {
+              exceededBytes = info.size;
+              child?.kill("SIGKILL");
+            }
+          })
+          .catch(() => {});
+      }, 100);
+      child.stdin.end();
+      const exitCode = await exited;
+      clearInterval(sizeGuard);
+      sizeGuard = undefined;
+      await this.children.release(child);
+      const stderr = await readStderr;
+      const info = await lstat(outPath);
+      if (exceededBytes !== null || info.size > limitBytes) {
+        this.emitProtocolDiagnostic(emit, {
+          command: args[0] ?? "unknown",
+          stage: "stdout_limit",
+          stdoutBytes: Math.max(exceededBytes ?? 0, info.size),
+          limitBytes,
+        });
+        throw new HarnessError("invalid_harness_protocol");
+      }
+      if (exitCode !== 0) this.failCommand(args, exitCode, stderr, emit);
+      return await readFile(outPath, "utf8");
+    } finally {
+      if (timer) clearTimeout(timer);
+      if (sizeGuard) clearInterval(sizeGuard);
+      if (child) await this.children.release(child);
+      if (readStderr) await readStderr;
+      await rm(outPath, { force: true });
     }
   }
   private async restore(id: string, cwd: string, emit?: DriverContext["emit"]) {
@@ -253,7 +326,7 @@ export class OpenCodeDriver implements Driver {
     );
   }
   private async exportSession(id: string, cwd: string, emit?: DriverContext["emit"]) {
-    const raw = await this.command(["export", id], cwd, emit);
+    const raw = await this.exportCommand(["export", id], cwd, emit);
     const stdoutBytes = Buffer.byteLength(raw, "utf8");
     let saved: unknown;
     try {
@@ -342,7 +415,7 @@ export class OpenCodeDriver implements Driver {
     let waiting = false;
     const steers: string[] = [];
     const rateLimitWait = new ModelRateLimitWait();
-    const startNative = async (context: DriverContext): Promise<Turn> => {
+    const startNative = async (context: DriverContext) => {
       const observer = await (this.options.createRetryObserver ?? createOpenCodeRetryObserver)(
         { ...context, request: { ...context.request, cwd: context.request.cwd ?? this.options.cwd } },
         rateLimitWait,

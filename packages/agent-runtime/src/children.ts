@@ -1,13 +1,19 @@
-import { type ChildProcessWithoutNullStreams, type SpawnOptionsWithoutStdio, spawn } from "node:child_process";
+import { type ChildProcess, type SpawnOptionsWithoutStdio, spawn } from "node:child_process";
 import { groupState, type ProcessIdentity, processIdentity } from "./processes.ts";
+
+export type ChildProcessWithStdoutFd = ChildProcess & {
+  stdin: NonNullable<ChildProcess["stdin"]>;
+  stdout: null;
+  stderr: NonNullable<ChildProcess["stderr"]>;
+};
+
 /** Keeps ownership until exit AND process-group quiescence, not merely until stream close. */
 export class ChildOwner {
   private children = new Map<
-    ChildProcessWithoutNullStreams,
+    ChildProcess,
     { identity?: ProcessIdentity; ready: Promise<void>; closed: Promise<void> }
   >();
-  spawn(command: string, args: string[], options: SpawnOptionsWithoutStdio) {
-    const child = spawn(command, args, { ...options, detached: true, stdio: "pipe" });
+  private track<T extends ChildProcess>(child: T) {
     const state: { identity?: ProcessIdentity; ready: Promise<void>; closed: Promise<void> } = {
       ready: Promise.resolve(),
       closed: Promise.resolve(),
@@ -24,15 +30,27 @@ export class ChildOwner {
       child.once("close", () => resolve());
       child.once("error", () => resolve());
     });
-    child.stdin.on("error", () => {});
+    child.stdin?.on("error", () => {});
     this.children.set(child, state);
     return child;
   }
-  async release(child: ChildProcessWithoutNullStreams) {
+  spawn(command: string, args: string[], options: SpawnOptionsWithoutStdio) {
+    return this.track(spawn(command, args, { ...options, detached: true, stdio: "pipe" }));
+  }
+  spawnWithStdoutFd(command: string, args: string[], options: SpawnOptionsWithoutStdio, stdoutFd: number) {
+    return this.track(
+      spawn(command, args, {
+        ...options,
+        detached: true,
+        stdio: ["pipe", stdoutFd, "pipe"],
+      }) as ChildProcessWithStdoutFd,
+    );
+  }
+  async release(child: ChildProcess) {
     const state = this.children.get(child);
     if (!state) return;
     await state.ready;
-    child.stdin.end();
+    child.stdin?.end();
     let timer: ReturnType<typeof setTimeout> | undefined;
     await Promise.race([
       state.closed,
