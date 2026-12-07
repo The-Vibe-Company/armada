@@ -1,15 +1,15 @@
 import { describe, expect, test } from "bun:test";
 import {
+  assertDurableVolumeSupported,
   type CreateDurableAgentRequest,
   DURABLE_ACTOR_PROTOCOL,
   type DurableAgent,
-  durableAgentOperations,
+  durableActorHttpRoutes,
 } from "@armada/core";
 import {
-  assertDurableVolumeSupported,
-  durableAgentOperations as contractOperations,
+  DURABLE_ACTOR_PROTOCOL as CONTRACT_PROTOCOL,
   durableActorEvent,
-  durableActorHttpRoutes,
+  durableAgentOperations,
 } from "@armada/core/contract";
 import { capabilities } from "@armada/core/machine-capabilities";
 
@@ -45,8 +45,8 @@ const event = { type: "sync.requested", payload: { items: [42, null] }, idempote
 const { create, list, get, enqueueEvent, archive, selfAlarm, selfEmit, selfSpawnChild, selfIdle } =
   durableAgentOperations;
 
-test("both entry points share the durable agent contracts and actor HTTP protocol", () => {
-  expect(durableAgentOperations).toBe(contractOperations);
+test("both entry points share the actor HTTP protocol", () => {
+  expect(DURABLE_ACTOR_PROTOCOL).toBe(CONTRACT_PROTOCOL);
   expect(DURABLE_ACTOR_PROTOCOL).toBe("armada-actor-http@1");
   expect(durableActorHttpRoutes).toEqual({
     health: { method: "GET", path: "/health" },

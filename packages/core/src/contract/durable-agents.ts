@@ -1,21 +1,13 @@
 import { z } from "zod";
+import { DEFAULT_DURABLE_IDLE_TIMEOUT_SECONDS, DEFAULT_DURABLE_STATE_DIR } from "../durable-agents.ts";
 import { assertDurableVolumeSupported, capabilities } from "../machine-capabilities.ts";
 import { CONTROL_BODY_MAX_BYTES } from "../public-control-routes.ts";
 import { SANDBOX_PLACEMENT_PROVIDERS } from "../sandbox-provider.ts";
 import type { Operation } from "./index.ts";
 import { launchExternalRef } from "./launch.ts";
 
+export * from "../durable-agents.ts";
 export { assertDurableVolumeSupported };
-
-export const DURABLE_ACTOR_PROTOCOL = "armada-actor-http@1";
-export const DEFAULT_DURABLE_STATE_DIR = "/var/lib/armada-state";
-export const DEFAULT_DURABLE_IDLE_TIMEOUT_SECONDS = 45;
-
-export const durableActorHttpRoutes = {
-  health: { method: "GET", path: "/health" },
-  events: { method: "POST", path: "/events" },
-  drain: { method: "POST", path: "/drain" },
-} as const;
 
 const id = z.uuid();
 const timestamp = z.iso.datetime({ offset: true });
