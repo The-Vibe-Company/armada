@@ -20,6 +20,7 @@ import {
   streamSandboxEvents,
 } from "@armada/core/contract";
 import { type ModelCredentialKind, runtimeHarnessSupported } from "@armada/core/harnesses";
+import type { Database } from "../../../packages/core/src/database.types";
 import { largeSandboxExpiry } from "./fixture-expiry";
 
 /**
@@ -847,13 +848,13 @@ function canOpenSandbox(row: Row, userId: string): boolean {
  * `public.sandbox_list_metadata()` of the #680 contract: every sandbox of the caller's current organizations, as the
  * exact `SandboxListMetadata` allowlist, whoever owns it and whatever its legacy visibility or golden.
  */
-function sandboxListMetadata(userId: string): Row[] {
+function sandboxListMetadata(userId: string, orgId?: string): Row[] {
   if (state.hideSandboxInventory) return [];
   // As PostgREST serializes timestamptz.
   const at = (value: unknown) =>
-    typeof value === "string" ? new Date(value).toISOString().replace(/\.\d{3}Z$/, "+00:00") : null;
+    typeof value === "string" ? new Date(value).toISOString().replace(/(?:\.000)?Z$/, "+00:00") : null;
   return state.sandboxes
-    .filter((row) => isMember(row.org_id, userId))
+    .filter((row) => (orgId === undefined || row.org_id === orgId) && isMember(row.org_id, userId))
     .map((row) => {
       const open = canOpenSandbox(row, userId);
       const effective = (row.machine_size as { effective?: unknown } | null | undefined)?.effective;
@@ -884,6 +885,111 @@ function sandboxListMetadata(userId: string): Row[] {
         canManage: open,
       };
     });
+}
+
+type PageArgs = Database["public"]["Functions"]["sandbox_list_metadata_page"]["Args"];
+type SummaryArgs = Database["public"]["Functions"]["sandbox_list_summary"]["Args"];
+
+function sandboxListEntries(args: SummaryArgs, userId: string) {
+  const query = args.search_query?.replace(/^ +| +$/g, "").toLowerCase() ?? "";
+  const working = new Set<string | null>(args.working_ids?.map((id) => id?.toLowerCase() ?? null));
+  const waiting = new Set(args.waiting_ids?.map((id) => id?.toLowerCase()));
+  const selections = {
+    status: args.target_statuses,
+    provider: args.target_providers,
+    harness: args.target_harnesses,
+    model: args.target_models,
+    owner: args.target_owners?.map((owner) => owner?.toLowerCase()),
+    size: args.target_sizes,
+  };
+
+  return sandboxListMetadata(userId, args.target_org?.toLowerCase() ?? "").map((row) => {
+    const sid = String(row.id);
+    const live = row.status !== "deleted";
+    const facets = {
+      status: String(row.status),
+      provider: String(row.provider),
+      harness: String(row.harness),
+      model: String(row.model ?? "unknown"),
+      owner: String(row.ownerId),
+      size: String(row.machineSize ?? "unknown"),
+    };
+    const missed = (Object.keys(facets) as (keyof typeof facets)[]).filter((key) => {
+      const selected = selections[key];
+      return selected != null && !selected.includes(facets[key]);
+    });
+    return {
+      row,
+      live,
+      facets,
+      missed,
+      inUniverse: args.include_deleted === true || live,
+      search: [sid, row.providerSandboxId, row.displayLabel].some((value) =>
+        String(value ?? "")
+          .toLowerCase()
+          .includes(query),
+      ),
+      tabs: {
+        all: true,
+        active: ["starting", "ready", "running", "stopping"].includes(facets.status) || working.has(sid),
+        need: waiting.has(sid),
+        stopped: row.status === "stopped" && !working.has(sid) && !working.has(null),
+        failed: row.status === "failed",
+      },
+    };
+  });
+}
+
+function sandboxMetadataPage(args: PageArgs, userId: string) {
+  const tab = args.activity_tab ?? "all";
+  const direction = args.sort_order === "oldest" ? 1 : -1;
+  const offset = Math.max(args.row_offset ?? 0, 0);
+  const limit = Math.min(Math.max(args.row_limit ?? 50, 1), 500);
+  return sandboxListEntries(args, userId)
+    .filter(
+      ({ inUniverse, search, missed, tabs }) =>
+        inUniverse && search && !missed.length && tabs[tab as keyof typeof tabs] !== false,
+    )
+    .map(({ row }) => row)
+    .sort(
+      (a, b) =>
+        direction * (Date.parse(String(a.createdAt)) - Date.parse(String(b.createdAt))) ||
+        String(a.id).localeCompare(String(b.id)),
+    )
+    .slice(offset, offset + limit);
+}
+
+function sandboxListSummary(args: SummaryArgs, userId: string) {
+  const counts = { all: 0, active: 0, need: 0, stopped: 0, failed: 0 };
+  const facets = {
+    status: new Map<string, number>(),
+    provider: new Map<string, number>(),
+    harness: new Map<string, number>(),
+    model: new Map<string, number>(),
+    owner: new Map<string, number>(),
+    size: new Map<string, number>(),
+  };
+  const entries = sandboxListEntries(args, userId);
+  for (const { live, inUniverse, search, missed, tabs, facets: values } of entries) {
+    const statusMatch = live || args.target_statuses != null;
+    if (inUniverse && search && statusMatch && !missed.length) {
+      for (const tab of Object.keys(counts) as (keyof typeof counts)[]) {
+        if (tabs[tab]) counts[tab]++;
+      }
+    }
+    for (const key of Object.keys(facets) as (keyof typeof facets)[]) {
+      if (!inUniverse && key !== "status") continue;
+      const value = values[key];
+      const match = search && (key === "status" || statusMatch) && missed.every((filter) => filter === key);
+      facets[key].set(value, (facets[key].get(value) ?? 0) + Number(match));
+    }
+  }
+  return {
+    inventoryTotal: entries.filter(({ live }) => live).length,
+    total: counts.all,
+    counts,
+    facets: Object.fromEntries(Object.entries(facets).map(([key, values]) => [key, Object.fromEntries(values)])),
+  };
 }
 
 /** PostgREST's filters, first order key, range and exact count over rows a function returned. */
@@ -1239,6 +1345,10 @@ async function rest(request: Request, url: URL): Promise<Response> {
 
 function rpc(name: string, args: Row, userId: string): Response {
   switch (name) {
+    case "sandbox_list_metadata_page":
+      return json(sandboxMetadataPage(args as PageArgs, userId));
+    case "sandbox_list_summary":
+      return json(sandboxListSummary(args as SummaryArgs, userId));
     case "sandbox_detail_status": {
       const sandbox = state.sandboxes.find((row) => row.id === args.target_id && row.org_id === args.target_org);
       return json(sandbox && canOpenSandbox(sandbox, userId) ? sandbox.status : null);
@@ -3499,10 +3609,8 @@ function fixtureGoogleSignIn(path: string, body: Row, request: Request) {
   return json({ account: { id: row.id, name: row.name, kind: row.kind, createdAt: now, version: row.version } });
 }
 
-const server = Bun.serve({
-  port: PORT,
-  hostname: "127.0.0.1",
-  async fetch(request) {
+export const mockSupabase = {
+  async fetch(request: Request) {
     const url = new URL(request.url);
     if (Buffer.byteLength(url.pathname + url.search, "utf8") > MAX_REQUEST_TARGET_BYTES)
       return new Response("Bad Request", { status: 400 });
@@ -3702,6 +3810,9 @@ const server = Bun.serve({
     if (url.pathname === "/health") return json({ ok: true });
     return json({ message: "not found" }, 404);
   },
-});
+};
 
-console.log(`mock supabase listening on ${server.port}`);
+if (import.meta.main) {
+  const server = Bun.serve({ port: PORT, hostname: "127.0.0.1", fetch: mockSupabase.fetch });
+  console.log(`mock supabase listening on ${server.port}`);
+}
