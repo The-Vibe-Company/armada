@@ -315,14 +315,11 @@ export async function removeAccount(_previous: ActionResult | null, data: FormDa
 }
 
 /** A tiny runtime check: no secret input and no automatic machine launch/resume. */
-export async function loadConnectionTestChoices(
-  orgId: string,
-  accountId: string,
-  version: number,
-): Promise<ConnectionTestChoices> {
-  if (!isUuid(accountId) || !Number.isInteger(version) || version < 1) return { state: "unavailable" };
+export async function loadConnectionTestChoices(orgId: string, accountId: string, version: number) {
+  const unavailable = { state: "unavailable" } satisfies ConnectionTestChoices;
+  if (!isUuid(accountId) || !Number.isInteger(version) || version < 1) return unavailable;
   const selected = await selectedOrganization();
-  if (!selected || selected.org.id !== orgId) return { state: "unavailable" };
+  if (!selected || selected.org.id !== orgId) return unavailable;
   const list = await listSelectedAccounts();
   const account = list.state === "ready" ? list.accounts.find((item) => item.id === accountId) : undefined;
   if (
@@ -331,7 +328,7 @@ export async function loadConnectionTestChoices(
     account.borrowed ||
     (account.scope === "org" && selected.role !== "admin")
   )
-    return { state: "unavailable" };
+    return unavailable;
   return readConnectionTestChoices([account]);
 }
 

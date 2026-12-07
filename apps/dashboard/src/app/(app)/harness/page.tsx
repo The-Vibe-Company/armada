@@ -27,7 +27,6 @@ export default async function HarnessPage({
   searchParams?: Promise<Record<string, string | string[] | undefined>>;
 }) {
   const borrowing = Promise.all([loadTeamSubscriptions(), loadCreditBorrows()]);
-  // The accounts state can render an error or setup prompt without consuming this result.
   void borrowing.catch(() => undefined);
   const [selected, accounts, resolvedSearchParams] = await Promise.all([
     selectedOrganization(),
@@ -49,7 +48,7 @@ export default async function HarnessPage({
         )}
       </PageHeader>
 
-      <Suspense fallback={<ModelsSkeleton />}>
+      <Suspense fallback={<Skeleton role="status" aria-label="Loading model accounts" className="h-40 w-full" />}>
         <HarnessSections
           list={accounts}
           selected={selected}
@@ -59,15 +58,6 @@ export default async function HarnessPage({
         />
       </Suspense>
     </>
-  );
-}
-
-function ModelsSkeleton() {
-  return (
-    <div role="status" aria-label="Loading model accounts" className="grid gap-4 md:grid-cols-2">
-      <Skeleton className="h-40" />
-      <Skeleton className="h-40" />
-    </div>
   );
 }
 

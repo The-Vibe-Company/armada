@@ -11,7 +11,6 @@ import { usageRevision } from "@/lib/usage-revision";
 
 const CONVERSATION_PAGE_LIMIT = 200;
 
-/** Same selected organization and interior RLS as the detail page, projected for polling. */
 async function getSandboxForConversation(supabase: Supabase, id: string) {
   const selected = await selectedOrganization();
   if (!selected) return null;

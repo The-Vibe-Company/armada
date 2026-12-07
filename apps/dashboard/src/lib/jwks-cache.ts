@@ -7,25 +7,19 @@ const TTL_MS = 10 * 60 * 1000;
 const cached = new Map<string, { jwks: Jwks; expiresAt: number }>();
 const pending = new Map<string, Promise<Jwks | undefined>>();
 
-function signingKeyId(token: string): string | undefined {
+function signingKeyId(token: string) {
   try {
-    // This unverified header only selects a public key. Supabase still verifies the token.
     const { alg, kid } = JSON.parse(Buffer.from(token.split(".", 1)[0] ?? "", "base64url").toString()) as {
       alg?: unknown;
       kid?: unknown;
     };
     if ((alg === "RS256" || alg === "ES256") && typeof kid === "string" && kid) return kid;
   } catch {
-    // getClaims handles malformed tokens.
+    return undefined;
   }
 }
 
-async function fetchKeys(
-  endpoint: string,
-  anonKey: string,
-  fetcher: FetchKeys,
-  now: number,
-): Promise<Jwks | undefined> {
+async function fetchKeys(endpoint: string, anonKey: string, fetcher: FetchKeys, now: number) {
   try {
     const response = await fetcher(endpoint, {
       headers: { apikey: anonKey },
@@ -43,14 +37,14 @@ async function fetchKeys(
   }
 }
 
-/** Only cache project public keys. Session refresh and claims verification stay in Supabase Auth. */
 export async function claimsOptions(
   token: string,
   { url, anonKey }: { url: string; anonKey: string },
   { fetcher = fetch, now = Date.now() }: { fetcher?: FetchKeys; now?: number } = {},
-): Promise<{ jwks?: Jwks }> {
+) {
+  const fallback: { jwks?: Jwks } = {};
   const kid = signingKeyId(token);
-  if (!kid || !globalThis.crypto?.subtle) return {};
+  if (!kid || !globalThis.crypto?.subtle) return fallback;
   const endpoint = `${url.replace(/\/$/, "")}/auth/v1/.well-known/jwks.json`;
   const entry = cached.get(endpoint);
   if (entry && entry.expiresAt > now && entry.jwks.keys.some((key) => key.kid === kid)) {
@@ -62,5 +56,5 @@ export async function claimsOptions(
     pending.set(endpoint, refill);
   }
   const jwks = await refill;
-  return jwks?.keys.some((key) => key.kid === kid) ? { jwks } : {};
+  return jwks?.keys.some((key) => key.kid === kid) ? { jwks } : fallback;
 }

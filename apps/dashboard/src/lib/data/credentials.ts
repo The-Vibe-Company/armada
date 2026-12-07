@@ -10,7 +10,7 @@ function credentialRows(supabase: Supabase) {
   return supabase.from("credentials").select("id, scope, owner_id, kind, created_at").order("created_at");
 }
 
-export async function listUserCredentials(supabase: Supabase, viewerId: string): Promise<CredentialRow[]> {
+export async function listUserCredentials(supabase: Supabase, viewerId: string) {
   const { data, error } = await credentialRows(supabase).eq("scope", "user").eq("owner_id", viewerId);
   if (error) throw new Error(error.message);
   return data;
