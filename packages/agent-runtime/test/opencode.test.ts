@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { OPENCODE_ENDPOINT_ENV, parseOpenCodeEndpoint } from "@armada/core";
@@ -700,6 +700,21 @@ else if (command === "export") {
     process.stdout.write(JSON.stringify({ info: { id: "wrong-secret-export-value" }, messages: "not-an-array" }));
     process.exit(0);
   }
+  if (process.env.EXPORT_MODE === "large_json") {
+    const tokens = { total: null, input: 240, output: 50, reasoning: 15, cache: { read: 6272, write: 0 } };
+    process.stdout.write(JSON.stringify({
+      info: { id: "session-1" },
+      messages: [
+        {
+          info: { id: "step-1", sessionID: "session-1", role: "assistant", providerID: "armada", modelID: "morph-dsv41flash", time: { created: 2, completed: 3 }, finish: "stop", tokens },
+          parts: [
+            { id: "prt-large", sessionID: "session-1", messageID: "step-1", type: "text", text: "secret-export-value " + "z".repeat(1_500_000) },
+          ],
+        },
+      ],
+    }));
+    process.exit(0);
+  }
   const tokens = { total: null, input: 240, output: 50, reasoning: 15, cache: { read: 6272, write: 0 } };
   const parts: unknown[] = [
     { id: "prt-text", sessionID: "session-1", messageID: "step-1", type: "text", text: "secret-export-value" },
@@ -1010,6 +1025,42 @@ test("OpenCode emits bounded redacted harness_diagnostic on every invalid_harnes
       await badSession.driver.close();
     }
   } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("OpenCode captures multi-megabyte exports without pipe truncation and removes temporary export files", async () => {
+  const root = await mkdtemp(join(tmpdir(), "opencode-large-export-"));
+  const executable = await writeStrictOpenCodeExecutable(root);
+  const driverRoot = join(root, "opencode");
+  const events: import("../src/protocol.ts").DriverEvent[] = [];
+  const driver = new OpenCodeDriver({
+    createRetryObserver,
+    executable,
+    root: driverRoot,
+    cwd: root,
+    env: { PATH: process.env.PATH ?? "/usr/bin:/bin", EXPORT_MODE: "large_json" },
+    redact: createRedactor(["secret-export-value"]),
+  });
+  const context = {
+    request: { sandboxId: "s", harness: "opencode" as const, text: "hello" },
+    signal: new AbortController().signal,
+    emit: (event: import("../src/protocol.ts").DriverEvent) => events.push(event),
+    session: () => {},
+  };
+  try {
+    expect(await driver.start(context).done).toBe("finished");
+    const saved = await readFile(join(driverRoot, "sessions/session-1.json"), "utf8");
+    expect(Buffer.byteLength(saved, "utf8")).toBeGreaterThan(1_500_000);
+    expect(saved).not.toContain("secret-export-value");
+    expect(saved).toContain("[REDACTED]");
+    expect(await readdir(join(driverRoot, "sessions"))).toEqual(["session-1.json"]);
+    expect(events.filter((e) => e.kind === "other" && e.type === "harness_diagnostic")).toEqual([]);
+    expect(events.filter((e) => e.kind === "other" && e.type === "armada/turnUsage")).toEqual([
+      { kind: "other", type: "armada/turnUsage", data: expectedMorphUsage },
+    ]);
+  } finally {
+    await driver.close();
     await rm(root, { recursive: true, force: true });
   }
 });
