@@ -1,5 +1,5 @@
 import { type AgentEvent, isRecord, PROMPT_STATUSES, type SandboxStatus, type ToolCall } from "@armada/core";
-import { SANDBOX_STATUSES } from "@armada/core/contract";
+import { SANDBOX_STATUSES } from "@armada/core/sandbox-statuses";
 import { sandboxUsesRuntime } from "./sandbox-thread";
 
 const ACTIVE: readonly SandboxStatus[] = ["starting", "ready", "running", "stopping"];

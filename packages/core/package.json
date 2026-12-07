@@ -3,6 +3,7 @@
   "version": "14.21.1",
   "private": true,
   "type": "module",
+  "sideEffects": false,
   "exports": {
     ".": "./src/index.ts",
     "./account-borrows": "./src/account-borrows.ts",
@@ -24,6 +25,7 @@
     "./model-quota": "./src/model-quota.ts",
     "./relay": "./src/relay-protocol.ts",
     "./runtime": "./src/runtime-startup-failure.ts",
+    "./sandbox-statuses": "./src/sandbox-statuses.ts",
     "./server": "./src/server.ts",
     "./zai-coding-plan": "./src/zai-coding-plan.ts"
   },
