@@ -1082,7 +1082,18 @@ async function rest(request: Request, url: URL): Promise<Response> {
     const filters = new URLSearchParams(url.searchParams);
     const goldenOrg = embedGolden ? filters.get("goldens.org_id") : null;
     if (embedGolden) filters.delete("goldens.org_id");
+    const membersEmbed = "members!inner(role)";
+    const membersByOrg =
+      table === "orgs" && select?.split(",").includes(membersEmbed)
+        ? new Map(
+            visibleRows("members", userId)
+              .filter((row) => filters.get("members.user_id") === `eq.${row.user_id}`)
+              .map((row) => [row.org_id, { role: row.role }]),
+          )
+        : null;
+    if (membersByOrg) filters.delete("members.user_id");
     let rows = visibleRows(table, userId).filter((row) => matches(row, filters));
+    if (membersByOrg) rows = rows.filter((row) => membersByOrg.has(row.id));
     const order = url.searchParams.get("order");
     if (order) {
       const [column = "", direction = "asc"] = order.split(".");
@@ -1099,7 +1110,9 @@ async function rest(request: Request, url: URL): Promise<Response> {
           ?.split(",")
           .filter((column) => column !== goldenEmbed)
           .join(",") ?? null)
-      : select;
+      : membersByOrg
+        ? (select?.replace(`,${membersEmbed}`, "") ?? null)
+        : select;
     const goldens = new Map(
       embedGolden
         ? visibleRows("goldens", userId)
@@ -1109,6 +1122,7 @@ async function rest(request: Request, url: URL): Promise<Response> {
     );
     const projected = rows.map((row) => {
       const result = project(table, row, columns);
+      if (membersByOrg) return { ...result, members: [membersByOrg.get(row.id)] };
       return embedGolden ? { ...result, goldens: goldens.get(row.golden_id) ?? null } : result;
     });
     const failure = projected.find((row) => "status" in row && "code" in row && "message" in row) as Fail | undefined;

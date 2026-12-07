@@ -24,7 +24,7 @@ export function ShellSearch() {
   );
 }
 
-export function ShellToolbar({ organization, launch }: { organization: string; launch: ReactNode }) {
+export function ShellToolbar({ organization, launch }: { organization: ReactNode; launch: ReactNode }) {
   const pathname = usePathname();
   const { openMobile, triggerRef } = useSidebar();
   const destination = NAV_GROUPS.flatMap((group) => group.links).find((link) => isActiveLink(pathname, link.href));
