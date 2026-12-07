@@ -294,7 +294,7 @@ describe("durable agents", () => {
     }
   });
 
-  async function asUser<T>(userId: string, run: () => Promise<T>): Promise<T> {
+  async function asUser<T>(userId: string, run: () => Promise<T>) {
     const db = migrationDatabase.get();
     await db.query("select set_config('request.jwt.claim.sub', $1, false)", [userId]);
     await db.exec("set role authenticated");
