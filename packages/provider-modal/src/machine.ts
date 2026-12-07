@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { posix } from "node:path";
 import { type ModalBinding, machineCapacity } from "@armada/core";
 import {
   capabilities,
@@ -14,7 +15,9 @@ import { modalError, refusal } from "./errors.ts";
 import { createModalMachineInventory } from "./inventory.ts";
 import { bootstrapModalRuntime, type RuntimeTicket, validateRuntimeTicket } from "./runtime-bootstrap.ts";
 
-type Create = Parameters<Machine["create"]>[0];
+type Create = Parameters<Machine["create"]>[0] & {
+  readonly durableVolume?: { readonly name: string; readonly mountPath: string };
+};
 type Bootstrap = Parameters<Machine["bootstrap"]>[0];
 type Stop = Parameters<Machine["stop"]>[0];
 type Delete = Parameters<Machine["delete"]>[0];
@@ -23,6 +26,7 @@ type RecordEntry = {
   intent: string;
   operation: "create" | "resume";
   phase: "creating" | "allocated" | "stopping" | "stopped" | "deleting" | "deleted";
+  durableVolume?: "provisioning" | "ready";
   machineId?: string;
   retain?: boolean;
   recoveryImageId?: string;
@@ -201,6 +205,26 @@ export async function deleteModalRecoveryImage(client: Pick<ModalClient, "images
   await optional(() => client.images.delete(imageId));
 }
 
+const ARTIFACT_VOLUME_NAME = "armada-runtime-artifacts";
+
+function validateDurableVolumeName(name: string) {
+  if (!name.trim() || name.trim().toLowerCase() === ARTIFACT_VOLUME_NAME)
+    throw refusal("invalid_request", "Expected a dedicated Modal durable volume name.");
+}
+
+function validateDurableVolume({ name, mountPath }: NonNullable<Create["durableVolume"]>) {
+  validateDurableVolumeName(name);
+  if (
+    !posix.isAbsolute(mountPath) ||
+    posix.normalize(mountPath) !== mountPath ||
+    mountPath.endsWith("/") ||
+    mountPath === SHARED_ARTIFACT_CACHE_PATH ||
+    mountPath.startsWith(`${SHARED_ARTIFACT_CACHE_PATH}/`) ||
+    SHARED_ARTIFACT_CACHE_PATH.startsWith(`${mountPath}/`)
+  )
+    throw refusal("invalid_request", "Invalid Modal durable volume mount path.");
+}
+
 export function createModalMachine(options: ModalMachineOptions) {
   const { client, journal, binding, appName, deploymentId, prepareCheckpoint, resolveRuntimeTicket } = options;
   let verifiedApp: Promise<App> | undefined;
@@ -224,11 +248,15 @@ export function createModalMachine(options: ModalMachineOptions) {
     armada_generation: String(id.generation),
     armada_machine_key: key(id),
   });
+  function durableVolumes() {
+    if (!client.volumes) throw refusal("unavailable", "Modal volume management is unavailable.");
+    return client.volumes;
+  }
   function lookupArtifactVolume() {
     const volumes = client.volumes;
     if (!volumes) return Promise.resolve(undefined);
     return optional(() =>
-      volumes.fromName("armada-runtime-artifacts", {
+      volumes.fromName(ARTIFACT_VOLUME_NAME, {
         environment: binding.environment,
         createIfMissing: false,
       }),
@@ -262,6 +290,7 @@ export function createModalMachine(options: ModalMachineOptions) {
       recovery === "adopt-create" &&
       entry?.operation === "create" &&
       entry.phase === "creating" &&
+      entry.durableVolume !== "provisioning" &&
       !entry.machineId
     ) {
       id.signal?.throwIfAborted();
@@ -275,7 +304,7 @@ export function createModalMachine(options: ModalMachineOptions) {
   }
 
   async function allocate(request: Create, operation: "create" | "resume", validateSource?: () => Promise<void>) {
-    const { signal, size, computeTtlSeconds, source } = request;
+    const { signal, size, computeTtlSeconds, source, durableVolume } = request;
     signal?.throwIfAborted();
     if (
       !Number.isSafeInteger(request.generation) ||
@@ -287,13 +316,21 @@ export function createModalMachine(options: ModalMachineOptions) {
       computeTtlSeconds > capabilities("modal").maxTtlSeconds
     )
       throw refusal("invalid_request", "Invalid Modal machine allocation.");
-    const intent = digest([operation, source.kind, source.ref, size, computeTtlSeconds]);
+    if (durableVolume) validateDurableVolume(durableVolume);
+    const intent = digest([
+      operation,
+      source.kind,
+      source.ref,
+      size,
+      computeTtlSeconds,
+      ...(durableVolume ? [durableVolume.name, durableVolume.mountPath] : []),
+    ]);
     let entry = await journal.read(key(request));
+    if (entry && entry.intent !== intent) throw conflict("Modal allocation intent differs from the original request.");
     let sandbox: Sandbox | undefined;
     let freshlyCreated = false;
-    if (entry) {
+    if (entry && entry.durableVolume !== "provisioning") {
       await bound();
-      if (entry.intent !== intent) throw conflict("Modal allocation intent differs from the original request.");
       if (entry.machineId) return identity(request, entry.machineId);
       sandbox = await named(request);
       if (!sandbox) throw refusal("unavailable", "Modal create outcome is uncertain.");
@@ -305,7 +342,30 @@ export function createModalMachine(options: ModalMachineOptions) {
         lookupArtifactVolume(),
       ]);
       signal?.throwIfAborted();
-      entry = await save(request, undefined, { operation, intent, phase: "creating" });
+      const volumes: NonNullable<SandboxCreateParams["volumes"]> = {};
+      if (artifactVolume) volumes[SHARED_ARTIFACT_CACHE_PATH] = artifactVolume.withMountOptions({ readOnly: true });
+      if (durableVolume) {
+        const service = durableVolumes();
+        entry ??= await save(request, undefined, {
+          operation,
+          intent,
+          phase: "creating",
+          durableVolume: "provisioning",
+        });
+        signal?.throwIfAborted();
+        const volume = await service.fromName(durableVolume.name, {
+          environment: binding.environment,
+          createIfMissing: true,
+        });
+        volumes[durableVolume.mountPath] = volume.withMountOptions({ readOnly: false });
+        signal?.throwIfAborted();
+      }
+      entry = await save(request, entry, {
+        operation,
+        intent,
+        phase: "creating",
+        ...(durableVolume && { durableVolume: "ready" }),
+      });
       signal?.throwIfAborted();
       try {
         sandbox = await allocateModalCompute(client.sandboxes.experimentalCreate.bind(client.sandboxes), app, image, {
@@ -314,9 +374,7 @@ export function createModalMachine(options: ModalMachineOptions) {
           runtime: "vm",
           computeTtlSeconds,
           size,
-          ...(artifactVolume
-            ? { volumes: { [SHARED_ARTIFACT_CACHE_PATH]: artifactVolume.withMountOptions({ readOnly: true }) } }
-            : {}),
+          ...((artifactVolume || durableVolume) && { volumes }),
         });
       } catch (error) {
         verifiedApp = undefined;
@@ -331,7 +389,7 @@ export function createModalMachine(options: ModalMachineOptions) {
   }
 
   return {
-    create: (request) => allocate(request, "create"),
+    create: (request: Create) => allocate(request, "create"),
     async bootstrap(request) {
       request.signal?.throwIfAborted();
       const entry = await current(request, "adopt-create");
@@ -365,6 +423,8 @@ export function createModalMachine(options: ModalMachineOptions) {
     },
     async stop(request) {
       let entry = await current(request);
+      if (entry.durableVolume && request.retain)
+        throw conflict("Modal durable volume sandboxes must stop without filesystem retention.");
       if (entry.phase === "allocated")
         entry = await save(request, entry, { ...entry, phase: "stopping", retain: request.retain });
       if ((entry.phase !== "stopping" && entry.phase !== "stopped") || entry.retain !== request.retain)
@@ -379,7 +439,7 @@ export function createModalMachine(options: ModalMachineOptions) {
           if (needsSnapshot && entry.snapshotDispatched)
             throw refusal("unavailable", "Modal snapshot outcome is uncertain.");
           await stopModalCompute(sb, {
-            wait: false,
+            wait: Boolean(entry.durableVolume),
             signal: request.signal,
             ...(needsSnapshot && {
               checkpoint: {
@@ -450,6 +510,12 @@ export function createModalMachine(options: ModalMachineOptions) {
       }
       await save(request, entry, { ...entry, phase: "deleted" });
     },
+    async deleteDurableVolume(volumeName: string) {
+      validateDurableVolumeName(volumeName);
+      const service = durableVolumes();
+      await bound();
+      await optional(() => service.delete(volumeName, { environment: binding.environment }));
+    },
     async observe(request) {
       try {
         request.signal?.throwIfAborted();
@@ -466,6 +532,7 @@ export function createModalMachine(options: ModalMachineOptions) {
             !request.machineId &&
             entry?.operation === "create" &&
             entry.phase === "creating" &&
+            entry.durableVolume !== "provisioning" &&
             !entry.machineId
           ) {
             return { kind: "absent" };
@@ -491,5 +558,5 @@ export function createModalMachine(options: ModalMachineOptions) {
       }
     },
     ...createModalMachineInventory(client, appName, binding, null),
-  } satisfies Machine;
+  } satisfies Machine & { deleteDurableVolume(volumeName: string): Promise<void> };
 }

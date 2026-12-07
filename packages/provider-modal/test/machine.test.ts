@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { DEFAULT_DURABLE_STATE_DIR } from "@armada/core/durable-agents";
 import { capabilities, type MachineIdentity, SHARED_ARTIFACT_CACHE_PATH } from "@armada/core/server";
 import { ModalClient, NotFoundError, Volume } from "modal";
 import { type MachineConformanceFixture, testMachineConformance } from "../../core/test-support/machine-conformance.ts";
@@ -343,11 +344,21 @@ test("Modal Machine recovers a lost create reply with the SDK profile set to V1"
 
 function createDirectMachineHarness(options: {
   volumeLookup?: (name: string, params?: { environment?: string; createIfMissing?: boolean }) => Promise<Volume>;
+  volumeDelete?: NonNullable<SDK["volumes"]>["delete"];
   onLookup?: (kind: "app" | "image" | "volume") => Promise<void>;
+  onTerminate?: (params?: { wait?: boolean }) => void;
   failBootstrapOnce?: boolean;
 }) {
   const entries = new Map<string, Entry>();
-  const counts = { appFromName: 0, imageFromId: 0, volumeFromName: 0, sandboxFromId: 0, getTags: 0, exec: 0 };
+  const counts = {
+    appFromName: 0,
+    imageFromId: 0,
+    volumeFromName: 0,
+    sandboxFromId: 0,
+    getTags: 0,
+    exec: 0,
+    snapshot: 0,
+  };
   const createParams: CreateParams[] = [];
   let tags: Record<string, string> = {};
   let exited = false;
@@ -360,8 +371,13 @@ function createDirectMachineHarness(options: {
       return tags;
     },
     poll: async () => (exited ? 0 : null),
-    terminate: async () => {
+    terminate: async (params?: { wait?: boolean }) => {
       exited = true;
+      options.onTerminate?.(params);
+    },
+    snapshotFilesystem: async () => {
+      counts.snapshot++;
+      throw new Error("Unexpected snapshot");
     },
     exec: async () => {
       counts.exec++;
@@ -395,6 +411,7 @@ function createDirectMachineHarness(options: {
       delete: async () => {},
     },
     volumes: {
+      delete: options.volumeDelete,
       fromName: async (name: string, params?: { environment?: string; createIfMissing?: boolean }) => {
         counts.volumeFromName++;
         await options.onLookup?.("volume");
@@ -417,30 +434,32 @@ function createDirectMachineHarness(options: {
     cpClient: { sandboxListV2: async () => ({ sandboxes: [] }) },
   } as unknown as SDK;
 
-  const machine = createModalMachine({
-    client,
-    appName: "app",
-    binding: { appId: "app-id", workspace: "workspace", environment: "prod" },
-    deploymentId: "deployment",
-    journal: {
-      read: async (key) => entries.get(key),
-      compareAndSet: async (key, revision, next) => {
-        if (entries.get(key)?.revision !== revision) return false;
-        entries.set(key, next);
-        return true;
+  const open = () =>
+    createModalMachine({
+      client,
+      appName: "app",
+      binding: { appId: "app-id", workspace: "workspace", environment: "prod" },
+      deploymentId: "deployment",
+      journal: {
+        read: async (key) => entries.get(key),
+        compareAndSet: async (key, revision, next) => {
+          if (entries.get(key)?.revision !== revision) return false;
+          entries.set(key, next);
+          return true;
+        },
       },
-    },
-    resolveRuntimeTicket: async () => ({
-      serverUrl: "https://armada.invalid",
-      artifact: { sha256: "a".repeat(64), bytes: 1 },
-      cacheDir: "/home/user/runtime-cache",
-      enrolmentToken: `armada_enrol_${"b".repeat(64)}`,
-    }),
-    prepareCheckpoint: async () => {},
-  });
+      resolveRuntimeTicket: async () => ({
+        serverUrl: "https://armada.invalid",
+        artifact: { sha256: "a".repeat(64), bytes: 1 },
+        cacheDir: "/home/user/runtime-cache",
+        enrolmentToken: `armada_enrol_${"b".repeat(64)}`,
+      }),
+      prepareCheckpoint: async () => {},
+    });
 
   return {
-    machine,
+    machine: open(),
+    open,
     counts,
     createParams,
     request: {
@@ -483,6 +502,105 @@ test("Modal machine create mounts armada-runtime-artifacts read-only when presen
     },
   });
   await expect(failingVolume.machine.create(failingVolume.request)).rejects.toThrow("Modal volume lookup unavailable");
+});
+
+const durableVolume = { name: "armada-durable-actor-1", mountPath: DEFAULT_DURABLE_STATE_DIR };
+
+test("Modal machine retries actor volume provisioning and mounts it alongside read-only artifacts", async () => {
+  const artifacts = new Volume("vo_runtime_artifacts");
+  const actorState = new Volume("vo_actor_state");
+  let actorLookups = 0;
+  const harness = createDirectMachineHarness({
+    volumeLookup: async (name, params) => {
+      if (name === "armada-runtime-artifacts") {
+        expect(params).toEqual({ environment: "prod", createIfMissing: false });
+        return artifacts;
+      }
+      expect(name).toBe(durableVolume.name);
+      expect(params).toEqual({ environment: "prod", createIfMissing: true });
+      if (++actorLookups === 1) throw new Error("Lost volume provisioning response");
+      return actorState;
+    },
+  });
+  const request = { ...harness.request, durableVolume };
+  await expect(harness.machine.create(request)).rejects.toThrow("Lost volume provisioning response");
+  expect(harness.createParams).toHaveLength(0);
+
+  const successor = harness.open();
+  for (const changedVolume of [
+    undefined,
+    { ...durableVolume, name: "armada-durable-other-actor" },
+    { ...durableVolume, mountPath: "/var/lib/other-state" },
+  ]) {
+    await expect(
+      successor.create({ ...harness.request, ...(changedVolume && { durableVolume: changedVolume }) }),
+    ).rejects.toMatchObject({ code: "conflict" });
+  }
+  const created = await successor.create(request);
+  expect(await successor.create(request)).toEqual(created);
+  expect(actorLookups).toBe(2);
+  expect(harness.createParams).toHaveLength(1);
+  expect(harness.createParams[0]?.volumes).toEqual({
+    [SHARED_ARTIFACT_CACHE_PATH]: artifacts.withMountOptions({ readOnly: true }),
+    [DEFAULT_DURABLE_STATE_DIR]: actorState.withMountOptions({ readOnly: false }),
+  });
+});
+
+test("Modal durable hibernation confirms exit without snapshotting and preserves state through compute deletion", async () => {
+  const actorState = new Volume("vo_actor_state");
+  let terminations = 0;
+  const harness = createDirectMachineHarness({
+    volumeLookup: async (name) => {
+      if (name === durableVolume.name) return actorState;
+      throw new NotFoundError("No shared artifact volume");
+    },
+    volumeDelete: async () => {
+      throw new Error("Compute lifecycle attempted to delete durable state");
+    },
+    onTerminate(params) {
+      expect(params).toEqual({ wait: true });
+      terminations++;
+      throw new Error("Lost termination response");
+    },
+  });
+  const created = await harness.machine.create({ ...harness.request, durableVolume });
+  expect(harness.createParams[0]?.volumes).toEqual({ [DEFAULT_DURABLE_STATE_DIR]: actorState });
+  const successor = harness.open();
+  await expect(successor.stop({ ...created, retain: true })).rejects.toMatchObject({ code: "conflict" });
+  expect(terminations).toBe(0);
+
+  const hibernate = { ...created, retain: false };
+  await expect(successor.stop(hibernate)).rejects.toThrow("Lost termination response");
+  expect(await successor.observe(created)).toMatchObject({ kind: "present", phase: "stopped" });
+  expect(await successor.stop(hibernate)).toBeNull();
+  expect(await successor.observe(created)).toMatchObject({
+    kind: "present",
+    phase: "stopped",
+    receipt: { operation: "stop", retained: null },
+  });
+  await successor.delete({ ...created, scope: "physical-and-retained" });
+  expect(terminations).toBe(1);
+  expect(harness.counts.snapshot).toBe(0);
+});
+
+test("Modal durable volume archive treats missing volumes as success and propagates other failures", async () => {
+  const volumes = new Set([durableVolume.name, "armada-runtime-artifacts"]);
+  const harness = createDirectMachineHarness({
+    volumeDelete: async (name, params) => {
+      expect(params).toEqual({ environment: "prod" });
+      if (name === "armada-durable-unavailable") throw new Error("Volume deletion unavailable");
+      if (!volumes.delete(name)) throw new NotFoundError("Volume missing");
+    },
+  });
+  await harness.machine.deleteDurableVolume(durableVolume.name);
+  await harness.machine.deleteDurableVolume(durableVolume.name);
+  await expect(harness.machine.deleteDurableVolume("armada-runtime-artifacts")).rejects.toMatchObject({
+    code: "invalid_request",
+  });
+  expect([...volumes]).toEqual(["armada-runtime-artifacts"]);
+  await expect(harness.machine.deleteDurableVolume("armada-durable-unavailable")).rejects.toThrow(
+    "Volume deletion unavailable",
+  );
 });
 
 test("Modal machine create and bootstrap overlap lookups, reuse verified app and sandbox handles, and invalidate on error or delete", async () => {
