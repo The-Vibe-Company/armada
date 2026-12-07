@@ -2,7 +2,7 @@ import type { MemberRole, Org } from "@armada/core";
 import { redirect } from "next/navigation";
 import { cache } from "react";
 import { supabaseEnv } from "@/lib/env";
-import { claimsOptions } from "@/lib/jwks-cache";
+import { verifySessionClaims } from "@/lib/jwks-cache";
 import { createClient, type Supabase } from "@/lib/supabase/server";
 
 export type Viewer = {
@@ -22,9 +22,8 @@ export const readViewer = cache(async (): Promise<Viewer | null> => {
   const { data: stored } = await supabase.auth.getSession();
   const token = stored.session?.access_token;
   if (!token) return null;
-  const { data, error } = await supabase.auth.getClaims(token, await claimsOptions(token, supabaseEnv()));
-  const claims = data?.claims;
-  if (error || !claims?.sub) return null;
+  const claims = await verifySessionClaims(supabase.auth, token, supabaseEnv());
+  if (!claims?.sub) return null;
   return {
     id: claims.sub,
     email: typeof claims.email === "string" ? claims.email : "",
@@ -40,17 +39,13 @@ export const requireViewer = cache(async (): Promise<Viewer> => {
 });
 
 export const listMemberships = cache(async (supabase: Supabase, userId: string): Promise<Membership[]> => {
-  const [orgs, members] = await Promise.all([
-    supabase.from("orgs").select("id, name, created_at").order("name"),
-    supabase.from("members").select("org_id, role").eq("user_id", userId),
-  ]);
-  if (orgs.error) throw new Error(orgs.error.message);
-  if (members.error) throw new Error(members.error.message);
-  const roles = new Map(members.data.map((row) => [row.org_id, row.role]));
-  return orgs.data.flatMap((org) => {
-    const role = roles.get(org.id);
-    return role ? [{ org, role }] : [];
-  });
+  const { data, error } = await supabase
+    .from("orgs")
+    .select("id, name, created_at, members!inner(role)")
+    .eq("members.user_id", userId)
+    .order("name");
+  if (error) throw new Error(error.message);
+  return data.flatMap(({ members: [member], ...org }) => (member ? [{ org, role: member.role }] : []));
 });
 
 const orgMembers = cache(async (supabase: Supabase, orgId: string) => {

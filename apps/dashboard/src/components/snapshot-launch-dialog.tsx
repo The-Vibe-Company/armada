@@ -1,11 +1,16 @@
 "use client";
 
+import dynamic from "next/dynamic";
 import { useEffect, useState } from "react";
 import { readLaunchDialogOptions } from "@/app/actions/sandboxes";
-import { DiscoveredLaunchStart } from "@/components/launch-dialog";
-import { LaunchDialogContent } from "@/components/launch-surface";
+import { LaunchDialogContent } from "@/components/launch-dialog-shell";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogDescription, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
+
+const DiscoveredLaunchStart = dynamic(
+  () => import("@/components/launch-dialog").then((module) => module.DiscoveredLaunchStart),
+  { ssr: false, loading: () => <LaunchStatus message="Loading launch options…" /> },
+);
 
 type Props = { orgId: string; targetId: string };
 
@@ -45,13 +50,21 @@ function SnapshotLaunchContent({ orgId, targetId }: Props) {
   const target = options?.targets.find(({ id }) => id === targetId);
   if (options && target) return <DiscoveredLaunchStart target={target} options={options} />;
   return (
+    <LaunchStatus
+      message={
+        options === undefined
+          ? "Loading launch options…"
+          : "This starting point could not be loaded. Close and reopen to try again."
+      }
+    />
+  );
+}
+
+function LaunchStatus({ message }: { message: string }) {
+  return (
     <DialogHeader className="p-6">
       <DialogTitle>Launch a sandbox</DialogTitle>
-      <DialogDescription role="status">
-        {options === undefined
-          ? "Loading launch options…"
-          : "This starting point could not be loaded. Close and reopen to try again."}
-      </DialogDescription>
+      <DialogDescription role="status">{message}</DialogDescription>
     </DialogHeader>
   );
 }

@@ -19,7 +19,7 @@ import { costOfRow } from "@/lib/sandbox-cost";
 import type { Supabase } from "@/lib/supabase/server";
 import { scopedSandboxMetadata } from "./sandbox-inventory";
 import { selectedOrganization } from "./selected-org";
-import type { Viewer } from "./viewer";
+import { requireViewer, type Viewer } from "./viewer";
 
 // Explicit JWT projection: schema additions must be reviewed before becoming dashboard data.
 const SANDBOXES_COLUMNS =
@@ -104,12 +104,25 @@ export async function getDockerSandboxDetail(viewer: Viewer, sandbox: SandboxDet
   }
 }
 
-/** RLS limits the kinds to accounts the viewer can read. Missing accounts retain API-equivalent pricing. */
-async function readReadableCredentialKinds(supabase: Supabase, usedCredentialIds: readonly string[]) {
-  const rows = await boundedEnrichment("credentialKinds", usedCredentialIds, (ids) =>
-    supabase.from("credentials").select("id,kind").in("id", ids),
-  );
-  return new Map<string, CredentialKind>(rows.map(({ id, kind }) => [id, kind]));
+/** RLS limits credential kinds to readable accounts. Only the selected org and the viewer's own accounts are relevant. */
+async function readReadableCredentialKinds(supabase: Supabase, scope: "org" | "user", ownerId: string) {
+  const kinds = new Map<string, CredentialKind>();
+  const pageSize = 500;
+  for (let offset = 0; ; offset += pageSize) {
+    const { data, error } = await supabase
+      .from("credentials")
+      .select("id,kind")
+      .eq("scope", scope)
+      .eq("owner_id", ownerId)
+      .order("id")
+      .range(offset, offset + pageSize - 1);
+    if (error) {
+      console.error("Dashboard enrichment failed: credentialKinds");
+      return kinds;
+    }
+    for (const { id, kind } of data) kinds.set(id, kind);
+    if (data.length < pageSize) return kinds;
+  }
 }
 
 /** Only user-JWT-readable billing metadata; absent/private accounts and failed reads remain unavailable. */
@@ -136,22 +149,24 @@ export async function listSandboxEnrichment(
   const readableIds = rows.filter(({ id, canOpen }) => canOpen && isUuid(id)).map(({ id }) => id);
   const enrichment = new Map<string, { cost?: SandboxCost; hostId: string | null; snapshot?: string }>();
   if (readableIds.length === 0) return enrichment;
-  const data = await boundedEnrichment("listSandboxEnrichment", readableIds, (ids) =>
-    supabase
-      .from("sandboxes")
-      .select(
-        "id,harness,credential_id,usage_turns,usage_runtime_seconds,usage_running_since,docker_host_id,goldens!sandboxes_golden_id_fkey(name)",
-      )
-      .eq("org_id", orgId)
-      .eq("goldens.org_id", orgId)
-      .in("id", ids),
-  );
-  const usedCredentialIds = data.flatMap(({ credential_id }) => (credential_id ? [credential_id] : []));
-  const kinds = await readReadableCredentialKinds(supabase, usedCredentialIds);
+  const [data, orgKinds, viewerKinds] = await Promise.all([
+    boundedEnrichment("listSandboxEnrichment", readableIds, (ids) =>
+      supabase
+        .from("sandboxes")
+        .select(
+          "id,harness,credential_id,usage_turns,usage_runtime_seconds,usage_running_since,docker_host_id,goldens!sandboxes_golden_id_fkey(name)",
+        )
+        .eq("org_id", orgId)
+        .eq("goldens.org_id", orgId)
+        .in("id", ids),
+    ),
+    readReadableCredentialKinds(supabase, "org", orgId),
+    requireViewer().then(({ id }) => readReadableCredentialKinds(supabase, "user", id)),
+  ]);
   for (const { goldens, docker_host_id, ...row } of data) {
-    const cost = isHarness(row.harness)
-      ? costOfRow({ ...row, harness: row.harness }, kinds.get(row.credential_id ?? "") ?? null)
-      : undefined;
+    const credentialId = row.credential_id ?? "";
+    const kind = orgKinds.get(credentialId) ?? viewerKinds.get(credentialId) ?? null;
+    const cost = isHarness(row.harness) ? costOfRow({ ...row, harness: row.harness }, kind) : undefined;
     enrichment.set(row.id, {
       ...(cost && { cost }),
       hostId: docker_host_id,
