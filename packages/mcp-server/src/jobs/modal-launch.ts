@@ -1731,7 +1731,13 @@ async function dispatchModalLaunch(
           if (!(await target())) throw new ModalBootstrapRefused("Boat launch dispatch is no longer authorized.");
         },
       )
-    : createModalMachine({ ...plan.machine, journal, ...modalTicket, creatingAbsenceEligible });
+    : createModalMachine({
+        ...plan.machine,
+        journal,
+        ...modalTicket,
+        creatingAbsenceEligible,
+        fallbackDurableVolumeMountPath: plan.allocation.durableVolume?.mountPath,
+      });
   const reconcile = async () => ({ kind: "reconcile", observation: await machine.observe(incarnation) }) as const;
 
   const current = reconciliationOnly ? undefined : await beforeProviderMutation(context, recovering, target);

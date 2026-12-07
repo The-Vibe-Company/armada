@@ -8,7 +8,12 @@ async function flushMicrotasks(rounds = 100) {
   for (let i = 0; i < rounds; i++) await Promise.resolve();
 }
 
-function makeFixture(mode: "warm" | "shared" | "download-failure") {
+const stateDir = "/var/lib/armada-state";
+
+function makeFixture(
+  mode: "warm" | "shared" | "download-failure",
+  mount?: "directory" | "file" | "symlink" | "symlink-parent",
+) {
   const executable = Buffer.from("verified runtime binary");
   const artifact = {
     sha256: crypto.createHash("sha256").update(executable).digest("hex"),
@@ -32,11 +37,19 @@ function makeFixture(mode: "warm" | "shared" | "download-failure") {
     artifact,
     cacheDir,
     mode === "shared" ? sharedDir : undefined,
+    mount ? stateDir : undefined,
   );
 
   const fsPromises = {
     async lstat(path: string) {
-      if (path === "/home/user") return { uid: 1000, gid: 1000 };
+      if (path === "/home/user") return { uid: 1001, gid: 1002 };
+      if (path === stateDir) {
+        events.push("inspect:state");
+        return {
+          isDirectory: () => mount !== "file" && mount !== "symlink",
+          isSymbolicLink: () => mount === "symlink",
+        };
+      }
       if (path === cacheDir) return { isDirectory: () => true, isSymbolicLink: () => false, mode: 0o40700 };
       if (path === targetPath) {
         events.push("verify:target");
@@ -48,6 +61,14 @@ function makeFixture(mode: "warm" | "shared" | "download-failure") {
     },
     async mkdir() {},
     async open(path: string, flags: string | number) {
+      if (path === stateDir) {
+        return {
+          fd: 27,
+          chown: async (uid: number, gid: number) => void events.push(`state:chown:${uid}:${gid}`),
+          chmod: async (mode: number) => void events.push(`state:chmod:${mode.toString(8)}`),
+          close: async () => {},
+        };
+      }
       if (flags === "wx") {
         const chunks: Buffer[] = [];
         return {
@@ -66,6 +87,10 @@ function makeFixture(mode: "warm" | "shared" | "download-failure") {
         createReadStream: () => [data],
         close: async () => {},
       };
+    },
+    async readlink(path: string) {
+      if (path !== "/proc/self/fd/27") throw enoent();
+      return mount === "symlink-parent" ? "/etc/actor-state" : stateDir;
     },
     async rename(from: string, to: string) {
       const data = files.get(from);
@@ -168,6 +193,40 @@ describe("runtimeBootstrapScript", () => {
       }
     },
   );
+
+  test("gives the runtime user private access to the durable mount before spawning", async () => {
+    const f = makeFixture("warm", "directory");
+    try {
+      await flushMicrotasks();
+      expect(f.processObj.exitCode).toBe(0);
+      expect(f.events.slice(-4)).toEqual(["inspect:state", "state:chown:1001:1002", "state:chmod:700", "spawn"]);
+    } finally {
+      f.resolveAllProgress();
+      await f.runPromise;
+    }
+  });
+
+  test.each(["file", "symlink", "symlink-parent"] as const)("refuses an unsafe durable mount (%s)", async (mount) => {
+    const f = makeFixture("warm", mount);
+    await flushMicrotasks();
+    f.resolveAllProgress();
+    await f.runPromise;
+    expect(f.processObj.exitCode).toBe(1);
+    expect(f.events.slice(-2)).toEqual(["inspect:state", "progress:bootstrap_failed"]);
+    expect(f.spawned).toEqual([]);
+  });
+
+  test("refuses a reserved durable mount before generating bootstrap code", () => {
+    expect(() =>
+      runtimeBootstrapScript(
+        "https://armada.example",
+        { sha256: "a".repeat(64), bytes: 1 },
+        "/cache",
+        undefined,
+        "/etc/actor-state",
+      ),
+    ).toThrow();
+  });
 
   test("awaits bootstrap_failed before exiting with code 1 when artifact installation fails", async () => {
     const f = makeFixture("download-failure");

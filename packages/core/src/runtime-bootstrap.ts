@@ -1,10 +1,27 @@
+import { durableStateDir as durableStateDirSchema } from "./contract/durable-agents.ts";
+
 /** Public artifact metadata only; the single-use private ticket is read from stdin. */
 export function runtimeBootstrapScript(
   serverUrl: string,
   artifact: { sha256: string; bytes: number },
   cacheDir: string,
   sharedDir?: string,
+  durableStateDir?: string,
 ): string {
+  const prepareDurableMount =
+    durableStateDir === undefined
+      ? ""
+      : `
+ const stateDir=${JSON.stringify(durableStateDirSchema.parse(durableStateDir))};
+ const state=await fs.lstat(stateDir);
+ if(!state.isDirectory()||state.isSymbolicLink())throw Error('unsafe');
+ const mount=await fs.open(stateDir,constants.O_RDONLY|constants.O_DIRECTORY|constants.O_NOFOLLOW);
+ try{
+  // Check the opened directory's path before changing ownership by descriptor.
+  if(await fs.readlink('/proc/self/fd/'+mount.fd)!==stateDir)throw Error('unsafe');
+  await mount.chown(owner.uid,owner.gid);
+  await mount.chmod(0o700);
+ }finally{await mount.close();}`;
   return `const fs=require('node:fs/promises'), crypto=require('node:crypto'), cp=require('node:child_process');
 const origin=${JSON.stringify(serverUrl)}, artifact=${JSON.stringify(artifact)};
 let report=async()=>{};
@@ -59,7 +76,7 @@ let report=async()=>{};
   await install(response.body);
  }
  void report('artifact_verified');
- await fs.chmod(target,0o700);await fs.chown(root,owner.uid,owner.gid);await fs.chown(target,owner.uid,owner.gid);
+ await fs.chmod(target,0o700);await fs.chown(root,owner.uid,owner.gid);await fs.chown(target,owner.uid,owner.gid);${prepareDurableMount}
  const child=cp.spawn(target,['dialout'],{detached:true,uid:owner.uid,gid:owner.gid,cwd:home,env:{HOME:home,PATH:'/usr/local/bin:/usr/bin:/bin'},stdio:['pipe','ignore','ignore']});
  await new Promise((resolve,reject)=>{child.once('error',reject);child.once('spawn',resolve);});
  await new Promise((resolve,reject)=>{child.stdin.once('error',reject);child.stdin.end(JSON.stringify(ticket),resolve);});

@@ -131,7 +131,7 @@ export function durableWorkers(
       grpcMiddleware: [
         async function* (call, options) {
           const bounded = { ...options, signal, retries: 0 };
-          yield* call.next(call.request, bounded);
+          return yield* call.next(call.request, bounded);
         },
       ],
     });

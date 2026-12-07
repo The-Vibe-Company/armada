@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
-import { posix } from "node:path";
 import { type ModalBinding, machineCapacity } from "@armada/core";
+import { durableStateDir } from "@armada/core/contract/durable-agents";
 import {
   capabilities,
   type Machine,
@@ -27,6 +27,7 @@ type RecordEntry = {
   operation: "create" | "resume";
   phase: "creating" | "allocated" | "stopping" | "stopped" | "deleting" | "deleted";
   durableVolume?: "provisioning" | "ready";
+  durableVolumeMountPath?: string;
   machineId?: string;
   retain?: boolean;
   recoveryImageId?: string;
@@ -51,6 +52,7 @@ export interface ModalMachineOptions {
   resolveRuntimeTicket(request: Bootstrap): Promise<RuntimeTicket | null>;
   prepareCheckpoint?(request: Stop, sandbox: Sandbox): Promise<void>;
   creatingAbsenceEligible?: boolean;
+  fallbackDurableVolumeMountPath?: string | undefined;
 }
 
 function digest(value: unknown) {
@@ -214,14 +216,7 @@ function validateDurableVolumeName(name: string) {
 
 function validateDurableVolume({ name, mountPath }: NonNullable<Create["durableVolume"]>) {
   validateDurableVolumeName(name);
-  if (
-    !posix.isAbsolute(mountPath) ||
-    posix.normalize(mountPath) !== mountPath ||
-    mountPath.endsWith("/") ||
-    mountPath === SHARED_ARTIFACT_CACHE_PATH ||
-    mountPath.startsWith(`${SHARED_ARTIFACT_CACHE_PATH}/`) ||
-    SHARED_ARTIFACT_CACHE_PATH.startsWith(`${mountPath}/`)
-  )
+  if (!durableStateDir.safeParse(mountPath).success)
     throw refusal("invalid_request", "Invalid Modal durable volume mount path.");
 }
 
@@ -351,6 +346,7 @@ export function createModalMachine(options: ModalMachineOptions) {
           intent,
           phase: "creating",
           durableVolume: "provisioning",
+          durableVolumeMountPath: durableVolume.mountPath,
         });
         signal?.throwIfAborted();
         const volume = await service.fromName(durableVolume.name, {
@@ -364,7 +360,7 @@ export function createModalMachine(options: ModalMachineOptions) {
         operation,
         intent,
         phase: "creating",
-        ...(durableVolume && { durableVolume: "ready" }),
+        ...(durableVolume && { durableVolume: "ready", durableVolumeMountPath: durableVolume.mountPath }),
       });
       signal?.throwIfAborted();
       try {
@@ -414,6 +410,9 @@ export function createModalMachine(options: ModalMachineOptions) {
             validateRuntimeTicket(ticket),
             ticket,
             "Enrolled Modal bootstrap failed; reconcile the runtime binding.",
+            entry.durableVolume === "ready"
+              ? (entry.durableVolumeMountPath ?? options.fallbackDurableVolumeMountPath)
+              : undefined,
           );
       } catch (error) {
         createdSandboxes.delete(cacheKey);
