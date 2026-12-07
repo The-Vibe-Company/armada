@@ -5,6 +5,7 @@ import { PanelRightIcon, TerminalIcon } from "lucide-react";
 import dynamic from "next/dynamic";
 import { Tabs } from "radix-ui";
 import {
+  Activity,
   createContext,
   type ReactNode,
   useContext,
@@ -47,6 +48,7 @@ function subscribeToViewport(onChange: () => void) {
 
 // The transcript owns the event read and supplies the Events tab from the same history.
 const EventsTarget = createContext<HTMLDivElement | null>(null);
+const EventsVisible = createContext(false);
 const PhoneTarget = createContext<(target: HTMLDivElement | null) => void>(() => {});
 
 export function SandboxInspectorPhoneSlot() {
@@ -56,7 +58,8 @@ export function SandboxInspectorPhoneSlot() {
 
 export function SandboxInspectorEvents({ children }: { children: ReactNode }) {
   const target = useContext(EventsTarget);
-  return target && createPortal(children, target);
+  const visible = useContext(EventsVisible);
+  return target && createPortal(<Activity mode={visible ? "visible" : "hidden"}>{children}</Activity>, target);
 }
 
 export function SandboxDetailsPanel({
@@ -89,6 +92,7 @@ export function SandboxDetailsPanel({
   const [open, setOpen] = useState<boolean>();
   const [terminalMountedFor, setTerminalMountedFor] = useState<string | null>(null);
   const [terminalOpen, setTerminalOpen] = useState(false);
+  const [tab, setTab] = useState("overview");
   const [events, setEvents] = useState<HTMLDivElement | null>(null);
   const panel = useRef<HTMLElement>(null);
   const panelId = useId();
@@ -158,7 +162,7 @@ export function SandboxDetailsPanel({
         "flex min-w-0 scroll-mt-12 flex-col rounded-xl border bg-[var(--surface)] p-2 lg:sticky lg:top-14",
       )}
     >
-      <Tabs.Root defaultValue="overview" className="flex min-h-0 min-w-0 flex-col">
+      <Tabs.Root value={tab} onValueChange={setTab} className="flex min-h-0 min-w-0 flex-col">
         <Tabs.List
           aria-label="Inspector sections"
           className="grid grid-cols-[1fr_1.35fr_.75fr] gap-0.5 rounded-lg bg-muted p-0.5"
@@ -183,13 +187,17 @@ export function SandboxDetailsPanel({
           data-fit="side-content"
           className="max-h-[55dvh] overflow-auto p-2 font-sans tabular-nums lg:max-h-[calc(100dvh-7rem)]"
         >
-          <Tabs.Content value="overview" className="space-y-4">
-            {overview}
-          </Tabs.Content>
-          <Tabs.Content value="usage" className="space-y-4">
-            {usage}
-          </Tabs.Content>
-          <Tabs.Content value="events">
+          <Activity mode={tab === "overview" ? "visible" : "hidden"}>
+            <Tabs.Content forceMount value="overview" className="space-y-4">
+              {overview}
+            </Tabs.Content>
+          </Activity>
+          <Activity mode={tab === "usage" ? "visible" : "hidden"}>
+            <Tabs.Content forceMount value="usage" className="space-y-4">
+              {usage}
+            </Tabs.Content>
+          </Activity>
+          <Tabs.Content forceMount value="events" hidden={tab !== "events"}>
             <div ref={setEvents} />
           </Tabs.Content>
         </div>
@@ -238,7 +246,9 @@ export function SandboxDetailsPanel({
       >
         <div data-fit="column" className="min-h-0 min-w-0 space-y-3">
           <PhoneTarget.Provider value={setPhoneTarget}>
-            <EventsTarget.Provider value={events}>{children}</EventsTarget.Provider>
+            <EventsTarget.Provider value={events}>
+              <EventsVisible.Provider value={tab === "events"}>{children}</EventsVisible.Provider>
+            </EventsTarget.Provider>
           </PhoneTarget.Provider>
           {terminalMounted && activeTerminalId && (
             <SandboxTerminal

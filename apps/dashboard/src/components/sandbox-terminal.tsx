@@ -3,6 +3,7 @@
 import "@xterm/xterm/css/xterm.css";
 import { FitAddon } from "@xterm/addon-fit";
 import { WebLinksAddon } from "@xterm/addon-web-links";
+import type { WebglAddon } from "@xterm/addon-webgl";
 import { type ITheme, Terminal } from "@xterm/xterm";
 import {
   CheckIcon,
@@ -37,6 +38,7 @@ const THEMES = {
     "#f6f7f9|#1f232b|#4a7c12|#f6f7f9|rgba(104,159,28,0.22)|#1f232b|#c83232|#2f7a3e|#946200|#2563c9|#8942b8|#0e7490|#e5e7eb|#646c7a|#dc2626|#3f8f29|#b45309|#3b82f6|#a855f7|#0891b2|#ffffff",
   ),
 };
+const FIT_DELAY_MS = 100;
 const DEFAULT_H = 272,
   MIN_H = 160,
   EXPANDED_H = 480;
@@ -88,18 +90,31 @@ export function SandboxTerminal({
   onClose: () => void;
 }) {
   const { resolvedTheme } = useTheme();
+  const heightRef = useRef<HTMLDivElement>(null);
   const hostRef = useRef<HTMLDivElement | null>(null);
-  const refs = useRef<{ term: Terminal; fit: FitAddon; client: ReturnType<typeof createRelayClient> } | null>(null);
+  const refs = useRef<{
+    sandboxId: string;
+    term: Terminal;
+    fit: FitAddon;
+    client: ReturnType<typeof createRelayClient>;
+  } | null>(null);
   const [relay, setRelay] = useState<RelayClientState>({ phase: "minting", canReconnect: false });
   const [height, setHeight] = useState(readStoredHeight);
   const [dragging, setDragging] = useState(false);
   const [copied, setCopied] = useState(false);
   const copyTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
-  const drag = useRef<{ y: number; h: number } | null>(null);
+  const drag = useRef<{ pointerId: number; y: number; h: number; next: number } | null>(null);
+  const dragFrame = useRef<number | null>(null);
   const persistedHeight = useRef(height);
   const wasVisible = useRef(visible);
 
-  useEffect(() => () => clearTimeout(copyTimer.current), []);
+  useEffect(
+    () => () => {
+      clearTimeout(copyTimer.current);
+      if (dragFrame.current !== null) cancelAnimationFrame(dragFrame.current);
+    },
+    [],
+  );
   useEffect(() => {
     if (dragging || height === persistedHeight.current) return;
     persistedHeight.current = height;
@@ -160,23 +175,60 @@ export function SandboxTerminal({
       onState: setRelay,
       onData: (data, ack) => term.write(data, ack),
     });
-    refs.current = { term, fit, client };
+    refs.current = { sandboxId, term, fit, client };
     const disposers = [
       term.onData((t) => client.sendInput(t)),
       term.onBinary((raw) => client.sendInput(Uint8Array.from(raw, (c) => c.charCodeAt(0) & 0xff))),
       term.onResize(({ cols, rows }) => client.resize(cols, rows)),
     ];
-    const observer = new ResizeObserver(() => el.clientWidth > 0 && el.clientHeight > 0 && fit.fit());
+    let fitTimer: ReturnType<typeof setTimeout> | undefined;
+    const observer = new ResizeObserver(() => {
+      clearTimeout(fitTimer);
+      if (el.clientWidth > 0 && el.clientHeight > 0) {
+        fitTimer = setTimeout(() => {
+          if (el.clientWidth > 0 && el.clientHeight > 0) fit.fit();
+        }, FIT_DELAY_MS);
+      }
+    });
     observer.observe(el);
     void client.connect(term.cols, term.rows);
     return () => {
       observer.disconnect();
+      clearTimeout(fitTimer);
       for (const d of disposers) d.dispose();
       client.disconnect();
-      term.dispose();
       refs.current = null;
+      term.dispose();
     };
   }, [sandboxId]);
+
+  useEffect(() => {
+    const session = refs.current;
+    if (!visible || session?.sandboxId !== sandboxId) return;
+    const { term } = session;
+
+    let cancelled = false;
+    let addon: WebglAddon | undefined;
+    const disposeAddon = () => {
+      const renderer = addon;
+      addon = undefined;
+      if (refs.current?.term === term) renderer?.dispose();
+    };
+
+    void import("@xterm/addon-webgl")
+      .then(({ WebglAddon }) => {
+        if (cancelled) return;
+        addon = new WebglAddon();
+        addon.onContextLoss(disposeAddon);
+        term.loadAddon(addon);
+      })
+      .catch(disposeAddon);
+
+    return () => {
+      cancelled = true;
+      disposeAddon();
+    };
+  }, [sandboxId, visible]);
 
   const expanded = height > DEFAULT_H + 40;
   const clampH = clampTerminalHeight;
@@ -205,8 +257,13 @@ export function SandboxTerminal({
     } catch {}
   };
   const endDrag = (ev: React.PointerEvent<HTMLButtonElement>) => {
-    if (!drag.current) return;
+    const current = drag.current;
+    if (!current || current.pointerId !== ev.pointerId) return;
     drag.current = null;
+    if (dragFrame.current !== null) cancelAnimationFrame(dragFrame.current);
+    dragFrame.current = null;
+    if (heightRef.current) heightRef.current.style.height = `${current.next}px`;
+    setHeight(current.next);
     setDragging(false);
     if (ev.currentTarget.hasPointerCapture(ev.pointerId)) ev.currentTarget.releasePointerCapture(ev.pointerId);
   };
@@ -231,21 +288,31 @@ export function SandboxTerminal({
         type="button"
         aria-label="Resize terminal"
         onPointerDown={(ev) => {
-          if (ev.button !== 0) return;
+          if (ev.button !== 0 || drag.current) return;
           ev.currentTarget.setPointerCapture(ev.pointerId);
-          drag.current = { y: ev.clientY, h: height };
+          drag.current = { pointerId: ev.pointerId, y: ev.clientY, h: height, next: height };
           setDragging(true);
         }}
-        onPointerMove={(ev) => drag.current && setHeight(clampH(drag.current.h + (drag.current.y - ev.clientY)))}
+        onPointerMove={(ev) => {
+          const current = drag.current;
+          if (!current || current.pointerId !== ev.pointerId) return;
+          current.next = clampH(current.h + current.y - ev.clientY);
+          if (dragFrame.current !== null) return;
+          dragFrame.current = requestAnimationFrame(() => {
+            dragFrame.current = null;
+            if (heightRef.current) heightRef.current.style.height = `${current.next}px`;
+          });
+        }}
         onPointerUp={endDrag}
         onPointerCancel={endDrag}
+        onLostPointerCapture={endDrag}
         onKeyDown={(ev) => {
           if (ev.key !== "ArrowUp" && ev.key !== "ArrowDown") return;
           ev.preventDefault();
           setHeight(clampH(height + (ev.key === "ArrowUp" ? 24 : -24)));
         }}
         onDoubleClick={() => setHeight(DEFAULT_H)}
-        className="group flex h-2 w-full cursor-row-resize items-center justify-center bg-[var(--surface)] outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        className="group flex h-2 w-full cursor-row-resize touch-none items-center justify-center bg-[var(--surface)] outline-none focus-visible:ring-2 focus-visible:ring-ring"
       >
         <span
           aria-hidden="true"
@@ -349,7 +416,7 @@ export function SandboxTerminal({
         </div>
       )}
 
-      <div className="min-h-0 w-full bg-[var(--sunken)]" style={{ height }}>
+      <div ref={heightRef} className="min-h-0 w-full bg-[var(--sunken)]" style={{ height }}>
         <div
           ref={hostRef}
           className="h-full w-full overflow-hidden px-2.5 py-2 [&_.xterm]:h-full [&_.xterm-viewport]:bg-transparent!"
