@@ -86,9 +86,12 @@ export function parseBorrowedAccountMeta(value: unknown) {
   } satisfies BorrowedAccountMeta;
 }
 
-const CONTROL_UUID =
-  /^(?:[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$/i;
-const isUuid = (value: unknown) => typeof value === "string" && CONTROL_UUID.test(value);
+const CONTROL_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const isUuid = (value: unknown) =>
+  typeof value === "string" &&
+  (CONTROL_UUID.test(value) ||
+    value === "00000000-0000-0000-0000-000000000000" ||
+    value === "ffffffff-ffff-ffff-ffff-ffffffffffff");
 const isString = (value: unknown) => typeof value === "string";
 const isNullableString = (value: unknown) => value === null || isString(value);
 const isNullableNum = (value: unknown) => value === null || isNum(value);
