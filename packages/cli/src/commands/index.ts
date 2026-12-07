@@ -5,31 +5,17 @@ import type { Command, UsageGroup } from "./command.ts";
 import completion from "./completion.ts";
 import durable from "./durable.ts";
 import host from "./host.ts";
-import info from "./info.ts";
 import login from "./login.ts";
 import logout from "./logout.ts";
-import ls from "./ls.ts";
-import newSandbox from "./new.ts";
 import org from "./org.ts";
-import prompt from "./prompt.ts";
-import report from "./report.ts";
-import rm from "./rm.ts";
-import { sandboxInspectionCommands } from "./sandbox-inspection.ts";
+import { sandboxCommands } from "./sandbox-commands.ts";
 import snapshot from "./snapshot.ts";
-import stop from "./stop.ts";
 import template from "./template.ts";
 import whoami from "./whoami.ts";
 
 export const commands: readonly Command[] = [
-  newSandbox,
-  ls,
+  ...sandboxCommands,
   durable,
-  info,
-  rm,
-  stop,
-  report,
-  prompt,
-  ...sandboxInspectionCommands,
   completion,
   login,
   logout,
