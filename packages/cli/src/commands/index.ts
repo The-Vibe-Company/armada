@@ -3,6 +3,7 @@ import api from "./api.ts";
 import bindCredential from "./bind-credential.ts";
 import type { Command, UsageGroup } from "./command.ts";
 import completion from "./completion.ts";
+import durable from "./durable.ts";
 import host from "./host.ts";
 import info from "./info.ts";
 import login from "./login.ts";
@@ -22,6 +23,7 @@ import whoami from "./whoami.ts";
 export const commands: readonly Command[] = [
   newSandbox,
   ls,
+  durable,
   info,
   rm,
   stop,

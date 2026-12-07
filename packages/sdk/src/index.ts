@@ -35,11 +35,22 @@ import type {
   WaitInput,
   WaitResult,
 } from "@armada/core/contract";
+import type {
+  ArchiveDurableAgentResponse,
+  CreateDurableAgentRequest,
+  CreateDurableAgentResponse,
+  DurableAgentOrgQuery,
+  DurableAgentPath,
+  EnqueueDurableAgentEventResponse,
+  GetDurableAgentResponse,
+  ListDurableAgentsResponse,
+} from "@armada/core/contract/durable-agents";
 import type { ServerFailureCode } from "@armada/core/contract/failures";
 import { streamSandboxEvents } from "@armada/core/contract/sandbox-events";
 import { sandboxOutputOperations } from "@armada/core/contract/sandbox-outputs";
 import { sandboxViewerOperations } from "@armada/core/contract/sandbox-viewer";
 import { DOCKER_SNAPSHOT_DELETE_PATH } from "@armada/core/docker";
+import { durableAgentClient } from "./durable-agents.ts";
 import { sandboxEventStream } from "./events.ts";
 import { apiUrl, jsonPost, type RequestPolicy, requestApi, TEMPLATE_LAUNCH_ROUTE } from "./request.ts";
 import { sandboxClient } from "./sandboxes.ts";
@@ -85,16 +96,24 @@ export const reduceSandboxEvent: (state: SandboxEventState | undefined, event: S
 export type FailureCode = ServerFailureCode | "unknown_response" | "transport_error";
 
 export type {
+  ArchiveDurableAgentResponse,
+  CreateDurableAgentRequest,
+  CreateDurableAgentResponse,
   DeleteDockerSnapshotInput,
   DeleteDockerSnapshotResult,
   DockerLaunchInput,
+  DurableAgentOrgQuery,
+  DurableAgentPath,
+  EnqueueDurableAgentEventResponse,
   ExecInput,
   ExecResult,
+  GetDurableAgentResponse,
   GoldenLaunchInput,
   InterruptInput,
   InterruptResult,
   LaunchEnvelope,
   LaunchInput,
+  ListDurableAgentsResponse,
   ListInput,
   ListResult,
   LogsInput,
@@ -120,6 +139,38 @@ export type {
   WaitInput,
   WaitResult,
 };
+
+export type DurableEventPayload =
+  | string
+  | number
+  | boolean
+  | null
+  | DurableEventPayload[]
+  | { [key: string]: DurableEventPayload };
+
+export type EnqueueDurableAgentEventRequest = {
+  type: string;
+  idempotencyKey: string;
+  payload: DurableEventPayload;
+};
+
+export type DurableAgentsClient = {
+  create(
+    input: CreateDurableAgentRequest & DurableAgentOrgQuery,
+    options?: RequestOptions,
+  ): Promise<CreateDurableAgentResponse>;
+  list(input?: DurableAgentOrgQuery, options?: RequestOptions): Promise<ListDurableAgentsResponse>;
+  get(input: DurableAgentPath & DurableAgentOrgQuery, options?: RequestOptions): Promise<GetDurableAgentResponse>;
+  send(
+    input: DurableAgentPath & DurableAgentOrgQuery & EnqueueDurableAgentEventRequest,
+    options?: RequestOptions,
+  ): Promise<EnqueueDurableAgentEventResponse>;
+  archive(
+    input: DurableAgentPath & DurableAgentOrgQuery,
+    options?: RequestOptions,
+  ): Promise<ArchiveDurableAgentResponse>;
+};
+
 export type LaunchResult = LaunchEnvelope | ModalLaunchReceipt | PinnedModalLaunchReceipt;
 
 const { listSandboxOutputs, readSandboxOutput } = sandboxOutputOperations;
@@ -169,7 +220,7 @@ export interface ArmadaOptions {
   url?: string;
   fetch?: Fetch;
   timeoutMs?: number;
-  /** Extra attempts for read-only status, wait, logs, list and outputs. Mutations are never retried. Default 0, maximum 3. */
+  /** Extra attempts for read-only status, wait, logs, list, outputs and durable agent reads. Mutations are never retried. Default 0, maximum 3. */
   readRetries?: number;
 }
 export type SandboxRef = Pick<StatusInput, "id" | "org">;
@@ -211,6 +262,7 @@ export class Armada {
     if (!Number.isInteger(this.retries) || this.retries < 0 || this.retries > 3)
       throw new TypeError("readRetries must be between 0 and 3.");
   }
+  readonly durableAgents: DurableAgentsClient = durableAgentClient(this.requestJson.bind(this));
   readonly #sandboxes = sandboxClient(this.request.bind(this));
 
   launch(input: PinnedModalLaunchInput, options?: RequestOptions): Promise<PinnedModalLaunchReceipt>;
@@ -433,6 +485,8 @@ export class Armada {
     return result;
   }
 }
+
+export { Armada as ArmadaClient };
 
 /** Verify before parsing JSON; persist delivery IDs separately to prevent replay within the tolerance. */
 export async function verifyWebhookSignature(input: {
