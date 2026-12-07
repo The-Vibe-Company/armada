@@ -6,16 +6,11 @@ import { AddAccountDialog, ModelsOverview } from "@/components/model-accounts";
 import { Empty, PageHeader } from "@/components/page-header";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
+import { Skeleton } from "@/components/ui/skeleton";
 import { CREDIT_REQUEST_QUERY_PARAM, parseCreditRequestParam } from "@/lib/account-borrows";
 import { loadCreditBorrows, loadTeamSubscriptions } from "@/lib/data/account-borrows";
-import {
-  type AccountList,
-  listSelectedAccounts,
-  readAccountUsage,
-  readConnectionTestChoices,
-} from "@/lib/data/model-accounts";
+import { type AccountList, listSelectedAccounts, readAccountUsage } from "@/lib/data/model-accounts";
 import { selectedOrganization } from "@/lib/data/selected-org";
-
 import { HARNESS_PATH } from "@/lib/model-accounts";
 
 export const metadata: Metadata = { title: "Models" };
@@ -31,6 +26,8 @@ export default async function HarnessPage({
 }: {
   searchParams?: Promise<Record<string, string | string[] | undefined>>;
 }) {
+  const borrowing = Promise.all([loadTeamSubscriptions(), loadCreditBorrows()]);
+  void borrowing.catch(() => undefined);
   const [selected, accounts, resolvedSearchParams] = await Promise.all([
     selectedOrganization(),
     listSelectedAccounts(),
@@ -51,8 +48,14 @@ export default async function HarnessPage({
         )}
       </PageHeader>
 
-      <Suspense fallback={null}>
-        <HarnessSections list={accounts} selected={selected} now={now} highlightRequestId={highlightRequestId} />
+      <Suspense fallback={<Skeleton role="status" aria-label="Loading model accounts" className="h-40 w-full" />}>
+        <HarnessSections
+          list={accounts}
+          selected={selected}
+          now={now}
+          highlightRequestId={highlightRequestId}
+          borrowing={borrowing}
+        />
       </Suspense>
     </>
   );
@@ -63,11 +66,15 @@ async function HarnessSections({
   selected,
   now,
   highlightRequestId,
+  borrowing,
 }: {
   list: AccountList;
   selected: Awaited<ReturnType<typeof selectedOrganization>>;
   now: number;
   highlightRequestId: string | null;
+  borrowing: Promise<
+    [Awaited<ReturnType<typeof loadTeamSubscriptions>>, Awaited<ReturnType<typeof loadCreditBorrows>>]
+  >;
 }) {
   if (list.state === "no-org" || !selected)
     return (
@@ -128,12 +135,9 @@ async function HarnessSections({
       </Alert>
     );
 
-  const [usage, testChoices, teamSubscriptions, creditBorrows] = await Promise.all([
-    readAccountUsage(list.accounts),
-    readConnectionTestChoices(list.accounts),
-    loadTeamSubscriptions(),
-    loadCreditBorrows(),
-  ]);
+  const usage = readAccountUsage(list.accounts);
+  void usage.catch(() => undefined);
+  const [teamSubscriptions, creditBorrows] = await borrowing;
   return (
     <ModelsOverview
       accounts={list.accounts}
@@ -143,7 +147,6 @@ async function HarnessSections({
       isAdmin={selected.role === "admin"}
       usage={usage}
       now={now}
-      testChoices={testChoices}
       teamSubscriptions={teamSubscriptions}
       creditBorrows={creditBorrows}
       highlightRequestId={highlightRequestId}

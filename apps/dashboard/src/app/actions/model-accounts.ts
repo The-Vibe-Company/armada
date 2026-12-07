@@ -6,7 +6,7 @@ import type { AccountControl, AccountTarget } from "@/lib/account-control";
 import { type ActionResult, done, fail, formString, isUuid } from "@/lib/action";
 import { antigravityMethod, GOOGLE_CODE_ERROR, googleCode, googleSignInFailure } from "@/lib/antigravity-account";
 import { ControlError } from "@/lib/control";
-import { listSelectedAccounts, viewerAccountControl } from "@/lib/data/model-accounts";
+import { listSelectedAccounts, readConnectionTestChoices, viewerAccountControl } from "@/lib/data/model-accounts";
 import { selectedOrganization } from "@/lib/data/selected-org";
 import { requireViewer } from "@/lib/data/viewer";
 import {
@@ -21,7 +21,11 @@ import {
   parseAccountAgentLimit,
   visibilityChangeFailure,
 } from "@/lib/model-accounts";
-import { connectionTestOutcome, matchesConnectionTestSandbox } from "@/lib/model-connection-check";
+import {
+  type ConnectionTestChoices,
+  connectionTestOutcome,
+  matchesConnectionTestSandbox,
+} from "@/lib/model-connection-check";
 import {
   customAccountValue,
   morphAccountValue,
@@ -308,6 +312,18 @@ export async function removeAccount(_previous: ActionResult | null, data: FormDa
   }
   refresh();
   return done("Account removed.");
+}
+
+export async function loadConnectionTestChoices(orgId: string, accountId: string, version: number) {
+  const unavailable = { state: "unavailable" } satisfies ConnectionTestChoices;
+  if (!isUuid(accountId) || !Number.isInteger(version) || version < 1) return unavailable;
+  const selected = await selectedOrganization();
+  if (!selected || selected.org.id !== orgId) return unavailable;
+  const list = await listSelectedAccounts();
+  if (list.state !== "ready") return unavailable;
+  const account = list.accounts.find((item) => item.id === accountId && item.version === version);
+  if (!account || account.borrowed || (account.scope === "org" && selected.role !== "admin")) return unavailable;
+  return readConnectionTestChoices([account]);
 }
 
 /** A tiny runtime check: no secret input and no automatic machine launch/resume. */

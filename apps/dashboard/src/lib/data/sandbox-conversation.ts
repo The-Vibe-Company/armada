@@ -1,15 +1,34 @@
-import { idlePauseMessage, isRecord } from "@armada/core";
+import { idlePauseMessage, isHarness, isRecord } from "@armada/core";
 import { capabilities } from "@armada/core/machine-capabilities";
 import { isUuid } from "@/lib/action";
 import { viewerGateway } from "@/lib/data/gateway";
-import { getSandbox } from "@/lib/data/sandboxes";
+import { selectedOrganization } from "@/lib/data/selected-org";
 import { readViewer } from "@/lib/data/viewer";
 import { conversationReadDirection, parseEventPage, readLogPages } from "@/lib/events";
 import { GatewayError } from "@/lib/gateway";
-import { createClient } from "@/lib/supabase/server";
+import { createClient, type Supabase } from "@/lib/supabase/server";
 import { usageRevision } from "@/lib/usage-revision";
 
 const CONVERSATION_PAGE_LIMIT = 200;
+
+async function getSandboxForConversation(supabase: Supabase, id: string) {
+  const selected = await selectedOrganization();
+  if (!selected) return null;
+  const orgId = selected.org.id;
+  const [{ data, error }, readiness] = await Promise.all([
+    supabase
+      .from("sandboxes")
+      .select("harness,status,status_reason,expires_at,provider,runtime_transport,boat_runtime")
+      .eq("id", id)
+      .eq("org_id", orgId)
+      .maybeSingle(),
+    supabase.rpc("sandbox_detail_status", { target_id: id, target_org: orgId }),
+  ]);
+  if (error) throw new Error(error.message);
+  if (readiness.error) throw new Error(readiness.error.message);
+  if (!data || !isHarness(data.harness) || readiness.data === null) return null;
+  return { ...data, publicStatus: readiness.data };
+}
 
 export async function readSandboxConversation(
   id: string,
@@ -21,21 +40,19 @@ export async function readSandboxConversation(
 
   const [viewer, supabase] = await Promise.all([readViewer(), createClient()]);
   if (!viewer) return { body: { error: "Sign in again." }, status: 401 };
-  const sandbox = await getSandbox(supabase, id);
+  const sandbox = await getSandboxForConversation(supabase, id);
   if (!sandbox) return { body: { error: "Not found." }, status: 404 };
 
   const persistedMessage = idlePauseMessage(
     { status: sandbox.status, statusReason: sandbox.status_reason, expiresAt: sandbox.expires_at },
     new Date(),
   );
-  const persistedRevision = usageRevision(sandbox.usage_turns);
   const gateway = viewerGateway(viewer);
   if (!gateway) {
     return {
       body: {
         status: sandbox.publicStatus,
         statusMessage: persistedMessage,
-        usageRevision: persistedRevision,
         configured: false,
         events: [],
         cursor: null,
@@ -72,7 +89,7 @@ export async function readSandboxConversation(
             ? persistedMessage
             : null,
       prompt: detail.prompt ?? null,
-      usageRevision: detail.usage === undefined ? persistedRevision : usageRevision(detail.usage),
+      ...(detail.usage === undefined ? {} : { usageRevision: usageRevision(detail.usage) }),
     };
   };
   try {

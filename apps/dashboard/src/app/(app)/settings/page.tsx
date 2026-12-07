@@ -2,6 +2,7 @@ import { githubAppFromEnv } from "@armada/core";
 import { ExternalLinkIcon, GitPullRequestIcon, PlusIcon } from "lucide-react";
 import type { Metadata } from "next";
 import Link from "next/link";
+import { Suspense } from "react";
 import { disconnectGitHub } from "@/app/actions/github";
 import { ConfirmedAction } from "@/components/confirmed-action";
 import { ConnectionPreferences } from "@/components/connection-preferences";
@@ -12,9 +13,9 @@ import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
-import { createControlClient } from "@/lib/control";
-import { listCredentials } from "@/lib/data/credentials";
-import { getGitHubConnection } from "@/lib/data/github";
+import { type ControlClient, createControlClient } from "@/lib/control";
+import { listUserCredentials } from "@/lib/data/credentials";
+import { type GitHubConnectionRow, getGitHubConnection } from "@/lib/data/github";
 import { requireViewer } from "@/lib/data/viewer";
 import { mcpUrl } from "@/lib/env";
 import {
@@ -23,6 +24,7 @@ import {
   githubInstallationsSummary,
   githubInstallUrl,
   isGitHubResult,
+  type LiveGitHubStatus,
   resolveSettingsGitHubView,
   syncGitHubStatus,
 } from "@/lib/github";
@@ -39,27 +41,21 @@ export default async function SettingsPage({ searchParams }: { searchParams: Pro
   const viewer = await requireViewer();
   const supabase = await createClient();
   const serverUrl = mcpUrl();
-  const [connection, params, credentials, liveStatus] = await Promise.all([
+  const [connection, params, personalKeys] = await Promise.all([
     getGitHubConnection(supabase),
     searchParams,
-    listCredentials(supabase),
-    serverUrl && viewer.token
-      ? syncGitHubStatus(createControlClient({ serverUrl, token: viewer.token, timeoutMs: SSR_STATUS_TIMEOUT_MS }))
-      : Promise.resolve(null),
+    listUserCredentials(supabase, viewer.id),
   ]);
-  const personalKeys = credentials.filter((item) => item.scope === "user" && item.owner_id === viewer.id);
-  const configured = githubAppFromEnv(process.env) !== null;
-  const result = isGitHubResult(params.github) ? GITHUB_RESULT_MESSAGES[params.github] : null;
-  const view = resolveSettingsGitHubView({
-    dbConnection: connection,
-    liveStatus,
-    serverConfigured: Boolean(serverUrl && viewer.token),
+  const github = {
+    connection,
+    resultName: isGitHubResult(params.github) ? params.github : null,
+    configured: githubAppFromEnv(process.env) !== null,
     envInstallUrl: githubInstallUrl(process.env.GITHUB_APP_SLUG),
-  });
-  const connected = view.state === "connected" && connection !== null;
-  const revoked = view.state === "revoked";
-  const { installations, installUrl } = view;
-
+  };
+  const control =
+    serverUrl && viewer.token
+      ? createControlClient({ serverUrl, token: viewer.token, timeoutMs: SSR_STATUS_TIMEOUT_MS })
+      : null;
   return (
     <div className="mx-auto flex w-full max-w-[920px] flex-col gap-7">
       <PageHeader
@@ -70,11 +66,64 @@ export default async function SettingsPage({ searchParams }: { searchParams: Pro
           <Link href="/settings/api-keys">Armada API keys</Link>
         </Button>
       </PageHeader>
+      <Suspense fallback={<SettingsGitHubCards {...github} reconciling />}>
+        {control ? <ReconciledGitHubCards {...github} control={control} /> : <SettingsGitHubCards {...github} />}
+      </Suspense>
+      <PersonalProviderKeys owner={viewer.id} rows={personalKeys} />
+      <Card>
+        <CardContent className="flex flex-wrap items-center justify-between gap-3">
+          <div className="min-w-0">
+            <h2 className="text-sm font-medium">Model accounts</h2>
+            <p className="text-sm text-muted-foreground">Subscriptions and API keys your agents run on.</p>
+          </div>
+          <Button variant="outline" asChild>
+            <Link href="/harness">Models</Link>
+          </Button>
+        </CardContent>
+      </Card>
+      <ConnectionPreferences />
+    </div>
+  );
+}
+
+type GitHubCardsProps = {
+  connection: GitHubConnectionRow | null;
+  resultName: keyof typeof GITHUB_RESULT_MESSAGES | null;
+  configured: boolean;
+  envInstallUrl: string | null;
+};
+
+async function ReconciledGitHubCards({ control, ...props }: GitHubCardsProps & { control: ControlClient }) {
+  const liveStatus = await syncGitHubStatus(control);
+  return <SettingsGitHubCards {...props} liveStatus={liveStatus} />;
+}
+
+function SettingsGitHubCards({
+  connection,
+  resultName,
+  configured,
+  envInstallUrl,
+  liveStatus,
+  reconciling = false,
+}: GitHubCardsProps & { liveStatus?: LiveGitHubStatus | null; reconciling?: boolean }) {
+  const result = resultName ? GITHUB_RESULT_MESSAGES[resultName] : null;
+  const view = resolveSettingsGitHubView({
+    dbConnection: connection,
+    liveStatus: liveStatus ?? null,
+    serverConfigured: liveStatus !== undefined,
+    envInstallUrl,
+  });
+  const connected = view.state === "connected" && connection !== null;
+  const revoked = view.state === "revoked";
+  const { installations } = view;
+  const installUrl = reconciling ? null : view.installUrl;
+  return (
+    <>
       {result && (
-        <Alert variant={result.ok ? "default" : "destructive"} data-github-result={params.github}>
+        <Alert variant={result.ok ? "default" : "destructive"} data-github-result={resultName}>
           <AlertDescription className="flex flex-wrap items-center justify-between gap-3">
             <span>{result.text}</span>
-            {params.github === "requested" && connected && <GitHubSyncButton label="Refresh status" />}
+            {!reconciling && resultName === "requested" && connected && <GitHubSyncButton label="Refresh status" />}
           </AlertDescription>
         </Alert>
       )}
@@ -106,13 +155,13 @@ export default async function SettingsPage({ searchParams }: { searchParams: Pro
                   </span>
                   <ConnectionBadge state="connected" />
                 </p>
-                <details className="text-xs break-all text-muted-foreground">
+                <details className={reconciling ? "hidden" : "text-xs break-all text-muted-foreground"}>
                   <summary className="cursor-pointer">Technical details</summary>
                   {connection.github_id}+{connection.login}@users.noreply.github.com, since{" "}
                   {new Date(connection.created_at).toISOString().slice(0, 10)}
                 </details>
               </div>
-              <div className="flex items-center gap-2">
+              <div className={reconciling ? "hidden" : "flex items-center gap-2"}>
                 {configured && <GitHubReconnectButton />}
                 <ConfirmedAction
                   action={disconnectGitHub}
@@ -141,7 +190,7 @@ export default async function SettingsPage({ searchParams }: { searchParams: Pro
                     : "Sandboxes have no GitHub identity until you connect it."}
                 </p>
               </div>
-              {configured && (
+              {!reconciling && configured && (
                 <Button asChild size="sm">
                   <a id="github-connect" href="/github/connect">
                     {revoked ? "Reconnect GitHub" : "Connect GitHub"}
@@ -170,11 +219,11 @@ export default async function SettingsPage({ searchParams }: { searchParams: Pro
                 </a>
               </Button>
             )}
-            {connected && <GitHubSyncButton />}
+            {!reconciling && connected && <GitHubSyncButton />}
           </div>
         </CardHeader>
         <CardContent className="space-y-4">
-          {connected && installations.length === 0 && (
+          {!reconciling && connected && installations.length === 0 && (
             <Alert variant="destructive" data-github-installations="missing">
               <AlertDescription>
                 The Armada GitHub App is not installed on any GitHub account or organization you can access: sandboxes
@@ -219,7 +268,7 @@ export default async function SettingsPage({ searchParams }: { searchParams: Pro
                           : "Selected repositories only"}
                       </p>
                     </div>
-                    {manage && (
+                    {!reconciling && manage && (
                       <Button variant="outline" size="sm" asChild>
                         <a
                           href={manage}
@@ -239,7 +288,9 @@ export default async function SettingsPage({ searchParams }: { searchParams: Pro
           )}
 
           <div className="space-y-1 text-xs text-muted-foreground">
-            <p>{githubInstallationsSummary(installations)}</p>
+            <p role={reconciling ? "status" : undefined}>
+              {reconciling ? "Checking GitHub status…" : githubInstallationsSummary(installations)}
+            </p>
             {connected && view.liveSync === "fallback" && (
               <p data-github-installations-sync="fallback">
                 Showing saved installations; live sync with GitHub is temporarily unavailable.
@@ -248,19 +299,6 @@ export default async function SettingsPage({ searchParams }: { searchParams: Pro
           </div>
         </CardContent>
       </Card>
-      <PersonalProviderKeys owner={viewer.id} rows={personalKeys} />
-      <Card>
-        <CardContent className="flex flex-wrap items-center justify-between gap-3">
-          <div className="min-w-0">
-            <h2 className="text-sm font-medium">Model accounts</h2>
-            <p className="text-sm text-muted-foreground">Subscriptions and API keys your agents run on.</p>
-          </div>
-          <Button variant="outline" asChild>
-            <Link href="/harness">Models</Link>
-          </Button>
-        </CardContent>
-      </Card>
-      <ConnectionPreferences />
-    </div>
+    </>
   );
 }

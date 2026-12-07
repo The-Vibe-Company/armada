@@ -1,6 +1,8 @@
 import type { MemberRole, Org } from "@armada/core";
 import { redirect } from "next/navigation";
 import { cache } from "react";
+import { supabaseEnv } from "@/lib/env";
+import { claimsOptions } from "@/lib/jwks-cache";
 import { createClient, type Supabase } from "@/lib/supabase/server";
 
 export type Viewer = {
@@ -20,7 +22,7 @@ export const readViewer = cache(async (): Promise<Viewer | null> => {
   const { data: stored } = await supabase.auth.getSession();
   const token = stored.session?.access_token;
   if (!token) return null;
-  const { data, error } = await supabase.auth.getClaims(token);
+  const { data, error } = await supabase.auth.getClaims(token, await claimsOptions(token, supabaseEnv()));
   const claims = data?.claims;
   if (error || !claims?.sub) return null;
   return {

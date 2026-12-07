@@ -1,7 +1,9 @@
 import { afterEach, expect, mock, spyOn, test } from "bun:test";
 import { createClient } from "@supabase/supabase-js";
 import { Suspense } from "react";
+import HarnessPage from "@/app/(app)/harness/page";
 import SandboxPage from "@/app/(app)/sandboxes/[id]/page";
+import SettingsPage from "@/app/(app)/settings/page";
 import { disconnectGitHub } from "@/app/actions/github";
 import { execSandbox, interruptSandbox, sendToSandbox, steerSandbox, stopSandbox } from "@/app/actions/sandboxes";
 import { readTemplateUsage } from "@/app/actions/template-usage";
@@ -95,6 +97,56 @@ afterEach(() => {
   activeViewer = viewer;
   revalidatedPaths.length = 0;
   mock.restore();
+});
+
+test("settings returns saved GitHub state and scoped personal keys before live reconciliation", async () => {
+  const live = Promise.withResolvers<Response>();
+  const credentialQueries: URLSearchParams[] = [];
+  recordFetch((url) => {
+    if (url.pathname === "/api/v1/github/status") return live.promise;
+    if (url.pathname === "/rest/v1/github_connections") return Response.json([{ login: "octocat", revoked_at: null }]);
+    if (url.pathname === "/rest/v1/credentials") {
+      credentialQueries.push(url.searchParams);
+      return Response.json([]);
+    }
+    throw new Error(`Unexpected request ${url.pathname}`);
+  });
+
+  const page = await SettingsPage({ searchParams: Promise.resolve({}) });
+  const [header, github, personalKeys] = page.props.children;
+  expect(header.props.title).toBe("Your connections");
+  expect(github.type).toBe(Suspense);
+  expect(github.props.fallback.props.reconciling).toBe(true);
+  expect(github.props.fallback.props.connection.login).toBe("octocat");
+  expect(personalKeys.props.owner).toBe(viewer.id);
+  const reconcile = github.props.children;
+  live.resolve(Response.json({ connection: { status: "needs_reconnect" } }));
+  expect((await reconcile.type(reconcile.props)).props.liveStatus.status).toBe("needs_reconnect");
+  expect(credentialQueries).toHaveLength(1);
+  expect(credentialQueries[0]?.get("scope")).toBe("eq.user");
+  expect(credentialQueries[0]?.get("owner_id")).toBe(`eq.${viewer.id}`);
+});
+
+test("harness starts account and borrow reads together and skips sandbox choices during SSR", async () => {
+  const listed = Promise.withResolvers<Response>();
+  const related = Promise.withResolvers<void>();
+  let relatedStarted = 0;
+  const requests = recordFetch((url) => {
+    if (url.pathname === "/api/v1/creds/list") return listed.promise;
+    if (url.pathname === "/api/v1/creds/accounts/models") return Response.json({ accounts: [] });
+    if (url.pathname.endsWith("/team-list") || url.pathname.endsWith("/borrows/list")) {
+      if (++relatedStarted === 2) related.resolve();
+      return Response.json({});
+    }
+    throw new Error(`Unexpected request ${url.pathname}`);
+  });
+
+  const page = HarnessPage({});
+  await related.promise;
+  listed.resolve(Response.json({ user: [account], orgs: [] }));
+  const section = (await page).props.children[1].props.children;
+  expect((await section.type(section.props)).props.accounts).toHaveLength(1);
+  expect(requests.mock.calls.map(([input]) => new URL(String(input)).pathname)).not.toContain("/rest/v1/sandboxes");
 });
 
 test("snapshot capacity enrichment only reads selected-org bindings missing from the active inventory", async () => {
@@ -435,10 +487,14 @@ test("Docker sandbox detail streams Docker detail and launch options inside Susp
   ]);
 });
 
-test("conversation reads request limit 200 with coalesce and skip sandbox/status when threadStatus is returned", async () => {
+test("conversation reads project only polling fields and skip sandbox/status when threadStatus is returned", async () => {
+  const projections: URLSearchParams[] = [];
   const apiBodies: { path: string; body: Record<string, unknown> }[] = [];
   recordFetch((url, init) => {
-    if (url.pathname === "/rest/v1/sandboxes") return Response.json([sandboxRow({ provider: "docker" })]);
+    if (url.pathname === "/rest/v1/sandboxes") {
+      projections.push(url.searchParams);
+      return Response.json([sandboxRow({ provider: "docker" })]);
+    }
     if (url.pathname === "/rest/v1/rpc/sandbox_detail_status") return Response.json("ready");
     if (url.pathname === "/api/v1/logs/read") {
       apiBodies.push({ path: url.pathname, body: JSON.parse(String(init?.body)) });
@@ -455,6 +511,12 @@ test("conversation reads request limit 200 with coalesce and skip sandbox/status
   const response = await readSandboxConversation(firstId, "10", "history");
   expect(response.status).toBe(200);
   expect(response.body).toMatchObject({ status: "running", statusMessage: "Working", cursor: "12", backward: true });
+  expect(projections).toHaveLength(1);
+  expect(projections[0]?.get("select")).toBe(
+    "harness,status,status_reason,expires_at,provider,runtime_transport,boat_runtime",
+  );
+  expect(projections[0]?.get("org_id")).toBe(`eq.${selected.org.id}`);
+  expect(projections[0]?.get("id")).toBe(`eq.${firstId}`);
   expect(apiBodies).toEqual([
     {
       path: "/api/v1/logs/read",
