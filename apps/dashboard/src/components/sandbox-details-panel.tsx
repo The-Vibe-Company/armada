@@ -197,7 +197,6 @@ export function SandboxDetailsPanel({
               {usage}
             </Tabs.Content>
           </Activity>
-          {/* Keep the portal target mounted while Activity hides its contents. */}
           <Tabs.Content forceMount value="events" hidden={tab !== "events"}>
             <div ref={setEvents} />
           </Tabs.Content>

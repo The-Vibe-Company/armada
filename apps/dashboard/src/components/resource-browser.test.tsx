@@ -30,8 +30,8 @@ test("column-based resources render a single responsive row with its selector, n
   );
 
   expect(html).toContain("Manage variables");
-  expect(html).toMatch(/<table[^>]*aria-label="Variables and secrets"/);
-  expect(html).toMatch(/<th[^>]*scope="col"[^>]*>Kind<\/th>/);
+  expect(html).toMatch(/<div[^>]*role="table"[^>]*aria-label="Variables and secrets"/);
+  expect(html).toMatch(/<div[^>]*role="columnheader"[^>]*>Kind<\/div>/);
   expect(html.match(/data-variable="region"/g)).toHaveLength(1);
   expect(html.match(/data-select-item="region"/g)).toHaveLength(1);
   expect(html).toContain('href="?scope=org&amp;item=region"');

@@ -5,8 +5,8 @@ import Link from "next/link";
 import { Dialog as DialogPrimitive } from "radix-ui";
 import {
   type ComponentProps,
+  type CSSProperties,
   createContext,
-  Fragment,
   type ReactNode,
   useCallback,
   useContext,
@@ -395,8 +395,8 @@ export function ResourceBrowser({
             </p>
           ) : variant === "table" && columns ? (
             <ResourceTable
-              columns={columns}
               label={label}
+              columns={columns}
               rows={shown}
               panelId={panelId}
               selected={selected}
@@ -551,62 +551,58 @@ function subscribeToTableViewport(onChange: () => void) {
 }
 
 function ResourceTable({
-  columns,
   label,
+  columns,
   rows,
   panelId,
   selected,
   select,
 }: {
-  columns: string[];
   label: string;
+  columns: string[];
   rows: ResourceRow[];
   panelId: string;
   selected: string | null;
   select: (key: string) => void;
 }) {
-  // SSR and hydration share the table snapshot. A phone switches to cards after hydration.
   const phone = useSyncExternalStore(
     subscribeToTableViewport,
     () => window.matchMedia(PHONE).matches,
     () => false,
   );
-  const items = rows.map((row) => (
-    <Row
-      key={row.key}
-      row={row}
-      columns={columns}
-      variant={phone ? "card" : "table"}
-      panelId={panelId}
-      selected={selected === row.key}
-      onSelect={() => select(row.key)}
-    />
-  ));
-  if (phone)
-    return (
-      <ul aria-label={label} className="grid gap-2">
-        {items}
-      </ul>
-    );
-
+  const gridColumns = ["minmax(0, 1fr)", ...columns.slice(1).map(() => "minmax(0, auto)")].join(" ");
   return (
-    <div className="max-md:overflow-x-auto">
-      <table aria-label={label} className="w-full border-separate border-spacing-0 rounded-xl border bg-card text-left">
-        <thead className="bg-muted/60 text-xs text-muted-foreground">
-          <tr>
-            {columns.map((column) => (
-              <th
-                key={column}
-                scope="col"
-                className="px-2 py-2.5 font-medium first:rounded-tl-xl first:pl-3 last:rounded-tr-xl last:pr-3 lg:px-3"
-              >
-                {column}
-              </th>
-            ))}
-          </tr>
-        </thead>
-        <tbody>{items}</tbody>
-      </table>
+    <div
+      {...{ role: phone ? "list" : "table", "aria-label": label }}
+      className="grid text-left max-md:gap-2 md:grid-cols-(--resource-columns) md:rounded-xl md:border md:bg-card"
+      style={{ "--resource-columns": gridColumns } as CSSProperties}
+    >
+      <div
+        role={phone ? undefined : "row"}
+        className="col-span-full hidden grid-cols-subgrid rounded-t-xl bg-muted/60 text-xs text-muted-foreground md:grid"
+      >
+        {columns.map((column) => (
+          <div
+            key={column}
+            role={phone ? undefined : "columnheader"}
+            className="px-2 py-2.5 font-medium first:pl-3 last:pr-3 lg:px-3"
+          >
+            {column}
+          </div>
+        ))}
+      </div>
+      {rows.map((row) => (
+        <Row
+          key={row.key}
+          row={row}
+          columns={columns}
+          phone={phone}
+          variant="table"
+          panelId={panelId}
+          selected={selected === row.key}
+          onSelect={() => select(row.key)}
+        />
+      ))}
     </div>
   );
 }
@@ -614,14 +610,16 @@ function ResourceTable({
 function Row({
   variant,
   columns,
+  phone,
   row,
   selected,
   onSelect,
   panelId,
 }: {
   row: ResourceRow;
-  variant: "grid" | "table" | "list" | "card";
+  variant: "grid" | "table" | "list";
   columns?: string[];
+  phone?: boolean;
   selected: boolean;
   onSelect: () => void;
   panelId: string;
@@ -669,41 +667,45 @@ function Row({
   const attrs = { ...row.attrs, "data-selected": selected || undefined };
 
   if (variant === "table") {
-    const cellClass = "border-t px-2 py-1.5 text-[13px] wrap-anywhere lg:px-3";
+    const cellClass = "min-w-0 text-[13px] wrap-anywhere md:flex md:items-center md:border-t md:px-2 md:py-1.5 lg:px-3";
     return (
-      <tr {...attrs} className={cn(interaction, "h-12")}>
-        <td className={cn(cellClass, "pl-3")}>
+      <div
+        {...attrs}
+        role={phone ? "listitem" : "row"}
+        className={cn(
+          interaction,
+          "grid min-w-0 max-md:gap-2 max-md:rounded-xl max-md:border max-md:bg-card max-md:p-3 md:col-span-full md:min-h-12 md:grid-cols-subgrid",
+        )}
+      >
+        <div role={phone ? undefined : "cell"} className={cn(cellClass, "md:pl-3")}>
           <div className="flex min-w-0 items-center gap-2">
             {row.mark}
             {name}
           </div>
-        </td>
-        {row.columns?.map((cell) => (
-          <td key={cell.key} className={cn(cellClass, "text-muted-foreground last:pr-3")}>
-            <div className="min-w-0 [&_button]:relative [&_button]:z-10 [&_a]:relative [&_a]:z-10">{cell.content}</div>
-          </td>
-        ))}
-      </tr>
-    );
-  }
-
-  if (variant === "card" && columns) {
-    return (
-      <li {...attrs} className={cn(interaction, "grid min-w-0 gap-2 rounded-xl border bg-card p-3")}>
-        <div className="flex min-w-0 items-center gap-2">
-          {row.mark}
-          {name}
+          {row.state && <div className="mt-2 md:hidden">{row.state}</div>}
         </div>
-        {row.state}
-        <dl className="grid grid-cols-[minmax(0,7rem)_minmax(0,1fr)] items-baseline gap-x-2 gap-y-1.5 wrap-anywhere text-[13px]">
-          {row.columns?.map((cell, index) => (
-            <Fragment key={cell.key}>
-              <dt className="text-xs text-muted-foreground">{columns[index + 1]}</dt>
-              <dd className="min-w-0 [&_button]:relative [&_button]:z-10 [&_a]:relative [&_a]:z-10">{cell.content}</dd>
-            </Fragment>
-          ))}
-        </dl>
-      </li>
+        {row.columns?.map((cell, index) => {
+          const label = columns?.[index + 1];
+          const semantics = phone ? { role: "group", "aria-label": label } : { role: "cell" };
+          return (
+            <div
+              key={cell.key}
+              {...semantics}
+              className={cn(
+                cellClass,
+                "max-md:grid max-md:grid-cols-[minmax(0,7rem)_minmax(0,1fr)] max-md:items-baseline max-md:gap-2 md:text-muted-foreground md:last:pr-3",
+              )}
+            >
+              <span aria-hidden="true" className="text-xs text-muted-foreground md:hidden">
+                {label}
+              </span>
+              <div className="min-w-0 [&_button]:relative [&_button]:z-10 [&_a]:relative [&_a]:z-10">
+                {cell.content}
+              </div>
+            </div>
+          );
+        })}
+      </div>
     );
   }
 

@@ -36,7 +36,11 @@ import { SubmitShortcut } from "@/components/mod-key";
 import { type ModelCatalog, ModelFields } from "@/components/model-fields";
 import { SandboxInspectorEvents, SandboxInspectorPhoneSlot } from "@/components/sandbox-details-panel";
 import { SandboxState } from "@/components/sandbox-state";
-import { SandboxThreadStateProvider, ThreadStateContext } from "@/components/sandbox-thread-state";
+import {
+  SandboxThreadStateProvider,
+  ThreadStateContext,
+  ThreadStateSetterContext,
+} from "@/components/sandbox-thread-state";
 import { StatusDot } from "@/components/status-badge";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
@@ -190,7 +194,7 @@ function accessEndedMessage(status: number): string {
 export { SandboxThreadStateProvider };
 
 export function ThreadSandboxState(props: Parameters<typeof SandboxState>[0]) {
-  const live = useContext(ThreadStateContext)?.live ?? null;
+  const live = useContext(ThreadStateContext);
   const status = live ? live.status : props.status;
   const statusMessage = live?.hasLiveStatus ? live.statusMessage : props.statusMessage;
   return (
@@ -216,7 +220,7 @@ export function ThreadSandboxState(props: Parameters<typeof SandboxState>[0]) {
 export function SandboxChat(props: Props) {
   const { orgId, sandboxId, initialStatus } = props;
   const router = useRouter();
-  const setThreadState = useContext(ThreadStateContext)?.setLive;
+  const setThreadState = useContext(ThreadStateSetterContext);
   const pendingRuntimePrompt = useRef<string | undefined>(undefined);
   const [initialCache] = useState(() => getChatCache(orgId, sandboxId));
   const [outbox, setOutbox] = useState<PendingMessage[]>([]);

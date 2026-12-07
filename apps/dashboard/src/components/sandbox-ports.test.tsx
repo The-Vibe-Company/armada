@@ -1,8 +1,8 @@
-import { afterEach, expect, mock, test } from "bun:test";
+import { afterEach, expect, mock, spyOn, test } from "bun:test";
 import { type ComponentType, lazy, Suspense, useContext } from "react";
 import { act, create, type ReactTestRenderer } from "react-test-renderer";
 import { SandboxPorts } from "./sandbox-ports";
-import { SandboxThreadStateProvider, ThreadStateContext } from "./sandbox-thread-state";
+import { SandboxThreadStateProvider, ThreadStateSetterContext } from "./sandbox-thread-state";
 
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
 
@@ -12,6 +12,7 @@ type MintResult =
 let mintImpl: (sandboxId: string, input: unknown) => Promise<MintResult> = async () => ({ ok: false, error: "unset" });
 
 const xtermLog = { constructed: 0, fitCalls: 0, focusCalls: 0, disposeCalls: 0 };
+const webgl = { supported: true, disposed: 0, loseContext: undefined as (() => void) | undefined };
 const noopDispose = () => ({ dispose() {} });
 
 /* oxlint-disable landmines-testing/no-test-doubles -- Stub next/dynamic client lazy loader and xterm browser addons in DOM-free renderer tests. */
@@ -39,6 +40,20 @@ mock.module("@xterm/addon-fit", () => ({
     };
   },
 }));
+mock.module("@xterm/addon-webgl", () => ({
+  WebglAddon: class {
+    activate() {
+      if (!webgl.supported) throw new Error("WebGL2 unavailable");
+    }
+    onContextLoss(listener: () => void) {
+      webgl.loseContext = listener;
+    }
+    dispose() {
+      webgl.disposed += 1;
+      webgl.loseContext = undefined;
+    }
+  },
+}));
 mock.module("@xterm/xterm", () => ({
   Terminal: class {
     cols = 80;
@@ -48,7 +63,9 @@ mock.module("@xterm/xterm", () => ({
     constructor() {
       xtermLog.constructed += 1;
     }
-    loadAddon() {}
+    loadAddon(addon: { activate?: () => void }) {
+      addon.activate?.();
+    }
     open() {}
     focus = () => {
       xtermLog.focusCalls += 1;
@@ -84,22 +101,31 @@ const orig = {
 afterEach(() => {
   /* oxlint-disable landmines-testing/no-test-doubles -- Restore browser globals in DOM-free renderer tests. */
   Object.assign(globalThis, orig);
+  Object.assign(webgl, { supported: true, disposed: 0, loseContext: undefined });
   /* oxlint-enable landmines-testing/no-test-doubles */
 });
 
-function installPreviewDom(openImpl: (url?: string, target?: string) => Window | null) {
+function installPreviewDom(openImpl: (url?: string, target?: string) => Window | null, queueFrames = false) {
   const submitted: { action: string; target: string; rel: string | undefined; ticket: string | undefined }[] = [];
   const windowEvents = new EventTarget();
   const storage = new Map<string, string>();
   const composerFocusCalls: unknown[] = [];
+  const frames = new Map<number, FrameRequestCallback>();
+  let frameId = 0;
+  let onResize: () => void = () => {};
   /* oxlint-disable landmines-testing/no-test-doubles -- Stub browser globals in DOM-free tests. */
   globalThis.requestAnimationFrame = (cb) => {
-    cb(0);
-    return 1;
+    const id = ++frameId;
+    if (queueFrames) frames.set(id, cb);
+    else cb(0);
+    return id;
   };
-  globalThis.cancelAnimationFrame = () => {};
+  globalThis.cancelAnimationFrame = (id) => frames.delete(id);
   globalThis.getComputedStyle = (() => ({ getPropertyValue: () => "" })) as unknown as typeof getComputedStyle;
   globalThis.ResizeObserver = class {
+    constructor(callback: () => void) {
+      onResize = callback;
+    }
     observe() {}
     disconnect() {}
   } as unknown as typeof ResizeObserver;
@@ -142,7 +168,7 @@ function installPreviewDom(openImpl: (url?: string, target?: string) => Window |
     body: { appendChild() {} },
   } as unknown as Document;
   /* oxlint-enable landmines-testing/no-test-doubles */
-  return { submitted, windowEvents, storage, composerFocusCalls };
+  return { submitted, windowEvents, storage, composerFocusCalls, frames, reportResize: () => onResize() };
 }
 
 const okTicket = (ticket: string) =>
@@ -234,9 +260,9 @@ test("Terminal button and Ports panel appear reactively only after live status c
   installPreviewDom(() => null);
   let pushStatus!: (status: "starting" | "ready" | "stopped", hasLiveStatus?: boolean) => void;
   function StatusDriver() {
-    const ctx = useContext(ThreadStateContext);
+    const setLive = useContext(ThreadStateSetterContext);
     pushStatus = (status, hasLiveStatus = true) =>
-      ctx?.setLive({ status, idlePaused: false, statusMessage: null, hasLiveStatus, turnRunning: false });
+      setLive?.({ status, idlePaused: false, statusMessage: null, hasLiveStatus, turnRunning: false });
     return null;
   }
   let tree!: ReactTestRenderer;
@@ -287,9 +313,9 @@ test("SandboxDetailsPanel keeps terminal PTY alive on Ctrl+` hide, restores fit/
   mintImpl = async () => ({ ok: false, error: `stub-${++mintCalls}` });
   let pushStatus!: (status: "ready" | "stopped") => void;
   function StatusDriver() {
-    const ctx = useContext(ThreadStateContext);
+    const setLive = useContext(ThreadStateSetterContext);
     pushStatus = (status) =>
-      ctx?.setLive({ status, idlePaused: false, statusMessage: null, hasLiveStatus: true, turnRunning: false });
+      setLive?.({ status, idlePaused: false, statusMessage: null, hasLiveStatus: true, turnRunning: false });
     return null;
   }
 
@@ -376,4 +402,100 @@ test("SandboxDetailsPanel keeps terminal PTY alive on Ctrl+` hide, restores fit/
 
   await act(async () => pushStatus("stopped"));
   expect([terminals().length, xtermLog.disposeCalls]).toEqual([0, 2]);
+});
+
+test.each([true, false])(
+  "terminal falls back when WebGL is lost or unsupported (WebGL2 supported: %s)",
+  async (supported) => {
+    installPreviewDom(() => null);
+    webgl.supported = supported;
+    const { SandboxTerminal } = await import("./sandbox-terminal");
+    await import("@xterm/addon-webgl");
+    let tree!: ReactTestRenderer;
+    await act(async () => {
+      tree = create(<SandboxTerminal sandboxId="sb-renderer" onClose={() => {}} />, {
+        createNodeMock: (el) => (el.type === "div" ? { clientWidth: 640, clientHeight: 272, style: {} } : null),
+      });
+    });
+
+    if (supported) {
+      expect(webgl.disposed).toBe(0);
+      expect(webgl.loseContext).toBeDefined();
+      webgl.loseContext?.();
+    }
+    expect(webgl.disposed).toBe(1);
+    const fitCalls = xtermLog.fitCalls;
+    await act(async () => tree.root.findByProps({ title: "Reconnect terminal" }).props.onClick());
+    expect(xtermLog.fitCalls).toBe(fitCalls + 1);
+    await act(async () => tree.unmount());
+    expect(webgl.disposed).toBe(1);
+  },
+);
+
+test("120 terminal pointer moves schedule one DOM write and release commits the latest height", async () => {
+  const { frames, storage } = installPreviewDom(() => null, true);
+  const { SandboxTerminal } = await import("./sandbox-terminal");
+  const style: { height?: string } = {};
+  let tree!: ReactTestRenderer;
+  await act(async () => {
+    tree = create(<SandboxTerminal sandboxId="sb-drag" onClose={() => {}} />, {
+      createNodeMock: (el) => (el.type === "div" ? { clientWidth: 640, clientHeight: 272, style } : null),
+    });
+  });
+  const resize = () => tree.root.findByProps({ "aria-label": "Resize terminal" });
+  const pointer = {
+    pointerId: 1,
+    currentTarget: {
+      setPointerCapture() {},
+      hasPointerCapture: () => true,
+      releasePointerCapture() {},
+    },
+  };
+  await act(async () => resize().props.onPointerDown({ ...pointer, button: 0, clientY: 300 }));
+  for (let y = 299; y >= 180; y--) resize().props.onPointerMove({ ...pointer, clientY: y });
+  expect(frames.size).toBe(1);
+  expect(style.height).toBeUndefined();
+  expect(storage.size).toBe(0);
+  const [id, frame] = [...frames][0]!;
+  frames.delete(id);
+  frame(0);
+  expect(style.height).toBe("392px");
+  expect(storage.size).toBe(0);
+
+  resize().props.onPointerMove({ ...pointer, clientY: 160 });
+  await act(async () => resize().props.onPointerUp(pointer));
+  expect(frames.size).toBe(0);
+  expect(style.height).toBe("412px");
+  expect(storage.get("armada:terminal-height")).toBe("412");
+  await act(async () => tree.unmount());
+});
+
+test("terminal cancels a queued fit when ResizeObserver reports a newer size", async () => {
+  const { reportResize } = installPreviewDom(() => null);
+  const { SandboxTerminal } = await import("./sandbox-terminal");
+  let tree!: ReactTestRenderer;
+  await act(async () => {
+    tree = create(<SandboxTerminal sandboxId="sb-resize" onClose={() => {}} />, {
+      createNodeMock: (el) => (el.type === "div" ? { clientWidth: 640, clientHeight: 272, style: {} } : null),
+    });
+  });
+  const setTimer = spyOn(globalThis, "setTimeout");
+  const clearTimer = spyOn(globalThis, "clearTimeout");
+  try {
+    const initial = xtermLog.fitCalls;
+    reportResize();
+    reportResize();
+    expect(xtermLog.fitCalls).toBe(initial);
+    expect(setTimer.mock.calls).toHaveLength(2);
+    expect(clearTimer).toHaveBeenCalledWith(setTimer.mock.results[0]?.value);
+    const [fit] = setTimer.mock.calls[1]!;
+    if (typeof fit !== "function") throw new Error("Expected a fit callback");
+    fit();
+    expect(xtermLog.fitCalls).toBe(initial + 1);
+    await act(async () => tree.unmount());
+    expect(clearTimer).toHaveBeenCalledWith(setTimer.mock.results[1]?.value);
+  } finally {
+    setTimer.mockRestore();
+    clearTimer.mockRestore();
+  }
 });

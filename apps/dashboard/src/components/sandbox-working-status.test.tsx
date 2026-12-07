@@ -2,7 +2,7 @@ import { afterEach, expect, mock, spyOn, test } from "bun:test";
 import { MODEL_CATALOG } from "@armada/core";
 import { AppRouterContext, type AppRouterInstance } from "next/dist/shared/lib/app-router-context.shared-runtime";
 import { PathnameContext, SearchParamsContext } from "next/dist/shared/lib/hooks-client-context.shared-runtime";
-import { Profiler } from "react";
+import { Profiler, useContext, useEffect } from "react";
 import { renderToReadableStream, renderToString } from "react-dom/server";
 import { act, create, type ReactTestRenderer } from "react-test-renderer";
 import SandboxesPage from "@/app/(app)/sandboxes/page";
@@ -30,7 +30,7 @@ import { SandboxListLiveSync } from "./sandbox-list-live-sync";
 import { SandboxListTabs } from "./sandbox-list-tabs";
 import { SandboxRowMenu } from "./sandbox-row-menu";
 import { SandboxState } from "./sandbox-state";
-import { type LiveThreadState, ThreadStateContext } from "./sandbox-thread-state";
+import { type LiveThreadState, ThreadStateSetterContext } from "./sandbox-thread-state";
 
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
 const orig = {
@@ -105,16 +105,21 @@ test("Sandbox Attention renders the projected Docker OOM reason and exit code", 
 test("attention refresh follows wake and stop reported by the live thread", async () => {
   let refreshes = 0;
   const viewRouter = { ...router, refresh: () => ++refreshes };
-  const render = (status: LiveThreadState["status"]) => {
-    const live = { status, idlePaused: false, statusMessage: null, hasLiveStatus: true, turnRunning: false };
-    return (
-      <AppRouterContext.Provider value={viewRouter}>
-        <ThreadStateContext.Provider value={{ live, setLive: noop }}>
-          <SandboxAttentionUpdates initialStatus="stopped" />
-        </ThreadStateContext.Provider>
-      </AppRouterContext.Provider>
-    );
-  };
+  function StatusDriver({ status }: { status: LiveThreadState["status"] }) {
+    const setLive = useContext(ThreadStateSetterContext);
+    useEffect(() => {
+      setLive?.({ status, idlePaused: false, statusMessage: null, hasLiveStatus: true, turnRunning: false });
+    }, [setLive, status]);
+    return null;
+  }
+  const render = (status: LiveThreadState["status"]) => (
+    <AppRouterContext.Provider value={viewRouter}>
+      <SandboxThreadStateProvider>
+        <StatusDriver status={status} />
+        <SandboxAttentionUpdates initialStatus="stopped" />
+      </SandboxThreadStateProvider>
+    </AppRouterContext.Provider>
+  );
   let renderer!: ReactTestRenderer;
   await act(async () => {
     renderer = create(render("stopped"));
