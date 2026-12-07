@@ -44,6 +44,7 @@ export {
   isDockerHostVersionStatus,
   parseDockerHostUpdateReport,
 } from "./docker-host.ts";
+export * from "./durable-agents.ts";
 export {
   type GitHubReposRequest,
   type GitHubReposResponse,

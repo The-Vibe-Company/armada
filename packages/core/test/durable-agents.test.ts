@@ -1,0 +1,166 @@
+import { describe, expect, test } from "bun:test";
+import {
+  type CreateDurableAgentRequest,
+  capabilities,
+  DURABLE_ACTOR_PROTOCOL,
+  type DurableAgent,
+  durableAgentOperations,
+} from "@armada/core";
+import {
+  assertDurableVolumeSupported,
+  durableAgentOperations as contractOperations,
+  durableActorEvent,
+  durableActorHttpRoutes,
+} from "@armada/core/contract";
+
+const id = "abc12345-0000-4000-8000-000000000001";
+const orgId = "abc12345-0000-4000-8000-000000000002";
+const now = "2026-12-07T19:00:00Z";
+const createRequest = {
+  externalRef: "example-actor",
+  provider: "modal",
+  entrypoint: ["bun", "run", "actor.ts", ""],
+  goldenId: id,
+} satisfies CreateDurableAgentRequest;
+
+const agent: DurableAgent = {
+  ...createRequest,
+  id,
+  orgId,
+  ownerId: id,
+  templateId: null,
+  templateRevision: null,
+  stateDir: "/var/lib/armada-state",
+  allowedChildTemplates: [],
+  idleTimeoutSeconds: 45,
+  status: "sleeping",
+  activeSandboxId: null,
+  generation: 0,
+  lastEventAt: null,
+  createdAt: now,
+  updatedAt: now,
+};
+
+const event = { type: "sync.requested", payload: { items: [42, null] }, idempotencyKey: "sync-request-0001" };
+const { create, list, get, enqueueEvent, archive, selfAlarm, selfEmit, selfSpawnChild, selfIdle } =
+  durableAgentOperations;
+
+test("both entry points share the durable agent contracts and actor HTTP protocol", () => {
+  expect(durableAgentOperations).toBe(contractOperations);
+  expect(DURABLE_ACTOR_PROTOCOL).toBe("armada-actor-http@1");
+  expect(durableActorHttpRoutes).toEqual({
+    health: { method: "GET", path: "/health" },
+    events: { method: "POST", path: "/events" },
+    drain: { method: "POST", path: "/drain" },
+  });
+});
+
+test("durable volumes are available only on providers with the capability", () => {
+  expect(capabilities("modal").durableVolume).toBe(true);
+  expect(() => assertDurableVolumeSupported("modal")).not.toThrow();
+  for (const provider of ["boat", "docker"] as const) {
+    expect(capabilities(provider).durableVolume).toBe(false);
+    expect(() => assertDurableVolumeSupported(provider)).toThrow("does not support durable volumes");
+    expect(create.input.body.safeParse({ ...createRequest, provider }).success).toBe(false);
+  }
+});
+
+describe("durable agent creation", () => {
+  test("supplies storage and idle defaults for a golden-backed actor", () => {
+    expect(create.input.body.parse(createRequest)).toEqual({
+      ...createRequest,
+      stateDir: "/var/lib/armada-state",
+      allowedChildTemplates: [],
+      idleTimeoutSeconds: 45,
+    });
+  });
+
+  test("accepts a launch template, pinned revision, and a custom state directory", () => {
+    const { goldenId, ...fields } = createRequest;
+    const fromTemplate = {
+      ...fields,
+      templateId: goldenId,
+      templateRevision: 2,
+      stateDir: "/data/actor-state",
+      allowedChildTemplates: [id],
+      idleTimeoutSeconds: 60,
+    };
+    expect(create.input.body.parse(fromTemplate)).toEqual(fromTemplate);
+    expect(create.input.body.safeParse({ ...fromTemplate, goldenId }).success).toBe(false);
+  });
+
+  test.each([[], [""], ["   "], ["bun", "bad\0arg"], ["bun", 1]].map((entrypoint) => ({ entrypoint })))(
+    "rejects invalid entrypoint $entrypoint",
+    ({ entrypoint }) => {
+      expect(create.input.body.safeParse({ ...createRequest, entrypoint }).success).toBe(false);
+    },
+  );
+
+  test.each([
+    "state",
+    "/",
+    "//data/actor",
+    "/data/../actor",
+    "/data/./actor",
+    "/data/actor/",
+    "/data\\actor",
+    "/data/\0actor",
+    "/proc/actor",
+    "/opt",
+    "/opt/armada/artifact-cache",
+  ])("rejects unsafe mount path %s", (stateDir) => {
+    expect(create.input.body.safeParse({ ...createRequest, stateDir }).success).toBe(false);
+  });
+});
+
+test("org operations take an org selector and return metadata without credentials or ciphertext", () => {
+  expect(list.input.query.parse({ org: "example" })).toEqual({ org: "example" });
+  expect(get.input.path.id.parse(id)).toBe(id);
+  expect(create.output.parse(agent)).toEqual(agent);
+  expect(get.output.parse(agent)).toEqual(agent);
+  expect(list.output.parse({ agents: [agent] })).toEqual({ agents: [agent] });
+  expect(archive.output.parse({ id, status: "archived" })).toEqual({ id, status: "archived" });
+  for (const field of ["actorToken", "actorTokenHash", "payloadEnc", "volumeName"]) {
+    expect(get.output.safeParse({ ...agent, [field]: "placeholder" }).success).toBe(false);
+  }
+});
+
+test("an enqueued event and the actor delivery share the type, payload, and idempotency key", () => {
+  expect(enqueueEvent.input.body.parse(event)).toEqual(event);
+  expect(enqueueEvent.output.parse({ id, status: "acked" })).toEqual({ id, status: "acked" });
+  expect(durableActorEvent.parse({ id, ...event })).toEqual({ id, ...event });
+  expect(enqueueEvent.input.body.safeParse({ ...event, payload: { value: undefined } }).success).toBe(false);
+});
+
+test.each(["", "short", "x".repeat(129), "contains whitespace", "trailing-newline-\n", undefined])(
+  "rejects invalid event idempotency key %j",
+  (idempotencyKey) => {
+    expect(enqueueEvent.input.body.safeParse({ ...event, idempotencyKey }).success).toBe(false);
+  },
+);
+
+test("self-control accepts alarm, emit, child, and idle requests for the authenticated actor", () => {
+  const alarm = { alarmKey: "next-sync", wakeAt: now, payload: null };
+  const emit = { type: "sync.completed", payload: { count: 1 } };
+  const child = { templateId: id, idempotencyKey: event.idempotencyKey };
+  expect(selfAlarm.input.body.parse(alarm)).toEqual(alarm);
+  expect(selfAlarm.input.body.safeParse({ ...alarm, wakeAt: "tomorrow" }).success).toBe(false);
+  expect(selfAlarm.output.parse({ id, status: "scheduled" })).toEqual({ id, status: "scheduled" });
+  expect(selfEmit.input.body.parse(emit)).toEqual(emit);
+  expect(selfEmit.output.parse({ accepted: true })).toEqual({ accepted: true });
+  expect(selfSpawnChild.input.body.parse(child)).toEqual(child);
+  expect(selfSpawnChild.output.parse({ sandboxId: id })).toEqual({ sandboxId: id });
+  expect(selfIdle.input.body.parse(undefined)).toEqual({});
+  expect(selfIdle.output.parse({ status: "draining" })).toEqual({ status: "draining" });
+
+  expect(selfAlarm.input.body.safeParse({ ...alarm, actorId: id }).success).toBe(false);
+  expect(selfEmit.input.body.safeParse({ ...emit, orgId }).success).toBe(false);
+  expect(selfSpawnChild.input.body.safeParse({ ...child, parentActorId: id }).success).toBe(false);
+  expect(selfIdle.input.body.safeParse({ actorId: id }).success).toBe(false);
+  expect([selfAlarm.route, selfEmit.route, selfSpawnChild.route, selfIdle.route]).toEqual([
+    { method: "POST", path: "/api/v1/actors/self/alarms" },
+    { method: "POST", path: "/api/v1/actors/self/emit" },
+    { method: "POST", path: "/api/v1/actors/self/children" },
+    { method: "POST", path: "/api/v1/actors/self/idle" },
+  ]);
+});
