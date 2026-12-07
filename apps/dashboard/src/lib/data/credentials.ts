@@ -6,11 +6,18 @@ import { requireViewer } from "./viewer";
 /** Everything but `value_enc`: a user JWT cannot read the ciphertext, and the dashboard never asks. */
 export type CredentialRow = Pick<Credential, "id" | "scope" | "owner_id" | "kind" | "created_at">;
 
+function credentialRows(supabase: Supabase) {
+  return supabase.from("credentials").select("id, scope, owner_id, kind, created_at").order("created_at");
+}
+
+export async function listUserCredentials(supabase: Supabase, viewerId: string): Promise<CredentialRow[]> {
+  const { data, error } = await credentialRows(supabase).eq("scope", "user").eq("owner_id", viewerId);
+  if (error) throw new Error(error.message);
+  return data;
+}
+
 export async function listCredentials(supabase: Supabase): Promise<CredentialRow[]> {
-  const { data, error } = await supabase
-    .from("credentials")
-    .select("id, scope, owner_id, kind, created_at")
-    .order("created_at");
+  const { data, error } = await credentialRows(supabase);
   if (error) throw new Error(error.message);
   const selected = await selectedOrganization();
   const viewer = await requireViewer();

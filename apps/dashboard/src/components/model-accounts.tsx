@@ -29,11 +29,12 @@ import {
 } from "lucide-react";
 import dynamic from "next/dynamic";
 import { useRouter } from "next/navigation";
-import { type ReactNode, useCallback, useEffect, useId, useRef, useState, useTransition } from "react";
+import { type ReactNode, Suspense, use, useCallback, useEffect, useId, useRef, useState, useTransition } from "react";
 import {
   addAccount,
   cancelGoogleSignIn,
   changeModelAccountVisibility,
+  loadConnectionTestChoices,
   makeDefaultAccount,
   pollModelAccounts,
   removeAccount,
@@ -104,7 +105,6 @@ import {
   formatDuration,
   formatMoney,
   HARNESS_ORDER,
-  HARNESS_PATH,
   KIND_INFO,
   kindNote,
   MAX_ACCOUNT_AGENTS,
@@ -150,7 +150,7 @@ function ConnectionTestDialog({
 }: {
   account: ModelAccount;
   orgId: string;
-  choices: ConnectionTestChoices;
+  choices: Promise<ConnectionTestChoices> | null;
   open: boolean;
   onOpenChange: (open: boolean) => void;
   onCloseAutoFocus: (event: Event) => void;
@@ -168,12 +168,22 @@ function ConnectionTestDialog({
             sends one tiny billable request through the sandbox without starting or resuming a machine.
           </DialogDescription>
         </DialogHeader>
-        <ConnectionTestForm
-          key={`${account.id}:${account.version}:${orgId}`}
-          account={account}
-          orgId={orgId}
-          choices={choices}
-        />
+        {choices && (
+          <Suspense
+            fallback={
+              <p role="status" className="text-sm text-muted-foreground">
+                Loading running sandboxes…
+              </p>
+            }
+          >
+            <ConnectionTestForm
+              key={`${account.id}:${account.version}:${orgId}`}
+              account={account}
+              orgId={orgId}
+              choices={choices}
+            />
+          </Suspense>
+        )}
       </DialogContent>
     </Dialog>
   );
@@ -185,12 +195,13 @@ function ConnectionTestForm({
 }: {
   account: ModelAccount;
   orgId: string;
-  choices: ConnectionTestChoices;
+  choices: Promise<ConnectionTestChoices>;
 }) {
+  const available = use(choices);
   const [state, action, pending] = useMutationState(testAccountConnection);
   const candidates =
-    choices.state === "ready"
-      ? choices.sandboxes.filter((sandbox) => sandbox.accountId === account.id && sandbox.version === account.version)
+    available.state === "ready"
+      ? available.sandboxes.filter((sandbox) => sandbox.accountId === account.id && sandbox.version === account.version)
       : [];
 
   const [edited, setEdited] = useState(false);
@@ -225,17 +236,15 @@ function ConnectionTestForm({
       ) : (
         <div className="space-y-2 rounded-md border p-3 text-sm" role="status">
           <p>
-            {choices.state === "unavailable"
-              ? "Available sandboxes could not be loaded. Reload Models to check again."
-              : "No matching sandbox is running. Launch a cloud sandbox on Modal or Boat with this account, then reload Models."}
+            {available.state === "unavailable"
+              ? "Available sandboxes could not be loaded. Reopen this dialog to check again."
+              : "No matching sandbox is running. Launch a cloud sandbox on Modal or Boat with this account, then reopen this dialog."}
           </p>
-          <Button asChild variant="outline" size="sm">
-            {choices.state === "unavailable" ? (
-              <a href={HARNESS_PATH}>Reload Models</a>
-            ) : (
+          {available.state === "ready" && (
+            <Button asChild variant="outline" size="sm">
               <a href="/snapshots">Choose a snapshot</a>
-            )}
-          </Button>
+            </Button>
+          )}
         </div>
       )}
       <div className="space-y-2">
@@ -281,6 +290,16 @@ function ConnectionTestForm({
 
 /* ---------------------------------------------------------------- usage */
 
+type UsageReports = Promise<Record<string, AccountUsage | null>>;
+
+function useAccountUsage(account: ModelAccount, reports: UsageReports) {
+  if (account.quota !== undefined) return account.quota;
+  // Only active subscriptions without inline quota make a separate usage request.
+  return account.status === "active" && KIND_INFO[account.kind].billing === "subscription"
+    ? (use(reports)[account.id] ?? null)
+    : null;
+}
+
 /**
  * When one part of a report was read, when that differs from the report itself: a sparse update keeps an older
  * window or balance with its own time, and it is never shown as read with the rest.
@@ -299,16 +318,8 @@ function ReadAt({ at, report, now, lead }: { at: string | null; report: string; 
  * An account's allowance windows. Each window says what share is left, what was used, and when it resets. A
  * stale report keeps its numbers but says how old they are; nothing reported is said in words, never as zero.
  */
-function UsagePanel({
-  usage,
-  account,
-  now,
-}: {
-  usage: AccountUsage | null;
-  account: Pick<ModelAccount, "version">;
-  now: number;
-}) {
-  const view: UsageView = usageView(usage, account, now);
+function UsagePanel({ usage, account, now }: { usage: UsageReports; account: ModelAccount; now: number }) {
+  const view: UsageView = usageView(useAccountUsage(account, usage), account, now);
   if ("reason" in view) {
     const label = {
       unknown: "Not reported",
@@ -448,6 +459,42 @@ function drawerKindLabel(account: Pick<ModelAccount, "kind" | "name">, isAntigra
   return KIND_INFO[account.kind].billing === "subscription" ? "Subscription" : "API key";
 }
 
+function AccountQuotaSummary({ account, usage, now }: { account: ModelAccount; usage: UsageReports; now: number }) {
+  const cardQuota = accountCardQuota(account, useAccountUsage(account, usage), now);
+  if (!cardQuota) return null;
+  return (
+    <div
+      className={cn("space-y-1.5 pt-1.5", cardQuota.stale && "opacity-60")}
+      data-card-quota={cardQuota.stale ? "stale" : "fresh"}
+    >
+      {cardQuota.windows.map((window) => {
+        const reset = compactResetTime(window.resetsAt, now);
+        return (
+          <div key={window.id} className="min-w-0 space-y-1" data-card-quota-window={window.id}>
+            <div className="flex items-baseline justify-between gap-2">
+              <span className="min-w-0 truncate text-muted-foreground" title={window.label}>
+                {window.label}
+              </span>
+              <span className="shrink-0 tabular-nums text-foreground">
+                {window.usedPercent === null ? "—" : `${Math.round(window.usedPercent)}% used`}
+                {reset && <span className="text-muted-foreground"> · {reset}</span>}
+              </span>
+            </div>
+            {window.usedPercent !== null && (
+              <div aria-hidden className="h-0.5 overflow-hidden rounded-full bg-muted">
+                <div
+                  className={cn("h-full rounded-full", QUOTA_BAR_TONE[window.tone])}
+                  style={{ width: `${window.usedPercent}%` }}
+                />
+              </div>
+            )}
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
 /** The card opens account details, where management controls remain available. */
 export function AccountRow({
   account,
@@ -458,7 +505,6 @@ export function AccountRow({
   canManage,
   usage,
   now,
-  testChoices,
 }: {
   account: ModelAccount;
   previousDefault?: ModelAccount | undefined;
@@ -466,15 +512,14 @@ export function AccountRow({
   orgName: string;
   isAdmin: boolean;
   canManage: boolean;
-  testChoices: ConnectionTestChoices;
-  /** The account's usage report, or null when this server does not report usage. */
-  usage: AccountUsage | null;
+  usage: UsageReports;
   now: number;
 }) {
   const [expanded, setExpanded] = useState(false);
   const detailTrigger = useRef<HTMLButtonElement>(null);
   const [result, setResult] = useState<ActionResult | null>(null);
   const [dialog, setDialog] = useState<RowDialog>(null);
+  const [testChoices, setTestChoices] = useState<Promise<ConnectionTestChoices> | null>(null);
   const menuTrigger = useRef<HTMLButtonElement>(null);
   const rowAction = useRef<HTMLButtonElement>(null);
   const visibilityAction = useRef<HTMLButtonElement>(null);
@@ -485,9 +530,7 @@ export function AccountRow({
   const canMakePrivate = account.scope === "org" && isAdmin && account.canMakePrivate !== false;
   const canChangeVisibility = canShare || canMakePrivate;
   const info = KIND_INFO[account.kind];
-  const effectiveUsage = usage ?? account.quota ?? null;
-  const cardQuota = accountCardQuota(account, usage, now);
-  const showQuotaPanel = accountHasSubscriptionQuota(account, usage);
+  const showQuotaPanel = accountHasSubscriptionQuota(account, account.quota ?? null);
   const isAntigravityGoogle = account.kind === "antigravity" && showQuotaPanel;
   const spendLabel = monthlyApiSpendLabel(account);
   const spokenSpendLabel = spendLabel?.replace("—", "unknown");
@@ -555,36 +598,10 @@ export function AccountRow({
             />
           </div>
         )}
-        {cardQuota && (
-          <div
-            className={cn("space-y-1.5 pt-1.5", cardQuota.stale && "opacity-60")}
-            data-card-quota={cardQuota.stale ? "stale" : "fresh"}
-          >
-            {cardQuota.windows.map((window) => {
-              const reset = compactResetTime(window.resetsAt, now);
-              return (
-                <div key={window.id} className="min-w-0 space-y-1" data-card-quota-window={window.id}>
-                  <div className="flex items-baseline justify-between gap-2">
-                    <span className="min-w-0 truncate text-muted-foreground" title={window.label}>
-                      {window.label}
-                    </span>
-                    <span className="shrink-0 tabular-nums text-foreground">
-                      {window.usedPercent === null ? "—" : `${Math.round(window.usedPercent)}% used`}
-                      {reset && <span className="text-muted-foreground"> · {reset}</span>}
-                    </span>
-                  </div>
-                  {window.usedPercent !== null && (
-                    <div aria-hidden className="h-0.5 overflow-hidden rounded-full bg-muted">
-                      <div
-                        className={cn("h-full rounded-full", QUOTA_BAR_TONE[window.tone])}
-                        style={{ width: `${window.usedPercent}%` }}
-                      />
-                    </div>
-                  )}
-                </div>
-              );
-            })}
-          </div>
+        {showQuotaPanel && (
+          <Suspense fallback={null}>
+            <AccountQuotaSummary account={account} usage={usage} now={now} />
+          </Suspense>
         )}
         {spendLabel && (
           <p className="break-words text-muted-foreground tabular-nums">
@@ -711,7 +728,15 @@ export function AccountRow({
           </div>
           <div>
             {showQuotaPanel ? (
-              <UsagePanel usage={effectiveUsage} account={account} now={now} />
+              <Suspense
+                fallback={
+                  <p role="status" className="text-xs text-muted-foreground">
+                    Loading usage…
+                  </p>
+                }
+              >
+                <UsagePanel usage={usage} account={account} now={now} />
+              </Suspense>
             ) : (
               <span className="text-xs text-muted-foreground">Not reported</span>
             )}
@@ -760,7 +785,18 @@ export function AccountRow({
                     {info.billing === "api" &&
                       (account.kind !== "opencode" || !!account.models?.length) &&
                       account.status === "active" && (
-                        <DropdownMenuItem onSelect={() => setDialog("test")}>Test connection</DropdownMenuItem>
+                        <DropdownMenuItem
+                          onSelect={() => {
+                            setTestChoices(
+                              loadConnectionTestChoices(orgId, account.id, account.version).catch(() => ({
+                                state: "unavailable",
+                              })),
+                            );
+                            setDialog("test");
+                          }}
+                        >
+                          Test connection
+                        </DropdownMenuItem>
                       )}
                     <DropdownMenuItem onSelect={() => setDialog("limits")}>
                       <PencilIcon /> Agent limit
@@ -2292,7 +2328,6 @@ export function ModelsOverview({
   isAdmin,
   usage,
   now,
-  testChoices,
   emptyAction,
   defaults,
   teamSubscriptions,
@@ -2304,9 +2339,8 @@ export function ModelsOverview({
   orgId: string;
   orgName: string;
   isAdmin: boolean;
-  usage: Record<string, AccountUsage | null>;
+  usage: UsageReports;
   now: number;
-  testChoices: ConnectionTestChoices;
   emptyAction: ReactNode;
   teamSubscriptions?: LoadedTeamSubscriptions | undefined;
   creditBorrows?: LoadedCreditBorrows | undefined;
@@ -2421,9 +2455,8 @@ export function ModelsOverview({
                 orgName={orgName}
                 isAdmin={isAdmin}
                 canManage={!account.borrowed && (account.scope === "user" || isAdmin)}
-                usage={usage[account.id] ?? null}
+                usage={usage}
                 now={now}
-                testChoices={testChoices}
               />
             ))}
           </div>
