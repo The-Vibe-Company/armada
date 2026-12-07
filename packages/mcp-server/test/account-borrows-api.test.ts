@@ -16,9 +16,15 @@ const [TL, TV, BR, BL, BD, BV] =
     .split(",")
     .map((s) => `creds/${s}`) as [string, string, string, string, string, string];
 
-function client(db: PGlite, opts: { mail?: ResendMailConfig; fetchImpl?: typeof fetch; now?: () => Date } = {}) {
+function client(
+  db: PGlite,
+  opts: { mail?: ResendMailConfig; fetchImpl?: typeof fetch; now?: () => Date; onQuery?: (sql: string) => void } = {},
+) {
   const sql: Sql = {
-    query: <T>(t: string, p?: unknown[]) => db.query<T>(t, p),
+    query: <T>(t: string, p?: unknown[]) => {
+      opts.onQuery?.(t);
+      return db.query<T>(t, p);
+    },
     transaction: (fn) => db.transaction((tx) => fn({ query: <R>(t: string, p?: unknown[]) => tx.query<R>(t, p) })),
   };
   const [store, authStore] = [createSqlVaultStore(sql), createMemoryAuthStore()];
@@ -137,11 +143,38 @@ test("team visibility and credit borrow API enforce scoping, Resend escaping, sn
     "declined",
   ]);
 
+  const requestBorrow = () => noMail(BR, alice, { org: orgA, accountId: bobZai, requestedPercent: 10 });
+  const previous = await requestBorrow();
+  const approve = (requestId: string) => noMail(BD, bob, { requestId, decision: "approve", expiresInHours: 1 });
+  expect((await approve(previous.json.request.id)).status).toBe(200);
+  const replacement = await requestBorrow();
+  expect(replacement.status).toBe(200);
+  now = new Date("2030-01-01T14:00:00.000Z");
+  const expiredGrant = await noMail(BL, alice, { org: orgA, status: "expired" });
+  expect(expiredGrant.json.outgoing).toMatchObject([{ id: previous.json.request.id, status: "expired" }]);
+  expect(
+    (await db.query("select status from account_credit_requests where id=$1", [previous.json.request.id])).rows,
+  ).toEqual([{ status: "approved" }]);
+  expect((await approve(replacement.json.request.id)).status).toBe(200);
+
   const failFetch = (async () => new Response("err", { status: 500 })) as unknown as typeof fetch;
-  const fail = client(db, { mail, fetchImpl: failFetch, now: () => now });
+  const queries: string[] = [];
+  const fail = client(db, { mail, fetchImpl: failFetch, now: () => now, onQuery: (sql) => queries.push(sql) });
   const failed = await fail(BR, alice, { org: orgA, accountId: bobZai, requestedPercent: 10 });
   now = new Date("2030-01-10T00:00:00.000Z");
+  queries.length = 0;
+  const expiredTeam = await fail(TL, alice, { org: orgA });
+  expect(expiredTeam.json.subscriptions[0].pendingRequest).toBeNull();
+  expect(queries).toHaveLength(4);
+  expect(queries.every((sql) => sql.startsWith("select"))).toBe(true);
+  queries.length = 0;
   const exp = await fail(BL, bob, { org: orgA, role: "incoming", status: "expired" });
+  expect(queries).toHaveLength(3);
+  expect(queries.every((sql) => sql.startsWith("select"))).toBe(true);
   expect([failed.status, failed.json.request.mailDelivery]).toEqual([200, "failed"]);
   expect(exp.json.incoming.some((r: { id: string }) => r.id === failed.json.request.id)).toBe(true);
+  const persisted = await db.query("select status from account_credit_requests where id=$1", [failed.json.request.id]);
+  expect(persisted.rows).toEqual([{ status: "pending" }]);
+  const pending = await fail(BL, bob, { org: orgA, role: "incoming", status: "pending" });
+  expect(pending.json.incoming).toEqual([]);
 });

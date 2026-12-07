@@ -68,7 +68,15 @@ async function fixture() {
       queries.push(s);
       return db.query(s, p);
     },
-    transaction: (work) => db.transaction((tx) => work(tx)),
+    transaction: (work) =>
+      db.transaction((tx) =>
+        work({
+          query: (s, p) => {
+            queries.push(s);
+            return tx.query(s, p);
+          },
+        }),
+      ),
   };
   const service = createTemplateService(sql, ENCRYPTION_KEY);
   const vault = createApplicationVault(sql, undefined);
@@ -182,6 +190,23 @@ test("immutable revisions enforce personal/org ownership, optimistic publication
       definition: { ...f.definition, model: "gpt-5.4-mini" },
     });
     expect((published.item as LaunchTemplate).currentRevision).toBe(2);
+    f.queries.length = 0;
+    const listed = await f.service.command(f.actor(), "list", { org: f.people.org });
+    expect(listed.items).toContainEqual({
+      ...(published.item as LaunchTemplate),
+      currentDefinition: expect.objectContaining({ model: "gpt-5.4-mini" }),
+    });
+    expect(f.queries).toHaveLength(1);
+    expect(f.queries[0]).not.toContain("for share");
+    const formerMember = f.actor(f.people.member);
+    await f.db.query("delete from members where org_id=$1 and user_id=$2", [f.people.org, formerMember.userId]);
+    await expect(f.service.command(formerMember, "list", { org: f.people.org })).rejects.toMatchObject({
+      code: "forbidden",
+    });
+    await f.db.query("insert into members(org_id,user_id,role) values($1,$2,'member')", [
+      f.people.org,
+      formerMember.userId,
+    ]);
     const historical = await f.service.command(f.actor(), "get", { org: f.people.org, id: t.id, revision: 1 });
     expect((historical.revision as { definition: { model: string } }).definition.model).toBe("gpt-5.4");
     await expect(

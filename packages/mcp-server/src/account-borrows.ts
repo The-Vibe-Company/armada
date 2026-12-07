@@ -47,11 +47,15 @@ type TeamRow = Pick<TeamSubscriptionSummary, "accountId" | "accountName" | "kind
 };
 
 const ts = (c: string) => `to_char(${c} at time zone 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')`;
-const BORROW_SQL = `select r.id,r.org_id as "orgId",r.account_id as "accountId",r.account_version as "accountVersion",c.name as "accountName",c.kind::text as "accountKind",r.lender_id as "lenderId",lu.email::text as "lenderEmail",r.borrower_id as "borrowerId",bu.email::text as "borrowerEmail",r.window_id as "windowId",r.requested_percent::float8 as "requestedPercent",r.granted_percent::float8 as "grantedPercent",r.baseline_used_percent::float8 as "baselineUsedPercent",r.used_percent::float8 as "usedPercent",r.last_observed_used_percent::float8 as "lastObservedUsedPercent",${ts("r.last_attributed_at")} as "lastAttributedAt",r.note,r.status,r.mail_delivery as "mailDelivery",${ts("r.expires_at")} as "expiresAt",${ts("r.created_at")} as "createdAt",${ts("r.decided_at")} as "decidedAt",${ts("r.revoked_at")} as "revokedAt",${ts("r.updated_at")} as "updatedAt" from public.account_credit_requests r left join public.credentials c on c.id=r.account_id left join auth.users lu on lu.id=r.lender_id left join auth.users bu on bu.id=r.borrower_id`;
+const borrowSql = (status = "r.status") =>
+  `select r.id,r.org_id as "orgId",r.account_id as "accountId",r.account_version as "accountVersion",c.name as "accountName",c.kind::text as "accountKind",r.lender_id as "lenderId",lu.email::text as "lenderEmail",r.borrower_id as "borrowerId",bu.email::text as "borrowerEmail",r.window_id as "windowId",r.requested_percent::float8 as "requestedPercent",r.granted_percent::float8 as "grantedPercent",r.baseline_used_percent::float8 as "baselineUsedPercent",r.used_percent::float8 as "usedPercent",r.last_observed_used_percent::float8 as "lastObservedUsedPercent",${ts("r.last_attributed_at")} as "lastAttributedAt",r.note,${status} as status,r.mail_delivery as "mailDelivery",${ts("r.expires_at")} as "expiresAt",${ts("r.created_at")} as "createdAt",${ts("r.decided_at")} as "decidedAt",${ts("r.revoked_at")} as "revokedAt",${ts("r.updated_at")} as "updatedAt" from public.account_credit_requests r left join public.credentials c on c.id=r.account_id left join auth.users lu on lu.id=r.lender_id left join auth.users bu on bu.id=r.borrower_id`;
 const TEAM_SQL = `select c.id as "accountId",c.name as "accountName",c.kind::text as kind,c.owner_id as "ownerId",u.email::text as "ownerEmail",q.source,${ts("q.observed_at")} as "observedAt",q.payload from public.credentials c join public.members m on m.org_id=$1 and m.user_id=c.owner_id left join auth.users u on u.id=c.owner_id left join public.account_quota q on q.account_id=c.id and q.account_version=c.version where c.scope='user' and c.status='active' and c.share_quota_with_org=true and c.owner_id<>$2 and c.kind in (${SUB_KINDS}) order by lower(coalesce(u.email,'')),lower(c.name),c.id`;
 const TARGET_SQL = `select c.id as "accountId",c.name as "accountName",c.kind::text as kind,c.owner_id as "ownerId",u.email::text as "ownerEmail",c.version,c.share_quota_with_org as shared from public.credentials c join public.members m on m.org_id=$1 and m.user_id=c.owner_id left join auth.users u on u.id=c.owner_id where c.id=$2 and c.scope='user' and c.status='active' and c.kind in (${SUB_KINDS})`;
 const LOCK_SQL = `select id,org_id as "orgId",account_id as "accountId",account_version as "accountVersion",lender_id as "lenderId",window_id as "windowId",requested_percent::float8 as "requestedPercent",status from public.account_credit_requests where id=$1 for update`;
 const EXPIRE_SQL = `update public.account_credit_requests set status='expired',updated_at=$1::timestamptz where status in ('pending','approved') and expires_at<=$1::timestamptz and ($2::uuid is null or org_id=$2::uuid) and ($3::uuid is null or id=$3::uuid)`;
+const EXPIRE_PREVIOUS_GRANT_SQL = `update public.account_credit_requests g set status='expired',updated_at=$2::timestamptz
+  from public.account_credit_requests r where r.id=$1 and g.org_id=r.org_id and g.account_id=r.account_id
+    and g.borrower_id=r.borrower_id and g.status='approved' and g.expires_at<=$2::timestamptz`;
 const INSERT_SQL = `insert into public.account_credit_requests(org_id,account_id,account_version,lender_id,borrower_id,window_id,requested_percent,note,status,mail_delivery,expires_at) values($1,$2,$3,$4,$5,$6,$7,$8,'pending',$9,$10::timestamptz) returning id`;
 const APPROVE_SQL = `update public.account_credit_requests set status='approved',granted_percent=$2,baseline_used_percent=$3,last_observed_used_percent=$4,expires_at=$5::timestamptz,decided_at=$6::timestamptz,updated_at=$6::timestamptz where id=$1`;
 
@@ -198,13 +202,12 @@ const toRecord = ({ accountName, accountKind, ...r }: BorrowRow) =>
     remainingPercent: borrowRemainingPercent(r),
   }) satisfies CreditBorrowRecord;
 
-async function prepOrg(sql: Sql, orgId: string, userId: string, nowIso: string) {
+async function assertOrgMember(sql: Sql, orgId: string, userId: string) {
   if (!(await one(sql, "select 1 from public.members where org_id=$1 and user_id=$2", [orgId, userId])))
     throw new VaultError("not_found", "You are not a member of that org.");
-  await sql.query(EXPIRE_SQL, [nowIso, orgId, null]);
 }
 async function readBorrow(sql: Sql, id: string) {
-  const row = await one<BorrowRow>(sql, `${BORROW_SQL} where r.id=$1`, [id]);
+  const row = await one<BorrowRow>(sql, `${borrowSql()} where r.id=$1`, [id]);
   if (!row) throw new VaultError("not_found", "Credit request not found.");
   return toRecord(row);
 }
@@ -229,10 +232,12 @@ export function createAccountBorrows(opts: AccountBorrowsOptions) {
   return {
     async listTeamSubscriptions(actor: Actor, orgId: string) {
       const cur = now();
-      await prepOrg(sql, orgId, actor.userId, cur.toISOString());
-      const { rows: accounts } = await sql.query<TeamRow>(TEAM_SQL, [orgId, actor.userId]);
-      const bSql = `${BORROW_SQL} where r.org_id=$1 and r.borrower_id=$2 and r.status in ('pending','approved')`;
-      const { rows: borrows } = await sql.query<BorrowRow>(bSql, [orgId, actor.userId]);
+      await assertOrgMember(sql, orgId, actor.userId);
+      const bSql = `${borrowSql()} where r.org_id=$1 and r.borrower_id=$2 and r.status in ('pending','approved') and r.expires_at>$3::timestamptz`;
+      const [{ rows: accounts }, { rows: borrows }] = await Promise.all([
+        sql.query<TeamRow>(TEAM_SQL, [orgId, actor.userId]),
+        sql.query<BorrowRow>(bSql, [orgId, actor.userId, cur.toISOString()]),
+      ]);
       const active = new Map<string, CreditBorrowRecord>();
       const pending = new Map<string, CreditBorrowRecord>();
       for (const row of borrows) {
@@ -259,7 +264,8 @@ export function createAccountBorrows(opts: AccountBorrowsOptions) {
       const cur = now();
       const { orgId, accountId, requestedPercent: pct } = input;
       const winId = input.windowId ?? "seven_day";
-      await prepOrg(sql, orgId, actor.userId, cur.toISOString());
+      await assertOrgMember(sql, orgId, actor.userId);
+      await sql.query(EXPIRE_SQL, [cur.toISOString(), orgId, null]);
       const t = await one<TeamRow & { version: number; shared: boolean }>(sql, TARGET_SQL, [orgId, accountId]);
       if (!t || (!t.shared && t.ownerId !== actor.userId))
         throw new VaultError("not_found", "Visible team account not found.");
@@ -302,9 +308,15 @@ export function createAccountBorrows(opts: AccountBorrowsOptions) {
     },
 
     async listCreditRequests(actor: Actor, orgId: string, f: Partial<ListIn> = {}) {
-      await prepOrg(sql, orgId, actor.userId, now().toISOString());
-      const q = `${BORROW_SQL} where r.org_id=$1 and (r.lender_id=$2 or r.borrower_id=$2) and ($3::text is null or r.status=$3) order by r.created_at desc,r.id desc`;
-      const recs = (await sql.query<BorrowRow>(q, [orgId, actor.userId, f.status ?? null])).rows.map(toRecord);
+      const nowIso = now().toISOString();
+      await assertOrgMember(sql, orgId, actor.userId);
+      const status =
+        "case when r.status in ('pending','approved') and r.expires_at<=$4::timestamptz then 'expired' else r.status end";
+      const q = `${borrowSql(status)}
+        where r.org_id=$1 and (r.lender_id=$2 or r.borrower_id=$2)
+          and ($3::text is null or (${status})=$3)
+        order by r.created_at desc,r.id desc`;
+      const recs = (await sql.query<BorrowRow>(q, [orgId, actor.userId, f.status ?? null, nowIso])).rows.map(toRecord);
       return {
         incoming: f.role === "outgoing" ? [] : recs.filter((r) => r.lenderId === actor.userId),
         outgoing: f.role === "incoming" ? [] : recs.filter((r) => r.borrowerId === actor.userId),
@@ -337,6 +349,7 @@ export function createAccountBorrows(opts: AccountBorrowsOptions) {
             nowIso,
           ];
           try {
+            await tx.query(EXPIRE_PREVIOUS_GRANT_SQL, [r.id, nowIso]);
             await tx.query(APPROVE_SQL, p);
           } catch (e) {
             if (isDup(e)) throw new VaultError("conflict", "An approved credit grant already exists for this account.");

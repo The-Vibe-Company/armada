@@ -38,20 +38,21 @@ const joins = `left join public.runtime_events re
     on e.kind='transition' and t.sandbox_id=e.sandbox_id and t.id=e.ref`;
 
 async function hydrate(rows: readonly RawEventRow[], encryptionKey?: string) {
-  const events: EventReference[] = [];
-  for (const { event_enc, status, statusReason, ...row } of rows) {
-    if (row.id === null) continue;
-    const item: EventReference = { ...row, id: row.id };
-    if (row.kind === "runtime_event" && event_enc && encryptionKey) {
-      const parsed = JSON.parse(await decryptSecret(event_enc, encryptionKey)) as AgentEvent;
-      if (!isPrivateModelEvent(parsed)) item.event = parsed as unknown as EventReference["event"];
-    } else if (row.kind === "transition" && status !== null) {
-      item.status = status;
-      item.statusReason = statusReason;
-    }
-    events.push(item);
-  }
-  return events;
+  const events = await Promise.all(
+    rows.map(async ({ event_enc, status, statusReason, ...row }) => {
+      if (row.id === null) return null;
+      const item: EventReference = { ...row, id: row.id };
+      if (row.kind === "runtime_event" && event_enc && encryptionKey) {
+        const parsed = JSON.parse(await decryptSecret(event_enc, encryptionKey)) as AgentEvent;
+        if (!isPrivateModelEvent(parsed)) item.event = parsed as unknown as EventReference["event"];
+      } else if (row.kind === "transition" && status !== null) {
+        item.status = status;
+        item.statusReason = statusReason;
+      }
+      return item;
+    }),
+  );
+  return events.filter((item) => item !== null);
 }
 
 export function createEventFeed(sql: Sql, authority: Pick<DelegatedAuthority, "admit">, encryptionKey?: string) {

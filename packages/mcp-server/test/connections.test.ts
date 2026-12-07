@@ -494,7 +494,15 @@ test("canonical control lifecycle toggles fence tokens and bindings reflect auth
     const { createSqlMcpPendingOAuthPort, createSqlMcpInvalidationPort, encryptSecret } = await import("@armada/core");
     const { createSqlVaultStore } = await import("@armada/core/server");
     const { handleControlRequest } = await import("../src/control.ts");
-    const registry = createSqlMcpRegistry(db, ENCRYPTION_KEY);
+    const queries: string[] = [];
+    const sql: Sql = {
+      query: (text, params) => {
+        queries.push(text);
+        return db.query(text, params);
+      },
+      transaction: (work) => db.transaction((tx) => work(tx)),
+    };
+    const registry = createSqlMcpRegistry(sql, ENCRYPTION_KEY);
     const grants = createSqlMcpGrantPort(db);
     const pending = createSqlMcpPendingOAuthPort(db, ENCRYPTION_KEY);
     const leases = createSqlMcpLeasePort(db);
@@ -577,15 +585,15 @@ test("canonical control lifecycle toggles fence tokens and bindings reflect auth
           body: JSON.stringify(body),
         }),
         {
-          authStore: createSqlAuthStore(db),
+          authStore: createSqlAuthStore(sql),
           supabase: {
             supabaseUrl: "https://project.supabase.co",
             anonKey: "public-anon",
             fetch: async () => Response.json({ id: actorId }),
           },
           encryptionKey: ENCRYPTION_KEY,
-          store: createSqlVaultStore(db),
-          data: createSqlData(db),
+          store: createSqlVaultStore(sql),
+          data: createSqlData(sql),
           mcp: { registry },
         },
       );
@@ -598,7 +606,10 @@ test("canonical control lifecycle toggles fence tokens and bindings reflect auth
         },
       };
     };
+    queries.length = 0;
     const before = await call(p.owner, "sandbox-connections", { org: p.org, id: sandbox });
+    expect(before.status).toBe(200);
+    expect(queries).toHaveLength(2);
     expect(before.body.connections.map((c) => [c.id, c.status])).toEqual([
       [personal.id, "needs_reconnect"],
       [shared.id, "connected"],
