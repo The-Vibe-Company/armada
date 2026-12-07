@@ -14,6 +14,7 @@ export interface MachineCapabilities {
   readonly sizeResources: "instance-type" | "explicit-limits" | "none";
   readonly idleStop: boolean;
   readonly resumeAfterStop: boolean;
+  readonly durableVolume: boolean;
   readonly sizes: readonly MachineSize[];
 }
 
@@ -30,6 +31,7 @@ const machineCapabilities: Readonly<Record<SandboxPlacementProviderId, MachineCa
     sizeResources: "instance-type",
     idleStop: true,
     resumeAfterStop: true,
+    durableVolume: false,
     sizes: catalogSizes,
   }),
   modal: Object.freeze({
@@ -43,6 +45,7 @@ const machineCapabilities: Readonly<Record<SandboxPlacementProviderId, MachineCa
     sizeResources: "explicit-limits",
     idleStop: true,
     resumeAfterStop: true,
+    durableVolume: true,
     sizes: catalogSizes,
   }),
   docker: Object.freeze({
@@ -56,6 +59,7 @@ const machineCapabilities: Readonly<Record<SandboxPlacementProviderId, MachineCa
     sizeResources: "none",
     idleStop: false,
     resumeAfterStop: true,
+    durableVolume: false,
     sizes: Object.freeze([]),
   }),
 };
@@ -82,4 +86,10 @@ export function modelConnectionTestSupport(provider: unknown) {
 
 export function capabilities(providerId: SandboxPlacementProviderId) {
   return machineCapabilities[providerId];
+}
+
+export function assertDurableVolumeSupported(provider: SandboxPlacementProviderId) {
+  if (!capabilities(provider).durableVolume) {
+    throw new Error(`Provider '${provider}' does not support durable volumes.`);
+  }
 }
