@@ -554,6 +554,16 @@ export async function admitModalLaunch(
   }
 }
 
+function isLockContended(error: unknown) {
+  let current: unknown = error;
+  for (let depth = 0; depth < 4 && current && typeof current === "object"; depth++) {
+    const db = current as { errno?: unknown; code?: unknown; cause?: unknown };
+    if ((db.errno ?? db.code) === "55P03") return true;
+    current = db.cause;
+  }
+  return false;
+}
+
 export function createModalInitialTurnJob(
   sql: Sql,
   encryptionKey: string,
@@ -628,8 +638,34 @@ export function createModalInitialTurnJob(
 
       const { epoch } = target;
       const actor = { userId: target.owner_id, orgId: target.org_id, role: target.role };
-      const canDispatch = async (tx: Sql) =>
-        (await context.canDispatch(tx)) && launchAuthorityCurrent(tx, sandboxId, payload.data);
+      let lockContendedError: unknown;
+      let lastCommandError: unknown;
+      const trackLockContention = <T>(work: () => Promise<T>) =>
+        work().catch((error: unknown) => {
+          if (isLockContended(error)) lockContendedError = error;
+          throw error;
+        });
+      const retryLockContended = (phase: string, error: unknown) => {
+        if (context.signal.aborted) return null;
+        const contended =
+          lockContendedError ??
+          (isLockContended(lastCommandError) ? lastCommandError : undefined) ??
+          (isLockContended(error) ? error : undefined);
+        if (!contended) return null;
+        recordOperatorDiagnostic(`modal.launch_setup.${phase}`, failureDiagnostic(contended), {
+          sandboxId,
+          code: "lock_contended",
+        });
+        return {
+          status: "retry",
+          after: new Date(Date.now() + ENROLMENT_RETRY_DELAY_MS),
+          unattempted: true,
+        } satisfies JobResult;
+      };
+      const canDispatch = (tx: Sql) =>
+        trackLockContention(
+          async () => (await context.canDispatch(tx)) && launchAuthorityCurrent(tx, sandboxId, payload.data),
+        );
       const assertClaim = async (tx: Sql) => {
         if (!(await canDispatch(tx))) throw new VaultError("conflict", "Launch setup authority is unavailable.");
       };
@@ -654,6 +690,8 @@ export function createModalInitialTurnJob(
           if (!rows.length) throw new VaultError("conflict", "Application-secret restrictions are missing.");
         });
       } catch (error) {
+        const retry = retryLockContended("environment", error);
+        if (retry) return retry;
         if (error instanceof RuntimeCommandRefused || (error instanceof VaultError && error.code === "conflict"))
           return { status: "fail", reason: "modal_initial_turn_environment_refused" };
         recordOperatorFailure("modal.launch_setup.environment", error, { sandboxId });
@@ -686,12 +724,19 @@ export function createModalInitialTurnJob(
       };
       const agent = runtimeAgentFor(
         {
-          call: (owner, command, options) =>
-            commands.call(owner, command, {
-              ...options,
-              assertClaim,
-              ...(needsSkillpackKey && command.op === "installSkills" ? { resolveSkillpackKey } : {}),
-            }),
+          call: (owner, command, options) => {
+            lastCommandError = undefined;
+            return commands
+              .call(owner, command, {
+                ...options,
+                assertClaim,
+                ...(needsSkillpackKey && command.op === "installSkills" ? { resolveSkillpackKey } : {}),
+              })
+              .catch((error: unknown) => {
+                lastCommandError = error;
+                throw error;
+              });
+          },
         },
         actor.userId,
         {
@@ -739,13 +784,15 @@ export function createModalInitialTurnJob(
         );
         await workspace.prepareWorkspace({ config }, () => {});
       } catch (error) {
+        const retry = retryLockContended("workspace", error);
+        if (retry) return retry;
         if (
           error instanceof LaunchError ||
           error instanceof GoldenError ||
           (error instanceof ProviderError && !error.details?.runtimeRequestId)
         )
           return { status: "fail", reason: "modal_initial_turn_workspace_refused" };
-        recordOperatorDiagnostic("modal.launch_setup.workspace", failureDiagnostic(error), {
+        recordOperatorDiagnostic("modal.launch_setup.workspace", failureDiagnostic(lastCommandError ?? error), {
           sandboxId,
           code:
             error instanceof RuntimeGitHubDeliveryError
@@ -773,6 +820,8 @@ export function createModalInitialTurnJob(
             generation,
           );
         } catch (error) {
+          const retry = retryLockContended("skills", error);
+          if (retry) return retry;
           if (
             error instanceof PrivateSkillError ||
             (error instanceof ProviderError && !error.details?.runtimeRequestId)
@@ -794,6 +843,8 @@ export function createModalInitialTurnJob(
       try {
         await prepareMcp(caller, sandboxId, context.signal, assertRuntimeClaim, `mcp_health_${job.id}_${epoch}`);
       } catch (error) {
+        const retry = retryLockContended("mcp", error);
+        if (retry) return retry;
         if (error instanceof VaultError || error instanceof RuntimeCommandRefused || error instanceof GoldenError)
           return { status: "fail", reason: "modal_initial_turn_mcp_refused" };
         recordOperatorFailure("modal.launch_setup.mcp", error, { sandboxId });
@@ -830,6 +881,8 @@ export function createModalInitialTurnJob(
             true,
           );
         } catch (error) {
+          const retry = retryLockContended("scoped_access", error);
+          if (retry) return retry;
           recordOperatorFailure("modal.launch_setup.scoped_access", error, { sandboxId });
           throw error;
         } finally {
@@ -859,6 +912,8 @@ export function createModalInitialTurnJob(
         );
         if (accepted) return { status: "done" };
       } catch (error) {
+        const retry = retryLockContended("first_prompt", error);
+        if (retry) return retry;
         if (!(error instanceof VaultError) || !["conflict", "not_found", "invalid"].includes(error.code)) {
           recordOperatorFailure("modal.launch_setup.first_prompt", error, { sandboxId });
           throw error;
@@ -1063,7 +1118,7 @@ async function beforeProviderMutation<T>(context: DispatchContext, canDefer: boo
   } catch (error) {
     context.signal.throwIfAborted();
     if (
-      canDefer &&
+      (canDefer || isLockContended(error)) &&
       !(
         error instanceof ModalBootstrapRefused ||
         error instanceof RuntimeEnrolmentDenied ||

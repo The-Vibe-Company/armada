@@ -2725,6 +2725,185 @@ test.each(["acknowledgement lost", "promptless takeover", "secret revoked", "san
   },
 );
 
+test.each(["environment", "workspace", "mcp", "first_prompt"] as const)(
+  "the Modal first-turn worker retries unattempted when %s hits 55P03 template lock contention",
+  async (phase) => {
+    const admission = await modalAdmissionFixture();
+    const { f, id, makeRunner } = await modalLaunchFixture(admission);
+    const { db, people, sql } = f;
+    const {
+      rows: [actor],
+    } = await db.query<{ epoch: number }>("select epoch::int from mcp_actor_epochs where org_id=$1 and user_id=$2", [
+      people.org,
+      people.owner,
+    ]);
+    const {
+      rows: [goldenRow],
+    } = await db.query<{
+      modal_workspace: string;
+      modal_environment: string;
+      modal_app_id: string;
+    }>("select modal_workspace, modal_environment, modal_app_id from goldens where id=$1", [
+      admission.input.sandbox.goldenId,
+    ]);
+    await db.query("update sandboxes set application_secret_tainted=true where id=$1", [id]);
+    const manifest = {
+      version: 1,
+      templateId: "",
+      actorId: people.owner,
+      actorEpoch: actor?.epoch ?? 0,
+      golden: { id: admission.input.sandbox.goldenId, provider: "modal" },
+      account: { id: f.openaiCredentialId, version: 1 },
+      definition: {
+        goldenId: admission.input.sandbox.goldenId,
+        provider: "modal",
+        goldenBinding: {
+          workspace: goldenRow!.modal_workspace,
+          environment: goldenRow!.modal_environment,
+          appId: goldenRow!.modal_app_id,
+        },
+        harness: "codex",
+        model: admission.input.sandbox.model,
+        reasoningEffort: admission.input.sandbox.reasoningEffort,
+        connections: [],
+        variables: [],
+        skills: [],
+      },
+      connections: [],
+      variables: {},
+    };
+    const {
+      rows: [receipt],
+    } = await db.query<{ id: string; template_id: string }>(
+      `with template as (
+       insert into launch_templates(org_id,owner_id,scope,name)
+       values($1,$2,'personal','modal-lock-template') returning id
+     ), revision as (
+       insert into launch_template_revisions(template_id,revision,definition,digest,created_by)
+       select id,1,'{}',repeat('a',64),$2 from template returning id,template_id
+     )
+     insert into template_launch_requests(org_id,actor_id,client_key,digest,template_id,revision_id,
+                                          manifest,golden_operation_fence_id,sandbox_id,state)
+     select $1,$2,'lock-test',repeat('a',64),template_id,id,
+            jsonb_set($3::jsonb,'{templateId}',to_jsonb(template_id::text)),$4,$5,'succeeded'
+     from revision returning id, template_id`,
+      [people.org, people.owner, JSON.stringify(manifest), crypto.randomUUID(), id],
+    );
+    const {
+      rows: [setupJob],
+    } = await db.query<{ id: string; payload_enc: Uint8Array<ArrayBuffer> }>(
+      "select id, payload_enc from jobs where sandbox_id=$1 and kind=$2",
+      [id, MODAL_INITIAL_TURN],
+    );
+    const setupPayload = {
+      ...JSON.parse(await decryptSecret(setupJob!.payload_enc, launchEncryptionKey)),
+      templateReceiptId: receipt!.id,
+    };
+    await db.query("update jobs set payload_enc=$2, max_attempts=1 where id=$1", [
+      setupJob!.id,
+      await encryptSecret(JSON.stringify(setupPayload), launchEncryptionKey),
+    ]);
+
+    const launch = makeRunner();
+    expect(await launch.reconcileOne(signal)).toBe(true);
+    await launch.drain();
+
+    let contendNow = false;
+    let contendedCount = 0;
+    const lockError = () => Object.assign(new Error("could not obtain lock on row"), { errno: "55P03" });
+    const wrapTx = (tx: Sql) =>
+      ({
+        ...tx,
+        query(statement, params) {
+          if (
+            contendNow &&
+            statement.includes("from public.launch_templates") &&
+            statement.includes("for share nowait")
+          ) {
+            contendNow = false;
+            contendedCount += 1;
+            return Promise.reject(lockError());
+          }
+          return tx.query(statement, params);
+        },
+      }) satisfies Sql;
+    const guardedSql: Sql = {
+      ...sql,
+      query: (statement, params) => wrapTx(sql).query(statement, params),
+      transaction: (work) => sql.transaction!((tx) => work(wrapTx(tx))),
+    };
+
+    const queue = createAccountTurnQueue(guardedSql, launchEncryptionKey);
+    const runner = createJobsRunner(
+      createJobsStore(sql, launchEncryptionKey),
+      {
+        [MODAL_INITIAL_TURN]: createModalInitialTurnJob(
+          guardedSql,
+          launchEncryptionKey,
+          queue,
+          {
+            async deliver(_provider, _actor, _sandboxId, _epoch, _signal, assertClaim) {
+              if (phase === "environment" && contendedCount === 0) contendNow = true;
+              await guardedSql.transaction!(async (tx) => {
+                await assertClaim?.(tx);
+              });
+              return undefined;
+            },
+          },
+          {
+            async call(owner, command, options) {
+              if (phase === "workspace" && contendedCount === 0) contendNow = true;
+              await guardedSql.transaction!(async (tx) => {
+                await options?.assertClaim?.(tx);
+              });
+              return fixtureWorkspaceCommands.call(owner, command, options);
+            },
+          },
+          async (_caller, _sandboxId, _signal, assertClaim) => {
+            if (phase === "mcp" && contendedCount === 0) contendNow = true;
+            await guardedSql.transaction!(async (tx) => {
+              await assertClaim?.(tx);
+            });
+            return undefined;
+          },
+        ),
+      },
+      () => {},
+      () => () => {},
+    );
+
+    if (phase === "first_prompt") {
+      const originalAccept = queue.acceptInitialLaunch.bind(queue);
+      queue.acceptInitialLaunch = (caller, input, generation, canDispatch, authority) => {
+        if (contendedCount === 0) contendNow = true;
+        return originalAccept(caller, input, generation, canDispatch, authority);
+      };
+    }
+
+    expect(await runner.reconcileOne(signal)).toBe(true);
+    await runner.drain();
+    expect(contendedCount).toBe(1);
+    expect(
+      (
+        await db.query(
+          "select state, attempts, lease_owner, run_after > created_at as delayed from jobs where sandbox_id=$1 and kind=$2",
+          [id, MODAL_INITIAL_TURN],
+        )
+      ).rows,
+    ).toEqual([{ state: "queued", attempts: 0, lease_owner: null, delayed: true }]);
+
+    await db.query("update jobs set run_after='-infinity' where sandbox_id=$1 and kind=$2", [id, MODAL_INITIAL_TURN]);
+    expect(await runner.reconcileOne(signal)).toBe(true);
+    await runner.drain();
+    expect(
+      (await db.query("select state from jobs where sandbox_id=$1 and kind=$2", [id, MODAL_INITIAL_TURN])).rows,
+    ).toEqual([{ state: "done" }]);
+    expect((await db.query("select request_id from account_turn_queue where sandbox_id=$1", [id])).rows).toHaveLength(
+      1,
+    );
+  },
+);
+
 test.each(["without current enrolment", "after stop"] as const)(
   "the registered Modal first-turn job declines a completed launch %s",
   async (target) => {
