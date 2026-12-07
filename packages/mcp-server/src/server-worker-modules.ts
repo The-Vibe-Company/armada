@@ -1,6 +1,7 @@
 import { createTurnDispatchJob } from "./account-turn-dispatch.ts";
 import { createQueuedSandboxDispatch } from "./control.ts";
 import { createDockerHostStore } from "./docker-host-store.ts";
+import { durableWorkers } from "./durable-agents-jobs.ts";
 import { createGoldenRuntimeEnvironment } from "./golden-runtime-environment.ts";
 import { createGoldenBuildJob } from "./golden-worker.ts";
 import { startInvitationWorker } from "./invitations.ts";
@@ -84,6 +85,14 @@ const jobsLane: LaneFactory = ({
         },
       )
     : undefined;
+  const { stop: wrapStop, ...durable } =
+    sql?.transaction && config.encryptionKey
+      ? durableWorkers({ sql, jobs, config, modal, runtimeCommands, runtimeMcp })
+      : {};
+  const createWorkerStop: typeof createStopJob = (...args) => {
+    const job = createStopJob(...args);
+    return wrapStop?.(job) ?? job;
+  };
   const runner = createJobsRunner(
     jobs,
     {
@@ -92,7 +101,8 @@ const jobsLane: LaneFactory = ({
       ...(config.encryptionKey
         ? {
             resume: resumeJob,
-            stop: createStopJob(
+            ...durable,
+            stop: createWorkerStop(
               sql,
               config.encryptionKey,
               undefined,
