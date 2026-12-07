@@ -25,8 +25,8 @@ type RecordEntry = {
   revision: number;
   intent: string;
   operation: "create" | "resume";
-  phase: "provisioning" | "creating" | "allocated" | "stopping" | "stopped" | "deleting" | "deleted";
-  durableVolume?: true;
+  phase: "creating" | "allocated" | "stopping" | "stopped" | "deleting" | "deleted";
+  durableVolume?: "provisioning" | "ready";
   machineId?: string;
   retain?: boolean;
   recoveryImageId?: string;
@@ -290,6 +290,7 @@ export function createModalMachine(options: ModalMachineOptions) {
       recovery === "adopt-create" &&
       entry?.operation === "create" &&
       entry.phase === "creating" &&
+      entry.durableVolume !== "provisioning" &&
       !entry.machineId
     ) {
       id.signal?.throwIfAborted();
@@ -328,7 +329,7 @@ export function createModalMachine(options: ModalMachineOptions) {
     if (entry && entry.intent !== intent) throw conflict("Modal allocation intent differs from the original request.");
     let sandbox: Sandbox | undefined;
     let freshlyCreated = false;
-    if (entry && entry.phase !== "provisioning") {
+    if (entry && entry.durableVolume !== "provisioning") {
       await bound();
       if (entry.machineId) return identity(request, entry.machineId);
       sandbox = await named(request);
@@ -345,9 +346,12 @@ export function createModalMachine(options: ModalMachineOptions) {
       if (artifactVolume) volumes[SHARED_ARTIFACT_CACHE_PATH] = artifactVolume.withMountOptions({ readOnly: true });
       if (durableVolume) {
         const service = durableVolumes();
-        // Bind the volume to this intent before provisioning. A replay may repeat
-        // get-or-create until the journal records that sandbox dispatch can begin.
-        entry ??= await save(request, undefined, { operation, intent, phase: "provisioning", durableVolume: true });
+        entry ??= await save(request, undefined, {
+          operation,
+          intent,
+          phase: "creating",
+          durableVolume: "provisioning",
+        });
         signal?.throwIfAborted();
         const volume = await service.fromName(durableVolume.name, {
           environment: binding.environment,
@@ -356,7 +360,12 @@ export function createModalMachine(options: ModalMachineOptions) {
         volumes[durableVolume.mountPath] = volume.withMountOptions({ readOnly: false });
         signal?.throwIfAborted();
       }
-      entry = await save(request, entry, { ...entry, operation, intent, phase: "creating" });
+      entry = await save(request, entry, {
+        operation,
+        intent,
+        phase: "creating",
+        ...(durableVolume && { durableVolume: "ready" }),
+      });
       signal?.throwIfAborted();
       try {
         sandbox = await allocateModalCompute(client.sandboxes.experimentalCreate.bind(client.sandboxes), app, image, {
@@ -430,7 +439,7 @@ export function createModalMachine(options: ModalMachineOptions) {
           if (needsSnapshot && entry.snapshotDispatched)
             throw refusal("unavailable", "Modal snapshot outcome is uncertain.");
           await stopModalCompute(sb, {
-            wait: entry.durableVolume ?? false,
+            wait: Boolean(entry.durableVolume),
             signal: request.signal,
             ...(needsSnapshot && {
               checkpoint: {
@@ -501,7 +510,6 @@ export function createModalMachine(options: ModalMachineOptions) {
       }
       await save(request, entry, { ...entry, phase: "deleted" });
     },
-    // Actor archive calls this after compute has exited. Machine deletion only owns its incarnation.
     async deleteDurableVolume(volumeName: string) {
       validateDurableVolumeName(volumeName);
       const service = durableVolumes();
@@ -524,6 +532,7 @@ export function createModalMachine(options: ModalMachineOptions) {
             !request.machineId &&
             entry?.operation === "create" &&
             entry.phase === "creating" &&
+            entry.durableVolume !== "provisioning" &&
             !entry.machineId
           ) {
             return { kind: "absent" };
