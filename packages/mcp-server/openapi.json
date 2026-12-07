@@ -168,6 +168,12 @@
                       "stopWhenWorkMerged": {
                         "type": "boolean"
                       },
+                      "stopOnIdleSeconds": {
+                        "description": "Stop this sandbox after it has been idle (turn settled, no active relay or pending commands) for this many seconds (0–86400). Also stops secret-tainted sandboxes without retaining a checkpoint.",
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 86400
+                      },
                       "externalRef": {
                         "type": "string",
                         "minLength": 1,
@@ -314,6 +320,12 @@
                       "stopWhenWorkMerged": {
                         "type": "boolean"
                       },
+                      "stopOnIdleSeconds": {
+                        "description": "Stop this sandbox after it has been idle (turn settled, no active relay or pending commands) for this many seconds (0–86400). Also stops secret-tainted sandboxes without retaining a checkpoint.",
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 86400
+                      },
                       "externalRef": {
                         "type": "string",
                         "minLength": 1,
@@ -450,6 +462,12 @@
                       },
                       "stopWhenWorkMerged": {
                         "type": "boolean"
+                      },
+                      "stopOnIdleSeconds": {
+                        "description": "Stop this sandbox after it has been idle (turn settled, no active relay or pending commands) for this many seconds (0–86400). Also stops secret-tainted sandboxes without retaining a checkpoint.",
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 86400
                       },
                       "externalRef": {
                         "type": "string",
@@ -596,6 +614,12 @@
                       },
                       "stopWhenWorkMerged": {
                         "type": "boolean"
+                      },
+                      "stopOnIdleSeconds": {
+                        "description": "Stop this sandbox after it has been idle (turn settled, no active relay or pending commands) for this many seconds (0–86400). Also stops secret-tainted sandboxes without retaining a checkpoint.",
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 86400
                       },
                       "externalRef": {
                         "type": "string",
@@ -741,6 +765,12 @@
                       "stopWhenWorkMerged": {
                         "type": "boolean"
                       },
+                      "stopOnIdleSeconds": {
+                        "description": "Stop this sandbox after it has been idle (turn settled, no active relay or pending commands) for this many seconds (0–86400). Also stops secret-tainted sandboxes without retaining a checkpoint.",
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 86400
+                      },
                       "externalRef": {
                         "type": "string",
                         "minLength": 1,
@@ -844,6 +874,12 @@
                       },
                       "stopWhenWorkMerged": {
                         "type": "boolean"
+                      },
+                      "stopOnIdleSeconds": {
+                        "description": "Stop this sandbox after it has been idle (turn settled, no active relay or pending commands) for this many seconds (0–86400). Also stops secret-tainted sandboxes without retaining a checkpoint.",
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 86400
                       },
                       "externalRef": {
                         "type": "string",
@@ -1020,6 +1056,12 @@
                       },
                       "stopWhenWorkMerged": {
                         "type": "boolean"
+                      },
+                      "stopOnIdleSeconds": {
+                        "description": "Stop this sandbox after it has been idle (turn settled, no active relay or pending commands) for this many seconds (0–86400). Also stops secret-tainted sandboxes without retaining a checkpoint.",
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 86400
                       },
                       "externalRef": {
                         "type": "string",
@@ -4058,6 +4100,12 @@
                   },
                   "stopWhenWorkMerged": {
                     "type": "boolean"
+                  },
+                  "stopOnIdleSeconds": {
+                    "description": "Stop this sandbox after it has been idle (turn settled, no active relay or pending commands) for this many seconds (0–86400). Also stops secret-tainted sandboxes without retaining a checkpoint.",
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 86400
                   },
                   "force": {
                     "description": "Allow launching a new sandbox even when the selected model account has 10% or less quota remaining.",

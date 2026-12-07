@@ -147,6 +147,7 @@ export function createModalLaunchAdmission(
           : {}),
         ...(request.ttlSeconds === undefined ? {} : { requestedTtlSeconds: request.ttlSeconds }),
         ...(request.stopWhenWorkMerged === undefined ? {} : { stopWhenWorkMerged: request.stopWhenWorkMerged }),
+        ...(request.stopOnIdleSeconds === undefined ? {} : { stopOnIdleSeconds: request.stopOnIdleSeconds }),
         ...(request.externalRef === undefined ? {} : { externalRef: request.externalRef }),
       },
       allocation: {

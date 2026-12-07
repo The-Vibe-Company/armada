@@ -24,6 +24,7 @@ export const NEW_VALUE_OPTIONS = [
   "--secret",
   "--max-active-children",
   "--external-ref",
+  "--stop-on-idle",
 ];
 export const NEW_FLAG_OPTIONS = ["--armada-access", "--keep-after-merge", "--force", "--wait"];
 export async function prepareLaunch(argv: readonly string[], auth: AuthIo): Promise<readonly string[]> {

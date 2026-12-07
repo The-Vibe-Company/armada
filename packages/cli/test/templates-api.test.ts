@@ -83,6 +83,8 @@ test("template commands use the API contracts for list, get and launch", async (
         "--external-ref",
         "ob:tenders/demo:42",
         "--stop-when-work-merged",
+        "--stop-on-idle",
+        "0s",
       ],
       action: "launch",
       body: {
@@ -96,6 +98,7 @@ test("template commands use the API contracts for list, get and launch", async (
         repo: "repo",
         externalRef: "ob:tenders/demo:42",
         stopWhenWorkMerged: true,
+        stopOnIdleSeconds: 0,
       },
     },
     { args: ["list"], action: "list", body: { org } },
@@ -305,6 +308,13 @@ test("template launch rejects invalid --external-ref and conflicting merge-stop 
     const res = await invoke(["template", "launch", id, "--request-key", "run-1", "--external-ref", badRef]);
     expect(res.code).toBe(2);
     expect(res.err).toContain("--external-ref requires 1–200 characters");
+    expect(res.requests).toHaveLength(0);
+  }
+
+  for (const badIdle of ["-1s", "25h", "86401", "abc"]) {
+    const res = await invoke(["template", "launch", id, "--request-key", "run-1", "--stop-on-idle", badIdle]);
+    expect(res.code).toBe(2);
+    expect(res.err).toContain("--stop-on-idle");
     expect(res.requests).toHaveLength(0);
   }
 });

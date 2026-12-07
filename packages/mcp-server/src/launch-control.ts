@@ -109,6 +109,7 @@ async function launchGolden(
     ...(body.prompt == null ? {} : { prompt: body.prompt }),
     ...(body.ttlSeconds === undefined ? {} : { ttlSeconds: body.ttlSeconds }),
     ...(body.stopWhenWorkMerged === false ? { stopWhenWorkMerged: false } : {}),
+    ...(body.stopOnIdleSeconds === undefined ? {} : { stopOnIdleSeconds: body.stopOnIdleSeconds }),
     ...(body.externalRef === undefined ? {} : { externalRef: body.externalRef }),
     ...(body.force === undefined ? {} : { force: body.force }),
   };

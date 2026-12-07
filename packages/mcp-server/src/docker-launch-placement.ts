@@ -108,6 +108,7 @@ type Request = {
   connections?: string[];
   skipSkillDefaults?: boolean;
   stopWhenWorkMerged?: boolean;
+  stopOnIdleSeconds?: number;
   force?: boolean;
 };
 type Manifest = {
@@ -295,6 +296,7 @@ function normalize(body: DockerAdmissionInput, org: string, hostId: string, imag
     prompt: body.prompt ?? null,
     ...(body.skills === undefined ? {} : { skills: [...body.skills] }),
     ...(body.stopWhenWorkMerged === false ? { stopWhenWorkMerged: false } : {}),
+    ...(body.stopOnIdleSeconds === undefined ? {} : { stopOnIdleSeconds: body.stopOnIdleSeconds }),
     ...(body.force ? { force: true } : {}),
     ...(body.skipSkillDefaults === undefined ? {} : { skipSkillDefaults: body.skipSkillDefaults }),
     ...(body.connections === undefined
@@ -679,6 +681,7 @@ export function createDockerLaunchPlacement(sql: Sql, key: string, options: Opti
               model: choice.model,
               reasoningEffort: choice.reasoningEffort,
               ...(request.stopWhenWorkMerged === undefined ? {} : { stopWhenWorkMerged: request.stopWhenWorkMerged }),
+              ...(request.stopOnIdleSeconds === undefined ? {} : { stopOnIdleSeconds: request.stopOnIdleSeconds }),
               ...(request.force ? { force: true } : {}),
               ...(body.ttlSeconds === undefined ? {} : { ttlSeconds: request.ttlSeconds }),
             },

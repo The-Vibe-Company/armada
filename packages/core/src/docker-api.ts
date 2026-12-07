@@ -242,6 +242,7 @@ export type DockerLaunchRequest = {
   connections?: string[];
   skipSkillDefaults?: boolean;
   stopWhenWorkMerged?: boolean;
+  stopOnIdleSeconds?: number;
   force?: boolean;
   idempotencyKey: string;
 };

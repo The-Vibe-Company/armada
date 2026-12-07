@@ -1707,3 +1707,88 @@ test("runtime-idle skips non-idleStop and non-idle sandboxes before FOR UPDATE a
   expect(transactions).toBe(1);
   expect(checkpointed).toEqual([ids[19]!]);
 });
+
+test("direct idle stop stops secret-tainted sandboxes with idle_stop_seconds without checkpointing", async () => {
+  const f = await fixture({ provider: "modal" });
+  const active = await f.enrol();
+  const promptId = crypto.randomUUID();
+  await f.db.query(
+    `update sandboxes set task_prompt_id=$2,application_secret_tainted=true,expires_at=now()+interval '1 hour'
+     where id=$1`,
+    [f.id, promptId],
+  );
+  const event: AgentEvent = { id: promptId, kind: "prompt", promptId, status: "finished", at: 1_000, text: "" };
+  expect((await f.publish(active, [{ sequence: 1, event }])).status).toBe(200);
+  const checkpoint = mock(async () => {
+    throw Error("Secret-tainted idle stop must not checkpoint.");
+  });
+  let now = 10_000_000;
+  let relayActive = false;
+  const idle = createRuntimeIdle(f.sql, ENCRYPTION_KEY, checkpoint, {
+    delayMs: 600_000,
+    now: () => now,
+    hasActiveRelay: () => relayActive,
+  });
+  const sweep = () => idle.reconcileOne(new AbortController().signal);
+
+  await sweep();
+  expect((await f.db.query("select status from sandboxes where id=$1", [f.id])).rows).toEqual([{ status: "ready" }]);
+  expect(checkpoint).not.toHaveBeenCalled();
+
+  await f.db.query("update sandboxes set idle_stop_seconds=60 where id=$1", [f.id]);
+  now = 10_060_000;
+  relayActive = true;
+  await sweep();
+  expect((await f.db.query("select status from sandboxes where id=$1", [f.id])).rows).toEqual([{ status: "ready" }]);
+
+  relayActive = false;
+  await f.db.query("update sandboxes set activity_lease_id=$2 where id=$1", [f.id, crypto.randomUUID()]);
+  now += 60_000;
+  await sweep();
+  expect((await f.db.query("select status from sandboxes where id=$1", [f.id])).rows).toEqual([{ status: "ready" }]);
+
+  await f.db.query("update sandboxes set activity_lease_id=null where id=$1", [f.id]);
+  now = 10_180_000;
+  await sweep();
+  expect(checkpoint).not.toHaveBeenCalled();
+  expect(
+    (
+      await f.db.query(
+        "select status,status_reason,stop_requested_at is not null as stop_requested from sandboxes where id=$1",
+        [f.id],
+      )
+    ).rows,
+  ).toEqual([{ status: "stopping", status_reason: "agent_finished", stop_requested: true }]);
+  expect((await f.db.query("select kind,state from jobs where sandbox_id=$1 and kind='stop'", [f.id])).rows).toEqual([
+    { kind: "stop", state: "queued" },
+  ]);
+});
+
+test("per-sandbox idle_stop_seconds overrides the default idle delay on checkpointed sandboxes", async () => {
+  const f = await fixture({ provider: "modal" });
+  const active = await f.enrol();
+  const promptId = crypto.randomUUID();
+  await f.db.query(
+    `update sandboxes set task_prompt_id=$2,idle_stop_seconds=5,expires_at=now()+interval '1 hour' where id=$1`,
+    [f.id, promptId],
+  );
+  const event: AgentEvent = { id: promptId, kind: "prompt", promptId, status: "finished", at: 1_000, text: "" };
+  expect((await f.publish(active, [{ sequence: 1, event }])).status).toBe(200);
+  const checkpointed: string[] = [];
+  let now = 4_000;
+  const idle = createRuntimeIdle(
+    f.sql,
+    ENCRYPTION_KEY,
+    async (_actor, input, guard) => {
+      await guard!(f.sql);
+      checkpointed.push(input.id);
+      throw Error("stop before provider");
+    },
+    { delayMs: 600_000, now: () => now },
+  );
+  await idle.reconcileOne(new AbortController().signal);
+  expect(checkpointed).toEqual([]);
+  now = 65_000;
+  await idle.reconcileOne(new AbortController().signal);
+  expect(checkpointed).toEqual([f.id]);
+});

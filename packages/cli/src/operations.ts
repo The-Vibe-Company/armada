@@ -341,3 +341,16 @@ export function parseTtl(value: string): number {
   }
   return Number(match[1]) * unit;
 }
+
+export function parseStopOnIdle(value: string) {
+  const match = /^(0|[1-9][0-9]*)([smhd]?)$/.exec(value);
+  const unit = { "": 1, s: 1, m: 60, h: 3600, d: 86_400 }[match?.[2] ?? ""];
+  const seconds = match?.[1] && unit !== undefined ? Number(match[1]) * unit : Number.NaN;
+  if (!Number.isSafeInteger(seconds) || seconds < 0 || seconds > 86_400) {
+    throw new GoldenError(
+      "invalid_config",
+      `--stop-on-idle '${value}' must be 0–86400 seconds (for example 0s, 30s, 5m or 1h).`,
+    );
+  }
+  return seconds;
+}

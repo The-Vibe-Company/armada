@@ -27,6 +27,15 @@ const common = {
   skills: skillPins.optional(),
   skipSkillDefaults: z.boolean().optional(),
   stopWhenWorkMerged: z.boolean().optional(),
+  stopOnIdleSeconds: z
+    .number()
+    .int()
+    .min(0)
+    .max(86400)
+    .optional()
+    .describe(
+      "Stop this sandbox after it has been idle (turn settled, no active relay or pending commands) for this many seconds (0–86400). Also stops secret-tainted sandboxes without retaining a checkpoint.",
+    ),
   externalRef: launchExternalRef,
   force: z
     .boolean()

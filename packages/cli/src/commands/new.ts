@@ -6,7 +6,7 @@ import { acceptedOptions, flag, parseArgs, providerFlag, single, usesHostLaunch,
 import { rememberSandbox } from "../current-sandbox.ts";
 import { NEW_FLAG_OPTIONS, NEW_VALUE_OPTIONS, prepareLaunch } from "../devx.ts";
 import { launchDocker } from "../docker-launch.ts";
-import { parseTtl } from "../operations.ts";
+import { parseStopOnIdle, parseTtl } from "../operations.ts";
 import { printOptionalResourceAdvice } from "../resource-advice.ts";
 import { createSdkCommandClient } from "../sdk-session.ts";
 import type { Command } from "./command.ts";
@@ -35,6 +35,7 @@ const run: Command["run"] = async (argv, { io, deps, auth }) => {
     "--connections",
     "--no-connections",
     "--keep-after-merge",
+    "--stop-on-idle",
     "--force",
     "--armada-access",
     "--max-active-children",
@@ -73,6 +74,8 @@ const run: Command["run"] = async (argv, { io, deps, auth }) => {
   resolveModelChoice(harness, { model: single(args, "--model"), reasoningEffort: single(args, "--reasoning-effort") });
   const ttl = single(args, "--ttl");
   const ttlSeconds = ttl === undefined ? undefined : parseTtl(ttl);
+  const stopOnIdle = single(args, "--stop-on-idle");
+  const stopOnIdleSeconds = stopOnIdle === undefined ? undefined : parseStopOnIdle(stopOnIdle);
   const client = await createSdkCommandClient({
     env: auth.env,
     fetch: deps.fetch ?? auth.fetch,
@@ -106,6 +109,7 @@ const run: Command["run"] = async (argv, { io, deps, auth }) => {
         : { reasoningEffort: single(args, "--reasoning-effort") }),
       ...(prompt === undefined ? {} : { prompt }),
       ...(ttlSeconds === undefined ? {} : { ttlSeconds }),
+      ...(stopOnIdleSeconds === undefined ? {} : { stopOnIdleSeconds }),
       ...(single(args, "--org") === undefined ? {} : { org: single(args, "--org") }),
     },
     { signal: AbortSignal.timeout(10 * 60_000) },
@@ -132,9 +136,9 @@ export default {
   name: "new",
   summary: "Launch an agent sandbox",
   usage: {
-    sandboxes: `  armada new <snapshot> --agent ${agentChoices} --provider boat|modal ["prompt"] [--model <id>] [--reasoning-effort <level>] [--credential-id <id>] [--repo <dir|owner/repo>] [--ttl 4h] [--skill <pin>] [--connections <id,...> | --no-connections] [--keep-after-merge] [--force] [--armada-access [--max-active-children <1..100>]] [--idempotency-key KEY] [--org <org>] [--json]
+    sandboxes: `  armada new <snapshot> --agent ${agentChoices} --provider boat|modal ["prompt"] [--model <id>] [--reasoning-effort <level>] [--credential-id <id>] [--repo <dir|owner/repo>] [--ttl 4h] [--stop-on-idle 0s] [--skill <pin>] [--connections <id,...> | --no-connections] [--keep-after-merge] [--force] [--armada-access [--max-active-children <1..100>]] [--idempotency-key KEY] [--org <org>] [--json]
                                            Fork a snapshot into a sandbox (see new --help)
-  armada new [prompt] --provider docker [--host UUID|NAME | --golden UUID] --agent ${agentChoices} [--credential-id UUID] [--credential-version N] [--repo owner/repo[@branch]] [--variable KEY:UUID:V] [--secret KEY:UUID:V] [--idempotency-key KEY] [--external-ref REF] [--wait [--timeout S]] [--ttl 4h] [--force] [--org ORG] [--json]
+  armada new [prompt] --provider docker [--host UUID|NAME | --golden UUID] --agent ${agentChoices} [--credential-id UUID] [--credential-version N] [--repo owner/repo[@branch]] [--variable KEY:UUID:V] [--secret KEY:UUID:V] [--idempotency-key KEY] [--external-ref REF] [--wait [--timeout S]] [--ttl 4h] [--stop-on-idle 0s] [--force] [--org ORG] [--json]
                                            Launch on a registered Docker host (see new --help)`,
   },
   help: `Usage: armada new <snapshot> --provider boat|modal --agent ${agentChoices} ["prompt"] [options]
@@ -148,6 +152,7 @@ Boat/Modal options:
   --credential-id UUID                   Model account; otherwise personal/org default.
   --repo <configured-dir|owner/repo>      Initial repository cwd, not confinement.
   --ttl <duration>                       Sandbox lifetime, for example 4h.
+  --stop-on-idle <duration>              Stop after an idle settled turn (0s–24h; no resume when secrets are attached).
   --skill org/slug@version|slug@version   Repeat for multiple skills.
   --connections <id,...>                 Explicit MCP connections.
   --no-connections                       Opt out; omission uses server defaults.
@@ -161,7 +166,7 @@ Docker form:
   armada new [prompt] --provider docker --agent ${agentChoices} [--org NAME|UUID]
     [--host UUID|NAME | --golden snapshot-UUID] [--credential-id UUID]
     [--repo owner/repo[@branch] ...] [--variable KEY:UUID:VERSION ...]
-    [--secret KEY:UUID:VERSION ...] [--idempotency-key KEY] [--ttl <duration>] [--force] [--json]
+    [--secret KEY:UUID:VERSION ...] [--idempotency-key KEY] [--ttl <duration>] [--stop-on-idle <duration>] [--force] [--json]
     [--model <id>] [--reasoning-effort <level>] [--credential-version <version>]
     [--skill org/slug@version|slug@version ...] [--connections <id,...> | --no-connections]
     [--external-ref REF] [--wait [--timeout SECONDS]]

@@ -71,6 +71,7 @@ export async function runMcpLaunch(context: ToolContext, input: unknown) {
       ...(args.prompt === undefined ? {} : { prompt: args.prompt }),
       ...(args.ttlSeconds === undefined ? {} : { ttlSeconds: args.ttlSeconds }),
       ...(args.stopWhenWorkMerged === undefined ? {} : { stopWhenWorkMerged: args.stopWhenWorkMerged }),
+      ...(args.stopOnIdleSeconds === undefined ? {} : { stopOnIdleSeconds: args.stopOnIdleSeconds }),
       ...(args.externalRef === undefined ? {} : { externalRef: args.externalRef }),
       ...(args.force === undefined ? {} : { force: args.force }),
     };

@@ -10,7 +10,7 @@ import { dispatchableRuntimeCommand } from "./runtime-authority-extension.ts";
 import type { RuntimeCheckpoint } from "./runtime-checkpoint.ts";
 import { expiredOutputRead } from "./runtime-commands.ts";
 import { projectRuntimeIdle } from "./runtime-idle-evidence.ts";
-import { admitCheckpointedIdleStop, settleRuntimeTurn } from "./sandbox-lifecycle.ts";
+import { admitCheckpointedIdleStop, admitDirectIdleStop, settleRuntimeTurn } from "./sandbox-lifecycle.ts";
 
 const BATCH_LIMIT = 20;
 
@@ -35,6 +35,7 @@ export function createRuntimeIdle(
     now?: () => number;
     hasActiveRelay?: (sandboxId: string) => boolean;
     dockerStop?: (actor: { userId: string; orgId: string }, id: string, checkpointRequest: string) => Promise<unknown>;
+    dockerDirectStop?: (tx: Sql, actor: { userId: string; orgId: string }, id: string) => Promise<unknown>;
   } = {},
 ) {
   const delay = options.delayMs ?? 600_000;
@@ -51,11 +52,12 @@ export function createRuntimeIdle(
         provider: string;
         harness: Harness;
         task_prompt_id: string | null;
+        idle_stop_seconds: number | null;
         merge_proof: boolean;
         request_id: string | null;
         merge_stop: boolean | null;
       }>(
-        `select s.provider,s.harness,s.task_prompt_id,${mergedWorkProof("s")} as merge_proof,p.request_id::text,p.merge_stop
+        `select s.provider,s.harness,s.task_prompt_id,s.idle_stop_seconds,${mergedWorkProof("s")} as merge_proof,p.request_id::text,p.merge_stop
          from public.sandboxes s
          join public.runtime_enrolments r on r.sandbox_id=s.id
          left join public.runtime_checkpoints p on p.sandbox_id=s.id and p.epoch=r.epoch
@@ -65,10 +67,12 @@ export function createRuntimeIdle(
     ).rows[0];
     if (!target?.task_prompt_id || target.request_id !== requestId)
       return { idle: false, reason: "target_changed" } satisfies IdleCheck;
+    const effectiveDelay = target.idle_stop_seconds !== null ? target.idle_stop_seconds * 1000 : delay;
     // A committed checkpoint can leave the guest quiesced and mutations fenced.
     // The machine default controls fresh admission; the exact intent can still settle.
     const mergeStop = requestId === null ? target.merge_proof : target.merge_stop === true;
-    if (requestId === null && !mergeStop && !supportsIdleStop(target.provider, target.harness))
+    const explicitIdleStop = target.idle_stop_seconds !== null && HARNESS_CAPABILITIES[target.harness].resume;
+    if (requestId === null && !mergeStop && !explicitIdleStop && !supportsIdleStop(target.provider, target.harness))
       return { idle: false, reason: "unsupported" } satisfies IdleCheck;
     const busy = await tx.query(
       `select 1 from public.runtime_commands c join public.runtime_enrolments r
@@ -89,7 +93,11 @@ export function createRuntimeIdle(
         [id, target.task_prompt_id],
       )
     ).rows[0];
-    if (!evidence?.eligible || evidence.last_activity <= 0 || (!mergeStop && now() - evidence.last_activity < delay))
+    if (
+      !evidence?.eligible ||
+      evidence.last_activity <= 0 ||
+      (!mergeStop && now() - evidence.last_activity < effectiveDelay)
+    )
       return { idle: false, reason: "not_idle" } satisfies IdleCheck;
     if (!mergeStop && options.hasActiveRelay?.(id)) return { idle: false, reason: "active_relay" } satisfies IdleCheck;
     return { idle: true, mergeStop } satisfies IdleCheck;
@@ -117,6 +125,8 @@ export function createRuntimeIdle(
             status: string;
             harness: Harness;
             task_prompt_id: string | null;
+            application_secret_tainted: boolean;
+            idle_stop_seconds: number | null;
             merge_proof: boolean;
             has_merge_proof: boolean;
             merge_stop: boolean | null;
@@ -127,7 +137,7 @@ export function createRuntimeIdle(
             has_events: boolean;
           }>(
             `select s.id,s.owner_id,s.org_id,s.provider::text,s.status::text as status,s.harness::text as harness,
-             s.task_prompt_id,${mergedWorkProof("s")} as merge_proof,
+             s.task_prompt_id,s.application_secret_tainted,s.idle_stop_seconds,${mergedWorkProof("s")} as merge_proof,
              (s.stop_when_work_merged and s.pull_request_merge_proof is not null) as has_merge_proof,
              p.merge_stop,h.daemon_protocol,p.request_id::text,
              e.last_activity,e.sandbox_id is not null as has_evidence,
@@ -145,24 +155,33 @@ export function createRuntimeIdle(
            and not ${unresolvedModalLaunch("s")}
            and not exists(select 1 from public.jobs j where j.sandbox_id=s.id
              and j.generation=s.lifecycle_generation and j.kind='stop' and j.state in ('queued','leased'))
-           and s.expires_at>now() and not s.application_secret_tainted
+           and s.expires_at>now() and (not s.application_secret_tainted or s.idle_stop_seconds is not null)
            and s.activity_lease_id is null and (s.reconcile_lease_until is null or s.reconcile_lease_until<now())
            and ($1::uuid is null or s.id>$1::uuid)
            order by s.id limit ${BATCH_LIMIT}`,
-            [cursor, options.dockerStop !== undefined],
+            [cursor, options.dockerStop !== undefined || options.dockerDirectStop !== undefined],
           )
         ).rows;
         for (const row of rows) {
           signal.throwIfAborted();
           cursor = row.id;
           if (usesHostLaunch(row.provider) && !supportsDockerHostProtocol(row.daemon_protocol)) continue;
-          const mergeStop = row.request_id === null ? row.merge_proof : row.merge_stop === true;
+          const rowDelay = row.idle_stop_seconds !== null ? row.idle_stop_seconds * 1000 : delay;
+          const directStop =
+            row.idle_stop_seconds !== null &&
+            (row.application_secret_tainted || !HARNESS_CAPABILITIES[row.harness].resume);
+          const mergeStop =
+            !row.application_secret_tainted && (row.request_id === null ? row.merge_proof : row.merge_stop === true);
           const needsLegacyUpgrade = !row.has_evidence && row.has_events;
-          const canStop =
-            row.request_id !== null ||
-            mergeStop ||
-            (needsLegacyUpgrade && row.has_merge_proof) ||
-            supportsIdleStop(row.provider, row.harness);
+          const canStop = directStop
+            ? !usesHostLaunch(row.provider) || options.dockerDirectStop !== undefined
+            : row.request_id !== null ||
+              mergeStop ||
+              (needsLegacyUpgrade && row.has_merge_proof) ||
+              (row.idle_stop_seconds !== null &&
+                HARNESS_CAPABILITIES[row.harness].resume &&
+                (!usesHostLaunch(row.provider) || options.dockerStop !== undefined)) ||
+              supportsIdleStop(row.provider, row.harness);
           const needsSettle = row.status === "running";
           if (!canStop && !needsSettle) continue;
           if (
@@ -172,7 +191,7 @@ export function createRuntimeIdle(
               (!mergeStop &&
                 (row.last_activity === null ||
                   row.last_activity <= 0 ||
-                  now() - row.last_activity < delay ||
+                  now() - row.last_activity < rowDelay ||
                   options.hasActiveRelay?.(row.id))))
           )
             continue;
@@ -201,6 +220,19 @@ export function createRuntimeIdle(
               return generation;
             });
             if (generation === undefined || !canStop) continue;
+            if (directStop) {
+              if (options.hasActiveRelay?.(row.id)) continue;
+              await sql.transaction!((tx) =>
+                admitDirectIdleStop(
+                  tx,
+                  row.id,
+                  generation,
+                  now(),
+                  options.dockerDirectStop ? (t, actor) => options.dockerDirectStop!(t, actor, row.id) : undefined,
+                ),
+              );
+              continue;
+            }
             // A legacy/manual checkpoint has no merge-stop intent. It still
             // must pass the ordinary idle timer before this worker can stop it.
             const check = await checkIdle(sql, row.id, generation, row.request_id);

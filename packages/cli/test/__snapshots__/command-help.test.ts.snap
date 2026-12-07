@@ -36,9 +36,9 @@ Quick start / common examples:
 Usage: armada [global options] <command> [arguments]
 
 Sandboxes:
-  armada new <snapshot> --agent claude|codex|opencode|antigravity --provider boat|modal ["prompt"] [--model <id>] [--reasoning-effort <level>] [--credential-id <id>] [--repo <dir|owner/repo>] [--ttl 4h] [--skill <pin>] [--connections <id,...> | --no-connections] [--keep-after-merge] [--force] [--armada-access [--max-active-children <1..100>]] [--idempotency-key KEY] [--org <org>] [--json]
+  armada new <snapshot> --agent claude|codex|opencode|antigravity --provider boat|modal ["prompt"] [--model <id>] [--reasoning-effort <level>] [--credential-id <id>] [--repo <dir|owner/repo>] [--ttl 4h] [--stop-on-idle 0s] [--skill <pin>] [--connections <id,...> | --no-connections] [--keep-after-merge] [--force] [--armada-access [--max-active-children <1..100>]] [--idempotency-key KEY] [--org <org>] [--json]
                                            Fork a snapshot into a sandbox (see new --help)
-  armada new [prompt] --provider docker [--host UUID|NAME | --golden UUID] --agent claude|codex|opencode|antigravity [--credential-id UUID] [--credential-version N] [--repo owner/repo[@branch]] [--variable KEY:UUID:V] [--secret KEY:UUID:V] [--idempotency-key KEY] [--external-ref REF] [--wait [--timeout S]] [--ttl 4h] [--force] [--org ORG] [--json]
+  armada new [prompt] --provider docker [--host UUID|NAME | --golden UUID] --agent claude|codex|opencode|antigravity [--credential-id UUID] [--credential-version N] [--repo owner/repo[@branch]] [--variable KEY:UUID:V] [--secret KEY:UUID:V] [--idempotency-key KEY] [--external-ref REF] [--wait [--timeout S]] [--ttl 4h] [--stop-on-idle 0s] [--force] [--org ORG] [--json]
                                            Launch on a registered Docker host (see new --help)
   armada ls [--status STATUS | --active] [--ref REF] [--agent|--harness claude|codex|opencode|antigravity] [--golden UUID] [--owner UUID|me] [--page N] [--limit 1..200] [--wide] [--org ORG] [--json] [--page-info]
                                            List visible sandboxes (default page size 25)
@@ -153,6 +153,7 @@ Boat/Modal options:
   --credential-id UUID                   Model account; otherwise personal/org default.
   --repo <configured-dir|owner/repo>      Initial repository cwd, not confinement.
   --ttl <duration>                       Sandbox lifetime, for example 4h.
+  --stop-on-idle <duration>              Stop after an idle settled turn (0s–24h; no resume when secrets are attached).
   --skill org/slug@version|slug@version   Repeat for multiple skills.
   --connections <id,...>                 Explicit MCP connections.
   --no-connections                       Opt out; omission uses server defaults.
@@ -166,7 +167,7 @@ Docker form:
   armada new [prompt] --provider docker --agent claude|codex|opencode|antigravity [--org NAME|UUID]
     [--host UUID|NAME | --golden snapshot-UUID] [--credential-id UUID]
     [--repo owner/repo[@branch] ...] [--variable KEY:UUID:VERSION ...]
-    [--secret KEY:UUID:VERSION ...] [--idempotency-key KEY] [--ttl <duration>] [--force] [--json]
+    [--secret KEY:UUID:VERSION ...] [--idempotency-key KEY] [--ttl <duration>] [--stop-on-idle <duration>] [--force] [--json]
     [--model <id>] [--reasoning-effort <level>] [--credential-version <version>]
     [--skill org/slug@version|slug@version ...] [--connections <id,...> | --no-connections]
     [--external-ref REF] [--wait [--timeout SECONDS]]
