@@ -60,7 +60,7 @@ let report=async()=>{};
  }
  void report('artifact_verified');
  await fs.chmod(target,0o700);await fs.chown(root,owner.uid,owner.gid);await fs.chown(target,owner.uid,owner.gid);
- const child=cp.spawn(target,['dialout'],{detached:true,uid:owner.uid,gid:owner.gid,cwd:home,env:{HOME:home,PATH:'/usr/bin:/bin'},stdio:['pipe','ignore','ignore']});
+ const child=cp.spawn(target,['dialout'],{detached:true,uid:owner.uid,gid:owner.gid,cwd:home,env:{HOME:home,PATH:'/usr/local/bin:/usr/bin:/bin'},stdio:['pipe','ignore','ignore']});
  await new Promise((resolve,reject)=>{child.once('error',reject);child.once('spawn',resolve);});
  await new Promise((resolve,reject)=>{child.stdin.once('error',reject);child.stdin.end(JSON.stringify(ticket),resolve);});
  child.unref();

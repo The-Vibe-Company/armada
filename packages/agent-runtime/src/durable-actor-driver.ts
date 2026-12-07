@@ -9,6 +9,7 @@ const { health: HEALTH, events: EVENTS, drain: DRAIN } = durableActorHttpRoutes;
 const RESERVED = "/bin,/dev,/etc,/home/user,/lib,/lib64,/opt/armada,/proc,/run,/sbin,/sys,/usr".split(",");
 const CONFIG_KEYS = new Set(["actorId", "entrypoint", "stateDir", "port", "controlUrl", "actorToken", "env"]);
 const SECRET_ENV = /TOKEN|KEY|SECRET|PASSWORD|CREDENTIAL|AUTH/i;
+const LOCAL_BIN = "/usr/local/bin";
 const STARTUP_STDERR_BYTES = 1024;
 const EXITED_BEFORE_READY = "durable_actor_exited_before_ready";
 const isObj = (v: unknown): v is Record<string, unknown> => Boolean(v) && typeof v === "object" && !Array.isArray(v);
@@ -77,7 +78,12 @@ const nativeSpawn: NonNullable<DurableActorIo["spawn"]> = (req) => {
   };
   const { promise: exited, resolve } = Promise.withResolvers<number | null>();
   child.once("exit", resolve);
-  child.once("error", () => resolve(null));
+  child.once("error", (error) => {
+    const code = (error as NodeJS.ErrnoException).code;
+    const safeCode = code && /^[A-Z0-9_]{1,32}$/.test(code) ? code : "unknown";
+    capture(Buffer.from(`\nspawn_error: ${safeCode}\n`));
+    resolve(null);
+  });
   const terminate = (sig: "SIGTERM" | "SIGKILL") => {
     try {
       child.pid ? process.kill(-child.pid, sig) : child.kill(sig);
@@ -123,16 +129,19 @@ export const durableActorSecrets = (c: DurableActorConfiguration) => [
 export const buildDurableActorEnv = (
   c: DurableActorConfiguration,
   base: Record<string, string | undefined> = process.env,
-) => ({
-  PATH: base.PATH ?? "/usr/local/bin:/usr/bin:/bin",
-  HOME: base.HOME ?? "/home/user",
-  ...(c.env ?? {}),
-  ARMADA_ACTOR_ID: c.actorId,
-  ARMADA_ACTOR_TOKEN: c.actorToken,
-  ARMADA_STATE_DIR: c.stateDir,
-  ARMADA_CONTROL_URL: c.controlUrl,
-  ARMADA_ACTOR_PORT: String(c.port),
-});
+) => {
+  const path = (c.env?.PATH ?? base.PATH) || `${LOCAL_BIN}:/usr/bin:/bin`;
+  return {
+    HOME: base.HOME ?? "/home/user",
+    ...(c.env ?? {}),
+    PATH: path.split(":").includes(LOCAL_BIN) ? path : `${LOCAL_BIN}:${path}`,
+    ARMADA_ACTOR_ID: c.actorId,
+    ARMADA_ACTOR_TOKEN: c.actorToken,
+    ARMADA_STATE_DIR: c.stateDir,
+    ARMADA_CONTROL_URL: c.controlUrl,
+    ARMADA_ACTOR_PORT: String(c.port),
+  };
+};
 export function validateDurableActorEvent(value: unknown) {
   const parsed = durableActorEvent.safeParse(value);
   if (!parsed.success) throw new RequestRefused("invalid_request");
