@@ -113,12 +113,21 @@ export function decodeApiResponse(
       403: "Template access denied. Current membership is required; only admins can mutate organization templates.",
       404: "Template or revision not found or not visible.",
       409: "Template reference changed or is unavailable. Check its snapshot, connections, variable and model-account versions before retrying.",
+      413: "Template request body exceeds the maximum size limit. Reduce the prompt or overrides size.",
     };
     const message = apiMessage(payload, "");
+    const bodyLimit = /^Request body exceeds the (\d+)-byte limit\.$/.exec(message)?.[1];
+    const promptLimit = /^Prompt exceeds the (\d+)-character limit\.$/.exec(message)?.[1];
+    const sized = bodyLimit
+      ? `Template request body exceeds the ${bodyLimit}-byte limit. Reduce the prompt or overrides size.`
+      : promptLimit
+        ? `Template prompt exceeds the ${promptLimit}-character limit.`
+        : undefined;
     throw new ArmadaApiError(
       resourceFailureCode(response.status),
       response.status,
-      (Object.hasOwn(known, message) ? known[message] : undefined) ??
+      sized ??
+        (Object.hasOwn(known, message) ? known[message] : undefined) ??
         fallback[response.status] ??
         "Template operation unavailable. For launch, retain the original request key and body; its outcome may be unknown.",
     );

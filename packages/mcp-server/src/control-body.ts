@@ -21,6 +21,7 @@ export function readVaultControlBody(request: Request, maxBytes = VAULT_CONTROL_
 async function readJsonBody(request: Request, vault: boolean, maxBytes: number) {
   const invalid = (message: string) =>
     new VaultError("invalid", vault ? "Invalid application vault request." : message);
+  const tooLarge = new VaultError("invalid", `Request body exceeds the ${maxBytes}-byte limit.`);
   const reader = vault ? request.body?.getReader() : undefined;
   const decoder = new TextDecoder("utf-8", { fatal: vault });
   let text = vault ? "" : await readBoundedText(request, maxBytes),
@@ -34,7 +35,7 @@ async function readJsonBody(request: Request, vault: boolean, maxBytes: number) 
         if (bytes > maxBytes) {
           // Do not drain an untrusted stream, or wait for its producer to finish cancellation.
           void reader.cancel().catch(() => {});
-          throw invalid("The request is too large.");
+          throw tooLarge;
         }
         text += decoder.decode(chunk.value, { stream: true });
       }
@@ -51,6 +52,7 @@ async function readJsonBody(request: Request, vault: boolean, maxBytes: number) 
       throw invalid("The request is not a JSON object.");
     return parsed as Record<string, unknown>;
   } catch (error) {
+    if (error === tooLarge) throw error;
     if (vault) throw invalid("");
     throw error;
   } finally {

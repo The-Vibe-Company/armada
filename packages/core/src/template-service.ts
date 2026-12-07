@@ -562,6 +562,8 @@ export function createTemplateService(sql: Sql, encryptionKey?: string) {
     if (!validKey || key.startsWith("routine:") !== Boolean(runtime.scheduled)) invalid();
     if (runtime.scheduled && !runtime.fenceAdmission) unavailable("environment_admission_unavailable");
     if (input.revision !== undefined) integer(input.revision);
+    if (typeof input.prompt === "string" && input.prompt.length > 100_000)
+      throw new VaultError("invalid", "Prompt exceeds the 100000-character limit.");
     if (!templateLaunchFields.prompt.safeParse(input.prompt).success) invalid();
     if (input.ttlSeconds !== undefined) integer(input.ttlSeconds);
     if (!templateLaunchFields.repo.safeParse(input.repo).success) invalid();
