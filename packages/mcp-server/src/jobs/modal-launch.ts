@@ -502,6 +502,11 @@ export async function admitModalLaunch(
           sandboxId,
           usagePricing,
         );
+      if (input.durableActor) {
+        if (input.durableActorSecretBindings?.length) await taintStartingModalSandbox(tx, sandboxId, generation);
+        admissionCallbackCompleted = true;
+        return { sandbox: { id: sandboxId, status: "starting" as const } };
+      }
       if (child) await completeChildLaunchAdmission(tx, child);
       if (armadaAccess && scopedCredential)
         await registerSandboxArmadaParent(tx, actor, sandboxId, sandbox.goldenId, scopedCredential, armadaAccess);

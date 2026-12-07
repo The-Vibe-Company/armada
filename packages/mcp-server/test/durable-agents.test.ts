@@ -1,0 +1,231 @@
+import { expect, test } from "bun:test";
+import { durableAgentOperations as ops } from "@armada/core/contract";
+import { createSqlVaultStore, createTemplateService, encryptSecret } from "@armada/core/server";
+import { createSqlData } from "../src/data.ts";
+import { childKey, durableChildCompleted } from "../src/durable-agents-children.ts";
+import { durableRoutes } from "../src/durable-agents-control.ts";
+import { durableStore, first, hash, token } from "../src/durable-agents-store.ts";
+import { DURABLE_ALARM, DURABLE_WAKE } from "../src/jobs/runner.ts";
+import { createJobsStore } from "../src/jobs/store.ts";
+import { createOutboundWebhooks, webhookSignature } from "../src/outbound-webhooks.ts";
+import { createRuntimeEnrolments } from "../src/runtime-enrolment.ts";
+import { createRuntimeEvents } from "../src/runtime-events.ts";
+import { requestSandboxFinish } from "../src/sandbox-finish.ts";
+import { rowOnlyDatabase } from "./row-only-database.ts";
+import { bunLikeSql, ENCRYPTION_KEY, fakeBoat, harness, PUBLIC_URL } from "./support.ts";
+
+const seeded = rowOnlyDatabase();
+test("durable actor handlers scope membership, queue idempotently, and reuse signed org deliveries", async () => {
+  const fixture = await seeded();
+  const { db, people } = fixture;
+  const sql = bunLikeSql(db);
+  const { auth, token: serviceToken, admitBoat } = await harness({}, fixture);
+  const key = ENCRYPTION_KEY;
+  const jobs = createJobsStore(sql, key);
+  const templates = createTemplateService(sql, key);
+  const route = durableRoutes({
+    sql,
+    jobs,
+    config: { encryptionKey: key },
+    templates,
+    handlerOptions: { authStore: auth, supabase: { supabaseUrl: "https://example.com", anonKey: "anon" } },
+    control: {
+      store: createSqlVaultStore(sql),
+      encryptionKey: key,
+      providerFor: fakeBoat().providerFor,
+      admitModalLaunch: admitBoat,
+      data: createSqlData(sql),
+    },
+  });
+  const owner = await serviceToken(people.owner);
+  const outsider = await serviceToken(people.member, people.otherOrg);
+  const sameOrgMember = await serviceToken(people.member);
+  const request = (path: string, credential: string, body?: unknown, method = body === undefined ? "GET" : "POST") =>
+    route(
+      new Request(PUBLIC_URL + path, {
+        headers: { authorization: `Bearer ${credential}` },
+        method,
+        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+      }),
+    );
+  const golden = (
+    await db.query<{ id: string }>(
+      `insert into goldens
+    (org_id,owner_id,name,visibility,provider,modal_workspace,modal_environment,modal_app_id,provider_snapshot_id,config)
+    values($1,$2,'actor','org','modal','app:ap-test','main','ap-test','actor-snapshot',(select config from goldens where id=$3)) returning id`,
+      [people.org, people.owner, fixture.sharedGoldenId],
+    )
+  ).rows[0]!.id;
+  const { item } = await templates.command({ userId: people.owner, orgs: [{ orgId: people.org }] }, "create", {
+    org: people.org,
+    name: "child",
+    scope: "personal",
+    definition: {
+      goldenId: fixture.sharedGoldenId,
+      provider: "boat",
+      harness: "codex",
+      modelAccount: { id: fixture.openaiCredentialId, version: 1 },
+    },
+  });
+  const templateId = (item as { id: string }).id;
+  const input = {
+    externalRef: "actor",
+    provider: "modal",
+    entrypoint: ["/home/user/actor"],
+    goldenId: golden,
+    allowedChildTemplates: [templateId],
+  };
+  const base = ops.create.route.path;
+  expect((await request(base, owner, { ...input, provider: "boat" }))?.status).toBe(400);
+  const created = await request(base, owner, input);
+  expect(created?.status).toBe(201);
+  const actor = ops.create.output.parse(await created?.json());
+  const path = `${base}/${actor.id}`;
+  expect((await request(path, outsider))?.status).toBe(404);
+  expect(ops.get.output.parse(await (await request(path, sameOrgMember))?.json())).toEqual(actor);
+  expect(ops.list.output.parse(await (await request(base, owner))?.json())).toEqual({ agents: [actor] });
+  const event = { idempotencyKey: "event-replay-key", type: "example", payload: { count: 1 } };
+  expect((await request(`${path}/events`, sameOrgMember, event))?.status).toBe(403);
+  const queued = ops.enqueueEvent.output.parse(await (await request(`${path}/events`, owner, event))?.json());
+  expect(await (await request(`${path}/events`, owner, event))?.json()).toEqual(queued);
+  expect((await db.query("select id from jobs where kind='durable_wake'")).rows).toHaveLength(1);
+
+  const store = durableStore(sql, key, jobs);
+  await store.transaction(async (tx) => store.set(tx, (await store.read(tx, actor, true))!, "running"));
+  const bearer = token(key, actor, 0);
+  const sibling = ops.create.output.parse(
+    await (await request(base, owner, { ...input, externalRef: "sibling" }))?.json(),
+  );
+  await store.transaction(async (tx) => store.set(tx, (await store.read(tx, sibling, true))!, "running"));
+  const badBearer = bearer.replace(actor.id, sibling.id);
+  expect((await request(ops.selfEmit.route.path, badBearer, { type: "spoofed", payload: null }))?.status).toBe(401);
+  const alarm = { alarmKey: "timer", wakeAt: "2100-01-01T00:00:00Z" };
+  const scheduled = ops.selfAlarm.output.parse(await (await request(ops.selfAlarm.route.path, bearer, alarm))?.json());
+  const rescheduled = ops.selfAlarm.output.parse(
+    await (await request(ops.selfAlarm.route.path, bearer, alarm))?.json(),
+  );
+  expect(rescheduled.id).not.toBe(scheduled.id);
+  expect(await jobs.claim(DURABLE_ALARM, crypto.randomUUID(), 30, 1)).toBeUndefined();
+  expect((await request(ops.selfIdle.route.path, bearer, undefined, "POST"))?.status).toBe(409);
+  expect(
+    (await request(ops.selfSpawnChild.route.path, bearer, { templateId: golden, idempotencyKey: event.idempotencyKey }))
+      ?.status,
+  ).toBe(403);
+  const childRequest = { templateId, idempotencyKey: "child-replay-key", prompt: "Report completion" };
+  const child = ops.selfSpawnChild.output.parse(
+    await (await request(ops.selfSpawnChild.route.path, bearer, childRequest))?.json(),
+  );
+  expect(await (await request(ops.selfSpawnChild.route.path, bearer, childRequest))?.json()).toEqual(child);
+  expect(await first(db.query<{ sandbox_id: string }>("select sandbox_id from template_launch_requests"))).toEqual({
+    sandbox_id: child.sandboxId,
+  });
+
+  const secret = "fixture";
+  await db.query(
+    `insert into outbound_webhook_endpoints(org_id,url,secret_enc)
+    values($1,'https://example.com',$3),($2,'https://example.com',$3)`,
+    [people.org, people.otherOrg, await encryptSecret(secret, key)],
+  );
+  expect((await request(ops.selfEmit.route.path, bearer, { type: event.type, payload: event.payload }))?.status).toBe(
+    200,
+  );
+  const claim = await jobs.claim("webhook", crypto.randomUUID(), 30, 1);
+  expect(claim).toBeDefined();
+  const deliveries: unknown[] = [];
+  const hooks = createOutboundWebhooks(sql, key, PUBLIC_URL, {
+    send: async (_url, body, headers) => {
+      const timestamp = headers["Armada-Webhook-Timestamp"]!;
+      expect(headers["Armada-Webhook-Signature"]).toBe(webhookSignature(secret, timestamp, claim!.id, body));
+      deliveries.push(JSON.parse(body));
+      return 200;
+    },
+  });
+  await hooks.run(claim!, { signal: new AbortController().signal, canDispatch: async () => true });
+  expect(deliveries).toEqual([
+    expect.objectContaining({ type: "durable.actor.event", orgId: people.org, actorId: actor.id }),
+  ]);
+  expect((await db.query("select id from outbound_webhook_deliveries")).rows).toHaveLength(1);
+  await store.transaction(async (tx) => store.eventStatus(tx, actor, queued.id, "acked"));
+  expect(
+    ops.selfIdle.output.parse(await (await request(ops.selfIdle.route.path, bearer, undefined, "POST"))?.json()),
+  ).toEqual({ status: "draining" });
+  const archivePath = `${path}/archive`;
+  expect((await request(archivePath, sameOrgMember, undefined, "POST"))?.status).toBe(403);
+  const admin = await serviceToken(people.admin);
+  const archive = await request(archivePath, admin, undefined, "POST");
+  expect(ops.archive.output.parse(await archive?.json())).toEqual({ id: actor.id, status: "archived" });
+  expect(await (await request(archivePath, admin, undefined, "POST"))?.json()).toEqual({
+    id: actor.id,
+    status: "archived",
+  });
+  expect((await request(ops.selfAlarm.route.path, bearer, alarm))?.status).toBe(401);
+  expect(await first(db.query<{ status: string }>("select status from durable_agent_alarms"))).toEqual({
+    status: "canceled",
+  });
+  expect(
+    (await db.query("select id from jobs where kind=$1 and idem_key like $2", [DURABLE_WAKE, `%archive:${actor.id}%`]))
+      .rows,
+  ).toHaveLength(1);
+});
+
+test.each(["stop", "terminal turn"] as const)(
+  "a child %s atomically enqueues one signed-parent completion and wake",
+  async (trigger) => {
+    const { db, people, sharedGoldenId } = await seeded();
+    const sql = bunLikeSql(db);
+    const key = ENCRYPTION_KEY;
+    const actor = { id: crypto.randomUUID(), orgId: people.org, ownerId: people.owner };
+    const child = crypto.randomUUID();
+    const templateId = crypto.randomUUID();
+    const requestKey = childKey(key, actor, child);
+    await db.query(
+      `insert into durable_agents(id,org_id,owner_id,external_ref,provider,entrypoint,volume_name,actor_token_hash,allowed_child_templates)
+    values($1,$2,$3,'parent','modal','["actor"]','parent-volume',$4,array[$5::uuid])`,
+      [actor.id, actor.orgId, people.owner, hash(token(key, actor, 0)), templateId],
+    );
+    await db.query(
+      `insert into sandboxes(id,boat_id,golden_id,org_id,owner_id,harness,status,boat_runtime)
+    values($1,'child-provider-id',$2,$3,$4,'codex','ready',true)`,
+      [child, sharedGoldenId, people.org, people.owner],
+    );
+    await db.query(
+      `with template as (
+      insert into launch_templates(id,org_id,owner_id,scope,name) values($6,$1,$2,'personal','child') returning id
+    ), revision as (
+      insert into launch_template_revisions(template_id,revision,definition,digest,created_by)
+      select id,1,'{}',$3,$2 from template returning id,template_id
+    ) insert into template_launch_requests(org_id,actor_id,client_key,digest,template_id,revision_id,manifest,sandbox_id)
+      select $1,$2,$4,$3,template_id,id,'{}',$5 from revision`,
+      [people.org, people.owner, hash(child), requestKey, child, templateId],
+    );
+    if (trigger === "stop") {
+      await sql.transaction!((tx) => requestSandboxFinish(tx, key, child, people.owner));
+    } else {
+      const enrolments = createRuntimeEnrolments(sql, key);
+      const ticket = await enrolments.issue({ sandboxId: child, ownerId: people.owner, configuration: {} });
+      const session = await enrolments.enrol(ticket.enrolmentToken);
+      const terminal = {
+        id: crypto.randomUUID(),
+        promptId: crypto.randomUUID(),
+        at: 1,
+        kind: "prompt",
+        status: "finished",
+        text: "done",
+      };
+      expect(
+        await createRuntimeEvents(enrolments, key).append(session.runtimeToken, session.epoch, {
+          sandboxId: child,
+          generation: session.epoch,
+          events: [{ sequence: 1, event: terminal }],
+        }),
+      ).toEqual({ acknowledgedSequence: 1 });
+    }
+    await sql.transaction!((tx) => durableChildCompleted(tx, key, child, "finished"));
+    expect((await db.query("select actor_id,event_type from durable_agent_events")).rows).toEqual([
+      { actor_id: actor.id, event_type: "child.completed" },
+    ]);
+    expect((await db.query("select org_id,kind from jobs")).rows).toEqual([
+      { org_id: people.org, kind: "durable_wake" },
+    ]);
+  },
+);

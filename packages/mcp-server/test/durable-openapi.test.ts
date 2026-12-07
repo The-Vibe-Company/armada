@@ -2,12 +2,12 @@ import { expect, test } from "bun:test";
 import { durableAgentOperations } from "@armada/core/contract";
 import { generateOpenApi } from "../src/openapi.ts";
 
-test("durable contracts project alongside mounted routes when enabled", () => {
-  const defaults = generateOpenApi();
-  const durable = generateOpenApi({ includeDurableAgents: true });
+test("durable contracts are published in the integration projection", () => {
+  const admin = generateOpenApi({ projection: "admin" });
+  const durable = generateOpenApi();
   for (const operation of Object.values(durableAgentOperations)) {
     const { path, method } = operation.route;
-    expect(defaults.paths[path]).toBeUndefined();
+    expect(admin.paths[path]).toBeUndefined();
     expect(durable.paths[path]?.[method.toLowerCase()]).toMatchObject({
       security: [operation.audience === "agent" ? { actorToken: [] } : { serviceToken: [] }],
     });
