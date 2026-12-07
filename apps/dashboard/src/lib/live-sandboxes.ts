@@ -1,11 +1,9 @@
-import { headers } from "next/headers";
 import { type ControlClient, createControlClient } from "./control";
-import { listSandboxMetadata, readRecordedTurns, scopedSandboxMetadata } from "./data/sandbox-inventory";
+import { readRecordedTurns, scopedSandboxMetadata } from "./data/sandbox-inventory";
 import { readViewer } from "./data/viewer";
 import { mcpUrl } from "./env";
 import { INLINE_LIVE_LIMIT, LIVE_STATUSES, type LiveSandboxes } from "./live-sandbox-view";
 import { isSandboxWorking, type RecordedTurn } from "./sandbox-activity";
-import { SANDBOX_INVENTORY_HEADER, sortSandboxes } from "./sandbox-filters";
 import { sandboxListName } from "./sandbox-list-name";
 import type { Supabase } from "./supabase/server";
 
@@ -78,26 +76,6 @@ export async function readLiveSandboxes(
   now = new Date(),
 ) {
   const resolvedControl = await resolveControl(control);
-  if ((await headers()).has(SANDBOX_INVENTORY_HEADER)) {
-    try {
-      const [{ inventory }, turns] = await Promise.all([
-        listSandboxMetadata(organizationId),
-        readRecordedTurns(organizationId, resolvedControl),
-      ]);
-      const live = inventory.filter(
-        ({ id, status, canOpen, expiresAt }) =>
-          canOpen && (LIVE_STATUSES.includes(status) || isSandboxWorking(status, turns[id], expiresAt, now)),
-      );
-      return {
-        rows: sortSandboxes(live, "newest")
-          .slice(0, INLINE_LIVE_LIMIT)
-          .map((row) => toLiveSandbox(row, turns, now)),
-        total: live.length,
-      } satisfies LiveSandboxes;
-    } catch {
-      return null;
-    }
-  }
   return queryLiveSandboxes(supabase, organizationId, resolvedControl, now);
 }
 

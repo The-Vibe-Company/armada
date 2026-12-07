@@ -103,13 +103,7 @@ async function SandboxesContent({ searchParams }: Props) {
     );
   const serverUrl = mcpUrl();
   const control = serverUrl && viewer.token ? createControlClient({ serverUrl, token: viewer.token }) : null;
-  const inventory = loadSandboxInventory(
-    supabase,
-    selected.org.id,
-    filters,
-    viewer.id,
-    query.activity,
-    control,
+  const inventory = loadSandboxInventory(supabase, selected.org.id, filters, viewer.id, query.activity, control, () =>
     listSandboxMetadata(selected.org.id),
   );
   const enrichmentRead = inventory.then(({ rows }) => listSandboxEnrichment(supabase, selected.org.id, rows));

@@ -52,11 +52,9 @@ export function isSandboxWorking(
   return status === "running";
 }
 
-export function sandboxActivityPage(
-  rows: SandboxListMetadata[],
+export function classifySandboxTurns(
+  rows: readonly SandboxListMetadata[],
   viewerId: string,
-  requestedActivity: string | string[] | undefined,
-  requestedPage: number,
   turns: Readonly<Record<string, RecordedTurn>>,
   now: Date,
 ) {
@@ -76,6 +74,18 @@ export function sandboxActivityPage(
       waitingIds.add(row.id);
     }
   }
+  return { workingIds, waitingIds };
+}
+
+export function sandboxActivityPage(
+  rows: SandboxListMetadata[],
+  viewerId: string,
+  requestedActivity: string | string[] | undefined,
+  requestedPage: number,
+  turns: Readonly<Record<string, RecordedTurn>>,
+  now: Date,
+) {
+  const { workingIds, waitingIds } = classifySandboxTurns(rows, viewerId, turns, now);
   const predicates = {
     all: (_row: SandboxListMetadata) => true,
     active: (row: SandboxListMetadata) => isLiveStatus(row.status) || workingIds.has(row.id),
