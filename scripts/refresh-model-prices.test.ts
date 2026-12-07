@@ -18,6 +18,18 @@ test("one upstream snapshot and the reviewed overlay supply the model catalog", 
       models: { demo: { id: "demo", ...text, cost: { input: 0, output: 2.5, cache_write: 1 } } },
     },
     openai: { id: "openai", models: {} },
+    google: {
+      id: "google",
+      models: {
+        "gemini-4-neon": { id: "gemini-4-neon", ...text, cost: { input: 3, output: 15, cache_read: 0.15 } },
+      },
+    },
+    morph: {
+      id: "morph",
+      models: {
+        "morph-dsv41flash": { id: "morph-dsv41flash", ...text, cost: { input: 0.12, output: 0.8, cache_read: 0.008 } },
+      },
+    },
     deepseek: { id: "deepseek", models: {} },
     openrouter: {
       id: "openrouter",
@@ -50,6 +62,14 @@ test("one upstream snapshot and the reviewed overlay supply the model catalog", 
     models: {
       "anthropic/demo": {
         rates: { input: "0", output: "2.5", cacheRead: null, cacheWrite: "1", reasoning: null },
+        unsupported: false,
+      },
+      "google/gemini-4-neon": {
+        rates: { input: "3", output: "15", cacheRead: "0.15", cacheWrite: null, reasoning: null },
+        unsupported: false,
+      },
+      "morph/morph-dsv41flash": {
+        rates: { input: "0.12", output: "0.8", cacheRead: "0.008", cacheWrite: null, reasoning: null },
         unsupported: false,
       },
     },
@@ -95,7 +115,7 @@ test("the vendored model catalog preserves the pre-consolidation values", () => 
   }).toEqual({
     harnesses: "eaa18ffb23a7bd6ef560724f16c20afa4b177a9de43ad945d1723bbbc9046b5c",
     compatibleProviders: "8d65b0d96776542cad4e82aa89b5d80fa99c974e0fcfa985fdde7b081e717f7f",
-    models: "39dde57c0ba60226ac9aca9d4ca86fc456f6f5a72673aec16e8ea471052b8662",
-    providers: "1a81c192b7e369a156d479093063b5eace42cfca67b7c4545f71ff0534e9e8bc",
+    models: "1af5ed948b629427bce3901b1b49e38bf52736520ebd2dfe3fdeee352edec3b8",
+    providers: "b984237a591f34027dab98818eea97633744f7330c83e8f66cd0b61c7d5ea3b1",
   });
 });

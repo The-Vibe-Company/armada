@@ -153,9 +153,9 @@ test("summarizeLangfuseModels covers all 4 harnesses + Morph, avoids deepseek-ch
   const p = (id: string) => m.get(id)?.suggestedPricesPerMillion;
   expect(p("gemini-4-neon")).toEqual(sug(px(2.5, 12, 0.2, 2.5, 12), "langfuse", "gemini-4-neon"));
   expect(p("gemini-4-hydrogen")).toEqual(sug(px(2, 10, 0.1, 2, 10), "langfuse", "gemini-4-hydrogen"));
-  expect(p("morph-dsv41flash")).toEqual(sug(px(0.15, 0.6, 0.003, 0.15, 0.6), "catalog", "deepseek-flash"));
+  expect(p("morph-dsv41flash")).toEqual(sug(px(0.12, 0.8, 0.008, 0.12, 0.8), "catalog", "morph/morph-dsv41flash"));
   expect(p("armada/deepseek-flash")).toEqual(sug(px(0.15, 0.6, 0.003, 0.15, 0.6), "catalog", "deepseek-flash"));
-  expect(p("morph-kimik31")).toEqual(sug(px(2, 10, 0.2, 2, 10), "catalog", "moonshotai/kimi-k3.1-pro"));
+  expect(p("morph-kimik31")).toEqual(sug(px(2.5, 14, 0.29, 2.5, 14), "catalog", "morph/morph-kimik31"));
   expect(m.get("morph-future.v2")).toMatchObject({
     defaultMatchPattern: "(?i)^(armada/)?morph-future\\.v2$",
     suggestedPricesPerMillion: null,
@@ -172,8 +172,8 @@ test("summarizeLangfuseModels covers all 4 harnesses + Morph, avoids deepseek-ch
   expect(s("claude-haiku-5-5")).toEqual(sug(px(0.1, 0.5, 0.01, 0.125, 0.5), "catalog", "anthropic/claude-haiku-5-5"));
   expect(s("gpt-6.2-sol")).toEqual(sug(px(2, 10, 0.1, 2.5, 10), "catalog", "openai/gpt-6.2-sol"));
   expect(s("gpt-6.2-astra")).toEqual(sug(px(8, 40, 0.4, 10, 40), "catalog", "openai/gpt-6.2-astra"));
-  expect(s("gemini-4-neon")).toEqual(sug(px(2, 10, 0.1, 2, 10), "catalog", "google/gemini-4-argon"));
-  expect(s("morph-dsv41flash")).toEqual(sug(px(0.15, 0.6, 0.003, 0.15, 0.6), "catalog", "deepseek-flash"));
+  expect(s("gemini-4-neon")).toEqual(sug(px(3, 15, 0.15, 3, 15), "catalog", "google/gemini-4-neon"));
+  expect(s("morph-dsv41flash")).toEqual(sug(px(0.12, 0.8, 0.008, 0.12, 0.8), "catalog", "morph/morph-dsv41flash"));
   expect(e.get("claude-opus-5-5")?.defaultMatchPattern).toBe("(?i)^claude-opus-5-5(-\\d{8})?(\\[1m\\])?$");
   expect([...e.values()].every((entry) => entry.suggestedPricesPerMillion !== null)).toBe(true);
 });

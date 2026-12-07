@@ -391,7 +391,7 @@ test("admission book resolves Claude [1m] and -YYYYMMDD models and Codex omitted
       unpricedTurns: 0,
     });
 
-    const add = (providerSandboxId: string, harness: "codex" | "claude", model: string) =>
+    const add = (providerSandboxId: string, harness: "codex" | "claude" | "opencode" | "antigravity", model: string) =>
       insertSandboxFixture(db, {
         id: crypto.randomUUID(),
         provider: "modal",
@@ -446,6 +446,64 @@ test("admission book resolves Claude [1m] and -YYYYMMDD models and Codex omitted
       usd: null,
       unknown: "price",
       unpricedTurns: 1,
+    });
+
+    const morph = await add("price-morph-opencode", "opencode", "armada/morph-dsv41flash");
+    await store.recordUsagePricingContext!(
+      morph.id,
+      createUsagePricingContext({
+        harness: "opencode",
+        credentialKind: "morph",
+        customEndpoint: true,
+        credentialId: context.credentialId!,
+        credentialVersion: 1,
+      }),
+    );
+    const morphTurn: TurnTokenUsage = {
+      promptId: "p-morph",
+      model: "armada/morph-dsv41flash",
+      inputTokens: 106463,
+      cachedTokens: 2895872,
+      outputTokens: 24452,
+      reasoningTokens: 18365,
+      cacheWriteTokens: 0,
+    };
+    await store.recordUsage!(morph.id, { turnCount: 1, turns: [morphTurn] }, { observations: [morphTurn] });
+    expect((await store.get(morph.id))?.usage?.cost).toMatchObject({
+      classification: "priced",
+      basis: "estimated",
+      usd: "0.055504136",
+      unknown: null,
+      unpricedTurns: 0,
+    });
+
+    const antigravity = await add("price-antigravity-neon", "antigravity", "gemini-4-neon");
+    await store.recordUsagePricingContext!(
+      antigravity.id,
+      createUsagePricingContext({
+        harness: "antigravity",
+        credentialKind: "antigravity",
+        customEndpoint: false,
+        credentialId: context.credentialId!,
+        credentialVersion: 1,
+      }),
+    );
+    const neonTurn: TurnTokenUsage = {
+      promptId: "p-neon",
+      model: "gemini-4-neon",
+      inputTokens: 450390,
+      cachedTokens: 14362566,
+      outputTokens: 95340,
+      reasoningTokens: 27095,
+      cacheWriteTokens: 0,
+    };
+    await store.recordUsage!(antigravity.id, { turnCount: 1, turns: [neonTurn] }, { observations: [neonTurn] });
+    expect((await store.get(antigravity.id))?.usage?.cost).toMatchObject({
+      classification: "priced",
+      basis: "api_equivalent",
+      usd: "4.9356549",
+      unknown: null,
+      unpricedTurns: 0,
     });
   } finally {
     await data.close();

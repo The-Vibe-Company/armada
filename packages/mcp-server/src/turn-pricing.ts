@@ -9,7 +9,13 @@ import type {
   TurnTokenUsage,
   UsagePricingContext,
 } from "@armada/core";
-import { type PriceSnapshot, priceTurn, type Sql, type TokenRates } from "@armada/core/server";
+import {
+  isPriceProviderForHarness,
+  type PriceSnapshot,
+  priceTurn,
+  type Sql,
+  type TokenRates,
+} from "@armada/core/server";
 import { validRates } from "../../core/src/pricing/rates.ts";
 
 const object = (value: unknown): Record<string, unknown> | null =>
@@ -31,7 +37,6 @@ function snapshot(
   const v = object(value),
     rates = object(v?.rates);
   if (
-    harness === "antigravity" ||
     !v ||
     !rates ||
     ![5, 6].includes(Object.keys(rates).length) ||
@@ -45,7 +50,7 @@ function snapshot(
       (k) => !["input", "output", "cacheRead", "cacheWrite", "reasoning", "cacheWriteOneHour"].includes(k),
     ) ||
     v.schemaVersion !== 1 ||
-    v.provider !== (harness === "claude" ? "anthropic" : "openai") ||
+    !isPriceProviderForHarness(harness, v.provider) ||
     v.model !== model ||
     !text(v.model) ||
     !text(v.revision) ||
@@ -57,7 +62,7 @@ function snapshot(
     return undefined;
   return {
     schemaVersion: 1,
-    provider: harness === "claude" ? "anthropic" : "openai",
+    provider: v.provider,
     model: v.model,
     source: v.source as PriceSnapshot["source"],
     revision: v.revision,
@@ -239,7 +244,7 @@ export function admittedTurnContexts(
     !prices ||
     v.schemaVersion !== 1 ||
     typeof v.customEndpoint !== "boolean" ||
-    v.provider !== (harness === "claude" ? "anthropic" : "openai") ||
+    !isPriceProviderForHarness(harness, v.provider) ||
     !text(v.catalogRevision)
   )
     return [];

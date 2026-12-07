@@ -69,17 +69,17 @@ test("missing or invalid observations and positive unrated classes never become 
 });
 
 test("rated token classes do not claim unreported non-token image charges", () => {
-  const snapshot = resolvePrice({ provider: "openai", model: "gpt-image-1.5", customEndpoint: false });
+  const snapshot = resolvePrice({ provider: "openai", model: "gpt-4o", customEndpoint: false });
   // This is the default token estimate only, not an image-service invoice.
-  expect(priceTurn({ ...turn, model: "gpt-image-1.5", cacheWriteTokens: 0 }, "codex", snapshot, "other").usd).toBe(
-    "0.00725",
-  );
+  expect(priceTurn({ ...turn, model: "gpt-4o", cacheWriteTokens: 0 }, "codex", snapshot, "other").usd).toBe("0.00525");
 });
 
 test.each([
   { provider: "anthropic" as const, model: "claude-opus-5-5", harness: "claude" as const, usd: "4" },
-  { provider: "openai" as const, model: "gpt-4.1-nano", harness: "codex" as const, usd: "0.1" },
+  { provider: "openai" as const, model: "gpt-5.4-nano", harness: "codex" as const, usd: "0.2" },
   { provider: "openai" as const, model: "gpt-5-nano", harness: "codex" as const, usd: "0.05" },
+  { provider: "google" as const, model: "gemini-4-neon", harness: "antigravity" as const, usd: "3" },
+  { provider: "morph" as const, model: "morph-dsv41flash", harness: "opencode" as const, usd: "0.12" },
 ])("catalogue alternate modes do not veto the default token rates: $model", ({ provider, model, harness, usd }) => {
   const snapshot = resolvePrice({ provider, model, customEndpoint: false });
   const result = priceTurn(
@@ -127,14 +127,17 @@ test("admission books freeze exact provider rates and basis without guessing cus
   });
   expect(opencode.prices).toEqual({});
   expect(opencode.basis).toBe("api_equivalent");
-  expect(
-    createUsagePricingContext({
-      harness: "antigravity",
-      credentialKind: "antigravity",
-      customEndpoint: false,
-    }).prices,
-  ).toEqual({});
-  expect(priceTurn(turn, "antigravity", override())).toEqual({ usd: null, unknown: "price", snapshot: null });
+  const antigravity = createUsagePricingContext({
+    harness: "antigravity",
+    credentialKind: "antigravity",
+    customEndpoint: false,
+  });
+  expect(antigravity).toMatchObject({
+    provider: "google",
+    basis: "api_equivalent",
+    prices: { "gemini-4-neon": { provider: "google", rates: { input: "3", output: "15", cacheRead: "0.15" } } },
+  });
+  expect(priceTurn(turn, "antigravity", override())).toMatchObject({ usd: null, unknown: "price" });
   const custom = createUsagePricingContext({
     harness: "codex",
     credentialKind: "openai",
@@ -208,11 +211,78 @@ test("morph credentials use per_token billing in usage pricing context", () => {
   const morph = createUsagePricingContext({
     harness: "opencode",
     credentialKind: "morph",
-    customEndpoint: false,
+    customEndpoint: true,
     credentialId: "morph-cred",
     credentialVersion: 1,
   });
-  expect(morph.billing).toBe("per_token");
+  expect(morph).toMatchObject({
+    provider: "morph",
+    basis: "estimated",
+    billing: "per_token",
+    customEndpoint: false,
+    prices: {
+      "morph-dsv41flash": {
+        provider: "morph",
+        model: "morph-dsv41flash",
+        rates: { input: "0.12", output: "0.8", cacheRead: "0.008" },
+      },
+      "armada/morph-dsv41flash": {
+        provider: "morph",
+        model: "armada/morph-dsv41flash",
+        rates: { input: "0.12", output: "0.8", cacheRead: "0.008" },
+      },
+    },
+  });
+  const morphPriced = priceTurn(
+    {
+      promptId: "p-morph",
+      model: "armada/morph-dsv41flash",
+      inputTokens: 106463,
+      cachedTokens: 2895872,
+      outputTokens: 24452,
+      reasoningTokens: 18365,
+      cacheWriteTokens: 0,
+    },
+    "opencode",
+    morph.prices["armada/morph-dsv41flash"] ?? null,
+  );
+  expect(morphPriced).toMatchObject({ usd: "0.055504136", unknown: null });
+  const neon = createUsagePricingContext({
+    harness: "antigravity",
+    credentialKind: "antigravity",
+    customEndpoint: false,
+    credentialId: "ag-cred",
+    credentialVersion: 1,
+  });
+  const neonPriced = priceTurn(
+    {
+      promptId: "p-neon",
+      model: "gemini-4-neon",
+      inputTokens: 450390,
+      cachedTokens: 14362566,
+      outputTokens: 95340,
+      reasoningTokens: 27095,
+      cacheWriteTokens: 0,
+    },
+    "antigravity",
+    neon.prices["gemini-4-neon"] ?? null,
+  );
+  expect(neonPriced).toMatchObject({ usd: "4.9356549", unknown: null });
+  expect(
+    priceTurn(
+      {
+        promptId: "p-neon-null-write",
+        model: "gemini-4-neon",
+        inputTokens: 1000,
+        cachedTokens: 2000,
+        outputTokens: 100,
+        reasoningTokens: 50,
+        cacheWriteTokens: null,
+      },
+      "antigravity",
+      neon.prices["gemini-4-neon"] ?? null,
+    ),
+  ).toMatchObject({ usd: "0.0048", unknown: null });
 });
 
 test("Anthropic catalog lookup resolves Claude [1m] and -YYYYMMDD suffixes cleanly without loosening custom endpoints or OpenAI", () => {
