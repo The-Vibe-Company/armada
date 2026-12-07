@@ -2,14 +2,16 @@ import {
   DOCKER_LAUNCH_FAILURE_MESSAGES,
   type DockerHostListResponse,
   type DockerHostSummary,
-  dockerHostReleasePattern,
-  isDockerHostUpdatePolicy,
-  isDockerHostUpdateResult,
-  isDockerHostVersionStatus,
   launchFailureHelp,
   parseDockerMemory,
   validDockerHostResources,
 } from "@armada/core";
+import {
+  dockerHostReleasePattern,
+  isDockerHostUpdatePolicy,
+  isDockerHostUpdateResult,
+  isDockerHostVersionStatus,
+} from "@armada/core/docker-host";
 import { relativeAge } from "./relative-time.ts";
 import type { ResourceState } from "./resource-list.ts";
 

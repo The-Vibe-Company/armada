@@ -37,12 +37,6 @@ export {
   presetModels,
 } from "./connection-presets.ts";
 export * from "./connections.ts";
-export {
-  dockerHostReleasePattern,
-  isDockerHostUpdatePolicy,
-  isDockerHostUpdateResult,
-  isDockerHostVersionStatus,
-} from "./contract/docker-host.ts";
 export { HARNESSES, type Harness, type Visibility } from "./contract.ts";
 export type { CredentialBinding } from "./credentials.ts";
 export {
@@ -175,7 +169,6 @@ export {
   githubInstallationAppFromEnv,
   gitIdentity,
   gitSetupCommand,
-  isGitHubSlug,
   refreshGitHubToken,
   resolveGitHubAccess,
   type StoredGitHubConnection,

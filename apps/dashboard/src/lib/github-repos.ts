@@ -1,4 +1,4 @@
-import { isGitHubSlug, isRecord } from "@armada/core";
+import { isRecord } from "@armada/core";
 import type { GitHubReposRequest, GitHubReposResponse } from "@armada/core/contract";
 
 export type GitHubReposFailureKind = "disconnected" | "revoked" | "unauthorized" | "unavailable" | "error";
@@ -7,6 +7,7 @@ export type GitHubReposLoadResult =
   | { ok: false; kind: GitHubReposFailureKind; message: string };
 
 const URL_RE = /^(?:https:\/\/github\.com\/|ssh:\/\/git@github\.com\/|git@github\.com:)/i;
+const ACCOUNT_SLUG = /^[A-Za-z0-9_-]{1,100}$/;
 const SLUG_RE = /^[A-Za-z0-9_-]{1,100}\/[A-Za-z0-9._-]{1,200}$/;
 const cmp = (a: string, b: string) => a.localeCompare(b, "en", { sensitivity: "base" });
 const fail = (kind: GitHubReposFailureKind, message: string) =>
@@ -139,7 +140,7 @@ function hasOnlyFields(value: Record<string, unknown>, fields: readonly string[]
 
 function readSlug(value: unknown) {
   const slug = typeof value === "string" ? value.trim() : "";
-  return isGitHubSlug(slug) ? slug : null;
+  return ACCOUNT_SLUG.test(slug) ? slug : null;
 }
 
 function parseReposRequest(value: unknown) {
