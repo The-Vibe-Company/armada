@@ -9,6 +9,7 @@ import { GET as getSandboxEvents } from "@/app/api/sandboxes/[id]/events/route";
 import { SEND_KEY_FIELD } from "@/lib/composer";
 import { type ModelAccount, parseAccount } from "@/lib/model-accounts";
 import type { Database } from "@/lib/supabase/types";
+import type { TemplateDefinition } from "@/lib/templates";
 import { listBoundGoldenLabels } from "./goldens";
 import { listSelectedAccounts, readConnectionTestChoices } from "./model-accounts";
 import { readSandboxConversation } from "./sandbox-conversation";
@@ -158,7 +159,7 @@ test("template lists use embedded definitions with one viewer-authenticated requ
     connections: [],
     variables: [],
     skills: [],
-  };
+  } satisfies TemplateDefinition;
   const requests = recordFetch((url, init) => {
     expect(url.pathname).toBe("/api/v1/templates/list");
     expect(JSON.parse(String(init?.body))).toEqual({ org: selected.org.id });

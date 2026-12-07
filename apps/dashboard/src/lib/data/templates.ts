@@ -43,7 +43,10 @@ export const listSelectedTemplates = cache(async (): Promise<TemplateList> => {
       "templates",
     );
     if (!Array.isArray(raw)) throw new ControlError("The Armada server sent no template list.");
-    const items = raw.map(parseListedTemplate).filter((item): item is TemplateItem => item?.orgId === org);
+    const items = raw.flatMap((value): TemplateItem[] => {
+      const item = parseListedTemplate(value);
+      return item?.orgId === org ? [item] : [];
+    });
     return { state: "ready", userId: viewer.id, items };
   } catch (error) {
     if (!(error instanceof ControlError)) throw error;
