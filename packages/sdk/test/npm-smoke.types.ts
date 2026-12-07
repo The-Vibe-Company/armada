@@ -1,10 +1,16 @@
 import {
+  type ArchiveDurableAgentResponse,
   Armada,
+  ArmadaClient,
+  type CreateDurableAgentResponse,
   type DeleteDockerSnapshotResult,
+  type EnqueueDurableAgentEventResponse,
   type FailureCode,
+  type GetDurableAgentResponse,
   type GoldenLaunchInput,
   type LaunchEnvelope,
   type LaunchResult,
+  type ListDurableAgentsResponse,
   type ModalLaunchReceipt,
   type PinnedModalLaunchReceipt,
   type SandboxEvent,
@@ -107,4 +113,39 @@ export type WaitResultExport = Assert<Equal<Awaited<ReturnType<Armada["wait"]>>,
 const retireDockerSnapshot = () => client.deleteDockerSnapshot({ org: "org", id: "snapshot" });
 export type DockerSnapshotDeleteContract = Assert<
   Equal<Awaited<ReturnType<typeof retireDockerSnapshot>>, DeleteDockerSnapshotResult>
+>;
+
+const durable = new ArmadaClient({ token: code }).durableAgents;
+const createDurable = () =>
+  durable.create({
+    externalRef: "scheduled-worker",
+    provider: "modal",
+    templateId: "template-id",
+    entrypoint: ["/usr/bin/node", "/app/worker.mjs"],
+  });
+const listDurable = () => durable.list({ org: "team" });
+const getDurable = () => durable.get({ id: "agent-id" });
+const sendDurable = () =>
+  durable.send({
+    id: "agent-id",
+    type: "work",
+    payload: { jobs: [1, null, { priority: true }] },
+    idempotencyKey: "saved-event-key-0001",
+  });
+const archiveDurable = () => durable.archive({ id: "agent-id" });
+const invalidDurableEvent = () =>
+  // @ts-expect-error Payload must be JSON-compatible.
+  durable.send({ id: "agent-id", type: "work", payload: { value: undefined }, idempotencyKey: "saved-event-key-0001" });
+void invalidDurableEvent;
+
+export type DurableCreateContract = Assert<
+  Equal<Awaited<ReturnType<typeof createDurable>>, CreateDurableAgentResponse>
+>;
+export type DurableListContract = Assert<Equal<Awaited<ReturnType<typeof listDurable>>, ListDurableAgentsResponse>>;
+export type DurableGetContract = Assert<Equal<Awaited<ReturnType<typeof getDurable>>, GetDurableAgentResponse>>;
+export type DurableSendContract = Assert<
+  Equal<Awaited<ReturnType<typeof sendDurable>>, EnqueueDurableAgentEventResponse>
+>;
+export type DurableArchiveContract = Assert<
+  Equal<Awaited<ReturnType<typeof archiveDurable>>, ArchiveDurableAgentResponse>
 >;

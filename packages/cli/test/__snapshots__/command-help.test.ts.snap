@@ -42,7 +42,7 @@ Sandboxes:
                                            Launch on a registered Docker host (see new --help)
   armada ls [--status STATUS | --active] [--ref REF] [--agent|--harness claude|codex|opencode|antigravity] [--golden UUID] [--owner UUID|me] [--page N] [--limit 1..200] [--wide] [--org ORG] [--json] [--page-info]
                                            List visible sandboxes (default page size 25)
-  armada durable create --external-ref REF --provider modal (--golden-id UUID | --template-id UUID [--template-revision N]) --entrypoint EXECUTABLE --entrypoint-arg ARG [--state-dir PATH] [--idle-timeout-seconds N] [--allow-child-template UUID] [--org NAME|UUID] [--json]
+  armada durable create --external-ref REF --provider modal (--golden-id UUID | --template-id UUID [--template-revision N]) --entrypoint EXECUTABLE [--entrypoint-arg ARG] [--state-dir PATH] [--idle-timeout-seconds N] [--allow-child-template UUID] [--org NAME|UUID] [--json]
   armada durable ls [--org NAME|UUID] [--json]
   armada durable get ID [--org NAME|UUID] [--json]
   armada durable send ID --type TYPE --payload JSON|- --idempotency-key KEY [--org NAME|UUID] [--json]

@@ -14,7 +14,7 @@ import type { Command } from "./command.ts";
 
 const commonUsage = "[--org NAME|UUID] [--json]";
 const usage = {
-  create: `armada durable create --external-ref REF --provider modal (--golden-id UUID | --template-id UUID [--template-revision N]) --entrypoint EXECUTABLE --entrypoint-arg ARG [--state-dir PATH] [--idle-timeout-seconds N] [--allow-child-template UUID] ${commonUsage}`,
+  create: `armada durable create --external-ref REF --provider modal (--golden-id UUID | --template-id UUID [--template-revision N]) --entrypoint EXECUTABLE [--entrypoint-arg ARG] [--state-dir PATH] [--idle-timeout-seconds N] [--allow-child-template UUID] ${commonUsage}`,
   ls: `armada durable ls ${commonUsage}`,
   get: `armada durable get ID ${commonUsage}`,
   send: `armada durable send ID --type TYPE --payload JSON|- --idempotency-key KEY ${commonUsage}`,
@@ -56,7 +56,7 @@ function createInput(args: Args) {
     ...(goldenId === undefined ? { templateId, templateRevision } : { goldenId }),
     externalRef: single(args, "--external-ref"),
     provider: single(args, "--provider"),
-    entrypoint: [single(args, "--entrypoint"), single(args, "--entrypoint-arg")],
+    entrypoint: [single(args, "--entrypoint"), ...values(args, "--entrypoint-arg")],
     stateDir: single(args, "--state-dir"),
     idleTimeoutSeconds: integerOption(args, "--idle-timeout-seconds"),
     allowedChildTemplates: values(args, "--allow-child-template"),
@@ -135,8 +135,9 @@ Run armada durable <command> --help for options.
   subcommandHelp: {
     "durable create": `Usage: ${usage.create}
 Create a sleeping agent on a provider with durable volumes (currently Modal).
-Supply the executable and its single argument as separate flags. For an empty
-argument, use --entrypoint-arg=''. You may repeat --allow-child-template.
+Use --entrypoint for the executable and repeat --entrypoint-arg for each
+argument in order. For an empty argument, use --entrypoint-arg=''.
+You may repeat --allow-child-template.
 Omit --template-revision to use the current published revision.
 `,
     "durable ls": `Usage: ${usage.ls}
