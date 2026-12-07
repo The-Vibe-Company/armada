@@ -241,7 +241,26 @@ test("creds/list projects account_quota for matching version and omits when abse
   await db.query(
     `insert into account_quota(account_id,account_version,source,observed_at,event_at,payload)
      values($1,$2,'claude_rate_limit',$3::timestamptz,$4,$5::jsonb)`,
-    [account.id, account.version, observed, Date.parse(observed), JSON.stringify({ windows: [window] })],
+    [
+      account.id,
+      account.version,
+      observed,
+      Date.parse(observed),
+      JSON.stringify({
+        windows: [
+          window,
+          {
+            id: "overage",
+            label: "Extra usage",
+            kind: "overage",
+            usedPercent: 100,
+            resetsAt: null,
+            observedAt: observed,
+          },
+        ],
+        extraUsage: { enabled: false, currency: null, usedMinor: null, limitMinor: null, used: null, limit: null },
+      }),
+    ],
   );
   expect(await quotaFor()).toEqual({ source: "claude_rate_limit", observedAt: observed, windows: [window] });
   await db.query("update account_quota set account_version=account_version+1 where account_id=$1", [account.id]);

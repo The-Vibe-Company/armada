@@ -8,6 +8,7 @@ import {
   type NativeCredits,
   parseAntigravityQuotaEvent,
   type QuotaWindow,
+  sanitizeAccountQuotaPayload,
   type UsageBucket,
 } from "@armada/core/model-quota";
 import type { Caller } from "./caller.ts";
@@ -63,18 +64,6 @@ const instant = (x: unknown): string | null => {
 };
 
 /** Allowlisted metadata only: never return the native envelope or auth state. */
-function majorUnits(value: number | null, currency: unknown): number | null {
-  if (value === null || typeof currency !== "string") return null;
-  const code = currency.toUpperCase();
-  try {
-    if (!Intl.supportedValuesOf("currency").includes(code)) return null;
-    const digits = new Intl.NumberFormat("en", { style: "currency", currency: code }).resolvedOptions()
-      .maximumFractionDigits;
-    return value / 10 ** (digits ?? 2);
-  } catch {
-    return null;
-  }
-}
 function codexPrevious(previous: AccountQuotaPayload | null) {
   return {
     accountId: "",
@@ -82,7 +71,6 @@ function codexPrevious(previous: AccountQuotaPayload | null) {
     status: "unavailable",
     observedAt: null,
     windows: previous?.windows ?? [],
-    ...(previous?.extraUsage ? { extraUsage: previous.extraUsage } : {}),
     ...(previous?.credits ? { credits: previous.credits } : {}),
     ...(previous?.creditsObservedAt !== undefined ? { creditsObservedAt: previous.creditsObservedAt } : {}),
     ...(previous?.creditsSourceId !== undefined ? { creditsSourceId: previous.creditsSourceId } : {}),
@@ -101,53 +89,40 @@ export function decodeModelQuotaEvent(
   const data = object(event.data);
   if (event.type === "usage_report") {
     const limits = object(data.rate_limits);
-    const extra = object(limits.extra_usage);
     const payload: AccountQuotaPayload = {
       ...(!Array.isArray(limits.limits) ? { unavailable: true } : {}),
-      windows: (Array.isArray(limits.limits) ? limits.limits : []).slice(0, 64).map((raw, index) => {
-        const row = object(raw);
-        const scope = object(row.scope),
-          model = object(scope.model),
-          surface = object(scope.surface);
-        const kind = typeof row.kind === "string" && row.kind ? row.kind.slice(0, 80) : "unknown";
-        const scopedLabel =
-          typeof model.display_name === "string"
-            ? model.display_name
-            : typeof surface.display_name === "string"
-              ? surface.display_name
-              : "";
-        return {
-          id: `${kind.slice(0, 40)}-${index}`,
-          label:
-            `${typeof row.group === "string" && row.group ? row.group : kind}${scopedLabel ? ` · ${scopedLabel}` : ""}`.slice(
-              0,
-              60,
-            ),
-          ...(typeof row.group === "string" ? { group: row.group.slice(0, 80) } : {}),
-          ...(typeof row.severity === "string" ? { severity: row.severity.slice(0, 80) } : {}),
-          ...(typeof row.is_active === "boolean" ? { active: row.is_active } : {}),
-          ...(typeof model.display_name === "string" ? { model: model.display_name.slice(0, 120) } : {}),
-          ...(typeof surface.display_name === "string" ? { surface: surface.display_name.slice(0, 120) } : {}),
-          kind: typeof row.kind === "string" ? row.kind.slice(0, 80) : "unknown",
-          usedPercent: percent(row.percent),
-          resetsAt: instant(row.resets_at),
-        };
-      }),
-      ...(typeof extra.is_enabled === "boolean"
-        ? {
-            extraUsage: {
-              enabled: extra.is_enabled,
-              currency:
-                typeof extra.currency === "string" && /^[A-Za-z]{3}$/.test(extra.currency)
-                  ? extra.currency.toUpperCase()
-                  : null,
-              usedMinor: finite(extra.used_credits),
-              limitMinor: finite(extra.monthly_limit),
-              used: majorUnits(finite(extra.used_credits), extra.currency),
-              limit: majorUnits(finite(extra.monthly_limit), extra.currency),
-            },
-          }
-        : {}),
+      windows: (Array.isArray(limits.limits) ? limits.limits : [])
+        .slice(0, 64)
+        .map((raw, index) => {
+          const row = object(raw);
+          const scope = object(row.scope),
+            model = object(scope.model),
+            surface = object(scope.surface);
+          const kind = typeof row.kind === "string" && row.kind ? row.kind.slice(0, 80) : "unknown";
+          const scopedLabel =
+            typeof model.display_name === "string"
+              ? model.display_name
+              : typeof surface.display_name === "string"
+                ? surface.display_name
+                : "";
+          return {
+            id: `${kind.slice(0, 40)}-${index}`,
+            label:
+              `${typeof row.group === "string" && row.group ? row.group : kind}${scopedLabel ? ` · ${scopedLabel}` : ""}`.slice(
+                0,
+                60,
+              ),
+            ...(typeof row.group === "string" ? { group: row.group.slice(0, 80) } : {}),
+            ...(typeof row.severity === "string" ? { severity: row.severity.slice(0, 80) } : {}),
+            ...(typeof row.is_active === "boolean" ? { active: row.is_active } : {}),
+            ...(typeof model.display_name === "string" ? { model: model.display_name.slice(0, 120) } : {}),
+            ...(typeof surface.display_name === "string" ? { surface: surface.display_name.slice(0, 120) } : {}),
+            kind,
+            usedPercent: percent(row.percent),
+            resetsAt: instant(row.resets_at),
+          };
+        })
+        .filter((window) => window.kind !== "overage" && window.kind !== "seven_day_overage_included"),
     };
     return { source: "claude_usage_report", payload };
   }
@@ -171,20 +146,29 @@ export function decodeModelQuotaEvent(
   return null;
 }
 
-function modelUsageFromPayload(accountId: string, version: number, observedAt: string, payload: AccountQuotaPayload) {
+function modelUsageFromPayload(
+  accountId: string,
+  version: number,
+  observedAt: string,
+  payload: AccountQuotaPayload,
+  source?: AccountQuotaSource | null,
+) {
+  const sanitized = sanitizeAccountQuotaPayload(source, payload);
   return {
     accountId,
     version,
-    status: payload.unavailable ? "unavailable" : "fresh",
+    status: sanitized.unavailable ? "unavailable" : "fresh",
     observedAt,
-    windows: Array.isArray(payload.windows) ? payload.windows : [],
-    ...(payload.extraUsage ? { extraUsage: payload.extraUsage } : {}),
-    ...(payload.credits ? { credits: payload.credits } : {}),
-    ...(payload.creditsObservedAt !== undefined ? { creditsObservedAt: payload.creditsObservedAt } : {}),
-    ...(payload.creditsSourceId !== undefined ? { creditsSourceId: payload.creditsSourceId } : {}),
-    ...(payload.compatibilitySourceId !== undefined ? { compatibilitySourceId: payload.compatibilitySourceId } : {}),
-    ...(payload.buckets ? { buckets: payload.buckets } : {}),
-    ...(payload.compatibility ? { compatibility: payload.compatibility } : {}),
+    windows: sanitized.windows,
+    ...(sanitized.extraUsage ? { extraUsage: sanitized.extraUsage } : {}),
+    ...(sanitized.credits ? { credits: sanitized.credits } : {}),
+    ...(sanitized.creditsObservedAt !== undefined ? { creditsObservedAt: sanitized.creditsObservedAt } : {}),
+    ...(sanitized.creditsSourceId !== undefined ? { creditsSourceId: sanitized.creditsSourceId } : {}),
+    ...(sanitized.compatibilitySourceId !== undefined
+      ? { compatibilitySourceId: sanitized.compatibilitySourceId }
+      : {}),
+    ...(sanitized.buckets ? { buckets: sanitized.buckets } : {}),
+    ...(sanitized.compatibility ? { compatibility: sanitized.compatibility } : {}),
   } satisfies ModelUsage;
 }
 
@@ -257,11 +241,12 @@ export function createModelUsageApi(
           kind?: string;
           value_enc?: Uint8Array | null;
           sandbox_id: string | null;
+          quota_source?: AccountQuotaSource | null;
           quota_observed_at?: string | Date | null;
           quota_payload?: AccountQuotaPayload | null;
         }>(
           `select c.version,c.kind::text as kind,case when c.kind='zai' then c.value_enc else null end as value_enc,
-           visible.id as sandbox_id,q.observed_at as quota_observed_at,q.payload as quota_payload
+           visible.id as sandbox_id,q.source as quota_source,q.observed_at as quota_observed_at,q.payload as quota_payload
            from public.credentials c
            left join public.account_quota q on ($2::uuid is null or c.kind='zai') and q.account_id=c.id and q.account_version=c.version
            left join lateral (
@@ -293,7 +278,15 @@ export function createModelUsageApi(
         row.quota_payload &&
         typeof row.quota_payload === "object" &&
         !Array.isArray(row.quota_payload)
-          ? fresh(modelUsageFromPayload(id, version, new Date(row.quota_observed_at).toISOString(), row.quota_payload))
+          ? fresh(
+              modelUsageFromPayload(
+                id,
+                version,
+                new Date(row.quota_observed_at).toISOString(),
+                row.quota_payload,
+                row.quota_source,
+              ),
+            )
           : null;
       if (row.kind === "zai") {
         if (sandboxId && !row.sandbox_id) throw new VaultError("not_found", "No authorized pinned sandbox.");

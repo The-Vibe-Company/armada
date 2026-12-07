@@ -7,6 +7,7 @@ import {
   mergeClaudeRateLimitEvent,
   parseAntigravityQuotaEvent,
   type QuotaWindow,
+  sanitizeAccountQuotaPayload,
   selectPrimaryQuotaWindows,
 } from "@armada/core/model-quota";
 
@@ -53,39 +54,53 @@ describe("mergeClaudeRateLimitEvent", () => {
     const events = [
       { status: "allowed", rateLimitType: "seven_day_sonnet", utilization: 0.4, resetsAt: "2026-12-10T00:00:00Z" },
       { status: "allowed", rateLimitType: "seven_day", utilization: 0.25, resetsAt: 1796860800000 },
-      { status: "allowed", rateLimitType: "overage", utilization: 0.1 },
+      { status: "rejected", rateLimitType: "overage" },
+      { status: "allowed", rateLimitType: "seven_day_overage_included", utilization: 0.125 },
       { status: "allowed", rateLimitType: "seven_day_opus", utilization: 0.6 },
     ];
-    const merged = events.reduce<AccountQuotaPayload | null>((acc, ev) => merge(ev, acc), first);
+    const merged = events.reduce<AccountQuotaPayload | null>((acc, ev) => merge(ev, acc) ?? acc, first);
 
     expect(first?.windows).toHaveLength(1);
     const ids = merged?.windows.map((w) => w.id);
-    expect(ids).toEqual(["five_hour", "seven_day", "seven_day_opus", "seven_day_sonnet", "overage"]);
+    expect(ids).toEqual(["five_hour", "seven_day"]);
     expect(merged?.windows[1]?.resetsAt).toBe("2026-12-10T00:00:00.000Z");
-    expect(merged?.windows[2]).toMatchObject({ label: "7d · Opus", model: "Opus", windowDurationMins: 10080 });
-    expect(merged?.windows[3]).toMatchObject({ label: "7d · Sonnet", model: "Sonnet", windowDurationMins: 10080 });
-    expect(merged?.windows[4]).toMatchObject({ label: "Extra usage", kind: "overage", usedPercent: 10 });
+    expect(merged?.extraUsage).toBeUndefined();
   });
 
-  test("maps seven_day_overage_included, custom/prototype types, and absent rateLimitType", () => {
-    const extra = merge({ status: "allowed", rateLimitType: "seven_day_overage_included", utilization: 0.125 });
-    const w0 = extra?.windows[0];
-    expect(w0).toMatchObject({ id: "seven_day_overage_included", label: "7d · Extra", windowDurationMins: 10080 });
-    expect(w0?.usedPercent).toBe(12.5);
+  test("ignores overage, model-scoped, custom/prototype, and absent rateLimitType and strips legacy extraUsage", () => {
+    for (const ignored of [
+      { status: "allowed", rateLimitType: "seven_day_overage_included", utilization: 0.125 },
+      { status: "rejected", rateLimitType: "overage" },
+      { status: "allowed", rateLimitType: "seven_day_sonnet", utilization: 0.4 },
+      { status: "allowed", rateLimitType: "seven_day_opus", utilization: 0.6 },
+      { status: "allowed", rateLimitType: `custom_limit_${"x".repeat(80)}`, utilization: 42 },
+      { status: "allowed", rateLimitType: "constructor", utilization: 0.5 },
+      { status: "allowed_warning", utilization: 0.9 },
+    ]) {
+      expect(merge(ignored)).toBeNull();
+    }
 
-    const longCustom = "custom_limit_" + "x".repeat(80);
-    const custom = merge({ status: "allowed", rateLimitType: longCustom, utilization: 42 })?.windows[0];
-    expect(custom).toMatchObject({ id: longCustom.slice(0, 60), label: longCustom.slice(0, 60), usedPercent: 42 });
-    expect(custom?.kind).toBe(longCustom.slice(0, 80));
+    const legacy: AccountQuotaPayload = {
+      windows: [
+        win("seven_day", "seven_day", 2, FUTURE),
+        win("overage", "overage", 100, null),
+        win("seven_day_opus", "seven_day_opus", 55, FUTURE),
+      ],
+      extraUsage: { enabled: true, currency: "USD", usedMinor: 1250, limitMinor: 5000, used: 12.5, limit: 50 },
+    };
+    const merged = merge(
+      { status: "allowed", rateLimitType: "five_hour", utilization: 0.3, overageEnabled: true },
+      legacy,
+    );
+    expect(merged?.windows.map((w) => w.id)).toEqual(["five_hour", "seven_day"]);
+    expect(merged?.extraUsage).toBeUndefined();
 
-    const proto = merge({ status: "allowed", rateLimitType: "constructor", utilization: 0.5 });
-    expect(proto?.windows[0]).toMatchObject({ id: "constructor", label: "constructor", usedPercent: 50 });
-
-    const plan = merge({ status: "allowed_warning", utilization: 0.9 });
-    expect(plan?.windows[0]).toMatchObject({ id: "plan", label: "Plan limit", kind: "plan", usedPercent: 90 });
+    const sanitized = sanitizeAccountQuotaPayload("claude_rate_limit", legacy);
+    expect(sanitized.windows.map((w) => w.id)).toEqual(["seven_day"]);
+    expect(sanitized.extraUsage).toBeUndefined();
   });
 
-  test("handles rejected default 100%, invalid utilization, extraUsage, and invalid inputs", () => {
+  test("handles rejected default 100%, invalid utilization, ignores overage flags, and rejects invalid inputs", () => {
     const rejected = merge({ rate_limit_info: { status: "rejected", rateLimitType: "five_hour" } });
     expect(rejected?.windows[0]).toMatchObject({ id: "five_hour", usedPercent: 100, severity: "rejected" });
 
@@ -94,17 +109,8 @@ describe("mergeClaudeRateLimitEvent", () => {
       expect(res?.windows[0]?.usedPercent).toBeNull();
     }
 
-    const rich: AccountQuotaPayload = {
-      windows: [],
-      extraUsage: { enabled: true, currency: "USD", usedMinor: 1250, limitMinor: 5000, used: 12.5, limit: 50 },
-    };
-    const ev = { status: "allowed", rateLimitType: "five_hour", utilization: 0.3, overageEnabled: false };
-    expect(merge(ev, rich)?.extraUsage).toEqual(rich.extraUsage);
-
     const flagged = merge({ status: "allowed", rateLimitType: "five_hour", utilization: 0.5, isUsingOverage: true });
-    const emptyExtra = { enabled: true, currency: null, usedMinor: null, limitMinor: null, used: null, limit: null };
-    expect(flagged?.extraUsage).toEqual(emptyExtra);
-    expect(merge(ev, flagged)?.extraUsage?.enabled).toBe(false);
+    expect(flagged?.extraUsage).toBeUndefined();
 
     const bads = [null, "bad", {}, { status: "unknown" }, { rate_limit_info: { status: 123 } }, { status: "allowed" }];
     for (const bad of bads) expect(merge(bad)).toBeNull();
@@ -323,6 +329,23 @@ describe("findLowQuotaBlockingWindow", () => {
     expect(block([win("seven_day", "seven_day", 97, FUTURE)])?.id).toBe("seven_day");
     expect(block([win("five_hour", "five_hour", 98, PAST)])).toBeNull();
     expect(block([win("five_hour", "five_hour", 98, PAST), win("seven_day", "seven_day", 40, FUTURE)])).toBeNull();
+    expect(
+      block([
+        win("five_hour", "five_hour", 10, PAST),
+        win("seven_day", "seven_day", 2, FUTURE),
+        win("overage", "overage", 100, null),
+      ]),
+    ).toBeNull();
+    expect(
+      selectPrimaryQuotaWindows(
+        [
+          win("five_hour", "five_hour", 10, PAST),
+          win("seven_day", "seven_day", 2, FUTURE),
+          win("overage", "overage", 100, null),
+        ],
+        NOW,
+      ).map((w) => w.id),
+    ).toEqual(["seven_day"]);
     expect(block([win("five_hour", "five_hour", 92, FUTURE), win("seven_day", "seven_day", 97, later)])?.id).toBe(
       "seven_day",
     );

@@ -67,14 +67,39 @@ const MAX_ANTIGRAVITY_BUCKETS = 64;
 const MAX_DATE_MS = 8.64e15;
 const EPOCH_MS_THRESHOLD = 1e12;
 
-const CLAUDE_RATE_LIMIT_META = new Map<string, readonly [label: string, windowDurationMins?: number, model?: string]>([
+const CLAUDE_RATE_LIMIT_META = new Map<string, readonly [label: string, windowDurationMins: number]>([
   ["five_hour", ["5h limit", 300]],
   ["seven_day", ["7d limit", 10080]],
-  ["seven_day_sonnet", ["7d · Sonnet", 10080, "Sonnet"]],
-  ["seven_day_opus", ["7d · Opus", 10080, "Opus"]],
-  ["seven_day_overage_included", ["7d · Extra", 10080]],
-  ["overage", ["Extra usage"]],
 ]);
+
+function isOverageQuotaWindow(window: QuotaWindow) {
+  return (
+    window.id === "overage" ||
+    window.kind === "overage" ||
+    window.id === "seven_day_overage_included" ||
+    window.kind === "seven_day_overage_included"
+  );
+}
+
+function isClaudePrimaryWindow(window: QuotaWindow) {
+  return CLAUDE_RATE_LIMIT_META.has(window.id) || CLAUDE_RATE_LIMIT_META.has(window.kind);
+}
+
+export function sanitizeAccountQuotaPayload(
+  source: AccountQuotaSource | null | undefined,
+  payload: AccountQuotaPayload,
+) {
+  const windows = Array.isArray(payload.windows) ? payload.windows : [];
+  if (source !== "claude_rate_limit" && source !== "claude_usage_report") {
+    return { ...payload, windows } satisfies AccountQuotaPayload;
+  }
+  const { extraUsage: _dropped, ...rest } = payload;
+  const filtered =
+    source === "claude_rate_limit"
+      ? windows.filter((window) => isClaudePrimaryWindow(window))
+      : windows.filter((window) => !isOverageQuotaWindow(window));
+  return { ...rest, windows: filtered } satisfies AccountQuotaPayload;
+}
 
 function parseTimestamp(value: unknown) {
   if (typeof value === "number") {
@@ -102,27 +127,24 @@ function parseClaudeUtilization(value: unknown, rejected: boolean) {
   return value <= 1 ? Math.round(value * 1000) / 10 : Math.round(value * 10) / 10;
 }
 
-function claudeWindowMeta(rateLimitType: unknown, hasMetric: boolean) {
+function claudeWindowMeta(rateLimitType: unknown) {
   const raw = typeof rateLimitType === "string" ? rateLimitType.trim() : "";
-  if (raw) {
-    const known = CLAUDE_RATE_LIMIT_META.get(raw);
-    if (!known) return { id: raw.slice(0, 60), label: raw.slice(0, 60), kind: raw.slice(0, 80) };
-    const [label, windowDurationMins, model] = known;
-    return {
-      id: raw,
-      label,
-      kind: raw,
-      ...(windowDurationMins !== undefined ? { windowDurationMins } : {}),
-      ...(model !== undefined ? { model } : {}),
-    };
-  }
-  return hasMetric ? { id: "plan", label: "Plan limit", kind: "plan" } : null;
+  if (!raw) return null;
+  const known = CLAUDE_RATE_LIMIT_META.get(raw);
+  if (!known) return null;
+  const [label, windowDurationMins] = known;
+  return {
+    id: raw,
+    label,
+    kind: raw,
+    windowDurationMins,
+  };
 }
 
 function claudeWindowRank(id: string) {
   if (id === "five_hour") return 0;
   if (id === "seven_day") return 1;
-  return id.startsWith("seven_day_") ? 2 : 3;
+  return 2;
 }
 
 function compareClaudeWindows(left: QuotaWindow, right: QuotaWindow) {
@@ -130,20 +152,6 @@ function compareClaudeWindows(left: QuotaWindow, right: QuotaWindow) {
   if (diff !== 0) return diff;
   if (left.id < right.id) return -1;
   return left.id > right.id ? 1 : 0;
-}
-
-function mergeExtraUsage(previous: ExtraUsage | undefined, info: Record<string, unknown>) {
-  if (
-    previous &&
-    [previous.currency, previous.usedMinor, previous.limitMinor, previous.used, previous.limit].some((v) => v !== null)
-  ) {
-    return previous;
-  }
-  let enabled: boolean | undefined;
-  if (typeof info.overageEnabled === "boolean") enabled = info.overageEnabled;
-  else if (typeof info.isUsingOverage === "boolean") enabled = info.isUsingOverage;
-  if (enabled === undefined) return previous;
-  return { enabled, currency: null, usedMinor: null, limitMinor: null, used: null, limit: null } satisfies ExtraUsage;
 }
 
 export function mergeClaudeRateLimitEvent(
@@ -156,36 +164,34 @@ export function mergeClaudeRateLimitEvent(
   const severity = CLAUDE_SEVERITY.get(info.status);
   if (severity === undefined) return null;
 
+  const meta = claudeWindowMeta(info.rateLimitType);
+  if (meta === null) return null;
+
   const usedPercent = parseClaudeUtilization(info.utilization, severity === "rejected");
   const resetsAt = parseTimestamp(info.resetsAt);
-  const meta = claudeWindowMeta(info.rateLimitType, usedPercent !== null || resetsAt !== null);
-  const hasOverageFlag = typeof info.overageEnabled === "boolean" || typeof info.isUsingOverage === "boolean";
-  if (meta === null && !hasOverageFlag) return null;
 
-  const merged = new Map<string, QuotaWindow>((previous?.windows ?? []).map((w) => [w.id, w]));
-  if (meta !== null) {
-    const prev = merged.get(meta.id);
-    const observedMs = Date.parse(observedAt);
-    const preservePreviousUsed =
-      usedPercent === null &&
-      prev !== undefined &&
-      prev.usedPercent !== null &&
-      Number.isFinite(prev.usedPercent) &&
-      (resetsAt !== null
-        ? prev.resetsAt === resetsAt
-        : prev.resetsAt === null || !Number.isFinite(observedMs) || !isExpiredWindow(prev, observedMs));
-    merged.set(meta.id, {
-      ...meta,
-      usedPercent: preservePreviousUsed ? prev.usedPercent : usedPercent,
-      resetsAt: resetsAt ?? (preservePreviousUsed ? prev.resetsAt : null),
-      observedAt,
-      severity,
-    });
-  }
-  const extraUsage = mergeExtraUsage(previous?.extraUsage, info);
+  const merged = new Map<string, QuotaWindow>(
+    (previous?.windows ?? []).filter((w) => CLAUDE_RATE_LIMIT_META.has(w.id)).map((w) => [w.id, w]),
+  );
+  const prev = merged.get(meta.id);
+  const observedMs = Date.parse(observedAt);
+  const preservePreviousUsed =
+    usedPercent === null &&
+    prev !== undefined &&
+    prev.usedPercent !== null &&
+    Number.isFinite(prev.usedPercent) &&
+    (resetsAt !== null
+      ? prev.resetsAt === resetsAt
+      : prev.resetsAt === null || !Number.isFinite(observedMs) || !isExpiredWindow(prev, observedMs));
+  merged.set(meta.id, {
+    ...meta,
+    usedPercent: preservePreviousUsed ? prev.usedPercent : usedPercent,
+    resetsAt: resetsAt ?? (preservePreviousUsed ? prev.resetsAt : null),
+    observedAt,
+    severity,
+  });
   const payload: AccountQuotaPayload = {
     windows: [...merged.values()].sort(compareClaudeWindows),
-    ...(extraUsage ? { extraUsage } : {}),
   };
   return payload;
 }
@@ -344,12 +350,13 @@ function preferNonExpired(windows: QuotaWindow[], nowMs: number) {
 }
 
 function selectCandidatePool(windows: readonly QuotaWindow[], nowMs: number) {
-  const activeFinite = windows.filter((window) => window.active !== false && isFinitePercent(window.usedPercent));
+  const nonOverage = windows.filter((window) => !isOverageQuotaWindow(window));
+  const activeFinite = nonOverage.filter((window) => window.active !== false && isFinitePercent(window.usedPercent));
   if (activeFinite.length > 0) return preferNonExpired(activeFinite, nowMs);
-  const active = windows.filter((window) => window.active !== false);
+  const active = nonOverage.filter((window) => window.active !== false);
   if (active.length > 0) return preferNonExpired(active, nowMs);
-  const finite = windows.filter((window) => isFinitePercent(window.usedPercent));
-  return preferNonExpired(finite.length > 0 ? finite : [...windows], nowMs);
+  const finite = nonOverage.filter((window) => isFinitePercent(window.usedPercent));
+  return preferNonExpired(finite.length > 0 ? finite : nonOverage, nowMs);
 }
 
 export const LOW_QUOTA_USED_PERCENT_THRESHOLD = 90;
@@ -387,6 +394,7 @@ export function findLowQuotaBlockingWindow(
   const fresh = windows.filter(
     (window) =>
       isRecord(window) &&
+      !isOverageQuotaWindow(window) &&
       window.active !== false &&
       isFinitePercent(window.usedPercent) &&
       !isExpiredWindow(window, nowMs),

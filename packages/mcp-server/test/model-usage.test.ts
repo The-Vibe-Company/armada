@@ -44,7 +44,6 @@ test("passive native account usage preserves currency, unknown allowance and fre
     status: "fresh",
     observedAt: new Date(time).toISOString(),
     windows: [{ id: "session-0", label: "session", kind: "session", usedPercent: 25, resetsAt: null }],
-    extraUsage: { enabled: true, currency: "EUR", usedMinor: 125, limitMinor: 2000, used: 1.25, limit: 20 },
   });
   expect(await read()).toHaveProperty("status", "fresh");
   expect(calls).toBe(1);
@@ -69,10 +68,12 @@ test("passive native account usage preserves currency, unknown allowance and fre
       },
     },
   ];
-  expect(await read()).toMatchObject({
+  expect(await read()).toEqual({
+    accountId: "account",
+    version: 3,
     status: "unavailable",
+    observedAt: new Date(time).toISOString(),
     windows: [],
-    extraUsage: { currency: "JPY", usedMinor: 125, limitMinor: null },
   });
   time += 16_000;
   provider.events = async () => {
