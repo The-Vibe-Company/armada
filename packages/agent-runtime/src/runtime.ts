@@ -4,6 +4,7 @@ import { HARNESSES, validOutputChunk } from "@armada/core";
 import { ChildOwner } from "./children.ts";
 import { captureCommandOutput, commandOutputLimit } from "./command-output.ts";
 import { validateHarnessCwd } from "./cwd.ts";
+import { validateDurableActorEvent } from "./durable-actor-driver.ts";
 import { HarnessError, RequestRefused } from "./errors.ts";
 import { execCredentialValues, validateExecEnvironment, validateExecReadables } from "./exec-env.ts";
 import { githubRuntimeEnvironment } from "./github-tools.ts";
@@ -189,6 +190,7 @@ export class Runner {
       ...cancellations,
       this.execChildren.close(),
       ...Object.values(this.drivers).map((driver) => driver.close()),
+      ...(this.execution.durableActor ? [this.execution.durableActor.close()] : []),
     ]);
     // Spawn and prompt completion can register more work while shutdown is awaiting
     // owners. Drain to quiescence, including RPC receipts, before releasing the journal.
@@ -492,18 +494,23 @@ export class Runner {
         this.resumingNative = false;
       }
     }
-    if (r.op === "health")
+    if (r.op === "health") {
+      const actor = this.execution.durableActor;
       return {
         ...(this.execution.restoredFrom ? { restoredFrom: this.execution.restoredFrom } : {}),
+        ...(actor
+          ? { durableActor: { protocol: actor.protocol, actorId: actor.actorId, ready: actor.isReady() } }
+          : {}),
         generation: this.grant.generation,
         mcpVersion: 1,
         stdioMcpEnv: true,
         skillsVersion: 1,
         workspaceVersion: 1,
         ...(this.execution.enrolled && !this.credentialFreeBuilder ? { commandAuthorityExtension: 1 as const } : {}),
-        ready: !this.barrier,
+        ready: !this.barrier && (!actor || actor.isReady()),
         pid: process.pid,
       };
+    }
     if (r.op === "getPrompt") {
       const p = this.journal.get(r.promptId);
       if (!p) throw Error("not_found");
@@ -557,7 +564,10 @@ export class Runner {
         }),
       );
       await Promise.all(this.commands);
-      await Promise.all(Object.values(this.drivers).map((d) => d.close()));
+      await Promise.all([
+        ...Object.values(this.drivers).map((d) => d.close()),
+        ...(this.execution.durableActor ? [this.execution.durableActor.close()] : []),
+      ]);
       await this.flushOutbox();
       const watermark = this.journal.highWatermark();
       if (this.journal.ack < watermark) throw Error("checkpoint_upstream_unacknowledged");
@@ -567,7 +577,19 @@ export class Runner {
       this.journal.flush();
       return { watermark, acknowledgedSequence: this.journal.ack, generation: this.grant.generation };
     }
+    if (r.op === "drainDurableActor") {
+      if (!this.execution.durableActor) throw new RequestRefused("durable_actor_not_configured");
+      if (Object.keys(r).some((k) => !["version", "requestId", "sandboxId", "op"].includes(k)))
+        throw new RequestRefused("invalid_request");
+      return this.trackCommand(this.execution.durableActor.drain(signal));
+    }
     if (this.barrier) throw new RequestRefused("checkpoint_in_progress");
+    if (r.op === "deliverDurableEvent") {
+      if (!this.execution.durableActor) throw new RequestRefused("durable_actor_not_configured");
+      if (Object.keys(r).some((k) => !["version", "requestId", "sandboxId", "op", "event"].includes(k)))
+        throw new RequestRefused("invalid_request");
+      return this.trackCommand(this.execution.durableActor.deliverEvent(validateDurableActorEvent(r.event), signal));
+    }
     if (this.preparingWorkspace && !["getPrompt", "events", "getExec"].includes(r.op))
       throw new RequestRefused("workspace_setup_in_progress");
     if (this.installingSkills && !["getPrompt", "events", "getExec"].includes(r.op))
@@ -707,6 +729,14 @@ export class Runner {
       return { conversationId: a.prompt.conversationId, promptId: a.prompt.promptId };
     }
     throw new RequestRefused("invalid_operation");
+  }
+  private async trackCommand<T>(work: Promise<T>) {
+    this.commands.add(work);
+    try {
+      return await work;
+    } finally {
+      this.commands.delete(work);
+    }
   }
   private start(p: StoredPrompt, requestId: string) {
     const controller = new AbortController();

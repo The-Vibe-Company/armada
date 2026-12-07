@@ -8,6 +8,7 @@
 export const PROTOCOL_VERSION = 1;
 
 import type { AgentEvent, ExecRequest, Harness, OutputChunkRequest, PromptRequest, PromptStatus } from "@armada/core";
+import type { DURABLE_ACTOR_PROTOCOL, DurableActorEvent } from "@armada/core/durable-agents";
 import type { GitHubBrokerConfiguration } from "./github-broker.ts";
 import type { ModelConnectionTestResult } from "./model-connection-test.ts";
 export const MAX_COMMAND_RESPONSE_BYTES = 1_048_576;
@@ -69,7 +70,27 @@ export interface ExecEnvironment {
   GIT_CONFIG_GLOBAL?: string;
   GIT_TERMINAL_PROMPT?: "0";
 }
+export interface DurableActorEventDeliveryResult {
+  id: string;
+  status: "acked" | "failed";
+  httpStatus?: number;
+  error?: string;
+}
+export interface DurableActorDrainResult {
+  drained: boolean;
+  httpStatus?: number;
+  error?: string;
+}
+export interface DurableActorHandler {
+  readonly protocol: typeof DURABLE_ACTOR_PROTOCOL;
+  readonly actorId: string;
+  isReady(): boolean;
+  deliverEvent(event: DurableActorEvent, signal?: AbortSignal): Promise<DurableActorEventDeliveryResult>;
+  drain(signal?: AbortSignal): Promise<DurableActorDrainResult>;
+  close(): Promise<void>;
+}
 export interface RunnerExecutionOptions {
+  durableActor?: DurableActorHandler;
   enrolled?: boolean;
   workspaceHost?: import("./workspace-exec.ts").WorkspaceExecutionHost;
   prepareWorkspace?: () => Promise<void>;
@@ -161,6 +182,8 @@ export type RunnerRequest = { version: 1; requestId: string; sandboxId: string }
   | { op: "exec"; input: ExecRequest }
   | { op: "getExec"; processId: number }
   | { op: "checkpoint" }
+  | { op: "deliverDurableEvent"; event: DurableActorEvent }
+  | { op: "drainDurableActor" }
 );
 export interface StoredPrompt {
   promptId: string;
