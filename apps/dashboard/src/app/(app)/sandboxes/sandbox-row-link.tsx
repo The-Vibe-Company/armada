@@ -16,11 +16,11 @@ export function SandboxRowLink({
   const timer = useRef<number | undefined>(undefined);
   function cancel() {
     window.clearTimeout(timer.current);
+    timer.current = undefined;
     setPrefetchEnabled(false);
   }
   function prefetch() {
-    window.clearTimeout(timer.current);
-    timer.current = window.setTimeout(() => setPrefetchEnabled(true), 60);
+    if (timer.current === undefined) timer.current = window.setTimeout(() => setPrefetchEnabled(true), 60);
   }
   useEffect(() => () => window.clearTimeout(timer.current), []);
 
@@ -29,8 +29,10 @@ export function SandboxRowLink({
       href={href}
       className={className}
       prefetch={prefetchEnabled}
-      onMouseEnter={prefetch}
-      onMouseLeave={(event) => {
+      onPointerMove={(event) => {
+        if (event.pointerType !== "touch" && (event.movementX !== 0 || event.movementY !== 0)) prefetch();
+      }}
+      onPointerLeave={(event) => {
         if (document.activeElement !== event.currentTarget) cancel();
       }}
       onFocus={prefetch}
