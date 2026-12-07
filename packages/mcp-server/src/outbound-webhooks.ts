@@ -98,6 +98,17 @@ async function deliver(url: URL, body: string, headers: Record<string, string>, 
   return postPinned(url, address, body, headers, signal);
 }
 
+export async function enqueueDurableActorWebhook(sql: Sql, orgId: string, actorId: string, event: unknown) {
+  await sql.query(
+    `insert into public.outbound_webhook_deliveries (id,endpoint_id,payload)
+     select delivery.id,e.id,jsonb_build_object('id',delivery.id,'type','durable.actor.event',
+       'orgId',e.org_id,'actorId',$2::uuid,'occurredAt',clock_timestamp(),'event',$3::jsonb)
+     from public.outbound_webhook_endpoints e cross join lateral
+       (select gen_random_uuid() as id where e.id is not null) delivery where e.org_id=$1 and e.enabled`,
+    [orgId, actorId, JSON.stringify(event)],
+  );
+}
+
 export function createOutboundWebhooks(
   sql: Sql,
   key: string | undefined,
@@ -290,7 +301,9 @@ export function createOutboundWebhooks(
         const payload = await publicPayload(row.payload);
         const body = JSON.stringify({
           ...payload,
-          links: { sandbox: `${dashboardUrl.replace(/\/$/, "")}/sandboxes/${row.payload.sandboxId}` },
+          ...(typeof row.payload.sandboxId === "string" && {
+            links: { sandbox: `${dashboardUrl.replace(/\/$/, "")}/sandboxes/${row.payload.sandboxId}` },
+          }),
         });
         signal.throwIfAborted();
         status = await send(
