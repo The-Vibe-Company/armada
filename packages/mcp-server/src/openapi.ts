@@ -7,6 +7,7 @@ import {
 } from "@armada/core";
 import {
   controlRouteKey,
+  durableAgentOperations,
   launch,
   modalLaunchReceipt,
   type Operation,
@@ -19,6 +20,9 @@ import { requestJsonSchema, responseJsonSchema } from "./launch-response-schemas
 import { DRAIN_REFUSAL } from "./server-request-drain.ts";
 
 type OpenApiOperation = Operation<z.ZodType, z.ZodType | undefined>;
+
+const durableOperations = Object.values(durableAgentOperations);
+const actorSelfOperations = new Set<OpenApiOperation>(durableOperations.filter(({ audience }) => audience === "agent"));
 
 /**
  * Bound a top-level string field by the route's serialized-body limit: no longer string
@@ -158,14 +162,17 @@ const OUTPUT_OPERATIONS = {
 /** Project a REST document from the browser-safe operation table. */
 export function generateOpenApi({
   projection = "integration",
-  table = Object.values(operations),
+  includeDurableAgents = false,
+  table = includeDurableAgents ? [...Object.values(operations), ...durableOperations] : Object.values(operations),
 }: {
   projection?: "integration" | "admin";
+  includeDurableAgents?: boolean;
   table?: readonly OpenApiOperation[];
 } = {}) {
   const admin = projection === "admin";
   const paths: Record<string, Record<string, unknown>> = {};
   const ids = new Set<string>();
+  let actorToken = false;
   for (const operation of table) {
     if ((operation.audience === "admin") !== admin) continue;
     const method = operation.route.method.toLowerCase();
@@ -184,6 +191,8 @@ export function generateOpenApi({
     let description = operation.description;
     let request = input;
     const viewer = route.startsWith("viewer/");
+    const actorSelf = actorSelfOperations.has(operation);
+    actorToken ||= actorSelf;
     const viewerControl = viewer || route === "sandbox/viewer-token";
     const maxBodyBytes = operation.input.maxBodyBytes ?? controlBodyMaxBytes(route);
     const oversizedStatus =
@@ -257,7 +266,11 @@ export function generateOpenApi({
       ...(operation.directServer && { "x-armada-direct-server": true }),
       security: operation.anonymous
         ? []
-        : (operation.scopedAuth ?? [viewer ? "viewerGrant" : "serviceToken"]).map((scheme) => ({ [scheme]: [] })),
+        : (operation.scopedAuth ?? [actorSelf ? "actorToken" : viewer ? "viewerGrant" : "serviceToken"]).map(
+            (scheme) => ({
+              [scheme]: [],
+            }),
+          ),
       ...(parameters.length ? { parameters } : {}),
       ...(request && {
         requestBody: {
@@ -379,6 +392,13 @@ export function generateOpenApi({
     components: {
       securitySchemes: {
         serviceToken: { type: "http", scheme: "bearer" },
+        ...(actorToken && {
+          actorToken: {
+            type: "http",
+            scheme: "bearer",
+            description: "Bearer scoped to the authenticated durable actor.",
+          },
+        }),
         personalSession: {
           type: "http",
           scheme: "bearer",

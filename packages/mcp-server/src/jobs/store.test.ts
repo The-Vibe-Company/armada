@@ -1,7 +1,8 @@
 import { expect, spyOn, test } from "bun:test";
+import { buildDurableActorEnv, parseDurableActorConfiguration } from "@armada/agent-runtime";
 import { createMemoryAuthStore, sha256Hex } from "@armada/auth";
 import { HARNESSES } from "@armada/core";
-import { modalLaunchReceipt } from "@armada/core/contract";
+import { DEFAULT_DURABLE_STATE_DIR, modalLaunchReceipt } from "@armada/core/contract";
 import {
   createSqlVaultStore,
   decryptSecret,
@@ -69,7 +70,7 @@ import {
   runFailedModalLaunchDelete,
   runModalLaunch,
 } from "./modal-launch.ts";
-import { createJobsRunner, type Job, type JobContext } from "./runner.ts";
+import { createJobsRunner, DURABLE_ALARM, DURABLE_WAKE, type Job, type JobContext } from "./runner.ts";
 import { createStopJob } from "./stop.ts";
 import { createJobsStore, JOBS_WAKE, withJobLease } from "./store.ts";
 
@@ -394,6 +395,52 @@ test("a replacement launch claimant reads Modal create intent and fences the pre
   await f.db.query("update sandboxes set lifecycle_generation=3 where id=$1", [id]);
   await expect(retried.read("machine-key")).rejects.toThrow("claim is no longer current");
   expect(await retried.compareAndSet("machine-key", 2, { ...receipt, revision: 3 })).toBe(false);
+});
+
+test("durable jobs respect run_after and a current Modal stop claim can update the wake journal", async () => {
+  const f = await fixture();
+  const id = await unboundModalSandbox(f);
+  const options = { orgId: f.people.org, maxAttempts: 3 };
+  const alarm = await f.store.enqueue(DURABLE_ALARM, null, null, "alarm", null, {
+    ...options,
+    runAfter: new Date("2100-01-01"),
+  });
+  const wake = await f.store.enqueue(DURABLE_WAKE, id, 2, "wake", null, options);
+  const kinds = [DURABLE_ALARM, DURABLE_WAKE];
+  const owner = crypto.randomUUID();
+  const claim = (await f.store.claimNext(kinds, [1, 1], owner, 30))!;
+  expect(claim.id).toBe(wake);
+  const journal = f.store.modalDurableVolumeJournal(claim);
+  const intent = { operation: "create", phase: "creating", revision: 1, intent: "fixture" } as const;
+  const allocated = {
+    ...intent,
+    phase: "allocated",
+    revision: 2,
+    machineId: "machine",
+    durableVolume: "ready",
+  } as const;
+  expect(await journal.compareAndSet("machine-key", undefined, intent)).toBe(true);
+  expect(await journal.compareAndSet("machine-key", 1, allocated)).toBe(true);
+  expect(await f.store.complete(claim, owner, { status: "done", outcome: "awake" })).toBe(true);
+  await expect(journal.read("machine-key")).rejects.toThrow("claim is no longer current");
+
+  const stop = await f.store.enqueue("stop", id, 2, "stop", null, { ...options, deadline: new Date("2100-01-01") });
+  const stopClaim = (await f.store.claim("stop", owner, 30, 1))!;
+  expect(stopClaim.id).toBe(stop);
+  const drainJournal = f.store.modalDurableVolumeJournal(stopClaim, wake);
+  expect(await drainJournal.read("machine-key")).toEqual(allocated);
+  const stopping = { ...allocated, phase: "stopping", revision: 3, retain: false } as const;
+  expect(await drainJournal.compareAndSet("machine-key", 2, stopping)).toBe(true);
+  await f.db.query("update sandboxes set lifecycle_generation=3 where id=$1", [id]);
+  expect(await drainJournal.compareAndSet("machine-key", 3, { ...stopping, phase: "stopped", revision: 4 })).toBe(
+    false,
+  );
+
+  expect(await f.store.claimNext(kinds, [1, 1], owner, 30)).toBeUndefined();
+  await f.db.query("update jobs set run_after='-infinity' where id=$1", [alarm]);
+  const due = (await f.store.claimNext(kinds, [1, 1], owner, 30))!;
+  expect(due.id).toBe(alarm);
+  expect(() => f.store.modalDurableVolumeJournal(due)).toThrow("requires a wake or stop claim");
 });
 
 async function unboundModalSandbox(f: Awaited<ReturnType<typeof fixture>>, providerSandboxId: string | null = null) {
@@ -1414,7 +1461,11 @@ function modalTestArtifactManifest(digit: string) {
   };
 }
 
-async function modalLaunchFixture(initial?: Awaited<ReturnType<typeof modalAdmissionFixture>>, account?: string) {
+async function modalLaunchFixture(
+  initial?: Awaited<ReturnType<typeof modalAdmissionFixture>>,
+  account?: string,
+  durable?: Pick<ModalLaunchAdmission, "allocation" | "durableActor" | "durableActorSecretBindings">,
+) {
   const f = initial ?? (await fixture());
   const vault = createSqlVaultStore(f.sql);
   const credentials = launchCredentials(vault, launchEncryptionKey);
@@ -1459,7 +1510,9 @@ async function modalLaunchFixture(initial?: Awaited<ReturnType<typeof modalAdmis
       ? (
           await admitModalLaunch(f.sql, launchEncryptionKey, {
             ...initial.input,
-            sandbox: { ...initial.input.sandbox, credentialId: f.openaiCredentialId, credentialVersion: 1 },
+            ...(durable
+              ? { ...durable, initialPrompt: "" }
+              : { sandbox: { ...initial.input.sandbox, credentialId: f.openaiCredentialId, credentialVersion: 1 } }),
           })
         ).sandbox.id
       : await unboundModalSandbox(f);
@@ -1476,6 +1529,7 @@ async function modalLaunchFixture(initial?: Awaited<ReturnType<typeof modalAdmis
         deadline: new Date("2100-01-01T00:00:00Z"),
         request: { ownerId: f.people.owner, digest: "fixture" },
       });
+  const volumeMounts: unknown[] = [];
   let allocations = 0;
   let observed = 0;
   let exited = false;
@@ -1598,6 +1652,13 @@ async function modalLaunchFixture(initial?: Awaited<ReturnType<typeof modalAdmis
       },
     };
     const client = {
+      ...(durable?.allocation.durableVolume && {
+        volumes: {
+          async fromName(name: string) {
+            return { withMountOptions: (options: unknown) => ({ name, options }) };
+          },
+        },
+      }),
       apps: { fromName: async () => ({ appId: "ap-test" }) },
       images: {
         async fromId(ref: string) {
@@ -1607,7 +1668,12 @@ async function modalLaunchFixture(initial?: Awaited<ReturnType<typeof modalAdmis
         },
       },
       sandboxes: {
-        async experimentalCreate(_app: unknown, _image: unknown, options: { tags: Record<string, string> }) {
+        async experimentalCreate(
+          _app: unknown,
+          _image: unknown,
+          options: { tags: Record<string, string>; volumes?: unknown },
+        ) {
+          if (durable) volumeMounts.push(options.volumes);
           allocations++;
           tags = options.tags;
           await atStep?.("create response");
@@ -1694,6 +1760,7 @@ async function modalLaunchFixture(initial?: Awaited<ReturnType<typeof modalAdmis
               : {}),
             ...modalLaunchTicketGuard(target),
           }),
+          { manifest: artifactManifest, serverUrl: "https://armada.invalid" },
         )
       : {
           concurrency: 1,
@@ -1765,6 +1832,7 @@ async function modalLaunchFixture(initial?: Awaited<ReturnType<typeof modalAdmis
       exited = true;
     },
     effects: () => ({ allocations, observed, bootstrapped }),
+    volumeMounts,
     cleanupEffects: () => ({ terminations, cleanupPreparations }),
     retentionEffects: () => ({ checkpoints, baselineCaptures }),
     retentionHost() {
@@ -1796,6 +1864,62 @@ async function modalLaunchFixture(initial?: Awaited<ReturnType<typeof modalAdmis
     enrolPending: (authority = enrolments) => authority.enrol(enrolmentToken),
   };
 }
+
+test("managed Modal launch mounts a durable volume and enrols its actor without a model account", async () => {
+  const initial = await modalAdmissionFixture();
+  const actor = {
+    actorId: crypto.randomUUID(),
+    entrypoint: ["/home/user/actor", "serve"] as [string, ...string[]],
+    stateDir: DEFAULT_DURABLE_STATE_DIR,
+    port: 9980,
+    controlUrl: "https://armada.invalid",
+    actorToken: "actor-fixture-token",
+    env: { APP_MODE: "fixture" },
+  };
+  const {
+    rows: [secret],
+  } = await initial.db.query<{ id: string }>(
+    `insert into application_secrets(org_id,owner_id,scope,name,value_enc)
+     values($1,$2,'personal','APP_VALUE',$3) returning id`,
+    [initial.people.org, initial.people.owner, await encryptSecret("actor-fixture-secret", launchEncryptionKey)],
+  );
+  const { f, id, jobId, makeRunner, volumeMounts, enrolPending } = await modalLaunchFixture(initial, undefined, {
+    durableActor: actor,
+    durableActorSecretBindings: [{ key: "APP_VALUE", secretId: secret!.id, version: 1 }],
+    allocation: {
+      ...initial.input.allocation,
+      durableVolume: { name: "actor-state", mountPath: actor.stateDir },
+    },
+  });
+  const runner = makeRunner(undefined, f.sql, false);
+  expect(await runner.reconcileOne(signal)).toBe(true);
+  await runner.drain();
+  expect(volumeMounts).toMatchObject([{ [actor.stateDir]: { name: "actor-state", options: { readOnly: false } } }]);
+
+  const {
+    rows: [pending],
+  } = await f.db.query<{ configuration_enc: Uint8Array }>(
+    "select configuration_enc from runtime_enrolments where sandbox_id=$1",
+    [id],
+  );
+  expect(pending?.configuration_enc).toBeDefined();
+  expect(Buffer.from(pending!.configuration_enc).includes(actor.actorToken)).toBe(false);
+  const { configuration } = await enrolPending();
+  const config = configuration as { durableActor: unknown; selectedHarness?: string };
+  expect(config.selectedHarness).toBeUndefined();
+  const runtimeActor = parseDurableActorConfiguration(config.durableActor);
+  expect(runtimeActor).toEqual({ ...actor, env: { ...actor.env, APP_VALUE: "actor-fixture-secret" } });
+  expect(buildDurableActorEnv(runtimeActor, {}).ARMADA_ACTOR_TOKEN).toBe(actor.actorToken);
+  expect((await f.db.query("select configuration_enc from runtime_enrolments where sandbox_id=$1", [id])).rows).toEqual(
+    [{ configuration_enc: null }],
+  );
+  expect((await f.db.query("select credential_id from sandboxes where id=$1", [id])).rows).toEqual([
+    { credential_id: null },
+  ]);
+  expect((await f.db.query<{ outcome: unknown }>("select outcome from jobs where id=$1", [jobId])).rows).toMatchObject([
+    { outcome: { modal_machine: { entry: { durableVolume: "ready" } } } },
+  ]);
+});
 
 const fixtureWorkspaceCommands: Pick<ReturnType<typeof createRuntimeCommands>, "call"> = {
   async call(_owner, request, options) {

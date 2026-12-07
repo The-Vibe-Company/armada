@@ -54,6 +54,11 @@ export interface JobKind {
   run(job: Job, context: JobContext): Promise<JobResult>;
 }
 
+export const DURABLE_WAKE = "durable_wake";
+export const DURABLE_ALARM = "durable_alarm";
+
+export type DurableJobHandlers = Record<typeof DURABLE_WAKE | typeof DURABLE_ALARM, JobKind>;
+
 const LEASE_SECONDS = 30;
 
 export function createJobsRunner(

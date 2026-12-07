@@ -1,3 +1,4 @@
+import { type DurableActorConfiguration, parseDurableActorConfiguration } from "@armada/agent-runtime";
 import { sha256Hex } from "@armada/auth";
 import type { AccountPool, AccountSkip, UsagePricingContext } from "@armada/core";
 import {
@@ -10,6 +11,7 @@ import {
   type MemberRole,
   type ModalBinding,
   ProviderError,
+  parseApplicationSecretBindings,
   parseGoldenConfig,
   type SandboxStatus,
   validateSkillPins,
@@ -63,6 +65,7 @@ import {
   scopedRuntimeSql,
 } from "../runtime-enrolment.ts";
 import { type RuntimeGitHub, RuntimeGitHubDeliveryError } from "../runtime-github.ts";
+import { prepareDurableActorRuntime } from "../runtime-launch-environment.ts";
 import { pinnedMcpConnections, type RuntimeMcp } from "../runtime-mcp.ts";
 import { readRuntimeTemplateEnvironment } from "../runtime-readable-variables.ts";
 import { runtimeWorkspace } from "../runtime-workspace.ts";
@@ -107,7 +110,10 @@ import {
 } from "./store.ts";
 import { launchAuthorityCurrent } from "./template-launch-authority.ts";
 
-export type ModalLaunchAllocation = Omit<Parameters<Machine["create"]>[0], "sandboxId" | "generation" | "signal">;
+export type ModalLaunchAllocation = Omit<
+  Parameters<ReturnType<typeof createModalMachine>["create"]>[0],
+  "sandboxId" | "generation" | "signal"
+>;
 export interface ModalLaunchAdmission {
   boat?: BoatAuthority;
   orgId: string;
@@ -126,6 +132,8 @@ export interface ModalLaunchAdmission {
     >;
   };
   allocation: Omit<ModalLaunchAllocation, "size"> & { source: { kind: "snapshot" } };
+  durableActor?: DurableActorConfiguration;
+  durableActorSecretBindings?: ReturnType<typeof parseApplicationSecretBindings>;
   initialPrompt?: string;
   armadaAccess?: SandboxArmadaAccessOptions;
   connections?: string[];
@@ -245,6 +253,21 @@ export async function admitModalLaunch(
     child,
   } = input;
   const provider = input.boat ? "boat" : "modal";
+  if (input.boat && (allocation.durableVolume || input.durableActor || input.durableActorSecretBindings))
+    throw new Error("Launch provider does not support durable volumes.");
+  if (
+    (input.durableActor &&
+      (allocation.durableVolume?.mountPath !== input.durableActor.stateDir ||
+        plannedSandbox.credentialId != null ||
+        plannedSandbox.credentialVersion != null ||
+        input.accountPool ||
+        input.initialPrompt ||
+        templateReceiptId ||
+        armadaAccess ||
+        child)) ||
+    (input.durableActorSecretBindings && !input.durableActor)
+  )
+    throw new Error("Invalid Modal durable actor launch admission.");
   if (Number(Boolean(request)) + Number(Boolean(templateReceiptId)) + Number(Boolean(child)) > 1)
     throw new Error("Modal launch admission requires one receipt identity.");
   if (child && (armadaAccess || input.accountPool || child.orgId !== orgId || child.ownerId !== ownerId))
@@ -383,6 +406,8 @@ export async function admitModalLaunch(
             source: { kind: "snapshot", ref: imageId ?? undefined },
           },
           snapshot,
+          ...(input.durableActor ? { durableActor: input.durableActor } : {}),
+          ...(input.durableActorSecretBindings ? { durableActorSecretBindings: input.durableActorSecretBindings } : {}),
           ...(child ? { childOperationId: child.id } : {}),
           ...(reservation ? { templateReceiptId: reservation.id } : {}),
           ...(input.boat ? { boat: input.boat } : { modal }),
@@ -943,7 +968,7 @@ interface ModalPlacementPlan {
 }
 type BoatLaunchPlan = {
   boat: string;
-  allocation: ModalLaunchAllocation;
+  allocation: Omit<ModalLaunchAllocation, "durableVolume">;
   bindingRef: string;
   machine(
     ticket: (request: MachineIdentity, expiresAt: number) => Promise<ModalTicket | null>,
@@ -969,7 +994,7 @@ type OpenModalMachine = (
 
 class ModalBootstrapRefused extends Error {}
 
-export function modalLaunchTicketGuard(sandbox: RuntimeConfigurationTarget) {
+export function modalLaunchTicketGuard(sandbox: RuntimeConfigurationTarget, credentialFree = false) {
   return {
     async lockPrerequisites(tx: Sql) {
       const {
@@ -994,7 +1019,8 @@ export function modalLaunchTicketGuard(sandbox: RuntimeConfigurationTarget) {
         ],
       );
       if (!authority?.member) throw new ModalBootstrapRefused("Modal launch owner membership is unavailable.");
-      if (!authority.credential) throw new ModalBootstrapRefused("Modal launch account is unavailable.");
+      if (!credentialFree && !authority.credential)
+        throw new ModalBootstrapRefused("Modal launch account is unavailable.");
     },
     accountPin: {
       credentialId: sandbox.credentialId ?? null,
@@ -1013,13 +1039,42 @@ const launchAllocation = z.object({
   childOperationId: z.string().uuid().optional(),
   templateReceiptId: z.string().uuid().optional(),
 });
-export const boatLaunchPayload = launchAllocation.extend({ boat: boatAuthority });
+export const boatLaunchPayload = launchAllocation.extend({
+  boat: boatAuthority,
+  allocation: launchAllocation.shape.allocation.extend({ durableVolume: z.never().optional() }),
+  durableActor: z.never().optional(),
+  durableActorSecretBindings: z.never().optional(),
+});
 function boatAuthorityPayload(payload: unknown) {
   return typeof payload === "object" && payload !== null && "boat" in payload
     ? { boat: boatLaunchPayload.parse(payload).boat }
     : {};
 }
 const launchPayload = launchAllocation.extend({
+  allocation: launchAllocation.shape.allocation.extend({
+    durableVolume: z.strictObject({ name: z.string().min(1), mountPath: z.string().min(1) }).optional(),
+  }),
+  durableActor: z
+    .transform((value, ctx) => {
+      try {
+        return parseDurableActorConfiguration(value);
+      } catch {
+        ctx.addIssue({ code: "custom", message: "Invalid durable actor configuration." });
+        return z.NEVER;
+      }
+    })
+    .optional(),
+  durableActorSecretBindings: z
+    .array(z.unknown())
+    .transform((value, ctx) => {
+      try {
+        return parseApplicationSecretBindings(value);
+      } catch {
+        ctx.addIssue({ code: "custom", message: "Invalid durable actor secret bindings." });
+        return z.NEVER;
+      }
+    })
+    .optional(),
   modal: z.object({ workspace: z.string().min(1), environment: z.string().min(1), appId: z.string().min(1) }),
 });
 
@@ -1030,6 +1085,7 @@ export function createModalLaunchJob(
     ...args: Parameters<OpenModalMachine>
   ) => Promise<Awaited<ReturnType<OpenModalMachine>> & Pick<ModalPlacementPlan, "modalCredential">>,
   prepareRuntimeTicket: (sandbox: RuntimeConfigurationTarget) => ReturnType<ModalLaunchPlan["prepareRuntimeTicket"]>,
+  runtime?: { manifest: unknown; serverUrl: string },
 ) {
   return {
     concurrency: 4,
@@ -1039,7 +1095,18 @@ export function createModalLaunchJob(
         return await runModalLaunch(sql, encryptionKey, job, context, async () => {
           const payload = launchPayload.safeParse(job.payload);
           if (!payload.success) throw new Error("Invalid Modal launch payload.");
-          const { allocation, snapshot, modal: binding } = payload.data;
+          const {
+            allocation: { durableVolume, ...allocation },
+            snapshot,
+            durableActor,
+            durableActorSecretBindings,
+            modal: binding,
+          } = payload.data;
+          if (
+            (durableActor && (!runtime || durableVolume?.mountPath !== durableActor.stateDir)) ||
+            (durableActorSecretBindings && !durableActor)
+          )
+            throw new Error("Invalid Modal durable actor launch.");
           const target = await withJobLease(sql, job, async (tx) => {
             const {
               rows: [row],
@@ -1077,10 +1144,12 @@ export function createModalLaunchJob(
           if (!target) return;
           context.signal.throwIfAborted();
           const { appName, credentialScope, credentialOwnerId, sourceVisibility, jobCreatedAt, ...sandbox } = target;
+          if (durableActor && (sandbox.credentialId != null || sandbox.credentialVersion != null))
+            throw new Error("Durable actor launch must be credential-free.");
           const computeExpiresAt = new Date(new Date(jobCreatedAt).getTime() + allocation.computeTtlSeconds * 1000);
           machine = await openMachine({ binding, appName, credentialScope, credentialOwnerId }, context.signal);
           return {
-            allocation,
+            allocation: { ...allocation, ...(durableVolume && { durableVolume }) },
             computeExpiresAt,
             placement: {
               scope: { orgId: sandbox.orgId, userId: sandbox.ownerId, visibility: sandbox.visibility, binding },
@@ -1092,7 +1161,28 @@ export function createModalLaunchJob(
             bindingRef: job.id,
             machine,
             modalCredential: machine.modalCredential,
-            prepareRuntimeTicket: () => prepareRuntimeTicket(sandbox),
+            async prepareRuntimeTicket() {
+              if (!durableActor || !runtime) return prepareRuntimeTicket(sandbox);
+              const bindings = durableActorSecretBindings ?? [];
+              const guard = modalLaunchTicketGuard(sandbox, true);
+              return {
+                ...(await prepareDurableActorRuntime(
+                  sql,
+                  encryptionKey,
+                  sandbox,
+                  runtime.manifest,
+                  durableActor,
+                  bindings,
+                )),
+                ownerId: sandbox.ownerId,
+                serverUrl: runtime.serverUrl,
+                ...guard,
+                async lockPrerequisites(tx) {
+                  await guard.lockPrerequisites(tx);
+                  await assertLaunchSecretBindings(tx, { userId: sandbox.ownerId, orgId: sandbox.orgId }, bindings);
+                },
+              };
+            },
           };
         });
       } finally {
