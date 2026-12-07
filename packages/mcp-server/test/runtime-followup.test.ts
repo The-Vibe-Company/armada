@@ -1,12 +1,20 @@
-import { describe, expect, jest, test } from "bun:test";
+import { describe, expect, jest, spyOn, test } from "bun:test";
 import { mkdtemp, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createSqlMcpRegistry, failureDiagnostic, type Sql } from "@armada/core/server";
+import {
+  createSqlMcpRegistry,
+  createSqlVaultStore,
+  encryptSecret,
+  failureDiagnostic,
+  type Sql,
+} from "@armada/core/server";
+import { GitHubBroker } from "../../agent-runtime/src/github-broker.ts";
 import { createAccountTurnQueue } from "../src/account-turn-queue.ts";
 import { createSqlData } from "../src/data.ts";
 import { createJobsStore } from "../src/jobs/store.ts";
 import { createRuntimeFollowup, RuntimeFollowupConflict } from "../src/runtime-followup.ts";
+import { createRuntimeGitHub } from "../src/runtime-github.ts";
 import { RuntimeReconciliationConflict } from "../src/runtime-reconciliation-conflict.ts";
 import { callSharedTool } from "../src/tool-api.ts";
 import { rowOnlyDatabase } from "./row-only-database.ts";
@@ -627,6 +635,114 @@ test("follow-up skips post-update sandbox get, redundant commands.result on fres
     await send(f.caller, f.input("after retention window"));
     expect(mcpCalls).toBe(2);
   } finally {
+    await f.close();
+  }
+});
+
+test("follow-up refreshes stale GitHub capability after same-identity reconnect and keeps cross-identity/revoked fenced", async () => {
+  const f = await fixture(await sharedDatabase(), "modal", "codex");
+  const warn = spyOn(console, "warn");
+  try {
+    const firstAccess = `ghu_initial_${"a".repeat(24)}`;
+    const secondAccess = `ghu_reconnected_${"b".repeat(24)}`;
+    let activeGithubId = 123;
+    await f.db.query("update sandboxes set expires_at=now()+interval '45 seconds' where id=$1", [f.row.id]);
+    await f.db.query("update goldens set provider_snapshot_id='offline-snapshot',config=$2::jsonb where id=$1", [
+      f.row.goldenId,
+      JSON.stringify({
+        repos: [{ url: "https://github.com/example/web.git", branch: "main", dir: "web" }],
+        init: [],
+      }),
+    ]);
+    await f.db.query(
+      "insert into github_connections(user_id,github_id,login,name,refresh_token_enc,access_token_enc,access_expires_at) values($1,123,'owner','Owner',$2,$3,now()+interval '1 hour')",
+      [
+        f.people.owner,
+        await encryptSecret("offline-refresh-1", ENCRYPTION_KEY),
+        await encryptSecret(firstAccess, ENCRYPTION_KEY),
+      ],
+    );
+    const github = createRuntimeGitHub({
+      sql: f.sql,
+      key: ENCRYPTION_KEY,
+      origin: "https://armada.test",
+      commands: f.bridge,
+      github: {
+        store: createSqlVaultStore(f.sql),
+        encryptionKey: ENCRYPTION_KEY,
+        app: { clientId: "app", clientSecret: "offline-app-secret" },
+        fetch: (async (url: string | URL | Request) => {
+          if (String(url).includes("/repos/")) return Response.json({ full_name: "example/web" });
+          return Response.json({ id: activeGithubId, login: "owner", name: "Owner" });
+        }) as unknown as typeof fetch,
+      },
+    });
+    const broker = new GitHubBroker(
+      (values) => f.journal.registerSecrets(values),
+      (async (url: Parameters<typeof fetch>[0], init?: RequestInit) =>
+        (await github.route(url instanceof Request ? new Request(url, init) : new Request(url.toString(), init))) ??
+        new Response(null, { status: 404 })) as unknown as typeof fetch,
+    );
+    f.github(async (value) => {
+      broker.configure(value);
+    });
+    await github.prepare(f.caller, f.row.id);
+    expect(await broker.acquire("example/web", "git")).toBe(firstAccess);
+
+    let githubRefreshCalls = 0;
+    const send = createRuntimeFollowup(
+      f.sql,
+      ENCRYPTION_KEY,
+      f.bridge,
+      undefined,
+      undefined,
+      undefined,
+      async (caller, id, resolved, assertClaim) => {
+        githubRefreshCalls++;
+        return github.prepare(caller, id, resolved, assertClaim);
+      },
+    );
+
+    await send(f.caller, f.input("normal turn"));
+    expect(githubRefreshCalls).toBe(0);
+
+    await f.db.query(
+      "update github_connections set refresh_token_enc=$2,access_token_enc=$3,connection_epoch=gen_random_uuid() where user_id=$1",
+      [
+        f.people.owner,
+        await encryptSecret("offline-refresh-2", ENCRYPTION_KEY),
+        await encryptSecret(secondAccess, ENCRYPTION_KEY),
+      ],
+    );
+    await expect(broker.acquire("example/web", "git")).rejects.toThrow("github_credentials_http_denied");
+    expect(warn.mock.calls.map(([value]) => JSON.parse(value)).at(-1)).toMatchObject({
+      event: "runtime_github_credentials_denied",
+      sandboxId: f.row.id,
+      reason: "binding_changed",
+      changedFields: ["connectionEpoch"],
+    });
+
+    await send(f.caller, f.input("after same-identity reconnect"));
+    expect(githubRefreshCalls).toBe(1);
+    expect(await broker.acquire("example/web", "git")).toBe(secondAccess);
+
+    await send(f.caller, f.input("steady turn after refresh"));
+    expect(githubRefreshCalls).toBe(1);
+
+    activeGithubId = 999;
+    await f.db.query(
+      "update github_connections set github_id=999,connection_epoch=gen_random_uuid() where user_id=$1",
+      [f.people.owner],
+    );
+    await send(f.caller, f.input("after cross-identity switch"));
+    expect(githubRefreshCalls).toBe(1);
+    await expect(broker.acquire("example/web", "git")).rejects.toThrow("github_credentials_http_denied");
+
+    await f.db.query("update github_connections set github_id=123,revoked_at=now() where user_id=$1", [f.people.owner]);
+    await send(f.caller, f.input("after revoke"));
+    expect(githubRefreshCalls).toBe(1);
+  } finally {
+    warn.mockRestore();
     await f.close();
   }
 });

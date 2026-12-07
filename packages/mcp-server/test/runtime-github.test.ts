@@ -197,6 +197,24 @@ test("an expired GitHub capability is refused and logged against its sandbox", a
         reason: "capability_expired",
       },
     ]);
+
+    await service.prepare(f.caller, f.row.id);
+    await f.db.query("update github_connections set connection_epoch=gen_random_uuid() where user_id=$1", [
+      f.people.owner,
+    ]);
+    const bindingRequestId = crypto.randomUUID();
+    await expect(continueRequest(bindingRequestId, () => x.broker.acquire("example/web", "git"))).rejects.toThrow(
+      "github_credentials_http_denied",
+    );
+    expect(warn.mock.calls.map(([value]) => JSON.parse(value)).at(-1)).toEqual({
+      level: "warn",
+      message: "runtime_github_credentials_denied",
+      event: "runtime_github_credentials_denied",
+      requestId: bindingRequestId,
+      sandboxId: f.row.id,
+      reason: "binding_changed",
+      changedFields: ["connectionEpoch"],
+    });
   } finally {
     warn.mockRestore();
     await x.close();

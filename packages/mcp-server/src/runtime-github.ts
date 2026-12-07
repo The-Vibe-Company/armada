@@ -77,6 +77,18 @@ const snapshot = `select jsonb_build_object('sandboxId',s.id,'ownerId',s.owner_i
  and (s.status in ('ready','running') or (s.provider='docker' and s.status='starting') or (((s.provider='boat' and s.boat_runtime) or (s.provider='modal' and s.runtime_transport='dialout')) and s.status='starting' and s.activity_lease_id is not null and s.activity_until>now())) and s.stop_requested_at is null and s.deleted_at is null and s.expires_at>now()
  and not exists(select 1 from public.runtime_checkpoints p where p.sandbox_id=s.id and p.epoch=r.epoch)`;
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
+function bindingChangedFields(currentBinding: unknown, expectedBinding: unknown) {
+  const currentRecord =
+    currentBinding && typeof currentBinding === "object" && !Array.isArray(currentBinding)
+      ? (currentBinding as Record<string, unknown>)
+      : {};
+  const expectedRecord =
+    expectedBinding && typeof expectedBinding === "object" && !Array.isArray(expectedBinding)
+      ? (expectedBinding as Record<string, unknown>)
+      : {};
+  const keys = new Set([...Object.keys(currentRecord), ...Object.keys(expectedRecord)]);
+  return [...keys].filter((field) => !same(currentRecord[field], expectedRecord[field])).sort();
+}
 function canonicalJsonb(value: unknown) {
   if (value === null || typeof value !== "object") return Object.is(value, -0) ? 0 : value;
   if (Array.isArray(value)) {
@@ -451,6 +463,7 @@ export function createRuntimeGitHub(options: {
     const headers = { "cache-control": "no-store" };
     let sandboxId: string | undefined;
     let reason: AcquisitionDenial = "request_method";
+    let changedFields: string[] | undefined;
     const refuse = (code: AcquisitionDenial): never => {
       reason = code;
       return denied();
@@ -490,8 +503,14 @@ export function createRuntimeGitHub(options: {
         const now = await current(tx, grant.sandbox_id);
         const cap = await readGrant(tx);
         if (epoch !== cap.epoch) return refuse("runtime_epoch_changed");
-        if (!same(now.binding, cap.binding) || (expected && !same(now.binding, expected)))
+        if (!same(now.binding, cap.binding)) {
+          changedFields = bindingChangedFields(now.binding, cap.binding);
           return refuse("binding_changed");
+        }
+        if (expected && !same(now.binding, expected)) {
+          changedFields = bindingChangedFields(now.binding, expected);
+          return refuse("binding_changed");
+        }
         if (!allowed(cap.binding, body.repository)) return refuse("repository_outside_binding");
         return now;
       }
@@ -548,6 +567,7 @@ export function createRuntimeGitHub(options: {
             requestId: currentRequestId(),
             sandboxId: sandboxId ?? null,
             reason,
+            ...(changedFields?.length ? { changedFields } : {}),
           }),
         );
       } catch {
