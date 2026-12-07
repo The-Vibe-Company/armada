@@ -19,6 +19,7 @@ test("machine capabilities match the approved runtime provider matrix", () => {
       sizeResources: "instance-type",
       idleStop: true,
       resumeAfterStop: true,
+      durableVolume: false,
       sizes: catalogSizes,
     },
     modal: {
@@ -32,6 +33,7 @@ test("machine capabilities match the approved runtime provider matrix", () => {
       sizeResources: "explicit-limits",
       idleStop: true,
       resumeAfterStop: true,
+      durableVolume: true,
       sizes: catalogSizes,
     },
     docker: {
@@ -45,6 +47,7 @@ test("machine capabilities match the approved runtime provider matrix", () => {
       sizeResources: "none",
       idleStop: false,
       resumeAfterStop: true,
+      durableVolume: false,
       sizes: [],
     },
   });
