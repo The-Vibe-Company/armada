@@ -14,11 +14,14 @@ import {
   XIcon,
 } from "lucide-react";
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 import {
   type FormEvent,
   type KeyboardEvent,
+  memo,
   useCallback,
   useContext,
+  useDeferredValue,
   useEffect,
   useId,
   useLayoutEffect,
@@ -80,9 +83,9 @@ import {
   SEND_KEY_FIELD,
   UNCONFIRMED_ACTION,
 } from "@/lib/composer";
+import { mergeRuntimeFrames, runtimeEventBuffer } from "@/lib/event-buffer";
 import {
   applyChatPage,
-  applyInlineEvent,
   type ChatEvent,
   type ChatHistory,
   initialChatHistory,
@@ -154,6 +157,7 @@ type PollSession = {
   synced: boolean;
   pendingCatchUp: boolean;
   bufferedFrames: ChatStreamFrame[];
+  runtimeEvents: ReturnType<typeof runtimeEventBuffer>;
   stream: ReturnType<typeof chatEventStream>;
   paused: boolean;
   retries: number;
@@ -211,6 +215,7 @@ export function ThreadSandboxState(props: Parameters<typeof SandboxState>[0]) {
  */
 export function SandboxChat(props: Props) {
   const { orgId, sandboxId, initialStatus } = props;
+  const router = useRouter();
   const setThreadState = useContext(ThreadStateContext)?.setLive;
   const pendingRuntimePrompt = useRef<string | undefined>(undefined);
   const [initialCache] = useState(() => getChatCache(orgId, sandboxId));
@@ -267,37 +272,41 @@ export function SandboxChat(props: Props) {
     [isCurrent],
   );
 
-  const applyStreamFrame = useCallback(
-    (session: PollSession, frame: ChatStreamFrame) => {
+  const applyRuntimeEvents = useCallback(
+    (session: PollSession, frames: Parameters<typeof mergeRuntimeFrames>[2]) => {
       if (!isCurrent(session)) return;
-      if (frame.kind === "runtime_event") {
-        const next = applyInlineEvent(currentHistory.current, sandboxId, frame.event, frame.sequence);
-        if (next === currentHistory.current) return;
+      const next = mergeRuntimeFrames(currentHistory.current, sandboxId, frames, (promptEvent) => {
+        if (promptEvent.kind !== "prompt") return;
+        const ended = promptEvent.status !== "queued" && promptEvent.status !== "running";
+        setTurnModel((current) => ({
+          ...current,
+          state: promptEvent.status,
+          ...(promptEvent.conversationId ? { conversationId: promptEvent.conversationId } : {}),
+          ...(ended ? { rateLimit: null } : {}),
+        }));
+        session.working = session.activeSandbox && !ended;
+        if (promptEvent.status === "failed" && promptEvent.promptId) {
+          const id = promptEvent.promptId;
+          const reason = promptEvent.reason ?? "The turn failed.";
+          setOutbox((current) => failPendingMessage(current, id, reason));
+        }
+      });
+      if (next !== currentHistory.current) {
         currentHistory.current = next;
         setHistory(next);
-        if (!frame.event) return;
-        if (frame.event.kind === "prompt") {
-          const promptEvent = frame.event;
-          const ended =
-            promptEvent.status === "finished" ||
-            promptEvent.status === "failed" ||
-            promptEvent.status === "interrupted";
-          setTurnModel((current) => ({
-            ...current,
-            state: promptEvent.status,
-            ...(promptEvent.conversationId ? { conversationId: promptEvent.conversationId } : {}),
-            ...(ended ? { rateLimit: null } : {}),
-          }));
-          session.working =
-            session.activeSandbox && (promptEvent.status === "queued" || promptEvent.status === "running");
-          if (promptEvent.status === "failed" && promptEvent.promptId) {
-            const id = promptEvent.promptId;
-            const reason = promptEvent.reason ?? "The turn failed.";
-            setOutbox((current) => failPendingMessage(current, id, reason));
-          }
-        }
+      }
+    },
+    [isCurrent, sandboxId],
+  );
+
+  const applyStreamFrame = useCallback(
+    (session: PollSession, frame: ChatStreamFrame, schedule = true) => {
+      if (!isCurrent(session)) return;
+      if (frame.kind === "runtime_event") {
+        session.runtimeEvents.push(frame, schedule);
         return;
       }
+      session.runtimeEvents.flush();
       if (frame.kind === "transition" && frame.status) {
         const nextStatus = frame.status;
         const nextIdlePaused = nextStatus === "stopped" && frame.statusReason === "idle_paused";
@@ -326,12 +335,13 @@ export function SandboxChat(props: Props) {
         }
       }
     },
-    [isCurrent, props.expiresAt, sandboxId],
+    [isCurrent, props.expiresAt],
   );
 
   const read = useCallback(
     async (session: PollSession): Promise<ReadResult> => {
       const { cursor: cursorBefore, loaded } = currentHistory.current;
+      const wasStopped = known.current === "stopped";
       const path = loaded && cursorBefore ? "events" : "history";
       const url = new URL(`/api/sandboxes/${sandboxId}/${path}`, window.location.origin);
       if (cursorBefore) url.searchParams.set("cursor", cursorBefore);
@@ -380,6 +390,15 @@ export function SandboxChat(props: Props) {
         if (!next) {
           return { kind: "retryable", message: "The server returned a conversation page without a new cursor." };
         }
+        const advancedWhileStopped = wasStopped && metadata.next === "stopped" && cursorBefore !== next.cursor;
+        if (
+          loaded &&
+          advancedWhileStopped &&
+          page.events.some(
+            (event) => event.kind === "prompt" && !currentHistory.current.events.some(({ id }) => id === event.id),
+          )
+        )
+          router.refresh();
         currentHistory.current = next;
         setHistory(next);
         return {
@@ -397,10 +416,10 @@ export function SandboxChat(props: Props) {
         if (session.controller === controller) session.controller = null;
       }
     },
-    [applyMetadata, isCurrent, sandboxId],
+    [applyMetadata, isCurrent, router, sandboxId],
   );
 
-  const loadOlder = async () => {
+  const loadOlder = useCallback(async () => {
     const boundary = currentHistory.current.olderCursor;
     const session = sessionRef.current;
     if (!boundary || loadingOlder || !session || !isCurrent(session)) return;
@@ -423,7 +442,15 @@ export function SandboxChat(props: Props) {
     } finally {
       setLoadingOlder(false);
     }
-  };
+  }, [isCurrent, loadingOlder, sandboxId]);
+
+  const drainBufferedFrames = useCallback(
+    (session: PollSession) => {
+      for (const frame of session.bufferedFrames.splice(0)) applyStreamFrame(session, frame, false);
+      session.runtimeEvents.flush();
+    },
+    [applyStreamFrame],
+  );
 
   /** Serialize HTTP reads (initial sync + fallback polling only while SSE is disconnected). */
   const tick = useCallback(
@@ -431,6 +458,7 @@ export function SandboxChat(props: Props) {
       const session = sessionRef.current;
       if (!session || !isCurrent(session) || session.paused || document.hidden) return;
       if (session.reading) return;
+      session.runtimeEvents.flush();
       session.reading = true;
       session.pendingCatchUp = false;
       clearTimeout(session.timer);
@@ -440,7 +468,7 @@ export function SandboxChat(props: Props) {
         if (!isCurrent(session) || document.hidden) return;
         if (result.kind === "aborted") {
           if (session.synced && session.bufferedFrames.length > 0) {
-            for (const frame of session.bufferedFrames.splice(0)) applyStreamFrame(session, frame);
+            drainBufferedFrames(session);
           }
           if (session.pendingCatchUp) session.timer = setTimeout(() => void readUpdate(), 0);
           return;
@@ -451,10 +479,7 @@ export function SandboxChat(props: Props) {
           session.working = result.working;
           if (!result.more) {
             session.synced = true;
-            if (session.bufferedFrames.length > 0) {
-              const frames = session.bufferedFrames.splice(0);
-              for (const frame of frames) applyStreamFrame(session, frame);
-            }
+            drainBufferedFrames(session);
           }
           const keepAlive = session.activeSandbox || session.working || hasActiveOutboxRef.current;
           if (!keepAlive) session.stream.close();
@@ -470,7 +495,7 @@ export function SandboxChat(props: Props) {
           return;
         }
         if (session.synced && session.bufferedFrames.length > 0) {
-          for (const frame of session.bufferedFrames.splice(0)) applyStreamFrame(session, frame);
+          drainBufferedFrames(session);
         }
         if (result.kind === "access-ended") {
           session.paused = true;
@@ -508,8 +533,29 @@ export function SandboxChat(props: Props) {
         session.reading = false;
       }
     },
-    [applyStreamFrame, isCurrent, orgId, props.configured, read, sandboxId],
+    [drainBufferedFrames, isCurrent, orgId, props.configured, read, sandboxId],
   );
+
+  const watchForWake =
+    props.configured &&
+    status === "stopped" &&
+    composerAdmission(
+      {
+        provider: props.provider ?? "",
+        status,
+        renderedStatus: initialStatus,
+        renderedStatusReason: props.statusReason ?? null,
+        idlePaused,
+        preservationNote: props.preservationNote ?? null,
+        expiresAt: props.expiresAt ?? null,
+      },
+      new Date(),
+    ).wakes;
+  useEffect(() => {
+    if (!watchForWake) return;
+    const timer = setInterval(() => void tick(), 60_000);
+    return () => clearInterval(timer);
+  }, [tick, watchForWake]);
 
   const retryPolling = useCallback(() => {
     const session = sessionRef.current;
@@ -556,6 +602,7 @@ export function SandboxChat(props: Props) {
       synced: false,
       pendingCatchUp: false,
       bufferedFrames: [],
+      runtimeEvents: runtimeEventBuffer((frames) => applyRuntimeEvents(session, frames)),
       stream: chatEventStream(sandboxId, {
         onOpen: ({ fromTail }) => {
           if (!isCurrent(session) || session.paused || document.hidden) return;
@@ -577,6 +624,7 @@ export function SandboxChat(props: Props) {
           applyStreamFrame(session, frame);
         },
         onDisconnect: () => {
+          session.runtimeEvents.flush();
           if (!isCurrent(session) || session.paused || document.hidden || session.reading || session.timer) return;
           if (session.activeSandbox || session.working || pendingRuntimePrompt.current || hasActiveOutboxRef.current) {
             session.timer = setTimeout(
@@ -596,6 +644,7 @@ export function SandboxChat(props: Props) {
     sessionRef.current = session;
     function visibilityChanged() {
       if (document.hidden) {
+        session.runtimeEvents.flush();
         clearTimeout(session.timer);
         session.timer = undefined;
         session.controller?.abort();
@@ -617,13 +666,14 @@ export function SandboxChat(props: Props) {
     return () => {
       document.removeEventListener("visibilitychange", visibilityChanged);
       session.active = false;
+      session.runtimeEvents.clear();
       session.paused = true;
       clearTimeout(session.timer);
       session.stream.close();
       session.controller?.abort();
       if (sessionRef.current === session) sessionRef.current = null;
     };
-  }, [applyStreamFrame, isCurrent, props.configured, sandboxId, tick]);
+  }, [applyRuntimeEvents, applyStreamFrame, isCurrent, props.configured, sandboxId, tick]);
 
   useEffect(() => {
     if (!history.loaded || poll.accessEnded) return;
@@ -683,9 +733,63 @@ export function SandboxChat(props: Props) {
   }, [hasLiveStatus, loaded, setThreadState, status, idlePaused, statusMessage, working]);
   useEffect(() => () => setThreadState?.(null), [setThreadState]);
   const pauseMessage = idlePauseMessage({ status, idlePaused, expiresAt: props.expiresAt ?? null }, new Date());
-  const failure = [...chat.items].reverse().find((item) => item.kind === "outcome" && item.status === "failed");
+  const failure = useMemo(
+    () => chat.items.findLast((item) => item.kind === "outcome" && item.status === "failed"),
+    [chat.items],
+  );
   const reason = failure?.kind === "outcome" ? failure.reason : undefined;
   const modelNotice = turnModelDisplay(turnModel);
+
+  const mergedItems = useMemo(() => {
+    if (!unconfirmed.length) return chat.items;
+    const items = [...chat.items];
+    for (const message of unconfirmed) {
+      if (message.kind === "steer") {
+        items.push({
+          kind: "steer",
+          key: `steer:${message.requestId}`,
+          at: message.at,
+          text: message.text,
+          ...(message.mode ? { mode: message.mode } : {}),
+        });
+        continue;
+      }
+      items.push({
+        kind: "user",
+        key: `prompt:${message.promptId}`,
+        at: message.at,
+        text: message.text,
+        status: message.failure ? "failed" : "queued",
+      });
+      if (message.failure)
+        items.push({
+          kind: "outcome",
+          key: `outcome:prompt:${message.promptId}`,
+          at: message.at,
+          status: "failed",
+          reason: message.failure,
+        });
+    }
+    return items;
+  }, [chat.items, unconfirmed]);
+  const onSending = useCallback((message: PendingMessage) => {
+    setOutbox((current) => {
+      if (message.kind !== "steer") return [...current, message];
+      const confirmedBefore =
+        chatItemsRef.current.filter((item) => item.kind === "steer" && item.text === message.text).length +
+        current.filter((item) => item.kind === "steer" && !item.failure && item.text === message.text).length;
+      return [...current, { ...message, confirmedBefore }];
+    });
+  }, []);
+  const onSendSettled = useCallback((requestId: string, promptId: string | undefined) => {
+    setOutbox((current) =>
+      current.flatMap((message) => {
+        if (message.requestId !== requestId) return [message];
+        return promptId ? [{ ...message, promptId, accepted: true }] : [];
+      }),
+    );
+  }, []);
+  const technical = useDeferredValue(chat.technical);
 
   return (
     <div data-fit="chat" className="space-y-2 sm:space-y-4">
@@ -726,48 +830,12 @@ export function SandboxChat(props: Props) {
         <Notices status={status} reason={reason} poll={poll} onRetry={retryPolling} />
 
         <Transcript
-          items={[
-            ...chat.items,
-            ...unconfirmed.flatMap((message) => {
-              const items: ChatItem[] =
-                message.kind === "steer"
-                  ? [
-                      {
-                        kind: "steer",
-                        key: `steer:${message.requestId}`,
-                        at: message.at,
-                        text: message.text,
-                        ...(message.mode ? { mode: message.mode } : {}),
-                      },
-                    ]
-                  : [
-                      {
-                        kind: "user",
-                        key: `prompt:${message.promptId}`,
-                        at: message.at,
-                        text: message.text,
-                        status: message.failure ? "failed" : "queued",
-                      },
-                      ...(message.failure
-                        ? [
-                            {
-                              kind: "outcome" as const,
-                              key: `outcome:prompt:${message.promptId}`,
-                              at: message.at,
-                              status: "failed" as const,
-                              reason: message.failure,
-                            },
-                          ]
-                        : []),
-                    ];
-              return items;
-            }),
-          ]}
+          items={mergedItems}
           running={working}
           loaded={loaded}
           poll={poll}
           hasMore={olderCursor !== null}
-          onMore={() => void loadOlder()}
+          onMore={loadOlder}
         />
 
         <SandboxInspectorPhoneSlot />
@@ -783,31 +851,15 @@ export function SandboxChat(props: Props) {
               status={status}
               idlePaused={idlePaused}
               running={turnRunning}
-              onSending={(message) =>
-                setOutbox((current) => {
-                  if (message.kind !== "steer") return [...current, message];
-                  const confirmedBefore =
-                    chatItemsRef.current.filter((item) => item.kind === "steer" && item.text === message.text).length +
-                    current.filter((item) => item.kind === "steer" && !item.failure && item.text === message.text)
-                      .length;
-                  return [...current, { ...message, confirmedBefore }];
-                })
-              }
-              onSendSettled={(requestId, promptId) => {
-                setOutbox((current) =>
-                  current.flatMap((message) => {
-                    if (message.requestId !== requestId) return [message];
-                    return promptId ? [{ ...message, promptId, accepted: true }] : [];
-                  }),
-                );
-              }}
+              onSending={onSending}
+              onSendSettled={onSendSettled}
               onDone={resumePolling}
             />
           ))}
       </Card>
 
       <SandboxInspectorEvents>
-        <TechnicalEvents events={chat.technical} />
+        <TechnicalEvents events={technical} />
       </SandboxInspectorEvents>
     </div>
   );
@@ -859,7 +911,9 @@ function Notices({
  * The messages, oldest first. The view follows new messages only while it is at the bottom; scrolled up into the
  * history it stays put and offers a way back to the latest.
  */
-function Transcript({
+const Transcript = memo(TranscriptView);
+
+function TranscriptView({
   items,
   running,
   loaded,
@@ -881,7 +935,7 @@ function Transcript({
   const [unseen, setUnseen] = useState(false);
   const last = items.at(-1);
   const hasItems = items.length > 0;
-  const signature = transcriptSignature(items, running);
+  const signature = useMemo(() => transcriptSignature(items, running), [items, running]);
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: runs when the content changes, as told by its signature.
   useLayoutEffect(() => {
@@ -931,7 +985,7 @@ function Transcript({
     setUnseen(false);
   }
 
-  const groups = groupTools(items);
+  const groups = useMemo(() => groupTools(items), [items]);
   const streaming = last?.kind === "assistant" && last.streaming;
   // The log itself stays quiet (expanding a tool must not read its output aloud); finished messages are announced here.
   const announcement =
@@ -992,7 +1046,11 @@ function Transcript({
                   <ToolGroup tools={group.tools} running={running} />
                 </li>
               ) : (
-                <li key={group.item.key} data-chat-item={group.item.kind}>
+                <li
+                  key={group.item.key}
+                  data-chat-item={group.item.kind}
+                  className={group.item.kind === "assistant" && group.item.streaming ? undefined : SETTLED_ROW}
+                >
                   <ChatEntry item={group.item} />
                 </li>
               ),
@@ -1040,7 +1098,23 @@ function groupTools(items: ChatItem[]): Group[] {
   return groups;
 }
 
-function ChatEntry({ item }: { item: ChatItem }) {
+const SETTLED_ROW = "[content-visibility:auto] [contain-intrinsic-size:auto_96px]";
+
+function sameTool(a: ToolActivity, b: ToolActivity) {
+  return a.id === b.id && a.name === b.name && a.at === b.at && a.input === b.input && a.result === b.result;
+}
+
+const ChatEntry = memo(ChatEntryView, (previous, next) => {
+  const a = previous.item;
+  const b = next.item;
+  if (a.kind === "tool" && b.kind === "tool") return sameTool(a.tool, b.tool);
+  return (
+    Object.keys(a).length === Object.keys(b).length &&
+    Object.entries(a).every(([key, value]) => Object.is(value, b[key as keyof ChatItem]))
+  );
+});
+
+function ChatEntryView({ item }: { item: ChatItem }) {
   const time = new Date(item.at);
   const title = Number.isFinite(item.at) ? `${time.toISOString().slice(0, 19).replace("T", " ")} UTC` : undefined;
   switch (item.kind) {
@@ -1113,18 +1187,18 @@ function Outcome({ status, reason }: { status: "failed" | "interrupted"; reason:
   );
 }
 
-function ToolGroup({ tools, running }: { tools: ToolActivity[]; running: boolean }) {
+const ToolGroup = memo(
+  ToolGroupView,
+  (a, b) =>
+    a.running === b.running &&
+    a.tools.length === b.tools.length &&
+    a.tools.every((tool, i) => sameTool(tool, b.tools[i]!)),
+);
+
+function ToolGroupView({ tools, running }: { tools: ToolActivity[]; running: boolean }) {
   const complete = tools.every((tool) => tool.result);
   const [userOpen, setUserOpen] = useState<boolean | null>(null);
   const expanded = userOpen ?? !complete;
-  const hasRunningTool = running && !complete;
-  const [now, setNow] = useState(() => Date.now());
-  useEffect(() => {
-    if (!hasRunningTool) return;
-    setNow(Date.now());
-    const timer = setInterval(() => setNow(Date.now()), 1_000);
-    return () => clearInterval(timer);
-  }, [hasRunningTool]);
   return (
     <Collapsible
       open={expanded}
@@ -1144,7 +1218,7 @@ function ToolGroup({ tools, running }: { tools: ToolActivity[]; running: boolean
           </span>
         </Button>
       </CollapsibleTrigger>
-      <CollapsibleContent forceMount>
+      <CollapsibleContent>
         <div
           data-tool-group-body={expanded ? "open" : "closed"}
           aria-hidden={!expanded || undefined}
@@ -1154,11 +1228,13 @@ function ToolGroup({ tools, running }: { tools: ToolActivity[]; running: boolean
           )}
         >
           <div className="min-h-0 overflow-hidden" inert={!expanded}>
-            <ul className="border-t" aria-label="Tool calls">
-              {tools.map((tool) => (
-                <ToolRow key={tool.id} tool={tool} running={running} now={now} />
-              ))}
-            </ul>
+            {expanded && (
+              <ul className="border-t" aria-label="Tool calls">
+                {tools.map((tool) => (
+                  <ToolRow key={tool.id} tool={tool} running={running} />
+                ))}
+              </ul>
+            )}
           </div>
         </div>
       </CollapsibleContent>
@@ -1166,9 +1242,24 @@ function ToolGroup({ tools, running }: { tools: ToolActivity[]; running: boolean
   );
 }
 
+function ElapsedTimer({ at }: { at: number }) {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), 1_000);
+    return () => clearInterval(timer);
+  }, []);
+  return (
+    <span data-tool-elapsed className="ml-auto shrink-0 font-mono text-[11px] tabular-nums text-muted-foreground">
+      {formatElapsedSeconds(at, now)}
+    </span>
+  );
+}
+
 const OUTPUT_LIMIT = 8000;
 
-function ToolRow({ tool, running, now }: { tool: ToolActivity; running: boolean; now: number }) {
+const ToolRow = memo(ToolRowView, (a, b) => a.running === b.running && sameTool(a.tool, b.tool));
+
+function ToolRowView({ tool, running }: { tool: ToolActivity; running: boolean }) {
   const [open, setOpen] = useState(false);
   const summary = toolSummary(tool.input);
   const failed = tool.result?.isError === true;
@@ -1182,7 +1273,6 @@ function ToolRow({ tool, running, now }: { tool: ToolActivity; running: boolean;
       ? tool.input
       : null;
   const state = tool.result ? (failed ? "error" : "done") : running ? "running" : "unknown";
-  const elapsed = state === "running" ? formatElapsedSeconds(tool.at, now) : null;
   return (
     <Collapsible open={open} onOpenChange={setOpen} asChild>
       <li data-tool={tool.name} data-tool-state={state}>
@@ -1199,14 +1289,7 @@ function ToolRow({ tool, running, now }: { tool: ToolActivity; running: boolean;
             <ToolState state={state} />
             <span className="shrink-0 font-mono font-medium">{edit ? "Edited" : tool.name}</span>
             {summary && <span className="min-w-0 truncate font-mono text-muted-foreground">{summary}</span>}
-            {elapsed && (
-              <span
-                data-tool-elapsed
-                className="ml-auto shrink-0 font-mono text-[11px] tabular-nums text-muted-foreground"
-              >
-                {elapsed}
-              </span>
-            )}
+            {state === "running" && <ElapsedTimer at={tool.at} />}
             {edit && <span className="ml-auto shrink-0 text-muted-foreground">{open ? "Hide diff" : "View diff"}</span>}
           </Button>
         </CollapsibleTrigger>
@@ -1311,7 +1394,14 @@ function hasOpenOverlay(selector: string) {
   );
 }
 
-const MAX_COMPOSER_HEIGHT_PX = 240;
+function composerModelChange(data: FormData) {
+  const field = (name: string) => String(data.get(name) ?? "");
+  return modelChange({
+    model: field("model"),
+    otherModel: field("other_model"),
+    reasoningEffort: field("reasoning_effort"),
+  });
+}
 
 type Intent = "send" | "steer" | "interrupt";
 
@@ -1319,7 +1409,9 @@ type Intent = "send" | "steer" | "interrupt";
  * The next message. Send opens a new turn (with an optional model or effort for that turn); while a turn runs,
  * Steer redirects it and Interrupt stops it. The draft clears immediately and restores only on definite refusal.
  */
-function Composer({
+const Composer = memo(ComposerView);
+
+function ComposerView({
   orgId,
   sandboxId,
   harness,
@@ -1395,18 +1487,6 @@ function Composer({
   /** Steer is unavailable because of a model change: say so, unless an error needs the space. */
   const steerHint = running && override && result?.ok !== false;
 
-  useLayoutEffect(() => {
-    if (!enabled) return;
-    const el = textareaRef.current;
-    if (!el || !el.style) return;
-    el.style.height = "auto";
-    const scrollHeight = el.scrollHeight;
-    if (typeof scrollHeight === "number" && scrollHeight > 0) {
-      el.style.height = `${Math.min(scrollHeight, MAX_COMPOSER_HEIGHT_PX)}px`;
-      el.style.overflowY = draft.length > 0 && scrollHeight > MAX_COMPOSER_HEIGHT_PX ? "auto" : "hidden";
-    }
-  }, [draft, enabled]);
-
   useEffect(() => {
     if (!enabled || !sandboxId) return;
     const el = textareaRef.current;
@@ -1416,18 +1496,9 @@ function Composer({
     el.focus({ preventScroll: true });
   }, [sandboxId, enabled]);
 
-  function change(data: FormData) {
-    const field = (name: string) => String(data.get(name) ?? "");
-    return modelChange({
-      model: field("model"),
-      otherModel: field("other_model"),
-      reasoningEffort: field("reasoning_effort"),
-    });
-  }
-
-  function readOverride() {
-    if (form.current && pending === null) setOverride(change(new FormData(form.current)) !== "none");
-  }
+  const readOverride = useCallback(() => {
+    if (form.current && pending === null) setOverride(composerModelChange(new FormData(form.current)) !== "none");
+  }, [pending]);
 
   function run(intent: Intent) {
     if (!form.current || pending) return;
@@ -1438,7 +1509,7 @@ function Composer({
       setResult({ ok: false, error: "Write the message to send." });
       return;
     }
-    if (intent === "send" && change(data) === "incomplete") {
+    if (intent === "send" && composerModelChange(data) === "incomplete") {
       setResult({ ok: false, error: INCOMPLETE_MODEL });
       return;
     }
@@ -1570,7 +1641,6 @@ function Composer({
       ref={form}
       noValidate
       onSubmit={onSubmit}
-      onChange={readOverride}
       className="mx-1 mb-[max(0.75rem,env(safe-area-inset-bottom))] w-[calc(100%-0.5rem)] max-w-[740px] self-center space-y-2 rounded-2xl border border-border bg-[var(--surface)] p-2.5 shadow-md"
       aria-label="Message the agent"
     >
@@ -1611,13 +1681,14 @@ function Composer({
               <span className="sr-only">: {PINNED_MODEL}</span>
             </p>
           ) : (
-            <fieldset disabled={pending !== null} className="min-w-0">
+            <fieldset disabled={pending !== null} onChange={readOverride} className="min-w-0">
               <ModelFields
                 compact
                 idPrefix={`send-${sandboxId}`}
                 harness={harness}
                 catalog={catalog}
                 keepLabel="As launched"
+                onChoice={readOverride}
                 launchedModel={launchedModel}
               />
             </fieldset>
@@ -1723,23 +1794,32 @@ function Composer({
   );
 }
 
-function TechnicalEvents({ events }: { events: ChatEvent[] }) {
+const TechnicalEvents = memo(TechnicalEventsView);
+
+function TechnicalEventsView({ events }: { events: ChatEvent[] }) {
   if (events.length === 0) return <p className="text-xs text-muted-foreground">No technical events yet.</p>;
   return (
     <ol data-fit="technical-list" className="space-y-2" aria-label="Technical events">
       {events.map((event) => (
-        <li key={event.id} className="rounded-md border bg-muted/30 px-3 py-2">
-          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-            <span className="font-mono font-medium">{event.kind === "other" ? event.type : event.kind}</span>
-            <time className="text-muted-foreground" dateTime={new Date(event.at).toISOString()}>
-              {new Date(event.at).toISOString().slice(11, 19)} UTC
-            </time>
-          </div>
-          <pre className="mt-1 max-h-60 overflow-auto font-mono text-[11px] whitespace-pre-wrap break-words text-muted-foreground">
-            {toolText(event.kind === "other" ? event.data : event)}
-          </pre>
-        </li>
+        <TechnicalEvent key={event.id} event={event} />
       ))}
     </ol>
   );
 }
+
+const TechnicalEvent = memo(function TechnicalEvent({ event }: { event: ChatEvent }) {
+  const time = new Date(event.at).toISOString();
+  return (
+    <li className={cn("rounded-md border bg-muted/30 px-3 py-2", SETTLED_ROW)}>
+      <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+        <span className="font-mono font-medium">{event.kind === "other" ? event.type : event.kind}</span>
+        <time className="text-muted-foreground" dateTime={time}>
+          {time.slice(11, 19)} UTC
+        </time>
+      </div>
+      <pre className="mt-1 max-h-60 overflow-auto font-mono text-[11px] whitespace-pre-wrap break-words text-muted-foreground">
+        {toolText(event.kind === "other" ? event.data : event)}
+      </pre>
+    </li>
+  );
+});

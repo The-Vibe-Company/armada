@@ -4,7 +4,7 @@ import { capabilities } from "@armada/core/machine-capabilities";
 import { CopyIcon, ExternalLinkIcon, Loader2Icon, MoreHorizontalIcon, SquareIcon, Trash2Icon } from "lucide-react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { useActionState, useCallback, useState } from "react";
+import { useActionState, useCallback, useRef, useState } from "react";
 import { deleteSandbox, stopSandbox } from "@/app/actions/sandboxes";
 import {
   AlertDialog,
@@ -50,6 +50,7 @@ export function SandboxRowMenu({
   const toast = useToast();
   const [dialog, setDialog] = useState<{ open: boolean; kind: "stop" | "delete" }>({ open: false, kind: "stop" });
 
+  const trigger = useRef<HTMLButtonElement>(null);
   const caps = capabilities(provider);
   const canStop = canManage && CAN_STOP.includes(status);
   const canDelete = canManage && caps.launchSource === "host" && CAN_DELETE.includes(status);
@@ -79,6 +80,7 @@ export function SandboxRowMenu({
       <DropdownMenu>
         <DropdownMenuTrigger asChild>
           <Button
+            ref={trigger}
             variant="ghost"
             size="icon-sm"
             aria-label={`Actions for ${name}`}
@@ -122,43 +124,49 @@ export function SandboxRowMenu({
         </DropdownMenuContent>
       </DropdownMenu>
 
-      <AlertDialog
-        open={dialog.open}
-        onOpenChange={(open) => {
-          if (!open && !pending) setDialog((cur) => ({ ...cur, open: false }));
-        }}
-      >
-        <AlertDialogContent
-          onEscapeKeyDown={(event) => {
-            if (pending) event.preventDefault();
+      {dialog.open && (
+        <AlertDialog
+          open
+          onOpenChange={(open) => {
+            if (!open && !pending) setDialog((cur) => ({ ...cur, open: false }));
           }}
         >
-          <AlertDialogHeader>
-            <AlertDialogTitle>
-              {dialog.kind === "delete" ? "Delete this sandbox?" : "Stop this sandbox?"}
-            </AlertDialogTitle>
-            <AlertDialogDescription>
-              {dialog.kind === "delete"
-                ? "Its container and workspace are removed from the host for good. This cannot be undone."
-                : caps.stopRetention === "container"
-                  ? "The container stops and its workspace stays on the host."
-                  : "The machine is removed. Its disk and conversations are kept, so you can resume later."}
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel disabled={pending}>Cancel</AlertDialogCancel>
-            <form action={submitAction} className="w-full sm:w-auto">
-              <input type="hidden" name="sandbox" value={id} />
-              <input type="hidden" name="kind" value={dialog.kind} />
-              {dialog.kind === "delete" && <input type="hidden" name="stay" value="1" />}
-              <Button type="submit" variant="destructive" disabled={pending} className="w-full sm:w-auto">
-                {pending && <Loader2Icon aria-hidden="true" className="motion-safe:animate-spin" />}
-                {dialog.kind === "delete" ? "Delete sandbox" : "Stop sandbox"}
-              </Button>
-            </form>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
+          <AlertDialogContent
+            onCloseAutoFocus={(event) => {
+              event.preventDefault();
+              trigger.current?.focus();
+            }}
+            onEscapeKeyDown={(event) => {
+              if (pending) event.preventDefault();
+            }}
+          >
+            <AlertDialogHeader>
+              <AlertDialogTitle>
+                {dialog.kind === "delete" ? "Delete this sandbox?" : "Stop this sandbox?"}
+              </AlertDialogTitle>
+              <AlertDialogDescription>
+                {dialog.kind === "delete"
+                  ? "Its container and workspace are removed from the host for good. This cannot be undone."
+                  : caps.stopRetention === "container"
+                    ? "The container stops and its workspace stays on the host."
+                    : "The machine is removed. Its disk and conversations are kept, so you can resume later."}
+              </AlertDialogDescription>
+            </AlertDialogHeader>
+            <AlertDialogFooter>
+              <AlertDialogCancel disabled={pending}>Cancel</AlertDialogCancel>
+              <form action={submitAction} className="w-full sm:w-auto">
+                <input type="hidden" name="sandbox" value={id} />
+                <input type="hidden" name="kind" value={dialog.kind} />
+                {dialog.kind === "delete" && <input type="hidden" name="stay" value="1" />}
+                <Button type="submit" variant="destructive" disabled={pending} className="w-full sm:w-auto">
+                  {pending && <Loader2Icon aria-hidden="true" className="motion-safe:animate-spin" />}
+                  {dialog.kind === "delete" ? "Delete sandbox" : "Stop sandbox"}
+                </Button>
+              </form>
+            </AlertDialogFooter>
+          </AlertDialogContent>
+        </AlertDialog>
+      )}
     </>
   );
 }

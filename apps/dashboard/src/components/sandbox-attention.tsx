@@ -7,7 +7,7 @@ import {
   CopyRecoveryCommand,
   PushSandboxWork,
   SandboxAttentionActions,
-  SandboxAttentionRefresh,
+  SandboxAttentionUpdates,
 } from "@/components/sandbox-attention-actions";
 import { OutcomeBadge, OutcomeDetail } from "@/components/task-outcome";
 import { Button } from "@/components/ui/button";
@@ -32,7 +32,14 @@ export async function SandboxAttention({
 }) {
   const gateway = viewerGateway(viewer);
   let turn: TurnSummary | null = null;
-  if (gateway) {
+  const preserved = preservationView(sandbox.preservation_note, sandbox.status, sandbox.id, true);
+  const host = sandbox.status === "failed" && capabilities(sandbox.provider).launchSource === "host";
+  const needsTurn =
+    sandbox.status === "ready" ||
+    sandbox.status === "running" ||
+    (sandbox.status === "failed" && (!host || Boolean(sandbox.task_outcome))) ||
+    (sandbox.status === "stopped" && preserved?.kind !== "preserved" && Boolean(sandbox.task_outcome));
+  if (gateway && needsTurn) {
     try {
       const page = parseEventPage(await gateway.logs(sandbox.id, null, { all: true, limit: 500 }));
       if (!page.hasMore) turn = summarizeEvents(page.events, sandbox.conversation_ids.at(-1));
@@ -43,7 +50,6 @@ export async function SandboxAttention({
   const diagnostic = sandbox.status === "failed" ? await startupFailure : null;
   const dockerReason = diagnostic?.reason ?? (diagnostic?.oomKilled ? "oom_killed" : undefined);
   const view = sandboxAttention(sandbox, turn, new Date());
-  const preserved = preservationView(sandbox.preservation_note, sandbox.status, sandbox.id, true);
   let title: string | null = null;
   let detail: string | null = null;
   let action: React.ReactNode = null;
@@ -52,10 +58,9 @@ export async function SandboxAttention({
     title = "Workspace reclaimed";
     detail = reclaimed;
   } else if (sandbox.status === "failed") {
-    const hostFailure =
-      capabilities(sandbox.provider).launchSource === "host"
-        ? describeSandboxFailure(dockerReason ?? sandbox.status_reason ?? sandbox.lifecycle_error)
-        : null;
+    const hostFailure = host
+      ? describeSandboxFailure(dockerReason ?? sandbox.status_reason ?? sandbox.lifecycle_error)
+      : null;
     const repositoryAccess =
       hostFailure &&
       /^Repository [\w.-]+ (?:needs a GitHub connection with read access|could not be verified as public before launch)\./.test(
@@ -145,7 +150,7 @@ export async function SandboxAttention({
   }
   return (
     <>
-      <SandboxAttentionRefresh />
+      <SandboxAttentionUpdates initialStatus={sandbox.status} />
       {title && (
         <section
           data-sandbox-attention={view.attention ?? "failed"}

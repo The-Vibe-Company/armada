@@ -24,6 +24,16 @@ function ago(count: number, unit: string): string {
   return `${count} ${unit}${count === 1 ? "" : "s"} ago`;
 }
 
+const localTimeFormat = new Intl.DateTimeFormat("en", {
+  year: "numeric",
+  month: "short",
+  day: "numeric",
+  hour: "numeric",
+  minute: "2-digit",
+  timeZoneName: "short",
+});
+const localTimeZone = localTimeFormat.resolvedOptions().timeZone;
+
 /**
  * The exact moment in the zone of the runtime it runs in, with that zone: "Nov 8, 2026, 11:05 AM GMT+1
  * (Europe/Paris)". Only shown in the browser (a tooltip mounts once opened), so it is the viewer's own zone. Null when
@@ -32,13 +42,5 @@ function ago(count: number, unit: string): string {
 export function exactLocalTime(iso: string): string | null {
   const date = new Date(iso);
   if (Number.isNaN(date.getTime())) return null;
-  const format = new Intl.DateTimeFormat("en", {
-    year: "numeric",
-    month: "short",
-    day: "numeric",
-    hour: "numeric",
-    minute: "2-digit",
-    timeZoneName: "short",
-  });
-  return `${format.format(date)} (${format.resolvedOptions().timeZone})`;
+  return `${localTimeFormat.format(date)} (${localTimeZone})`;
 }

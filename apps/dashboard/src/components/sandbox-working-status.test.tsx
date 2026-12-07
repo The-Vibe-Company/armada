@@ -2,6 +2,7 @@ import { afterEach, expect, mock, spyOn, test } from "bun:test";
 import { MODEL_CATALOG } from "@armada/core";
 import { AppRouterContext, type AppRouterInstance } from "next/dist/shared/lib/app-router-context.shared-runtime";
 import { PathnameContext, SearchParamsContext } from "next/dist/shared/lib/hooks-client-context.shared-runtime";
+import { Profiler } from "react";
 import { renderToReadableStream, renderToString } from "react-dom/server";
 import { act, create, type ReactTestRenderer } from "react-test-renderer";
 import SandboxesPage from "@/app/(app)/sandboxes/page";
@@ -22,12 +23,14 @@ import type { SandboxListMetadata } from "@/lib/sandbox-access";
 import * as supabase from "@/lib/supabase/server";
 import { NavLinks } from "./nav-links";
 import { SandboxAttention } from "./sandbox-attention";
+import { SandboxAttentionRefresh, SandboxAttentionUpdates } from "./sandbox-attention-actions";
 import { SandboxChat, SandboxThreadStateProvider, ThreadSandboxState } from "./sandbox-chat";
 import { SandboxListRows } from "./sandbox-list";
 import { SandboxListLiveSync } from "./sandbox-list-live-sync";
 import { SandboxListTabs } from "./sandbox-list-tabs";
 import { SandboxRowMenu } from "./sandbox-row-menu";
 import { SandboxState } from "./sandbox-state";
+import { type LiveThreadState, ThreadStateContext } from "./sandbox-thread-state";
 
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
 const orig = {
@@ -99,6 +102,35 @@ test("Sandbox Attention renders the projected Docker OOM reason and exit code", 
   expect(html).toMatch(/Container exit code (?:<!-- -->)?137</);
 });
 
+test("attention refresh follows wake and stop reported by the live thread", async () => {
+  let refreshes = 0;
+  const viewRouter = { ...router, refresh: () => ++refreshes };
+  const render = (status: LiveThreadState["status"]) => {
+    const live = { status, idlePaused: false, statusMessage: null, hasLiveStatus: true, turnRunning: false };
+    return (
+      <AppRouterContext.Provider value={viewRouter}>
+        <ThreadStateContext.Provider value={{ live, setLive: noop }}>
+          <SandboxAttentionUpdates initialStatus="stopped" />
+        </ThreadStateContext.Provider>
+      </AppRouterContext.Provider>
+    );
+  };
+  let renderer!: ReactTestRenderer;
+  await act(async () => {
+    renderer = create(render("stopped"));
+  });
+  expect(renderer.root.findAllByType(SandboxAttentionRefresh)).toHaveLength(0);
+  await act(async () => renderer.update(render("ready")));
+  expect(renderer.root.findAllByType(SandboxAttentionRefresh)).toHaveLength(1);
+  expect(refreshes).toBe(1);
+  for (const status of ["stopped", "failed", "deleted"] as const) {
+    await act(async () => renderer.update(render(status)));
+    expect(renderer.root.findAllByType(SandboxAttentionRefresh)).toHaveLength(0);
+  }
+  expect(refreshes).toBe(3);
+  await act(async () => renderer.unmount());
+});
+
 test("SandboxState shows green pulsing Working across working states and never on idle or non-working states", () => {
   const workingCases: Parameters<typeof SandboxState>[0][] = [
     { status: "ready", activityLabel: "Working" },
@@ -167,18 +199,19 @@ test("NavLinks skips redundant SSR mount poll, broadcasts live fingerprint chang
   const urls: string[] = [];
   let refreshes = 0;
   const spyRouter = { ...router, refresh: () => (refreshes += 1) } satisfies AppRouterInstance;
-  const { windowEvents } = installDom(async (input) => {
+  let navCommits = 0;
+  const { windowEvents, documentEvents } = installDom(async (input) => {
     urls.push(String(input));
     const rows = responses[Math.min(urls.length - 1, responses.length - 1)]!;
     return Response.json(rows, { headers: { "X-Live-Count": String(rows.length) } });
   });
   let renderer!: ReactTestRenderer;
-  await act(async () => {
-    renderer = create(
-      <TooltipProvider>
-        <AppRouterContext.Provider value={spyRouter}>
-          <PathnameContext.Provider value="/sandboxes">
-            <SidebarProvider>
+  const view = () => (
+    <TooltipProvider>
+      <AppRouterContext.Provider value={spyRouter}>
+        <PathnameContext.Provider value="/sandboxes">
+          <SidebarProvider>
+            <Profiler id="nav" onRender={() => navCommits++}>
               <NavLinks
                 organizationId="org-1"
                 initialLive={{
@@ -186,18 +219,25 @@ test("NavLinks skips redundant SSR mount poll, broadcasts live fingerprint chang
                   rows: [{ id: "s1", label: "modal-working", status: "ready", working: false }],
                 }}
               />
-              <SandboxListLiveSync organizationId="org-1" />
-            </SidebarProvider>
-          </PathnameContext.Provider>
-        </AppRouterContext.Provider>
-      </TooltipProvider>,
-    );
+            </Profiler>
+            <SandboxListLiveSync organizationId="org-1" />
+          </SidebarProvider>
+        </PathnameContext.Provider>
+      </AppRouterContext.Provider>
+    </TooltipProvider>
+  );
+  await act(async () => {
+    renderer = create(view());
   });
   expect(urls).toEqual([]);
   expect(refreshes).toBe(0);
   expect(renderer.root.findByProps({ href: "/sandboxes/s1" }).props.title).toBe("modal-working · Waiting for you");
   await act(async () => {
-    windowEvents.dispatchEvent(new CustomEvent(LIVE_FLEET_REFRESH_EVENT));
+    windowEvents.dispatchEvent(new Event("focus"));
+    documentEvents.dispatchEvent(new Event("visibilitychange"));
+  });
+  await act(async () => {
+    documentEvents.dispatchEvent(new Event("visibilitychange"));
   });
   expect(urls).toEqual(["/api/fleet/live?organizationId=org-1"]);
   expect(refreshes).toBe(1);
@@ -208,21 +248,30 @@ test("NavLinks skips redundant SSR mount poll, broadcasts live fingerprint chang
   expect(idleLink.props.title).toBe("modal-idle · Waiting for you");
   expect(renderer.root.findAllByProps({ "data-pulse": true })).toHaveLength(3);
   expect(idleLink.findAllByProps({ "data-pulse": true })).toHaveLength(0);
+  const commitsAfterChange = navCommits;
+  expect(commitsAfterChange).toBeGreaterThan(0);
   await act(async () => {
     windowEvents.dispatchEvent(new CustomEvent(LIVE_FLEET_REFRESH_EVENT));
   });
   expect(urls).toHaveLength(2);
+  expect(navCommits).toBe(commitsAfterChange);
   expect(refreshes).toBe(1);
+  await act(async () => renderer.update(view()));
+  expect(renderer.root.findByProps({ href: "/sandboxes/s1" }).props.title).toBe("modal-working · Waiting for you");
+  await act(async () => {
+    windowEvents.dispatchEvent(new Event("focus"));
+  });
+  expect(urls).toHaveLength(2);
   await act(async () => {
     windowEvents.dispatchEvent(new CustomEvent(LIVE_FLEET_REFRESH_EVENT));
   });
   expect(urls).toHaveLength(3);
-  expect(refreshes).toBe(2);
+  expect(refreshes).toBe(1);
   expect(renderer.root.findByProps({ href: "/sandboxes/s1" }).props.title).toBe("modal-working · Waiting for you");
   await act(async () => {
     windowEvents.dispatchEvent(new CustomEvent(LIVE_FLEET_CHANGE_EVENT, { detail: { organizationId: "org-2" } }));
   });
-  expect(refreshes).toBe(2);
+  expect(refreshes).toBe(1);
   await act(async () => renderer.unmount());
 
   const mobileUrls: string[] = [];
@@ -941,7 +990,7 @@ test("SandboxChat hydrates synchronously from LRU cache and supports 0ms optimis
   }
 });
 
-test("SandboxChat observes inner <ol>, stays pinned on tool updates, smoothly collapses ToolGroup with elapsed timer, and supports composer auto-focus, auto-grow and shortcuts", async () => {
+test("SandboxChat observes inner <ol>, stays pinned on tool updates, unmounts collapsed tool rows, and supports the composer shortcuts and CSS sizing", async () => {
   const [sandboxA, sandboxB, t0] = [
     "55555555-5555-4555-8555-555555555555",
     "66666666-6666-4666-8666-666666666666",
@@ -1018,7 +1067,7 @@ test("SandboxChat observes inner <ol>, stays pinned on tool updates, smoothly co
   /* oxlint-enable landmines-testing/no-test-doubles */
 
   const [scroller, focusCalls] = [{ scrollTop: 0, scrollHeight: 400, clientHeight: 200 }, [] as unknown[]];
-  const taNode = { style: { height: "", overflowY: "" }, scrollHeight: 88, focus: (o?: unknown) => focusCalls.push(o) };
+  const taNode = { focus: (o?: unknown) => focusCalls.push(o) };
   const stubs: Record<string, unknown> = {
     ol: { tagName: "OL" },
     form: { elements: { namedItem: () => null }, reset: noop, requestSubmit: noop },
@@ -1039,11 +1088,7 @@ test("SandboxChat observes inner <ol>, stays pinned on tool updates, smoothly co
       renderer = mountChat(sandboxA, "running", router, nodeMock);
     });
     expect(observed).toEqual(expect.arrayContaining([scroller, stubs.ol]));
-    expect([scroller.scrollTop, focusCalls, taNode.style]).toEqual([
-      400,
-      [{ preventScroll: true }],
-      { height: "88px", overflowY: "hidden" },
-    ]);
+    expect([scroller.scrollTop, focusCalls]).toEqual([400, [{ preventScroll: true }]]);
 
     scroller.scrollHeight = 520;
     await act(async () => onResize?.());
@@ -1068,12 +1113,16 @@ test("SandboxChat observes inner <ol>, stays pinned on tool updates, smoothly co
         lastEventId: "3",
         data: JSON.stringify({ id: "3", sandboxId: sandboxA, sequence: "3", kind: "runtime_event", event: done }),
       });
+      streams[0]!.onmessage?.({
+        lastEventId: "4",
+        data: JSON.stringify({ id: "4", kind: "transition", status: "running" }),
+      });
     });
     expect([
       scroller.scrollTop,
       renderer.root.findAllByProps({ "data-tool-elapsed": true }).length,
-      renderer.root.findByProps({ "data-tool-group-body": "closed" }).props.className.includes("grid-rows-[0fr]"),
-    ]).toEqual([600, 0, true]);
+      renderer.root.findAllByProps({ "data-tool": "Bash" }).length,
+    ]).toEqual([600, 0, 0]);
 
     await act(async () => renderer.unmount());
     await act(async () => {
@@ -1081,9 +1130,10 @@ test("SandboxChat observes inner <ol>, stays pinned on tool updates, smoothly co
     });
     expect(focusCalls).toHaveLength(2);
 
-    taNode.scrollHeight = 400;
     await act(async () => ta().props.onChange({ target: { value: "Line 1\nLine 2" } }));
-    expect(taNode.style).toEqual({ height: "240px", overflowY: "auto" });
+    expect(ta().props.className).toContain("field-sizing-content");
+    expect(ta().props.className).toContain("max-h-60");
+    expect(renderer.root.findByProps({ "aria-label": "Message the agent" }).props.onChange).toBeUndefined();
 
     let prevented = false;
     await act(async () =>
@@ -1091,9 +1141,8 @@ test("SandboxChat observes inner <ol>, stays pinned on tool updates, smoothly co
     );
     expect([prevented, sent]).toEqual([false, []]);
 
-    taNode.scrollHeight = 44;
     await act(async () => ta().props.onKeyDown(key("Enter", { preventDefault: () => (prevented = true) })));
-    expect([prevented, ta().props.value, taNode.style]).toEqual([true, "", { height: "44px", overflowY: "hidden" }]);
+    expect([prevented, ta().props.value]).toEqual([true, ""]);
 
     await act(async () => ta().props.onChange({ target: { value: "Second" } }));
     await act(async () => ta().props.onKeyDown(key("Enter", { metaKey: true })));
