@@ -89,7 +89,7 @@ test("Docker snapshot launch summarizes authorized default tools", async () => {
 test("empty Docker machine launch exposes the same authorized tools", async () => {
   const { renderToStaticMarkup } = await import("react-dom/server");
   const { AppRouterContext } = await import("next/dist/shared/lib/app-router-context.shared-runtime");
-  const { DockerLaunchForm } = await import("../src/components/docker-launch");
+  const { DockerLaunchForm } = await import("../src/components/docker-launch-form");
   const { Dialog } = await import("../src/components/ui/dialog");
   const markup = renderToStaticMarkup(
     createElement(

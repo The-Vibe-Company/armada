@@ -1,19 +1,10 @@
 "use client";
 
-import {
-  ArrowLeftIcon,
-  ArrowUpDownIcon,
-  CheckIcon,
-  ChevronRightIcon,
-  ListFilterIcon,
-  SearchIcon,
-  Trash2Icon,
-  XIcon,
-} from "lucide-react";
+import { ArrowUpDownIcon, CheckIcon, ListFilterIcon, SearchIcon, XIcon } from "lucide-react";
+import dynamic from "next/dynamic";
 import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useRef, useState, useTransition } from "react";
 import { Button } from "@/components/ui/button";
-import { Command, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList } from "@/components/ui/command";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -33,6 +24,11 @@ import {
 } from "@/lib/sandbox-filters";
 import { shouldIgnoreGlobalShortcut } from "@/lib/shortcut";
 import { cn } from "@/lib/utils";
+
+const SandboxFilterMenu = dynamic(
+  () => import("@/components/sandbox-filter-menu").then((module) => module.SandboxFilterMenu),
+  { ssr: false },
+);
 
 const FACETS_ORDER: readonly Facet[] = ["status", "harness", "provider", "model", "owner", "size"];
 const LABELS: Record<Facet, string> = {
@@ -94,8 +90,6 @@ export function SandboxExplorerBar({
   const [tab, setTab] = useState(activity);
   const [query, setQuery] = useState(filters.q);
   const [filterOpen, setFilterOpen] = useState(false);
-  const [facet, setFacet] = useState<Facet | null>(null);
-  const [filterQuery, setFilterQuery] = useState("");
   const [pending, startTransition] = useTransition();
   const [showPending, setShowPending] = useState(false);
   const searchRef = useRef<HTMLInputElement>(null);
@@ -181,8 +175,6 @@ export function SandboxExplorerBar({
     if (blur) searchRef.current?.blur();
   }
 
-  const showOpt = (k: Facet, v: string) =>
-    !(k === "status" && v === "deleted") && !(k === "owner" && showScopeToggle && v === "me");
   const isMine = current.owner.includes("me");
   const deletedOn = current.status.includes("deleted");
   const chips = FACETS_ORDER.flatMap((key) =>
@@ -191,27 +183,6 @@ export function SandboxExplorerBar({
       .map((value) => ({ key, value, label: options[key].find((item) => item.value === value)?.label ?? value })),
   );
   const sortLabel = SORTS.find(([v]) => v === current.sort)?.[1] ?? "Newest";
-  const needle = filterQuery.trim().toLocaleLowerCase();
-  const match = (opt: FacetOption) =>
-    !needle || opt.label.toLocaleLowerCase().includes(needle) || opt.value.toLocaleLowerCase().includes(needle);
-  const groups = facet
-    ? [
-        {
-          key: facet,
-          heading: facet === "owner" ? "Everyone in this organization" : LABELS[facet],
-          items: options[facet].filter((o) => showOpt(facet, o.value) && match(o)),
-        },
-      ]
-    : needle
-      ? FACETS_ORDER.map((k) => ({
-          key: k,
-          heading: LABELS[k],
-          items: options[k].filter(
-            (o) => showOpt(k, o.value) && (LABELS[k].toLocaleLowerCase().includes(needle) || match(o)),
-          ),
-        })).filter((g) => g.items.length > 0)
-      : [];
-  const showDeletedSearch = !facet && Boolean(needle) && "deleted sandboxes".includes(needle);
 
   return (
     <section
@@ -316,16 +287,7 @@ export function SandboxExplorerBar({
             )}
           </div>
 
-          <Popover
-            open={filterOpen}
-            onOpenChange={(next) => {
-              setFilterOpen(next);
-              if (!next) {
-                setFacet(null);
-                setFilterQuery("");
-              }
-            }}
-          >
+          <Popover open={filterOpen} onOpenChange={setFilterOpen}>
             <PopoverTrigger asChild>
               <Button variant="outline" className="h-9 gap-1.5 px-2.5" aria-label="Filter sandboxes">
                 <ListFilterIcon className="size-3.5" aria-hidden="true" />
@@ -342,108 +304,18 @@ export function SandboxExplorerBar({
               </Button>
             </PopoverTrigger>
             <PopoverContent align="end" aria-label="Sandbox filters" className="w-[272px] p-0">
-              <Command label="Filter sandboxes" shouldFilter={false}>
-                {facet && (
-                  <div className="flex items-center gap-1 border-b px-2 py-1.5">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setFacet(null);
-                        setFilterQuery("");
-                      }}
-                      className="inline-flex items-center gap-1.5 rounded-sm px-1.5 py-0.5 text-xs font-medium text-muted-foreground outline-none fine-hover:bg-accent fine-hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
-                    >
-                      <ArrowLeftIcon className="size-3.5" aria-hidden="true" />
-                      Back
-                    </button>
-                    <span className="ml-auto pr-1 text-xs font-medium text-foreground">{LABELS[facet]}</span>
-                  </div>
-                )}
-                <CommandInput
-                  autoFocus
-                  placeholder={facet ? `Find ${LABELS[facet].toLowerCase()}…` : "Filter by facet or value…"}
-                  value={filterQuery}
-                  onValueChange={setFilterQuery}
-                  onKeyDown={(e) => {
-                    if (e.key === "Backspace" && !filterQuery && facet) {
-                      e.preventDefault();
-                      setFacet(null);
-                    }
-                  }}
-                  className="h-9"
+              {filterOpen && (
+                <SandboxFilterMenu
+                  facetsOrder={FACETS_ORDER}
+                  labels={LABELS}
+                  current={current}
+                  options={options}
+                  deletedCount={deletedCount}
+                  deletedOn={deletedOn}
+                  showScopeToggle={showScopeToggle}
+                  onToggleFacet={toggleFacet}
                 />
-                <CommandList>
-                  {facet || needle ? (
-                    groups.some((g) => g.items.length > 0) || showDeletedSearch ? (
-                      <>
-                        {groups.map(({ key, heading, items }) =>
-                          items.length ? (
-                            <CommandGroup key={key} heading={heading}>
-                              {items.map((opt) => (
-                                <OptionItem
-                                  key={`${key}:${opt.value}`}
-                                  facet={key}
-                                  option={opt}
-                                  checked={current[key].includes(opt.value)}
-                                  onSelect={() => toggleFacet(key, opt.value)}
-                                />
-                              ))}
-                            </CommandGroup>
-                          ) : null,
-                        )}
-                        {showDeletedSearch && (
-                          <CommandGroup heading="Archive">
-                            <DeletedItem
-                              checked={deletedOn}
-                              count={deletedCount}
-                              onSelect={() => toggleFacet("status", "deleted")}
-                            />
-                          </CommandGroup>
-                        )}
-                      </>
-                    ) : (
-                      <CommandEmpty>No options found.</CommandEmpty>
-                    )
-                  ) : (
-                    <>
-                      <CommandGroup>
-                        {FACETS_ORDER.map((k) => {
-                          const n = current[k].filter((v) => showOpt(k, v)).length;
-                          return (
-                            <CommandItem
-                              key={k}
-                              value={LABELS[k]}
-                              onSelect={() => {
-                                setFacet(k);
-                                setFilterQuery("");
-                              }}
-                              className="cursor-pointer justify-between"
-                            >
-                              <span>{LABELS[k]}</span>
-                              <span className="flex items-center gap-1.5">
-                                {n > 0 && (
-                                  <span className="inline-flex h-4 min-w-4 items-center justify-center rounded-sm bg-secondary px-1 font-mono text-[11px] tabular-nums">
-                                    {n}
-                                  </span>
-                                )}
-                                <ChevronRightIcon className="size-3.5 text-muted-foreground" aria-hidden="true" />
-                              </span>
-                            </CommandItem>
-                          );
-                        })}
-                      </CommandGroup>
-                      <hr className="my-1 border-0 border-t border-border" />
-                      <CommandGroup>
-                        <DeletedItem
-                          checked={deletedOn}
-                          count={deletedCount}
-                          onSelect={() => toggleFacet("status", "deleted")}
-                        />
-                      </CommandGroup>
-                    </>
-                  )}
-                </CommandList>
-              </Command>
+              )}
             </PopoverContent>
           </Popover>
 
@@ -513,51 +385,5 @@ export function SandboxExplorerBar({
         {pending ? "Updating sandboxes" : "Sandboxes updated"}
       </p>
     </section>
-  );
-}
-
-function CheckBox({ checked }: { checked: boolean }) {
-  return (
-    <span
-      aria-hidden="true"
-      className={cn(
-        "flex size-4 shrink-0 items-center justify-center rounded-sm border",
-        checked && "border-foreground bg-foreground text-background",
-      )}
-    >
-      {checked && <CheckIcon className="size-3" />}
-    </span>
-  );
-}
-
-function OptionItem({
-  facet,
-  option,
-  checked,
-  onSelect,
-}: {
-  facet: Facet;
-  option: FacetOption;
-  checked: boolean;
-  onSelect: () => void;
-}) {
-  return (
-    <CommandItem value={`${facet}:${option.value} ${option.label}`} onSelect={onSelect} className="cursor-pointer">
-      <CheckBox checked={checked} />
-      <span className="min-w-0 flex-1 truncate">{option.label}</span>
-      <span className="sr-only">{checked ? "Filter applied" : "Filter not applied"}</span>
-      <span className="font-mono text-[11px] text-muted-foreground tabular-nums">{option.count}</span>
-    </CommandItem>
-  );
-}
-
-function DeletedItem({ checked, count, onSelect }: { checked: boolean; count: number; onSelect: () => void }) {
-  return (
-    <CommandItem value="Deleted sandboxes" onSelect={onSelect} className="cursor-pointer">
-      <CheckBox checked={checked} />
-      <Trash2Icon className="size-3.5 text-muted-foreground" aria-hidden="true" />
-      <span className="min-w-0 flex-1 truncate">Deleted sandboxes</span>
-      <span className="font-mono text-[11px] text-muted-foreground tabular-nums">({count})</span>
-    </CommandItem>
   );
 }

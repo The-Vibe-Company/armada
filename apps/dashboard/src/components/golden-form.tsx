@@ -2,9 +2,9 @@
 
 import { type GoldenBuildStatus, isSandboxProvider, parseGoldenConfig, type SandboxProviderId } from "@armada/core";
 import { CheckCircle2Icon, CircleAlertIcon, Loader2Icon, LockIcon, PlusIcon, Trash2Icon } from "lucide-react";
+import dynamic from "next/dynamic";
 import { useRouter } from "next/navigation";
 import {
-  type ComponentProps,
   type FormEvent,
   startTransition,
   useActionState,
@@ -23,7 +23,7 @@ import {
 } from "@/app/actions/goldens";
 import { SnapshotDetails, SnapshotPlacementWord, useSnapshotPlacement } from "@/components/docker-snapshot-forms";
 import { GitHubRepoPickerButton } from "@/components/github-repo-picker";
-import { LaunchDialog } from "@/components/launch-dialog";
+import type { LaunchProps } from "@/components/launch-dialog";
 import { LaunchChoice } from "@/components/launch-surface";
 import { Button } from "@/components/ui/button";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
@@ -47,9 +47,13 @@ import { ITEM_PARAM } from "@/lib/resource-list";
 import { snapshotBuildFeedback } from "@/lib/snapshot-build-feedback";
 import { cn } from "@/lib/utils";
 
+const LaunchDialog = dynamic(() => import("@/components/launch-dialog").then((module) => module.LaunchDialog), {
+  ssr: false,
+});
+
 type Props = {
   mode: "create" | "update";
-  launch?: Omit<ComponentProps<typeof LaunchDialog>, "golden" | "provider" | "repositories">;
+  launch?: Omit<LaunchProps, "golden" | "provider" | "repositories">;
   githubConnected?: boolean;
   replacements?: { id: string; name: string; visibility: "org" | "private" }[];
   orgId: string;

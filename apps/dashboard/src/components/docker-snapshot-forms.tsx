@@ -2,21 +2,12 @@
 
 import { type DockerSnapshotRecord, parseSnapshotConfig } from "@armada/core";
 import { LockIcon } from "lucide-react";
+import dynamic from "next/dynamic";
 import { useRouter } from "next/navigation";
-import {
-  type ComponentProps,
-  createContext,
-  type ReactNode,
-  useCallback,
-  useContext,
-  useEffect,
-  useId,
-  useRef,
-  useState,
-} from "react";
+import { createContext, type ReactNode, useCallback, useContext, useEffect, useId, useRef, useState } from "react";
 import { buildDockerSnapshot, rebuildDockerSnapshot, removeDockerSnapshot } from "@/app/actions/docker-snapshots";
 import { GitHubRepoPickerButton } from "@/components/github-repo-picker";
-import { LaunchDialog } from "@/components/launch-dialog";
+import type { LaunchProps } from "@/components/launch-dialog";
 import { LaunchChoice } from "@/components/launch-surface";
 import {
   AlertDialog,
@@ -48,6 +39,10 @@ import { type DockerHost, hostBuildBlocker } from "@/lib/docker-hosts";
 import { applyRepoSelectionToRows } from "@/lib/github-repos";
 import { goldenRequest, MAX_GOLDEN_REPOS, type RepoRow } from "@/lib/golden-form";
 import { embeddedSnapshotParams } from "@/lib/launch-repositories";
+
+const LaunchDialog = dynamic(() => import("@/components/launch-dialog").then((module) => module.LaunchDialog), {
+  ssr: false,
+});
 
 const phaseLabels: Record<NonNullable<DockerSnapshotRecord["progress"]>["phase"], string> = {
   pulling_base: "Pulling base image",
@@ -141,7 +136,7 @@ export function SnapshotCreateChoice({
   snapshots?: DockerSnapshotRecord[];
   embedded?: EmbeddedSnapshotBuild | undefined;
   initialPlacement?: string | undefined;
-  launch?: Omit<ComponentProps<typeof LaunchDialog>, "golden" | "provider" | "repositories" | "snapshotId">;
+  launch?: Omit<LaunchProps, "golden" | "provider" | "repositories" | "snapshotId">;
 }) {
   const cloud = (Object.keys(cloudForms) as ("boat" | "modal")[]).slice(0, 1);
   const [provider, setProvider] = useState<string>(
@@ -225,7 +220,7 @@ function DockerSnapshotForm({
   githubConnected?: boolean;
   snapshots?: DockerSnapshotRecord[];
   embedded?: EmbeddedSnapshotBuild | undefined;
-  launch?: Omit<ComponentProps<typeof LaunchDialog>, "golden" | "provider" | "repositories" | "snapshotId">;
+  launch?: Omit<LaunchProps, "golden" | "provider" | "repositories" | "snapshotId">;
 }) {
   const placement = useSnapshotPlacement();
   const [hostId, setHostId] = useState(hosts.find((host) => host.state === "online")?.id ?? "");
@@ -721,7 +716,7 @@ export function SnapshotRebuildDialog({
             new snapshot entry. The old snapshot stays unchanged and available to launch.
           </DialogDescription>
         </DialogHeader>
-        <SnapshotRebuildForm orgId={orgId} snapshotId={snapshotId} onAccepted={accepted} />
+        {open && <SnapshotRebuildForm orgId={orgId} snapshotId={snapshotId} onAccepted={accepted} />}
       </DialogContent>
     </Dialog>
   );

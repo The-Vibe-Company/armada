@@ -13,7 +13,7 @@ import type { Metadata } from "next";
 import Link from "next/link";
 import { notFound } from "next/navigation";
 import { type ReactNode, Suspense } from "react";
-import { ConnectionStatusBadge, ScopeBadge } from "@/components/connections";
+import { ConnectionStatusBadge, ScopeBadge } from "@/components/connection-badges";
 import { CopyButton } from "@/components/copy-button";
 import { InstalledSkills } from "@/components/installed-skills";
 import { LinkPendingIcon } from "@/components/link-pending";

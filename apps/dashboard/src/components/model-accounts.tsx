@@ -8,10 +8,8 @@ import {
   connectionPreset,
   type Harness,
   MODEL_CATALOG,
-  MORPH_MODEL_IDS,
   shellQuote,
 } from "@armada/core";
-import { ZAI_MODEL_IDS } from "@armada/core/zai-coding-plan";
 import {
   ChevronDownIcon,
   ChevronRightIcon,
@@ -29,6 +27,7 @@ import {
   UserIcon,
   UsersIcon,
 } from "lucide-react";
+import dynamic from "next/dynamic";
 import { useRouter } from "next/navigation";
 import { type ReactNode, useCallback, useEffect, useId, useRef, useState, useTransition } from "react";
 import {
@@ -47,8 +46,8 @@ import {
 } from "@/app/actions/model-accounts";
 import { SubmitButton } from "@/components/action-form";
 import { CatalogDrawer } from "@/components/catalog-drawer";
+import { ResultLine } from "@/components/connection-badges";
 import { PresetConnectionFields } from "@/components/connection-preset-fields";
-import { ResultLine } from "@/components/connections";
 import { CreateDialog, CreateDialogBody, CreateDialogFooter } from "@/components/create-dialog";
 import { Disclosure } from "@/components/disclosure";
 import { Empty } from "@/components/page-header";
@@ -1325,7 +1324,7 @@ function VisibilityDialog({
 }
 
 /** The pasted value: a password field for a token or key, a text area for a Codex auth.json. Never prefilled. */
-function PlanModelField({
+export function PlanModelField({
   kind,
   idPrefix,
   models,
@@ -1701,6 +1700,11 @@ function OpenCodeReplacementFields({ idPrefix }: { idPrefix: string }) {
 
 /* ---------------------------------------------------------------- add an account */
 
+const AddAccountPlanModels = dynamic(
+  () => import("@/components/add-account-plan-models").then((module) => module.AddAccountPlanModels),
+  { ssr: false },
+);
+
 /** Subscriptions sign in; every other connection starts from a provider preset (#1483). */
 const SUBSCRIPTION_KINDS = ACCOUNT_KINDS.filter(
   (value) => KIND_INFO[value].billing === "subscription" && !connectionPreset(value),
@@ -1981,9 +1985,7 @@ export function AddAccountDialog({
           )
         : secretFields}
       {kind === "zai" && <p className="text-xs text-muted-foreground">{info.hint}</p>}
-      {(kind === "morph" || kind === "zai") && (
-        <PlanModelField kind={kind} idPrefix={id} models={kind === "zai" ? ZAI_MODEL_IDS : MORPH_MODEL_IDS} />
-      )}
+      {(kind === "morph" || kind === "zai") && open && <AddAccountPlanModels kind={kind} idPrefix={id} />}
       <Label htmlFor={`${id}-default-account`} className="flex items-center gap-2 text-sm font-normal">
         <Checkbox id={`${id}-default-account`} name="default" value="on" />
         Make it the default for {info.harnessLabel}
