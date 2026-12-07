@@ -1,5 +1,17 @@
 # Changelog
 
+## [14.21.0](https://github.com/The-Vibe-Company/armada/compare/v14.20.2...v14.21.0) (2026-12-07)
+
+
+### Features
+
+* **pricing:** add Google Antigravity and Morph catalog pricing coverage ([#4553](https://github.com/The-Vibe-Company/armada/issues/4553)) ([6f9a2ce](https://github.com/The-Vibe-Company/armada/commit/6f9a2ce1709f400726e3c701a958ddf86e0dafa3))
+
+
+### Bug Fixes
+
+* **runtime:** capture opencode export via regular file to avoid pipe truncation ([#4550](https://github.com/The-Vibe-Company/armada/issues/4550)) ([2f5e2d3](https://github.com/The-Vibe-Company/armada/commit/2f5e2d37b1746859c85126437111bfacb9eff71d))
+
 ## [14.20.2](https://github.com/The-Vibe-Company/armada/compare/v14.20.1...v14.20.2) (2026-12-06)
 
 
