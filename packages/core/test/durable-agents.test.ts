@@ -1,7 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import {
   type CreateDurableAgentRequest,
-  capabilities,
   DURABLE_ACTOR_PROTOCOL,
   type DurableAgent,
   durableAgentOperations,
@@ -12,6 +11,7 @@ import {
   durableActorEvent,
   durableActorHttpRoutes,
 } from "@armada/core/contract";
+import { capabilities } from "@armada/core/machine-capabilities";
 
 const id = "abc12345-0000-4000-8000-000000000001";
 const orgId = "abc12345-0000-4000-8000-000000000002";

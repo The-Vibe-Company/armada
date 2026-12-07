@@ -88,7 +88,7 @@ export function capabilities(providerId: SandboxPlacementProviderId) {
   return machineCapabilities[providerId];
 }
 
-export function assertDurableVolumeSupported(provider: SandboxPlacementProviderId): void {
+export function assertDurableVolumeSupported(provider: SandboxPlacementProviderId) {
   if (!capabilities(provider).durableVolume) {
     throw new Error(`Provider '${provider}' does not support durable volumes.`);
   }

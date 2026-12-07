@@ -28,7 +28,6 @@ const idempotencyKey = z.string().regex(/^[A-Za-z0-9_-]{16,128}$/);
 const eventLabel = externalRef.max(128).regex(/\S/);
 const positiveInt = z.int32().positive();
 
-// A volume mount hides the target directory. Keep system and Armada runtime paths out of reach.
 const reservedMounts = [
   "/bin",
   "/dev",
@@ -140,7 +139,6 @@ const selfOperation = {
   readOnly: false,
 } as const;
 
-// These contracts are published through the route registry when the server implements them.
 export const durableAgentOperations = {
   create: {
     ...orgOperation,
