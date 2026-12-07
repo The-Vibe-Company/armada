@@ -14,6 +14,7 @@ const owners = [
   ["triggers", [`${server}/inbound-trigger-store.ts`, `${server}/inbound-trigger-admin.ts`]],
   ["trigger_deliveries", [`${server}/inbound-trigger-store.ts`]],
   ["trigger_admin_audit", [`${server}/inbound-trigger-admin.ts`]],
+  ["durable_agent*", [`${server}/durable-agents*.ts`]],
   ["jobs", [`${server}/jobs/store.ts`]],
   ["boat_runtime_extension_state", [`${server}/sandbox-lifecycle.ts`]],
   ["runtime_*", [`${server}/runtime-*.ts`]],
