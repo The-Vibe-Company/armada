@@ -8,6 +8,7 @@ const config: NextConfig = {
   // @armada/core ships TypeScript source, which Next compiles with the app.
   transpilePackages: ["@armada/core"],
   reactStrictMode: true,
+  reactCompiler: true,
   poweredByHeader: false,
   // Pages renamed for what they hold: the Build pages (#808) and Credentials, now Harness (#805). Old links, bookmarks
   // and the OAuth return keep working, query included (Next carries it over).
@@ -19,6 +20,7 @@ const config: NextConfig = {
     ];
   },
   experimental: {
+    turbopackRustReactCompiler: true,
     // Going back to a tab seen in the last 30 s reuses it instead of rendering it again; actions revalidate it.
     staleTimes: { dynamic: 30 },
     optimizePackageImports: ["radix-ui", "lucide-react", "@armada/core"],
