@@ -16,6 +16,12 @@ import { runArtifactInstallMode } from "./artifact-cache.ts";
 import { configureClaudeEndpoint } from "./claude-endpoint.ts";
 import { enrolRuntime, RuntimeDialout, runtimeSubscriptionAccess } from "./dialout.ts";
 import {
+  DurableActorDriver,
+  durableActorSecrets,
+  parseDurableActorConfiguration,
+  pathsOverlap,
+} from "./durable-actor-driver.ts";
+import {
   bootstrapGitHubHomes,
   initializeBootstrapHarnessHomes,
   prepareEnrolledHarness,
@@ -46,6 +52,7 @@ import { createRedactor, HarnessState } from "./state.ts";
 let startupReason: import("../../core/src/runtime-startup-failure.ts").RuntimeStartupFailure = "runtime_configuration";
 let reportRuntimeFailure: ((error: unknown) => Promise<void>) | undefined;
 let closeGitHubBroker: (() => Promise<void>) | undefined;
+let closeDurableActor: (() => Promise<void>) | undefined;
 
 async function main(dialout = false) {
   // Bootstrap is delivered through a private stdin pipe, never argv or a golden file.
@@ -62,7 +69,8 @@ async function main(dialout = false) {
         ),
       );
   }
-  const config = (enrolled ? enrolled.configuration : input) as {
+  const rawConfig = (enrolled ? enrolled.configuration : input) as Record<string, unknown>;
+  const config = { claudeExecutable: "", codexExecutable: "", claudeEnv: {}, codexEnv: {}, ...rawConfig } as {
     root: string;
     cwd: string;
     port: number;
@@ -73,6 +81,7 @@ async function main(dialout = false) {
     claudeExecutable: string;
     codexExecutable: string;
     selectedHarness?: unknown;
+    durableActor?: unknown;
     restoreCheckpoint?: {
       epoch: string;
       watermark: number;
@@ -94,17 +103,23 @@ async function main(dialout = false) {
     readableVariables?: Record<string, string>;
     credentialFreeBuilder?: boolean;
   };
+  const durableActorConfig =
+    config.durableActor !== undefined ? parseDurableActorConfiguration(config.durableActor) : undefined;
+  if (durableActorConfig && pathsOverlap(durableActorConfig.stateDir, config.root))
+    throw Error("invalid_durable_actor_configuration");
   let antigravity: Awaited<ReturnType<typeof prepareEnrolledHarness>>["antigravity"];
   if (enrolled) {
     // Enrolment owns selection and credentials. Never trust a preinstalled CLI
     // path from the image, or install/change harness versions during commands.
-    startupReason = "artifact_preparation";
-    const { antigravity: preparedAntigravity, ...preparedHarness } = await prepareEnrolledHarness(
-      input.serverUrl,
-      config,
-    );
-    antigravity = preparedAntigravity;
-    Object.assign(config, preparedHarness);
+    if (!durableActorConfig) {
+      startupReason = "artifact_preparation";
+      const { antigravity: preparedAntigravity, ...preparedHarness } = await prepareEnrolledHarness(
+        input.serverUrl,
+        config,
+      );
+      antigravity = preparedAntigravity;
+      Object.assign(config, preparedHarness);
+    }
     config.grant = {
       token: enrolled.runtimeToken,
       sandboxId: enrolled.sandboxId,
@@ -182,6 +197,7 @@ async function main(dialout = false) {
   if (execCredentialValues(execEnv).some((value) => modelSecrets.includes(value)))
     throw Error("invalid_exec_environment");
   const secrets = [
+    ...(durableActorConfig ? durableActorSecrets(durableActorConfig) : []),
     ...(config.nativeAuthSecrets ?? []),
     ...antigravitySecretValues,
     ...(config.subscription ? [config.subscription.capability] : []),
@@ -335,7 +351,7 @@ async function main(dialout = false) {
       sourceIdentity,
       restore ? { sandboxId: config.grant.sandboxId, generation: restore.epoch } : undefined,
     );
-  const activeHarnesses = selectBootstrapHarnesses(Boolean(enrolled), config.selectedHarness);
+  const activeHarnesses = durableActorConfig ? [] : selectBootstrapHarnesses(Boolean(enrolled), config.selectedHarness);
   const activeHarnessSet = new Set(activeHarnesses);
   const harnessEnvs = {
     opencode: opencodeEnv,
@@ -406,7 +422,7 @@ async function main(dialout = false) {
   let githubClosing = false;
   const closeBroker = () => {
     githubClosing = true;
-    return github.close();
+    return Promise.allSettled([closeDurableActor?.(), github.close()]).then(() => undefined);
   };
   closeGitHubBroker = closeBroker;
   const stopDuringStartup = (signal: NodeJS.Signals) => {
@@ -452,7 +468,7 @@ async function main(dialout = false) {
   };
   // Previous-epoch wrappers cannot point at a dead socket during native restore.
   // Rebind redaction-only IPC first; no GitHub credential authority is restored.
-  if (enrolled) await ensureGitHubTools();
+  if (enrolled && !durableActorConfig) await ensureGitHubTools();
   const opencodeExecutable = shouldPrepareLocalOpenCode(Boolean(enrolled), opencodeEnv)
     ? await prepareOpenCode({
         candidate: config.opencodeExecutable ?? "/usr/local/bin/opencode",
@@ -496,6 +512,10 @@ async function main(dialout = false) {
       exclusiveAuth: config.nativeAuthRevision !== undefined,
       ...(subscriptionAccess ? { subscriptionAccess } : {}),
     });
+  const durableActor = durableActorConfig
+    ? new DurableActorDriver(durableActorConfig, { cwd: config.cwd, redact: (text) => journal.redact(text) })
+    : undefined;
+  closeDurableActor = durableActor ? () => durableActor.close() : undefined;
   const runner = new Runner(
     journal,
     config.grant,
@@ -568,6 +588,7 @@ async function main(dialout = false) {
       credentialFreeBuilder: config.credentialFreeBuilder ?? false,
       ghConfigDir: `${config.root}/exec-transient/gh`,
       githubToolsRoot: githubRoot,
+      ...(durableActor ? { durableActor } : {}),
     },
   );
   if (restore && restore.conversationId !== null) {
@@ -605,6 +626,10 @@ async function main(dialout = false) {
       body.result.conversationId !== restore.conversationId
     )
       throw Error("runtime_native_restore_failed");
+  }
+  if (durableActor) {
+    await durableActor.start();
+    if (channel) void channel.progress("harness_started").catch(() => {});
   }
   runner.startOutboxDelivery();
   if (githubClosing) return;
