@@ -1,16 +1,16 @@
 import { describe, expect, test } from "bun:test";
 import {
+  DURABLE_ACTOR_PROTOCOL as CONTRACT_PROTOCOL,
+  durableActorEvent,
+  durableAgentOperations,
+} from "@armada/core/contract";
+import {
   assertDurableVolumeSupported,
   type CreateDurableAgentRequest,
   DURABLE_ACTOR_PROTOCOL,
   type DurableAgent,
   durableActorHttpRoutes,
-} from "@armada/core";
-import {
-  DURABLE_ACTOR_PROTOCOL as CONTRACT_PROTOCOL,
-  durableActorEvent,
-  durableAgentOperations,
-} from "@armada/core/contract";
+} from "@armada/core/durable-agents";
 import { capabilities } from "@armada/core/machine-capabilities";
 
 const id = "abc12345-0000-4000-8000-000000000001";

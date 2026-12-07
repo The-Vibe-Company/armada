@@ -37,7 +37,6 @@ export {
   presetModels,
 } from "./connection-presets.ts";
 export * from "./connections.ts";
-export type * from "./contract/durable-agents.ts";
 export { HARNESSES, type Harness, type Visibility } from "./contract.ts";
 export type { CredentialBinding } from "./credentials.ts";
 export {
@@ -134,7 +133,6 @@ export type { DockerResourceOverrides, DockerSandboxLimits } from "./docker-reso
 export { parseDockerMemory } from "./docker-resource-policy.ts";
 export { DockerRetentionEnded, dockerWorkspaceReclaimedMessage } from "./docker-retention.ts";
 export { parseDockerSnapshotRecord } from "./docker-snapshot.ts";
-export * from "./durable-agents.ts";
 export {
   buildEventPage,
   coalesceEventMessages,
@@ -254,7 +252,6 @@ export {
   summarizeLaunch,
 } from "./launch-stages.ts";
 export { resolveLaunchWorkdir } from "./launch-workdir.ts";
-export { assertDurableVolumeSupported, capabilities, type MachineCapabilities } from "./machine-capabilities.ts";
 export * from "./machine-size.ts";
 export { MCP_CATALOG, type McpCatalogId } from "./mcp-catalog.ts";
 export * from "./mcp-launch-selection.ts";
