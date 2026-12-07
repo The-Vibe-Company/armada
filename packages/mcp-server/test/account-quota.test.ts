@@ -154,8 +154,8 @@ test("runtime event ingestion merges Claude rate_limit_event windows and survive
     persisted?.account_version,
     persisted?.source,
     Number(persisted?.event_at),
-    persisted?.payload.extraUsage?.enabled,
-  ]).toEqual([account.version, "claude_rate_limit", T0 + 5_000, true]);
+    persisted?.payload.extraUsage,
+  ]).toEqual([account.version, "claude_rate_limit", T0 + 5_000, undefined]);
   expect(persisted?.payload.windows.map((w) => `${w.id}:${w.usedPercent}:${w.severity}`)).toEqual([
     "five_hour:42:normal",
     "seven_day:78:warning",

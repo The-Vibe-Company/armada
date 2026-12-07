@@ -15,6 +15,9 @@ describe("parseClaudeRateLimitHeaders", () => {
       "anthropic-ratelimit-unified-7d-status": "allowed",
       "anthropic-ratelimit-unified-7d-utilization": "0.125",
       "anthropic-ratelimit-unified-7d-reset": "1796860800",
+      "anthropic-ratelimit-unified-7d_sonnet-status": "allowed",
+      "anthropic-ratelimit-unified-7d_sonnet-utilization": "0.4",
+      "anthropic-ratelimit-unified-overage-status": "rejected",
       "anthropic-ratelimit-unified-overage-disabled-reason": "overage_not_provisioned",
     });
 
@@ -25,7 +28,6 @@ describe("parseClaudeRateLimitHeaders", () => {
         rateLimitType: "five_hour",
         utilization: 0.34,
         resetsAt: 1796406000,
-        overageEnabled: false,
       },
       {
         status: "allowed",
@@ -44,10 +46,10 @@ describe("parseClaudeRateLimitHeaders", () => {
       { id: "five_hour", usedPercent: 34, resetsAt: "2026-12-04T17:40:00.000Z" },
       { id: "seven_day", usedPercent: 12.5, resetsAt: "2026-12-10T00:00:00.000Z" },
     ]);
-    expect(merged?.extraUsage?.enabled).toBe(false);
+    expect(merged?.extraUsage).toBeUndefined();
   });
 
-  test("ignores invalid numbers and falls back to representative-claim when per-window headers are absent", () => {
+  test("ignores invalid numbers, drops overage representative-claim, and falls back only for 5h/7d", () => {
     const headers = new Headers({
       "anthropic-ratelimit-unified-5h-utilization": "not-a-number",
       "anthropic-ratelimit-unified-representative-claim": "five_hour",
@@ -57,6 +59,13 @@ describe("parseClaudeRateLimitHeaders", () => {
     expect(parseClaudeRateLimitHeaders(headers)).toEqual([
       { status: "allowed_warning", rateLimitType: "five_hour", resetsAt: 1796406000 },
     ]);
+
+    const overageOnly = new Headers({
+      "anthropic-ratelimit-unified-representative-claim": "overage",
+      "anthropic-ratelimit-unified-status": "rejected",
+      "anthropic-ratelimit-unified-overage-status": "rejected",
+    });
+    expect(parseClaudeRateLimitHeaders(overageOnly)).toEqual([]);
   });
 });
 

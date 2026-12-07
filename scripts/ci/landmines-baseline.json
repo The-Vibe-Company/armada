@@ -1426,7 +1426,7 @@
     "packages/mcp-server/src/model-auth-state.ts": 10,
     "packages/mcp-server/src/model-auth.ts": 1,
     "packages/mcp-server/src/model-usage-codex.ts": 8,
-    "packages/mcp-server/src/model-usage.ts": 11,
+    "packages/mcp-server/src/model-usage.ts": 10,
     "packages/mcp-server/src/ordinary-launch-receipts.ts": 2,
     "packages/mcp-server/src/outbound-webhooks.ts": 7,
     "packages/mcp-server/src/output-transfers.ts": 3,

@@ -14,6 +14,7 @@ import {
   type AccountQuotaSource,
   findLowQuotaBlockingWindow,
   formatLowQuotaLaunchRefusal,
+  sanitizeAccountQuotaPayload,
 } from "@armada/core/model-quota";
 import { isRecord, type Sql, VaultError, type VaultStore } from "@armada/core/server";
 import type { z } from "zod";
@@ -241,9 +242,10 @@ export function createAccountBorrows(opts: AccountBorrowsOptions) {
         else if (rec.status === "pending") pending.set(rec.accountId, rec);
       }
       const subscriptions: TeamSubscriptionSummary[] = accounts.map(({ source, observedAt, payload, ...m }) => {
-        const w = payload && typeof payload === "object" && Array.isArray(payload.windows) ? payload.windows : [];
         const quota: AccountQuotaSnapshot | null =
-          source && observedAt && payload ? { ...payload, windows: w, source, observedAt } : null;
+          source && observedAt && payload && typeof payload === "object"
+            ? { ...sanitizeAccountQuotaPayload(source, payload), source, observedAt }
+            : null;
         const [activeGrant, pendingRequest] = [active.get(m.accountId) ?? null, pending.get(m.accountId) ?? null];
         return { ...m, ownerName: null, quota, activeGrant, pendingRequest };
       });

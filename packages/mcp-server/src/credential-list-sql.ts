@@ -1,6 +1,11 @@
 import { MODEL_CREDENTIAL_KINDS } from "@armada/core";
 import type { CreditBorrowWindowId } from "@armada/core/account-borrows";
-import type { AccountQuotaPayload, AccountQuotaSnapshot, AccountQuotaSource } from "@armada/core/model-quota";
+import {
+  type AccountQuotaPayload,
+  type AccountQuotaSnapshot,
+  type AccountQuotaSource,
+  sanitizeAccountQuotaPayload,
+} from "@armada/core/model-quota";
 import {
   type AgentDefault,
   accountModelCountsSql,
@@ -72,9 +77,9 @@ function quotaSnapshot(row: Row) {
     Array.isArray(row.quota_payload)
   )
     return undefined;
+  const sanitized = sanitizeAccountQuotaPayload(row.quota_source, row.quota_payload);
   return {
-    ...row.quota_payload,
-    windows: Array.isArray(row.quota_payload.windows) ? row.quota_payload.windows : [],
+    ...sanitized,
     source: row.quota_source,
     observedAt: instant(row.quota_observed_at),
   } satisfies AccountQuotaSnapshot;

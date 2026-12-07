@@ -24,11 +24,9 @@ const STRIPPED_RESPONSE_HEADERS = new Set([
 const UNIFIED_WINDOW_HEADERS: readonly (readonly [prefix: string, rateLimitType: string])[] = [
   ["5h", "five_hour"],
   ["7d", "seven_day"],
-  ["7d_sonnet", "seven_day_sonnet"],
-  ["7d_opus", "seven_day_opus"],
-  ["7d_overage_included", "seven_day_overage_included"],
-  ["overage", "overage"],
 ];
+
+const TRACKED_RATE_LIMIT_TYPES = new Set(UNIFIED_WINDOW_HEADERS.map(([, rateLimitType]) => rateLimitType));
 
 const VALID_STATUSES = new Set(["allowed", "allowed_warning", "rejected"]);
 
@@ -37,7 +35,6 @@ export interface ClaudeHeaderRateLimitInfo {
   rateLimitType: string;
   utilization?: number;
   resetsAt?: number;
-  overageEnabled?: boolean;
 }
 
 function parseFiniteNumber(raw: string | null) {
@@ -55,16 +52,7 @@ function parseStatus(raw: string | null) {
   return undefined;
 }
 
-function parseOverageEnabled(headers: Headers) {
-  const disabledReason = headers.get("anthropic-ratelimit-unified-overage-disabled-reason")?.trim();
-  if (disabledReason) return false;
-  const status = parseStatus(headers.get("anthropic-ratelimit-unified-overage-status"));
-  if (status === "allowed" || status === "allowed_warning") return true;
-  return undefined;
-}
-
 export function parseClaudeRateLimitHeaders(headers: Headers) {
-  const overageEnabled = parseOverageEnabled(headers);
   const items: ClaudeHeaderRateLimitInfo[] = [];
   const seen = new Set<string>();
 
@@ -81,12 +69,11 @@ export function parseClaudeRateLimitHeaders(headers: Headers) {
       rateLimitType,
       ...(utilization !== undefined ? { utilization } : {}),
       ...(resetsAt !== undefined ? { resetsAt } : {}),
-      ...(overageEnabled !== undefined && items.length === 0 ? { overageEnabled } : {}),
     });
   }
 
   const claim = headers.get("anthropic-ratelimit-unified-representative-claim")?.trim();
-  if (claim && !seen.has(claim)) {
+  if (claim && TRACKED_RATE_LIMIT_TYPES.has(claim) && !seen.has(claim)) {
     const status = parseStatus(headers.get("anthropic-ratelimit-unified-status"));
     const resetRaw = parseFiniteNumber(headers.get("anthropic-ratelimit-unified-reset"));
     const resetsAt = resetRaw !== undefined && resetRaw >= 0 ? resetRaw : undefined;
@@ -95,7 +82,6 @@ export function parseClaudeRateLimitHeaders(headers: Headers) {
         status: status ?? "allowed",
         rateLimitType: claim,
         ...(resetsAt !== undefined ? { resetsAt } : {}),
-        ...(overageEnabled !== undefined && items.length === 0 ? { overageEnabled } : {}),
       });
     }
   }
