@@ -206,7 +206,7 @@ export function createTemplateService(sql: Sql, encryptionKey?: string) {
   async function header(tx: Sql, actor: GoldenActor, templateId: string, write = false, worker = false) {
     const h = (
       await tx.query<Header>(
-        `select * from public.launch_templates where id=$1 and org_id=$2 and (scope='org' or owner_id=$3) ${worker ? "for share nowait" : "for update"}`,
+        `select * from public.launch_templates where id=$1 and org_id=$2 and (scope='org' or owner_id=$3) ${write ? "for update" : worker ? "for share nowait" : "for share"}`,
         [templateId, actor.orgId, actor.userId],
       )
     ).rows[0];
