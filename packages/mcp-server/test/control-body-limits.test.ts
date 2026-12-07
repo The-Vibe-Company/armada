@@ -57,7 +57,7 @@ async function call(route: string, chunks: Uint8Array[] | null, endless = false)
 test("control streams enforce separate byte caps and cancel without reading the remainder", async () => {
   for (const [route, cap, message] of [
     ["unknown", 128 * 1024, "The request is too large."],
-    ["variables/list", 64 * 1024, "Invalid application vault request."],
+    ["variables/list", 64 * 1024, "Request body exceeds the 65536-byte limit."],
   ] as const) {
     // Split a multibyte character across chunks; character count is below either cap.
     const bytes = encoder.encode(JSON.stringify({ value: "é".repeat(cap / 2) }));

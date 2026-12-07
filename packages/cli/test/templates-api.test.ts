@@ -171,6 +171,18 @@ test("template failures use closed actionable diagnostics without echoing untrus
     expect(result.err).toContain(expected);
     expect(result.err).not.toContain("do-not-echo");
   }
+  for (const [status, message, expected] of [
+    [400, "Request body exceeds the 65536-byte limit.", "65536-byte limit"],
+    [400, "Prompt exceeds the 100000-character limit.", "100000-character limit"],
+    [413, "The request is too large.", "maximum size limit"],
+  ] as const) {
+    const result = await invoke(["template", "launch", id, "--request-key", "run-1"], {
+      response: { error: { code: "invalid", message } },
+      status,
+    });
+    expect(result.code).not.toBe(0);
+    expect(result.err).toContain(expected);
+  }
 });
 
 test("name-based launch prints recovery ID before submission and ID retries bypass mutable name lookup", async () => {
