@@ -184,9 +184,9 @@ describe("durable agents", () => {
     (org_id, owner_id, external_ref, volume_name, provider, entrypoint, actor_token_hash)
     values ($1, $2, $3, $4, $5, $6::jsonb, repeat('a', 64)) returning id`;
   const insertEvent = `insert into durable_agent_events (actor_id, org_id, idempotency_key, event_type, payload_enc)
-    values ($1, $2, $3, 'message', 'ciphertext')`;
+    values ($1, $2, $3, 'message', decode('aa', 'hex'))`;
   const insertAlarm = `insert into durable_agent_alarms (actor_id, org_id, alarm_key, wake_at, payload_enc)
-    values ($1, $2, $3, '2027-01-01T00:00:00Z', 'ciphertext')`;
+    values ($1, $2, $3, '2027-01-01T00:00:00Z', decode('aa', 'hex'))`;
 
   let agent: string;
   let otherAgent: string;

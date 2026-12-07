@@ -117,6 +117,8 @@ describe("database", () => {
         "credentials SELECT(created_at,expires_at,id,is_default,kind,max_agents,model_limits,name,owner_id,scope,status,updated_at,version)",
         "credentials UPDATE(value_enc)",
         "docker_snapshots SELECT",
+        "durable_agents SELECT(active_sandbox_id,allowed_child_templates,created_at,entrypoint,external_ref,generation,golden_id,id,idle_timeout_seconds,last_error,last_event_at,org_id,owner_id,provider,state_dir,status,template_id,template_revision,updated_at,volume_name)",
+        "durable_agents UPDATE(external_ref,idle_timeout_seconds)",
         "github_connections DELETE",
         "github_connections SELECT(created_at,github_id,installations,login,name,refresh_expires_at,revoked_at,updated_at,user_id)",
         "golden_skill_defaults SELECT",
@@ -162,7 +164,7 @@ describe("database", () => {
       ]);
 
       // Whatever else is granted, no SELECT grant of a user JWT names a secret column.
-      const secretSelects = granted.rows.filter((row) => /SELECT\(.*\b(hash|\w+_enc)\b/.test(row.grant));
+      const secretSelects = granted.rows.filter((row) => /SELECT\(.*\b(hash|\w+_hash|\w+_enc)\b/.test(row.grant));
       expect(secretSelects).toEqual([]);
 
       // A table or function created by a later migration starts with nothing for anon or a user JWT.
@@ -222,7 +224,7 @@ describe("database", () => {
           expect(column.data_type).toBe("timestamp with time zone");
           continue;
         }
-        if (column.column_name === "hash") {
+        if (column.column_name === "hash" || id === "durable_agents.actor_token_hash") {
           expect(column.data_type).toBe("text");
           continue;
         }
@@ -241,6 +243,8 @@ describe("database", () => {
         "docker_host_jobs.input_enc",
         "docker_launch_manifests.request_enc",
         "docker_launch_manifests.result_enc",
+        "durable_agent_alarms.payload_enc",
+        "durable_agent_events.payload_enc",
         "github_connections.access_token_enc",
         "github_connections.refresh_token_enc",
         "github_runtime_issued.token_enc",
@@ -269,9 +273,11 @@ describe("database", () => {
       const checks = await db.query<{ def: string }>(`
         select pg_get_constraintdef(oid) as def
         from pg_constraint
-        where conname in ('service_tokens_hash_chk', 'mcp_tokens_hash_chk', 'oauth_codes_hash_chk')
+        where conname in (
+          'service_tokens_hash_chk', 'mcp_tokens_hash_chk', 'oauth_codes_hash_chk', 'durable_agents_actor_token_hash_chk'
+        )
       `);
-      expect(checks.rows).toHaveLength(3);
+      expect(checks.rows).toHaveLength(4);
       for (const row of checks.rows) expect(row.def).toContain("^[0-9a-f]{64}$");
 
       const people = await fixture(db);
