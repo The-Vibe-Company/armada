@@ -9,7 +9,6 @@ import {
   summarizeLaunch,
 } from "@armada/core";
 import { sandboxCheckOperations } from "@armada/core/contract";
-import { cache } from "react";
 import { isUuid } from "@/lib/action";
 import type { BillingAccountMetadata } from "@/lib/billing-account";
 import { boundedEnrichment } from "@/lib/bounded-enrichment";
@@ -18,6 +17,7 @@ import { mcpUrl } from "@/lib/env";
 import { parseSandboxListMetadata, type SandboxListMetadata, type SkippedSandboxRow } from "@/lib/sandbox-access";
 import { costOfRow } from "@/lib/sandbox-cost";
 import type { Supabase } from "@/lib/supabase/server";
+import { scopedSandboxMetadata } from "./sandbox-inventory";
 import { selectedOrganization } from "./selected-org";
 import type { Viewer } from "./viewer";
 
@@ -29,11 +29,12 @@ const SANDBOXES_COLUMNS =
 export async function getSandboxMetadata(supabase: Supabase, id: string): Promise<SandboxListMetadata | null> {
   const selected = await selectedOrganization();
   if (!selected) return null;
-  const { data, error } = await supabase
-    .rpc("sandbox_list_metadata")
-    .eq("id", id)
-    .eq("orgId", selected.org.id)
-    .maybeSingle();
+  const { data, error } = await scopedSandboxMetadata(supabase, {
+    target_org: selected.org.id,
+    include_deleted: true,
+    target_id: id,
+    row_limit: 1,
+  }).maybeSingle();
   if (error) throw new Error(error.message);
   if (!data) return null;
   const parsed = parseSandboxListMetadata([data]);
@@ -103,31 +104,13 @@ export async function getDockerSandboxDetail(viewer: Viewer, sandbox: SandboxDet
   }
 }
 
-const CREDENTIALS_PAGE_SIZE = 1000;
-
-/**
- * The kind of each readable account for the signed-in viewer, by id. Row level security returns an org account to its
- * members and a personal one to its owner: an account the viewer cannot read is absent, and its sandbox's cost is
- * "API-equivalent". Cached per request and run in parallel with sandbox enrichment to avoid a serial round-trip.
- */
-const readReadableCredentialKinds = cache(async (supabase: Supabase) => {
-  const kinds = new Map<string, CredentialKind>();
-  try {
-    for (let from = 0; ; from += CREDENTIALS_PAGE_SIZE) {
-      const { data, error } = await supabase
-        .from("credentials")
-        .select("id,kind")
-        .order("id")
-        .range(from, from + CREDENTIALS_PAGE_SIZE - 1);
-      if (error) throw error;
-      for (const row of data ?? []) kinds.set(row.id, row.kind);
-      if (!data || data.length < CREDENTIALS_PAGE_SIZE) break;
-    }
-  } catch {
-    console.error("Dashboard enrichment failed: credentialKinds");
-  }
-  return kinds;
-});
+/** RLS limits the kinds to accounts the viewer can read. Missing accounts retain API-equivalent pricing. */
+async function readReadableCredentialKinds(supabase: Supabase, usedCredentialIds: readonly string[]) {
+  const rows = await boundedEnrichment("credentialKinds", usedCredentialIds, (ids) =>
+    supabase.from("credentials").select("id,kind").in("id", ids),
+  );
+  return new Map<string, CredentialKind>(rows.map(({ id, kind }) => [id, kind]));
+}
 
 /** Only user-JWT-readable billing metadata; absent/private accounts and failed reads remain unavailable. */
 export async function credentialMetadata(
@@ -153,19 +136,18 @@ export async function listSandboxEnrichment(
   const readableIds = rows.filter(({ id, canOpen }) => canOpen && isUuid(id)).map(({ id }) => id);
   const enrichment = new Map<string, { cost?: SandboxCost; hostId: string | null; snapshot?: string }>();
   if (readableIds.length === 0) return enrichment;
-  const [data, kinds] = await Promise.all([
-    boundedEnrichment("listSandboxEnrichment", readableIds, (ids) =>
-      supabase
-        .from("sandboxes")
-        .select(
-          "id,harness,credential_id,usage_turns,usage_runtime_seconds,usage_running_since,docker_host_id,goldens!sandboxes_golden_id_fkey(name)",
-        )
-        .eq("org_id", orgId)
-        .eq("goldens.org_id", orgId)
-        .in("id", ids),
-    ),
-    readReadableCredentialKinds(supabase),
-  ]);
+  const data = await boundedEnrichment("listSandboxEnrichment", readableIds, (ids) =>
+    supabase
+      .from("sandboxes")
+      .select(
+        "id,harness,credential_id,usage_turns,usage_runtime_seconds,usage_running_since,docker_host_id,goldens!sandboxes_golden_id_fkey(name)",
+      )
+      .eq("org_id", orgId)
+      .eq("goldens.org_id", orgId)
+      .in("id", ids),
+  );
+  const usedCredentialIds = data.flatMap(({ credential_id }) => (credential_id ? [credential_id] : []));
+  const kinds = await readReadableCredentialKinds(supabase, usedCredentialIds);
   for (const { goldens, docker_host_id, ...row } of data) {
     const cost = isHarness(row.harness)
       ? costOfRow({ ...row, harness: row.harness }, kinds.get(row.credential_id ?? "") ?? null)

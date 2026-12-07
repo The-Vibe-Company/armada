@@ -1,4 +1,5 @@
-import { HARNESSES } from "@armada/core";
+import { type Database as Generated, HARNESSES } from "@armada/core";
+import type { SupabaseClient } from "@supabase/supabase-js";
 import { headers } from "next/headers";
 import { cache } from "react";
 import type { ControlClient } from "../control";
@@ -17,6 +18,20 @@ import {
   sortSandboxes,
 } from "../sandbox-filters";
 import { createClient, type Supabase } from "../supabase/server";
+import type { Database } from "../supabase/types";
+
+type ScopedMetadataFunction = Generated["public"]["Functions"]["sandbox_list_metadata_scoped"];
+type MetadataDatabase = Database & {
+  public: { Functions: { sandbox_list_metadata_scoped: ScopedMetadataFunction } };
+};
+
+export function scopedSandboxMetadata(
+  supabase: Supabase,
+  args: ScopedMetadataFunction["Args"],
+  options?: { head?: boolean; get?: boolean; count?: "exact" },
+) {
+  return (supabase as SupabaseClient<MetadataDatabase>).rpc("sandbox_list_metadata_scoped", args, options);
+}
 
 const DELETED_SEARCH_COLUMNS = "id,providerSandboxId,displayLabel,harness,createdAt";
 
@@ -84,20 +99,14 @@ function postgrestIn(values: readonly string[]) {
 }
 
 type DeletedFacetQuery<T> = {
-  eq(column: "orgId" | "status", value: string): T;
   in(column: "provider" | "harness" | "ownerId" | "machineSize", values: readonly string[]): T;
   is(column: "machineSize", value: null): T;
   filter(column: "model", operator: "in", value: string): T;
   or(filters: string): T;
 };
 
-function applyDeletedFacetFilters<Q extends DeletedFacetQuery<Q>>(
-  query: Q,
-  orgId: string,
-  filters: SandboxFilters,
-  viewerId: string,
-) {
-  let filtered = query.eq("orgId", orgId).eq("status", "deleted");
+function applyDeletedFacetFilters<Q extends DeletedFacetQuery<Q>>(query: Q, filters: SandboxFilters, viewerId: string) {
+  let filtered = query;
   if (filters.provider.length) filtered = filtered.in("provider", filters.provider);
   if (filters.harness.length) filtered = filtered.in("harness", filters.harness);
   if (filters.owner.length) {
@@ -140,10 +149,10 @@ function escapePostgrestIlike(value: string) {
 }
 
 async function countDeletedSandboxes(supabase: Supabase, orgId: string, filters: SandboxFilters, viewerId: string) {
+  const args = { target_org: orgId, include_deleted: true, target_statuses: ["deleted"] };
   if (!filters.q || canPushDownDeletedSearch(filters.q)) {
     let query = applyDeletedFacetFilters(
-      supabase.rpc("sandbox_list_metadata", {}, { head: true, count: "exact" }),
-      orgId,
+      scopedSandboxMetadata(supabase, args, { head: true, count: "exact" }),
       filters,
       viewerId,
     );
@@ -160,8 +169,7 @@ async function countDeletedSandboxes(supabase: Supabase, orgId: string, filters:
   let count = 0;
   for (let from = 0; ; from += 500) {
     const { data, error } = await applyDeletedFacetFilters(
-      supabase.rpc("sandbox_list_metadata").select(DELETED_SEARCH_COLUMNS),
-      orgId,
+      scopedSandboxMetadata(supabase, args).select(DELETED_SEARCH_COLUMNS),
       filters,
       viewerId,
     )
@@ -187,9 +195,12 @@ export async function readSandboxMetadata(supabase: Supabase, orgId: string, inc
   const inventory: SandboxListMetadata[] = [];
   let skipped = 0;
   for (let from = 0; ; from += 500) {
-    const query = supabase.rpc("sandbox_list_metadata").eq("orgId", orgId);
-    if (!includeDeleted) query.neq("status", "deleted");
-    const { data, error } = await query.order("id").range(from, from + 499);
+    const { data, error } = await scopedSandboxMetadata(supabase, {
+      target_org: orgId,
+      include_deleted: includeDeleted,
+    })
+      .order("id")
+      .range(from, from + 499);
     if (error?.code === "PGRST103") break;
     if (error) throw new Error(error.message);
     const parsed = parseSandboxListMetadata(data);

@@ -1062,6 +1062,53 @@ async function rest(request: Request, url: URL): Promise<Response> {
 
   // A set-returning function is filtered, ordered, counted and paged by PostgREST like a table.
   if (path === "rpc/sandbox_list_metadata") return page(sandboxListMetadata(userId), url);
+  if (path === "rpc/sandbox_list_metadata_scoped") {
+    const params = url.searchParams;
+    const read = request.method === "GET" || request.method === "HEAD";
+    const args = read
+      ? Object.fromEntries(
+          ["target_org", "include_deleted", "target_statuses", "target_id", "row_limit"].map((key) => {
+            const value = params.get(key);
+            params.delete(key);
+            return [key, value];
+          }),
+        )
+      : ((await request.json()) as Row);
+    const { target_org, include_deleted, target_statuses, target_id, row_limit } = args;
+    const statuses =
+      typeof target_statuses === "string"
+        ? target_statuses
+            .slice(1, -1)
+            .split(",")
+            .map((value) => value.trim().replace(/^"|"$/g, ""))
+        : target_statuses;
+    const limit = row_limit == null ? undefined : Number(row_limit);
+    if (limit !== undefined && (!Number.isInteger(limit) || limit < 0)) {
+      return pgError({ status: 400, code: "2201W", message: "LIMIT must be a nonnegative integer" });
+    }
+    const rows = sandboxListMetadata(userId)
+      .filter(
+        (row) =>
+          row.orgId === target_org &&
+          (include_deleted === true || include_deleted === "true" || row.status !== "deleted") &&
+          (target_id == null || row.id === target_id) &&
+          (!Array.isArray(statuses) || statuses.includes(row.status)),
+      )
+      .sort(
+        (a, b) => String(b.createdAt).localeCompare(String(a.createdAt)) || String(a.id).localeCompare(String(b.id)),
+      )
+      .slice(0, limit);
+    const response = page(rows, url);
+    if (request.method === "HEAD") return new Response(null, response);
+    const select = params.get("select");
+    if (!response.ok || !select || select === "*") return response;
+    const result = (await response.json()) as Row[];
+    return json(
+      result.map((row) => project(path, row, select)),
+      response.status,
+      Object.fromEntries(response.headers),
+    );
+  }
   if (path.startsWith("rpc/")) return rpc(path.slice(4), await request.json(), userId);
 
   const table = path;
@@ -2078,7 +2125,13 @@ function templateRoute(route: string, body: Row, request: Request): Response {
   const now = new Date().toISOString();
   if (operation === "list")
     return json({
-      items: state.templates.filter(visible).sort((a, b) => String(a.name).localeCompare(String(b.name))),
+      items: state.templates
+        .filter(visible)
+        .sort((a, b) => String(a.name).localeCompare(String(b.name)) || String(a.id).localeCompare(String(b.id)))
+        .flatMap((row) => {
+          const revision = revisionOf(row);
+          return revision ? [{ ...row, currentDefinition: revision.definition }] : [];
+        }),
     });
   if (operation === "create") {
     if (body.scope !== "personal" && body.scope !== "org") return invalid();

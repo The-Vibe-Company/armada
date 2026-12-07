@@ -5,16 +5,22 @@ export async function boundedEnrichment<T>(
   read: (ids: string[]) => PromiseLike<{ data: T[] | null; error: unknown }>,
 ): Promise<T[]> {
   const wanted = [...new Set(ids)];
-  const rows: T[] = [];
+  const reads: Promise<T[]>[] = [];
   for (let from = 0; from < wanted.length; from += 50) {
-    try {
-      const { data, error } = await read(wanted.slice(from, from + 50));
-      if (error) throw error;
-      rows.push(...(data ?? []));
-    } catch {
-      // Do not log database errors: they can include query values or other interior metadata.
-      console.error(`Dashboard enrichment failed: ${name}`);
-    }
+    const chunk = wanted.slice(from, from + 50);
+    reads.push(
+      (async () => {
+        try {
+          const { data, error } = await read(chunk);
+          if (error) throw error;
+          return data ?? [];
+        } catch {
+          // Do not log database errors: they can include query values or other interior metadata.
+          console.error(`Dashboard enrichment failed: ${name}`);
+          return [];
+        }
+      })(),
+    );
   }
-  return rows;
+  return (await Promise.all(reads)).flat();
 }
