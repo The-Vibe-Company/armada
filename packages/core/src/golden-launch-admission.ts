@@ -48,6 +48,7 @@ export interface LaunchRequest {
 
   externalRef?: string;
   stopWhenWorkMerged?: boolean;
+  stopOnIdleSeconds?: number;
   force?: boolean;
 }
 
@@ -182,6 +183,13 @@ function validateGoldenLaunchRequest(request: LaunchRequest) {
     throw new LaunchError("invalid_request", "skipSkillDefaults must be a boolean.");
   if (request.stopWhenWorkMerged !== undefined && typeof request.stopWhenWorkMerged !== "boolean")
     throw new LaunchError("invalid_request", "stopWhenWorkMerged must be a boolean.");
+  if (
+    request.stopOnIdleSeconds !== undefined &&
+    (!Number.isSafeInteger(request.stopOnIdleSeconds) ||
+      request.stopOnIdleSeconds < 0 ||
+      request.stopOnIdleSeconds > 86400)
+  )
+    throw new LaunchError("invalid_request", "stopOnIdleSeconds must be an integer between 0 and 86400.");
   if (request.force !== undefined && typeof request.force !== "boolean")
     throw new LaunchError("invalid_request", "force must be a boolean.");
   if (request.externalRef !== undefined && !isExternalRef(request.externalRef))

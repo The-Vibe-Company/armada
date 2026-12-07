@@ -23,7 +23,7 @@ import { type Args, flag, single, values } from "./args.ts";
 import type { AuthIo } from "./auth-commands.ts";
 import { type CurrentSandboxFile, rememberSandbox } from "./current-sandbox.ts";
 import { resolveHost, resolveHostOrganization } from "./host-commands.ts";
-import { parseTtl } from "./operations.ts";
+import { parseStopOnIdle, parseTtl } from "./operations.ts";
 import { createSdkCommandClient } from "./sdk-session.ts";
 
 const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
@@ -48,6 +48,7 @@ export async function launchDocker(
     "--model",
     "--reasoning-effort",
     "--ttl",
+    "--stop-on-idle",
     "--json",
     "--skill",
     "--connections",
@@ -89,6 +90,8 @@ export async function launchDocker(
   if (version !== undefined && credentialId === undefined)
     throw new GoldenError("invalid_config", "--credential-version requires --credential-id.");
   const ttl = single(args, "--ttl");
+  const stopOnIdle = single(args, "--stop-on-idle");
+  const stopOnIdleSeconds = stopOnIdle === undefined ? undefined : parseStopOnIdle(stopOnIdle);
   const wait = flag(args, "--wait");
   const timeout = single(args, "--timeout");
   if (timeout !== undefined && !wait) throw new GoldenError("invalid_config", "Pass --wait to use --timeout.");
@@ -181,6 +184,7 @@ export async function launchDocker(
     ...(flag(args, "--no-connections") ? { connections: [] } : selected ? { connections: selected } : {}),
     ...(version === undefined ? {} : { credentialVersion: Number(version) }),
     ...(ttl === undefined ? {} : { ttlSeconds: parseTtl(ttl) }),
+    ...(stopOnIdleSeconds === undefined ? {} : { stopOnIdleSeconds }),
     ...(args.positionals[0] === undefined ? {} : { prompt: args.positionals[0] }),
   };
   let result: NonNullable<ReturnType<typeof parseLaunchAdmissionReceipt>>;

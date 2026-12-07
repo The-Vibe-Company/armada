@@ -124,8 +124,10 @@ Persist the resolved template ID, request key and exact request. If the outcome
 is unknown, retry that SAME ID, key and body; never generate another key just
 because the terminal timed out. Only `--prompt`, `--ttl`, `--size`, `--repo`,
 `--model-account` with `--model-account-version` (when the template version
-does not pin a model account), and `--keep-after-merge` override launch
-defaults; other configuration changes require a new published revision.
+does not pin a model account), `--keep-after-merge`, and `--stop-on-idle` override launch
+defaults; other configuration changes require a new published revision. Pass `--stop-on-idle 0s`
+(or up to `24h`) on `armada new` or `armada template launch` to stop one-shot or secret-bearing
+sandboxes once their turn settles instead of holding them until TTL expiry.
 
 ## Scheduled routines
 

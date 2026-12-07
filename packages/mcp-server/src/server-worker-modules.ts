@@ -12,6 +12,7 @@ import { createProviderReaper } from "./provider-reaper.ts";
 import { retentionMaintenanceJob, seedRetentionMaintenance } from "./retention-maintenance.ts";
 import { startRoutineWorker } from "./routine-worker.ts";
 import { createRuntimeAgent } from "./runtime-agent.ts";
+import { scopedRuntimeSql } from "./runtime-enrolment.ts";
 import { createRuntimeIdle } from "./runtime-idle.ts";
 import { createFinishedDockerCleanup } from "./sandbox-finish.ts";
 import { createSandboxLifecycle } from "./sandbox-lifecycle.ts";
@@ -169,6 +170,11 @@ const idleLane: LaneFactory = ({ sql, config, runtimeCheckpoint, idleDelayMs, do
           dockerStop: (actor, id, requestId) =>
             createDockerHostStore(sql, config.encryptionKey).enqueueStop(actor, id, requestId, {
               checkpoint: requestId,
+            }),
+          dockerDirectStop: (tx, actor, id) =>
+            createDockerHostStore(scopedRuntimeSql(tx), config.encryptionKey).enqueueCleanup(actor, id, {
+              requestId: crypto.randomUUID(),
+              operation: "stop",
             }),
         }
       : {}),

@@ -1,13 +1,14 @@
-import type {
-  Harness,
-  SandboxPlacementProviderId,
-  SandboxRecord,
-  SandboxStatus,
-  SandboxStore,
-  SandboxUsage,
-  statusReasonOf,
-  TaskOutcome,
-  Visibility,
+import {
+  HARNESS_CAPABILITIES,
+  type Harness,
+  type SandboxPlacementProviderId,
+  type SandboxRecord,
+  type SandboxStatus,
+  type SandboxStore,
+  type SandboxUsage,
+  type statusReasonOf,
+  type TaskOutcome,
+  type Visibility,
 } from "@armada/core";
 import type { DockerStartupDiagnostic } from "@armada/core/contract";
 import { DOCKER_STARTUP_FAILURE_HELP } from "@armada/core/docker";
@@ -42,9 +43,10 @@ import {
   unresolvedResume,
 } from "./modal-launch-handoff.ts";
 import { LIVE_OUTPUT_CANDIDATE } from "./output-transfers.ts";
-import { requiresMissingMachineObservation, usesDiskStopJob } from "./provider-runtime-admission.ts";
+import { requiresMissingMachineObservation, usesDiskStopJob, usesHostLaunch } from "./provider-runtime-admission.ts";
 import { recordOperatorFailure } from "./request-observability.ts";
-import { pruneRuntimeCommandsBatch } from "./runtime-commands.ts";
+import { dispatchableRuntimeCommand } from "./runtime-authority-extension.ts";
+import { expiredOutputRead, pruneRuntimeCommandsBatch } from "./runtime-commands.ts";
 import { pruneRuntimeEventsBatch } from "./runtime-events.ts";
 import { unsettledRuntimeCommands } from "./runtime-idle-evidence.ts";
 import { SandboxStopTargetChanged } from "./runtime-reconciliation-conflict.ts";
@@ -104,15 +106,16 @@ export async function insertStartingDockerSandbox(
     harness: Harness;
     snapshotId: string | null;
     stopWhenWorkMerged?: boolean;
+    stopOnIdleSeconds?: number;
     externalRef?: string;
   },
 ) {
   const result = await tx.query<DockerSandboxRow>(
     `insert into public.sandboxes(id,org_id,owner_id,provider,provider_sandbox_id,harness,status,visibility,access_owner_id,
            docker_host_id,docker_installation_id,docker_generation,docker_image,model,reasoning_effort,
-           credential_id,credential_version,effective_ttl_seconds,expires_at,requested_ttl_seconds,docker_snapshot_id,stop_when_work_merged,external_ref)
+           credential_id,credential_version,effective_ttl_seconds,expires_at,requested_ttl_seconds,docker_snapshot_id,stop_when_work_merged,idle_stop_seconds,external_ref)
            values($1,$2,$3,'docker',$4,$15,'starting','private',$3,$5,$6,$7,$8,$9,$10,$11,$12,$13,
-           now()+$13::integer*interval '1 second',$14,$16,$17,$18) returning *`,
+           now()+$13::integer*interval '1 second',$14,$16,$17,$18,$19) returning *`,
     [
       sandbox.requestId,
       sandbox.orgId,
@@ -131,6 +134,7 @@ export async function insertStartingDockerSandbox(
       sandbox.harness,
       sandbox.snapshotId,
       sandbox.stopWhenWorkMerged ?? true,
+      sandbox.stopOnIdleSeconds ?? null,
       sandbox.externalRef ?? null,
     ],
   );
@@ -217,6 +221,7 @@ export type ModalLaunchSandbox = {
   visibility?: Visibility;
   externalRef?: string;
   stopWhenWorkMerged?: boolean;
+  stopOnIdleSeconds?: number;
   effectiveTtlSeconds: number;
   machineSize: NonNullable<SandboxRecord["machineSize"]>;
 };
@@ -240,13 +245,13 @@ export async function insertStartingModalSandbox(
        insert into public.sandboxes
        (id, org_id, owner_id, access_owner_id, golden_id, provider, status, runtime_transport, lifecycle_generation,
         visibility, harness, model, reasoning_effort, repository_dir, requested_ttl_seconds, effective_ttl_seconds,
-        expires_at, credential_id, credential_version, external_ref, stop_when_work_merged, machine_size, resource_project, boat_runtime)
-     values ($1,$2,$3,$3,$4,$19::public.sandbox_provider,'starting',case when $19::public.sandbox_provider='modal' then 'dialout' end,$5,$6,$7,$8,$9,$10,$11,$12,
-             now()+$12::integer*interval '1 second',$13,$14,$15,$16,$17::text::jsonb,$18::text::jsonb,$19::public.sandbox_provider='boat')
+        expires_at, credential_id, credential_version, external_ref, stop_when_work_merged, idle_stop_seconds, machine_size, resource_project, boat_runtime)
+     values ($1,$2,$3,$3,$4,$20::public.sandbox_provider,'starting',case when $20::public.sandbox_provider='modal' then 'dialout' end,$5,$6,$7,$8,$9,$10,$11,$12,
+             now()+$12::integer*interval '1 second',$13,$14,$15,$16,$17,$18::text::jsonb,$19::text::jsonb,$20::public.sandbox_provider='boat')
        returning id
      )
      insert into public.sandbox_source_snapshots (sandbox_id,snapshot_id)
-     select id,$20 from sandbox`,
+     select id,$21 from sandbox`,
     [
       sandboxId,
       orgId,
@@ -264,6 +269,7 @@ export async function insertStartingModalSandbox(
       sandbox.credentialVersion ?? null,
       sandbox.externalRef ?? null,
       sandbox.stopWhenWorkMerged ?? true,
+      sandbox.stopOnIdleSeconds ?? null,
       JSON.stringify(sandbox.machineSize),
       sandbox.resourceProject ? JSON.stringify(sandbox.resourceProject) : null,
       provider,
@@ -923,6 +929,87 @@ export async function admitCheckpointedIdleStop(tx: Sql, sandboxId: string, gene
   });
   if (result.kind === "applied" && !(await enqueueModalStop(tx, sandboxId, result.generation)))
     await enqueueBoatStop(tx, sandboxId, result.generation);
+  return result;
+}
+
+export async function admitDirectIdleStop(
+  tx: Sql,
+  sandboxId: string,
+  generation: string,
+  nowMs: number,
+  enqueueDockerStop?: (tx: Sql, actor: { userId: string; orgId: string }) => Promise<unknown>,
+) {
+  const locked = (
+    await tx.query<{
+      id: string;
+      owner_id: string;
+      org_id: string;
+      provider: string;
+      harness: Harness;
+      application_secret_tainted: boolean;
+      task_prompt_id: string | null;
+      idle_stop_seconds: number | null;
+    }>(
+      `select s.id,s.owner_id,s.org_id,s.provider::text,s.harness::text as harness,
+         s.application_secret_tainted,s.task_prompt_id,s.idle_stop_seconds
+       from public.sandboxes s
+       where s.id=$1 and s.lifecycle_generation=$2
+         and s.idle_stop_seconds is not null
+         and s.status in ('ready','running') and s.stop_requested_at is null
+         and s.deleted_at is null and s.expires_at>now()
+         and s.activity_lease_id is null and (s.reconcile_lease_until is null or s.reconcile_lease_until<now())
+         and not ${unresolvedModalLaunch("s")} for update`,
+      [sandboxId, generation],
+    )
+  ).rows[0];
+  if (
+    !locked?.task_prompt_id ||
+    locked.idle_stop_seconds === null ||
+    (!locked.application_secret_tainted && HARNESS_CAPABILITIES[locked.harness].resume) ||
+    (usesHostLaunch(locked.provider) && !enqueueDockerStop)
+  )
+    return { kind: "conflict" } satisfies SandboxTransitionResult;
+  const busy = await tx.query(
+    `select 1 from public.runtime_commands c join public.runtime_enrolments r
+     on r.sandbox_id=c.sandbox_id and r.epoch=c.epoch
+     where c.sandbox_id=$1 and r.lifecycle_generation=$2 and c.result_enc is null
+       and not ${expiredOutputRead("c.request_id", "$3")}
+       and ${dispatchableRuntimeCommand("c.sandbox_id", "c.epoch", "c.request_id")} limit 1`,
+    [sandboxId, generation, String(nowMs)],
+  );
+  if (busy.rows.length) return { kind: "conflict" } satisfies SandboxTransitionResult;
+  const evidence = (
+    await tx.query<{ last_activity: number; eligible: boolean }>(
+      `select e.last_activity,
+       (not e.unknown_turn
+        and e.sequence=(select coalesce(max(sequence),0) from public.runtime_events where sandbox_id=$1)
+        and exists(select 1 from public.runtime_idle_turns where sandbox_id=$1 and prompt_id=$2 and settled)
+        and not exists(select 1 from public.runtime_idle_turns where sandbox_id=$1 and not settled)) as eligible
+       from public.runtime_idle_evidence e where e.sandbox_id=$1`,
+      [sandboxId, locked.task_prompt_id],
+    )
+  ).rows[0];
+  if (
+    !evidence?.eligible ||
+    evidence.last_activity <= 0 ||
+    nowMs - evidence.last_activity < locked.idle_stop_seconds * 1000
+  )
+    return { kind: "conflict" } satisfies SandboxTransitionResult;
+  const result = await transitionSandbox(tx, {
+    sandboxId,
+    expectedGeneration: generation,
+    fromStates: ["ready", "running"],
+    toState: "stopping",
+    actor: "finish",
+    code: "agent_finished",
+    effects: [],
+  });
+  if (result.kind !== "applied") return result;
+  if (usesHostLaunch(locked.provider)) {
+    await enqueueDockerStop!(tx, { userId: locked.owner_id, orgId: locked.org_id });
+  } else if (!(await enqueueModalStop(tx, sandboxId, result.generation))) {
+    await enqueueBoatStop(tx, sandboxId, result.generation);
+  }
   return result;
 }
 

@@ -570,6 +570,7 @@ export function createTemplateService(sql: Sql, encryptionKey?: string) {
     if (input.skipSkillDefaults !== undefined && typeof input.skipSkillDefaults !== "boolean") invalid();
     if (input.externalRef !== undefined && !isExternalRef(input.externalRef)) invalid();
     if (input.stopWhenWorkMerged !== undefined && typeof input.stopWhenWorkMerged !== "boolean") invalid();
+    if (!templateLaunchFields.stopOnIdleSeconds.safeParse(input.stopOnIdleSeconds).success) invalid();
     if (input.force !== undefined && typeof input.force !== "boolean") invalid();
     try {
       validateSkillPins(input.skills ?? []);
@@ -708,6 +709,7 @@ export function createTemplateService(sql: Sql, encryptionKey?: string) {
         skills: m.resolvedSkills ?? m.definition.skills,
         skipSkillDefaults: true as const,
         ...(input.stopWhenWorkMerged === false ? { stopWhenWorkMerged: false } : {}),
+        ...(input.stopOnIdleSeconds === undefined ? {} : { stopOnIdleSeconds: input.stopOnIdleSeconds as number }),
         ...(input.force === true ? { force: true } : {}),
         ...(input.prompt === undefined ? {} : { prompt: input.prompt as string }),
         ...(input.ttlSeconds === undefined ? {} : { ttlSeconds: input.ttlSeconds as number }),

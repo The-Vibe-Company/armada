@@ -67,6 +67,7 @@ export type SandboxDetail = Omit<
   | "pull_request_check_after"
   | "pull_request_merge_proof"
   | "stop_when_work_merged"
+  | "idle_stop_seconds"
   | "transition_context"
 > & { harness: Harness; publicStatus: Sandbox["status"] };
 

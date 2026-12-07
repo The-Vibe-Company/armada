@@ -10,7 +10,7 @@ import {
 import { flag, parseArgs, single } from "./args.ts";
 import type { AuthIo } from "./auth-commands.ts";
 import { control } from "./control.ts";
-import { parseTtl } from "./operations.ts";
+import { parseStopOnIdle, parseTtl } from "./operations.ts";
 import { createSdkCommandClient, resolveArmadaOrigin } from "./sdk-session.ts";
 
 const ACTIONS = ["list", "get", "launch"];
@@ -30,6 +30,7 @@ export async function templateCommand(argv: readonly string[], auth: AuthIo): Pr
       "--model-account",
       "--model-account-version",
       "--external-ref",
+      "--stop-on-idle",
     ],
     ["--keep-after-merge", "--stop-when-work-merged"],
   );
@@ -49,6 +50,7 @@ export async function templateCommand(argv: readonly string[], auth: AuthIo): Pr
           "--external-ref",
           "--keep-after-merge",
           "--stop-when-work-merged",
+          "--stop-on-idle",
         ]
       : []),
   ]);
@@ -80,6 +82,7 @@ export async function templateCommand(argv: readonly string[], auth: AuthIo): Pr
     }
     const prompt = single(args, "--prompt"),
       ttl = single(args, "--ttl"),
+      stopOnIdle = single(args, "--stop-on-idle"),
       size = single(args, "--size"),
       repo = single(args, "--repo"),
       externalRef = single(args, "--external-ref");
@@ -88,6 +91,7 @@ export async function templateCommand(argv: readonly string[], auth: AuthIo): Pr
       body.ttlSeconds = parseTtl(ttl);
       if (!Number.isSafeInteger(body.ttlSeconds)) throw usage();
     }
+    if (stopOnIdle !== undefined) body.stopOnIdleSeconds = parseStopOnIdle(stopOnIdle);
     if (size !== undefined) {
       parseMachineSize(size);
       body.size = size;

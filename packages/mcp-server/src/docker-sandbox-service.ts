@@ -35,6 +35,7 @@ type Reservation = {
   reasoningEffort?: string;
   ttlSeconds?: number;
   stopWhenWorkMerged?: boolean;
+  stopOnIdleSeconds?: number;
   externalRef?: string;
   force?: boolean;
 };
@@ -74,6 +75,7 @@ function normalize(input: Reservation) {
           "reasoningEffort",
           "ttlSeconds",
           "stopWhenWorkMerged",
+          "stopOnIdleSeconds",
           "externalRef",
           "force",
         ].includes(key),
@@ -95,6 +97,11 @@ function normalize(input: Reservation) {
   const harness = input.harness ?? "codex";
   if (!HARNESSES.includes(harness)) deny();
   if (input.stopWhenWorkMerged !== undefined && typeof input.stopWhenWorkMerged !== "boolean") deny();
+  if (
+    input.stopOnIdleSeconds !== undefined &&
+    (!Number.isSafeInteger(input.stopOnIdleSeconds) || input.stopOnIdleSeconds < 0 || input.stopOnIdleSeconds > 86400)
+  )
+    deny();
   if (input.force !== undefined && typeof input.force !== "boolean") deny();
   const ttlSeconds = input.ttlSeconds === undefined ? DEFAULT_LAUNCH_TTL_SECONDS : input.ttlSeconds;
   if (!isLaunchTtlSeconds("docker", ttlSeconds)) deny();

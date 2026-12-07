@@ -36,6 +36,7 @@ Options:
   --revision N                           Positive version number; omission uses current.
   --prompt TEXT                          Override the launch prompt.
   --ttl <duration>                       Override lifetime, for example 30m.
+  --stop-on-idle <duration>              Stop after an idle settled turn (0s–24h; no resume when secrets are attached).
   --size small|medium|large|xlarge        Override machine size.
   --repo REPO                            Override the initial repository.
   --model-account UUID                   Select an unpinned model account.

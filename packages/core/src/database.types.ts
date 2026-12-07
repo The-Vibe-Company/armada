@@ -4638,6 +4638,7 @@ export type Database = {
           outputs_retained_generation: number | null;
           outputs_attempt_count: number;
           events_pruned_at: string | null;
+          idle_stop_seconds: number | null;
         };
         Insert: {
           id?: string;
@@ -4716,6 +4717,7 @@ export type Database = {
           outputs_retained_generation?: number | null;
           outputs_attempt_count?: number;
           events_pruned_at?: string | null;
+          idle_stop_seconds?: number | null;
         };
         Update: {
           id?: string;
@@ -4794,6 +4796,7 @@ export type Database = {
           outputs_retained_generation?: number | null;
           outputs_attempt_count?: number;
           events_pruned_at?: string | null;
+          idle_stop_seconds?: number | null;
         };
         Relationships: [
           {
