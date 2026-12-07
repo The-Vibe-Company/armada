@@ -552,3 +552,20 @@ test("template golden admission preserves direct-launch public classifications",
     await f.close();
   }
 });
+
+test("template list keeps headers with missing revisions within the caller's visibility", async () => {
+  const f = await fixture();
+  try {
+    const { rows } = await f.db.query<{ id: string; name: string }>(
+      `insert into launch_templates(org_id,owner_id,scope,name)
+       values ($1,$2,'org','Shared header'),($1,$2,'personal','Private header')
+       returning id,name`,
+      [f.people.org, f.people.admin],
+    );
+    const { items } = await f.service.command(f.actor(), "list", { org: f.people.org });
+    expect(items).toEqual([expect.objectContaining(rows[0]!)]);
+    expect(Object.hasOwn((items as LaunchTemplate[])[0]!, "currentDefinition")).toBe(false);
+  } finally {
+    await f.close();
+  }
+});

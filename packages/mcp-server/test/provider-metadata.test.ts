@@ -146,13 +146,22 @@ test("Boat bindings disclose only visible requested-org goldens, including remov
     );
   }
   await db.query("update goldens set removed_at=now() where id=any($1::uuid[])", [[ids[1], ids[2]]]);
+  let clock = 0;
+  let identityCalls = 0;
+  let failIdentity = false;
+  const rotatedKey = "rotated_placeholder";
   const metadata = createProviderMetadata({
     sql: db,
     vault: createSqlVaultStore(db),
     encryptionKey: ENCRYPTION_KEY,
+    now: () => clock,
     providerFor: (apiKey) => ({
       ...createBoatProvider({ apiKey }),
-      backendIdentity: async () => ({ id: "trusted" }),
+      backendIdentity: async () => {
+        identityCalls++;
+        if (failIdentity) throw new Error("identity unavailable");
+        return { id: apiKey === rotatedKey ? "rotated" : "trusted" };
+      },
     }),
   });
   const caller = {
@@ -160,7 +169,10 @@ test("Boat bindings disclose only visible requested-org goldens, including remov
     userId: people.member,
     orgs: [{ orgId: people.org, name: "Example", role: "member" as const }],
   };
-  const result = await metadata({ orgId: people.org, provider: "boat" }, caller);
+  const selection = { orgId: people.org, provider: "boat" } as const;
+  const [result, repeat] = await Promise.all([metadata(selection, caller), metadata(selection, caller)]);
+  expect(repeat).toEqual(result);
+  expect(identityCalls).toBe(1);
   expect(result.bindings?.sort((a, b) => a.goldenId.localeCompare(b.goldenId))).toEqual(
     ids
       .slice(0, 5)
@@ -174,7 +186,29 @@ test("Boat bindings disclose only visible requested-org goldens, including remov
   expect(
     (await metadata({ orgId: people.org, provider: "boat" }, caller)).bindings?.find((b) => b.goldenId === ids[0]),
   ).toEqual({ goldenId: ids[0]!, relation: "current_backend" });
+  clock = 5 * 60_000 - 1;
+  await metadata(selection, caller);
+  expect(identityCalls).toBe(1);
+  clock++;
+  await metadata(selection, caller);
+  expect(identityCalls).toBe(2);
+
+  await db.query("update orgs set boat_api_key_enc=$2 where id=$1", [
+    people.org,
+    await encryptSecret(rotatedKey, ENCRYPTION_KEY),
+  ]);
+  failIdentity = true;
+  await expect(metadata(selection, caller)).rejects.toThrow("identity unavailable");
+  expect(identityCalls).toBe(3);
+  failIdentity = false;
+  const rotated = await metadata(selection, caller);
+  expect(rotated.bindings?.find((b) => b.goldenId === ids[0])).toEqual({
+    goldenId: ids[0]!,
+    relation: "other_backend",
+  });
+  expect(identityCalls).toBe(4);
   await expect(metadata({ orgId: people.otherOrg, provider: "boat" }, caller)).rejects.toThrow("scoped");
   await db.query("delete from members where org_id=$1 and user_id=$2", [people.org, people.member]);
-  await expect(metadata({ orgId: people.org, provider: "boat" }, caller)).rejects.toThrow("membership");
+  await expect(metadata(selection, caller)).rejects.toThrow("membership");
+  expect(identityCalls).toBe(4);
 });

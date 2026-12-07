@@ -266,3 +266,74 @@ test("creds/list projects account_quota for matching version and omits when abse
   await db.query("update account_quota set account_version=account_version+1 where account_id=$1", [account.id]);
   expect(await quotaFor()).toBeUndefined();
 });
+
+test("grouped counts match the canonical projection across turns, reservations and historical models", async () => {
+  const { db, people, sharedGoldenId } = await database();
+  const {
+    rows: [account],
+  } = await db.query<{ id: string }>(
+    `update credentials set max_agents=5,model_limits='{"alpha":2,"beta":2,"unused":3}'
+     where scope='user' and owner_id=$1 and kind='claude_oauth' returning id`,
+    [people.owner],
+  );
+  await db.query(
+    `insert into sandboxes(
+       boat_id,golden_id,org_id,owner_id,harness,status,credential_id,credential_version,
+       model,reasoning_effort,deleted_at,stopped_at,expires_at
+     )
+     select label,$1,$2,$3,'claude',state::sandbox_status,$4,1,model,
+       case when model is not null then 'high' end,
+       case when state='deleted' then now() end,case when state='stopped' then now() end,
+       now()+interval '1 day'
+     from (values
+       ('active','starting','beta'), ('legacy','starting',null), ('uncertain','failed','beta'),
+       ('idle','ready','alpha'), ('free','ready','beta'), ('stopped','stopped','alpha'),
+       ('deleted','deleted','archived')
+     ) fixtures(label,state,model)`,
+    [sharedGoldenId, people.org, people.owner, account!.id],
+  );
+  await db.query(
+    `insert into account_turn_queue(
+       sandbox_id,request_id,account_id,owner_id,org_id,actor_epoch,credential_version,input_hash,input_enc,
+       conversation_id,model,state,dispatch_generation,queued_generation
+     )
+     select s.id,gen_random_uuid(),s.credential_id,s.owner_id,s.org_id,0,v.version,
+       'counts',decode('01','hex'),'counts',v.model,v.state,v.dispatch_generation,
+       s.lifecycle_generation+v.generation_offset
+     from (values
+       ('active','alpha','admitted',1,1,0), ('active','alpha','queued',null,1,0),
+       ('uncertain',null,'failed',1,1,0), ('idle','alpha','queued',null,1,0),
+       ('idle','alpha','queued',null,1,0), ('idle','alpha','queued',null,2,0),
+       ('free','beta','queued',null,1,0), ('stopped','alpha','queued',null,1,0),
+       ('stopped','alpha','queued',null,1,1), ('deleted','alpha','queued',null,1,0),
+       ('deleted','alpha','failed',1,1,0)
+     ) v(label,model,state,dispatch_generation,version,generation_offset)
+     join sandboxes s on s.boat_id=v.label`,
+  );
+  await db.query(
+    `insert into account_agent_reservations(sandbox_id,account_id,model)
+     select s.id,s.credential_id,case when s.boat_id='uncertain' then 'beta' else 'alpha' end
+     from sandboxes s where s.boat_id in ('active','uncertain','deleted')`,
+  );
+
+  const store = createSqlVaultStore(db);
+  const list = createSqlCredentialList(db, store);
+  const result = await list(people.owner, people.org);
+  expect(result).toEqual(await listCredentials(store, people.owner, people.org));
+  expect(result.user.find((row) => row.id === account!.id)).toMatchObject({
+    runningAgents: 3,
+    waitingAgents: 3,
+    modelCounts: {
+      alpha: { runningAgents: 2, waitingAgents: 3 },
+      beta: { runningAgents: 1, waitingAgents: 0 },
+      archived: { runningAgents: 1, waitingAgents: 0 },
+      unused: { runningAgents: 1, waitingAgents: 0 },
+    },
+  });
+
+  await db.query("update credentials set max_agents=3 where id=$1", [account!.id]);
+  await db.query("update account_turn_queue set model=null where model='beta' and state='queued'");
+  const capped = await list(people.owner, people.org);
+  expect(capped).toEqual(await listCredentials(store, people.owner, people.org));
+  expect(capped.user.find((row) => row.id === account!.id)?.waitingAgents).toBe(4);
+});

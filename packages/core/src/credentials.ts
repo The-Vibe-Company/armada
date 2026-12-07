@@ -630,27 +630,32 @@ export async function listConnectionModels(
   encryptionKey: string | undefined,
   input: { userId: string; orgId: string },
 ): Promise<AccountConnectionModels[]> {
-  const result: AccountConnectionModels[] = [];
-  for (const [scope, ownerId] of [
-    ["user", input.userId],
-    ["org", input.orgId],
-  ] as const) {
-    for (const row of await reader.credentials(scope, ownerId)) {
-      if (!row.id || (row.kind !== "opencode" && row.kind !== "openai" && row.kind !== "morph" && row.kind !== "zai"))
-        continue;
-      if (row.status !== undefined && row.status !== "active") continue;
-      if (row.expiresAt && new Date(row.expiresAt).getTime() <= Date.now()) continue;
-      let plaintext: string;
-      try {
-        plaintext = await open(row.valueEnc, encryptionKey);
-      } catch {
-        continue;
-      }
-      const models = connectionModels(row.kind, plaintext);
-      if (models.length) result.push({ id: row.id, scope, models });
-    }
-  }
-  return result;
+  const groups = await Promise.all(
+    (
+      [
+        ["user", input.userId],
+        ["org", input.orgId],
+      ] as const
+    ).map(async ([scope, ownerId]) => {
+      const rows = await reader.credentials(scope, ownerId);
+      return Promise.all(
+        rows.map(async (row) => {
+          if (
+            !row.id ||
+            (row.kind !== "opencode" && row.kind !== "openai" && row.kind !== "morph" && row.kind !== "zai")
+          )
+            return;
+          if (row.status !== undefined && row.status !== "active") return;
+          if (row.expiresAt && new Date(row.expiresAt).getTime() <= Date.now()) return;
+          const plaintext = await open(row.valueEnc, encryptionKey).catch(() => undefined);
+          if (plaintext === undefined) return;
+          const models = connectionModels(row.kind, plaintext);
+          if (models.length) return { id: row.id, scope, models } satisfies AccountConnectionModels;
+        }),
+      );
+    }),
+  );
+  return groups.flat().filter((row) => row !== undefined);
 }
 
 function open(sealed: Uint8Array, encryptionKey: string | undefined): Promise<string> {

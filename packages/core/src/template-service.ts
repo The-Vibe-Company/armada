@@ -454,11 +454,11 @@ export function createTemplateService(sql: Sql, encryptionKey?: string) {
   async function listTemplates(actor: ApplicationVaultActor, org: string) {
     if (!actor.orgs.some((o) => o.orgId === org)) throw new VaultError("forbidden", "Template access denied.");
     const { rows } = await sql
-      .query<(Header & { definition: TemplateDefinition }) | { id: null }>(
+      .query<(Header & { definition: TemplateDefinition | null }) | { id: null }>(
         `select item.* from public.members m
          left join lateral (
            select t.*, r.definition from public.launch_templates t
-           join public.launch_template_revisions r on r.template_id=t.id and r.revision=t.current_revision
+           left join public.launch_template_revisions r on r.template_id=t.id and r.revision=t.current_revision
            where t.org_id=m.org_id and (t.scope='org' or t.owner_id=m.user_id) and t.status='active'
          ) item on true
          where m.org_id=$1 and m.user_id=$2
@@ -471,8 +471,13 @@ export function createTemplateService(sql: Sql, encryptionKey?: string) {
     if (!rows.length) throw new VaultError("forbidden", "Template access denied.");
     const items = rows
       .filter((row) => row.id !== null)
-      .map((row) => ({ ...dto(row), currentDefinition: row.definition }));
-    return { items } satisfies { items: TemplateListItem[] };
+      .map((row) => {
+        const item = dto(row);
+        return row.definition === null
+          ? item
+          : ({ ...item, currentDefinition: row.definition } satisfies TemplateListItem);
+      });
+    return { items };
   }
   async function command(
     actor: ApplicationVaultActor,
