@@ -10,7 +10,8 @@ export type Scope = Pick<Actor, "id" | "orgId">;
 export type Wake = Scope & { eventId?: string; idleGeneration?: number; archiveGeneration?: number };
 export const actorColumns = `id,org_id as "orgId",owner_id as "ownerId",external_ref as "externalRef",provider,
  golden_id as "goldenId",template_id as "templateId",template_revision as "templateRevision",entrypoint,
- state_dir as "stateDir",allowed_child_templates as "allowedChildTemplates",idle_timeout_seconds as "idleTimeoutSeconds",
+ state_dir as "stateDir",coalesce(to_json(allowed_child_templates), '[]'::json) as "allowedChildTemplates",
+ idle_timeout_seconds as "idleTimeoutSeconds",
  status,active_sandbox_id as "activeSandboxId",generation,last_event_at as "lastEventAt",
  created_at as "createdAt",updated_at as "updatedAt",volume_name as "volumeName",actor_token_hash as "tokenHash"`;
 

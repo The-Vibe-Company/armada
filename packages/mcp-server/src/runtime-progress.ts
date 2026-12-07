@@ -142,7 +142,7 @@ export function createRuntimeProgress(
           stage === "runtime_failed" ? "runtime.boot" : `runtime.${stage}`,
           {
             errorClass: safe?.errorClass ?? "Error",
-            message: stage === "runtime_failed" && isRuntimeStartupFailure(reason) ? reason : (safe?.reason ?? stage),
+            message: safe?.reason ?? (stage === "runtime_failed" && isRuntimeStartupFailure(reason) ? reason : stage),
             stack: safe?.stack ?? [],
           },
           { sandboxId: scope.sandboxId, correlationId },

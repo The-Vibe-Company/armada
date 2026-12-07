@@ -15540,7 +15540,6 @@
       "post": {
         "operationId": "durable_agents",
         "description": "Create an organization-private durable agent from a golden or launch template.",
-        "x-armada-direct-server": true,
         "security": [
           {
             "serviceToken": []
@@ -15572,7 +15571,7 @@
         ],
         "requestBody": {
           "required": true,
-          "description": "Send at most 131072 bytes of serialized JSON.",
+          "description": "Send at most 131072 bytes of serialized JSON. The dashboard endpoint refuses a larger body with HTTP 413 without forwarding it, and the server refuses a body over its own limit, which is never lower, with HTTP 413 before any handler runs.",
           "x-max-body-bytes": 131072,
           "x-oversized-body-status": 413,
           "content": {
@@ -15952,7 +15951,6 @@
       "get": {
         "operationId": "listDurableAgents",
         "description": "List durable agents in the selected organization.",
-        "x-armada-direct-server": true,
         "security": [
           {
             "serviceToken": []
@@ -16218,7 +16216,6 @@
       "get": {
         "operationId": "getDurableAgent",
         "description": "Read durable agent metadata in the selected organization.",
-        "x-armada-direct-server": true,
         "security": [
           {
             "serviceToken": []
@@ -16483,7 +16480,6 @@
       "post": {
         "operationId": "durable_agents_{id}_events",
         "description": "Queue an event in the selected organization and return the existing event on idempotent replay.",
-        "x-armada-direct-server": true,
         "security": [
           {
             "serviceToken": []
@@ -16526,7 +16522,7 @@
         ],
         "requestBody": {
           "required": true,
-          "description": "Send at most 131072 bytes of serialized JSON.",
+          "description": "Send at most 131072 bytes of serialized JSON. The dashboard endpoint refuses a larger body with HTTP 413 without forwarding it, and the server refuses a body over its own limit, which is never lower, with HTTP 413 before any handler runs.",
           "x-max-body-bytes": 131072,
           "x-oversized-body-status": 413,
           "content": {
@@ -16687,7 +16683,6 @@
       "post": {
         "operationId": "durable_agents_{id}_archive",
         "description": "Archive a durable agent in the selected organization and remove its state volume.",
-        "x-armada-direct-server": true,
         "security": [
           {
             "serviceToken": []
@@ -16799,7 +16794,6 @@
       "post": {
         "operationId": "actors_self_alarms",
         "description": "Schedule a wake-up alarm keyed to the authenticated actor.",
-        "x-armada-direct-server": true,
         "security": [
           {
             "actorToken": []
@@ -16807,7 +16801,7 @@
         ],
         "requestBody": {
           "required": true,
-          "description": "Send at most 131072 bytes of serialized JSON.",
+          "description": "Send at most 131072 bytes of serialized JSON. The dashboard endpoint refuses a larger body with HTTP 413 without forwarding it, and the server refuses a body over its own limit, which is never lower, with HTTP 413 before any handler runs.",
           "x-max-body-bytes": 131072,
           "x-oversized-body-status": 413,
           "content": {
@@ -16967,7 +16961,6 @@
       "post": {
         "operationId": "actors_self_emit",
         "description": "Emit an event to the authenticated actor's organization webhooks.",
-        "x-armada-direct-server": true,
         "security": [
           {
             "actorToken": []
@@ -16975,7 +16968,7 @@
         ],
         "requestBody": {
           "required": true,
-          "description": "Send at most 131072 bytes of serialized JSON.",
+          "description": "Send at most 131072 bytes of serialized JSON. The dashboard endpoint refuses a larger body with HTTP 413 without forwarding it, and the server refuses a body over its own limit, which is never lower, with HTTP 413 before any handler runs.",
           "x-max-body-bytes": 131072,
           "x-oversized-body-status": 413,
           "content": {
@@ -17120,7 +17113,6 @@
       "post": {
         "operationId": "actors_self_children",
         "description": "Launch a child sandbox from a template allowed for the authenticated actor.",
-        "x-armada-direct-server": true,
         "security": [
           {
             "actorToken": []
@@ -17128,7 +17120,7 @@
         ],
         "requestBody": {
           "required": true,
-          "description": "Send at most 131072 bytes of serialized JSON.",
+          "description": "Send at most 131072 bytes of serialized JSON. The dashboard endpoint refuses a larger body with HTTP 413 without forwarding it, and the server refuses a body over its own limit, which is never lower, with HTTP 413 before any handler runs.",
           "x-max-body-bytes": 131072,
           "x-oversized-body-status": 413,
           "content": {
@@ -17236,7 +17228,6 @@
       "post": {
         "operationId": "actors_self_idle",
         "description": "Request drain and hibernation for the authenticated actor.",
-        "x-armada-direct-server": true,
         "security": [
           {
             "actorToken": []
@@ -17244,7 +17235,7 @@
         ],
         "requestBody": {
           "required": false,
-          "description": "Send at most 131072 bytes of serialized JSON.",
+          "description": "Send at most 131072 bytes of serialized JSON. The dashboard endpoint refuses a larger body with HTTP 413 without forwarding it, and the server refuses a body over its own limit, which is never lower, with HTTP 413 before any handler runs.",
           "x-max-body-bytes": 131072,
           "x-oversized-body-status": 413,
           "content": {

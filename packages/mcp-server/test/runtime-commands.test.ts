@@ -1806,7 +1806,14 @@ test("authenticated boot and turn diagnostics retain their initiating request ID
   expect(unrelated?.status).toBe(400);
   const harness = await report({ stage: "harness_turn_failed", commandId, diagnostic });
   expect(harness?.status).toBe(200);
-  const boot = await report({ stage: "runtime_failed", reason: "artifact_preparation" });
+  const bootError = new Error("durable_actor_health_timeout");
+  bootError.stack +=
+    "\n    at start (/private_config_canary/packages/agent-runtime/src/durable-actor-driver.ts:701:12)";
+  const boot = await report({
+    stage: "runtime_failed",
+    reason: "runtime_configuration",
+    diagnostic: runtimeOperatorDiagnostic(bootError),
+  });
   expect(boot?.status).toBe(200);
   expect(records.filter((record) => record.event === "operator_failure")).toMatchObject([
     {
@@ -1819,20 +1826,21 @@ test("authenticated boot and turn diagnostics retain their initiating request ID
     },
     {
       phase: "runtime.boot",
-      message: "artifact_preparation",
+      message: "durable_actor_health_timeout",
+      stack: ["durable-actor-driver.ts:701:12"],
       requestId: launch?.headers.get("x-request-id"),
       sandboxId: f.id,
     },
   ]);
   expect(
     (await f.db.query("select from_status,to_status,code from sandbox_transitions where sandbox_id=$1", [f.id])).rows,
-  ).toEqual([{ from_status: "ready", to_status: "failed", code: "artifact_preparation" }]);
+  ).toEqual([{ from_status: "ready", to_status: "failed", code: "runtime_configuration" }]);
   expect(JSON.stringify(records)).not.toContain("private_config_canary");
   expect((await f.db.query("select status,status_reason from sandboxes where id=$1", [f.id])).rows).toEqual([
     {
       status: "failed",
       status_reason:
-        "Runtime artifact preparation failed. Ask the server operator to check published harness artifacts and container filesystem access before launching again.",
+        "Runtime configuration failed. Ask the server operator to inspect runtime startup configuration before launching again.",
     },
   ]);
 });

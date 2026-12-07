@@ -412,9 +412,8 @@ function fakeGitHub(db: PGlite) {
 }
 
 /**
- * PGlite behind the server's `Sql` adapter, with the one behaviour of production PGlite hides: Bun's
- * client does not turn a JS array into a Postgres array, so the database refuses it (22P02) unless the
- * adapter sent an array literal. Run the server on this and a raw array parameter fails as it did on Railway.
+ * PGlite behind the server's `Sql` adapter, with Bun's array behavior. Bun needs array literals
+ * for parameters and returns raw PostgreSQL literals for uuid[] results (OID 2951).
  */
 export function bunLikeSql(db: PGlite, onQuery?: (text: string) => void): Sql {
   const driver = (connection: Pick<PGlite, "query">) =>
@@ -426,7 +425,7 @@ export function bunLikeSql(db: PGlite, onQuery?: (text: string) => void): Sql {
             'invalid input syntax for type uuid[]: Array value must start with "{" or dimension information.',
           );
         }
-        return (await connection.query(text, params as unknown[])).rows;
+        return (await connection.query(text, params as unknown[], { parsers: { 2951: (value) => value } })).rows;
       },
     }) satisfies SqlDriver;
   return sqlOver({ ...driver(db), begin: (work) => db.transaction((tx) => work(driver(tx))) });

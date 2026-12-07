@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
 import { mkdtemp, readdir, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { DURABLE_ACTOR_PROTOCOL, type DurableActorEvent } from "@armada/core/durable-agents";
@@ -111,14 +111,6 @@ test("boots with in-memory env, polls /health via fake clock, handles failures, 
   });
   await expect(timedOut.start()).rejects.toThrow("durable_actor_health_timeout");
   expect([timedOut.isReady(), stuck.signals]).toEqual([false, ["SIGTERM", "SIGKILL"]]);
-  const crashed = fakeProc("manual");
-  crashed.exit(1);
-  const badBoot = new rt.DurableActorDriver(cfg("/var/lib/armada-state"), {
-    clock: fakeClock().clock,
-    spawn: () => crashed.proc,
-    fetch: async () => Response.json({ ok: true }),
-  });
-  await expect(badBoot.start()).rejects.toThrow("durable_actor_exited_before_ready");
   const valid = cfg("/var/lib/armada-state");
   expect(rt.parseDurableActorConfiguration(valid)).toEqual(valid);
   expect([rt.pathsOverlap("/var/lib/a", "/var/lib/a/b"), rt.pathsOverlap("/opt/armada", "/var/lib/a")]).toEqual([
@@ -133,6 +125,32 @@ test("boots with in-memory env, polls /health via fake clock, handles failures, 
   ];
   for (const p of [...bad, { controlUrl: "ftp://x" }, { actorToken: "" }, { extra: 1 }])
     expect(() => rt.parseDurableActorConfiguration({ ...valid, ...p })).toThrow();
+});
+test("logs one redacted stderr diagnostic when the actor exits before readiness", async () => {
+  const crashed = fakeProc("manual");
+  crashed.exit(1);
+  const config = cfg("/var/lib/armada-state");
+  config.env.TEMPLATE_API_KEY += " ";
+  const driver = new rt.DurableActorDriver(config, {
+    clock: fakeClock().clock,
+    spawn: () => ({
+      ...crashed.proc,
+      startupStderr: {
+        read: async () => `failed with ${tok}\nconfig ${config.env.TEMPLATE_API_KEY}`,
+        discard: () => {},
+      },
+    }),
+    fetch: async () => Response.json({ ok: true }),
+  });
+  const stderr = spyOn(process.stderr, "write");
+  try {
+    await expect(driver.start()).rejects.toThrow("durable_actor_exited_before_ready");
+    expect(stderr.mock.calls).toEqual([
+      ['durable_actor_exited_before_ready: "failed with [REDACTED] config [REDACTED]"\n'],
+    ]);
+  } finally {
+    stderr.mockRestore();
+  }
 });
 test("Runner wires health, deliverDurableEvent redaction/replay, and drainDurableActor", async () => {
   const root = await mkdtemp("/tmp/armada-durable-root-");
