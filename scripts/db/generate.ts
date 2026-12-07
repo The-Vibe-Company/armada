@@ -395,6 +395,16 @@ ${tables}
     Functions: {
       sandbox_detail_status: { Args: { target_id: string; target_org: string }; Returns: SandboxStatus | null };
       sandbox_list_metadata: { Args: Record<string, never>; Returns: SandboxListMetadata[] };
+      sandbox_list_metadata_scoped: {
+        Args: {
+          target_org: string;
+          include_deleted?: boolean | null;
+          target_statuses?: string[] | null;
+          target_id?: string | null;
+          row_limit?: number | null;
+        };
+        Returns: SandboxListMetadata[];
+      };
       sandbox_launch_percentiles: {
         Args: { target_org: string };
         Returns: { provider: string; kind: "launch" | "resume"; count: number; p50Ms: number; p90Ms: number }[];

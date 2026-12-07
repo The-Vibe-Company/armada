@@ -77,7 +77,8 @@ create function public.sandbox_list_metadata_scoped(
       and (target_statuses is null or s.status::text=any(target_statuses)
         or (s.status in ('ready','running') and target_statuses && array['starting','failed']))
       and not exists(select 1 from public.orchestrators o where o.sandbox_id=s.id)
-    -- Keep membership and candidate filters below the status projection.
+    -- Establish inventory order on eligible rows so LIMIT can stop the projection early.
+    order by s.created_at desc, s.id
     offset 0
   ) s
   cross join lateral (
