@@ -4,8 +4,14 @@ type Jwks = { keys: JWK[] };
 type FetchKeys = (endpoint: string, init: RequestInit) => Promise<Response>;
 
 const TTL_MS = 10 * 60 * 1000;
-const cached = new Map<string, { jwks: Jwks; expiresAt: number }>();
-const pending = new Map<string, Promise<Jwks | undefined>>();
+const cacheKey = Symbol.for("armada.dashboard.jwks");
+type KeyCache = {
+  cached: Map<string, { jwks: Jwks; expiresAt: number }>;
+  pending: Map<string, Promise<Jwks | undefined>>;
+};
+const processScope = globalThis as typeof globalThis & { [cacheKey]?: KeyCache };
+processScope[cacheKey] ??= { cached: new Map(), pending: new Map() };
+const { cached, pending } = processScope[cacheKey];
 
 function signingKeyId(token: string) {
   try {
