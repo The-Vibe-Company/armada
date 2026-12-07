@@ -1,5 +1,10 @@
 import { type DurableActorConfiguration, parseDurableActorConfiguration } from "@armada/agent-runtime";
-import { type ApplicationSecretBinding, type Harness, validateReadableVariables } from "@armada/core";
+import {
+  type ApplicationSecretBinding,
+  type Harness,
+  isSandboxPlacementProvider,
+  validateReadableVariables,
+} from "@armada/core";
 import { capabilities } from "@armada/core/machine-capabilities";
 import { resolveLaunchSecrets, type Sql, VaultError } from "@armada/core/server";
 import { usesHostLaunch } from "./provider-runtime-admission.ts";
@@ -105,7 +110,7 @@ export async function prepareDurableActorRuntime(
   const expiresAt = new Date(sandbox.expiresAt ?? "").getTime();
   const repo = sandbox.repositoryDir;
   if (
-    sandbox.provider !== "modal" ||
+    !isSandboxPlacementProvider(sandbox.provider) ||
     !capabilities(sandbox.provider).durableVolume ||
     sandbox.credentialId != null ||
     sandbox.credentialVersion != null ||
