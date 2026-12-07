@@ -1,5 +1,13 @@
 # Changelog
 
+## [14.21.1](https://github.com/The-Vibe-Company/armada/compare/v14.21.0...v14.21.1) (2026-12-07)
+
+
+### Bug Fixes
+
+* **core:** lock launch templates FOR SHARE on read and launch paths ([#4556](https://github.com/The-Vibe-Company/armada/issues/4556)) ([2f8347c](https://github.com/The-Vibe-Company/armada/commit/2f8347c8db65087be75b82b4ecb51ebdc188f5ef))
+* **mcp-server:** retry Modal launch setup unattempted on 55P03 lock contention ([#4558](https://github.com/The-Vibe-Company/armada/issues/4558)) ([63d3a6c](https://github.com/The-Vibe-Company/armada/commit/63d3a6ce3dac045db175ae6e7a35973ebcf7515b))
+
 ## [14.21.0](https://github.com/The-Vibe-Company/armada/compare/v14.20.2...v14.21.0) (2026-12-07)
 
 
