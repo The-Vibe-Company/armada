@@ -259,7 +259,7 @@ export function createRuntimeLifecycle({
                   await save();
                 }
                 await stopModalCompute(sb, {
-                  wait: false,
+                  wait: true,
                   signal,
                   ...(expected &&
                     row.phase !== "terminate" && {
