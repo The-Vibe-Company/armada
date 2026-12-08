@@ -1,6 +1,7 @@
 "use client";
 
 import {
+  BotIcon,
   BoxesIcon,
   CalendarClockIcon,
   CameraIcon,
@@ -46,6 +47,7 @@ import { cn } from "@/lib/utils";
 /** Each destination's glyph; the order and labels live in `NAV_GROUPS`. */
 const ICONS: Record<NavIcon, LucideIcon> = {
   sandboxes: BoxesIcon,
+  durableAgents: BotIcon,
   routines: CalendarClockIcon,
   triggers: WebhookIcon,
   templates: LayoutTemplateIcon,

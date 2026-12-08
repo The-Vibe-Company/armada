@@ -55,3 +55,16 @@ test("ShellToolbar appends API keys breadcrumb only on /settings/api-keys", () =
   expect(settingsHtml).toContain("Your connections");
   expect(settingsHtml).not.toContain("API keys");
 });
+
+test("ShellToolbar names Durable agents and the agent's short id on its page", () => {
+  const html = renderToString(
+    <PathnameContext.Provider value="/durable-agents/40000000-0000-4000-8000-000000000001">
+      <SidebarProvider>
+        <ShellToolbar organization="Acme" launch={null} />
+      </SidebarProvider>
+    </PathnameContext.Provider>,
+  );
+  expect(html).toContain('href="/durable-agents"');
+  expect(html).toContain(">Durable agents</a>");
+  expect(html).toContain("40000000");
+});

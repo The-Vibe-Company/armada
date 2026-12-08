@@ -12,6 +12,7 @@ import {
   safeAuthorizationUrl,
   type UpdateConnectionRequest,
 } from "./connections.ts";
+import { parseDurableAgent, parseDurableAgents } from "./durable-agents.ts";
 import {
   type InvitationView,
   type InviteRole,
@@ -280,7 +281,7 @@ export function controlPost(options: ArmadaApiOptions, path: string, body: objec
 export async function controlJson(
   options: ArmadaApiOptions,
   path: string,
-  method: "POST" | "DELETE",
+  method: "GET" | "POST" | "DELETE",
   body: object | undefined,
   feature: string,
 ): Promise<Record<string, unknown>> {
@@ -599,6 +600,34 @@ export function createRoutineControl(options: ArmadaApiOptions) {
       if (!Array.isArray(payload.items)) throw new ControlError("The Armada server sent no run history.");
       const items = payload.items.map(parseRoutineRun);
       return items.filter((x): x is NonNullable<typeof x> => !!x);
+    },
+  };
+}
+
+export function createDurableAgentControl(options: ArmadaApiOptions) {
+  const request = (org: string, method: "GET" | "POST", ...segments: string[]) =>
+    controlJson(
+      options,
+      `/api/v1/durable-agents${segments.map((part) => `/${encodeURIComponent(part)}`).join("")}?${new URLSearchParams({ org })}`,
+      method,
+      undefined,
+      "durable agents",
+    );
+  return {
+    async list(org: string) {
+      const agents = parseDurableAgents(await request(org, "GET"), org);
+      if (!agents) throw new ControlError("The Armada server sent no durable agent list.");
+      return agents;
+    },
+    async get(org: string, id: string) {
+      const agent = parseDurableAgent(await request(org, "GET", id), org);
+      if (agent?.id !== id) throw new ControlError("The Armada server sent an unexpected durable agent.");
+      return agent;
+    },
+    async archive(org: string, id: string) {
+      const payload = await request(org, "POST", id, "archive");
+      if (payload.id !== id || payload.status !== "archived")
+        throw new ControlError("The Armada server did not confirm the archive.");
     },
   };
 }
