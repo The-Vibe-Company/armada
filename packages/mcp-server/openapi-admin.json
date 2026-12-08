@@ -2869,7 +2869,7 @@
     "/api/v1/creds/borrows/revoke": {
       "post": {
         "operationId": "creds_borrows_revoke",
-        "description": "Revoke a grant.",
+        "description": "Revoke a grant or withdraw a pending request.",
         "security": [
           {
             "serviceToken": []

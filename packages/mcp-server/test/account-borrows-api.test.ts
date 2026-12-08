@@ -117,7 +117,7 @@ test("team visibility and credit borrow API enforce scoping, Resend escaping, sn
   for (const [p, u, b, s] of [
     [BR, bob, { org: orgA, accountId: c1, requestedPercent: 15 }, 409],
     [BD, bob, { requestId: id, decision: "approve" }, 403],
-    [BV, bob, { requestId: id }, 403],
+    [BV, carol, { requestId: id }, 403],
   ] as const)
     expect((await call(p, u, b)).status).toBe(s);
 
@@ -129,10 +129,28 @@ test("team visibility and credit borrow API enforce scoping, Resend escaping, sn
     "2030-01-05T00:00:00.000Z",
   ]);
   expect((await call(TL, bob, { org: orgA })).json.subscriptions[0].activeGrant.id).toBe(id);
+  expect((await call(BV, bob, { requestId: id })).status).toBe(403);
   const inc = (await call(BL, alice, { org: orgA })).json.incoming.length;
   const out = (await call(BL, bob, { org: orgA })).json.outgoing.length;
   const rev = (await call(BV, alice, { requestId: id })).json.request;
   expect([inc, out, rev.status, rev.remainingPercent, rev.revokedAt !== null]).toEqual([1, 1, "revoked", 0, true]);
+
+  const toWithdraw = await call(BR, bob, { org: orgA, accountId: c1, requestedPercent: 10 });
+  const wId = toWithdraw.json.request.id as string;
+  expect((await call(TL, bob, { org: orgA })).json.subscriptions[0].pendingRequest.id).toBe(wId);
+  const withdrawn = await call(BV, bob, { requestId: wId });
+  expect([
+    withdrawn.status,
+    withdrawn.json.request.status,
+    withdrawn.json.request.grantedPercent,
+    withdrawn.json.request.revokedAt !== null,
+  ]).toEqual([200, "revoked", null, true]);
+  expect((await call(BV, bob, { requestId: wId })).status).toBe(409);
+  expect((await call(BD, alice, { requestId: wId, decision: "approve" })).status).toBe(409);
+  expect((await call(TL, bob, { org: orgA })).json.subscriptions[0].pendingRequest).toBeNull();
+  const reRequested = await call(BR, bob, { org: orgA, accountId: c1, requestedPercent: 12 });
+  expect(reRequested.status).toBe(200);
+  expect((await call(BV, alice, { requestId: reRequested.json.request.id })).status).toBe(200);
 
   const noMail = client(db, { now: () => now });
   const unconf = await noMail(BR, alice, { org: orgA, accountId: bobZai, requestedPercent: 25 });

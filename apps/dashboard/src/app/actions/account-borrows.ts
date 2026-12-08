@@ -86,7 +86,7 @@ export async function revokeFriendCreditGrant(_previous: ActionResult | null, da
     revokeCreditBorrow,
     "credit borrowing",
     () => ({ requestId: formString(data, "requestId").trim() }),
-    () => "Credit grant revoked.",
+    ({ request }) => (request.grantedPercent === null ? "Credit request withdrawn." : "Credit grant revoked."),
   );
 }
 

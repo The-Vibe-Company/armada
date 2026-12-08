@@ -209,6 +209,11 @@ export function effectiveCreditBorrowStatus(
   record: Pick<CreditBorrowRecord, "status" | "grantedPercent" | "usedPercent" | "expiresAt" | "revokedAt">,
   nowMs?: number,
 ) {
+  if (record.status === "pending") {
+    if (nowMs !== undefined && Number.isFinite(nowMs) && !(Date.parse(record.expiresAt) > nowMs))
+      return "expired" as const;
+    return "pending" as const;
+  }
   if (record.status !== "approved") return record.status;
   if (record.revokedAt !== null) return "revoked" as const;
   if (nowMs !== undefined && Number.isFinite(nowMs) && !(Date.parse(record.expiresAt) > nowMs))
@@ -219,7 +224,14 @@ export function effectiveCreditBorrowStatus(
 export const creditBorrowBadge = (
   target: CreditBorrowStatus | Parameters<typeof effectiveCreditBorrowStatus>[0],
   nowMs?: number,
-) => STATUS_BADGES[typeof target === "string" ? target : effectiveCreditBorrowStatus(target, nowMs)];
+) => {
+  if (typeof target === "string") return STATUS_BADGES[target];
+  const effective = effectiveCreditBorrowStatus(target, nowMs);
+  if (effective === "revoked" && target.grantedPercent === null) {
+    return { label: "Withdrawn", tone: "neutral" as const, active: false };
+  }
+  return STATUS_BADGES[effective];
+};
 
 export function parseCreditRequestParam(value: string | string[] | null | undefined) {
   const raw = Array.isArray(value) ? value[0] : value;
