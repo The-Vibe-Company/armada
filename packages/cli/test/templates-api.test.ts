@@ -318,3 +318,56 @@ test("template launch rejects invalid --external-ref and conflicting merge-stop 
     expect(res.requests).toHaveLength(0);
   }
 });
+
+test("template update unpins or pins model accounts and publishes the next revision", async () => {
+  const pinnedAccount = "44444444-4444-4444-8444-444444444444";
+  const replacementAccount = "55555555-5555-4555-8555-555555555555";
+  const pinnedDef = {
+    ...definition,
+    modelAccount: { id: pinnedAccount, version: 1 },
+    goldenBinding: { appId: "ap-1" },
+  };
+  const unpin = await invoke(["template", "update", id, "--unpin-model-account", "--json"], {
+    response: { item: template, revision: { revision: 2, definition: pinnedDef } },
+  });
+  expect(unpin.code).toBe(0);
+  expect(unpin.requests.map((r) => new URL(r.url).pathname)).toEqual([
+    "/api/v1/templates/get",
+    "/api/v1/templates/publish",
+  ]);
+  expect(await unpin.requests[1]?.clone().json()).toEqual({
+    org,
+    id,
+    expectedRevision: 2,
+    definition,
+  });
+
+  const repin = await invoke(
+    ["template", "update", id, "--model-account", replacementAccount, "--model-account-version", "2", "--json"],
+    { response: { item: template, revision: { revision: 2, definition: pinnedDef } } },
+  );
+  expect(repin.code).toBe(0);
+  expect(await repin.requests[1]?.clone().json()).toEqual({
+    org,
+    id,
+    expectedRevision: 2,
+    definition: { ...definition, modelAccount: { id: replacementAccount, version: 2 } },
+  });
+
+  const conflict = await invoke([
+    "template",
+    "update",
+    id,
+    "--unpin-model-account",
+    "--model-account",
+    replacementAccount,
+    "--model-account-version",
+    "1",
+  ]);
+  expect(conflict.code).toBe(2);
+  expect(conflict.requests).toHaveLength(0);
+
+  const empty = await invoke(["template", "update", id]);
+  expect(empty.code).toBe(2);
+  expect(empty.requests).toHaveLength(0);
+});

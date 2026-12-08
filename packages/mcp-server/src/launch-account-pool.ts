@@ -4,7 +4,9 @@ import {
   type AccountRefusal,
   type AccountSkip,
   type CredentialKind,
+  type CredentialScope,
   choose,
+  HARNESS_KINDS,
   type Harness,
   harnessesForCredential,
   LaunchError,
@@ -37,10 +39,46 @@ export async function readLaunchAccountDefault(sql: Sql, userId: string, harness
   ).rows[0];
 }
 
-async function readPoolAccounts(sql: Sql, userId: string, ids: readonly string[], nowMs: number) {
+export async function readOrgFailoverPool(
+  sql: Sql,
+  userId: string,
+  orgId: string,
+  harness: Harness,
+  preferredId?: string | null,
+) {
+  const kinds = HARNESS_KINDS[harness];
+  const personal = await sql.query<{ id: string }>(
+    `select id from public.credentials
+     where scope='user' and owner_id=$1 and status='active'
+       and (expires_at is null or expires_at>clock_timestamp())
+       and kind::text=any($2::text[]) limit 1`,
+    [userId, kinds],
+  );
+  if (personal.rows.length && (!preferredId || personal.rows.some((row) => row.id === preferredId))) return undefined;
+  const { rows } = await sql.query<{ id: string; kind: CredentialKind; is_default: boolean }>(
+    `select id, kind, is_default from public.credentials
+     where scope='org' and owner_id=$1 and status='active'
+       and (expires_at is null or expires_at>clock_timestamp())
+       and kind::text=any($2::text[])
+     order by is_default desc, id asc`,
+    [orgId, kinds],
+  );
+  if (rows.length < 2) return undefined;
+  const preferred = preferredId ? rows.find((row) => row.id === preferredId) : undefined;
+  const defaults = rows.filter((row) => row.is_default);
+  const distinctKinds = new Set(rows.map((row) => row.kind));
+  const primary = preferred ?? (defaults.length === 1 ? defaults[0] : distinctKinds.size === 1 ? rows[0] : undefined);
+  if (!primary) return undefined;
+  const sameKind = rows.filter((row) => row.kind === primary.kind);
+  if (sameKind.length < 2) return undefined;
+  return [primary.id, ...sameKind.filter((row) => row.id !== primary.id).map((row) => row.id)];
+}
+
+async function readPoolAccounts(sql: Sql, userId: string, ids: readonly string[], nowMs: number, orgId?: string) {
   const { rows } = await sql.query<
     CapacityAccount & {
       id: string;
+      scope: CredentialScope;
       kind: CredentialKind;
       version: number;
       status: string;
@@ -50,19 +88,19 @@ async function readPoolAccounts(sql: Sql, userId: string, ids: readonly string[]
       quota_payload: unknown;
     }
   >(
-    `select c.id,c.kind,c.name,c.version,c.status,c.expires_at,c.max_agents,c.model_limits,e.code,e.resets_at,
+    `select c.id,c.scope::text as scope,c.kind,c.name,c.version,c.status,c.expires_at,c.max_agents,c.model_limits,e.code,e.resets_at,
             q.payload as quota_payload
      from public.credentials c
      left join public.account_exhaustion e on e.account_id=c.id and e.account_version=c.version
      left join public.account_quota q on q.account_id=c.id and q.account_version=c.version
-     where c.id=any($1::uuid[]) and c.scope='user' and c.owner_id=$2`,
-    [ids, userId],
+     where c.id=any($1::uuid[]) and ((c.scope='user' and c.owner_id=$2)${orgId ? " or (c.scope='org' and c.owner_id=$3)" : ""})`,
+    orgId ? [ids, userId, orgId] : [ids, userId],
   );
   return new Map(
     rows.map((row) => {
       const blocking = blockingLowQuotaWindow(row.quota_payload, nowMs);
       const candidate: AccountCandidate = {
-        scope: "user",
+        scope: row.scope,
         version: row.version,
         status: row.status,
         expiresAt: row.expires_at == null ? null : new Date(row.expires_at).toISOString(),
@@ -86,11 +124,17 @@ export async function chooseLaunchPoolAccount(
   preference: LaunchAccountDefault,
   now: () => number,
   force = false,
+  orgId?: string,
 ) {
   const { credentialIds, model } = preference;
   const current = now();
-  const candidates = await readPoolAccounts(sql, userId, credentialIds, current);
-  const decision = choose({ harness, credentialIds, model }, undefined, { candidates, now: current, force });
+  const candidates = await readPoolAccounts(sql, userId, credentialIds, current, orgId);
+  const decision = choose({ harness, credentialIds, model }, undefined, {
+    candidates,
+    now: current,
+    force,
+    ...(orgId ? { allowOrgScope: true } : {}),
+  });
   if (decision.kind === "account") return decision;
   throw poolRefusal(decision.skips, candidates);
 }
@@ -137,19 +181,25 @@ export async function admitAccount<T extends { credentialVersion: number; model:
   prepared: ReadonlyMap<string, T>,
   force = false,
   clock: () => number = Date.now,
+  orgId?: string,
 ) {
   // WARNING: Keep lock acquisition in ID order and read capacity after the lock statement.
   const locked = await tx.query<{ id: string }>(
     `select id from public.credentials
-     where id=any($1::uuid[]) and scope='user' and owner_id=$2 order by id for update`,
-    [pool.credentialIds, userId],
+     where id=any($1::uuid[]) and ((scope='user' and owner_id=$2)${orgId ? " or (scope='org' and owner_id=$3)" : ""}) order by id for update`,
+    orgId ? [pool.credentialIds, userId, orgId] : [pool.credentialIds, userId],
   );
   const now = clock();
   const ids = locked.rows.map(({ id }) => id);
-  const candidates = await readPoolAccounts(tx, userId, ids, now);
+  const candidates = await readPoolAccounts(tx, userId, ids, now, orgId);
   const skips: AccountSkip[] = [];
   for (const credentialId of pool.credentialIds) {
-    const decision = choose({ ...pool, credentialIds: [credentialId] }, undefined, { candidates, now, force });
+    const decision = choose({ ...pool, credentialIds: [credentialId] }, undefined, {
+      candidates,
+      now,
+      force,
+      ...(orgId ? { allowOrgScope: true } : {}),
+    });
     if (decision.kind !== "account") {
       skips.push(...decision.skips);
       continue;
@@ -192,6 +242,7 @@ export async function preparePoolCandidates<T>(
   prepare: (credentialId: string, model: string) => Promise<T | undefined>,
   force = false,
   clock: () => number = Date.now,
+  orgId?: string,
 ) {
   const model = pool.model ?? MODEL_CATALOG[pool.harness].defaultModel;
   const prepared = new Map<string, T>();
@@ -206,10 +257,15 @@ export async function preparePoolCandidates<T>(
   if (prepared.size) return prepared;
 
   const now = clock();
-  const candidates = await readPoolAccounts(sql, userId, pool.credentialIds, now);
+  const candidates = await readPoolAccounts(sql, userId, pool.credentialIds, now, orgId);
   throw poolRefusal(
     pool.credentialIds.flatMap((credentialId) => {
-      const decision = choose({ ...pool, credentialIds: [credentialId] }, undefined, { candidates, now, force });
+      const decision = choose({ ...pool, credentialIds: [credentialId] }, undefined, {
+        candidates,
+        now,
+        force,
+        ...(orgId ? { allowOrgScope: true } : {}),
+      });
       const incompatible: AccountSkip = { credentialId, reason: { code: "incompatible_model" } };
       return decision.kind === "account" ? [incompatible] : decision.skips;
     }),

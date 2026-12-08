@@ -10,7 +10,7 @@ import {
 } from "@armada/core/server";
 import { type ModalLaunchAdmission, replayModalLaunch } from "./jobs/modal-launch.ts";
 import { requireLaunchAccountBinding } from "./launch-account-admission.ts";
-import { preparePoolCandidates, readLaunchAccountDefault } from "./launch-account-pool.ts";
+import { preparePoolCandidates, readLaunchAccountDefault, readOrgFailoverPool } from "./launch-account-pool.ts";
 
 import { checkpointGoldenLaunch } from "./request-timing.ts";
 import { ChildLaunchNotAllocated } from "./sandbox-access-child-launch.ts";
@@ -89,9 +89,16 @@ export function createModalLaunchAdmission(
       request.credentialId === undefined && !pin
         ? await readLaunchAccountDefault(sql, actor.userId, request.harness)
         : undefined;
+    const orgPoolIds =
+      request.credentialId === undefined && !pin && !preference?.credentialIds.length
+        ? await readOrgFailoverPool(sql, actor.userId, actor.orgId, request.harness, preference?.credentialId)
+        : undefined;
     const pool = preference?.credentialIds.length
       ? { harness: request.harness, credentialIds: preference.credentialIds, model: request.model ?? preference.model }
-      : undefined;
+      : orgPoolIds?.length
+        ? { harness: request.harness, credentialIds: orgPoolIds, model: request.model ?? preference?.model }
+        : undefined;
+    const allowOrgScope = Boolean(orgPoolIds?.length);
     const candidates = pool
       ? await preparePoolCandidates(
           sql,
@@ -99,6 +106,8 @@ export function createModalLaunchAdmission(
           pool,
           async (credentialId, model) => prepare({ ...request, credentialId, model }),
           request.force,
+          undefined,
+          allowOrgScope ? actor.orgId : undefined,
         )
       : undefined;
     const plan = candidates
@@ -128,7 +137,9 @@ export function createModalLaunchAdmission(
     const management = await launchAuthority[golden.provider](provider);
     return admit({
       ...management,
-      ...(pool && prepared ? { accountPool: { pool, prepared } } : {}),
+      ...(pool && prepared
+        ? { accountPool: { pool, prepared, ...(allowOrgScope ? { allowOrgScope: true } : {}) } }
+        : {}),
       ...(plan.credentials.usagePricing ? { usagePricing: plan.credentials.usagePricing } : {}),
       ...(request.force ? { force: true } : {}),
       orgId: actor.orgId,

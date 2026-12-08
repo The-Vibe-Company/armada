@@ -65,7 +65,7 @@ import { resolveDockerSnapshot } from "./docker-snapshot-data.ts";
 import { enqueueLaunch } from "./jobs/launch.ts";
 import type { Job, JobContext } from "./jobs/runner.ts";
 import { createJobsStore, JOBS_WAKE, recordDockerLaunchEvidence, withJobLease } from "./jobs/store.ts";
-import { admitAccount, preparePoolCandidates } from "./launch-account-pool.ts";
+import { admitAccount, preparePoolCandidates, readOrgFailoverPool } from "./launch-account-pool.ts";
 import type { launchCredentials } from "./launch-credentials.ts";
 import { recordLaunchStageQuietly } from "./launch-stage-record.ts";
 import { usesHostLaunch } from "./provider-runtime-admission.ts";
@@ -571,10 +571,20 @@ export function createDockerLaunchPlacement(sql: Sql, key: string, options: Opti
       const snapshotRepositories = source?.config.repos;
       reason = "credential_resolution";
       const launchActor = { ...actor, role: state.membership.role };
+      const orgPoolIds =
+        !frozen &&
+        input.credentialId === undefined &&
+        request.credentialVersion === null &&
+        !accountDefault?.credentialIds.length
+          ? await readOrgFailoverPool(sql, actor.userId, request.org, request.harness, accountDefault?.credentialId)
+          : undefined;
       const pool =
         request.credentialId === null && request.credentialVersion === null && accountDefault?.credentialIds.length
           ? { harness: request.harness, credentialIds: accountDefault.credentialIds, model: request.model }
-          : undefined;
+          : orgPoolIds?.length
+            ? { harness: request.harness, credentialIds: orgPoolIds, model: request.model }
+            : undefined;
+      const allowOrgScope = Boolean(orgPoolIds?.length);
       const accounts = pool
         ? await preparePoolCandidates(
             sql,
@@ -601,6 +611,8 @@ export function createDockerLaunchPlacement(sql: Sql, key: string, options: Opti
               };
             },
             request.force,
+            undefined,
+            allowOrgScope ? request.org : undefined,
           )
         : undefined;
       const initial = accounts?.values().next().value;
@@ -643,7 +655,7 @@ export function createDockerLaunchPlacement(sql: Sql, key: string, options: Opti
       };
       return {
         ...plan,
-        fresh: { resolved, binding, manifest, modelChoice, pool, accounts },
+        fresh: { resolved, binding, manifest, modelChoice, pool, accounts, allowOrgScope },
       };
     };
 
@@ -652,7 +664,7 @@ export function createDockerLaunchPlacement(sql: Sql, key: string, options: Opti
         const { actor, request, hash, state, explicitModel } = plan;
         if (!plan.fresh) return state;
         let { resolved } = plan.fresh;
-        const { binding, manifest, modelChoice, pool, accounts } = plan.fresh;
+        const { binding, manifest, modelChoice, pool, accounts, allowOrgScope } = plan.fresh;
         const choice = modelChoice ?? request;
         reason = "reservation";
         return transaction(async (connection) => {
@@ -696,6 +708,8 @@ export function createDockerLaunchPlacement(sql: Sql, key: string, options: Opti
                     request.requestId,
                     accounts,
                     request.force,
+                    undefined,
+                    allowOrgScope ? request.org : undefined,
                   );
                   const { resolved: selectedCredentials, ...candidate } = selected.candidate;
                   resolved = selectedCredentials;

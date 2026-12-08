@@ -6,7 +6,12 @@ import {
   type LaunchAccountAuthorization,
   releaseAccountCapacity,
 } from "./account-capacity.ts";
-import { chooseLaunchPoolAccount, type LaunchAccountDefault, readLaunchAccountDefault } from "./launch-account-pool.ts";
+import {
+  chooseLaunchPoolAccount,
+  type LaunchAccountDefault,
+  readLaunchAccountDefault,
+  readOrgFailoverPool,
+} from "./launch-account-pool.ts";
 import { createNativeStateStore } from "./model-auth-state.ts";
 import { createSubscriptionBroker } from "./subscription-broker.ts";
 
@@ -45,8 +50,15 @@ export function createModelAuthOwnership(
     state,
     broker,
     launchAccountDefault: (userId: string, harness: Harness) => readLaunchAccountDefault(sql, userId, harness),
-    chooseLaunchPoolAccount: (userId: string, harness: Harness, preference: LaunchAccountDefault, force = false) =>
-      chooseLaunchPoolAccount(sql, userId, harness, preference, now, force),
+    orgFailoverPool: (userId: string, orgId: string, harness: Harness, preferredId?: string | null) =>
+      readOrgFailoverPool(sql, userId, orgId, harness, preferredId),
+    chooseLaunchPoolAccount: (
+      userId: string,
+      harness: Harness,
+      preference: LaunchAccountDefault,
+      force = false,
+      orgId?: string,
+    ) => chooseLaunchPoolAccount(sql, userId, harness, preference, now, force, orgId),
     async admitCapacity(accountId: string, sandboxId: string, model?: string) {
       await sql.transaction!((tx) => admitAccountCapacity(tx, accountId, sandboxId, model));
     },

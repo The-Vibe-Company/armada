@@ -409,13 +409,27 @@ test("Template REST validates authoring and launch requests", async () => {
     expect(await chosen!.json()).toMatchObject({ state: "succeeded", manifest: { account: alternate } });
     const pinned = (await f.create(f.people.owner, "personal", { ...f.definition, modelAccount: alternate }))
       .item as LaunchTemplate;
-    const refusedOverride = await api("launch", {
+    const secondAccount = (
+      await f.db.query<{ id: string; version: number }>(
+        "insert into credentials(scope,owner_id,kind,name,value_enc) select 'user',$1,'openai','Second API',value_enc from credentials where kind='openai' limit 1 returning id,version",
+        [f.people.owner],
+      )
+    ).rows[0]!;
+    const allowedOverride = await api("launch", {
       org: f.people.org,
       id: pinned.id,
       requestKey: "pinned-override",
-      modelAccount: alternate,
+      modelAccount: secondAccount,
     });
-    expect(refusedOverride?.status).toBe(400);
+    expect(allowedOverride?.status).toBe(200);
+    expect(await allowedOverride!.json()).toMatchObject({ state: "succeeded", manifest: { account: secondAccount } });
+    const wrongVersionOverride = await api("launch", {
+      org: f.people.org,
+      id: pinned.id,
+      requestKey: "pinned-override-bad-version",
+      modelAccount: { id: secondAccount.id, version: secondAccount.version + 1 },
+    });
+    expect(wrongVersionOverride?.status).toBe(422);
   } finally {
     await f.close();
   }
