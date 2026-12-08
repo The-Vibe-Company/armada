@@ -3731,6 +3731,7 @@ export type Database = {
           secret_enc: string;
           enabled: boolean;
           created_at: string;
+          event_types: string[] | null;
         };
         Insert: {
           id?: string;
@@ -3739,6 +3740,7 @@ export type Database = {
           secret_enc: string;
           enabled?: boolean;
           created_at?: string;
+          event_types?: string[] | null;
         };
         Update: {
           id?: string;
@@ -3747,6 +3749,7 @@ export type Database = {
           secret_enc?: string;
           enabled?: boolean;
           created_at?: string;
+          event_types?: string[] | null;
         };
         Relationships: [
           {
