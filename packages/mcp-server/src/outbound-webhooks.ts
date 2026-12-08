@@ -10,6 +10,26 @@ import type { Job, JobResult } from "./jobs/runner.ts";
 import { queuedPromptAliases } from "./queued-prompt-ids.ts";
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const WEBHOOK_EVENT_TYPE = /^[a-z][a-z0-9._-]{0,63}$/;
+const MAX_WEBHOOK_EVENT_TYPES = 32;
+
+export function parseWebhookEventTypes(value: unknown): string[] | null {
+  if (value === undefined || value === null) return null;
+  if (!Array.isArray(value) || value.length === 0 || value.length > MAX_WEBHOOK_EVENT_TYPES)
+    throw new Error("invalid_event_types");
+  const seen = new Set<string>();
+  const normalized: string[] = [];
+  for (const item of value) {
+    if (typeof item !== "string") throw new Error("invalid_event_types");
+    const trimmed = item.trim();
+    if (!WEBHOOK_EVENT_TYPE.test(trimmed)) throw new Error("invalid_event_types");
+    if (!seen.has(trimmed)) {
+      seen.add(trimmed);
+      normalized.push(trimmed);
+    }
+  }
+  return normalized;
+}
 
 /** Versioned signature binds the timestamp and durable delivery id to the exact bytes. */
 export function webhookSignature(secret: string, timestamp: string, id: string, body: string): string {
@@ -105,7 +125,8 @@ export async function enqueueDurableActorWebhook(sql: Sql, orgId: string, actorI
      select delivery.id,e.id,jsonb_build_object('id',delivery.id,'type','durable.actor.event',
        'orgId',e.org_id,'actorId',$2::uuid,'occurredAt',clock_timestamp(),'event',$3::jsonb)
      from public.outbound_webhook_endpoints e cross join lateral
-       (select gen_random_uuid() as id where e.id is not null) delivery where e.org_id=$1 and e.enabled`,
+       (select gen_random_uuid() as id where e.id is not null) delivery
+     where e.org_id=$1 and e.enabled and (e.event_types is null or 'durable.actor.event' = any(e.event_types))`,
     [orgId, actorId, JSON.stringify(event)],
   );
 }
@@ -187,7 +208,7 @@ export function createOutboundWebhooks(
           }
           if (path === "/api/v1/webhooks" && request.method === "GET") {
             const rows = await sql.query(
-              `select id,url,enabled,created_at from public.outbound_webhook_endpoints where org_id=$1 order by created_at desc limit 100`,
+              `select id,url,enabled,event_types,created_at from public.outbound_webhook_endpoints where org_id=$1 order by created_at desc limit 100`,
               [org],
             );
             return Response.json({ endpoints: rows.rows });
@@ -201,17 +222,30 @@ export function createOutboundWebhooks(
                 return Response.json({ error: "body too large" }, { status: 413 });
               throw error;
             }
+            let parsed: { url?: unknown; eventTypes?: unknown; event_types?: unknown };
             let target: URL;
             try {
-              target = endpointUrl((JSON.parse(raw) as { url?: unknown }).url);
+              parsed = JSON.parse(raw) as { url?: unknown; eventTypes?: unknown; event_types?: unknown };
+              target = endpointUrl(parsed.url);
             } catch {
               return Response.json({ error: "A public HTTPS URL on port 443 is required" }, { status: 400 });
+            }
+            let eventTypes: string[] | null;
+            try {
+              eventTypes = parseWebhookEventTypes(
+                parsed.eventTypes !== undefined ? parsed.eventTypes : parsed.event_types,
+              );
+            } catch {
+              return Response.json(
+                { error: "eventTypes must be null or a non-empty array of valid event type names" },
+                { status: 400 },
+              );
             }
             const secret = randomBytes(32).toString("hex");
             const encrypted = await encryptSecret(secret, key);
             const rows = await sql.query(
-              `insert into public.outbound_webhook_endpoints(org_id,url,secret_enc) values($1,$2,$3) returning id,url,enabled,created_at`,
-              [org, target.href, encrypted],
+              `insert into public.outbound_webhook_endpoints(org_id,url,secret_enc,event_types) values($1,$2,$3,$4) returning id,url,enabled,event_types,created_at`,
+              [org, target.href, encrypted, eventTypes],
             );
             return Response.json(
               { endpoint: rows.rows[0], secret },
@@ -219,6 +253,51 @@ export function createOutboundWebhooks(
             );
           }
           const id = path.slice("/api/v1/webhooks/".length);
+          if (request.method === "PATCH" && UUID.test(id)) {
+            let raw: string;
+            try {
+              raw = await readBoundedText(request, 4096);
+            } catch (error) {
+              if (error instanceof BodyTooLargeError)
+                return Response.json({ error: "body too large" }, { status: 413 });
+              throw error;
+            }
+            let parsed: { eventTypes?: unknown; event_types?: unknown; enabled?: unknown };
+            try {
+              parsed = JSON.parse(raw) as { eventTypes?: unknown; event_types?: unknown; enabled?: unknown };
+            } catch {
+              return Response.json({ error: "invalid JSON body" }, { status: 400 });
+            }
+            const hasEventTypes = "eventTypes" in parsed || "event_types" in parsed;
+            const hasEnabled = "enabled" in parsed;
+            if (!hasEventTypes && !hasEnabled) {
+              return Response.json({ error: "Provide eventTypes or enabled to update" }, { status: 400 });
+            }
+            let eventTypes: string[] | null = null;
+            if (hasEventTypes) {
+              try {
+                eventTypes = parseWebhookEventTypes("eventTypes" in parsed ? parsed.eventTypes : parsed.event_types);
+              } catch {
+                return Response.json(
+                  { error: "eventTypes must be null or a non-empty array of valid event type names" },
+                  { status: 400 },
+                );
+              }
+            }
+            if (hasEnabled && typeof parsed.enabled !== "boolean") {
+              return Response.json({ error: "enabled must be a boolean" }, { status: 400 });
+            }
+            const rows = await sql.query(
+              `update public.outbound_webhook_endpoints
+               set event_types = case when $3::boolean then $4::text[] else event_types end,
+                   enabled = case when $5::boolean then $6::boolean else enabled end
+               where id=$1 and org_id=$2
+               returning id,url,enabled,event_types,created_at`,
+              [id, org, hasEventTypes, eventTypes, hasEnabled, hasEnabled ? parsed.enabled : false],
+            );
+            if (!rows.rows[0]) return Response.json({ error: "not_found" }, { status: 404 });
+            return Response.json({ endpoint: rows.rows[0] });
+          }
           if (request.method === "DELETE" && UUID.test(id)) {
             // Keep delivery history while cancelling future sends.
             await sql.query(`update public.outbound_webhook_endpoints set enabled=false where id=$1 and org_id=$2`, [

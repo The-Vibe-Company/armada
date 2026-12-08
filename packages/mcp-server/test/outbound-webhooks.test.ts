@@ -3,6 +3,8 @@ import { createServer } from "node:net";
 import { decryptSecret, encryptSecret, type Sql } from "@armada/core/server";
 import {
   createOutboundWebhooks,
+  enqueueDurableActorWebhook,
+  parseWebhookEventTypes,
   pinnedLookup,
   postPinned,
   publicWebhookAddress,
@@ -195,4 +197,79 @@ test("deliveries batch account_turn_queue in one query and POST rejects streams 
   );
   expect(created?.status).toBe(413);
   expect(pulled).toBeLessThanOrEqual(3);
+});
+
+test("eventTypes filtering validates, persists on POST/PATCH, and scopes durable actor fan-out", async () => {
+  expect(parseWebhookEventTypes(undefined)).toBeNull();
+  expect(parseWebhookEventTypes(null)).toBeNull();
+  expect(parseWebhookEventTypes(["durable.actor.event", "durable.actor.event"])).toEqual(["durable.actor.event"]);
+  for (const invalid of [[], ["Bad Event"], [123], "durable.actor.event"]) {
+    expect(() => parseWebhookEventTypes(invalid)).toThrow("invalid_event_types");
+  }
+
+  const queries: Array<{ query: string; params: unknown[] }> = [];
+  const endpointId = "00000000-0000-4000-8000-000000000099";
+  const sql: Sql = {
+    query: async <T>(query: string, params?: unknown[]) => {
+      queries.push({ query, params: params ?? [] });
+      if (query.startsWith("insert into public.outbound_webhook_endpoints")) {
+        return {
+          rows: [{ id: endpointId, url: params?.[1], enabled: true, event_types: params?.[3] }] as T[],
+        };
+      }
+      if (query.startsWith("update public.outbound_webhook_endpoints")) {
+        return {
+          rows: [
+            {
+              id: endpointId,
+              url: "https://receiver.example/actor",
+              enabled: true,
+              event_types: params?.[3],
+            },
+          ] as T[],
+        };
+      }
+      return { rows: [] as T[] };
+    },
+  };
+
+  const route = createOutboundWebhooks(sql, key, "https://armada.example").route(async () => ({
+    ok: true,
+    caller: { userId: "user", via: "service", orgs: [{ orgId: org, role: "admin" }] },
+  }));
+
+  const badCreate = await route(
+    new Request(`https://armada.example/api/v1/webhooks?org=${org}`, {
+      method: "POST",
+      body: JSON.stringify({ url: "https://receiver.example/actor", eventTypes: [] }),
+    }),
+  );
+  expect(badCreate?.status).toBe(400);
+
+  const created = await route(
+    new Request(`https://armada.example/api/v1/webhooks?org=${org}`, {
+      method: "POST",
+      body: JSON.stringify({ url: "https://receiver.example/actor", eventTypes: ["durable.actor.event"] }),
+    }),
+  );
+  expect(created?.status).toBe(201);
+  const createdBody = (await created?.json()) as { endpoint?: { event_types?: string[] } } | undefined;
+  expect(createdBody?.endpoint?.event_types).toEqual(["durable.actor.event"]);
+
+  const patched = await route(
+    new Request(`https://armada.example/api/v1/webhooks/${endpointId}?org=${org}`, {
+      method: "PATCH",
+      body: JSON.stringify({ eventTypes: ["durable.actor.event"] }),
+    }),
+  );
+  expect(patched?.status).toBe(200);
+  const patchedBody = (await patched?.json()) as { endpoint?: { event_types?: string[] } } | undefined;
+  expect(patchedBody?.endpoint?.event_types).toEqual(["durable.actor.event"]);
+
+  await enqueueDurableActorWebhook(sql, org, "00000000-0000-4000-8000-000000000077", {
+    type: "ao.chat_reply",
+    payload: { body: "ok" },
+  });
+  const enqueueQuery = queries[queries.length - 1]?.query ?? "";
+  expect(enqueueQuery).toContain("e.event_types is null or 'durable.actor.event' = any(e.event_types)");
 });
