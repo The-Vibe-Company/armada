@@ -1,7 +1,13 @@
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
-import type { createDurableAgentRequest, DurableAgent, SelfAlarmRequest } from "@armada/core/contract";
+import type {
+  createDurableAgentRequest,
+  DurableAgent,
+  SelfAlarmRequest,
+  UpdateDurableAgentAccountsRequest,
+} from "@armada/core/contract";
 import { decryptSecret, encryptSecret, type Sql, toBytea, VaultError } from "@armada/core/server";
 import type { output } from "zod";
+import { assertDurableAgentModelAccountIds } from "./durable-agents-accounts.ts";
 import { DURABLE_ALARM, DURABLE_WAKE } from "./jobs/runner.ts";
 import { createJobsStore } from "./jobs/store.ts";
 
@@ -11,7 +17,8 @@ export type Wake = Scope & { eventId?: string; idleGeneration?: number; archiveG
 export const actorColumns = `id,org_id as "orgId",owner_id as "ownerId",external_ref as "externalRef",provider,
  golden_id as "goldenId",template_id as "templateId",template_revision as "templateRevision",entrypoint,
  state_dir as "stateDir",coalesce(to_json(allowed_child_templates), '[]'::json) as "allowedChildTemplates",
- idle_timeout_seconds as "idleTimeoutSeconds",
+ idle_timeout_seconds as "idleTimeoutSeconds",org_subscription_access as "orgSubscriptionAccess",
+ to_json(model_account_ids) as "modelAccountIds",
  status,active_sandbox_id as "activeSandboxId",generation,last_event_at as "lastEventAt",
  created_at as "createdAt",updated_at as "updatedAt",volume_name as "volumeName",actor_token_hash as "tokenHash"`;
 
@@ -81,11 +88,13 @@ export function durableStore(sql: Sql, key: string, jobs = createJobsStore(sql, 
     revision: number | null,
   ) {
     const { id, orgId } = scope;
+    await assertDurableAgentModelAccountIds(tx, orgId, input.modelAccountIds);
     const actor = await first(
       tx.query<Actor>(
         `insert into public.durable_agents(id,org_id,owner_id,external_ref,provider,golden_id,template_id,template_revision,
-        entrypoint,state_dir,volume_name,allowed_child_templates,idle_timeout_seconds,actor_token_hash)
-       values($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10,$11,$12,$13,$14)
+        entrypoint,state_dir,volume_name,allowed_child_templates,idle_timeout_seconds,actor_token_hash,
+        org_subscription_access,model_account_ids)
+       values($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10,$11,$12,$13,$14,$15,$16::uuid[])
        on conflict(org_id,external_ref) do nothing returning ${actorColumns}`,
         [
           id,
@@ -102,11 +111,25 @@ export function durableStore(sql: Sql, key: string, jobs = createJobsStore(sql, 
           input.allowedChildTemplates,
           input.idleTimeoutSeconds,
           hash(token(key, scope, 0)),
+          input.orgSubscriptionAccess,
+          input.modelAccountIds,
         ],
       ),
     );
     if (!actor) throw new VaultError("conflict", "Durable agent external reference already exists.");
     return actor;
+  }
+  async function updateAccounts(tx: Sql, actor: Actor, input: UpdateDurableAgentAccountsRequest) {
+    await assertDurableAgentModelAccountIds(tx, actor.orgId, input.modelAccountIds ?? []);
+    return (await first(
+      tx.query<Actor>(
+        `update public.durable_agents
+         set org_subscription_access=coalesce($3,org_subscription_access),
+             model_account_ids=coalesce($4::uuid[],model_account_ids),updated_at=now()
+         where id=$1 and org_id=$2 returning ${actorColumns}`,
+        [actor.id, actor.orgId, input.orgSubscriptionAccess ?? null, input.modelAccountIds ?? null],
+      ),
+    ))!;
   }
   async function authenticate(tx: Sql, bearer: string, scope: Scope) {
     const actor = await read(tx, scope, true);
@@ -159,6 +182,7 @@ export function durableStore(sql: Sql, key: string, jobs = createJobsStore(sql, 
     transaction,
     authenticate,
     create,
+    updateAccounts,
     list,
     alarm,
     archive,

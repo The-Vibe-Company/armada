@@ -88,7 +88,7 @@ export function redact(text: string, secrets: readonly string[]): string {
   return redactKnownTokens(text, secrets);
 }
 
-function authJsonSecrets(value: string): string[] {
+export function authJsonSecrets(value: string): string[] {
   let parsed: unknown;
   try {
     parsed = JSON.parse(value);
@@ -290,7 +290,7 @@ export function parseCredentialValue(kind: CredentialKind, raw: string): string 
   return value;
 }
 
-function parseMorphAccount(value: string) {
+export function parseMorphAccount(value: string) {
   if (!value.trimStart().startsWith("{")) {
     return { apiKey: parseCredentialValue("morph", value), models: [...MORPH_MODEL_IDS] };
   }

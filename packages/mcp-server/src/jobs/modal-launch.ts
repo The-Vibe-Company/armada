@@ -16,7 +16,7 @@ import {
   type SandboxStatus,
   validateSkillPins,
 } from "@armada/core";
-import type { ModalLaunchReceipt } from "@armada/core/contract";
+import { durableAgentModelAccountIds, type ModalLaunchReceipt } from "@armada/core/contract";
 import {
   assertLaunchSecretBindings,
   createSqlSandboxStore,
@@ -39,6 +39,7 @@ import { z } from "zod";
 import { lockAndCheckStartingLaunchAccount } from "../account-capacity.ts";
 import type { AccountTurnQueue } from "../account-turn-queue.ts";
 import type { Caller } from "../caller.ts";
+import { durableActorAccountPinsCurrent } from "../durable-agents-accounts.ts";
 import type { createGoldenRuntimeEnvironment } from "../golden-runtime-environment.ts";
 import { admitAccount } from "../launch-account-pool.ts";
 import { launchCredentials } from "../launch-credentials.ts";
@@ -114,6 +115,8 @@ export type ModalLaunchAllocation = Omit<
   Parameters<ReturnType<typeof createModalMachine>["create"]>[0],
   "sandboxId" | "generation" | "signal"
 >;
+const durableActorOrgSubscriptions = z.strictObject({ enabled: z.boolean(), accountIds: durableAgentModelAccountIds });
+
 export interface ModalLaunchAdmission {
   boat?: BoatAuthority;
   orgId: string;
@@ -134,6 +137,7 @@ export interface ModalLaunchAdmission {
   allocation: Omit<ModalLaunchAllocation, "size"> & { source: { kind: "snapshot" } };
   durableActor?: DurableActorConfiguration;
   durableActorSecretBindings?: ReturnType<typeof parseApplicationSecretBindings>;
+  durableActorOrgSubscriptions?: z.infer<typeof durableActorOrgSubscriptions>;
   initialPrompt?: string;
   armadaAccess?: SandboxArmadaAccessOptions;
   connections?: string[];
@@ -253,7 +257,11 @@ export async function admitModalLaunch(
     child,
   } = input;
   const provider = input.boat ? "boat" : "modal";
-  if (input.boat && (allocation.durableVolume || input.durableActor || input.durableActorSecretBindings))
+  const { durableActorOrgSubscriptions: subscriptions } = input;
+  if (
+    input.boat &&
+    (allocation.durableVolume || input.durableActor || input.durableActorSecretBindings || subscriptions)
+  )
     throw new Error("Launch provider does not support durable volumes.");
   if (
     (input.durableActor &&
@@ -265,7 +273,7 @@ export async function admitModalLaunch(
         templateReceiptId ||
         armadaAccess ||
         child)) ||
-    (input.durableActorSecretBindings && !input.durableActor)
+    ((input.durableActorSecretBindings || subscriptions) && !input.durableActor)
   )
     throw new Error("Invalid Modal durable actor launch admission.");
   if (Number(Boolean(request)) + Number(Boolean(templateReceiptId)) + Number(Boolean(child)) > 1)
@@ -408,6 +416,7 @@ export async function admitModalLaunch(
           snapshot,
           ...(input.durableActor ? { durableActor: input.durableActor } : {}),
           ...(input.durableActorSecretBindings ? { durableActorSecretBindings: input.durableActorSecretBindings } : {}),
+          ...(subscriptions ? { durableActorOrgSubscriptions: subscriptions } : {}),
           ...(child ? { childOperationId: child.id } : {}),
           ...(reservation ? { templateReceiptId: reservation.id } : {}),
           ...(input.boat ? { boat: input.boat } : { modal }),
@@ -1049,6 +1058,7 @@ export const boatLaunchPayload = launchAllocation.extend({
   allocation: launchAllocation.shape.allocation.extend({ durableVolume: z.never().optional() }),
   durableActor: z.never().optional(),
   durableActorSecretBindings: z.never().optional(),
+  durableActorOrgSubscriptions: z.never().optional(),
 });
 function boatAuthorityPayload(payload: unknown) {
   return typeof payload === "object" && payload !== null && "boat" in payload
@@ -1080,6 +1090,7 @@ const launchPayload = launchAllocation.extend({
       }
     })
     .optional(),
+  durableActorOrgSubscriptions: durableActorOrgSubscriptions.optional(),
   modal: z.object({ workspace: z.string().min(1), environment: z.string().min(1), appId: z.string().min(1) }),
 });
 
@@ -1105,11 +1116,12 @@ export function createModalLaunchJob(
             snapshot,
             durableActor,
             durableActorSecretBindings,
+            durableActorOrgSubscriptions: subscriptions,
             modal: binding,
           } = payload.data;
           if (
             (durableActor && (!runtime || durableVolume?.mountPath !== durableActor.stateDir)) ||
-            (durableActorSecretBindings && !durableActor)
+            ((durableActorSecretBindings || subscriptions) && !durableActor)
           )
             throw new Error("Invalid Modal durable actor launch.");
           const target = await withJobLease(sql, job, async (tx) => {
@@ -1170,21 +1182,26 @@ export function createModalLaunchJob(
               if (!durableActor || !runtime) return prepareRuntimeTicket(sandbox);
               const bindings = durableActorSecretBindings ?? [];
               const guard = modalLaunchTicketGuard(sandbox, true);
+              const prepared = await prepareDurableActorRuntime(
+                sql,
+                encryptionKey,
+                sandbox,
+                runtime.manifest,
+                durableActor,
+                bindings,
+                subscriptions,
+              );
+              const pins = prepared.configuration.durableActorAccountPins;
               return {
-                ...(await prepareDurableActorRuntime(
-                  sql,
-                  encryptionKey,
-                  sandbox,
-                  runtime.manifest,
-                  durableActor,
-                  bindings,
-                )),
+                ...prepared,
                 ownerId: sandbox.ownerId,
                 serverUrl: runtime.serverUrl,
                 ...guard,
                 async lockPrerequisites(tx) {
                   await guard.lockPrerequisites(tx);
                   await assertLaunchSecretBindings(tx, { userId: sandbox.ownerId, orgId: sandbox.orgId }, bindings);
+                  if (pins && !(await durableActorAccountPinsCurrent(tx, sandbox.orgId, pins)))
+                    throw new ModalBootstrapRefused("Durable actor model accounts changed before bootstrap.");
                 },
               };
             },
@@ -1426,6 +1443,7 @@ export async function runModalLaunch(
                 throw new ModalBootstrapRefused("Modal bootstrap dispatch is no longer authorized.");
             },
             async recordIssued(tx, enrolmentToken) {
+              if (configuration.durableActorAccountPins) await taintStartingModalSandbox(tx, sandboxId, generation);
               if (
                 !(await recordModalBootstrapTicket(
                   tx,

@@ -248,7 +248,7 @@ async function forwardRequest(
     ((method === "GET" || method === "POST") && relative === "durable-agents") ||
     (method === "GET" && durableAgentId && path.length === 2) ||
     (method === "POST" &&
-      ((durableAgentId && path.length === 3 && (path[2] === "events" || path[2] === "archive")) ||
+      ((durableAgentId && path.length === 3 && ["events", "archive", "accounts"].includes(path[2]!)) ||
         /^actors\/self\/(alarms|emit|children|idle)$/.test(relative)));
   if (
     !eventStream &&

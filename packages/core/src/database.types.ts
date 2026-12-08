@@ -1244,6 +1244,8 @@ export type Database = {
           last_error: string | null;
           created_at: string;
           updated_at: string;
+          org_subscription_access: boolean;
+          model_account_ids: string[];
         };
         Insert: {
           id?: string;
@@ -1267,6 +1269,8 @@ export type Database = {
           last_error?: string | null;
           created_at?: string;
           updated_at?: string;
+          org_subscription_access?: boolean;
+          model_account_ids?: string[];
         };
         Update: {
           id?: string;
@@ -1290,6 +1294,8 @@ export type Database = {
           last_error?: string | null;
           created_at?: string;
           updated_at?: string;
+          org_subscription_access?: boolean;
+          model_account_ids?: string[];
         };
         Relationships: [
           {

@@ -15,6 +15,7 @@ export {
 } from "./account-work-sql.ts";
 export { type ApplicationVault, type ApplicationVaultActor, createApplicationVault } from "./application-vault.ts";
 export { boatSnapshotName } from "./boat-snapshot-name.ts";
+export { authJsonSecrets, parseMorphAccount } from "./credentials.ts";
 export {
   type AuthorizeDelegatedAccount,
   DelegatedAuthority,
@@ -85,6 +86,7 @@ export { resolveLaunchVariables } from "./launch-variables.ts";
 export { prepareLaunchWorkspace } from "./launch-workspace.ts";
 export * from "./machine.ts";
 export { type FailureDiagnostic, failureDiagnostic, retainFailureDiagnostic } from "./operator-failure.ts";
+export { MORPH_ENDPOINTS } from "./pricing/model-options.generated.ts";
 export {
   installPrivateSkill,
   PRIVATE_SKILL_FAILURES,

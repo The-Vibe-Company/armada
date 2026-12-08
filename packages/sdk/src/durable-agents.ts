@@ -9,6 +9,7 @@ import {
   type EnqueueDurableAgentEventResponse,
   type GetDurableAgentResponse,
   type ListDurableAgentsResponse,
+  type UpdateDurableAgentAccountsRequest,
 } from "@armada/core/contract/durable-agents";
 import type { RequestOptions } from "./index.ts";
 import { jsonPost } from "./request.ts";
@@ -41,6 +42,12 @@ export function durableAgentClient(
     },
     async get(input: DurableAgentPath & DurableAgentOrgQuery, options?: RequestOptions) {
       return call<GetDurableAgentResponse>(durableAgentOperations.get, input, options);
+    },
+    async updateAccounts(
+      { id, org, ...body }: DurableAgentPath & DurableAgentOrgQuery & UpdateDurableAgentAccountsRequest,
+      options?: RequestOptions,
+    ) {
+      return call<GetDurableAgentResponse>(durableAgentOperations.updateAccounts, { id, org }, options, body);
     },
     async send(
       { id, org, ...body }: DurableAgentPath & DurableAgentOrgQuery & EnqueueDurableAgentEventRequest,

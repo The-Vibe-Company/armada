@@ -137,6 +137,10 @@ export function durableRoutes({ sql, config, jobs, handlerOptions, control, temp
         request.method === "POST" && action === "events"
           ? validate(ops.enqueueEvent.input.body, await readBody(request, ops.enqueueEvent.input.maxBodyBytes))
           : undefined;
+      const accounts =
+        request.method === "POST" && action === "accounts"
+          ? validate(ops.updateAccounts.input.body, await readBody(request, ops.updateAccounts.input.maxBodyBytes))
+          : undefined;
       return await store.transaction(async (tx) => {
         const actor = await store.read(tx, { id, orgId }, request.method === "POST");
         if (!actor) throw absent();
@@ -145,6 +149,7 @@ export function durableRoutes({ sql, config, jobs, handlerOptions, control, temp
         if (actor.ownerId !== caller.userId && role !== "admin")
           throw new VaultError("forbidden", "Durable agent control requires ownership or organization administration.");
         if (event) return result(await store.event(tx, actor, event.idempotencyKey, event.type, event.payload));
+        if (accounts) return result(metadata(await store.updateAccounts(tx, actor, accounts)));
         if (action !== "archive") throw absent();
         return result(await store.archive(tx, actor));
       });

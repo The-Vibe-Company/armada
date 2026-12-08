@@ -17,6 +17,8 @@ export const agent = (status: DurableAgent["status"], id = ID) =>
     stateDir: "/var/lib/armada-state",
     allowedChildTemplates: [],
     idleTimeoutSeconds: 45,
+    orgSubscriptionAccess: false,
+    modelAccountIds: [],
     status,
     activeSandboxId: null,
     generation: 3,

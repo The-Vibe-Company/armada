@@ -33,6 +33,8 @@ const agent: DurableAgent = {
   stateDir: "/var/lib/armada-state",
   allowedChildTemplates: [],
   idleTimeoutSeconds: 45,
+  orgSubscriptionAccess: false,
+  modelAccountIds: [],
   status: "sleeping",
   activeSandboxId: null,
   generation: 0,
@@ -72,6 +74,8 @@ describe("durable agent creation", () => {
       stateDir: "/var/lib/armada-state",
       allowedChildTemplates: [],
       idleTimeoutSeconds: 45,
+      orgSubscriptionAccess: false,
+      modelAccountIds: [],
     });
   });
 
@@ -84,6 +88,8 @@ describe("durable agent creation", () => {
       stateDir: "/data/actor-state",
       allowedChildTemplates: [id],
       idleTimeoutSeconds: 60,
+      orgSubscriptionAccess: true,
+      modelAccountIds: [id],
     };
     expect(create.input.body.parse(fromTemplate)).toEqual(fromTemplate);
     expect(create.input.body.safeParse({ ...fromTemplate, goldenId }).success).toBe(false);

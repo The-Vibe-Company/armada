@@ -7,6 +7,7 @@ import {
 } from "@armada/core";
 import { capabilities } from "@armada/core/machine-capabilities";
 import { resolveLaunchSecrets, type Sql, VaultError } from "@armada/core/server";
+import { resolveDurableActorAccounts } from "./durable-agents-accounts.ts";
 import { usesHostLaunch } from "./provider-runtime-admission.ts";
 import { runtimeArtifactSet } from "./runtime-artifacts.ts";
 import { createRuntimeCommands } from "./runtime-commands.ts";
@@ -105,6 +106,7 @@ export async function prepareDurableActorRuntime(
   manifest: unknown,
   actor: DurableActorConfiguration,
   bindings: readonly ApplicationSecretBinding[],
+  subscriptions?: { enabled: boolean; accountIds: readonly string[] },
 ) {
   const set = runtimeArtifactSet(manifest);
   const expiresAt = new Date(sandbox.expiresAt ?? "").getTime();
@@ -122,6 +124,10 @@ export async function prepareDurableActorRuntime(
     throw new VaultError("unavailable", "Durable actor runtime configuration is unavailable.");
   const variables = validateReadableVariables(actor.env ?? {});
   const secrets = await resolveLaunchSecrets(sql, { userId: sandbox.ownerId, orgId: sandbox.orgId }, bindings, key);
+  const accounts =
+    subscriptions && (subscriptions.enabled || subscriptions.accountIds.length)
+      ? await resolveDurableActorAccounts(sql, key, sandbox.orgId, subscriptions)
+      : undefined;
   return {
     artifact: set.runtime,
     cacheDir: "/home/user/.armada-runtime-bootstrap",
@@ -130,8 +136,9 @@ export async function prepareDurableActorRuntime(
       cwd: repo === null ? "/home/user" : `/home/user/${repo}`,
       grant: { expiresAt },
       artifactManifest: manifest,
-      durableActor: parseDurableActorConfiguration({ ...actor, env: { ...variables, ...secrets } }),
-      nativeAuthSecrets: Object.values(secrets),
+      durableActor: parseDurableActorConfiguration({ ...actor, env: { ...variables, ...accounts?.env, ...secrets } }),
+      nativeAuthSecrets: [...Object.values(secrets), ...(accounts?.secrets ?? [])],
+      ...(accounts?.pins.length ? { durableActorAccountPins: accounts.pins } : {}),
     },
   };
 }

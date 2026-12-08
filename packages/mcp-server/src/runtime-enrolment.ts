@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { PROTOCOL_VERSION } from "@armada/agent-runtime";
 import { sha256Hex } from "@armada/auth";
+import { isRecord } from "@armada/core";
 import {
   createSqlSandboxStore,
   createSqlVaultStore,
@@ -10,6 +11,7 @@ import {
   resolveBoatKey,
   type Sql,
 } from "@armada/core/server";
+import { type DurableActorAccountPin, durableActorAccountPinsCurrent } from "./durable-agents-accounts.ts";
 import type { Route } from "./http.ts";
 import { resumeDispatchBlocked } from "./jobs/resume-authority.ts";
 import { dockerLaunchDispatchAllowed } from "./jobs/store.ts";
@@ -347,6 +349,12 @@ export function createRuntimeEnrolments(sql: Sql, encryptionKey: string, options
         }
       }
       const configuration: unknown = JSON.parse(await decryptSecret(row.configuration_enc, encryptionKey));
+      if (isRecord(configuration) && configuration.durableActorAccountPins !== undefined) {
+        const pins = configuration.durableActorAccountPins as DurableActorAccountPin[];
+        const current = await durableActorAccountPinsCurrent(tx, source.org_id, pins).catch(() => false);
+        if (!current) throw new RuntimeEnrolmentDenied();
+        delete configuration.durableActorAccountPins;
+      }
       const updated = (
         await tx.query<{ epoch: string }>(
           `update public.runtime_enrolments set epoch=epoch+1,runtime_hash=$2,enrolment_hash=null,
