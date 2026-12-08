@@ -48,6 +48,13 @@ const CATALOG: readonly Command[] = [
   { id: "triggers", label: "Inbound triggers", href: "/triggers", group: "Go to", keywords: ["webhook"] },
   { id: "sandboxes", label: "Sandboxes", href: "/sandboxes", group: "Go to", keywords: ["agents", "logs", "running"] },
   {
+    id: "durable-agents",
+    label: "Durable agents",
+    href: "/durable-agents",
+    group: "Go to",
+    keywords: ["actors", "sleeping", "hibernated", "events"],
+  },
+  {
     id: "environments",
     label: "Snapshots",
     href: "/snapshots",

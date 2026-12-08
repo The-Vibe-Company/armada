@@ -4,6 +4,7 @@
  */
 export type NavIcon =
   | "sandboxes"
+  | "durableAgents"
   | "routines"
   | "triggers"
   | "templates"
@@ -24,6 +25,7 @@ export const NAV_GROUPS: readonly NavGroup[] = [
     label: "Running",
     links: [
       { href: "/sandboxes", label: "Sandboxes", icon: "sandboxes" },
+      { href: "/durable-agents", label: "Durable agents", icon: "durableAgents" },
       { href: "/routines", label: "Routines", icon: "routines" },
       { href: "/triggers", label: "Inbound triggers", icon: "triggers", adminOnly: true },
     ],

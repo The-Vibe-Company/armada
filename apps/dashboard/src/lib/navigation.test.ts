@@ -4,7 +4,7 @@ import { isActiveLink, NAV_GROUPS, organizationSwitchDestination } from "./navig
 describe("sidebar navigation", () => {
   test("lists the owner's groups and destinations in order", () => {
     expect(NAV_GROUPS.map((group) => [group.label, group.links.map((link) => link.label)])).toEqual([
-      ["Running", ["Sandboxes", "Routines", "Inbound triggers"]],
+      ["Running", ["Sandboxes", "Durable agents", "Routines", "Inbound triggers"]],
       ["Launch from", ["Templates", "Snapshots"]],
       ["What agents have", ["Models", "Tools", "Skills", "Variables"]],
       ["Setup", ["Machines", "Organization", "Your connections"]],
@@ -36,6 +36,7 @@ describe("organization switch destination", () => {
     ["/settings", "/settings"],
     ["/orgs/org_old/members", "/orgs/org_new"],
     ["/sandboxes/sandbox_old", "/sandboxes"],
+    ["/durable-agents/agent_old", "/durable-agents"],
     ["/unknown", "/sandboxes"],
     ["/constructor", "/sandboxes"],
     ["//external.example", "/sandboxes"],

@@ -13,6 +13,9 @@ test("a label that starts with the query ranks before a word, a keyword and a su
 
   expect(labels("sandbox")).toEqual(["Sandboxes", "Launch a sandbox", "Connect a sandbox provider"]);
 
+  expect(labels("durable")).toEqual(["Durable agents"]);
+  expect(labels("hibernated")).toEqual(["Durable agents"]);
+
   expect(labels("mcp")).toEqual(["Tools"]);
 
   expect(labels("odel")).toEqual(["Add a model account", "Models"]);

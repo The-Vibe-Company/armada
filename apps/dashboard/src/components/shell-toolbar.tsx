@@ -28,7 +28,7 @@ export function ShellToolbar({ organization, launch }: { organization: string; l
   const pathname = usePathname();
   const { openMobile, triggerRef } = useSidebar();
   const destination = NAV_GROUPS.flatMap((group) => group.links).find((link) => isActiveLink(pathname, link.href));
-  const sandboxId = pathname.startsWith("/sandboxes/") ? pathname.split("/")[2] : undefined;
+  const itemId = /^\/(?:sandboxes|durable-agents)\/([^/]+)/.exec(pathname)?.[1];
   const isApiKeys = pathname === "/settings/api-keys" || pathname.startsWith("/settings/api-keys/");
   return (
     <header className="sticky top-0 z-20 flex h-12 shrink-0 items-center gap-2 border-b bg-background/85 px-2 text-[13px] backdrop-blur-sm md:px-7">
@@ -51,12 +51,12 @@ export function ShellToolbar({ organization, launch }: { organization: string; l
         ) : (
           <span className="truncate font-medium">Dashboard</span>
         )}
-        {sandboxId && (
-          <span className="hidden shrink-0 gap-2 font-mono text-xs sm:inline-flex" title={sandboxId}>
+        {itemId && (
+          <span className="hidden shrink-0 gap-2 font-mono text-xs sm:inline-flex" title={itemId}>
             <span aria-hidden className="text-[var(--faint)]">
               /
             </span>
-            {sandboxId.slice(0, 8)}
+            {itemId.slice(0, 8)}
           </span>
         )}
         {isApiKeys && (
