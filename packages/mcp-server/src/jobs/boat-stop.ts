@@ -8,6 +8,7 @@ import {
   VaultError,
 } from "@armada/core/server";
 import { createBoatMachine } from "@armada/provider-boat";
+import { durableChildCompleted } from "../durable-agents-children.ts";
 import { createObservedBoatProvider } from "../observed-boat.ts";
 import { holdUnconfirmedBoatStop, settleBoatStop } from "../sandbox-lifecycle.ts";
 import { enqueueStopOutput, type OutputReader, stageStopOutputs } from "../sandbox-outputs.ts";
@@ -185,6 +186,7 @@ export function createBoatStop(
         status: "done",
         async commit(tx) {
           await settleBoatStop(tx, sandboxId, generation, note, exitTime);
+          await durableChildCompleted(tx, key, sandboxId, "stopped");
           await enqueueStopOutput(tx, jobs, sandboxId, target.orgId, generation);
         },
       };
