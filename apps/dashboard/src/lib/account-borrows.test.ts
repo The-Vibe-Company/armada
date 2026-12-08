@@ -113,8 +113,20 @@ describe("account-borrows", () => {
     const pending = makeBorrow({ id: makeUuid(402), status: "pending", grantedPercent: null });
     const afterExpiry = Date.parse("2026-12-06T00:00:00.000Z");
     expect(effectiveCreditBorrowStatus(active, NOW)).toBe("approved");
+    expect(effectiveCreditBorrowStatus(pending, afterExpiry)).toBe("expired");
     expect(creditBorrowBadge(active, afterExpiry).label).toBe("Expired");
+    expect(creditBorrowBadge(pending, afterExpiry).label).toBe("Expired");
     expect(creditBorrowBadge({ ...active, usedPercent: 25 }, NOW).label).toBe("Exhausted");
+    expect(creditBorrowBadge({ ...pending, status: "revoked", revokedAt: ISO }, NOW)).toEqual({
+      label: "Withdrawn",
+      tone: "neutral",
+      active: false,
+    });
+    expect(creditBorrowBadge({ ...active, status: "revoked", revokedAt: ISO }, NOW)).toEqual({
+      label: "Revoked",
+      tone: "destructive",
+      active: false,
+    });
     expect(parseCreditRequestParam([` ${makeUuid(401)} `, makeUuid(402)])).toBe(makeUuid(401));
     expect(parseCreditRequestParam("bad")).toBeNull();
     const list = { incoming: [active], outgoing: [pending] };

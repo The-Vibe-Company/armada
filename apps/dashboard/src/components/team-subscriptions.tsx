@@ -369,7 +369,11 @@ export function TeamSubscriptions({
         <div className="grid grid-cols-[repeat(auto-fill,minmax(min(100%,310px),1fr))] gap-3">
           {subscriptions.map((sub) => {
             const windows = sub.quota ? selectPrimaryQuotaWindows(sub.quota.windows, now, 2) : [];
-            const existing = sub.activeGrant ?? sub.pendingRequest;
+            const pendingRequest =
+              sub.pendingRequest && effectiveCreditBorrowStatus(sub.pendingRequest, now) === "pending"
+                ? sub.pendingRequest
+                : null;
+            const existing = sub.activeGrant ?? pendingRequest;
             const badge = existing ? creditBorrowBadge(existing, now) : null;
             return (
               <div
@@ -416,11 +420,26 @@ export function TeamSubscriptions({
                     <p className="text-xs text-muted-foreground">No recent quota reading yet.</p>
                   )}
                 </div>
-                <div className="mt-3 flex justify-end border-t pt-2.5">
-                  <Button type="button" size="sm" variant="outline" onClick={() => openAsk(sub)}>
-                    <HandCoinsIcon className="mr-1.5 size-3.5" aria-hidden />
-                    Ask for credits
-                  </Button>
+                <div className="mt-3 space-y-1.5 border-t pt-2.5">
+                  {pendingRequest && <FeedbackLine result={revokeFeedback[pendingRequest.id]} />}
+                  <div className="flex justify-end">
+                    {pendingRequest ? (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        disabled={revokingId === pendingRequest.id}
+                        onClick={() => revokeGrant(pendingRequest.id)}
+                      >
+                        {revokingId === pendingRequest.id ? "Withdrawing…" : "Withdraw request"}
+                      </Button>
+                    ) : (
+                      <Button type="button" size="sm" variant="outline" onClick={() => openAsk(sub)}>
+                        <HandCoinsIcon className="mr-1.5 size-3.5" aria-hidden />
+                        Ask for credits
+                      </Button>
+                    )}
+                  </div>
                 </div>
               </div>
             );
@@ -433,6 +452,7 @@ export function TeamSubscriptions({
           <h3 className="text-xs font-medium text-muted-foreground">Lent & borrowed credits</h3>
           <div className="divide-y">
             {grants.map(({ role, record }) => {
+              const effectiveStatus = effectiveCreditBorrowStatus(record, now);
               const badge = creditBorrowBadge(record, now);
               const granted = record.grantedPercent ?? record.requestedPercent;
               const ratio = granted > 0 ? Math.min(100, (record.usedPercent / granted) * 100) : 0;
@@ -460,14 +480,24 @@ export function TeamSubscriptions({
                     </div>
                     <FeedbackLine result={revokeFeedback[record.id]} />
                   </div>
-                  {role === "lent" && effectiveCreditBorrowStatus(record, now) === "approved" && (
+                  {role === "lent" && effectiveStatus === "approved" && (
                     <Button
                       size="sm"
                       variant="outline"
                       disabled={revokingId === record.id}
                       onClick={() => revokeGrant(record.id)}
                     >
-                      Revoke
+                      {revokingId === record.id ? "Revoking…" : "Revoke"}
+                    </Button>
+                  )}
+                  {role === "borrowed" && effectiveStatus === "pending" && (
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      disabled={revokingId === record.id}
+                      onClick={() => revokeGrant(record.id)}
+                    >
+                      {revokingId === record.id ? "Withdrawing…" : "Withdraw"}
                     </Button>
                   )}
                 </div>

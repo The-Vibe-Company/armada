@@ -148,5 +148,11 @@ export const accountBorrowOperations = {
   requestCreditBorrow: op("requestCreditBorrow", "creds/borrows/request", sReq, "Request credits."),
   listCreditBorrows: op("listCreditBorrows", "creds/borrows/list", sBList, "List borrow requests.", "ro"),
   decideCreditBorrow: op("decideCreditBorrow", "creds/borrows/decide", sDec, "Decide a request."),
-  revokeCreditBorrow: op("revokeCreditBorrow", "creds/borrows/revoke", sRev, "Revoke a grant.", "del"),
+  revokeCreditBorrow: op(
+    "revokeCreditBorrow",
+    "creds/borrows/revoke",
+    sRev,
+    "Revoke a grant or withdraw a pending request.",
+    "del",
+  ),
 } as const satisfies Record<string, Operation<z.ZodType, z.ZodType>>;

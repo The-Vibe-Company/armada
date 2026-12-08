@@ -52,7 +52,7 @@ const borrowSql = (status = "r.status") =>
   `select r.id,r.org_id as "orgId",r.account_id as "accountId",r.account_version as "accountVersion",c.name as "accountName",c.kind::text as "accountKind",r.lender_id as "lenderId",lu.email::text as "lenderEmail",r.borrower_id as "borrowerId",bu.email::text as "borrowerEmail",r.window_id as "windowId",r.requested_percent::float8 as "requestedPercent",r.granted_percent::float8 as "grantedPercent",r.baseline_used_percent::float8 as "baselineUsedPercent",r.used_percent::float8 as "usedPercent",r.last_observed_used_percent::float8 as "lastObservedUsedPercent",${ts("r.last_attributed_at")} as "lastAttributedAt",r.note,${status} as status,r.mail_delivery as "mailDelivery",${ts("r.expires_at")} as "expiresAt",${ts("r.created_at")} as "createdAt",${ts("r.decided_at")} as "decidedAt",${ts("r.revoked_at")} as "revokedAt",${ts("r.updated_at")} as "updatedAt" from public.account_credit_requests r left join public.credentials c on c.id=r.account_id left join auth.users lu on lu.id=r.lender_id left join auth.users bu on bu.id=r.borrower_id`;
 const TEAM_SQL = `select c.id as "accountId",c.name as "accountName",c.kind::text as kind,c.owner_id as "ownerId",u.email::text as "ownerEmail",q.source,${ts("q.observed_at")} as "observedAt",q.payload from public.credentials c join public.members m on m.org_id=$1 and m.user_id=c.owner_id left join auth.users u on u.id=c.owner_id left join public.account_quota q on q.account_id=c.id and q.account_version=c.version where c.scope='user' and c.status='active' and c.share_quota_with_org=true and c.owner_id<>$2 and c.kind in (${SUB_KINDS}) order by lower(coalesce(u.email,'')),lower(c.name),c.id`;
 const TARGET_SQL = `select c.id as "accountId",c.name as "accountName",c.kind::text as kind,c.owner_id as "ownerId",u.email::text as "ownerEmail",c.version,c.share_quota_with_org as shared from public.credentials c join public.members m on m.org_id=$1 and m.user_id=c.owner_id left join auth.users u on u.id=c.owner_id where c.id=$2 and c.scope='user' and c.status='active' and c.kind in (${SUB_KINDS})`;
-const LOCK_SQL = `select id,org_id as "orgId",account_id as "accountId",account_version as "accountVersion",lender_id as "lenderId",window_id as "windowId",requested_percent::float8 as "requestedPercent",status from public.account_credit_requests where id=$1 for update`;
+const LOCK_SQL = `select id,org_id as "orgId",account_id as "accountId",account_version as "accountVersion",lender_id as "lenderId",borrower_id as "borrowerId",window_id as "windowId",requested_percent::float8 as "requestedPercent",status from public.account_credit_requests where id=$1 for update`;
 const EXPIRE_SQL = `update public.account_credit_requests set status='expired',updated_at=$1::timestamptz where status in ('pending','approved') and expires_at<=$1::timestamptz and ($2::uuid is null or org_id=$2::uuid) and ($3::uuid is null or id=$3::uuid)`;
 const EXPIRE_PREVIOUS_GRANT_SQL = `update public.account_credit_requests g set status='expired',updated_at=$2::timestamptz
   from public.account_credit_requests r where r.id=$1 and g.org_id=r.org_id and g.account_id=r.account_id
@@ -218,7 +218,17 @@ async function lockReq(tx: Sql, a: Actor, id: string, nowIso: string, ok: readon
   if (!row) throw new VaultError("not_found", "Credit request not found.");
   if (a.allowedOrgId && row.orgId !== a.allowedOrgId)
     throw new VaultError("forbidden", "Token is scoped to another org.");
-  if (row.lenderId !== a.userId) throw new VaultError("forbidden", `Only the account owner can ${verb} this request.`);
+  const isLender = row.lenderId === a.userId;
+  const isBorrower = row.borrowerId === a.userId;
+  if (verb === "revoke") {
+    if (!isLender && !isBorrower)
+      throw new VaultError("forbidden", "Only the account owner or requester can revoke this request.");
+    if (!ok.includes(row.status)) throw new VaultError("conflict", `Credit request is already ${row.status}.`);
+    if (!isLender && row.status !== "pending")
+      throw new VaultError("forbidden", "Only the account owner can revoke an approved grant.");
+    return row;
+  }
+  if (!isLender) throw new VaultError("forbidden", `Only the account owner can ${verb} this request.`);
   if (!ok.includes(row.status)) throw new VaultError("conflict", `Credit request is already ${row.status}.`);
   return row;
 }

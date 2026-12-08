@@ -201,9 +201,10 @@ subscription to request a capped percentage (`1%`–`100%`) of a quota window
   email with a direct `/harness?creditRequest=<id>` review link. Without
   `RESEND_API_KEY`, requests still succeed and `/harness` surfaces a copyable
   review link.
-- **Approval & revocation**: lenders approve (optionally adjusting `Grant %`),
-  decline (`POST /api/v1/creds/borrows/decide`), or revoke active grants at any
-  time (`POST /api/v1/creds/borrows/revoke`).
+- **Approval, withdrawal & revocation**: lenders approve (optionally adjusting
+  `Grant %`), decline (`POST /api/v1/creds/borrows/decide`), or revoke active
+  grants at any time (`POST /api/v1/creds/borrows/revoke`); borrowers can also
+  withdraw their own pending requests through `POST /api/v1/creds/borrows/revoke`.
 - **Proportional quota attribution & enforcement**: approved borrowed accounts
   appear in the borrower's `creds/list` and launch picker with a
   `Borrowed from <email> · X% left` badge. Launches pin `borrow_grant_id` on
