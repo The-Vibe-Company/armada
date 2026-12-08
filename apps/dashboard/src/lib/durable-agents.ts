@@ -1,4 +1,4 @@
-import { type DurableAgent, durableAgent } from "@armada/core/contract/durable-agents";
+import { type DurableAgent, durableAgent } from "@armada/core/contract";
 import type { Tone } from "./status-tone.ts";
 
 export type { DurableAgent };
