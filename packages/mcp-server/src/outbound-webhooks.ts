@@ -321,7 +321,7 @@ export function createOutboundWebhooks(
         signal: AbortSignal;
         canDispatch(): Promise<boolean>;
       },
-    ): Promise<JobResult> {
+    ) {
       const rows = await sql.query<{
         id: string;
         url: string;
