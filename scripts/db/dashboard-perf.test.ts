@@ -348,3 +348,46 @@ test("sandbox_list_metadata_page and sandbox_list_summary paginate, filter, aggr
     );
   expect(anonError).not.toBeNull();
 });
+
+test("a durable agent's sandboxes leave every sandbox list but stay reachable by id", async () => {
+  const agent = "40000000-0000-0000-0000-000000000001";
+  const backing = "30000000-0000-0000-0000-000000000006";
+  const ids = (rows: { id: string }[]) => rows.map(({ id }) => id);
+  await database.get().transaction(async (tx) => {
+    await tx.query("select set_config('request.jwt.claim.sub',$1,true)", [owner]);
+    const read = async () => {
+      await tx.exec("set local role authenticated");
+      const list = ids((await tx.query<{ id: string }>(`${scoped}($1)`, [org])).rows);
+      const page = ids(
+        (await tx.query<{ id: string }>("select id from public.sandbox_list_metadata_page($1)", [org])).rows,
+      );
+      const summary = (await tx.query<{ s: unknown }>("select public.sandbox_list_summary($1) as s", [org])).rows[0];
+      const byId = ids((await tx.query<{ id: string }>(`${scoped}($1,target_id=>$2)`, [org, backing])).rows);
+      const links = (
+        await tx.query("select sandbox_id,actor_id,generation from public.durable_agent_sandboxes where org_id=$1", [
+          org,
+        ])
+      ).rows;
+      await tx.exec("reset role");
+      return { list, page, summary, byId, links };
+    };
+    const before = await read();
+    await tx.exec(`
+      insert into public.sandboxes(id,provider,provider_sandbox_id,golden_id,org_id,owner_id,harness,status,visibility)
+        values ('${backing}','boat','${backing}','${org}','${org}','${owner}','codex','ready','private');
+      insert into public.durable_agents(id,org_id,owner_id,external_ref,provider,entrypoint,volume_name,
+        actor_token_hash,generation)
+        values ('${agent}','${org}','${owner}','triage','modal','["/bin/true"]','armada-actor-${agent}',
+          repeat('0',64),2);
+      update public.durable_agents set active_sandbox_id='${backing}',status='waking' where id='${agent}';
+      update public.durable_agents set active_sandbox_id=null,status='sleeping' where id='${agent}';
+    `);
+    const after = await read();
+    expect(after).toEqual({
+      ...before,
+      byId: [backing],
+      links: [{ sandbox_id: backing, actor_id: agent, generation: 2 }],
+    });
+    await tx.rollback();
+  });
+});

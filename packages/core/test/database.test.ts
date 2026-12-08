@@ -117,6 +117,7 @@ describe("database", () => {
         "credentials SELECT(created_at,expires_at,id,is_default,kind,max_agents,model_limits,name,owner_id,scope,status,updated_at,version)",
         "credentials UPDATE(value_enc)",
         "docker_snapshots SELECT",
+        "durable_agent_sandboxes SELECT(actor_id,created_at,generation,org_id,sandbox_id)",
         "durable_agents SELECT(active_sandbox_id,allowed_child_templates,created_at,entrypoint,external_ref,generation,golden_id,id,idle_timeout_seconds,last_error,last_event_at,org_id,owner_id,provider,state_dir,status,template_id,template_revision,updated_at,volume_name)",
         "durable_agents UPDATE(external_ref,idle_timeout_seconds)",
         "github_connections DELETE",

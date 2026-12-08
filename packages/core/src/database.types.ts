@@ -1175,6 +1175,52 @@ export type Database = {
           },
         ];
       };
+      durable_agent_sandboxes: {
+        Row: {
+          sandbox_id: string;
+          actor_id: string;
+          org_id: string;
+          generation: number;
+          created_at: string;
+        };
+        Insert: {
+          sandbox_id: string;
+          actor_id: string;
+          org_id: string;
+          generation: number;
+          created_at?: string;
+        };
+        Update: {
+          sandbox_id?: string;
+          actor_id?: string;
+          org_id?: string;
+          generation?: number;
+          created_at?: string;
+        };
+        Relationships: [
+          {
+            foreignKeyName: "durable_agent_sandboxes_actor_id_org_id_fkey";
+            columns: ["actor_id", "org_id"];
+            isOneToOne: false;
+            referencedRelation: "durable_agents";
+            referencedColumns: ["id", "org_id"];
+          },
+          {
+            foreignKeyName: "durable_agent_sandboxes_org_id_fkey";
+            columns: ["org_id"];
+            isOneToOne: false;
+            referencedRelation: "orgs";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "durable_agent_sandboxes_sandbox_id_fkey";
+            columns: ["sandbox_id"];
+            isOneToOne: true;
+            referencedRelation: "sandboxes";
+            referencedColumns: ["id"];
+          },
+        ];
+      };
       durable_agents: {
         Row: {
           id: string;
