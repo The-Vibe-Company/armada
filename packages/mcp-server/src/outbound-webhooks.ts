@@ -357,12 +357,12 @@ export function createOutboundWebhooks(
         [job.id],
       );
       const row = rows.rows[0];
-      if (!row) return { status: "done" };
-      if (row.attempts >= 5) return { status: "fail", reason: "delivery_attempts_exhausted" };
+      if (!row) return { status: "done" } satisfies JobResult;
+      if (row.attempts >= 5) return { status: "fail", reason: "delivery_attempts_exhausted" } satisfies JobResult;
       const due = new Date(row.next_attempt_at);
-      if (due.getTime() > now()) return { status: "retry", after: due };
-      if (!row.alias_ready) return { status: "retry", after: new Date(now() + 1_000) };
-      if (!(await canDispatch())) return { status: "fail", reason: "dispatch_unavailable" };
+      if (due.getTime() > now()) return { status: "retry", after: due } satisfies JobResult;
+      if (!row.alias_ready) return { status: "retry", after: new Date(now() + 1_000) } satisfies JobResult;
+      if (!(await canDispatch())) return { status: "fail", reason: "dispatch_unavailable" } satisfies JobResult;
       const reservation = await sql.query<{ attempts: number }>(
         `with claim as (
            select id from public.jobs where id=$1 and kind='webhook' and state='leased'
@@ -373,7 +373,7 @@ export function createOutboundWebhooks(
         [row.id, job.lease_epoch, row.attempts],
       );
       const attempt = reservation.rows[0];
-      if (!attempt) return { status: "fail", reason: "dispatch_unavailable" };
+      if (!attempt) return { status: "fail", reason: "dispatch_unavailable" } satisfies JobResult;
       let status: number | null;
       try {
         const secret = await decryptSecret(row.secret_enc, key);
@@ -411,7 +411,7 @@ export function createOutboundWebhooks(
           : { status: "fail", reason: "delivery_attempts_exhausted" };
       return {
         ...result,
-        async commit(tx) {
+        async commit(tx: Sql) {
           await tx.query(
             `update public.outbound_webhook_deliveries
              set last_status=$3,delivered_at=case when $4 then now() else null end,next_attempt_at=$5
@@ -419,7 +419,7 @@ export function createOutboundWebhooks(
             [row.id, attempts, status, success, after],
           );
         },
-      };
+      } satisfies JobResult;
     },
   };
 }
