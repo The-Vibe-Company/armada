@@ -827,8 +827,8 @@ export async function enqueueModalStop(
     null,
     {
       orgId: target.org_id,
-      deadline: new Date(Date.now() + 120_000),
-      maxAttempts: 8,
+      deadline: new Date(Date.now() + 900_000),
+      maxAttempts: 30,
     },
     tx,
   );
@@ -864,8 +864,8 @@ export async function stopUnfinishedResume(tx: Sql, sandboxId: string, generatio
       {
         kind: "stop",
         idem_key: boat ? "boat" : "modal-stop",
-        max_attempts: boat ? 60 : 8,
-        deadline_at: new Date(Date.now() + 120_000).toISOString(),
+        max_attempts: boat ? 60 : 30,
+        deadline_at: new Date(Date.now() + (boat ? 120_000 : 900_000)).toISOString(),
       },
     ],
   });

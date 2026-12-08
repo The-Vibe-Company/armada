@@ -217,7 +217,7 @@ export function durableWorkers(
                   stopped.generation,
                   `actor:${actor.id}`,
                   { durableActor: scope, allocation: sandbox.allocation },
-                  { orgId: actor.orgId, maxAttempts: 8, deadline: new Date(now() + 120_000) },
+                  { orgId: actor.orgId, maxAttempts: 30, deadline: new Date(now() + 900_000) },
                   tx,
                 );
             });

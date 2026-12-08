@@ -211,7 +211,7 @@ export function createStopJob(
   };
 
   return {
-    concurrency: 8,
+    concurrency: 32,
     async run(job, context) {
       if (job.sandbox_id && job.generation && job.payload === null) {
         const {
