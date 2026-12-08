@@ -62,6 +62,7 @@ import {
 import { createDockerMachineGenerationBindings, projectDockerMachineInventory } from "./docker-machine-bindings.ts";
 import { type DockerInventoryContainer, dockerInventoryDeploymentId } from "./docker-machine-inventory.ts";
 import { authorizeSnapshotBuild, resolveDockerSnapshot } from "./docker-snapshot-data.ts";
+import { durableChildCompleted } from "./durable-agents-children.ts";
 import { resumeDispatchAuthority } from "./jobs/resume-authority.ts";
 import type { Job as RunnerJob } from "./jobs/runner.ts";
 import type { DockerStopIntent } from "./jobs/stop.ts";
@@ -1118,8 +1119,10 @@ export function createDockerHostStore(sql: Sql, key: string) {
       Number(generation),
       outcome === "stopped" ? "stop" : "stop_retention_lost",
     );
-    if (settled.kind === "applied")
+    if (settled.kind === "applied") {
+      await durableChildCompleted(tx, key, sandboxId, "stopped");
       await enqueueStopOutput(tx, stopJobs, sandboxId, intent.actor.orgId, settled.generation, true);
+    }
   }
   async function settleAbandonedStop(tx: Sql, row: Sandbox) {
     const {
@@ -3520,8 +3523,16 @@ export function createDockerHostStore(sql: Sql, key: string) {
           // (see runtime-progress).
           if (job.bound_operation === "create")
             await recordLaunchStageForActivation(tx, job.bound_sandbox_id, 1, "machine_started");
-          if (logical && isCleanupOperation(job.bound_operation) && !machineCleanup)
-            await recordDockerCleanupReceipt(tx, logical.id, Number(logical.lifecycle_generation), job.bound_operation);
+          if (logical && isCleanupOperation(job.bound_operation) && !machineCleanup) {
+            const settled = await recordDockerCleanupReceipt(
+              tx,
+              logical.id,
+              Number(logical.lifecycle_generation),
+              job.bound_operation,
+            );
+            if (job.bound_operation === "stop" && settled.kind === "applied")
+              await durableChildCompleted(tx, key, logical.id, "stopped");
+          }
           // A self-finish stop is a durable cleanup intent, not retained idle compute.
           // Enqueue removal in this same ACK transaction; a lost ACK can safely repair it.
           if (!machineCleanup && job.bound_operation === "stop" && logical?.status_reason === "agent_finished") {

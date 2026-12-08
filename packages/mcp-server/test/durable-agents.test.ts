@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { durableAgentOperations as ops } from "@armada/core/contract";
 import { createSqlVaultStore, createTemplateService, encryptSecret } from "@armada/core/server";
 import { createSqlData } from "../src/data.ts";
-import { childKey, durableChildCompleted } from "../src/durable-agents-children.ts";
+import { childKey } from "../src/durable-agents-children.ts";
 import { durableRoutes } from "../src/durable-agents-control.ts";
 import { durableStore, first, hash, token } from "../src/durable-agents-store.ts";
 import { DURABLE_ALARM, DURABLE_WAKE } from "../src/jobs/runner.ts";
@@ -11,7 +11,11 @@ import { createOutboundWebhooks, webhookSignature } from "../src/outbound-webhoo
 import { createRuntimeEnrolments } from "../src/runtime-enrolment.ts";
 import { createRuntimeEvents } from "../src/runtime-events.ts";
 import { requestSandboxFinish } from "../src/sandbox-finish.ts";
+import { enqueueBoatStop, enqueueModalStop } from "../src/sandbox-lifecycle.ts";
+import { archivedBoat, runBoatStop } from "./boat-stop.fixture.ts";
 import { rowOnlyDatabase } from "./row-only-database.ts";
+import { runtimeFixtureGolden } from "./runtime.fixture.ts";
+import { runClaimedStop } from "./stop-job.fixture.ts";
 import { bunLikeSql, ENCRYPTION_KEY, fakeBoat, harness, PUBLIC_URL } from "./support.ts";
 
 const seeded = rowOnlyDatabase();
@@ -169,25 +173,37 @@ test("durable actor handlers scope membership, queue idempotently, and reuse sig
   ).toHaveLength(1);
 });
 
-test.each(["stop", "terminal turn"] as const)(
+test.each(["self-finish", "Boat stop", "Modal stop", "terminal turn then stop"] as const)(
   "a child %s atomically enqueues one signed-parent completion and wake",
   async (trigger) => {
     const { db, people, sharedGoldenId } = await seeded();
     const sql = bunLikeSql(db);
     const key = ENCRYPTION_KEY;
+    const store = durableStore(sql, key);
+    const jobs = createJobsStore(sql, key);
     const actor = { id: crypto.randomUUID(), orgId: people.org, ownerId: people.owner };
     const child = crypto.randomUUID();
     const templateId = crypto.randomUUID();
     const requestKey = childKey(key, actor, child);
+    const provider = trigger === "Modal stop" ? "modal" : "boat";
+    const goldenId = provider === "modal" ? await runtimeFixtureGolden(db, people, provider) : sharedGoldenId;
     await db.query(
       `insert into durable_agents(id,org_id,owner_id,external_ref,provider,entrypoint,volume_name,actor_token_hash,allowed_child_templates)
     values($1,$2,$3,'parent','modal','["actor"]','parent-volume',$4,array[$5::uuid])`,
       [actor.id, actor.orgId, people.owner, hash(token(key, actor, 0)), templateId],
     );
     await db.query(
-      `insert into sandboxes(id,boat_id,golden_id,org_id,owner_id,harness,status,boat_runtime)
-    values($1,'child-provider-id',$2,$3,$4,'codex','ready',true)`,
-      [child, sharedGoldenId, people.org, people.owner],
+      `insert into sandboxes(id,provider,provider_sandbox_id,golden_id,org_id,owner_id,harness,status,boat_runtime,runtime_transport)
+    values($1,$5,'child-provider-id',$2,$3,$4,'codex','ready',$6,$7)`,
+      [
+        child,
+        goldenId,
+        people.org,
+        people.owner,
+        provider,
+        provider === "boat",
+        provider === "modal" ? "dialout" : null,
+      ],
     );
     await db.query(
       `with template as (
@@ -199,9 +215,8 @@ test.each(["stop", "terminal turn"] as const)(
       select $1,$2,$4,$3,template_id,id,'{}',$5 from revision`,
       [people.org, people.owner, hash(child), requestKey, child, templateId],
     );
-    if (trigger === "stop") {
-      await sql.transaction!((tx) => requestSandboxFinish(tx, key, child, people.owner));
-    } else {
+    expect(await store.read(sql, actor)).toMatchObject({ status: "sleeping" });
+    if (trigger === "terminal turn then stop") {
       const enrolments = createRuntimeEnrolments(sql, key);
       const ticket = await enrolments.issue({ sandboxId: child, ownerId: people.owner, configuration: {} });
       const session = await enrolments.enrol(ticket.enrolmentToken);
@@ -221,12 +236,57 @@ test.each(["stop", "terminal turn"] as const)(
         }),
       ).toEqual({ acknowledgedSequence: 1 });
     }
-    await sql.transaction!((tx) => durableChildCompleted(tx, key, child, "finished"));
-    expect((await db.query("select actor_id,event_type from durable_agent_events")).rows).toEqual([
-      { actor_id: actor.id, event_type: "child.completed" },
+
+    if (trigger === "self-finish") {
+      await sql.transaction!((tx) => requestSandboxFinish(tx, key, child, people.owner));
+    } else {
+      await sql.transaction!(async (tx) => {
+        const stop = await first(
+          tx.query<{ generation: string }>(
+            "update sandboxes set status='stopping',stop_requested_at=now() where id=$1 returning lifecycle_generation::text as generation",
+            [child],
+          ),
+        );
+        if (provider === "modal") await enqueueModalStop(tx, child, stop!.generation);
+        else await enqueueBoatStop(tx, child, stop!.generation);
+      });
+      if (provider === "modal") {
+        const modal = {
+          ...fakeBoat().provider,
+          id: "modal" as const,
+          runtimeStopMachine: async ({ generation }: { generation: number }) => ({
+            physical: { machineId: "child-provider-id", generation },
+            stopped: true,
+            machine: { stop: async () => null },
+          }),
+        };
+        expect((await runClaimedStop(sql, async () => modal)).result.status).toBe("done");
+      } else {
+        expect(await runBoatStop(sql, archivedBoat())).toBe("done");
+      }
+    }
+
+    const status = trigger === "self-finish" ? "stopping" : "stopped";
+    expect(await first(db.query<{ status: string }>("select status from sandboxes where id=$1", [child]))).toEqual({
+      status,
+    });
+    const { rows: events } = await db.query<{ id: string; payload_enc: Uint8Array<ArrayBuffer> }>(
+      "select id, actor_id, idempotency_key, event_type, payload_enc from durable_agent_events",
+    );
+    expect(events).toEqual([
+      expect.objectContaining({
+        actor_id: actor.id,
+        idempotency_key: hash(`child:${child}`),
+        event_type: "child.completed",
+      }),
     ]);
-    expect((await db.query("select org_id,kind from jobs")).rows).toEqual([
-      { org_id: people.org, kind: "durable_wake" },
-    ]);
+    expect(await store.unseal(events[0]!.payload_enc)).toEqual({
+      sandboxId: child,
+      status: trigger === "terminal turn then stop" ? "finished" : status,
+    });
+    expect(await jobs.claim(DURABLE_WAKE, crypto.randomUUID(), 30, 8)).toMatchObject({
+      payload: { id: actor.id, orgId: actor.orgId, eventId: events[0]!.id },
+    });
+    expect(await jobs.claim(DURABLE_WAKE, crypto.randomUUID(), 30, 8)).toBeUndefined();
   },
 );

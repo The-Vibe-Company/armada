@@ -3,6 +3,7 @@ import type { ModalProvider } from "@armada/provider-modal";
 import { createDockerHostStore, DockerHostDenied } from "../docker-host-store.ts";
 import { DockerMachinePending } from "../docker-machine-adapter.ts";
 import { createDockerOutputReader } from "../docker-outputs.ts";
+import { durableChildCompleted } from "../durable-agents-children.ts";
 import { unresolvedResume } from "../modal-launch-handoff.ts";
 import { usesDiskStopJob } from "../provider-runtime-admission.ts";
 import { scopedRuntimeSql } from "../runtime-enrolment.ts";
@@ -96,7 +97,10 @@ export function createStopJob(
       [sandboxId, generation, job.id],
     );
     if (!target) return { status: "fail", reason: "modal_stop_target_changed" };
-    const publish = (tx: Sql) => enqueueStopOutput(tx, jobs, sandboxId, target.org_id, generation);
+    const publish = async (tx: Sql) => {
+      await durableChildCompleted(tx, key, sandboxId, "stopped");
+      await enqueueStopOutput(tx, jobs, sandboxId, target.org_id, generation);
+    };
     if (target.confirmed_exit) return { status: "done", commit: publish };
     const prior = job.outcome as {
       modal_checkpoint?: typeof target.checkpoint;
@@ -248,6 +252,7 @@ export function createStopJob(
                   retentionLost ? "stop_retention_lost" : "stop",
                 );
             if (settled.kind !== "applied") throw new Error("Docker stop settlement changed generation.");
+            await durableChildCompleted(tx, key, sandboxId, "stopped");
             const orgId = expired ? intent.orgId : intent.actor.orgId;
             await enqueueStopOutput(tx, jobs, sandboxId, orgId, expired ? generation : settled.generation);
           },
@@ -322,6 +327,7 @@ export function createStopJob(
               if (target) return dispatch(tx);
               const settled = await recordDockerCleanupReceipt(tx, sandboxId, result.generation, "stop");
               if (settled.kind === "conflict") throw new Error("Docker stop settlement changed generation.");
+              await durableChildCompleted(tx, key, sandboxId, "stopped");
               retainedWithoutDispatch = true;
             },
           });
