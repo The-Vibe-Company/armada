@@ -142,3 +142,96 @@ test("launch pool skips low-quota accounts, refuses with account_low_quota when 
     await db.close();
   }
 });
+
+test("multi-account org claude_oauth fails over across same-kind org accounts without crossing to pay-per-token API keys", async () => {
+  const db = new PGlite();
+  try {
+    const actor = { userId: "stan", orgId: "org-tvc", role: "admin" as const };
+    const [stanAcct, vibingAcct, apiKeyAcct, sandboxId] = [
+      "10000000-0000-4000-8000-000000000101",
+      "10000000-0000-4000-8000-000000000102",
+      "10000000-0000-4000-8000-000000000103",
+      "20000000-0000-4000-8000-000000000101",
+    ];
+    const nowIso = "2026-12-08T12:00:00.000Z";
+    const futureReset = "2026-12-08T17:00:00.000Z";
+    const now = Date.parse(nowIso);
+    await db.exec(`
+      create table public.agent_defaults(user_id text,harness text,credential_id uuid,credential_ids uuid[],model text);
+      create table public.credentials(id uuid,owner_id text,scope text,kind text,name text,version int,status text,is_default boolean not null default false,expires_at timestamptz,max_agents int,model_limits jsonb not null default '{}'::jsonb);
+      create table public.account_exhaustion(account_id uuid,account_version int,code text,resets_at timestamptz);
+      create table public.account_quota(account_id uuid primary key,account_version int not null,source text not null,observed_at timestamptz not null,event_at bigint not null,payload jsonb not null,updated_at timestamptz not null default now());
+    `);
+    await db.query(
+      `insert into public.credentials(id,owner_id,scope,kind,name,version,status,is_default,expires_at) values
+       ($1,$4,'org','claude_oauth','Compte de Stan',1,'active',true,null),
+       ($2,$4,'org','claude_oauth','vibing@thevibecompany.co',1,'active',false,null),
+       ($3,$4,'org','anthropic','Anthropic API',1,'active',false,null)`,
+      [stanAcct, vibingAcct, apiKeyAcct, actor.orgId],
+    );
+    const setQuota = (id: string, usedPercent: number) =>
+      db.query(
+        `insert into public.account_quota(account_id,account_version,source,observed_at,event_at,payload)
+         values($1,1,'claude_rate_limits',$2,$3,$4::jsonb) on conflict(account_id) do update set payload=$4::jsonb`,
+        [
+          id,
+          nowIso,
+          now,
+          JSON.stringify({
+            windows: [{ id: "5h", label: "5-hour window", kind: "five_hour", usedPercent, resetsAt: futureReset }],
+          }),
+        ],
+      );
+    const key = Buffer.alloc(32, 23).toString("base64");
+    const valueEnc = await encryptSecret("fixture_token", key);
+    const reader = {
+      agentDefaults: async () => [],
+      credentials: async (scope: string) =>
+        scope === "org"
+          ? [
+              { id: stanAcct, kind: "claude_oauth" as const, version: 1, isDefault: true, valueEnc },
+              { id: vibingAcct, kind: "claude_oauth" as const, version: 1, isDefault: false, valueEnc },
+              { id: apiKeyAcct, kind: "anthropic" as const, version: 1, isDefault: false, valueEnc },
+            ]
+          : [],
+      orgBoatKey: async () => null,
+    };
+    const sql = { query: (query: string, args?: unknown[]) => db.query(query, args) } as Sql;
+    const ownership = createModelAuthOwnership(sql, key, () => now);
+    const credentials = launchCredentials(reader, key, undefined, ownership);
+
+    expect((await credentials.resolve(actor, "claude")).binding?.credentialId).toBe(stanAcct);
+
+    await setQuota(stanAcct, 95);
+    await setQuota(vibingAcct, 20);
+    expect((await credentials.resolve(actor, "claude")).binding?.credentialId).toBe(vibingAcct);
+
+    const orgPool = await ownership.orgFailoverPool(actor.userId, actor.orgId, "claude");
+    expect(orgPool).toEqual([stanAcct, vibingAcct]);
+    const admitted = await admitAccount(
+      sql,
+      actor.userId,
+      { harness: "claude", credentialIds: orgPool!, model: "claude-opus-5-5" },
+      sandboxId,
+      new Map([
+        [stanAcct, { credentialVersion: 1, model: "claude-opus-5-5" }],
+        [vibingAcct, { credentialVersion: 1, model: "claude-opus-5-5" }],
+      ]),
+      false,
+      () => now,
+      actor.orgId,
+    );
+    expect(admitted.credentialId).toBe(vibingAcct);
+
+    await setQuota(vibingAcct, 94);
+    await expect(credentials.resolve(actor, "claude")).rejects.toMatchObject({
+      code: "account_low_quota",
+      message: expect.stringContaining("Compte de Stan"),
+    });
+    expect(
+      (await credentials.resolve(actor, "claude", undefined, undefined, { force: true })).binding?.credentialId,
+    ).toBe(stanAcct);
+  } finally {
+    await db.close();
+  }
+});

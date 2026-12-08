@@ -613,14 +613,16 @@ export function createTemplateService(sql: Sql, encryptionKey?: string) {
     await runtime.validateDefinition?.(def);
     let account = def.modelAccount;
     if (input.modelAccount !== undefined) {
-      if (account) invalid(); // A launch never overrides a revision's pinned billing account.
       const requested = object(input.modelAccount);
       fields(requested, ["id", "version"]);
       account = { id: id(requested.id), version: integer(requested.version) };
     }
 
     const credentials = await runtime.stores.credentials
-      .resolve(selection.a, def.harness, account?.id, account?.version)
+      .resolve(selection.a, def.harness, account?.id, account?.version, {
+        force: input.force === true,
+        model: def.model,
+      })
       .catch((error: unknown) => {
         // These are model-resolution failures, not a missing template/revision. Keep unrelated
         // infrastructure and authorization failures intact rather than hiding them as account problems.

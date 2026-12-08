@@ -320,6 +320,7 @@ Inspect reusable launch definitions and launch their immutable template versions
   list     List visible IDs, names, scopes, status and current versions.
   get      Inspect metadata or a selected version's definition with --json.
   launch   Launch a template version using a saved --request-key for safe retries.
+  update   Publish a new template revision with updated model or account settings.
 
 Actions require Armada login or ARMADA_TOKEN. Select an organization with --org
 NAME|UUID or armada login --org NAME|UUID. Templates may be personal or organization-scoped.

@@ -1,9 +1,11 @@
 import {
+  type Harness,
   isExternalRef,
   type LaunchTemplate,
   MAX_EXTERNAL_REF_LENGTH,
   type OrgSummary,
   parseMachineSize,
+  resolveModelChoice,
   templateRefusalHelp,
   VaultError,
 } from "@armada/core";
@@ -13,7 +15,7 @@ import { control } from "./control.ts";
 import { parseStopOnIdle, parseTtl } from "./operations.ts";
 import { createSdkCommandClient, resolveArmadaOrigin } from "./sdk-session.ts";
 
-const ACTIONS = ["list", "get", "launch"];
+const ACTIONS = ["list", "get", "launch", "update"];
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const usage = (message = "Invalid template command. Run armada template --help.") => new VaultError("invalid", message);
 
@@ -32,7 +34,7 @@ export async function templateCommand(argv: readonly string[], auth: AuthIo): Pr
       "--external-ref",
       "--stop-on-idle",
     ],
-    ["--keep-after-merge", "--stop-when-work-merged"],
+    ["--keep-after-merge", "--stop-when-work-merged", "--unpin-model-account"],
   );
   const allowed = new Set([
     "--org",
@@ -52,6 +54,9 @@ export async function templateCommand(argv: readonly string[], auth: AuthIo): Pr
           "--stop-when-work-merged",
           "--stop-on-idle",
         ]
+      : []),
+    ...(action === "update"
+      ? ["--model-account", "--model-account-version", "--unpin-model-account", "--model", "--reasoning-effort"]
       : []),
   ]);
   for (const key of args.options.keys()) {
@@ -103,6 +108,7 @@ export async function templateCommand(argv: readonly string[], auth: AuthIo): Pr
       body.externalRef = externalRef;
     }
   }
+  const updatePatch = action === "update" ? parseUpdatePatch(args) : undefined;
   const selected = orgFlag ?? (await auth.preferences?.read(await resolveArmadaOrigin(auth)));
   if (!selected) throw usage("Select an organization with --org NAME|UUID or armada login --org NAME|UUID.");
   if (UUID.test(selected)) body.org = selected;
@@ -132,11 +138,36 @@ export async function templateCommand(argv: readonly string[], auth: AuthIo): Pr
     const signal = AbortSignal.timeout(10 * 60_000);
     const client = await createSdkCommandClient(auth);
     result = await client.launchFromTemplate(body, signal);
+  } else if (action === "update" && updatePatch) {
+    const current = await control<{
+      item: LaunchTemplate;
+      revision: { revision: number; definition: Record<string, unknown> };
+    }>(auth, "templates/get", { org: body.org, id: body.id });
+    const nextDef: Record<string, unknown> = { ...current.revision.definition };
+    delete nextDef.goldenBinding;
+    if (updatePatch.unpinModelAccount) delete nextDef.modelAccount;
+    if (updatePatch.modelAccount) nextDef.modelAccount = updatePatch.modelAccount;
+    if (updatePatch.model !== undefined || updatePatch.reasoningEffort !== undefined) {
+      const choice = resolveModelChoice(nextDef.harness as Harness, {
+        model: updatePatch.model ?? (typeof nextDef.model === "string" ? nextDef.model : undefined),
+        reasoningEffort:
+          updatePatch.reasoningEffort ??
+          (typeof nextDef.reasoningEffort === "string" ? nextDef.reasoningEffort : undefined),
+      });
+      nextDef.model = choice.model;
+      nextDef.reasoningEffort = choice.reasoningEffort;
+    }
+    result = await control(auth, "templates/publish", {
+      org: body.org,
+      id: body.id,
+      expectedRevision: current.item.currentRevision,
+      definition: nextDef,
+    });
   } else {
     result = await control(auth, `templates/${action}`, body);
   }
   if (flag(args, "--json") || action === "launch") auth.out(`${JSON.stringify(result)}\n`);
-  else if (action === "get") {
+  else if (action === "get" || action === "update") {
     const revision = result.revision as { revision: number };
     auth.out(`${format(result.item as LaunchTemplate)}\nSelected revision: ${revision.revision}\n`);
   } else {
@@ -153,6 +184,26 @@ export async function templateCommand(argv: readonly string[], auth: AuthIo): Pr
     return 1;
   }
   return 0;
+}
+function parseUpdatePatch(args: ReturnType<typeof parseArgs>) {
+  const unpinModelAccount = flag(args, "--unpin-model-account");
+  const account = single(args, "--model-account");
+  const accountVersion = single(args, "--model-account-version");
+  const model = single(args, "--model");
+  const reasoningEffort = single(args, "--reasoning-effort");
+  if (unpinModelAccount && (account !== undefined || accountVersion !== undefined))
+    throw usage("Choose either --unpin-model-account or --model-account, not both.");
+  let modelAccount: { id: string; version: number } | undefined;
+  if (account !== undefined || accountVersion !== undefined) {
+    if (!account || !UUID.test(account))
+      throw usage("A model account requires its UUID and --model-account-version N.");
+    modelAccount = { id: account, version: positive(accountVersion) };
+  }
+  if (!unpinModelAccount && !modelAccount && model === undefined && reasoningEffort === undefined)
+    throw usage(
+      "Update requires at least one of --unpin-model-account, --model-account, --model, or --reasoning-effort.",
+    );
+  return { unpinModelAccount, modelAccount, model, reasoningEffort };
 }
 function positive(value: string | undefined): number {
   if (!value || !/^[1-9]\d*$/.test(value) || !Number.isSafeInteger(Number(value)))

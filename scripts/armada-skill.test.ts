@@ -93,7 +93,7 @@ async function liveContract() {
       action,
     ]),
     ["template"],
-    ...["list", "get", "launch"].map((action) => ["template", action]),
+    ...["list", "get", "launch", "update"].map((action) => ["template", action]),
     ["skill"],
   ]) {
     let out = "";

@@ -524,7 +524,7 @@
     "packages/core/src/ssh-executor.ts": 12,
     "packages/core/src/ssh-key-cleanup.ts": 1,
     "packages/core/src/task-outcome.ts": 2,
-    "packages/core/src/template-service.ts": 22,
+    "packages/core/src/template-service.ts": 21,
     "packages/core/src/templates.ts": 4,
     "packages/core/src/token-redaction.ts": 2,
     "packages/core/src/turn-model.ts": 5,

@@ -62,15 +62,38 @@ export function launchCredentials(
   admitExistingSandbox: NonNullable<LaunchCredentialResolver["admit"]>;
   resolveModel: (...args: Parameters<LaunchCredentialResolver["resolve"]>) => ReturnType<typeof resolveCredentials>;
 } {
-  async function resolveModel(actor: GoldenActor, harness: Harness, credentialId?: string, credentialVersion?: number) {
+  async function resolveModel(
+    actor: GoldenActor,
+    harness: Harness,
+    credentialId?: string,
+    credentialVersion?: number,
+    options?: { force?: boolean; model?: string },
+  ) {
     if (ownership && credentialId === undefined && credentialVersion === undefined) {
       const preference = await ownership.launchAccountDefault(actor.userId, harness);
       if (preference?.credentialIds.length) {
-        const selected = await ownership.chooseLaunchPoolAccount(actor.userId, harness, preference);
+        const selected = await ownership.chooseLaunchPoolAccount(actor.userId, harness, preference, options?.force);
         credentialId = selected.credentialId;
         credentialVersion = selected.credentialVersion;
       } else {
-        credentialId = preference?.credentialId ?? undefined;
+        const orgPool = await ownership.orgFailoverPool(actor.userId, actor.orgId, harness, preference?.credentialId);
+        if (orgPool?.length) {
+          const selected = await ownership.chooseLaunchPoolAccount(
+            actor.userId,
+            harness,
+            {
+              credentialId: orgPool[0]!,
+              credentialIds: orgPool,
+              model: options?.model ?? preference?.model ?? null,
+            },
+            options?.force,
+            actor.orgId,
+          );
+          credentialId = selected.credentialId;
+          credentialVersion = selected.credentialVersion;
+        } else {
+          credentialId = preference?.credentialId ?? undefined;
+        }
       }
     }
     return resolveCredentials(reader, encryptionKey, {
@@ -257,8 +280,9 @@ export function launchCredentials(
       harness: Harness,
       credentialId?: string,
       credentialVersion?: number,
+      options?: { force?: boolean; model?: string },
     ): Promise<HarnessCredentials> {
-      const resolved = await resolveModel(actor, harness, credentialId, credentialVersion);
+      const resolved = await resolveModel(actor, harness, credentialId, credentialVersion, options);
       const access = github
         ? await resolveGitHubAccess(
             { ...github, caller: "launch", encryptionKey, minimumLifetimeMs: 60 * 60 * 1000 },

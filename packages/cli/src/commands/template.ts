@@ -13,6 +13,7 @@ Inspect reusable launch definitions and launch their immutable template versions
   list     List visible IDs, names, scopes, status and current versions.
   get      Inspect metadata or a selected version's definition with --json.
   launch   Launch a template version using a saved --request-key for safe retries.
+  update   Publish a new template revision with updated model or account settings.
 
 Actions require Armada login or ARMADA_TOKEN. Select an organization with --org
 NAME|UUID or armada login --org NAME|UUID. Templates may be personal or organization-scoped.
@@ -39,15 +40,16 @@ Options:
   --stop-on-idle <duration>              Stop after an idle settled turn (0s–24h; no resume when secrets are attached).
   --size small|medium|large|xlarge        Override machine size.
   --repo REPO                            Override the initial repository.
-  --model-account UUID                   Select an unpinned model account.
+  --model-account UUID                   Override or select the launch model account.
   --model-account-version N              Required with --model-account; positive integer.
   --external-ref REF                     Tag the sandbox with your own correlation ID (1–200 chars).
   --stop-when-work-merged                Stop the sandbox automatically once its work merges.
   --keep-after-merge                     Disable automatic stopping after merged work.
   --org NAME|UUID                        Organization selector.
   --json                                 Accepted; launch always emits JSON on stdout.
-A template version's pinned model account cannot be overridden. No inline environment values
-or local environment expansion are supported; definitions hold variable/secret references.
+An explicit --model-account overrides any default account on the template revision when the
+caller is authorized to use it. No inline environment values or local environment expansion
+are supported; definitions hold variable/secret references.
 
 --request-key is required: 1–128 ASCII letters, digits, dots, underscores, colons or hyphens.
 Save the key before submission. After an unknown outcome, retry the SAME key and body,
@@ -74,6 +76,21 @@ Human output shows metadata and the selected version, not the definition.
 Definitions contain references to variables and secrets, not raw secret values.
 This reads a template; it does not publish, launch or resolve a frozen launch manifest.
 Example: armada template get TEMPLATE_UUID --revision 1 --org ORG_UUID --json
+`,
+    "template update": `Usage: armada template update NAME|ID [options]
+Publish a new immutable template revision by updating the current revision's definition.
+Requires Armada login or ARMADA_TOKEN; select an organization with --org NAME|UUID
+or armada login --org NAME|UUID.
+
+Options:
+  --model-account UUID                   Pin a model account on the new revision.
+  --model-account-version N              Required with --model-account; positive integer.
+  --unpin-model-account                  Remove the pinned model account so launches resolve dynamically.
+  --model <id>                           Update the model ID.
+  --reasoning-effort <level>             Update the reasoning effort.
+  --org NAME|UUID                        Organization selector.
+  --json                                 Emit the published item and revision JSON.
+Example: armada template update tvc-ao-opus --unpin-model-account --json
 `,
   },
   automaticJson: true,

@@ -65,6 +65,7 @@ export interface LaunchCredentialResolver {
     harness: Harness,
     credentialId?: string,
     credentialVersion?: number,
+    options?: { force?: boolean; model?: string },
   ): Promise<HarnessCredentials>;
 
   authorizeRepositories?(

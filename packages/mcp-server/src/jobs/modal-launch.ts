@@ -129,6 +129,7 @@ export interface ModalLaunchAdmission {
   usagePricing?: UsagePricingContext;
   accountPool?: {
     pool: AccountPool;
+    allowOrgScope?: boolean;
     prepared: ReadonlyMap<
       string,
       { credentialVersion: number; model: string; reasoningEffort: string; usagePricing?: UsagePricingContext }
@@ -451,7 +452,7 @@ export async function admitModalLaunch(
       let usagePricing = input.usagePricing;
       let accountSkips: AccountSkip[] = [];
       if (input.accountPool) {
-        const { pool, prepared } = input.accountPool;
+        const { pool, prepared, allowOrgScope } = input.accountPool;
         const { credentialId, candidate, skips } = await admitAccount(
           tx,
           ownerId,
@@ -459,6 +460,8 @@ export async function admitModalLaunch(
           sandboxId,
           prepared,
           input.force,
+          undefined,
+          allowOrgScope ? orgId : undefined,
         );
         const { usagePricing: candidateUsagePricing, ...selectedCandidate } = candidate;
         sandbox = { ...sandbox, ...selectedCandidate, credentialId };

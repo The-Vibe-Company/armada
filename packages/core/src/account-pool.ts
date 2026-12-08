@@ -55,6 +55,7 @@ interface AccountPoolFacts {
   explicit?: { credentialId: string; credentialVersion?: number };
   canWait?: boolean;
   force?: boolean;
+  allowOrgScope?: boolean;
 }
 
 export const choose: (pool: AccountPool, requestedModel: string | undefined, facts: AccountPoolFacts) => AccountChoice =
@@ -65,7 +66,7 @@ export const choose: (pool: AccountPool, requestedModel: string | undefined, fac
     const skips: AccountSkip[] = [];
     for (const credentialId of ids) {
       const candidate = facts.candidates.get(credentialId);
-      if (!candidate || (!facts.explicit && candidate.scope !== "user")) {
+      if (!candidate || (!facts.explicit && !facts.allowOrgScope && candidate.scope !== "user")) {
         skips.push({ credentialId, reason: { code: "account_unavailable" } });
         continue;
       }

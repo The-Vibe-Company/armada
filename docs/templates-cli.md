@@ -63,10 +63,10 @@ For a name-based launch, the CLI prints its resolved template ID before submissi
 Retain that ID and key. To recover a lost response, retry with that ID and the same
 organization, revision and overrides (the same API body), without allocating again.
 Use the ID rather than the name even if the template was later renamed or deleted. Do not invent a new key while an earlier outcome is unknown.
-Only prompt, TTL, size, repository and an unpinned model account may override
-the preset; tools, model and readable-variable versions require publication.
-Select an unpinned account with both `--model-account ACCOUNT_UUID` and
-`--model-account-version N`; a pinned account cannot be replaced at launch. Use `--json` to inspect the
+Only prompt, TTL, size, repository, stop-on-idle, and model account may override
+the preset; tools, model and readable-variable versions require publication (`armada template update`).
+Select or override an account at launch with both `--model-account ACCOUNT_UUID` and
+`--model-account-version N`. Use `--json` to inspect the
 returned frozen manifest; readable values may appear there.
 
 ## Definition and API
