@@ -129,7 +129,7 @@ const jobsLane: LaneFactory = ({
         eventRetentionHours: config.eventRetentionHours,
         jobRetentionDays: config.jobRetentionDays,
       }),
-      webhook: { concurrency: 1, run: webhooks.run },
+      webhook: { concurrency: 16, run: webhooks.run },
       ...(prScan ? { pr_scan: prScan } : {}),
       ...(config.encryptionKey ? { [OUTPUTS_CAPTURE]: outputs.captureJob } : {}),
       snapshot_retirement: {
