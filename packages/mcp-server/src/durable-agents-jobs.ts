@@ -308,6 +308,10 @@ export function durableWorkers(
                 env,
               },
               ...(definition?.secrets && { durableActorSecretBindings: definition.secrets }),
+              durableActorOrgSubscriptions: {
+                enabled: current.orgSubscriptionAccess,
+                accountIds: current.modelAccountIds,
+              },
             };
             const { sandbox: launched } = await admitModalLaunch(scopedRuntimeSql(tx), key, input, runtimeMcp);
             await store.set(tx, current, "waking", launched.id);

@@ -44,6 +44,7 @@ import type {
   EnqueueDurableAgentEventResponse,
   GetDurableAgentResponse,
   ListDurableAgentsResponse,
+  UpdateDurableAgentAccountsRequest,
 } from "@armada/core/contract/durable-agents";
 import type { ServerFailureCode } from "@armada/core/contract/failures";
 import { streamSandboxEvents } from "@armada/core/contract/sandbox-events";
@@ -134,6 +135,7 @@ export type {
   StopResult,
   TemplateLaunchInput,
   TemplateLaunchResult,
+  UpdateDurableAgentAccountsRequest,
   ViewerTokenInput,
   ViewerTokenResult,
   WaitInput,
@@ -161,6 +163,10 @@ export type DurableAgentsClient = {
   ): Promise<CreateDurableAgentResponse>;
   list(input?: DurableAgentOrgQuery, options?: RequestOptions): Promise<ListDurableAgentsResponse>;
   get(input: DurableAgentPath & DurableAgentOrgQuery, options?: RequestOptions): Promise<GetDurableAgentResponse>;
+  updateAccounts(
+    input: DurableAgentPath & DurableAgentOrgQuery & UpdateDurableAgentAccountsRequest,
+    options?: RequestOptions,
+  ): Promise<GetDurableAgentResponse>;
   send(
     input: DurableAgentPath & DurableAgentOrgQuery & EnqueueDurableAgentEventRequest,
     options?: RequestOptions,

@@ -80,15 +80,49 @@ test("durable actor handlers scope membership, queue idempotently, and reuse sig
     allowedChildTemplates: [templateId],
   };
   const base = ops.create.route.path;
+  const accountIds = await db.query<{ id: string; scope: string }>(
+    `with outsider as (
+       insert into credentials(scope,owner_id,kind,value_enc)
+       select 'org',$1,kind,value_enc from credentials where id=$2 returning id
+     )
+     select id,scope::text from credentials where kind='claude_oauth'
+     union all select id,'outside' from outsider`,
+    [people.otherOrg, fixture.openaiCredentialId],
+  );
+  const account = (scope: string) => accountIds.rows.find((row) => row.scope === scope)!.id;
   expect((await request(base, owner, { ...input, provider: "boat" }))?.status).toBe(400);
-  const created = await request(base, owner, input);
+  const invalidAccounts = ["user", "outside"].map((scope) => ({ modelAccountIds: [account(scope)] }));
+  for (const invalid of invalidAccounts) {
+    const refused = await request(base, owner, { ...input, ...invalid });
+    expect(refused?.status).toBe(400);
+    expect(await refused?.json()).toMatchObject({ error: { code: "invalid" } });
+  }
+  const settings = { orgSubscriptionAccess: true, modelAccountIds: [fixture.openaiCredentialId] };
+  const created = await request(base, owner, { ...input, ...settings });
   expect(created?.status).toBe(201);
   const actor = ops.create.output.parse(await created?.json());
-  expect(actor.allowedChildTemplates).toEqual([templateId]);
+  expect(actor).toMatchObject({ allowedChildTemplates: [templateId], ...settings });
   const path = `${base}/${actor.id}`;
   expect((await request(path, outsider))?.status).toBe(404);
   expect(ops.get.output.parse(await (await request(path, sameOrgMember))?.json())).toEqual(actor);
   expect(ops.list.output.parse(await (await request(base, owner))?.json())).toEqual({ agents: [actor] });
+  const accountsPath = `${path}/accounts`;
+  const picks = { modelAccountIds: [account("org"), fixture.openaiCredentialId] };
+  expect((await request(accountsPath, sameOrgMember, picks))?.status).toBe(403);
+  for (const invalid of invalidAccounts) {
+    const refused = await request(accountsPath, owner, invalid);
+    expect(refused?.status).toBe(400);
+    expect(await refused?.json()).toMatchObject({ error: { code: "invalid" } });
+  }
+  const admin = await serviceToken(people.admin);
+  const updated = await request(accountsPath, admin, { ...picks, orgSubscriptionAccess: false });
+  expect(updated?.status).toBe(200);
+  expect(ops.updateAccounts.output.parse(await updated?.json())).toMatchObject({
+    ...picks,
+    orgSubscriptionAccess: false,
+  });
+  expect((await request(accountsPath, owner, { orgSubscriptionAccess: true }))?.status).toBe(200);
+  expect(await (await request(path, owner))?.json()).toMatchObject({ ...settings, ...picks });
   const event = { idempotencyKey: "event-replay-key", type: "example", payload: { count: 1 } };
   expect((await request(`${path}/events`, sameOrgMember, event))?.status).toBe(403);
   const queued = ops.enqueueEvent.output.parse(await (await request(`${path}/events`, owner, event))?.json());
@@ -156,7 +190,6 @@ test("durable actor handlers scope membership, queue idempotently, and reuse sig
   ).toEqual({ status: "draining" });
   const archivePath = `${path}/archive`;
   expect((await request(archivePath, sameOrgMember, undefined, "POST"))?.status).toBe(403);
-  const admin = await serviceToken(people.admin);
   const archive = await request(archivePath, admin, undefined, "POST");
   expect(ops.archive.output.parse(await archive?.json())).toEqual({ id: actor.id, status: "archived" });
   expect(await (await request(archivePath, admin, undefined, "POST"))?.json()).toEqual({

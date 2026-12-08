@@ -125,6 +125,8 @@ const createDurable = () =>
   });
 const listDurable = () => durable.list({ org: "team" });
 const getDurable = () => durable.get({ id: "agent-id" });
+const configureDurable = () =>
+  durable.updateAccounts({ id: "agent-id", orgSubscriptionAccess: true, modelAccountIds: ["account-id"] });
 const sendDurable = () =>
   durable.send({
     id: "agent-id",
@@ -143,6 +145,9 @@ export type DurableCreateContract = Assert<
 >;
 export type DurableListContract = Assert<Equal<Awaited<ReturnType<typeof listDurable>>, ListDurableAgentsResponse>>;
 export type DurableGetContract = Assert<Equal<Awaited<ReturnType<typeof getDurable>>, GetDurableAgentResponse>>;
+export type DurableAccountsContract = Assert<
+  Equal<Awaited<ReturnType<typeof configureDurable>>, GetDurableAgentResponse>
+>;
 export type DurableSendContract = Assert<
   Equal<Awaited<ReturnType<typeof sendDurable>>, EnqueueDurableAgentEventResponse>
 >;

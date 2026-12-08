@@ -78,7 +78,7 @@ Run `bun scripts/generate-openapi.ts` after contract changes. The generator read
 ### Durable agents
 
 Use `client.durableAgents` on an `Armada` (also exported as `ArmadaClient`) configured with
-the [direct Armada server origin](dave-onboarding.md). All five methods accept an optional
+the [direct Armada server origin](dave-onboarding.md). All methods accept an optional
 `org` selector and the standard request options. For a scoped token, omit `org` or use
 its organization UUID.
 
@@ -103,6 +103,12 @@ support durable volumes. The entrypoint takes an executable followed by zero or 
 defaults to `/var/lib/armada-state` and a 45-second idle timeout. Optional
 `allowedChildTemplates` lists permitted child template UUIDs. After an uncertain create,
 check the list for the agent's external reference before submitting again.
+
+Set `orgSubscriptionAccess: true` to make active organization model accounts available at wake.
+`modelAccountIds` can select up to eight accounts in priority order, including when automatic
+access is off. The first active account per kind supplies that kind's credentials. Agent owners
+and organization admins can change either field with `updateAccounts({ id, orgSubscriptionAccess, modelAccountIds })`.
+Omitted fields keep their saved values. Changes take effect on the next wake.
 
 `send` queues a JSON value and returns an event ID and delivery status. Save the 16–128
 character idempotency key before sending and reuse it with the same agent, organization

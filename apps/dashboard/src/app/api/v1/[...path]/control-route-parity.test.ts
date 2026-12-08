@@ -33,6 +33,7 @@ test("Durable Agent and actor self routes preserve authenticated requests throug
       ["POST", "durable-agents", query],
       ["GET", `durable-agents/${id}`, query],
       ["POST", `durable-agents/${id}/events`, query],
+      ["POST", `durable-agents/${id}/accounts`, query],
       ["POST", `durable-agents/${id}/archive`, query],
       ["POST", "actors/self/alarms", ""],
       ["POST", "actors/self/emit", ""],
@@ -52,6 +53,7 @@ test("Durable Agent and actor self routes preserve authenticated requests throug
     for (const [method, route] of [
       ["GET", "durable-agents/not-a-uuid"],
       ["POST", "durable-agents/not-a-uuid/events"],
+      ["POST", "durable-agents/not-a-uuid/accounts"],
       ["POST", "durable-agents/not-a-uuid/archive"],
       ["POST", `durable-agents/${id}`],
       ["GET", `durable-agents/${id}/events`],

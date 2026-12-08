@@ -55,7 +55,19 @@ const event = {
 export const durableActorEvent = z.strictObject({ id, idempotencyKey, ...event });
 export type DurableActorEvent = z.infer<typeof durableActorEvent>;
 
+export const durableAgentModelAccountIds = z.array(id).max(8);
+const accountFields = {
+  orgSubscriptionAccess: z.boolean().default(false),
+  modelAccountIds: durableAgentModelAccountIds.default([]),
+};
+export const updateDurableAgentAccountsRequest = z.strictObject({
+  orgSubscriptionAccess: z.boolean().optional(),
+  modelAccountIds: durableAgentModelAccountIds.optional(),
+});
+export type UpdateDurableAgentAccountsRequest = z.input<typeof updateDurableAgentAccountsRequest>;
+
 const createFields = {
+  ...accountFields,
   externalRef,
   provider,
   entrypoint,
@@ -69,6 +81,7 @@ export const createDurableAgentRequest = z.union([
 ]);
 
 export const durableAgent = z.strictObject({
+  ...accountFields,
   id,
   orgId: id,
   ownerId: id,
@@ -158,6 +171,15 @@ export const durableAgentOperations = {
     output: durableAgent,
     readOnly: true,
     description: "Read durable agent metadata in the selected organization.",
+  },
+  updateAccounts: {
+    ...orgOperation,
+    name: "updateDurableAgentAccounts",
+    route: { method: "POST", path: "/api/v1/durable-agents/{id}/accounts" },
+    input: { ...agentInput, body: updateDurableAgentAccountsRequest, maxBodyBytes: CONTROL_BODY_MAX_BYTES },
+    output: durableAgent,
+    readOnly: false,
+    description: "Update organization model account access for the durable agent's next wake.",
   },
   enqueueEvent: {
     ...orgOperation,

@@ -1,10 +1,12 @@
 import { expect, test } from "bun:test";
+import { decryptSecret, encryptSecret } from "@armada/core/server";
 import { scopeKey } from "@armada/provider-modal";
 import { NotFoundError } from "modal";
 import { durableSource, durableWorkers, requestDurableIdle } from "../src/durable-agents-jobs.ts";
 import { durableStore, first, hash } from "../src/durable-agents-store.ts";
 import { DURABLE_ALARM, DURABLE_WAKE } from "../src/jobs/runner.ts";
 import { createJobsStore } from "../src/jobs/store.ts";
+import { prepareDurableActorRuntime } from "../src/runtime-launch-environment.ts";
 import { rowOnlyDatabase } from "./row-only-database.ts";
 import { bunLikeSql, ENCRYPTION_KEY, PUBLIC_URL } from "./support.ts";
 
@@ -74,6 +76,16 @@ test("wake recovery launches once after the waking intent commits and fences sta
   await expect(durableSource(f.sql, f.actor.orgId, f.people.owner, { provider: "boat" })).rejects.toMatchObject({
     code: "invalid",
   });
+  const {
+    rows: [account],
+  } = await f.db.query<{ id: string }>(
+    "select id from credentials where scope='org' and owner_id=$1 and kind='openai'",
+    [f.actor.orgId],
+  );
+  await f.db.query(
+    "update durable_agents set org_subscription_access=true, model_account_ids=array[$2::uuid] where id=$1",
+    [f.actor.id, account!.id],
+  );
   const actor = await f.read();
   const enqueue = () => f.store.transaction((tx) => f.store.event(tx, actor, "fixture-event-key", "test", null));
   expect(await enqueue()).toEqual(await enqueue());
@@ -83,9 +95,114 @@ test("wake recovery launches once after the waking intent commits and fences sta
   await expect(f.store.set(f.sql, actor, "error")).rejects.toMatchObject({ code: "conflict" });
   await recover(f);
   expect((await f.read()).activeSandboxId).not.toBeNull();
-  expect((await f.db.query("select kind from jobs where kind in ('launch','launch_initial_turn')")).rows).toEqual([
-    { kind: "launch" },
+  const {
+    rows: [launch],
+  } = await f.db.query<{ kind: string; payload_enc: Uint8Array<ArrayBuffer> }>(
+    "select kind,payload_enc from jobs where kind in ('launch','launch_initial_turn')",
+  );
+  expect(launch?.kind).toBe("launch");
+  const payload = JSON.parse(await decryptSecret(launch!.payload_enc, ENCRYPTION_KEY));
+  expect(payload.durableActorOrgSubscriptions).toEqual({ enabled: true, accountIds: [account!.id] });
+  expect(payload.durableActor.env).toEqual({});
+  expect(payload).not.toHaveProperty("nativeAuthSecrets");
+});
+
+test("runtime preparation selects active org accounts in priority order and preserves Vault overrides", async () => {
+  const { db, sql, people, actor } = await fixture();
+  const key = ENCRYPTION_KEY;
+  const oauth = "fixture-oauth";
+  const auth = JSON.stringify({ tokens: { access_token: "fixture-access" } });
+  const morph = "fixture-morph";
+  const model = "example-model";
+  const encrypted = await Promise.all(
+    [oauth, auth, JSON.stringify({ apiKey: morph, models: [model] }), "fixture-other"].map((value) =>
+      encryptSecret(value, key),
+    ),
+  );
+  const { rows } = await db.query<{ id: string; name: string }>(
+    `insert into credentials(scope,owner_id,kind,name,value_enc,status,expires_at) values
+      ('org',$1,'claude_oauth','priority',$4,'active',null),
+      ('org',$1,'codex_auth','codex',$5,'active',null),
+      ('org',$1,'morph','morph',$6,'active',null),
+      ('user',$2,'opencode','personal',$7,'active',null),
+      ('org',$3,'opencode','other-org',$7,'active',null),
+      ('org',$1,'opencode','expired',$7,'active','-infinity'),
+      ('org',$1,'opencode','revoked',$7,'revoked',null)
+     returning id,name`,
+    [people.org, people.owner, people.otherOrg, ...encrypted],
+  );
+  const account = (name: string) => rows.find((row) => row.name === name)!.id;
+  const {
+    rows: [override],
+  } = await db.query<{ id: string }>(
+    `insert into application_secrets(org_id,owner_id,scope,name,value_enc)
+     values($1,$2,'org','AO_MORPH_API_KEY',$3) returning id`,
+    [people.org, people.owner, encrypted[3]],
+  );
+  const prepare = (
+    enabled: boolean,
+    accountIds: string[],
+    bindings: Parameters<typeof prepareDurableActorRuntime>[5] = [],
+  ) =>
+    prepareDurableActorRuntime(
+      sql,
+      key,
+      {
+        id: crypto.randomUUID(),
+        orgId: people.org,
+        ownerId: people.owner,
+        provider: "modal",
+        status: "starting",
+        harness: "codex",
+        visibility: "private",
+        expiresAt: "2100-01-01",
+        repositoryDir: null,
+        deletedAt: null,
+        stopRequestedAt: null,
+      },
+      { runtime: { sha256: "a".repeat(64), bytes: 1 }, harnesses: {} },
+      {
+        actorId: actor.id,
+        actorToken: "fixture",
+        controlUrl: PUBLIC_URL,
+        port: 8080,
+        stateDir: "/var/lib/armada-state",
+        entrypoint: ["actor"],
+      },
+      bindings,
+      { enabled, accountIds },
+    );
+  const { configuration } = await prepare(true, [account("priority"), account("codex"), account("morph")]);
+  const env = configuration.durableActor.env!;
+  expect(env).toMatchObject({
+    CLAUDE_CODE_OAUTH_TOKEN: oauth,
+    ANTHROPIC_OAUTH_TOKEN: oauth,
+    ARMADA_CODEX_AUTH_JSON: auth,
+    AO_MORPH_API_KEY: morph,
+    AO_MORPH_BASE_URL: "https://api.morphllm.com/v1",
+    AO_MORPH_MODELS: JSON.stringify([model]),
+  });
+  expect(env.OPENCODE_API_KEY).toBeUndefined();
+  expect(configuration.nativeAuthSecrets).toContain("fixture-access");
+  expect(JSON.parse(env.AO_ORG_SUBSCRIPTION_ACCOUNTS!)).toEqual([
+    { id: account("priority"), name: "priority", kind: "claude_oauth", provider: "anthropic" },
+    { id: account("codex"), name: "codex", kind: "codex_auth", provider: "openai" },
+    { id: account("morph"), name: "morph", kind: "morph", provider: "morph", models: [model] },
+    expect.objectContaining({ kind: "openai", provider: "openai" }),
   ]);
+  const explicit = await prepare(
+    false,
+    [account("personal"), account("morph")],
+    [{ key: "AO_MORPH_API_KEY", secretId: override!.id, version: 1 }],
+  );
+  expect(explicit.configuration.durableActor.env).toEqual({
+    AO_MORPH_API_KEY: "fixture-other",
+    AO_MORPH_BASE_URL: env.AO_MORPH_BASE_URL!,
+    AO_MORPH_MODELS: env.AO_MORPH_MODELS!,
+    AO_ORG_SUBSCRIPTION_ACCOUNTS: JSON.stringify([
+      { id: account("morph"), name: "morph", kind: "morph", provider: "morph", models: [model] },
+    ]),
+  });
 });
 
 test("drain recovery settles an observed exit only under a current lease", async () => {

@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { PROTOCOL_VERSION } from "@armada/agent-runtime";
-import { DelegatedAuthority, type Sql } from "@armada/core/server";
+import { DelegatedAuthority, encryptSecret, type Sql } from "@armada/core/server";
 import { createRuntimeEnrolments } from "../src/runtime-enrolment.ts";
 import { rowOnlyConnection } from "./row-only-database.ts";
 import { ENCRYPTION_KEY } from "./support.ts";
@@ -105,6 +105,28 @@ test("enrolment is single-use across replicas and replacement epochs fence every
   await expect(f.service().issue({ sandboxId: f.id, ownerId: f.people.member, configuration: {} })).rejects.toThrow(
     "runtime_enrolment_denied",
   );
+});
+
+test("durable actor enrolment refuses a previously pinned account after it becomes personal", async () => {
+  const f = await fixture("modal");
+  const account = crypto.randomUUID();
+  await f.db.query("insert into credentials(id,scope,owner_id,kind,value_enc) values($1,'org',$2,'openai',$3)", [
+    account,
+    f.people.org,
+    await encryptSecret("fixture-key", ENCRYPTION_KEY),
+  ]);
+  const issue = () =>
+    f.service().issue({
+      sandboxId: f.id,
+      ownerId: f.people.owner,
+      configuration: { marker: "offline-bootstrap", durableActorAccountPins: [{ id: account, version: 1 }] },
+    });
+  const active = await issue();
+  expect((await f.service().enrol(active.enrolmentToken)).configuration).toEqual({ marker: "offline-bootstrap" });
+  const pending = await issue();
+  await f.db.query("update members set role='admin' where user_id=$1 and org_id=$2", [f.people.owner, f.people.org]);
+  await f.db.query("select public.make_model_account_private($1,$2,$3)", [f.people.owner, account, f.people.org]);
+  expect((await f.request("enrol", pending.enrolmentToken)).status).toBe(401);
 });
 
 test("replacement ticket issue atomically fences a scoped parent's old bearer", async () => {
