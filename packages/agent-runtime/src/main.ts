@@ -151,7 +151,6 @@ async function main(dialout = false) {
     ? parseCodexEndpoint(JSON.parse(config.codexEnv[CODEX_ENDPOINT_ENV]!))
     : undefined;
   delete config.codexEnv[CODEX_ENDPOINT_ENV];
-  if (codexEndpoint) config.codexEnv.ARMADA_CUSTOM_CODEX_ENDPOINT = "1";
   configureClaudeEndpoint(config.claudeEnv);
   startupReason = "runtime_configuration";
   const execEnv = validateExecEnvironment(config.execEnv, config.credentialFreeBuilder);
@@ -507,6 +506,7 @@ async function main(dialout = false) {
       cwd: config.cwd,
       executable: config.codexExecutable,
       env: config.codexEnv,
+      ...(codexEndpoint ? { endpoint: codexEndpoint } : {}),
       ...(refreshNativeSecrets ? { refreshSecrets: refreshNativeSecrets } : {}),
       ...(channel ? { onStarted: () => void channel.progress("harness_started").catch(() => {}) } : {}),
       exclusiveAuth: config.nativeAuthRevision !== undefined,

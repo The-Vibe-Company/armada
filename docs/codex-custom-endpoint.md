@@ -8,6 +8,11 @@ normalizes it while preserving the upstream project path.
 Codex's built-in web search is unavailable on custom Responses endpoints,
 including Azure Foundry.
 
+For the `gpt-6.2-sol` deployment on an Azure Foundry project endpoint, Armada
+omits reasoning effort because the deployment rejects the parameter. The
+deployment controls its own effort even when a launch includes
+`--reasoning-effort`. Other connections continue to send the selected effort.
+
 ## Create an account from the CLI
 
 Supply the exact upstream model IDs with `--models`. For Azure Foundry, use

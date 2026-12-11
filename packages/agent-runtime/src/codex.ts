@@ -1,10 +1,10 @@
 import { stat } from "node:fs/promises";
 import { setTimeout as sleep } from "node:timers/promises";
-import { codexPlanLimit, planLimitFromMessage, planLimitMessage } from "@armada/core";
+import { type CodexEndpoint, codexPlanLimit, planLimitFromMessage, planLimitMessage } from "@armada/core";
 import { ChildOwner } from "./children.ts";
+import { codexTurnEffort } from "./codex-endpoint.ts";
 import { codexRateLimited, codexRetryDelay } from "./codex-rate-limit.ts";
 import { codexResumeUsage } from "./codex-resume-usage.ts";
-import type { ReasoningEffort } from "./codex-schema/ReasoningEffort.ts";
 import type { LoginAccountParams } from "./codex-schema/v2/LoginAccountParams.ts";
 import type { LoginAccountResponse } from "./codex-schema/v2/LoginAccountResponse.ts";
 import type { Thread } from "./codex-schema/v2/Thread.ts";
@@ -50,6 +50,7 @@ export class CodexDriver implements Driver {
       executable: string;
       cwd: string;
       env: Record<string, string>;
+      endpoint?: CodexEndpoint;
       refreshSecrets?: () => void;
       onStarted?: () => void;
       exclusiveAuth?: boolean;
@@ -463,12 +464,13 @@ export class CodexDriver implements Driver {
         terminalReject = reject;
       });
       void terminal.catch(() => {});
+      const turnEffort = codexTurnEffort(this.options.endpoint, reportedModel ?? c.request.model, effort);
       const params: TurnStartParams = {
         threadId,
         cwd,
         input: [{ type: "text", text, text_elements: [] }],
         ...(reportedModel ? { model: reportedModel } : {}),
-        effort: effort as ReasoningEffort,
+        ...(turnEffort === undefined ? {} : { effort: turnEffort }),
         approvalPolicy: "never",
         sandboxPolicy: { type: "dangerFullAccess" },
         ...(c.request.fast ? { serviceTier: "fast" } : {}),
@@ -531,7 +533,7 @@ export class CodexDriver implements Driver {
         if (result.type !== "chatgptAuthTokens") throw new HarnessError("authentication_failed");
       }
       // Official API-key login uses the private JSONL channel, never argv or an auth-file read.
-      if (this.options.env.OPENAI_API_KEY && !this.options.env.ARMADA_CUSTOM_CODEX_ENDPOINT) {
+      if (this.options.env.OPENAI_API_KEY && !this.options.endpoint) {
         const login: LoginAccountParams = { type: "apiKey", apiKey: this.options.env.OPENAI_API_KEY };
         const result = await rpc<LoginAccountResponse>("account/login/start", login);
         if (result.type !== "apiKey") throw new HarnessError("authentication_failed");
