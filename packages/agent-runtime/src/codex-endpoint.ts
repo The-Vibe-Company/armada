@@ -1,5 +1,24 @@
 import { chmod, rm, writeFile } from "node:fs/promises";
-import { type CodexEndpoint, parseCodexEndpoint } from "@armada/core";
+import { type CodexEndpoint, isAzureResourceHost, parseCodexEndpoint } from "@armada/core";
+import type { ReasoningEffort } from "./codex-schema/ReasoningEffort.ts";
+
+export function codexTurnEffort(
+  endpoint: CodexEndpoint | undefined,
+  model: string | null | undefined,
+  effort: ReasoningEffort,
+) {
+  if (endpoint && model === "gpt-6.2-sol") {
+    const { hostname, pathname } = new URL(endpoint.baseUrl);
+    if (
+      isAzureResourceHost(hostname) &&
+      hostname.endsWith(".services.ai.azure.com") &&
+      /^\/api\/projects\/[^/]+\/openai\/v1$/.test(pathname)
+    ) {
+      return undefined;
+    }
+  }
+  return effort;
+}
 
 /** Runtime-owned config, never a project config or command-line secret. */
 export async function configureCodexEndpoint(home: string, endpoint?: CodexEndpoint): Promise<void> {
