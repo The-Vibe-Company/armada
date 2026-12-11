@@ -5,12 +5,16 @@ Docker, or runtime-backed Boat. Use an HTTPS base URL without userinfo, a query,
 or a fragment. Armada accepts a pasted URL ending in `/responses` and
 normalizes it while preserving the upstream project path.
 
+Codex's built-in web search is unavailable on custom Responses endpoints,
+including Azure Foundry.
+
 ## Create an account from the CLI
 
 Supply the exact upstream model IDs with `--models`. For Azure Foundry, use
 the resource's deployment names. Saves to official Azure addresses send a
 small billable request per deployment before storing the account. Read the
-API key from stdin or a private file.
+API key from stdin or a private file. The check verifies model connectivity.
+Tool compatibility is exercised during an agent turn.
 
 ```sh
 armada account add openai --name foundry --base-url 'https://RESOURCE.services.ai.azure.com/api/projects/PROJECT/openai/v1/responses' --models my-deployment --file /path/to/private-key

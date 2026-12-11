@@ -11,6 +11,7 @@ export async function configureCodexEndpoint(home: string, endpoint?: CodexEndpo
   const parsed = parseCodexEndpoint(endpoint);
   const content = [
     'model_provider = "armada"',
+    'web_search = "disabled"',
     "[model_providers.armada]",
     'name = "Armada connection"',
     `base_url = ${JSON.stringify(parsed.baseUrl)}`,
