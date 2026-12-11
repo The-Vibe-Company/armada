@@ -14,6 +14,7 @@ test("runtime owns private Responses config and removes it when restoring a defa
     });
     const config = Bun.TOML.parse(await readFile(join(home, "config.toml"), "utf8")) as any;
     expect(config.model_provider).toBe("armada");
+    expect(config.web_search).toBe("disabled");
     expect(config.model_providers.armada).toEqual({
       name: "Armada connection",
       base_url: "https://example.com/openai/v1",
