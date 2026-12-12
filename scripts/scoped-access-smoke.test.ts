@@ -33,6 +33,7 @@ function fixture(enabled = true, stepTimeouts: ScopedProbeIo["stepTimeouts"] = {
     after: [parent, child],
     tools: [] as WireTool[],
     events: [] as Obj[],
+    parentEvents: (event: Obj) => [event],
     sends: 0,
     lists: 0,
     logReads: 0,
@@ -174,17 +175,15 @@ function fixture(enabled = true, stepTimeouts: ScopedProbeIo["stepTimeouts"] = {
         }
         state.mutate(tools);
         state.tools = tools;
-        state.events = [
-          {
-            id: "native",
-            promptId: state.eventTurn,
-            retracted: state.retracted,
-            kind: "message",
-            text: marker,
-            partial: false,
-            tools,
-          },
-        ];
+        state.events = state.parentEvents({
+          id: "native",
+          promptId: state.eventTurn,
+          retracted: state.retracted,
+          kind: "message",
+          text: marker,
+          partial: false,
+          tools,
+        });
         if (state.sendUnknown) throw new Error("sensitive-network-error-do-not-print");
         return { promptId: "turn" } as T;
       }
@@ -287,6 +286,84 @@ describe("ordinary scoped Armada smoke", () => {
     expect(f.state.logReads).toBe(2);
     expect(await f.probe.cleanup(parent, true)).toBe(true);
     expect(f.stopped).toEqual([child]);
+  });
+
+  test.each([
+    ["no_access", undefined],
+    ["missing_marker", "No scripted smoke marker."],
+    ["stopped", "Scripted smoke stopped before completing."],
+    ["completed", "Scripted smoke completed."],
+    ["other", "private-reply"],
+  ] as const)(
+    "classifies a finished parent without a launch as %s without printing its answer",
+    async (parentReply, reply) => {
+      const f = fixture();
+      f.state.noTools = true;
+      f.state.after = [parent];
+      f.state.parentEvents = (event) => {
+        const text = reply ?? String(event.text);
+        return [
+          { ...event, messageId: "reply", text: text.slice(0, 3), partial: true },
+          { ...event, id: "tail", messageId: "reply", textMode: "delta", text: text.slice(3) },
+        ];
+      };
+      await expect(run(f)).rejects.toThrow("scoped_launch_unproven");
+      expect(f.output[0]).toMatchObject({
+        step: "scoped_launch_diagnostic",
+        launchCount: 0,
+        parentReply,
+        keyedLaunchOutsideTurn: false,
+      });
+      expect(JSON.stringify(f.output)).not.toMatch(/NO_ACCESS_|private-reply|Scripted smoke|scripted smoke marker/);
+      expect(f.state.sends).toBe(1);
+      expect(f.state.logReads).toBeGreaterThan(1);
+      expect(await f.probe.cleanup(parent, true)).toBe(true);
+      expect(f.stopped).toEqual([]);
+    },
+  );
+
+  test("incomplete, nested, retracted and unbound messages give no terminal parent evidence", async () => {
+    const f = fixture();
+    f.state.noTools = true;
+    f.state.parentEvents = (event) => [
+      { ...event, partial: true },
+      { ...event, id: "other", promptId: "elsewhere" },
+      { ...event, id: "nested", parentToolUseId: "nested" },
+      { ...event, id: "retracted", retracted: true },
+      { ...event, id: "tool", responseKind: "tool_result" },
+    ];
+    await expect(run(f)).rejects.toThrow("scoped_launch_unproven");
+    expect(f.output[0]).toMatchObject({ parentReply: "none", keyedLaunchOutsideTurn: false });
+  });
+
+  test("conflicting parent replies and an unrelated launch key do not identify the missing call", async () => {
+    const f = fixture();
+    f.state.noTools = true;
+    f.state.parentEvents = (event) => [
+      event,
+      { ...event, id: "second", text: "private-reply" },
+      { ...event, id: "old", promptId: "old", tools: [f.wire("launch", { idempotencyKey: "unrelated" }, {})] },
+    ];
+    await expect(run(f)).rejects.toThrow("scoped_launch_unproven");
+    expect(f.output[0]).toMatchObject({ parentReply: "ambiguous", keyedLaunchOutsideTurn: false });
+    expect(JSON.stringify(f.output)).not.toMatch(/private-reply|NO_ACCESS_|unrelated/);
+  });
+
+  test("a keyed native launch without a turn is diagnostic evidence only", async () => {
+    const f = fixture();
+    f.state.parentEvents = (event) => {
+      const launch = at(f.state.tools);
+      return [
+        {
+          ...event,
+          promptId: undefined,
+          tools: [{ ...launch, name: "mcp__armada_orchestrator__launch", input: JSON.stringify(launch.input) }],
+        },
+      ];
+    };
+    await expect(run(f)).rejects.toThrow("scoped_launch_unproven");
+    expect(f.output[0]).toMatchObject({ launchCount: 0, parentReply: "none", keyedLaunchOutsideTurn: true });
+    expect(JSON.stringify(f.output)).not.toMatch(/NO_ACCESS_|smoke-scoped-/);
   });
 
   test("reports a scoped launch MCP failure when Codex omits the MCP error flag", async () => {
@@ -491,6 +568,7 @@ describe("ordinary scoped Armada smoke", () => {
       if (mode === "retracted-tools") f.state.retracted = true;
     };
     await expect(run(f)).rejects.toThrow("scoped_");
+    if (mode === "wrong-turn") expect(f.output[0]).toMatchObject({ parentReply: "none", keyedLaunchOutsideTurn: true });
   });
 
   test.each(["missing", "uncertain", "wrong-target", "malformed", "array-state"])(

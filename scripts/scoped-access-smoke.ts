@@ -96,7 +96,7 @@ function unpack(value: unknown, depth = 0): ToolOutput {
     ...(failureCode && { failureCode }),
   };
 }
-function assistantAnswers(events: unknown[], expected: string): boolean {
+function finalAssistantMessages(events: unknown[]) {
   const messages = new Map<string, { text: string; partial: boolean }>();
   for (const raw of events) {
     const e = row(raw);
@@ -108,7 +108,20 @@ function assistantAnswers(events: unknown[], expected: string): boolean {
       partial: e.partial,
     });
   }
-  return [...messages.values()].some((message) => !message.partial && message.text === expected);
+  return [...messages.values()].filter((message) => !message.partial).map((message) => message.text);
+}
+function assistantAnswers(events: unknown[], expected: string): boolean {
+  return finalAssistantMessages(events).includes(expected);
+}
+function scriptedReply(events: Row[], noAccess: string) {
+  const replies = new Set(finalAssistantMessages(events).filter((text) => text.trim()));
+  if (!replies.size) return "none";
+  if (replies.size > 1) return "ambiguous";
+  if (replies.has(noAccess)) return "no_access";
+  if (replies.has("No scripted smoke marker.")) return "missing_marker";
+  if (replies.has("Scripted smoke stopped before completing.")) return "stopped";
+  if (replies.has("Scripted smoke completed.")) return "completed";
+  return "other";
 }
 const referenceCommand = "cat /home/user/.agents/skills/armada-tools/SKILL.md";
 function referenceRead(name: string, input: Row): boolean {
@@ -326,6 +339,31 @@ export function createScopedProbe(item: ScopedProbeCase, enabled: boolean, io: S
       Object.entries(selection).every(([key, value]) => JSON.stringify(chosen[key]) === JSON.stringify(value))
     );
   }
+  function missingLaunchDiagnostic() {
+    const history = [...events.values()];
+    const parentReply = scriptedReply(
+      history.filter((event) => event.promptId === promptId),
+      noAccess,
+    );
+    const keyedLaunchOutsideTurn = history.some(
+      (event) =>
+        event.promptId !== promptId &&
+        event.kind === "message" &&
+        !event.parentToolUseId &&
+        !event.retracted &&
+        event.responseKind !== "tool_result" &&
+        Array.isArray(event.tools) &&
+        event.tools.some((raw) => {
+          const tool = row(raw);
+          return (
+            typeof tool.id === "string" &&
+            (tool.name === "launch" || tool.name === "mcp__armada_orchestrator__launch") &&
+            row(decoded(tool.input)).idempotencyKey === launchKey
+          );
+        }),
+    );
+    return { parentReply, keyedLaunchOutsideTurn };
+  }
   function adopt() {
     for (const call of calls(false)) {
       if (call.name !== "launch" || call.input.idempotencyKey !== launchKey) continue;
@@ -529,6 +567,7 @@ export function createScopedProbe(item: ScopedProbeCase, enabled: boolean, io: S
                 step: "scoped_launch_diagnostic",
                 provider: item.provider,
                 launchCount: launches.length,
+                ...(!launch && missingLaunchDiagnostic()),
                 inputFieldCount: launch ? Object.keys(launch.input).length : 0,
                 selectionMatches: !!launch && selected(launch.input),
                 toolOutputPresent: launch?.outputPresent ?? false,
