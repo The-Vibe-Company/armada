@@ -1,5 +1,10 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
-import type { ProviderResourceObservation, ResourceAdviceResponse, ResourceProject } from "@armada/core";
+import type {
+  ProviderResourceObservation,
+  ProviderTarget,
+  ResourceAdviceResponse,
+  ResourceProject,
+} from "@armada/core";
 import { createSqlVaultStore } from "@armada/core/server";
 import { openMigratedDatabase } from "../../../scripts/test-support/migrated-database.ts";
 import { handleControlRequest } from "../src/control.ts";
@@ -117,21 +122,33 @@ test("The advice API collects bounded samples, pins project identity and abstain
       },
     };
   };
+  const defaultId = crypto.randomUUID();
+  const dialoutId = crypto.randomUUID();
+  let dialoutLookups = 0;
   const control = {
     authStore: server.auth,
     supabase: { supabaseUrl: "https://unused.test", anonKey: "test" },
     store: createSqlVaultStore(server.db),
     encryptionKey: ENCRYPTION_KEY,
     data: createSqlData(server.db),
-    providers: { resolve: async () => createRuntimeProvider(server.boat.provider, physical.id, server.boat.provider) },
+    providers: {
+      resolve: async (target: ProviderTarget) => {
+        if (target.id === dialoutId) dialoutLookups++;
+        return createRuntimeProvider(
+          server.boat.provider,
+          target.id === defaultId ? defaultId : physical.id,
+          server.boat.provider,
+        );
+      },
+    },
     now: () => server.clock.now,
   };
-  const http = async (bearer = token) => {
+  const http = async (bearer = token, sandboxId = id) => {
     const response = await handleControlRequest(
       new Request(`${PUBLIC_URL}/api/v1/sandbox/advice`, {
         method: "POST",
         headers: { authorization: `Bearer ${bearer}` },
-        body: JSON.stringify({ id }),
+        body: JSON.stringify({ id: sandboxId }),
       }),
       control,
     );
@@ -194,4 +211,33 @@ test("The advice API collects bounded samples, pins project identity and abstain
     (await server.db.query<{ count: number }>("select count(*)::integer as count from resource_observations")).rows[0]
       ?.count,
   ).toBe(2);
+
+  await sql.query(
+    `insert into sandboxes(id,golden_id,org_id,owner_id,provider,provider_sandbox_id,harness,status,boat_runtime)
+     select $1,golden_id,org_id,owner_id,provider,$2,harness,'ready',true from sandboxes where id=$3`,
+    [defaultId, defaultId, id],
+  );
+  fail = false;
+  partial = false;
+  const unpinned = await http(token, defaultId);
+  expect(unpinned.status).toBe(200);
+  expect(((await unpinned.json()) as ResourceAdviceResponse).advice).toMatchObject({
+    scope: { project: null, size: null },
+    reason: "unknown_project",
+    sampled: { points: 1, intervals: 0 },
+    window: { considered: 1, sufficient: 0 },
+    recommendedSize: null,
+  });
+  await sql.query(
+    `with image as (
+       insert into goldens(org_id,owner_id,name,visibility,provider,provider_sandbox_id,provider_snapshot_id,modal_workspace,modal_environment,modal_app_id,config)
+       select org_id,owner_id,'dialout-advice','private','modal','master','image','workspace','main','app','{"repos":[],"init":[]}' from sandboxes where id=$3
+       returning id,org_id,owner_id
+     )
+     insert into sandboxes(id,golden_id,org_id,owner_id,provider,provider_sandbox_id,harness,status,runtime_transport,visibility)
+     select $1,id,org_id,owner_id,'modal',$2,'codex','ready','dialout','private' from image`,
+    [dialoutId, dialoutId, id],
+  );
+  expect((await http(token, dialoutId)).status).toBe(200);
+  expect(dialoutLookups).toBe(0);
 });

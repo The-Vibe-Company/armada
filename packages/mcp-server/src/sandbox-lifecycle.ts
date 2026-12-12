@@ -1,6 +1,7 @@
 import {
   HARNESS_CAPABILITIES,
   type Harness,
+  SANDBOX_PLACEMENT_PROVIDERS,
   type SandboxPlacementProviderId,
   type SandboxRecord,
   type SandboxStatus,
@@ -43,7 +44,12 @@ import {
   unresolvedResume,
 } from "./modal-launch-handoff.ts";
 import { LIVE_OUTPUT_CANDIDATE } from "./output-transfers.ts";
-import { requiresMissingMachineObservation, usesDiskStopJob, usesHostLaunch } from "./provider-runtime-admission.ts";
+import {
+  requiresMissingMachineObservation,
+  supportsResourceSampling,
+  usesDiskStopJob,
+  usesHostLaunch,
+} from "./provider-runtime-admission.ts";
 import { recordOperatorFailure } from "./request-observability.ts";
 import { dispatchableRuntimeCommand } from "./runtime-authority-extension.ts";
 import { pruneRuntimeCommandsBatch } from "./runtime-commands.ts";
@@ -2502,16 +2508,19 @@ export function claimSandboxResourceSample(
   at: string,
 ) {
   return sql.query<{ token: string }>(
-    `update public.sandboxes s set resource_sampling_claim_id=$4::uuid,
-           resource_sampling_after=$5::timestamptz+interval '10 seconds',resource_sampling_generation=s.lifecycle_generation
+    `with eligible as (select s.id from public.sandboxes s
          where ${RESOURCE_SAMPLING_VISIBLE} and s.id=$3::uuid and s.status in ('ready','running')
-           and s.resource_project is not null and s.resource_project<>'null'::jsonb and s.machine_size->'capacity' is not null
-           and s.machine_size->'capacity'<>'null'::jsonb
+           and s.provider=any($6::public.sandbox_provider[]) and s.stop_requested_at is null and s.deleted_at is null
+           and (s.expires_at is null or s.expires_at>$5::timestamptz)
            and (s.resource_sampling_after is null or s.resource_sampling_after <= $5::timestamptz)
            and (s.activity_until is null or s.activity_until <= $5::timestamptz)
            and (s.reconcile_lease_until is null or s.reconcile_lease_until <= $5::timestamptz)
+         for update of s skip locked)
+         update public.sandboxes s set resource_sampling_claim_id=$4::uuid,
+           resource_sampling_after=$5::timestamptz+interval '10 seconds',resource_sampling_generation=s.lifecycle_generation
+         from eligible where s.id=eligible.id
          returning s.resource_sampling_claim_id::text as token`,
-    [orgIds, userId, id, token, at],
+    [orgIds, userId, id, token, at, SANDBOX_PLACEMENT_PROVIDERS.filter(supportsResourceSampling)],
   );
 }
 
