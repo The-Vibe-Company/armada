@@ -13,7 +13,11 @@ import {
   type ListDurableAgentsResponse,
   type ModalLaunchReceipt,
   type PinnedModalLaunchReceipt,
+  type RecoverWorkInput,
+  type RecoverWorkResult,
   type SandboxEvent,
+  type SaveWorkInput,
+  type SaveWorkResult,
   type SendInput,
   type StopInput,
   type StopResult,
@@ -54,6 +58,13 @@ void invalidBoatRuntime;
 
 type Equal<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : false;
 type Assert<T extends true> = T;
+
+export type SaveWorkContract = Assert<Equal<Parameters<Armada["work"]["save"]>[0], SaveWorkInput>>;
+export type SaveReceipt = Assert<Equal<Awaited<ReturnType<Armada["work"]["save"]>>, SaveWorkResult>>;
+export type SaveReceiptStatus = Assert<Equal<SaveWorkResult["status"], "clean" | "saved">>;
+export type WorkReadContract = Assert<Equal<Parameters<Armada["work"]["get"]>[0], RecoverWorkInput>>;
+export type WorkArchive = Assert<Equal<Awaited<ReturnType<Armada["work"]["get"]>>, RecoverWorkResult>>;
+export type PrivateWorkData = Assert<Equal<RecoverWorkResult["archive"], string | null>>;
 
 export type LogsInputContract = Assert<
   Equal<Extract<"conversationId" | "conversation_id", keyof Parameters<Armada["logs"]>[0]>, never>

@@ -20,7 +20,11 @@ import type {
   OutputsListResult,
   PinnedModalLaunchInput,
   PinnedModalLaunchReceipt,
+  RecoverWorkInput,
+  RecoverWorkResult,
   SandboxStatus,
+  SaveWorkInput,
+  SaveWorkResult,
   SendInput,
   SendResult,
   StatusInput,
@@ -49,6 +53,7 @@ import type {
 import type { ServerFailureCode } from "@armada/core/contract/failures";
 import { streamSandboxEvents } from "@armada/core/contract/sandbox-events";
 import { sandboxOutputOperations } from "@armada/core/contract/sandbox-outputs";
+import { sandboxRestOperations } from "@armada/core/contract/sandbox-rest";
 import { sandboxViewerOperations } from "@armada/core/contract/sandbox-viewer";
 import { DOCKER_SNAPSHOT_DELETE_PATH } from "@armada/core/docker";
 import { durableAgentClient } from "./durable-agents.ts";
@@ -125,7 +130,11 @@ export type {
   OutputsListResult,
   PinnedModalLaunchInput,
   PinnedModalLaunchReceipt,
+  RecoverWorkInput,
+  RecoverWorkResult,
   SandboxStatus,
+  SaveWorkInput,
+  SaveWorkResult,
   SendInput,
   SendResult,
   StatusInput,
@@ -226,7 +235,7 @@ export interface ArmadaOptions {
   url?: string;
   fetch?: Fetch;
   timeoutMs?: number;
-  /** Extra attempts for read-only status, wait, logs, list, outputs and durable agent reads. Mutations are never retried. Default 0, maximum 3. */
+  /** Extra attempts for read-only status, wait, logs, list, outputs, work and durable agent reads. Mutations are never retried. Default 0, maximum 3. */
   readRetries?: number;
 }
 export type SandboxRef = Pick<StatusInput, "id" | "org">;
@@ -393,6 +402,37 @@ export class Armada {
     },
   };
 
+  readonly work = {
+    /** Save one private copy from the owner's idle Docker sandbox. Never retried automatically. */
+    save: async (input: SaveWorkInput, options?: RequestOptions) => {
+      const contract = sandboxRestOperations.saveSandboxWork;
+      const body = contract.input.body.safeParse(input);
+      if (!body.success) throw new TypeError("Invalid work save request.");
+      return this.requestJson<SaveWorkResult>(
+        contract.route.path,
+        jsonPost(body.data),
+        contract.readOnly,
+        options,
+        30_000,
+        contract.output,
+      );
+    },
+    /** Read a sensitive base64 tar or null. Never log the body or extract it automatically. */
+    get: async (input: RecoverWorkInput, options?: RequestOptions) => {
+      const contract = sandboxRestOperations.recoverSandbox;
+      const body = contract.input.body.strict().safeParse(input);
+      if (!body.success) throw new TypeError("Invalid work recovery request.");
+      return this.requestJson<RecoverWorkResult>(
+        contract.route.path,
+        jsonPost(body.data),
+        contract.readOnly,
+        options,
+        undefined,
+        contract.output,
+      );
+    },
+  };
+
   readonly outputs = {
     list: async (input: OutputsListInput, options?: RequestOptions) => {
       const { route, readOnly } = listSandboxOutputs;
@@ -444,6 +484,7 @@ export class Armada {
     readOnly: boolean,
     options?: RequestOptions,
     defaultTimeoutMs?: number,
+    output?: { safeParse(input: unknown): { success: true; data: T } | { success: false } },
   ) {
     const { response, payload, bodyReadFailed } = await this.fetchResponse(
       path,
@@ -453,6 +494,11 @@ export class Armada {
       defaultTimeoutMs,
     );
     if (bodyReadFailed) throw new ArmadaError("transport_error", 0, undefined, !readOnly);
+    if (output) {
+      const parsed = output.safeParse(payload);
+      if (!parsed.success) throw new ArmadaError("unknown_response", response.status, undefined, !readOnly);
+      return parsed.data;
+    }
     if (!payload || typeof payload !== "object" || Array.isArray(payload))
       throw new ArmadaError("unknown_response", response.status, undefined, !readOnly);
     return payload as T;

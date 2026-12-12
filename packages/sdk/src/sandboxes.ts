@@ -1,4 +1,5 @@
 import { sandboxOperations } from "@armada/core/contract/sandbox";
+import { sandboxRestOperations } from "@armada/core/contract/sandbox-rest";
 import type { RequestOptions } from "./index.ts";
 
 /** Internal route client shared by the SDK and CLI, which have different receipt and auth policies. */
@@ -43,7 +44,8 @@ export function sandboxClient(
       return post<T>("logs/read", body, true, options);
     },
     recovery<T>(body: unknown, options?: RequestOptions) {
-      return post<T>("sandbox/recovery", body, true, options);
+      const { route, readOnly } = sandboxRestOperations.recoverSandbox;
+      return post<T>(route.path.slice("/api/v1/".length), body, readOnly, options);
     },
     report<T>(body: unknown, options?: RequestOptions) {
       return post<T>("sandbox/report", body, false, options);
