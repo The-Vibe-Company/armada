@@ -24,6 +24,7 @@ export function createRuntimeProvider(
 ): RuntimeWorkProvider {
   if (!isSandboxProvider(host.id)) throw Error("boat_runtime_host_required");
   const { hostPorts } = runtimeBridgeProfiles[host.id];
+  const observeResources = hostPorts ? host.observeResources : undefined;
   const setRuntimeTtl = hostPorts ? host.setRuntimeTtl : undefined;
   const captureRuntimeWork = hostPorts ? host.captureRuntimeWork?.bind(host) : modalCapture;
   const unsupported = async (): Promise<never> => {
@@ -66,6 +67,14 @@ export function createRuntimeProvider(
     capabilities,
     ...(host.managementIdentity ? { managementIdentity: host.managementIdentity.bind(host) } : {}),
     ...(host.backendIdentity ? { backendIdentity: host.backendIdentity.bind(host) } : {}),
+    ...(observeResources
+      ? {
+          async observeResources(id: string) {
+            target(id);
+            return observeResources.call(host, id);
+          },
+        }
+      : {}),
     async get(id, options) {
       target(id);
       return host.get(id, options);
