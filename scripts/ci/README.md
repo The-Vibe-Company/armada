@@ -140,3 +140,27 @@ the native allowance in the root `.oxlintrc.json`. At zero, remove the entry
 and any matching override path. CI compares both sets of counts with the
 candidate's base and rejects additions and increases. The lint step logs
 Landmines wall time on shard 1.
+
+## Scheduling measurements
+
+The planner assigns each batch to the earliest available worker, charging its
+full observed time to that worker. Both workers start after their runner's serial
+checks. Each runner takes the assigned batches in decreasing weight order from
+one queue. Execution uses the exact planned groups, including the isolation
+decisions made during discovery.
+
+The December 2026 refresh used ten successful merge groups from 48000921588
+through 48784478004. It filled missing file weights, refreshed weights where
+either observation was at least one second, and recorded SQL group medians
+separately. The slowest previously unmeasured file was jobs/store.test.ts.
+
+## Type checking
+
+`bun run typecheck` uses the pinned native TypeScript CLI for both projects.
+Each project owns its own incremental state under `node_modules/.cache`.
+A fresh runner checks both projects from scratch. No build state crosses jobs.
+The dashboard's Next.js cache stays separate.
+
+Keep the TypeScript 5 compiler API for the repository scanners, protocol
+snapshots and SDK declaration checks. Both packages provide a binary named
+`tsc`, so invoke each by package path, including the release smoke test.

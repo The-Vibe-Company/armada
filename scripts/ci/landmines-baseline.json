@@ -582,7 +582,7 @@
     "packages/core/test/server-pricing.test.ts": 6,
     "packages/core/test/skill-merge.test.ts": 1,
     "packages/core/test/ssh-executor.test.ts": 5,
-    "packages/core/test/support/database.ts": 5,
+    "packages/core/test/support/database.ts": 2,
     "packages/core/test/support/golden-helper.ts": 1,
     "packages/core/test/support/service-golden-operations.ts": 1,
     "packages/core/test/turn-model.test.ts": 3,
