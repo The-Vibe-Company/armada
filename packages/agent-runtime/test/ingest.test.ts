@@ -178,3 +178,49 @@ test("an early ACK leaves the next write window open for batching", async () => 
     jest.useRealTimers();
   }
 });
+
+test("delivery stops polling an acknowledged journal and wakes for the next append", async () => {
+  jest.useFakeTimers();
+  const { journal, runner, write } = outboxFixture(async ({ events }) => ({
+    acknowledgedSequence: events.at(-1)!.sequence,
+  }));
+  try {
+    write("restored");
+    runner.startOutboxDelivery();
+    jest.advanceTimersByTime(1000);
+    expect(journal.ack).toBe(1);
+    expect(jest.getTimerCount()).toBe(0);
+    write("fresh");
+    jest.advanceTimersByTime(20);
+    expect(journal.ack).toBe(2);
+    expect(jest.getTimerCount()).toBe(0);
+  } finally {
+    await runner.close();
+    journal.close();
+    jest.useRealTimers();
+  }
+});
+
+test("outbox posts a byte-limited prefix before reading the rest of the journal", async () => {
+  const sequences: number[][] = [];
+  const { journal, runner } = outboxFixture(async ({ events }) => {
+    sequences.push(events.map(({ sequence }) => sequence));
+    return { acknowledgedSequence: events.at(-1)!.sequence };
+  });
+  try {
+    const insert = journal.db.query("INSERT INTO events(body) VALUES(?)");
+    for (let i = 0; i < 5; i++)
+      insert.run(JSON.stringify({ kind: "message", text: "é".repeat(120 * 1024), id: String(i), at: 1 }));
+    insert.run("invalid tail");
+    await expect(runner.flushOutbox()).rejects.toThrow(SyntaxError);
+    expect(sequences).toEqual([[1, 2, 3, 4]]);
+    expect(journal.ack).toBe(4);
+    journal.db.query("DELETE FROM events WHERE seq=6").run();
+    await runner.flushOutbox();
+    expect(sequences).toEqual([[1, 2, 3, 4], [5]]);
+    expect(journal.ack).toBe(5);
+  } finally {
+    await runner.close();
+    journal.close();
+  }
+});

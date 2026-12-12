@@ -818,6 +818,18 @@ export class Journal {
     return rows.map((r) => ({ sequence: r.seq, event: JSON.parse(r.body) as AgentEvent }));
   }
 
+  *pendingEvents(after: number, before: number) {
+    const statement = this.db.prepare<{ seq: number; body: string }, [number, number]>(
+      "SELECT seq,body FROM events WHERE seq>? AND seq<? ORDER BY seq LIMIT 100",
+    );
+    try {
+      for (const row of statement.iterate(after, before))
+        yield { sequence: row.seq, event: JSON.parse(row.body) as AgentEvent };
+    } finally {
+      statement.finalize();
+    }
+  }
+
   redactEvent(event: AgentEvent) {
     return JSON.parse(this.eventBody(event, false)) as AgentEvent;
   }
