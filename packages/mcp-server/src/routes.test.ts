@@ -128,6 +128,7 @@ test("registered command routes preserve their HTTP methods and names", () => {
       "POST /sandbox/report",
       "POST /sandbox/resume",
       "POST /sandbox/resume-runtime-v1",
+      "POST /sandbox/save-work",
       "POST /sandbox/send",
       "POST /sandbox/status",
       "POST /sandbox/steer",

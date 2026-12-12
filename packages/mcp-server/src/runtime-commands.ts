@@ -144,8 +144,11 @@ export function createRuntimeCommands(
     const resourceDeadline = /^resources_(\d{1,16})_/.exec(request.requestId)?.[1];
     if (request.op === "resourceObservation" ? !resourceDeadline : request.requestId.startsWith("resources_"))
       throw new RuntimeCommandRefused();
+    const gitWork = request.op === "readGitWork";
+    if (gitWork && (!assertClaim || !/^outputs_\d{1,16}_git_[a-f0-9]{32}$/.test(request.requestId)))
+      throw new RuntimeCommandRefused();
     if (
-      request.op === "readOutputs"
+      request.op === "readOutputs" || gitWork
         ? !/^outputs_\d{1,16}_/.test(request.requestId)
         : request.requestId.startsWith("outputs_")
     )
@@ -171,7 +174,7 @@ export function createRuntimeCommands(
       // Application-secret taint forbids file egress: never admit or replay an output read (row
       // locked here). A stored reply may predate the taint, and a read has no effect to reconcile.
       if (
-        request.op === "readOutputs" &&
+        (request.op === "readOutputs" || gitWork) &&
         (await tx.query("select 1 from public.sandboxes where id=$1 and application_secret_tainted", [scope.sandboxId]))
           .rows.length
       )
@@ -220,9 +223,10 @@ export function createRuntimeCommands(
       // Every fence below refuses new work before any row is written: a definite refusal.
       if (isExtension) await assertClaim?.(tx);
       if (expectedEpoch !== undefined && scope.epoch !== expectedEpoch) throw new RuntimeCommandRefused();
+      const privateDeadline = gitWork ? runtimeReadDeadline(request.requestId) : resourceDeadline;
       if (
-        resourceDeadline &&
-        (Number(resourceDeadline) <= time.now() || (await runtimeReadQueueBusy(tx, scope.sandboxId, time.now(), 0)))
+        privateDeadline !== undefined &&
+        (Number(privateDeadline) <= time.now() || (await runtimeReadQueueBusy(tx, scope.sandboxId, time.now(), 0)))
       )
         throw new RuntimeCommandRefused();
       // Checkpoint intent fences every mutation entry point, including Docker.

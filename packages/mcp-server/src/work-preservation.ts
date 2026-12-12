@@ -368,6 +368,17 @@ export async function purgeWorkRecovery(sql: Sql, id: string) {
   await sql.query("delete from public.sandbox_work_recovery where sandbox_id=$1", [id]);
 }
 
+export async function replaceHostWorkRecovery(tx: Sql, id: string, encrypted: Uint8Array) {
+  await purgeWorkRecovery(tx, id);
+  const { rows } = await tx.query<{ id: string; created_at: Date | string }>(
+    "insert into public.sandbox_work_recovery(sandbox_id,archive_enc) values($1,$2) returning id,created_at",
+    [id, encrypted],
+  );
+  const row = rows[0];
+  if (!row) throw Error("work_recovery_unconfirmed");
+  return { recovery_id: row.id, saved_at: new Date(row.created_at).toISOString() };
+}
+
 export async function readWorkRecovery(
   sql: Sql,
   scope: [string[], string],

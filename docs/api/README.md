@@ -322,6 +322,27 @@ deletion request. A confirmed deletion returns
 `{"id":"<sandbox-id>","status":"deleted"}` and removes the sandbox's recovery
 archives.
 
+## Save Git changes before losing a Docker host
+
+Between turns the sandbox owner can call `POST /api/v1/sandbox/save-work`
+with `{"id":"<sandbox UUID>"}` and optional `org`. The server chooses repository
+directories from the sealed launch manifest. The call never starts or stops
+compute. It requires an enrolled, idle runtime that supports the read, a
+live installation, and a launch without application secret bindings or taint.
+Allow more than 20 seconds for the request. Do not retry automatically.
+
+- `saved` includes the source `generation`, `recovery_id`, `saved_at`, `bytes` and
+  `sha256` for the uncompressed tar. The write replaces the previous Docker
+  save atomically. Only confirmed work up to that save is covered.
+- `clean` includes `generation` and a nullable `previous_recovery_id`. The
+  previous copy remains available. A refusal leaves the last save in place.
+
+On an uncertain response, check the latest archive. The current owner or
+an organization admin can call `POST /api/v1/sandbox/recovery` with `id` and
+an optional `recovery_id`, even with the original host offline. Handle
+`archive` as private base64 or null. Download before confirmed deletion or
+host cleanup. See [limits and restoration](../work-preservation.md).
+
 ## Receive signed webhooks
 
 An organization admin registers a public HTTPS receiver with

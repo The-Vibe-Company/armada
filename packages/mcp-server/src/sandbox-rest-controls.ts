@@ -114,6 +114,12 @@ async function dispatchSandboxRestControl(
         if (!options.runtimeResume) throw new ToolApiError("unsupported", "Runtime resume is unavailable.");
         return options.runtimeResume(caller, args);
       }
+      case "saveSandboxWork": {
+        const args = contracts[name].input.body.safeParse(body);
+        if (!args.success) throw new ToolApiError("invalid", "A sandbox UUID and optional organization are required.");
+        if (!options.saveGitWork) throw new ToolApiError("dependency_unavailable", "Work preservation is unavailable.");
+        return options.saveGitWork(caller, args.data.id, signal);
+      }
       case "recoverSandbox": {
         const args = parse(contracts[name].input.body);
         if (!data.sandboxes.readWorkRecovery)

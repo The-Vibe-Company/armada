@@ -17,6 +17,23 @@ still available. Ordinary sandboxes have no idle-stop scheduler. Oversize, unava
 late capture is reported, never allowed to prevent a stop. Automatic restoration,
 rescue-ref pushing and external object storage are deliberately out of scope.
 
+## Saving work before a Docker host disappears
+
+After a turn finishes, the owner can request a private off-host copy with
+`POST /api/v1/sandbox/save-work` and the sandbox `id`.
+Allow more than 20 seconds for the request. Use a runtime supporting
+private Git reads and a Docker launch or snapshot with declared repositories.
+Busy, stale, application-secret-bound and tainted sandboxes are ineligible.
+The read does not stop or resume compute, push code or call a model.
+
+Only a `saved` receipt confirms a new archive. Keep the recovery ID, byte
+count and SHA-256 for the decoded tar. A successful write replaces the
+previous Docker copy. A `clean` response leaves it intact. If the response is
+lost, retrieve the latest copy before deciding whether to save again. The
+server can recover a confirmed save after the host disappears. Later edits
+and in-flight work may be lost. There is no automatic cross-host resume.
+Download before deletion or host cleanup. Treat the archive as sensitive.
+
 ## Retrieval and restore
 
 `armada info <sandbox-id>` and `armada ls` show a preservation receipt.
@@ -41,7 +58,9 @@ copy time. Application-secret taint prevents recovery.
 
 Decode the `archive` field to a tar file. Extract only into an empty private
 directory (treat paths and symlinks as untrusted). `manifest.json` maps `repo-N`
-directories to original repositories. Clone `commits.bundle` for each repository,
+directories to original repositories. For version 2, start with a fresh clone
+and follow the incremental bundle instructions below. Only version 1 archives
+are standalone. For version 1, clone `commits.bundle` for each repository,
 or initialize an empty repository when `head` is null. Apply nonempty
 `index.patch` with `git apply --index`, then `worktree.patch` with `git apply`;
 copy `untracked/` contents into the worktree. Bundles include local refs and HEAD.
@@ -53,7 +72,7 @@ bound. The whole preservation attempt has a 20-second wait budget. SQL failure
 may prevent recording a receipt, but never prevents stopping compute. In-flight
 storage operations can finish after the wait budget. Child sandbox stops use this work archive too.
 
-Before capture Armada interrupts active turns and waits for acknowledgement under
+Before a managed stop capture Armada interrupts active turns and waits for acknowledgement under
 its stop lease. Repository fingerprints before/after capture reject concurrent
 writes; conflicted indexes fail closed rather than promising an unreplayable patch.
 Detached/background writers outside the harness are not frozen. The collector

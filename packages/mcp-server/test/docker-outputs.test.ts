@@ -1,14 +1,25 @@
 import { expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { decryptSecret, type Sql } from "@armada/core/server";
+import { gzipSync } from "node:zlib";
+import { createMemoryAuthStore } from "@armada/auth";
+import { sandboxRestOperations } from "@armada/core/contract";
+import { createSqlVaultStore, decryptSecret, type Sql } from "@armada/core/server";
 import { readOutputDirectory, readOutputPart } from "../../agent-runtime/src/outputs.ts";
+import { dispatchControlCommand } from "../src/control.ts";
+import { createSqlData } from "../src/data.ts";
+import { createDockerHostStore } from "../src/docker-host-store.ts";
+import { dockerLaunchRequestHash } from "../src/docker-launch-identity.ts";
 import { captureDockerStopOutputs, createDockerOutputReader } from "../src/docker-outputs.ts";
+import { enqueueLaunch } from "../src/jobs/launch.ts";
+import { createJobsStore, recordDockerLaunchEvidence } from "../src/jobs/store.ts";
 import { observeRequest } from "../src/request-observability.ts";
 import { createRuntimeCommands } from "../src/runtime-commands.ts";
 import { createRuntimeEnrolments } from "../src/runtime-enrolment.ts";
 import { createRuntimeSelfFinish, selfFinishToken } from "../src/sandbox-finish.ts";
+import { createGitWorkSaver } from "../src/save-git-work.ts";
 import { outputJobFixture } from "./output-job.fixture.ts";
 import { rowOnlyDatabase } from "./row-only-database.ts";
 import { ENCRYPTION_KEY } from "./support.ts";
@@ -77,6 +88,7 @@ async function fixture() {
     const { command } = await runtime.next(session.runtimeToken, session.epoch);
     if (!command) return;
     ops.push(command.op);
+    if (command.op === "readGitWork") expect(command.directories).toEqual(["repo"]);
     let result = forced.result;
     if (!("result" in forced) && !forced.error) {
       if (command.op !== "readOutputs" || command.part === undefined) {
@@ -113,8 +125,301 @@ async function fixture() {
     return route(new Request(`https://armada.example/api/v1/sandboxes/${id}/outputs/${name}`));
   };
   const cleanup = () => rmSync(home, { recursive: true, force: true });
-  return { db, people, id, sql, session, outputs, ops, runtime, reader, service, download, cleanup, hold, forced };
+  return {
+    db,
+    people,
+    id,
+    sql,
+    session,
+    outputs,
+    ops,
+    runtime,
+    reader,
+    service,
+    download,
+    cleanup,
+    hold,
+    forced,
+    clock,
+    host,
+  };
 }
+
+async function gitFixture(source: "repos" | "snapshot" | "secrets" | "invalid" = "repos") {
+  const f = await fixture();
+  const { id, people, sql } = f;
+  const caller = {
+    userId: people.owner,
+    via: "service" as const,
+    orgs: [{ orgId: people.org, role: "member" as const }],
+  };
+  const repos = [{ url: "https://github.com/example/repo.git", branch: "main", dir: "repo" }];
+  const request = {
+    image: "image",
+    ...(source === "snapshot" ? {} : { repos }),
+    ...(source === "secrets" ? { secrets: [{ name: "binding" }] } : {}),
+  };
+  const job = await enqueueLaunch(
+    createJobsStore(sql, ENCRYPTION_KEY),
+    id,
+    1,
+    "git-" + id,
+    { request, ...(source === "snapshot" ? { snapshotConfig: { repos, init: [] } } : {}) },
+    {
+      orgId: people.org,
+      deadline: new Date(Date.now() + 60_000),
+      maxAttempts: 1,
+      request: {
+        ownerId: people.owner,
+        digest: source === "invalid" ? "0".repeat(64) : dockerLaunchRequestHash(request),
+      },
+    },
+  );
+  await recordDockerLaunchEvidence(sql, job.id, { docker_actor_epoch: "1" });
+  await recordDockerLaunchEvidence(sql, job.id, { docker_receipt: "01" });
+  const tar = new Bun.Archive({
+    "repo-0/index.patch": "",
+    "repo-0/worktree.patch": "",
+    "repo-0/untracked/name": "work",
+    "manifest.json": JSON.stringify({
+      version: 2,
+      repositories: [{ path: "/home/user/repo", directory: "repo-0", head: null, bundle: false }],
+    }),
+  });
+  const data = Buffer.from(await tar.bytes()).subarray(0, 4096);
+  const result = {
+    status: "preserved",
+    sha256: createHash("sha256").update(data).digest("hex"),
+    gzip: gzipSync(data).toString("base64"),
+    bytes: data.length,
+  };
+  f.forced.result = result;
+  const save = (after?: () => Promise<void>, inside?: (query: string) => void, now = f.clock.now) => {
+    const store: Sql = {
+      ...sql,
+      transaction: async (work) => {
+        let consumed = false;
+        const result = await sql.transaction!((tx) =>
+          work({
+            query: async <T>(text: string, params?: unknown[]) => {
+              const out = await tx.query<T>(text, params);
+              if (text.includes("update public.runtime_commands set result_enc=$3")) consumed = true;
+              inside?.(text);
+              return out;
+            },
+          }),
+        );
+        if (consumed) await after?.();
+        return result;
+      },
+    };
+    return createGitWorkSaver(store, ENCRYPTION_KEY, { now, wait: f.clock.wait })(caller, id);
+  };
+  const stored = async () =>
+    (
+      await sql.query<{ id: string; archive_enc: Uint8Array<ArrayBuffer> }>(
+        "select id,archive_enc from sandbox_work_recovery where sandbox_id=$1",
+        [id],
+      )
+    ).rows;
+  return { ...f, caller, save, stored, data, result };
+}
+
+test("a private save publishes one encrypted archive and keeps it through clean or invalid reads", async () => {
+  const f = await gitFixture("snapshot");
+  try {
+    const receipt = await f.save();
+    if (receipt.status !== "saved") throw Error("missing save");
+    expect(receipt).toMatchObject({ bytes: f.data.length, sha256: f.result.sha256 });
+    const rows = await f.stored();
+    expect(rows.map((r) => r.id)).toEqual([receipt.recovery_id]);
+    expect((await decryptSecret(rows[0]!.archive_enc, ENCRYPTION_KEY)) === "gzip:" + f.result.gzip).toBe(true);
+    expect(rows[0]!.archive_enc.length).toBeLessThan(f.data.length);
+    f.forced.result = { status: "clean" };
+    expect(await f.save()).toMatchObject({ status: "clean", previous_recovery_id: receipt.recovery_id });
+    for (const result of [
+      { status: "failed", reason: "size_limit" },
+      { ...f.result, sha256: "0".repeat(64) },
+    ]) {
+      f.forced.result = result;
+      await expect(f.save()).rejects.toMatchObject({ code: "conflict" });
+    }
+    expect((await f.stored()).map((r) => r.id)).toEqual([receipt.recovery_id]);
+    const replies = await f.sql.query<{ result_enc: Uint8Array<ArrayBuffer> }>(
+      "select result_enc from runtime_commands where sandbox_id=$1",
+      [f.id],
+    );
+    expect(replies.rows.length).toBe(4);
+    for (const row of replies.rows)
+      expect(JSON.parse(await decryptSecret(row.result_enc, ENCRYPTION_KEY)).status).toBe(410);
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("a late save cannot displace another committed save", async () => {
+  const f = await gitFixture();
+  try {
+    const winners: string[] = [];
+    await expect(
+      f.save(async () => {
+        const receipt = await f.save();
+        if (receipt.status === "saved") winners.push(receipt.recovery_id);
+      }),
+    ).rejects.toMatchObject({ code: "conflict" });
+    expect(winners).toHaveLength(1);
+    expect((await f.stored()).map((r) => r.id)).toEqual(winners);
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("a save expiring after SQL replacement rolls back the prior deletion", async () => {
+  const f = await gitFixture();
+  try {
+    const before = await f.save();
+    if (before.status !== "saved") throw Error("missing save");
+    let now = Date.now();
+    let inserted = false;
+    await expect(
+      f.save(
+        undefined,
+        (sql) => {
+          if (sql.includes("insert into public.sandbox_work_recovery")) {
+            inserted = true;
+            now += 20_000;
+          }
+        },
+        () => now,
+      ),
+    ).rejects.toMatchObject({ code: "unavailable" });
+    expect(inserted).toBe(true);
+    expect((await f.stored()).map((x) => x.id)).toEqual([before.recovery_id]);
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("the owner API validates a Docker save and serves the same archive with no host", async () => {
+  const f = await gitFixture();
+  const key = process.env.ARMADA_ENCRYPTION_KEY;
+  process.env.ARMADA_ENCRYPTION_KEY = ENCRYPTION_KEY;
+  try {
+    const options = {
+      authStore: createMemoryAuthStore(),
+      store: createSqlVaultStore(f.sql),
+      data: createSqlData(f.sql),
+      encryptionKey: ENCRYPTION_KEY,
+      supabase: { supabaseUrl: "https://unused.test", anonKey: "test" },
+      providers: {
+        resolve: async () => {
+          throw Error("unexpected provider access");
+        },
+      },
+      saveGitWork: createGitWorkSaver(f.sql, ENCRYPTION_KEY, f.clock),
+    };
+    const run = (body: object, userId = f.caller.userId) =>
+      dispatchControlCommand("sandbox/save-work", { ...f.caller, userId }, { id: f.id, ...body }, options);
+    await expect(run({ directories: ["extra"] })).rejects.toMatchObject({ code: "invalid" });
+    await expect(run({}, f.people.admin)).rejects.toMatchObject({ code: "not_found" });
+    await expect(run({ id: crypto.randomUUID() })).rejects.toMatchObject({ code: "not_found" });
+    expect(f.ops).toHaveLength(0);
+    const published = sandboxRestOperations.saveSandboxWork.output.parse(await run({}));
+    if (published.status !== "saved") throw Error("missing save");
+    await createDockerHostStore(f.sql, ENCRYPTION_KEY).revoke({ orgId: f.people.org, userId: f.people.admin }, f.host);
+    const recovery = await dispatchControlCommand(
+      "sandbox/recovery",
+      f.caller,
+      { id: f.id, recovery_id: published.recovery_id },
+      options,
+    );
+    const { archive } = sandboxRestOperations.recoverSandbox.output.parse(recovery);
+    expect(archive === f.data.toString("base64")).toBe(true);
+    expect(f.ops).toEqual(["readGitWork"]);
+  } finally {
+    if (key === undefined) delete process.env.ARMADA_ENCRYPTION_KEY;
+    else process.env.ARMADA_ENCRYPTION_KEY = key;
+    f.cleanup();
+  }
+});
+
+test("a private save stays out of an occupied command queue", async () => {
+  const f = await gitFixture();
+  try {
+    const requestId = crypto.randomUUID();
+    await f.runtime.enqueue(f.caller.userId, { version: 1, op: "health", sandboxId: f.id, requestId }, f.session.epoch);
+    await expect(f.save()).rejects.toMatchObject({ code: "conflict" });
+    expect(f.ops).toHaveLength(0);
+    const { rows } = await f.sql.query("select request_id from runtime_commands where sandbox_id=$1", [f.id]);
+    expect(rows).toEqual([{ request_id: requestId }]);
+  } finally {
+    f.cleanup();
+  }
+});
+
+test.each(["epoch", "actor", "generation", "revocation", "taint", "manifest", "checkpoint"] as const)(
+  "save publication rechecks %s after transport",
+  async (change) => {
+    const f = await gitFixture();
+    try {
+      const mutate = {
+        epoch: "update runtime_enrolments set epoch=epoch+1 where sandbox_id=$1",
+        actor: "update mcp_actor_epochs set epoch=epoch+1 where user_id=(select owner_id from sandboxes where id=$1)",
+        manifest: "update jobs set payload_enc=decode('02','hex') where sandbox_id=$1 and kind='launch'",
+        generation: "update sandboxes set lifecycle_generation=lifecycle_generation+1 where id=$1",
+        revocation: "update docker_hosts set revoked_at=now() where id=$1",
+        checkpoint:
+          "insert into runtime_checkpoints(sandbox_id,epoch,request_id) select sandbox_id,epoch,gen_random_uuid() from runtime_enrolments where sandbox_id=$1",
+        taint: "update sandboxes set application_secret_tainted=true where id=$1",
+      };
+      let changed = false;
+      await expect(
+        f.save(async () => {
+          await f.db.query(mutate[change], [change === "revocation" ? f.host : f.id]);
+          changed = true;
+        }),
+      ).rejects.toThrow();
+      expect(changed).toBe(true);
+      expect(await f.stored()).toHaveLength(0);
+    } finally {
+      f.cleanup();
+    }
+  },
+);
+
+test("a template binding blocks the save even when the launch request omits raw secrets", async () => {
+  const f = await gitFixture();
+  try {
+    await f.sql.query(
+      `with t as (insert into launch_templates(org_id,owner_id,scope,name)
+         values($1,$2,'personal','fixture') returning id),
+       r as (insert into launch_template_revisions(template_id,revision,definition,digest,created_by)
+         select id,1,'{}',repeat('0',64),$2 from t returning id,template_id)
+       insert into template_launch_requests(org_id,actor_id,client_key,digest,template_id,revision_id,manifest,sandbox_id)
+         select $1,$2,'fixture',repeat('0',64),template_id,id,'{"definition":{"secrets":[{"name":"binding"}]}}',$3 from r`,
+      [f.people.org, f.people.owner, f.id],
+    );
+    await expect(f.save()).rejects.toMatchObject({ code: "conflict" });
+    expect(f.ops).toEqual([]);
+    expect(await f.stored()).toHaveLength(0);
+  } finally {
+    f.cleanup();
+  }
+});
+
+test.each(["secrets", "invalid"] as const)(
+  "manifest refuses a save without contacting the runtime (%s)",
+  async (source) => {
+    const f = await gitFixture(source);
+    try {
+      await expect(f.save()).rejects.toMatchObject({ code: "conflict" });
+      expect(f.ops).toEqual([]);
+      expect(await f.stored()).toHaveLength(0);
+    } finally {
+      f.cleanup();
+    }
+  },
+);
 
 test("a Docker file produced while live is sampled through the runtime and stays downloadable after stop", async () => {
   const f = await fixture();

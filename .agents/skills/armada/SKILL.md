@@ -241,8 +241,16 @@ and confirmed recovery first. For direct API callers, use
 after an uncertain Docker deletion. The dashboard
 uses the REST operations for extension and stopped Docker sandbox deletion.
 
-For resource advice and preserved archives, use `armada api sandbox/advice '{"id":"SANDBOX"}'`
-and `armada api sandbox/recovery '{"id":"SANDBOX"}'`. If a route needs organization scope, include
+Between turns, an owner can save declared Docker Git work off host with
+`POST /api/v1/sandbox/save-work` and `id`. Allow over 20 seconds.
+Check for `saved` and keep
+the recovery ID and digest. A clean read keeps the previous copy. Confirm
+the latest save after an uncertain reply and download before deletion.
+Protect recovery data from logs and transcripts. Use a private destination
+for `armada api sandbox/recovery '{"id":"SANDBOX"}'`.
+
+For resource advice, use `armada api sandbox/advice '{"id":"SANDBOX"}'`.
+If a route needs organization scope, include
 `"org":"ORG_UUID"` in the JSON body. Explicit runtime checkpoint and resume use the
 owner REST routes `sandbox/checkpoint-runtime-v1` and `sandbox/resume-runtime-v1`.
 Send and runtime resume select the conversation from the sandbox ID. Launch another
