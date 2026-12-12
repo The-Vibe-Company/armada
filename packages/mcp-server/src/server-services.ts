@@ -78,6 +78,7 @@ import { createModalJobReader, createModalLogReader } from "./runtime-history.ts
 import { createRuntimeMcp } from "./runtime-mcp.ts";
 import { createRuntimeNativeAuth } from "./runtime-native-auth.ts";
 import { runtimeConfigurationWithVariables } from "./runtime-readable-variables.ts";
+import { createRuntimeResourceSampler } from "./runtime-resource-sampling.ts";
 import { createRuntimeResume } from "./runtime-resume.ts";
 import { createRuntimeServing } from "./runtime-serving.ts";
 import { createRuntimeSockets } from "./runtime-sockets.ts";
@@ -506,6 +507,7 @@ export async function createServerServices(env: Record<string, string | undefine
     runtimeSend,
     accountTurns,
     runtimeCheckpoint,
+    runtimeResourceSample: createRuntimeResourceSampler(sql, config.encryptionKey),
     runtimeStopCheckpoint,
     runtimeResume,
     ...(runtimeGitHub ? { runtimeGitHub } : {}),
