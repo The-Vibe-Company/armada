@@ -17,7 +17,7 @@ import {
 } from "./runtime-authority-extension.ts";
 import { type createRuntimeEnrolments, RuntimeEnrolmentDenied, type RuntimeOwnerScope } from "./runtime-enrolment.ts";
 import { runtimeHttpFailure } from "./runtime-http-failure.ts";
-import { expiredRuntimeRead, runtimeRead, runtimeReadQueueBusy } from "./runtime-reads.ts";
+import { expiredRuntimeRead, runtimeRead, runtimeReadDeadline, runtimeReadQueueBusy } from "./runtime-reads.ts";
 import { logWorkspaceCommand } from "./runtime-workspace-diagnostics.ts";
 import { recordDockerPromptAccepted, settleRuntimeTurn } from "./sandbox-lifecycle.ts";
 import { deferTransactionWake, runtimeWakes, waitForTimeout } from "./wake-bus.ts";
@@ -295,6 +295,7 @@ export function createRuntimeCommands(
       // yields to the successor's fresh health probe until re-admitted.
       for (const row of rows) {
         const encoded = JSON.parse(await decryptSecret(row.request_enc, key));
+        if (expired(row.request_id)) continue;
         if (encoded.op === "prompt" && row.request_id.startsWith("docker_prompt_")) {
           const receiptOnly = await tx.query(
             `select 1 from public.jobs j where j.sandbox_id=$1 and j.generation=$2 and j.kind='launch'
@@ -396,8 +397,13 @@ export function createRuntimeCommands(
       row && !row.has_result && row.command_epoch === expectedEpoch && row.current_epoch === expectedEpoch && row.live,
     );
   }
+  function expired(id: string) {
+    const deadline = runtimeReadDeadline(id);
+    return deadline !== undefined && deadline <= time.now();
+  }
   async function next(token: string, epoch: string) {
-    return withNext(token, epoch, async (value) => value);
+    const value = await withNext(token, epoch, async (value) => value);
+    return value.command && expired(value.command.requestId) ? { epoch: value.epoch, command: null } : value;
   }
   async function complete(token: string, epoch: string, value: unknown) {
     const started = time.now();
@@ -424,9 +430,9 @@ export function createRuntimeCommands(
     const { sandboxId, ...receipt } = await authority.withSession(token, epoch, async (tx, scope, generation) => {
       // Keep the ordered acknowledgement even if the caller's deadline or the taint fence
       // invalidated the read. No reader can use these bytes now.
-      const readDeadline = /^(?:outputs|resources)_(\d{1,16})_/.exec(String(value.requestId))?.[1];
+      const readDeadline = runtimeReadDeadline(String(value.requestId));
       const output = String(value.requestId).startsWith("outputs_");
-      if (output || readDeadline) {
+      if (output || readDeadline !== undefined) {
         const tainted =
           output &&
           (
@@ -434,7 +440,7 @@ export function createRuntimeCommands(
               scope.sandboxId,
             ])
           ).rows.length > 0;
-        if (tainted || (readDeadline !== undefined && Number(readDeadline) <= time.now())) {
+        if (tainted || (readDeadline !== undefined && readDeadline <= time.now())) {
           acceptedPromptId = null;
           sealed = await encryptSecret(
             JSON.stringify({
@@ -765,6 +771,10 @@ export function createRuntimeCommands(
           );
           const remaining = deadline - time.now();
           if (response.command) {
+            if (expired(response.command.requestId)) {
+              if (remaining <= 0) return Response.json({ epoch: response.epoch, command: null }, { headers });
+              continue;
+            }
             logWorkspaceCommand(
               { sandboxId: response.command.sandboxId, epoch: response.epoch },
               response.command.requestId,

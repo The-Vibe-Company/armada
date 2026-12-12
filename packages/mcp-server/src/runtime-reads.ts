@@ -8,6 +8,11 @@ export function expiredRuntimeRead(column: string, now: string) {
   return `(case when ${column} ~ '^(outputs|resources)_[0-9]{1,16}_' then split_part(${column},'_',2)::bigint<=${now}::bigint else false end)`;
 }
 
+export function runtimeReadDeadline(id: string) {
+  const value = /^(?:outputs|resources)_(\d{1,16})_/.exec(id)?.[1];
+  return value === undefined ? undefined : Number(value);
+}
+
 export async function runtimeReadQueueBusy(sql: Sql, id: string, now: number, allowance: 0 | 1) {
   const queue = (
     await sql.query<{ busy: boolean }>(

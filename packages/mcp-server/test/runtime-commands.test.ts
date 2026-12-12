@@ -2067,3 +2067,56 @@ test("resource sampling cannot queue behind live work or give mutations expiring
   await bridge.enqueue(owner, f.command("busy"));
   await expect(bridge.enqueue(owner, read)).rejects.toBeInstanceOf(RuntimeCommandRefused);
 });
+
+test.each(["resources", "outputs"])(
+  "%s cannot leave the server after expiring during selection or HTTP commit",
+  async (prefix) => {
+    const f = await fixture();
+    const { epoch, runtimeToken } = await f.enrol();
+    let time = 0;
+    let phase = "selection";
+    const request = {
+      version: 1 as const,
+      sandboxId: f.id,
+      requestId: `${prefix}_5000_delayed`,
+      ...(prefix === "resources" ? { op: "resourceObservation" as const } : { op: "readOutputs" as const }),
+    };
+    await f.bridge().enqueue(f.people.owner, request);
+    const authority = createRuntimeEnrolments(
+      {
+        query: f.sql.query,
+        transaction: (work) =>
+          f.sql.transaction!(async (tx) => {
+            let selected = false;
+            const result = await work({
+              async query<T>(text: string, values?: unknown[]) {
+                const value = await tx.query<T>(text, values);
+                if (text.includes("select request_id,request_enc")) {
+                  selected = true;
+                  if (phase === "selection") time = 5000;
+                }
+                return value;
+              },
+            });
+            if (phase === "commit" && selected) time = Math.max(time, 5000);
+            return result;
+          }),
+      },
+      ENCRYPTION_KEY,
+    );
+    const bridge = createRuntimeCommands(authority, ENCRYPTION_KEY, {
+      now: () => time,
+      async wait(ms) {
+        time += ms;
+      },
+    });
+    time = 4999;
+    expect(await bridge.withNext(runtimeToken, epoch, async ({ command }) => command)).toBeNull();
+    phase = "commit";
+    time = 4999;
+    expect((await bridge.next(runtimeToken, epoch)).command).toBeNull();
+    time = 4999;
+    const response = await f.request("poll", runtimeToken, epoch, { epoch }, bridge);
+    expect(await response.json()).toEqual({ epoch, command: null });
+  },
+);
