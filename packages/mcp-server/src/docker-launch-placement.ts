@@ -83,7 +83,7 @@ import { type RuntimeGitHub, RuntimeGitHubConnectionError, RuntimeGitHubDelivery
 import type { RuntimeMcp } from "./runtime-mcp.ts";
 import { projectDockerLaunchRepositories } from "./sandbox-docker-detail.ts";
 import { failDockerStartup, recordRuntimeStartupFailure } from "./sandbox-lifecycle.ts";
-import { broadcastTransactionWake, runtimeWakes, waitForTimeout } from "./wake-bus.ts";
+import { broadcastTransactionWake, remoteReplyKey, runtimeWakes, waitForTimeout } from "./wake-bus.ts";
 
 type Request = {
   repos?: GoldenRepo[];
@@ -1042,7 +1042,10 @@ export function createDockerLaunchPlacement(sql: Sql, key: string, options: Opti
           const command = dockerRepositoryCheckout(manifest.request.repos, "/home/user");
           const commands = createRuntimeCommands(createRuntimeEnrolments(sql, key), key);
           const id = `docker_checkout_${request.requestId}`;
-          const checkoutWatch = watch(`reply:${request.requestId}:${receipt.epoch}:${id}`);
+          const checkoutWatch = watch(
+            `reply:${request.requestId}:${receipt.epoch}:${id}`,
+            remoteReplyKey(request.requestId),
+          );
           await commands.enqueue(
             actor.userId,
             {
@@ -1134,7 +1137,10 @@ export function createDockerLaunchPlacement(sql: Sql, key: string, options: Opti
           const conversationId = prior
             ? (JSON.parse(await decryptSecret(prior.request_enc, key)).input.conversationId as string | undefined)
             : (manifest.conversationId ?? manifest.promptId);
-          const promptWatch = watch(`reply:${request.requestId}:${receipt.epoch}:docker_prompt_${manifest.promptId}`);
+          const promptWatch = watch(
+            `reply:${request.requestId}:${receipt.epoch}:docker_prompt_${manifest.promptId}`,
+            remoteReplyKey(request.requestId),
+          );
           for (;;) {
             await live();
             const result = await runtime.prompt(

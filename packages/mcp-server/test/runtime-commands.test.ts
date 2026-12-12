@@ -13,6 +13,7 @@ import { createRuntimeCommands, RuntimeCommandConflict, RuntimeCommandRefused } 
 import { createRuntimeEnrolments, RuntimeEnrolmentDenied } from "../src/runtime-enrolment.ts";
 import { unsettledRuntimeCommands } from "../src/runtime-idle-evidence.ts";
 import { createRuntimeProgress } from "../src/runtime-progress.ts";
+import { EVENT_NOTIFY_CHANNEL, runtimeWakes } from "../src/wake-bus.ts";
 import { rowOnlyDatabase } from "./row-only-database.ts";
 import { ENCRYPTION_KEY } from "./support.ts";
 
@@ -2120,3 +2121,100 @@ test.each(["resources", "outputs"])(
     expect(await response.json()).toEqual({ epoch, command: null });
   },
 );
+
+test("idle HTTP delivery revalidates the session periodically without locking on every timer", async () => {
+  const f = await fixture();
+  const active = await f.enrol();
+  let time = 0;
+  let checks = 0;
+  let heads = 0;
+  const old = runtimeWakes.isNotifyHealthy();
+  runtimeWakes.setNotifyHealthy(true);
+  try {
+    const bridge = createRuntimeCommands(
+      {
+        ...f.authority,
+        withSession(...args) {
+          checks++;
+          return f.authority.withSession(...args);
+        },
+        query(q, values) {
+          heads++;
+          return f.authority.query(q, values);
+        },
+      },
+      ENCRYPTION_KEY,
+      {
+        now: () => time,
+        async wait(ms) {
+          time += ms;
+        },
+      },
+    );
+    const response = await f.request("poll", active.runtimeToken, active.epoch, { epoch: active.epoch }, bridge);
+    expect(await response.json()).toEqual({ epoch: active.epoch, command: null });
+    expect(time).toBe(20000);
+    expect(checks).toBe(5);
+    expect(heads).toBe(8);
+  } finally {
+    runtimeWakes.setNotifyHealthy(old);
+  }
+});
+
+test("only committed mailbox writes notify replicas without exposing command data", async () => {
+  const f = await fixture();
+  const active = await f.enrol();
+  const received: string[] = [];
+  const off = await f.db.listen(EVENT_NOTIFY_CHANNEL, (payload) => {
+    received.push(payload);
+  });
+  try {
+    const bridge = f.bridge();
+    const command = f.command("private_request");
+    let checked = false;
+    await expect(
+      bridge.enqueue(f.people.owner, command, active.epoch, async () => {
+        if (checked) throw Error("rollback");
+        checked = true;
+      }),
+    ).rejects.toThrow("rollback");
+    expect(received).toEqual([]);
+    await bridge.enqueue(f.people.owner, command);
+    await bridge.enqueue(f.people.owner, command);
+    await bridge.complete(active.runtimeToken, active.epoch, {
+      epoch: active.epoch,
+      requestId: command.requestId,
+      status: 200,
+      body: {},
+    });
+    expect(received).toHaveLength(2);
+    expect(received[0]).toMatch(new RegExp(`^runtime-command:[0-9a-f-]{36}:${f.id}$`));
+    expect(received[1]).toBe(received[0]!.replace("runtime-command:", "runtime-reply:"));
+  } finally {
+    await off();
+  }
+});
+
+test("a missed wake checks durable work and revalidates the session before dispatch", async () => {
+  const f = await fixture();
+  const active = await f.enrol();
+  let time = 0;
+  const command = f.command("after-idle");
+  const commands = f.bridge({
+    now: () => time,
+    async wait(ms) {
+      time += ms;
+      if (time !== 1000) return;
+      await f.db.query("insert into runtime_commands(sandbox_id,request_id,epoch,request_enc) values($1,$2,$3,$4)", [
+        f.id,
+        command.requestId,
+        active.epoch,
+        await encryptSecret(JSON.stringify(command), ENCRYPTION_KEY),
+      ]);
+      await f.enrol();
+    },
+  });
+  const response = await f.request("poll", active.runtimeToken, active.epoch, { epoch: active.epoch }, commands);
+  expect(response.status).toBe(401);
+  expect(time).toBe(1000);
+});

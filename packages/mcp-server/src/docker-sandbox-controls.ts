@@ -49,7 +49,7 @@ import type { RuntimeTurnClaim } from "./runtime-resume.ts";
 import { publicSandboxStatusSql } from "./sandbox-readiness.ts";
 import { ResumeTurnDeferred } from "./tool-error.ts";
 import { withServerCost } from "./turn-pricing.ts";
-import { eventFeedWakeKey, runtimeWakes, waitForTimeout } from "./wake-bus.ts";
+import { eventFeedWakeKey, remoteReplyKey, runtimeWakes, waitForTimeout } from "./wake-bus.ts";
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 type Row = {
@@ -668,7 +668,7 @@ export function createDockerSandboxControls(
       await options.github?.prepareTurn(caller, row.id, assertClaim);
       if (row.docker_snapshot_id) await options.prepareSnapshotGitHub?.(caller, row.id, assertClaim);
     }
-    using wake = runtimeWakes.watch(`reply:${row.id}:docker_prompt_${requestId}`);
+    using wake = runtimeWakes.watch(`reply:${row.id}:docker_prompt_${requestId}`, remoteReplyKey(row.id));
     for (;;) {
       const result = await runtime
         .prompt(
