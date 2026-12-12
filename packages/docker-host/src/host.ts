@@ -263,12 +263,13 @@ function backgroundSample<T>(
   let expires = 0;
   return (state: State) => {
     if (!pending && now() >= next) {
+      const started = now();
       pending = true;
       void Promise.resolve()
         .then(() => sample(state))
         .then((result) => {
           value = result;
-          expires = now() + maxAge;
+          expires = started + maxAge;
         })
         .catch(failed)
         .finally(() => {

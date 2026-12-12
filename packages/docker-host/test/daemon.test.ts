@@ -3649,5 +3649,14 @@ test("Linux poll bursts share resource scans and expire stale capacity without b
   time = 60_000;
   await poll();
   expect(dockerResourcePolicy(reports.at(-1)!.resources).capacity).toBe(0);
-  stalled.resolve(dockerHostResources());
+  time = 61_000;
+  stalled.resolve({ cpus: 4, memoryBytes: 12 * GIB, availableCpus: 4, availableMemoryBytes: 12 * GIB });
+  await new Promise((resolve) => setImmediate(resolve));
+  await poll();
+  expect(dockerResourcePolicy(reports.at(-1)!.resources).capacity).toBe(0);
+  time += 1000;
+  await poll();
+  await new Promise((resolve) => setImmediate(resolve));
+  await poll();
+  expect(dockerResourcePolicy(reports.at(-1)!.resources).capacity).toBe(2);
 });
