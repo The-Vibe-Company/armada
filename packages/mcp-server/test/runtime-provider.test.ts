@@ -84,3 +84,19 @@ test("runtime sandbox adapter exposes bound reads/compute cleanup, never host ag
   expect(calls.at(-1)).toBe("readOutputs");
   await expect(runtime.readOutputs?.({ sandboxId: "other" })).rejects.toMatchObject({ code: "not_found" });
 });
+
+test("resource reads stay bound to the host port and physical sandbox", async () => {
+  const calls: string[] = [];
+  const host = {
+    id: "boat",
+    async observeResources(this: RuntimeHost, id: string) {
+      calls.push(this.id, id);
+      return null;
+    },
+  } as RuntimeHost;
+  const runtime = createRuntimeProvider(host, "physical", host);
+  await expect(runtime.observeResources!("other")).rejects.toMatchObject({ code: "not_found" });
+  expect(await runtime.observeResources!("physical")).toBeNull();
+  expect(calls).toEqual(["boat", "physical"]);
+  expect(createRuntimeProvider({ ...host, id: "modal" }, "physical", host).observeResources).toBeUndefined();
+});

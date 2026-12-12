@@ -5,6 +5,7 @@ import { openMigratedDatabase } from "../../../scripts/test-support/migrated-dat
 import { handleControlRequest } from "../src/control.ts";
 import { createSqlData } from "../src/data.ts";
 import { createJobsStore, withJobLease } from "../src/jobs/store.ts";
+import { createRuntimeProvider } from "../src/runtime-provider.ts";
 import { bindModalLaunchMachine } from "../src/sandbox-lifecycle.ts";
 import { bunLikeSql, call, ENCRYPTION_KEY, harness, launchSandboxId, PUBLIC_URL, seedDatabase } from "./support.ts";
 
@@ -122,7 +123,7 @@ test("The advice API collects bounded samples, pins project identity and abstain
     store: createSqlVaultStore(server.db),
     encryptionKey: ENCRYPTION_KEY,
     data: createSqlData(server.db),
-    providers: { resolve: async () => server.boat.provider },
+    providers: { resolve: async () => createRuntimeProvider(server.boat.provider, physical.id, server.boat.provider) },
     now: () => server.clock.now,
   };
   const http = async (bearer = token) => {
