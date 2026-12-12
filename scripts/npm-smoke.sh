@@ -70,7 +70,7 @@ const { smokeSdk } = await import(pathToFileURL(process.argv[2]).href);
 await smokeSdk(await import("@the-vibe-company/armada-sdk"));
 EOF
 echo "SDK install: node import passed."
-tsc="$root/node_modules/.bin/tsc"
+tsc="$root/node_modules/typescript/bin/tsc"
 test -x "$tsc" || { echo "::error::missing $tsc: run bun install --frozen-lockfile first"; exit 1; }
 cp "$root/packages/sdk/test/npm-smoke.types.ts" smoke.ts
 # No ambient types: the declarations must resolve on their own, with the standard DOM fetch types.

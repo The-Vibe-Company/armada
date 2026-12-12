@@ -153,3 +153,14 @@ The December 2026 refresh used ten successful merge groups from 48000921588
 through 48784478004. It filled missing file weights, refreshed weights where
 either observation was at least one second, and recorded SQL group medians
 separately. The slowest previously unmeasured file was jobs/store.test.ts.
+
+## Type checking
+
+`bun run typecheck` uses the pinned native TypeScript CLI for both projects.
+Each project owns its own incremental state under `node_modules/.cache`.
+A fresh runner checks both projects from scratch. No build state crosses jobs.
+The dashboard's Next.js cache stays separate.
+
+Keep the TypeScript 5 compiler API for the repository scanners, protocol
+snapshots and SDK declaration checks. Both packages provide a binary named
+`tsc`, so invoke each by package path, including the release smoke test.
