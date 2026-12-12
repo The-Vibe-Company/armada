@@ -116,9 +116,9 @@ async function dispatchSandboxRestControl(
       }
       case "recoverSandbox": {
         const args = parse(contracts[name].input.body);
-        const found = await data.sandboxes.get(args.id);
-        if (!found) throw new ToolApiError("not_found", "No such sandbox.");
-        return { archive: (await data.sandboxes.readWorkRecovery?.(found.id, args.recovery_id)) ?? null };
+        if (!data.sandboxes.readWorkRecovery)
+          throw new ToolApiError("dependency_unavailable", "Work recovery is unavailable.");
+        return { archive: await data.sandboxes.readWorkRecovery(args.id, args.recovery_id) };
       }
       case "sandboxAdvice": {
         const args = parse(contracts[name].input.body);

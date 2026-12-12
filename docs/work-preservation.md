@@ -26,6 +26,13 @@ Subsequent stops never overwrite older archives. These are sensitive responses:
 redirect to a private file, not a shared transcript. Ordinary archives are retained until
 the sandbox is deleted (`armada rm <id> --yes`, or API DELETE `/api/v1/sandboxes/:id`); ordinary stop does not delete them. Deletion requires the owner or a current org admin and a stopped/failed sandbox. Provider deletion errors or queued/pending deletion leave the row and archives intact. Retry deletion after the short activity lease (up to two minutes); do not resume a sandbox with deletion pending. Replays after completed deletion are safe.
 
+Retrieval checks current membership and ownership or admin rights directly against
+the sandbox. It needs no running machine, golden, or connection to a Docker host.
+An unreachable host alone leaves a saved archive accessible. A confirmed Docker
+deletion, including authenticated retention or disk-pressure cleanup, removes
+ordinary archives in the same transaction. Download before cleanup if you need
+to retain a copy longer.
+
 Verified Boat and Modal archives copied to private drain recovery survive normal
 deletion. The sandbox owner and current organization admins can retrieve one
 through the same recovery operation while the deleted sandbox record exists.

@@ -32,6 +32,7 @@ import { createSandboxDockerDetail } from "../src/sandbox-docker-detail.ts";
 import { createFinishedDockerCleanup, requestSandboxFinish, selfFinishToken } from "../src/sandbox-finish.ts";
 import { createSandboxOutputs } from "../src/sandbox-outputs.ts";
 import { runtimeWakes, SANDBOX_ADMISSION_WAKE } from "../src/wake-bus.ts";
+import { readWorkRecovery } from "../src/work-preservation.ts";
 import { queueMailboxStop, reportDockerExpiry, runDockerStop } from "./docker-stop.fixture.ts";
 import { useMigratedDatabase } from "./migrated-database.ts";
 import { publishedResponse } from "./published-response.ts";
@@ -3146,8 +3147,10 @@ test("uninstall drains a pre-cutover allocation through stop/delete ACKs before 
   const remove = await store.poll(a.hostToken, a.installationId);
   expect(remove?.operation).toBe("delete");
   if (!remove) throw new Error("Missing delete");
+  const retained = await seedRecovery(a.sandboxId);
   await store.complete(a.hostToken, a.installationId, { requestId: remove.requestId, outcome: "completed" });
   await store.complete(a.hostToken, a.installationId, { requestId: remove.requestId, outcome: "completed" });
+  expect(await retained()).toBe(false);
   expect(
     (
       await database().query(
@@ -3274,8 +3277,18 @@ test("a completed uninstall ends the drain, so its snapshots report the revoked 
   ).toBe(false);
 });
 
+async function seedRecovery(id: string) {
+  await database().query("insert into sandbox_work_recovery(sandbox_id,archive_enc) values($1,$2)", [
+    id,
+    await encryptSecret("sample", key),
+  ]);
+  return async () =>
+    (await database().query("select 1 from sandbox_work_recovery where sandbox_id=$1", [id])).rows.length > 0;
+}
+
 test("retention cleanup authenticates the bound host and permanently fences runtime idempotently", async () => {
   const a = await boundStartup("bootstrap");
+  const retained = await seedRecovery(a.sandboxId);
   await denied(store.cleaned(a.hostToken, randomUUID(), { requestId: a.startup.requestId }));
   await denied(store.cleaned(a.hostToken, a.installationId, { requestId: randomUUID() }));
   const before = await lifecycle(a.sandboxId);
@@ -3286,10 +3299,14 @@ test("retention cleanup authenticates the bound host and permanently fences runt
   });
   expect(await lifecycle(a.sandboxId)).toEqual(before);
   expect(await dockerJournal(a.sandboxId, cleanup.cleanupReason)).toEqual([]);
+  expect(await retained()).toBe(true);
   await store.cleaned(a.hostToken, a.installationId, cleanup);
+  expect(await retained()).toBe(false);
   const deleted = await lifecycle(a.sandboxId);
   expect(deleted?.status).toBe("deleted");
   expect(deleted?.status_reason).toBe("disk_pressure");
+  await seedRecovery(a.sandboxId);
+  expect(await readWorkRecovery(sql, [[a.owner.orgId], a.owner.userId], a.sandboxId)).toBeNull();
   await expect(a.authority.withSession(a.runtime.runtimeToken, a.runtime.epoch, async () => true)).rejects.toThrow(
     "runtime_enrolment_denied",
   );
