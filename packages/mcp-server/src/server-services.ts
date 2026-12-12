@@ -90,6 +90,7 @@ import { createSandboxBillingAccount } from "./sandbox-billing-account.ts";
 import { createSandboxDockerDetail } from "./sandbox-docker-detail.ts";
 import { createSandboxListTurns } from "./sandbox-list-turns.ts";
 import { createSandboxOutputs } from "./sandbox-outputs.ts";
+import { createGitWorkSaver } from "./save-git-work.ts";
 import sourceIdentity from "./source-identity.json";
 import { readStartupConfiguration } from "./startup-configuration.ts";
 
@@ -508,6 +509,7 @@ export async function createServerServices(env: Record<string, string | undefine
     accountTurns,
     runtimeCheckpoint,
     runtimeResourceSample: createRuntimeResourceSampler(sql, config.encryptionKey),
+    saveGitWork: createGitWorkSaver(sql, config.encryptionKey),
     runtimeStopCheckpoint,
     runtimeResume,
     ...(runtimeGitHub ? { runtimeGitHub } : {}),

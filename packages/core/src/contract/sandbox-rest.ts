@@ -95,6 +95,28 @@ export const sandboxRestOperations = {
     input: { body: z.object({ id, org }) },
     output: z.object({ advice: z.unknown() }),
   },
+  saveSandboxWork: {
+    name: "saveSandboxWork",
+    route: { method: "POST", path: "/api/v1/sandbox/save-work" },
+    readOnly: false,
+    destructive: false,
+    audience: "public",
+    errors: [...controlErrors, "conflict"],
+    description:
+      "Owner only. Save bounded Git changes from declared Docker checkouts. Replaces the last save only on success. Never starts or stops compute.",
+    input: { body: z.strictObject({ id: id.uuid(), org }) },
+    output: z.discriminatedUnion("status", [
+      z.strictObject({ status: z.literal("clean"), generation: z.string(), previous_recovery_id: z.uuid().nullable() }),
+      z.strictObject({
+        status: z.literal("saved"),
+        generation: z.string(),
+        recovery_id: z.uuid(),
+        saved_at: z.iso.datetime(),
+        bytes: z.int().positive(),
+        sha256: z.string().regex(/^[0-9a-f]{64}$/),
+      }),
+    ]),
+  },
   recoverSandbox: {
     name: "recoverSandbox",
     route: { method: "POST", path: "/api/v1/sandbox/recovery" },

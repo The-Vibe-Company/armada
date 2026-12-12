@@ -71,6 +71,7 @@ export interface ControlOptions {
   runtimeResume?: RuntimeResume;
   runtimeCheckpoint?: RuntimeCheckpoint;
   runtimeResourceSample?: ReturnType<typeof import("./runtime-resource-sampling.ts").createRuntimeResourceSampler>;
+  saveGitWork?: ReturnType<typeof import("./save-git-work.ts").createGitWorkSaver>;
   runtimeStopCheckpoint?: import("./tools.ts").ToolContext["runtimeStopCheckpoint"];
   runtimeSend?: RuntimeFollowup;
   accountTurns?: import("./account-turn-queue.ts").AccountTurnQueue;
