@@ -1,5 +1,7 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
-import { encryptSecret } from "@armada/core/server";
+import { createMemoryAuthStore } from "@armada/auth";
+import { createSqlVaultStore, encryptSecret } from "@armada/core/server";
+import { dispatchControlCommand } from "../src/control.ts";
 import { createSqlData } from "../src/data.ts";
 import { createJobsStore } from "../src/jobs/store.ts";
 import { createRuntimeProvider, type RuntimeWorkProvider } from "../src/runtime-provider.ts";
@@ -40,6 +42,75 @@ const fixture = closeableFixture(async () => {
 beforeAll(fixture.setup);
 afterAll(fixture.close);
 const sharedDatabase = fixture.get;
+
+test("recovery authorizes a Docker archive without a golden, live host or provider", async () => {
+  const { db, people } = sharedDatabase();
+  const sql = bunLikeSql(db);
+  const host = crypto.randomUUID(),
+    installation = crypto.randomUUID(),
+    id = crypto.randomUUID(),
+    generation = crypto.randomUUID(),
+    recoveryId = crypto.randomUUID();
+  await db.query(
+    `insert into docker_hosts(id,org_id,owner_id,registration_expires_at,installation_id,hash)
+       values($1,$2,$3,now()-interval '1 day',$4,$5)`,
+    [host, people.org, people.member, installation, "7".repeat(64)],
+  );
+  await db.query(
+    `insert into sandboxes(id,org_id,owner_id,provider,provider_sandbox_id,harness,status,
+       docker_host_id,docker_installation_id,docker_generation,docker_image,expires_at)
+       values($1,$2,$3,'docker',$4,'codex','failed',$5,$6,$7,$8,now()+interval '1 hour')`,
+    [
+      id,
+      people.org,
+      people.owner,
+      `armada-${installation}-${host}-${id}-${generation}`,
+      host,
+      installation,
+      generation,
+      `ubuntu@sha256:${"a".repeat(64)}`,
+    ],
+  );
+  const archive = Buffer.from("sample").toString("base64");
+  await db.query("insert into sandbox_work_recovery(id,sandbox_id,archive_enc) values($1,$2,$3)", [
+    recoveryId,
+    id,
+    await encryptSecret(archive, ENCRYPTION_KEY),
+  ]);
+  const options = {
+    authStore: createMemoryAuthStore(),
+    store: createSqlVaultStore(sql),
+    data: createSqlData(sql),
+    encryptionKey: ENCRYPTION_KEY,
+    supabase: { supabaseUrl: "https://unused.test", anonKey: "test" },
+    providers: {
+      resolve: async () => {
+        throw Error("unexpected provider access");
+      },
+    },
+  };
+  const recover = (userId: string, recovery_id?: string, orgId = people.org) =>
+    dispatchControlCommand(
+      "sandbox/recovery",
+      { userId, orgs: [{ orgId, role: "member" }], via: "service" },
+      { id, ...(recovery_id ? { recovery_id } : {}) },
+      options,
+    );
+  const oldKey = process.env.ARMADA_ENCRYPTION_KEY;
+  process.env.ARMADA_ENCRYPTION_KEY = ENCRYPTION_KEY;
+  try {
+    expect(await recover(people.owner)).toEqual({ archive });
+    expect(await recover(people.admin, recoveryId)).toEqual({ archive });
+    expect(await recover(people.owner, crypto.randomUUID())).toEqual({ archive: null });
+    await expect(recover(people.member)).rejects.toMatchObject({ code: "not_found" });
+    await expect(recover(people.owner, recoveryId, people.otherOrg)).rejects.toMatchObject({ code: "not_found" });
+    await db.query("update sandboxes set application_secret_tainted=true where id=$1", [id]);
+    expect(await recover(people.owner)).toEqual({ archive: null });
+  } finally {
+    if (oldKey === undefined) delete process.env.ARMADA_ENCRYPTION_KEY;
+    else process.env.ARMADA_ENCRYPTION_KEY = oldKey;
+  }
+});
 
 // Primary owner for encrypted persistence and recovery authorization. Collector behavior
 // (including actual Git reconstruction) belongs to core's work-preservation test.

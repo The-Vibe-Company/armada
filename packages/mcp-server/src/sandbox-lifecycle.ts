@@ -539,6 +539,7 @@ export async function transitionSandbox(tx: Sql, input: SandboxTransition) {
   if (!result) throw new Error("Sandbox transition did not return a result.");
   if (!result.applied) return { kind: "conflict" } satisfies SandboxTransitionResult;
   if (result.generation === null) throw new Error("Applied sandbox transition did not return a generation.");
+  if (input.toState === "deleted") await purgeWorkRecovery(tx, input.sandboxId);
   const wakeKey = eventFeedWakeKey(input.sandboxId);
   if (!deferTransactionWake(tx, wakeKey)) runtimeWakes.notify(wakeKey);
   return { kind: "applied", generation: Number(result.generation) } satisfies SandboxTransitionResult;
@@ -1256,7 +1257,6 @@ async function finishSandboxDeletion(tx: Sql, sandboxId: string, generation: str
     effects: [],
   });
   if (transition.kind === "conflict") throw new Error("Locked sandbox deletion could not transition.");
-  await purgeWorkRecovery(tx, sandboxId);
   await releaseAccountCapacity(tx, sandboxId);
 }
 
