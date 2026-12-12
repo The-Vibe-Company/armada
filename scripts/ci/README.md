@@ -63,9 +63,12 @@ green run ID and attempt and measure the added step from its timestamps.
 
 ## Worker isolation
 
-Each runner executes at most **two** Bun workers concurrently (no configurable
-fanout). Native, driver, global-mock and other suites keep one process per file
-with `--no-orphans`. Database-only core/MCP suites can share bounded workers of at most
+Each runner executes at most **two** Bun workers concurrently with `--no-orphans`.
+Native, driver, global-mock and process suites keep one process per file.
+Measured short tests (at most 0.5 seconds) without recognized shared state run
+in groups of up to 12 with `--isolate`, giving each file a fresh Bun global.
+The planner charges the full sum of their individual times until measured as a group.
+Database-only core/MCP suites can share bounded workers of at most
 12 files. This reuses the existing immutable migrated schema Blob, never a live
 connection between suites. The measured largest bounded SQL worker used 1.57 GB
 RSS locally; two fit the hosted runner's memory envelope without unbounded
@@ -78,8 +81,8 @@ unsupported sources fall back to their own worker. Do not add transitive native
 process or global mock behavior to database-only suites; keep those contracts in
 separate isolated files.
 
-A merged worker logs its actual total (`Completed SQL worker in ...: files`),
-not invented per-file durations. Single-file measurements retain the original
+A grouped worker logs its actual total (`Completed SQL worker in ...: files` or
+`Completed isolated worker in ...: files`). Single-file measurements retain the original
 `Completed <file> in <seconds>s` format. Recorded weights keep raw isolated-file observations and actual SQL-worker totals
 from completed CI separately. The planner schedules measured workers atomically,
 preserving their membership instead of redistributing fictional per-file costs.

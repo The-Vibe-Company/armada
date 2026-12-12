@@ -60,13 +60,14 @@ export function planShards(
       if (!Number.isFinite(value) || value <= 0) throw new Error(`Invalid test duration: ${path}`);
       return total + value;
     }, 0);
-    // Only unobserved cohorts need an estimate. Keep one cold startup per worker.
-    const value = observed ?? (batch.length === 1 ? cold : Math.max(0.1, cold - (batch.length - 1) * 1.5));
+    // Only a shared SQL worker avoids repeated schema startup.
+    const shared = batch.length > 1 && !isolateFiles(batch, sources);
+    const value = observed ?? (shared ? Math.max(0.1, cold - (batch.length - 1) * 1.5) : cold);
     if (!Number.isFinite(value) || value <= 0) throw new Error(`Invalid worker duration: ${workerKey(batch)}`);
     return value;
   };
   // Schedule workers atomically: regrouping cold files after placement skews loads.
-  const ordered = workerBatches(files, sources, observations);
+  const ordered = workerBatches(files, sources, observations, weights);
   while (ordered.length < SHARD_COUNT && ordered.some((batch) => batch.length > 1)) {
     const batch = ordered.find((batch) => batch.length > 1)!;
     ordered.push([batch.pop()!]);
@@ -100,28 +101,44 @@ export function planShards(
   return shards;
 }
 
+const processTests = new Set(readFileSync(join(root, "scripts/ci/process-tests.txt"), "utf8").trim().split(/\r?\n/));
+const dedicated =
+  /Bun\.(spawn|serve|env)|runtimeFixture|runtime\.fixture|\b(Journal|Runner)\b|captureGitHubAuditLogs|mock\.(module|restore)|\b(CodexDriver|ClaudeDriver|OpencodeDriver)\b|globalThis\.|process\.(env|on|once|chdir)|spyOn\(|child_process|test\.concurrent|setSystemTime|Date\.now\s*=/;
+
 /** Reviewed helpers own per-suite SQL/row cleanup, never global hooks or mocks. */
 function shareSqlWorker(file: string, source: string) {
   return (
     /^(packages\/(core|mcp-server)\/test\/)/.test(file) &&
     (/\b(migratedDatabase|openMigratedDatabase|rowOnlyDatabase|rowOnlyConnection)\s*\(/.test(source) ||
-      /import\s*\{[^}]*\b(database|harness)\b[^}]*\}\s*from "\.\/support\.ts"/.test(source)) &&
-    !/Bun\.(spawn|serve|env)|runtimeFixture|runtime\.fixture|\b(Journal|Runner)\b|captureGitHubAuditLogs|mock\.(module|restore)|\b(CodexDriver|ClaudeDriver|OpencodeDriver)\b|globalThis\.|process\.(env|on|once|chdir)|spyOn\(|child_process|test\.concurrent|setSystemTime|Date\.now\s*=/.test(
-      source,
-    )
+      /import\s*\{[^}]*\b(database|harness)\b[^}]*\}\s*from "\.\/support\.ts"/.test(source))
   );
 }
 
-/** Only database-only suites share a worker. Native/global-mock suites retain process isolation. */
+export function isolateFiles(batch: string[], sources: Record<string, string>) {
+  return batch.length > 1 && !shareSqlWorker(batch[0]!, sources[batch[0]!] ?? "");
+}
+
 export function workerBatches(
   files: readonly string[],
   sources: Record<string, string>,
   observations: WorkerObservation[] = [],
+  weights: Record<string, number> = {},
 ) {
   const sql: string[] = [];
+  const short: string[] = [];
   const isolated: string[][] = [];
   for (const file of files) {
-    if (shareSqlWorker(file, sources[file] ?? "")) sql.push(file);
+    const source = sources[file];
+    if (!source || processTests.has(file) || dedicated.test(source)) isolated.push([file]);
+    else if (shareSqlWorker(file, source)) sql.push(file);
+    else if (
+      (weights[file] ?? 1) <= 0.5 &&
+      !/^packages\/(agent-runtime|docker-host)\//.test(file) &&
+      !/pglite|migrated.database|row.only.database|migratedDatabase|rowOnly|support\.ts|fixture|beforeAll|afterAll|beforeEach|afterEach|Bun\.\$|\bmock\b/i.test(
+        source,
+      )
+    )
+      short.push(file);
     else isolated.push([file]);
   }
   const batches: string[][] = [];
@@ -136,6 +153,8 @@ export function workerBatches(
   const unmeasured = [...remaining].sort();
   // Bound memory/lifetime without rebuilding the pristine image for every SQL suite.
   for (let offset = 0; offset < unmeasured.length; offset += 12) batches.push(unmeasured.slice(offset, offset + 12));
+  short.sort();
+  for (let offset = 0; offset < short.length; offset += 12) batches.push(short.slice(offset, offset + 12));
   return [...batches, ...isolated];
 }
 
@@ -160,7 +179,10 @@ if (import.meta.main) {
       await Bun.write(templatePath, await migratedTemplate());
       const run = async (batch: string[]) => {
         const started = performance.now();
-        const child = Bun.spawn([process.execPath, "test", "--no-orphans", ...batch.map((path) => `./${path}`)], {
+        const isolate = isolateFiles(batch, sources);
+        const args = [process.execPath, "test", "--no-orphans"];
+        if (isolate) args.push("--isolate");
+        const child = Bun.spawn([...args, ...batch.map((path) => `./${path}`)], {
           cwd: root,
           env: { ...process.env, [MIGRATED_DATABASE_TEMPLATE_ENV]: templatePath },
           stdin: "inherit",
@@ -171,7 +193,7 @@ if (import.meta.main) {
         if (code !== 0) failed = true;
         const elapsed = ((performance.now() - started) / 1000).toFixed(3);
         if (batch.length === 1) console.log(`Completed ${batch[0]} in ${elapsed}s`);
-        else console.log(`Completed SQL worker in ${elapsed}s: ${batch.join(", ")}`);
+        else console.log(`Completed ${isolate ? "isolated" : "SQL"} worker in ${elapsed}s: ${batch.join(", ")}`);
       };
       let next = 0;
       // Two isolated processes fit the measured SQL-worker memory envelope; never

@@ -1,9 +1,11 @@
 import { expect, test } from "bun:test";
 import manifest from "../../package.json";
+import runtime from "../../packages/agent-runtime/package.json";
 import { OPENCODE_ARTIFACT } from "../../packages/agent-runtime/src/opencode-artifact.ts";
-import { planShards, SHARD_COUNT, validatePlan, workerBatches } from "./unit-shards.ts";
+import { isolateFiles, planShards, SHARD_COUNT, validatePlan, workerBatches } from "./unit-shards.ts";
 
 test("the filtered CI install pins both Linux OpenCode test binaries to the runtime artifact", () => {
+  expect(runtime.dependencies["opencode-ai"]).toBe(OPENCODE_ARTIFACT.version);
   expect(manifest.optionalDependencies?.["opencode-linux-x64"]).toBe(OPENCODE_ARTIFACT.version);
   expect(manifest.optionalDependencies?.["opencode-linux-arm64"]).toBe(OPENCODE_ARTIFACT.version);
 });
@@ -82,12 +84,35 @@ test("SQL worker merging keeps every file once and leaves native or global-mock 
   );
   const batches = workerBatches(files, sources);
   expect(batches.flat().sort()).toEqual([...files].sort());
+  expect(isolateFiles(batches[0]!, sources)).toBe(false);
   expect(batches.slice(0, 2).map((batch) => batch.length)).toEqual([12, 3]);
   expect(batches.slice(2).every((batch) => batch.length === 1)).toBe(true);
   const measured = [{ files: [sql[1]!, sql[3]!], seconds: 1 }];
   expect(workerBatches(files, sources, measured)[0]).toEqual(measured[0]!.files);
   const changed = { ...sources, [sql[1]!]: "Bun.spawn()" };
   expect(workerBatches(files, changed, measured).find((batch) => batch.includes(sql[1]!))).toEqual([sql[1]!]);
+});
+
+test("only measured short suites without native, global or database state share isolated workers", () => {
+  const short = Array.from({ length: 14 }, (_, i) => `unit-${i}.test.ts`).sort();
+  const separate = {
+    "unknown.test.ts": "test()",
+    "slow.test.ts": "test()",
+    "driver.test.ts": "CodexDriver",
+    "stub.test.ts": "mock.module",
+    "globals.test.ts": "process.env",
+    "sql.test.ts": "migratedDatabase()",
+    "packages/cli/test/npm.test.ts": "test()",
+    "packages/agent-runtime/test/enrolled-harness.test.ts": "test()",
+  };
+  const files = [...short, ...Object.keys(separate)];
+  const sources = { ...Object.fromEntries(short.map((file) => [file, "test()"])), ...separate };
+  const weights = Object.fromEntries(files.filter((file) => file !== "unknown.test.ts").map((file) => [file, 0.1]));
+  weights["slow.test.ts"] = 1;
+  const batches = workerBatches(files.reverse(), sources, [], weights);
+  expect(batches.filter((batch) => isolateFiles(batch, sources))).toEqual([short.slice(0, 12), short.slice(12)]);
+  expect(batches.filter((batch) => batch.length > 1)).toEqual([short.slice(0, 12), short.slice(12)]);
+  expect(batches.flat().sort()).toEqual(files.sort());
 });
 
 test("the slowest suite starts first and its sibling worker stays productive", () => {
