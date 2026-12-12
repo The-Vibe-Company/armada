@@ -213,7 +213,8 @@ try {
       packed.push([root,before]);
     }
     verify();
-    add('manifest.json',Buffer.from(JSON.stringify({version:2,repositories:manifest}))); append(Buffer.alloc(1024));
+    const unchanged=roots&&clean.length?clean.map(([root])=>root):undefined;
+    add('manifest.json',Buffer.from(JSON.stringify({version:2,repositories:manifest,unchanged}))); append(Buffer.alloc(1024));
     const archive=Buffer.concat(parts);
     ${publish}
   }
@@ -234,7 +235,7 @@ export function gitWorkCollector(directories: unknown) {
   return collector(
     directories.map((dir) => `${GOLDEN_ROOT}/${dir}`),
     `
-    const gzip=require('node:zlib').gzipSync(archive,{level:1});
+    const gzip=require('node:zlib').gzipSync(archive,{level:2});
     if(gzip.length>${PACKED_RECOVERY_LIMIT}) fail('size_limit');
     console.log(JSON.stringify({status:'preserved',bytes:archive.length,sha256:crypto.createHash('sha256').update(archive).digest('hex'),gzip:gzip.toString('base64')}));
   `,

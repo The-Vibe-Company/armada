@@ -4,6 +4,8 @@ import { constants } from "node:fs";
 import path from "node:path";
 import { runInNewContext } from "node:vm";
 import * as zlib from "node:zlib";
+import { pack } from "tar-stream";
+import { decodeGitWork, expandWorkRecovery } from "../src/git-work-archive.ts";
 import { gitWorkCollector, RECOVERY_COLLECTOR } from "../src/work-preservation-collector.ts";
 
 const commit = "a".repeat(40);
@@ -11,7 +13,8 @@ const commit = "a".repeat(40);
 function collect(
   change?: "short" | "growth" | "replacement" | "edit" | "between" | "alternate" | "nested-link" | "linked-index",
   git?: (args: string[]) => string | null,
-  scoped?: "direct" | "linked" | "metadata" | "outside",
+  scoped?: "direct" | "linked" | "metadata" | "outside" | "mixed",
+  binary?: Buffer,
 ) {
   const count = 64;
   let opens = 0;
@@ -27,7 +30,7 @@ function collect(
     dev: 1,
     ino: 2,
     mode: 0o100755,
-    size: 3,
+    size: binary?.length ?? 3,
     mtimeMs: 1,
     ctimeMs: 1,
     isSymbolicLink: () => false,
@@ -44,12 +47,13 @@ function collect(
         if (args.some((arg) => ["status", "diff", "bundle", "ls-files", "rev-list", "for-each-ref"].includes(arg)))
           reads.push(options.env);
         let out: string | null = "";
+        const cwd = args.includes("/home/user/clean") ? "/home/user/clean" : root;
         if (args.includes("--show-toplevel"))
-          out = [scoped === "outside" ? "/elsewhere" : root, root + "/.git", root + "/.git", "sha1", ""].join("\n");
+          out = [scoped === "outside" ? "/elsewhere" : cwd, cwd + "/.git", cwd + "/.git", "sha1", ""].join("\n");
         else if (git) out = git(args);
         else if (args.includes("--verify")) out = commit;
-        else if (args.includes("status")) out = "dirty";
-        else if (args.includes("--others")) out = names;
+        else if (args.includes("status") && cwd === root) out = "dirty";
+        else if (args.includes("--others")) out = binary ? "asset.bin\0" : names;
         return { status: out === null ? 1 : 0, stdout: Buffer.from(out ?? "") };
       },
       spawn: () => ({ unref() {} }),
@@ -94,6 +98,7 @@ function collect(
         mtimeMs: change === "edit" && bytes ? 2 : 1,
       }),
       readSync(_fd: number, buf: Buffer, offset: number) {
+        if (binary) return binary.copy(buf, offset, offset);
         if (!offset) bytes += buf.length;
         const end = change === "short" ? 2 : change === "growth" ? 4 : 3;
         if (offset >= end) return 0;
@@ -112,7 +117,8 @@ function collect(
       writeFileSync() {},
     },
   };
-  runInNewContext(scoped ? gitWorkCollector(["selected"]) : RECOVERY_COLLECTOR, {
+  const directories = scoped === "mixed" ? ["clean", "selected"] : ["selected"];
+  runInNewContext(scoped ? gitWorkCollector(directories) : RECOVERY_COLLECTOR, {
     require: (id: string) => deps[id],
     Buffer,
     process: { execPath: "unused", env: { GIT_DIR: "/other", GIT_CONFIG_COUNT: "9", UNRELATED: "unused" } },
@@ -195,14 +201,163 @@ test.each([undefined, "direct"] as const)(
   },
 );
 
-test("the private Git read captures a declared checkout without scanning the home", () => {
-  const { result } = collect(undefined, undefined, "direct");
+test("the private Git read captures a declared checkout without scanning the home", async () => {
+  const { result } = collect(
+    undefined,
+    (args) => {
+      if (args.includes("--verify")) return null;
+      if (args.includes("status")) return "dirty";
+      if (args.includes("--others")) return "a".repeat(120) + "\0";
+      return "";
+    },
+    "direct",
+  );
   expect(result).toMatchObject({ status: "preserved" });
   const response = result as { gzip: string; sha256: string; bytes: number };
   const archive = zlib.gunzipSync(Buffer.from(response.gzip, "base64"));
   expect(archive.length).toBe(response.bytes);
   expect(crypto.createHash("sha256").update(archive).digest("hex")).toBe(response.sha256);
   expect(archive.includes("/home/user/selected")).toBe(true);
+  const decoded = await decodeGitWork(result, ["selected"]);
+  expect(decoded).toEqual({
+    storage: "gzip:" + response.gzip,
+    bytes: response.bytes,
+    sha256: response.sha256,
+  });
+  expect(await expandWorkRecovery(decoded!.storage)).toBe(archive.toString("base64"));
+  expect(await decodeGitWork(result, ["other"])).toBeNull();
+  expect(await decodeGitWork(result, ["selected", "missing"])).toBeNull();
+});
+
+test("private transport preserves a 700 KiB binary and refuses oversized archives", async () => {
+  const noise = crypto
+    .createHash("shake256", { outputLength: 720 * 1024 })
+    .update("fixture")
+    .digest();
+  const { result } = collect(undefined, undefined, "direct", noise.subarray(0, 700 * 1024));
+  expect(result).toMatchObject({ status: "preserved" });
+  expect(await decodeGitWork(result, ["selected"])).not.toBeNull();
+  for (const data of [noise, Buffer.alloc(2 * 1024 * 1024)]) {
+    expect(collect(undefined, undefined, "direct", data).result).toMatchObject({
+      status: "failed",
+      reason: "size_limit",
+    });
+  }
+});
+
+test("a mixed capture accounts for every unchanged checkout without requiring empty patches", async () => {
+  const { result } = collect(undefined, undefined, "mixed");
+  expect(result).toMatchObject({ status: "preserved" });
+  expect(await decodeGitWork(result, ["clean", "selected"])).not.toBeNull();
+  expect(await decodeGitWork(result, ["selected"])).toBeNull();
+  expect(await decodeGitWork(result, ["selected", "other"])).toBeNull();
+});
+
+function envelope(data: Buffer) {
+  return {
+    status: "preserved",
+    bytes: data.length,
+    sha256: crypto.createHash("sha256").update(data).digest("hex"),
+    gzip: zlib.gzipSync(data).toString("base64"),
+  };
+}
+
+async function sample(
+  extra?: string | string[],
+  {
+    bundle = false,
+    content = "x",
+    patch = "",
+    unchanged,
+  }: { bundle?: boolean; content?: Buffer | string; patch?: string; unchanged?: string[] } = {},
+) {
+  const tar = pack();
+  for (const name of ["index.patch", "worktree.patch"]) {
+    tar.entry({ name: "repo-0/" + name }, name === "index.patch" ? patch : "");
+  }
+  if (extra) for (const name of [extra].flat()) tar.entry({ name }, content);
+  tar.entry(
+    { name: "manifest.json" },
+    JSON.stringify({
+      version: 2,
+      unchanged,
+      repositories: [{ path: "/home/user/selected", directory: "repo-0", head: null, bundle }],
+    }),
+  );
+  tar.finalize();
+  return Buffer.concat(await Array.fromAsync(tar));
+}
+
+test("a successful digest cannot publish a malformed or incomplete archive", async () => {
+  const valid = await sample("repo-0/untracked/work");
+  expect(await decodeGitWork(envelope(valid), ["selected"])).not.toBeNull();
+  for (const unchanged of [
+    ["/home/user/clean", "/home/user/clean"],
+    ["/home/user/selected", "/home/user/clean"],
+  ]) {
+    const data = await sample("repo-0/untracked/work", { unchanged });
+    expect(await decodeGitWork(envelope(data), ["selected", "clean"])).toBeNull();
+  }
+  for (const entry of [
+    "repo-0/index.patch",
+    "repo-0/untracked/../outside",
+    "repo-0/untracked/.git/config",
+    "repo-1/worktree.patch",
+    "repo-0/commits.bundle",
+    "other",
+  ]) {
+    expect(await decodeGitWork(envelope(await sample(entry)), ["selected"])).toBeNull();
+  }
+  for (const data of [
+    await sample(),
+    await sample(undefined, { bundle: true }),
+    await sample(["repo-0/untracked/dir", "repo-0/untracked/dir/child"]),
+    await sample(["repo-0/untracked/a", "repo-0/untracked/a"]),
+    valid.subarray(0, -512),
+    Buffer.concat([valid, valid]),
+    Buffer.alloc(4096, 1),
+  ]) {
+    expect(await decodeGitWork(envelope(data), ["selected"])).toBeNull();
+  }
+});
+
+test("a recomputed archive digest cannot hide a truncated Git payload", async () => {
+  const header = Buffer.from("# v2 git bundle\n" + commit + " HEAD\n\n");
+  const pack = Buffer.concat([Buffer.from("PACK"), Buffer.from([0, 0, 0, 2, 0, 0, 0, 1, 0x31]), zlib.deflateSync("x")]);
+  const checksum = crypto.createHash("sha1").update(pack).digest();
+  const decode = async (data: Buffer) =>
+    decodeGitWork(envelope(await sample("repo-0/commits.bundle", { bundle: true, content: data })), ["selected"]);
+  expect(await decode(Buffer.concat([header, pack, checksum]))).not.toBeNull();
+  expect(await decode(header)).toBeNull();
+  expect(await decode(Buffer.concat([header, pack, Buffer.alloc(checksum.length)]))).toBeNull();
+  expect(await decodeGitWork(envelope(await sample(undefined, { patch: "truncated" })), ["selected"])).toBeNull();
+});
+
+test("recovery leaves native archives intact and bounds the encrypted storage format after decryption", async () => {
+  const raw = await sample("repo-0/untracked/work");
+  const original = raw.toString("base64");
+  expect(await expandWorkRecovery(original)).toBe(original);
+  const { gzip } = envelope(raw);
+  expect(await expandWorkRecovery("gzip:" + gzip)).toBe(original);
+  for (const data of ["", "AAAA", gzip + " ", "a".repeat(1024 * 1024), envelope(Buffer.alloc(2 ** 21 + 512)).gzip]) {
+    await expect(expandWorkRecovery("gzip:" + data)).rejects.toThrow("invalid_work_archive");
+  }
+});
+
+test("the private read decoder bounds both encodings and checks integrity", async () => {
+  const encoded = envelope(await sample("repo-0/untracked/test"));
+  for (const change of [
+    { bytes: encoded.bytes - 1 },
+    { bytes: 2 ** 21 + 1 },
+    { paths: ["other"] },
+    { sha256: "0".repeat(64) },
+    { gzip: "AAAA" },
+    { gzip: encoded.gzip + " " },
+    { gzip: "a".repeat(1024 * 1024) },
+    { gzip: zlib.gzipSync(Buffer.alloc(2 ** 21 + 1)).toString("base64") },
+  ]) {
+    expect(await decodeGitWork({ ...encoded, ...change }, ["selected"])).toBeNull();
+  }
 });
 
 test.each(["linked", "metadata", "outside"] as const)("the private Git read rejects a redirected root (%s)", (kind) => {

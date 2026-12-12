@@ -136,6 +136,23 @@ including Git status and refs in repositories that appeared clean. A
 detected change invalidates the whole read. Independent background writers
 can still change files after the last observation.
 
+The server-side decoder bounds the base64 and gzip payloads, limits inflation
+to the declared size, and checks the exact length and SHA-256. It reads the tar
+in memory without writing or following any archive paths. A missing footer,
+unexpected entry, duplicate path, undeclared repository, or missing patch or
+bundle invalidates the response. For mixed reads the manifest also lists
+verified clean paths in `unchanged`. Each requested checkout must occur once
+across the changed and unchanged lists. Nonempty patches must start with a Git diff
+header. Bundle checks cover the advertised ref, pack header and pack checksum.
+These checks establish structural integrity. The original repository still
+supplies published commits. Treat restored code and link targets as untrusted.
+
+The private storage format reuses the validated gzip body. The `gzip:`
+encoding tag and base64 body go inside the encrypted record. A recovery read
+expands it within the same limits and returns the original base64 tar. Native
+stop and historical drain records already contain base64 tar. The receipt
+always describes the uncompressed tar.
+
 ### Real sandbox validation (#759)
 
 On the five-repository Boat snapshot fork, Python 3.12.3, OpenSSL 3.0.13 and
