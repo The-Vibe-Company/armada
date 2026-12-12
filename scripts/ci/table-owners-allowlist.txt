@@ -7,8 +7,6 @@ packages/core/src/vault-store.ts	github_connections	update
 packages/core/src/vault-store.ts	github_connections	update
 packages/core/src/vault-store.ts	github_connections	update
 packages/core/src/vault-store.ts	github_refresh_fences	insert
-packages/mcp-server/src/docker-outputs.ts	runtime_commands	delete
-packages/mcp-server/src/docker-outputs.ts	runtime_commands	update
 packages/mcp-server/src/runtime-commands.ts	account_turn_queue	update
 packages/mcp-server/src/runtime-events.ts	sandbox_turn_models	update
 packages/mcp-server/src/runtime-github.ts	github_runtime_issued	insert

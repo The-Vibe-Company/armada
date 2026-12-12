@@ -2001,3 +2001,69 @@ test("call fails fast with RuntimeEnrolmentDenied when org membership is revoked
     );
   }
 });
+
+test("resource reads expire without blocking later work and keep late ACKs until safe to prune", async () => {
+  const f = await fixture();
+  const { epoch, runtimeToken } = await f.enrol();
+  let time = 0;
+  const bridge = f.bridge({ now: () => time, async wait() {} });
+  const sample = (deadline: number) => ({
+    version: 1 as const,
+    op: "resourceObservation" as const,
+    sandboxId: f.id,
+    requestId: `resources_${deadline}_sample`,
+  });
+  const owner = f.people.owner;
+  const complete = (requestId: string) =>
+    bridge.complete(runtimeToken, epoch, {
+      epoch,
+      requestId,
+      status: 200,
+      body: { version: 1, requestId, result: { ignored: "unusable" } },
+    });
+  const first = sample(10);
+  await bridge.enqueue(owner, first);
+  expect((await bridge.next(runtimeToken, epoch)).command).toEqual(first);
+  expect((await f.sql.query(`select exists(${unsettledRuntimeCommands("$1", "1")}) as busy`, [f.id])).rows).toEqual([
+    { busy: false },
+  ]);
+  time = 10;
+  expect(await bridge.pendingHead(f.id, epoch)).toBeNull();
+  const missed = sample(20);
+  await bridge.enqueue(owner, missed);
+  await complete(first.requestId);
+  expect(await bridge.result(owner, f.id, first.requestId, epoch)).toMatchObject({
+    state: "finished",
+    reply: { status: 410, body: { error: "resource_timeout" } },
+  });
+  time = 20;
+  await bridge.enqueue(owner, f.command("later"));
+  expect((await bridge.next(runtimeToken, epoch)).command?.requestId).toBe("later");
+  await complete("later");
+  time = 15;
+  expect(await bridge.pendingHead(f.id, epoch)).toBeNull();
+  expect((await bridge.next(runtimeToken, epoch)).command).toBeNull();
+  time = 25;
+  await bridge.enqueue(owner, sample(35));
+  expect(await bridge.result(owner, f.id, first.requestId, epoch)).toEqual({ state: "missing" });
+  expect(await bridge.result(owner, f.id, missed.requestId, epoch)).toEqual({ state: "missing" });
+});
+
+test("resource sampling cannot queue behind live work or give mutations expiring identities", async () => {
+  const f = await fixture();
+  await f.enrol();
+  const bridge = f.bridge();
+  const owner = f.people.owner;
+  const read = {
+    version: 1 as const,
+    op: "resourceObservation" as const,
+    sandboxId: f.id,
+    requestId: "resources_5000_test",
+  };
+  await expect(bridge.enqueue(owner, f.command(read.requestId))).rejects.toBeInstanceOf(RuntimeCommandRefused);
+  await expect(bridge.enqueue(owner, { ...read, requestId: "no_deadline" })).rejects.toBeInstanceOf(
+    RuntimeCommandRefused,
+  );
+  await bridge.enqueue(owner, f.command("busy"));
+  await expect(bridge.enqueue(owner, read)).rejects.toBeInstanceOf(RuntimeCommandRefused);
+});

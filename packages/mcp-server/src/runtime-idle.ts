@@ -8,8 +8,8 @@ import { unresolvedModalLaunch } from "./modal-launch-handoff.ts";
 import { usesHostLaunch } from "./provider-runtime-admission.ts";
 import { dispatchableRuntimeCommand } from "./runtime-authority-extension.ts";
 import type { RuntimeCheckpoint } from "./runtime-checkpoint.ts";
-import { expiredOutputRead } from "./runtime-commands.ts";
 import { projectRuntimeIdle } from "./runtime-idle-evidence.ts";
+import { expiredRuntimeRead } from "./runtime-reads.ts";
 import { admitCheckpointedIdleStop, admitDirectIdleStop, settleRuntimeTurn } from "./sandbox-lifecycle.ts";
 
 const BATCH_LIMIT = 20;
@@ -64,7 +64,7 @@ export function createRuntimeIdle(
         `select s.provider,s.harness,s.task_prompt_id,s.idle_stop_seconds,${mergedWorkProof("s")} as merge_proof,p.request_id::text,p.merge_stop,
          exists(select 1 from public.runtime_commands cmd
            where cmd.sandbox_id=s.id and cmd.epoch=r.epoch and cmd.result_enc is null
-             and not ${expiredOutputRead("cmd.request_id", "$3")}
+             and not ${expiredRuntimeRead("cmd.request_id", "$3")}
              and ${dispatchableRuntimeCommand("cmd.sandbox_id", "cmd.epoch", "cmd.request_id")}) as busy,
          e.last_activity,
          (not e.unknown_turn

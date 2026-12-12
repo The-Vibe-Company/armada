@@ -17,6 +17,7 @@ import {
 } from "./runtime-authority-extension.ts";
 import { type createRuntimeEnrolments, RuntimeEnrolmentDenied, type RuntimeOwnerScope } from "./runtime-enrolment.ts";
 import { runtimeHttpFailure } from "./runtime-http-failure.ts";
+import { expiredRuntimeRead, runtimeRead, runtimeReadQueueBusy } from "./runtime-reads.ts";
 import { logWorkspaceCommand } from "./runtime-workspace-diagnostics.ts";
 import { recordDockerPromptAccepted, settleRuntimeTurn } from "./sandbox-lifecycle.ts";
 import { deferTransactionWake, runtimeWakes, waitForTimeout } from "./wake-bus.ts";
@@ -92,14 +93,6 @@ export function readDockerPromptReceipt(reply: RuntimeCommandReply, epoch: strin
     return { promptId, conversationId, status };
 }
 
-/** Read-only output samples (`outputs_<deadline ms>_<nonce>`) expire at the deadline in their id.
- * An expired read is never dispatched and never makes the runtime look busy: nobody awaits its
- * reply, so it must not hold the ordered queue ahead of later commands or idle checks. Its row
- * stays until the runtime can no longer acknowledge it (see `docker-outputs.ts`): a read is never
- * dispatched once a later command has an answer, whatever each process's clock says. */
-export function expiredOutputRead(column: string, now: string): string {
-  return `(case when ${column} ~ '^outputs_[0-9]{1,16}_' then split_part(${column},'_',2)::bigint<=${now}::bigint else false end)`;
-}
 function requestId(value: unknown): value is string {
   return typeof value === "string" && /^[a-zA-Z0-9_-]{1,128}$/.test(value);
 }
@@ -139,6 +132,15 @@ export function createRuntimeCommands(
       request.op === "extendCommandAuthority"
         ? extensionLeaseEpoch === undefined
         : request.requestId.startsWith(authorityExtensionPrefix)
+    )
+      throw new RuntimeCommandRefused();
+    const resourceDeadline = /^resources_(\d{1,16})_/.exec(request.requestId)?.[1];
+    if (request.op === "resourceObservation" ? !resourceDeadline : request.requestId.startsWith("resources_"))
+      throw new RuntimeCommandRefused();
+    if (
+      request.op === "readOutputs"
+        ? !/^outputs_\d{1,16}_/.test(request.requestId)
+        : request.requestId.startsWith("outputs_")
     )
       throw new RuntimeCommandRefused();
     if (resolveSkillpackKey && (request.op !== "installSkills" || request.input.key !== undefined))
@@ -205,6 +207,11 @@ export function createRuntimeCommands(
       // Every fence below refuses new work before any row is written: a definite refusal.
       if (isExtension) await assertClaim?.(tx);
       if (expectedEpoch !== undefined && scope.epoch !== expectedEpoch) throw new RuntimeCommandRefused();
+      if (
+        resourceDeadline &&
+        (Number(resourceDeadline) <= time.now() || (await runtimeReadQueueBusy(tx, scope.sandboxId, time.now(), 0)))
+      )
+        throw new RuntimeCommandRefused();
       // Checkpoint intent fences every mutation entry point, including Docker.
       if (
         ![
@@ -273,10 +280,10 @@ export function createRuntimeCommands(
       const rows = (
         await tx.query<{ request_id: string; request_enc: Uint8Array<ArrayBuffer> }>(
           `select request_id,request_enc from public.runtime_commands c where sandbox_id=$1 and epoch=$2 and result_enc is null
-           and not ${expiredOutputRead("request_id", "$3")}
+           and not ${expiredRuntimeRead("request_id", "$3")}
            and not (starts_with(request_id,'outputs_') and exists(select 1 from public.sandboxes s
              where s.id=c.sandbox_id and s.application_secret_tainted))
-           and not (starts_with(request_id,'outputs_') and exists(select 1 from public.runtime_commands later
+           and not (${runtimeRead("request_id")} and exists(select 1 from public.runtime_commands later
              where later.sandbox_id=c.sandbox_id and later.epoch=c.epoch and later.sequence>c.sequence
              and later.result_enc is not null))
            and ${dispatchableRuntimeCommand("c.sandbox_id", "c.epoch", "c.request_id")}
@@ -327,10 +334,10 @@ export function createRuntimeCommands(
       await authority.query<{ request_id: string }>(
         `select c.request_id from public.runtime_commands c
          where c.sandbox_id=$1 and c.epoch=$2 and c.result_enc is null
-           and not ${expiredOutputRead("c.request_id", "$3")}
+           and not ${expiredRuntimeRead("c.request_id", "$3")}
            and not (starts_with(c.request_id,'outputs_') and exists(select 1 from public.sandboxes s
              where s.id=c.sandbox_id and s.application_secret_tainted))
-           and not (starts_with(c.request_id,'outputs_') and exists(select 1 from public.runtime_commands later
+           and not (${runtimeRead("c.request_id")} and exists(select 1 from public.runtime_commands later
              where later.sandbox_id=c.sandbox_id and later.epoch=c.epoch and later.sequence>c.sequence
              and later.result_enc is not null))
            and ${dispatchableRuntimeCommand("c.sandbox_id", "c.epoch", "c.request_id")}
@@ -417,22 +424,27 @@ export function createRuntimeCommands(
     const { sandboxId, ...receipt } = await authority.withSession(token, epoch, async (tx, scope, generation) => {
       // Keep the ordered acknowledgement even if the caller's deadline or the taint fence
       // invalidated the read. No reader can use these bytes now.
-      const outputDeadline = /^outputs_(\d{1,16})_/.exec(String(value.requestId))?.[1];
-      if (String(value.requestId).startsWith("outputs_")) {
+      const readDeadline = /^(?:outputs|resources)_(\d{1,16})_/.exec(String(value.requestId))?.[1];
+      const output = String(value.requestId).startsWith("outputs_");
+      if (output || readDeadline) {
         const tainted =
+          output &&
           (
             await tx.query("select 1 from public.sandboxes where id=$1 and application_secret_tainted", [
               scope.sandboxId,
             ])
           ).rows.length > 0;
-        if (tainted || (outputDeadline !== undefined && Number(outputDeadline) <= time.now())) {
+        if (tainted || (readDeadline !== undefined && Number(readDeadline) <= time.now())) {
           acceptedPromptId = null;
           sealed = await encryptSecret(
             JSON.stringify({
               epoch: value.epoch,
               requestId: value.requestId,
               status: 410,
-              body: { requestId: value.requestId, error: tainted ? "application_secret_tainted" : "output_timeout" },
+              body: {
+                requestId: value.requestId,
+                error: tainted ? "application_secret_tainted" : output ? "output_timeout" : "resource_timeout",
+              },
             }),
             key,
           );

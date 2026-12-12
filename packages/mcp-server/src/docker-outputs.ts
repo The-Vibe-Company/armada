@@ -1,7 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { OUTPUT_MAX_READ_BYTES, type OutputChunkRequest } from "@armada/core";
 import {
-  encryptSecret,
   OutputCollectionError,
   type OutputFile,
   type Provider,
@@ -10,8 +9,9 @@ import {
   parseOutputFiles,
   type Sql,
 } from "@armada/core/server";
-import { createRuntimeCommands, expiredOutputRead } from "./runtime-commands.ts";
+import { createRuntimeCommands } from "./runtime-commands.ts";
 import { createRuntimeEnrolments } from "./runtime-enrolment.ts";
+import { consumeRuntimeRead, runtimeReadQueueBusy } from "./runtime-reads.ts";
 import { captureFinalOutputs, recordOutputFailure } from "./sandbox-outputs.ts";
 
 type Clock = Parameters<typeof createRuntimeCommands>[2];
@@ -52,34 +52,14 @@ export function createDockerOutputReader(sql: Sql, key: string, clock?: Clock) {
       // A cancelled read (deadline or worker shutdown) never cleans up or enqueues after this.
       request.signal?.throwIfAborted();
       // The deadline is part of the request id: once it passes, the read is never dispatched and
-      // never counts as pending (`expiredOutputRead`), even if this process never returns here.
+      // never counts as pending (`expiredRuntimeRead`), even if this process never returns here.
       const deadline = now() + READ_TIMEOUT_MS;
-      // Reads are fresh data, not history. A row is only removed once nobody can still use it: its
-      // epoch ended, or its reader gave up (deadline passed) and the runtime answered a later
-      // command (it acknowledges in order, and dispatch never sends a read after a later answer, so
-      // the read was either acknowledged or never delivered). Removing a row the runtime may still
-      // acknowledge would make that acknowledgement fail forever.
-      const queue = (
-        await sql.query<{ busy: boolean }>(
-          `with current as (select epoch from public.runtime_enrolments where sandbox_id=$1),
-          removed as (delete from public.runtime_commands c where c.sandbox_id=$1 and starts_with(c.request_id,'outputs_')
-            and (c.epoch is distinct from (select epoch from current)
-              or (${expiredOutputRead("c.request_id", "$2")}
-                and exists(select 1 from public.runtime_commands later where later.sandbox_id=c.sandbox_id
-                  and later.epoch=c.epoch and later.sequence>c.sequence and later.result_enc is not null)))),
-          pending as (select starts_with(c.request_id,'outputs_') as read from public.runtime_commands c
-            where c.sandbox_id=$1 and c.epoch=(select epoch from current) and c.result_enc is null
-            and not ${expiredOutputRead("c.request_id", "$2")})
-          select exists(select 1 from pending where not read) or (select count(*) from pending where read)>1 as busy`,
-          [id, String(now())],
-        )
-      ).rows[0];
       // The runtime answers its queue in order: never wait behind an unanswered command (a long
       // exec, a prompt a stop is about to cancel) or pile reads up. The previous snapshot stays.
       // One in-flight read is not busy: reads are fast and read-only, so a pre-stop capture queues
       // behind a periodic sample and takes its own fresh read before the stop is admitted (after
       // admission the runtime fence refuses the sample's reply, which would otherwise be lost).
-      if (queue?.busy) return null;
+      if (await runtimeReadQueueBusy(sql, id, now(), 1)) return null;
       const requestId = `outputs_${deadline}_${randomUUID().replaceAll("-", "")}`;
       // Parsed once: under a request the boundary's check parses this same reply.
       let files: T | null | undefined;
@@ -104,25 +84,7 @@ export function createDockerOutputReader(sql: Sql, key: string, clock?: Clock) {
           throw new OutputCollectionError("output_protocol_unsupported");
         if (reply.status !== 200 || reply.body.requestId !== requestId) return null;
         const decoded = files === undefined ? decode(reply.body.result) : files;
-        if (part && decoded) {
-          // The original reader has consumed the reply. Keep an ACK-compatible tombstone so a
-          // lost acknowledgement can be retried without retaining a second copy of the chunk.
-          const receipt = await encryptSecret(
-            JSON.stringify({
-              epoch: reply.epoch,
-              requestId,
-              status: 410,
-              body: { requestId, error: "output_consumed" },
-            }),
-            key,
-          );
-          await sql
-            .query(
-              "update public.runtime_commands set result_enc=$3 where sandbox_id=$1 and request_id=$2 and result_enc is not null",
-              [id, requestId, receipt],
-            )
-            .catch(() => {});
-        }
+        if (part && decoded) await consumeRuntimeRead(sql, key, id, reply, "output_consumed");
         return decoded;
       } catch (error) {
         if (error instanceof OutputCollectionError) throw error;
