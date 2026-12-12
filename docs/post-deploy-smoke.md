@@ -548,6 +548,15 @@ the run deadline.
 The parent drives the configured scoped MCP launch, message, read, and stop
 tools. The runner uses the owner API to verify receipts and clean up compute.
 
+When the enabled probe sees no launch, `scoped_launch_diagnostic` records
+`parentReply` for the accepted turn. A `no_access` reply can mean the tool was
+absent or a call was denied. A `missing_marker` reply means the scripted endpoint
+did not recognize the prompt. The other classifications are `completed`,
+`stopped`, `other`, `ambiguous` and `none` (no final reply).
+`keyedLaunchOutsideTurn` indicates that a top-level launch with this probe's
+exact key appeared outside the accepted turn, including missing turn attribution.
+Neither field prints the reply or key, proves a launch or authorizes cleanup.
+
 Named proofs: parent configuration, native turn, actual correlated child launch,
 message, nonpartial child assistant answer (not prompt/tool echo), stop and
 operation ordering. Launch is idle; message supplies a fresh answer challenge.
