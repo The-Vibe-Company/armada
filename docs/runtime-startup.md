@@ -126,7 +126,11 @@ credential/host/sandbox/epoch work; no network call belongs inside those fences.
 - `/api/runtime/channel`: WSS ready/ping/pong, 20-second heartbeat, eight-second
   connect/ready deadline and 30-second inactivity limit. Commands are at most
   1 MiB; client dispatch is serial, bounded to 16 queued commands. The server
-  sends at most one unacknowledged command per connection. Invalid/overfull
+  sends at most one unacknowledged command per connection. A command wake
+  triggers immediate delivery. To recover missed wakes within short read
+  deadlines, the shared heartbeat checks pending IDs every two seconds in
+  groups of up to 256 connections. It reauthorizes each delivery against the
+  durable mailbox, including the enrollment epoch and read expiry. Invalid/overfull
   frames or disconnect switch that process permanently to HTTPS, keeping its
   epoch and IDs. Revocation closes 4401/4403 and tears down native work;
   transient drain uses 1012, not a new enrolment.

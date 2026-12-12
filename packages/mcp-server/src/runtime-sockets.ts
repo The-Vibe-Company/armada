@@ -22,7 +22,8 @@ const clock: Clock = {
   },
 };
 type Socket = ServerWebSocket<RuntimeSocketData>;
-const IDLE_POLL_MS = 15_000;
+const IDLE_POLL_MS = 2000;
+const CHECK_BATCH = 256;
 
 interface Connection {
   ready: boolean;
@@ -32,7 +33,7 @@ interface Connection {
   messageBusy: boolean;
   waiting: string | undefined;
   lastSeen: number;
-  lastPoll: number;
+  revision: number;
   cancel(): void;
 }
 
@@ -45,17 +46,29 @@ export function createRuntimeSockets(
   const connections = new Map<Socket, Connection>();
   const pending = new Set<Promise<unknown>>();
   let stopping = false;
+  let checking = false;
+  let checkFailed = false;
+  let lastCheck = 0;
+  let cancelTimer: (() => void) | undefined;
   function track<T>(work: Promise<T>): Promise<T> {
     pending.add(work);
     void work.finally(() => pending.delete(work)).catch(() => {});
     return work;
   }
-  function end(socket: Socket, code: number) {
+  function remove(socket: Socket) {
     const state = connections.get(socket);
     if (!state || state.closed) return;
     state.closed = true;
     state.cancel();
     connections.delete(socket);
+    if (!connections.size) {
+      cancelTimer?.();
+      cancelTimer = undefined;
+    }
+  }
+  function end(socket: Socket, code: number) {
+    if (!connections.has(socket)) return;
+    remove(socket);
     try {
       socket.close(code);
     } catch {
@@ -94,39 +107,19 @@ export function createRuntimeSockets(
     }
     return true;
   }
-  async function pump(socket: Socket, woken = false) {
+  async function pump(socket: Socket) {
     const state = connections.get(socket);
     if (!state || state.closed || stopping) return;
     if (state.busy) {
-      state.woken ||= woken;
+      state.woken = true;
       return;
     }
     if (!checkDeadlines(socket, state)) return;
     state.busy = true;
     try {
-      let needsFullCheck = woken;
       do {
         state.woken = false;
-        state.lastPoll = time.now();
-        if (!needsFullCheck) {
-          const head = await commands.pendingHead(socket.data.sandboxId, socket.data.epoch);
-          if (head === null) {
-            state.waiting = undefined;
-            if (state.woken) {
-              needsFullCheck = true;
-              continue;
-            }
-            break;
-          }
-          if (head === state.waiting) {
-            if (state.woken) {
-              needsFullCheck = true;
-              continue;
-            }
-            break;
-          }
-        }
-        needsFullCheck = true;
+        state.revision++;
         await commands.withNext(socket.data.token, socket.data.epoch, async (value) => deliver(socket, state, value));
       } while (state.woken && !state.closed && !stopping);
     } catch (error) {
@@ -135,13 +128,43 @@ export function createRuntimeSockets(
       state.busy = false;
     }
   }
-  function tick(socket: Socket) {
-    const state = connections.get(socket);
-    if (!state || state.closed || stopping) return;
-    if (!checkDeadlines(socket, state)) return;
-    if (state.busy) return;
-    if (time.now() - state.lastPoll < IDLE_POLL_MS) return;
-    return track(pump(socket, false));
+  async function checkHeads(ready: { socket: Socket; state: Connection; revision: number }[]) {
+    checking = true;
+    const deliveries = [];
+    let failed = false;
+    try {
+      for (let i = 0; i < ready.length && !stopping; i += CHECK_BATCH) {
+        const batch = ready.slice(i, i + CHECK_BATCH);
+        const heads = await commands.pendingHeads(batch.map(({ socket }) => socket.data)).catch(() => null);
+        if (!heads) {
+          if (!failed && !checkFailed) console.error("armada: runtime socket mailbox check unavailable.");
+          failed = true;
+          continue;
+        }
+        for (const [index, { socket, state, revision }] of batch.entries()) {
+          if (state.closed || state.busy || state.revision !== revision || stopping) continue;
+          const head = heads[index];
+          if (head === null) state.waiting = undefined;
+          else if (head && head !== state.waiting) deliveries.push(track(pump(socket)));
+        }
+      }
+    } finally {
+      checkFailed = failed;
+      checking = false;
+    }
+    await Promise.all(deliveries);
+  }
+  function tick() {
+    if (stopping) return;
+    const now = time.now();
+    const due = !checking && now - lastCheck >= IDLE_POLL_MS;
+    const ready = [];
+    for (const [socket, state] of connections) {
+      if (checkDeadlines(socket, state) && due && !state.busy) ready.push({ socket, state, revision: state.revision });
+    }
+    if (!ready.length) return;
+    lastCheck = now;
+    return track(checkHeads(ready));
   }
   async function message(socket: Socket, raw: string | Buffer) {
     const state = connections.get(socket);
@@ -192,12 +215,12 @@ export function createRuntimeSockets(
             if (state.closed || stopping) return;
             state.ready = true;
             state.lastSeen = time.now();
-            state.lastPoll = state.lastSeen;
+            state.revision++;
             deliver(socket, state, next);
           });
           while (state.woken && !state.closed && !stopping) {
             state.woken = false;
-            state.lastPoll = time.now();
+            state.revision++;
             await commands.withNext(socket.data.token, socket.data.epoch, async (next) => deliver(socket, state, next));
           }
         } finally {
@@ -243,28 +266,20 @@ export function createRuntimeSockets(
         messageBusy: false,
         waiting: undefined,
         lastSeen: openedAt,
-        lastPoll: openedAt,
+        revision: 0,
         cancel: () => {},
       };
       connections.set(socket, state);
-      const cancelTimer = time.every(1000, () => tick(socket));
-      const unsubscribe = runtimeWakes.subscribe(`socket:${socket.data.sandboxId}`, () => {
-        track(pump(socket, true));
+      if (!cancelTimer) {
+        lastCheck = openedAt;
+        cancelTimer = time.every(1000, tick);
+      }
+      state.cancel = runtimeWakes.subscribe(`socket:${socket.data.sandboxId}`, () => {
+        track(pump(socket));
       });
-      state.cancel = () => {
-        cancelTimer();
-        unsubscribe();
-      };
     },
     message: (socket, value) => track(message(socket, value)),
-    close(socket) {
-      const state = connections.get(socket);
-      if (state) {
-        state.closed = true;
-        state.cancel();
-        connections.delete(socket);
-      }
-    },
+    close: remove,
   };
   async function upgrade(
     request: Request,

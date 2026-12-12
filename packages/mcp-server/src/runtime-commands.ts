@@ -345,11 +345,10 @@ export function createRuntimeCommands(
       return use({ epoch: scope.epoch, command: null });
     });
   }
-  async function pendingHead(sandboxId: string, epoch: string) {
-    const row = (
-      await authority.query<{ request_id: string }>(
-        `select c.request_id from public.runtime_commands c
-         where c.sandbox_id=$1 and c.epoch=$2 and c.result_enc is null
+  async function pendingHeads(scopes: { sandboxId: string; epoch: string }[]) {
+    const { rows } = await authority.query<{ request_id: string | null }>(
+      `select (select c.request_id from public.runtime_commands c
+         where c.sandbox_id=scope.id and c.epoch=scope.epoch and c.result_enc is null
            and not ${expiredRuntimeRead("c.request_id", "$3")}
            and not (starts_with(c.request_id,'outputs_') and exists(select 1 from public.sandboxes s
              where s.id=c.sandbox_id and s.application_secret_tainted))
@@ -357,11 +356,15 @@ export function createRuntimeCommands(
              where later.sandbox_id=c.sandbox_id and later.epoch=c.epoch and later.sequence>c.sequence
              and later.result_enc is not null))
            and ${dispatchableRuntimeCommand("c.sandbox_id", "c.epoch", "c.request_id")}
-         order by c.sequence limit 1`,
-        [sandboxId, epoch, String(time.now())],
-      )
-    ).rows[0];
-    return row?.request_id ?? null;
+         order by c.sequence limit 1) as request_id
+       from unnest($1::uuid[],$2::bigint[]) with ordinality as scope(id,epoch,position)
+       order by scope.position`,
+      [scopes.map(({ sandboxId }) => sandboxId), scopes.map(({ epoch }) => epoch), String(time.now())],
+    );
+    return rows.map(({ request_id }) => request_id);
+  }
+  async function pendingHead(sandboxId: string, epoch: string) {
+    return (await pendingHeads([{ sandboxId, epoch }]))[0] ?? null;
   }
   async function isResultPending(ownerId: string, sandboxId: string, id: string, expectedEpoch: string) {
     const row = (
@@ -830,7 +833,19 @@ export function createRuntimeCommands(
       return runtimeHttpFailure(status, status === 409 ? "runtime_command_conflict" : undefined);
     }
   };
-  return { enqueue, pendingHead, next, withNext, complete, result, call, callPrepared, callAuthorityExtension, route };
+  return {
+    enqueue,
+    pendingHead,
+    pendingHeads,
+    next,
+    withNext,
+    complete,
+    result,
+    call,
+    callPrepared,
+    callAuthorityExtension,
+    route,
+  };
 }
 
 export async function pruneRuntimeCommandsBatch(sql: Sql, sandboxIds: readonly string[], limit = 5000) {

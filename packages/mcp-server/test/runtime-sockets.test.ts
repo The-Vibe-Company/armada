@@ -11,7 +11,7 @@ import { ENCRYPTION_KEY } from "./support.ts";
 
 const sharedDatabase = rowOnlyDatabase();
 
-async function fixture(wait?: (ms: number) => Promise<void>) {
+async function fixture(wait?: (ms: number) => Promise<void>, afterHeads?: () => Promise<void>) {
   const { db, people } = await sharedDatabase();
   const id = crypto.randomUUID();
   await db.query(
@@ -20,16 +20,18 @@ async function fixture(wait?: (ms: number) => Promise<void>) {
     [id, people.owner],
   );
   const sql = sqlOver({
-    unsafe: async (q, v) => (await db.query(q, v)).rows,
+    unsafe: async (q, v) => {
+      const result = await db.query(q, v);
+      if (q.includes("from public.runtime_commands c")) await afterHeads?.();
+      return result.rows;
+    },
     begin: (work) => db.transaction((tx) => work({ unsafe: async (q, v) => (await tx.query(q, v)).rows })),
   });
   let now = 0;
   const authority = createRuntimeEnrolments(sql, ENCRYPTION_KEY),
     commands = createRuntimeCommands(authority, ENCRYPTION_KEY, wait && { now: () => now, wait });
-  const enrol = async () =>
-    authority.enrol(
-      (await authority.issue({ sandboxId: id, ownerId: people.owner, configuration: {} })).enrolmentToken,
-    );
+  const enrol = async (sandboxId: string = id) =>
+    authority.enrol((await authority.issue({ sandboxId, ownerId: people.owner, configuration: {} })).enrolmentToken);
   const timers = new Set<() => void>();
   const sockets = createRuntimeSockets(authority, commands, {
     now: () => now,
@@ -283,6 +285,47 @@ test("socket and reply polls deliver writes from another process without wakes",
   }
 });
 
+test("a missed wake delivers a five-second guest read in one shared check across idle sockets", async () => {
+  const f = await fixture(async () => {});
+  try {
+    const peers = await f.db.query<{ id: string }>(
+      `insert into sandboxes(id,golden_id,org_id,owner_id,boat_id,harness,status)
+       select gen_random_uuid(),golden_id,org_id,owner_id,'peer-'||i,harness,'ready'
+       from sandboxes cross join generate_series(1,7) i where id=$1 returning id`,
+      [f.id],
+    );
+    const active = await f.enrol();
+    const sockets = [];
+    for (const session of [active, ...(await Promise.all(peers.rows.map(({ id }) => f.enrol(id))))]) {
+      const socket = await f.connect(session);
+      await socket.message({ type: "ready", epoch: session.epoch });
+      sockets.push(socket);
+    }
+    let queries = 0;
+    const query = f.authority.query;
+    f.authority.query = ((...args: Parameters<typeof query>) => {
+      queries++;
+      return query(...args);
+    }) as typeof query;
+    const read = { version: 1, sandboxId: f.id, requestId: "resources_5000_missed", op: "resourceObservation" };
+    await f.db.query("insert into runtime_commands(sandbox_id,request_id,epoch,request_enc) values($1,$2,$3,$4)", [
+      f.id,
+      read.requestId,
+      active.epoch,
+      await encryptSecret(JSON.stringify(read), ENCRYPTION_KEY),
+    ]);
+    await f.tick();
+    await f.tick();
+    expect(sockets.flatMap((socket) => socket.sent)).toMatchObject([{ type: "command", request: read }]);
+    expect(queries).toBe(1);
+    expect(f.timers.size).toBe(1);
+    for (const { fake } of sockets) f.sockets.websocket.close?.(fake, 1000, "");
+    expect(f.timers.size).toBe(0);
+  } finally {
+    await f.sockets.stop();
+  }
+});
+
 test("idle and waiting sockets skip FOR UPDATE polling and avoid duplicate withSession on ready and ping", async () => {
   const f = await fixture();
   let sessions = 0;
@@ -305,7 +348,7 @@ test("idle and waiting sockets skip FOR UPDATE polling and avoid duplicate withS
     queries = 0;
     await socket.message({ type: "ready", epoch: active.epoch });
     expect(sessions).toBe(1);
-    for (let i = 0; i < 14; i++) await f.tick(1000);
+    await f.tick(1000);
     expect([sessions, queries]).toEqual([1, 0]);
     await f.tick(1000);
     expect([sessions, queries]).toEqual([1, 1]);
@@ -313,13 +356,13 @@ test("idle and waiting sockets skip FOR UPDATE polling and avoid duplicate withS
     expect(sessions).toBe(2);
     await f.commands.enqueue(f.people.owner, { version: 1, sandboxId: f.id, requestId: "busy", op: "health" });
     expect(await sent.promise).toBe("busy");
+    await socket.message({ type: "ping", epoch: active.epoch });
     sessions = 0;
     queries = 0;
-    for (let i = 0; i < 14; i++) await f.tick(1000);
+    await f.tick(1000);
     expect([sessions, queries]).toEqual([0, 0]);
     await f.tick(1000);
     expect([sessions, queries]).toEqual([0, 1]);
-    await socket.message({ type: "ping", epoch: active.epoch });
     const nextRequest = { version: 1, sandboxId: f.id, requestId: "busy-next", op: "health" } as const;
     await f.db.query("update runtime_commands set result_enc=$1 where sandbox_id=$2 and request_id=$3", [
       await encryptSecret(
@@ -340,6 +383,113 @@ test("idle and waiting sockets skip FOR UPDATE polling and avoid duplicate withS
     await f.tick(15_000);
     expect(socket.code()).toBe(1001);
   } finally {
+    await f.sockets.stop();
+  }
+});
+
+test("a stalled batch cannot block or erase a newer wake and cannot overlap a second scan", async () => {
+  const entered = Promise.withResolvers<void>();
+  const batch = Promise.withResolvers<void>();
+  let queries = 0;
+  const f = await fixture(undefined, async () => {
+    queries++;
+    entered.resolve();
+    await batch.promise;
+  });
+  try {
+    const active = await f.enrol();
+    const delivered = Promise.withResolvers<string>();
+    const socket = await f.connect(active, delivered.resolve);
+    await socket.message({ type: "ready", epoch: active.epoch });
+    const scan = f.tick(2000);
+    await entered.promise;
+    await f.tick(2000);
+    expect(queries).toBe(1);
+    await f.commands.enqueue(f.people.owner, { version: 1, sandboxId: f.id, requestId: "woken", op: "health" });
+    expect(await delivered.promise).toBe("woken");
+    await socket.message({ type: "ping", epoch: active.epoch });
+    batch.resolve();
+    await scan;
+    await f.tick(2000);
+    expect(socket.sent.map(({ type }) => type)).toEqual(["command", "pong"]);
+  } finally {
+    batch.resolve();
+    await f.sockets.stop();
+  }
+});
+
+test("a failed check leaves sockets open and a stale hint cannot deliver an expired read", async () => {
+  const pending = Promise.withResolvers<void>();
+  const entered = Promise.withResolvers<void>();
+  let checks = 0;
+  const f = await fixture(
+    async () => {},
+    async () => {
+      if (++checks === 1) throw Error("offline");
+      entered.resolve();
+      await pending.promise;
+    },
+  );
+  try {
+    const active = await f.enrol();
+    const socket = await f.connect(active);
+    await socket.message({ type: "ready", epoch: active.epoch });
+    const request = { version: 1, sandboxId: f.id, requestId: "resources_5000_late", op: "resourceObservation" };
+    await f.db.query("insert into runtime_commands(sandbox_id,request_id,epoch,request_enc) values($1,$2,$3,$4)", [
+      f.id,
+      request.requestId,
+      active.epoch,
+      await encryptSecret(JSON.stringify(request), ENCRYPTION_KEY),
+    ]);
+    await f.tick(2000);
+    expect(socket.code()).toBeUndefined();
+    const scan = f.tick(2000);
+    await entered.promise;
+    await f.tick(2000);
+    pending.resolve();
+    await scan;
+    expect(socket.sent).toHaveLength(0);
+    expect(socket.code()).toBeUndefined();
+  } finally {
+    pending.resolve();
+    await f.sockets.stop();
+  }
+});
+
+test("shutdown drains the active check and discards hints for removed sockets", async () => {
+  const pending = Promise.withResolvers<void>();
+  const entered = Promise.withResolvers<void>();
+  const f = await fixture(undefined, async () => {
+    entered.resolve();
+    await pending.promise;
+  });
+  try {
+    const active = await f.enrol();
+    const socket = await f.connect(active);
+    await socket.message({ type: "ready", epoch: active.epoch });
+    const work = { version: 1, sandboxId: f.id, requestId: "work", op: "health" };
+    await f.db.query("insert into runtime_commands(sandbox_id,request_id,epoch,request_enc) values($1,$2,$3,$4)", [
+      f.id,
+      work.requestId,
+      active.epoch,
+      await encryptSecret(JSON.stringify(work), ENCRYPTION_KEY),
+    ]);
+    let deliveries = 0;
+    const next = f.commands.withNext;
+    f.commands.withNext = ((...args: Parameters<typeof next>) => {
+      deliveries++;
+      return next(...args);
+    }) as typeof next;
+    const scan = f.tick(2000);
+    await entered.promise;
+    const stop = f.sockets.stop();
+    expect(f.timers.size).toBe(0);
+    expect(socket.code()).toBe(1012);
+    pending.resolve();
+    await Promise.all([scan, stop]);
+    expect(deliveries).toBe(0);
+  } finally {
+    pending.resolve();
     await f.sockets.stop();
   }
 });
