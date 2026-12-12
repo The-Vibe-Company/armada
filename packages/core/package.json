@@ -30,6 +30,7 @@
     "./runtime": "./src/runtime-startup-failure.ts",
     "./sandbox-statuses": "./src/sandbox-statuses.ts",
     "./server": "./src/server.ts",
+    "./work-recovery": "./src/work-preservation-collector.ts",
     "./zai-coding-plan": "./src/zai-coding-plan.ts"
   },
   "dependencies": {

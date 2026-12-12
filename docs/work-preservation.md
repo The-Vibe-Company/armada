@@ -104,6 +104,38 @@ output_invalid, output_truncated, timeout, size_limit, decrypt, unavailable,
 or storage. A failed attempt logs only the Armada sandbox ID and that reason,
 never command output, repository paths, archive content or exception messages.
 
+## Private runtime Git reads
+
+The enrolled runtime can produce a fresh version 2 archive without stopping
+compute. Its internal `readGitWork` operation accepts up to 16 distinct launch
+directory names under `/home/user`. It never discovers repositories by walking
+the home. Missing directories, symlinked roots, linked Git directories and
+redirected worktrees fail the entire read. Builder runtimes, active turns,
+in-flight commands and pending checkpoints prevent collection.
+
+An owned Bun child runs the fixed collector for up to 12 seconds without
+inheriting the agent's environment. Git prompts, hooks, remote protocols and
+lazy fetching are disabled. The archive is limited to 2 MiB and its gzip
+encoding to 720 KiB so a single reply fits the existing 1 MiB channel. The
+reply includes the size and SHA-256 of the original archive. It travels
+through the authenticated runtime channel and bypasses the agent journal,
+event stream and command replay cache. It uses no temporary archive on disk.
+The read alone neither schedules saves nor confirms off-host storage.
+
+Both collectors use a private metadata directory for Git worktree and pack
+operations. It contains links to Git data, a HEAD pointer and, for SHA-256,
+the object format. Repository config, hooks and user programs are excluded.
+Standard ignore files still apply. Custom clean/process filters, exclude
+or attributes files, sparse checkouts, partial clones, alternate object stores,
+linked metadata and alternate ref storage
+fail closed. The collector removes the directory on exit. A hard kill can
+leave these metadata links until the temporary directory is reclaimed.
+
+After packing, both collectors recheck the metadata and fingerprints,
+including Git status and refs in repositories that appeared clean. A
+detected change invalidates the whole read. Independent background writers
+can still change files after the last observation.
+
 ### Real sandbox validation (#759)
 
 On the five-repository Boat snapshot fork, Python 3.12.3, OpenSSL 3.0.13 and

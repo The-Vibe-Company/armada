@@ -22,7 +22,7 @@ export function isLegacySnapshotRef(ref: string): boolean {
   return LEGACY_BRANCH.test(ref);
 }
 
-const DIR = /^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$/;
+export const GOLDEN_REPO_DIR = /^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$/;
 
 /**
  * The same words the database rejects, so a config fails before a sandbox exists.
@@ -31,7 +31,7 @@ const DIR = /^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$/;
 const SECRET_KEY =
   /(^|_)(secrets?|passwords?|passwds?|tokens?|api_keys?|apikeys?|authorizations?|credentials?|private_keys?|access_keys?|boat_api_keys?)($|_)/;
 
-const MAX_REPOS = 16;
+export const MAX_REPOS = 16;
 const MAX_INIT = 32;
 const MAX_COMMAND = 4000;
 const MAX_NAME = 120;
@@ -461,7 +461,7 @@ function parseRepo<Branch extends string | undefined>(
     throw new GoldenError("invalid_config", 'Repository history must be "full" or "shallow".');
   const history = input.history === undefined ? {} : { history: input.history as "full" | "shallow" };
   if (input.dir === undefined) return { url, branch, ...history };
-  if (typeof input.dir !== "string" || !DIR.test(input.dir)) {
+  if (typeof input.dir !== "string" || !GOLDEN_REPO_DIR.test(input.dir)) {
     throw new GoldenError("invalid_config", "A repository directory must be a single path segment.");
   }
   return { url, branch, dir: input.dir, ...history };
@@ -493,7 +493,7 @@ export function assignDirs<Branch extends string | undefined>(
   const used = new Set<string>();
   return repos.map((repo) => {
     let dir = repo.dir ?? basename(repo.url);
-    if (!DIR.test(dir)) {
+    if (!GOLDEN_REPO_DIR.test(dir)) {
       throw new GoldenError(
         "invalid_config",
         `Repository '${showUrl(repo.url)}' needs a directory name of letters, digits, dots, underscores or dashes.`,

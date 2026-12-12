@@ -187,6 +187,9 @@ export type RunnerRequest = {
 } | {
     op: "resourceObservation";
 } | {
+    op: "readGitWork";
+    directories: string[];
+} | {
     op: "readOutputs";
     part?: OutputChunkRequest | null;
 } | ConfigureMcpRequest | InstallOrchestratorEpochRequest | ScrubOrchestratorEpochRequest | {

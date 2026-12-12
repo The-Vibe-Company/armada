@@ -1,6 +1,72 @@
 import { expect, test } from "bun:test";
 import { AUTH_HEADER, type Driver, Journal, Runner } from "../src/index.ts";
 
+test("private Git reads reject invalid scope, busy runtimes and checkpoints without replaying or recording results", async () => {
+  const grant = {
+    token: "fixture-recovery-grant",
+    sandboxId: "logical",
+    generation: "g1",
+    expiresAt: Date.now() + 60_000,
+  };
+  const journal = new Journal(":memory:", (text) => text);
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const runner = new Runner(journal, grant, {}, undefined, undefined, undefined, {
+    enrolled: true,
+    testModelConnection: async () => {
+      entered.resolve();
+      await release.promise;
+      return { ok: true, status: 200, error: null, code: null };
+    },
+  });
+  const request = (extra: object) =>
+    runner.handle(
+      new Request("https://runner/v1", {
+        method: "POST",
+        headers: { [AUTH_HEADER]: grant.token },
+        body: JSON.stringify({
+          version: 1,
+          sandboxId: "logical",
+          requestId: "reading",
+          op: "readGitWork",
+          directories: ["selected"],
+          ...extra,
+        }),
+      }),
+    );
+  try {
+    const cached = JSON.stringify({ version: 1, requestId: "reading", result: { status: "clean" } });
+    journal.db.query("INSERT INTO requests VALUES(?,?)").run("reading", cached);
+    for (const extra of [{ directories: ["../other"] }, { command: "invalid" }]) {
+      const response = await request(extra);
+      expect(response.status).toBe(409);
+      expect(await response.json()).toEqual({ error: "invalid_request" });
+    }
+    const active = runner.handleDialout({
+      version: 1,
+      sandboxId: "logical",
+      op: "testModelConnection",
+      requestId: "active",
+      harness: "codex",
+      model: "fixture",
+    });
+    expect(await Promise.race([entered.promise, active])).toBeUndefined();
+    expect(await (await request({})).json()).toEqual({ error: "sandbox_not_ready" });
+    release.resolve();
+    expect((await active).status).toBe(200);
+    journal.checkpointFence(grant, "preparing");
+    const response = await request({});
+    expect(response.status).toBe(409);
+    expect(await response.json()).toEqual({ error: "sandbox_not_ready" });
+    expect(journal.db.query("SELECT body FROM requests WHERE id='reading'").get()).toEqual({ body: cached });
+    expect(journal.events(0, 100)).toHaveLength(0);
+  } finally {
+    release.resolve();
+    await runner.close();
+    journal.close();
+  }
+});
+
 // Exercises read-only transport against the test machine's /proc. This is NOT provider isolation evidence.
 test("resource observation requires auth, rejects extra inputs and bypasses replay/event/process persistence", async () => {
   const grant = {

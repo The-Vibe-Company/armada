@@ -1,6 +1,6 @@
 import { constants, createDecipheriv, createHash, generateKeyPairSync, pbkdf2Sync, privateDecrypt } from "node:crypto";
 import { type Provider, ProviderError } from "./provider.ts";
-import { RECOVERY_BUN, RECOVERY_COLLECTOR } from "./work-preservation-collector.ts";
+import { RECOVERY_BUN, RECOVERY_COLLECTOR, RECOVERY_LIMIT } from "./work-preservation-collector.ts";
 
 const FAILURE_REASONS = [
   "timeout",
@@ -60,8 +60,6 @@ export type WorkPreservation =
   | { status: "clean" }
   | { status: "preserved"; archive: string }
   | { status: "failed"; reason: CaptureFailure; diagnostic?: CaptureDiagnostic; workAtRisk?: true };
-
-const MAX_ARCHIVE_BYTES = 2 * 1024 * 1024;
 
 // Fixed command: neither credentials nor repository contents are interpolated into argv.
 // The response is private recovery material, NOT an exec receipt suitable for logs or clients.
@@ -179,7 +177,7 @@ export async function preserveWork(
         typeof size !== "number" ||
         !Number.isSafeInteger(size) ||
         size <= 0 ||
-        size > MAX_ARCHIVE_BYTES + 32 ||
+        size > RECOVERY_LIMIT + 32 ||
         typeof value.key !== "string" ||
         !/^[A-Za-z0-9+/]{342}==$/.test(value.key) ||
         typeof value.sha256 !== "string" ||
@@ -224,7 +222,7 @@ finally { fs.closeSync(fd); }`,
       const derived = pbkdf2Sync(password, archive.subarray(8, 16), 10000, 48, "sha256");
       const decipher = createDecipheriv("aes-256-cbc", derived.subarray(0, 32), derived.subarray(32));
       const plaintext = Buffer.concat([decipher.update(archive.subarray(16)), decipher.final()]);
-      if (plaintext.length > MAX_ARCHIVE_BYTES) throw new Error();
+      if (plaintext.length > RECOVERY_LIMIT) throw new Error();
       return { status: "preserved", archive: plaintext.toString("base64") };
     }
     if (value.status === "failed" && "reason" in value && FAILURE_REASONS.includes(value.reason as CaptureFailure)) {
