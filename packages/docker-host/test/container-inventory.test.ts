@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { createDockerEngineClient } from "../../core/src/docker-engine-client.ts";
 import { createDockerContainerInventory } from "../src/container-inventory.ts";
 import type { State } from "../src/daemon.ts";
-import { hostFailureClass, httpApi } from "../src/host.ts";
+import { hostFailureDetails, httpApi } from "../src/host.ts";
 
 const state: State = {
   server: "https://armada.example.test",
@@ -208,7 +208,7 @@ test("stopping inventory drains the current Docker call and prevents publishing 
 });
 
 test("inventory reports HTTP refusal as an upload failure without response data", async () => {
-  const failure = Promise.withResolvers<{ phase: string; errorClass: string }>();
+  const failure = Promise.withResolvers<{ phase: string; errorClass: string; httpStatus?: number }>();
   const api = httpApi(
     (async (url) =>
       String(url).endsWith("/poll")
@@ -220,13 +220,17 @@ test("inventory reports HTTP refusal as an upload failure without response data"
     {
       engine: engine(async () => []),
       failed(phase, error) {
-        failure.resolve({ phase, errorClass: hostFailureClass(error) });
+        failure.resolve({ phase, ...hostFailureDetails(error) });
       },
     },
   );
   try {
     await api.poll(state);
-    expect(await failure.promise).toEqual({ phase: "inventory_upload", errorClass: "HostRequestDenied" });
+    expect(await failure.promise).toEqual({
+      phase: "inventory_upload",
+      errorClass: "HostRequestDenied",
+      httpStatus: 503,
+    });
   } finally {
     await api.stopInventory();
   }

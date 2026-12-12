@@ -10,7 +10,7 @@ import type { State } from "./daemon.ts";
 
 export type Headroom = { availableCpus: number; availableMemoryBytes: number };
 
-const noHeadroom = { availableCpus: 0, availableMemoryBytes: 0 };
+export const noHeadroom = { availableCpus: 0, availableMemoryBytes: 0 };
 export const unverifiedVmResources = { cpus: 0.01, memoryBytes: 6 * 1024 ** 2, ...noHeadroom };
 
 export function availableForArmada(
@@ -103,7 +103,6 @@ export function createAvailabilitySampler(
 ) {
   let counters = new Map<string, { cpu: number; system: number }>();
   let previous: Headroom | undefined;
-  let observedAt = Number.NEGATIVE_INFINITY;
   let lastVmCapacity: DockerHostResources | undefined;
   return async (state: State): Promise<DockerHostResources> => {
     const host = resources();
@@ -157,19 +156,25 @@ export function createAvailabilitySampler(
           if (!(error instanceof DockerEngineError && error.status === 404)) throw error;
         }
       };
-      const batchSize = 32;
-      for (let offset = 0; offset < ids.length; offset += batchSize) {
-        const batch = await Promise.allSettled(ids.slice(offset, offset + batchSize).map(sampleStats));
-        const failure = batch.find((result) => result.status === "rejected");
-        if (failure) throw failure.reason;
-      }
+      // Keep at most 32 probes in flight. One slow container must not stall the next 32.
+      const remaining = ids.values();
+      const worker = async () => {
+        for (const id of remaining) await sampleStats(id);
+      };
+      const results = await Promise.allSettled(Array.from({ length: Math.min(ids.length, 32) }, worker));
+      const failure = results.find((result) => result.status === "rejected");
+      if (failure) throw failure.reason;
       previous = smoothHeadroom(previous, cappedHostHeadroom(own));
       counters = next;
-      observedAt = performance.now();
     } catch (error) {
       failed?.(error);
+      // A partial scan cannot credit any containers. Never increase capacity on failure.
+      previous = {
+        availableCpus: Math.min(previous?.availableCpus ?? 0, fallback?.availableCpus ?? 0),
+        availableMemoryBytes: Math.min(previous?.availableMemoryBytes ?? 0, fallback?.availableMemoryBytes ?? 0),
+      };
+      counters.clear();
     }
-    const headroom = performance.now() - observedAt < 60_000 ? previous : fallback;
-    return { ...capacity, ...(platform === "darwin" && headroom ? capHeadroom(headroom, capacity) : headroom) };
+    return { ...capacity, ...previous };
   };
 }

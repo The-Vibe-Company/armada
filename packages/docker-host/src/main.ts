@@ -29,7 +29,7 @@ import {
   dockerEngineEndpoint,
   dockerProxyEnv,
   fileStore,
-  hostFailureClass,
+  hostFailureDetails,
   httpApi,
   observeRetainedStop,
   readDockerOutputArchive,
@@ -207,7 +207,7 @@ async function main(args: string[]) {
       return;
     }
     const failed = (phase: string, error: unknown) => {
-      console.error("Docker host maintenance failed.", { phase, errorClass: hostFailureClass(error) });
+      console.error("Docker host maintenance failed.", { phase, ...hostFailureDetails(error) });
     };
     if (command === "register" || command === "install") {
       if (await store.exists()) throw new Error("Host already registered");
@@ -239,7 +239,7 @@ async function main(args: string[]) {
         failed(phase, error) {
           console.error("Docker host container inventory report failed.", {
             phase,
-            errorClass: hostFailureClass(error),
+            ...hostFailureDetails(error),
           });
         },
       },
@@ -406,7 +406,7 @@ async function main(args: string[]) {
             what === "tick"
               ? "Docker host iteration failed; local TTL sweep continues. If membership was removed or the host revoked, ask an organization admin to request cleanup; preserve daemon state until cleanup is confirmed."
               : "Docker host job could not be completed or reported; it is retried from its durable receipt.",
-            { phase, errorClass: hostFailureClass(error) },
+            { phase, ...hostFailureDetails(error) },
           );
         },
       });
