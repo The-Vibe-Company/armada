@@ -34,23 +34,45 @@ function untracked(root) {
 function file(root,name) {
   if(path.isAbsolute(name)||name.split('/').includes('..')) fail('collector_failed');
   const source=path.join(root,name),stat=fs.lstatSync(source);
-  if(stat.isSymbolicLink()) return {mode:stat.mode,link:fs.readlinkSync(source,{encoding:'buffer'}),data:Buffer.alloc(0)};
+  function unchanged(current) {
+    if(['dev','ino','size','mode','mtimeMs','ctimeMs'].some(key=>stat[key]!==current[key])) fail('collector_failed');
+  }
+  if(stat.isSymbolicLink()) {
+    const link=fs.readlinkSync(source,{encoding:'buffer'});
+    unchanged(fs.lstatSync(source));
+    return {mode:stat.mode,link,data:Buffer.alloc(0)};
+  }
   if(!stat.isFile()) fail('collector_failed');
   if(stat.size>LIMIT) fail('size_limit');
-  const fd=fs.openSync(source,'r');
+  const fd=fs.openSync(source,fs.constants.O_RDONLY|fs.constants.O_NOFOLLOW|fs.constants.O_NONBLOCK);
   try {
-    const b=Buffer.alloc(LIMIT+1); let n=0,count;
+    unchanged(fs.fstatSync(fd));
+    const b=Buffer.alloc(stat.size+1); let n=0,count;
     while(n<b.length&&(count=fs.readSync(fd,b,n,b.length-n,null))) n+=count;
     if(n>LIMIT) fail('size_limit');
+    if(n!==stat.size) fail('collector_failed');
+    unchanged(fs.fstatSync(fd));
     return {mode:stat.mode,data:b.subarray(0,n)};
   } finally { fs.closeSync(fd); }
 }
-function fingerprint(root) {
+function fingerprint(root,capture) {
   if(git(root,'ls-files','--unmerged','-z').length) fail('collector_failed');
   const hash=crypto.createHash('sha256').update(head(root)||'');
-  for(const [,args] of patches) hash.update(git(root,...args));
+  let minimum=0;
+  function record(name,data,mode,link) {
+    minimum+=512+Math.ceil(data.length/512)*512;
+    if(link?.length>100) minimum+=512+Math.ceil((link.length+1)/512)*512;
+    if(minimum>LIMIT) fail('size_limit');
+    capture?.push([name,data,mode,link]);
+  }
+  for(const [name,args] of patches) {
+    const data=git(root,...args);
+    hash.update(data);
+    record(name,data);
+  }
   for(const name of untracked(root)) {
     const f=file(root,name); hash.update(name+'\0'+f.mode+'\0').update(f.link===undefined?f.data:f.link);
+    record('untracked/'+name,f.data,f.mode,f.link);
   }
   return hash.digest('hex');
 }
@@ -90,13 +112,12 @@ try {
     }
     const manifest=[];
     for(const [i,[root,h]] of repos.entries()) {
-      const before=fingerprint(root),prefix='repo-'+i;
+      const capture=[],before=fingerprint(root,capture),prefix='repo-'+i;
       if(head(root)!==h) fail('collector_failed');
       const bundle=!!(h&&git(root,'rev-list','--max-count=1','HEAD','--branches','--tags','--not','--remotes').length);
       manifest.push({path:root,directory:prefix,head:h,bundle});
       if(bundle) add(prefix+'/commits.bundle',git(root,'bundle','create','-','HEAD','--branches','--tags','--not','--remotes'));
-      for(const [name,args] of patches) add(prefix+'/'+name,git(root,...args));
-      for(const name of untracked(root)) { const f=file(root,name); add(prefix+'/untracked/'+name,f.data,f.mode,f.link); }
+      for(const [name,data,mode,link] of capture) add(prefix+'/'+name,data,mode,link);
       if(fingerprint(root)!==before) fail('collector_failed');
     }
     add('manifest.json',Buffer.from(JSON.stringify({version:2,repositories:manifest}))); append(Buffer.alloc(1024));

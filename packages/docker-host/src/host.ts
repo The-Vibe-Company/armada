@@ -453,7 +453,7 @@ export function httpApi(
           state.hostToken,
           body,
           timeoutMs,
-          undefined,
+          options?.signal,
           (response) => {
             stopIdentitySupported = response.headers.get("x-armada-docker-stop-identity") === "1";
             stopAbsenceSupported = response.headers.get("x-armada-docker-stop-absence") === "1";
