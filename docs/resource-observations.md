@@ -19,8 +19,18 @@ An advice result never changes defaults or resizes a running sandbox.
   and existing reservations do not acquire this policy retroactively. Restored
   generations of an explicitly managed VM retain the policy but must receive new
   incarnation evidence. Unknown runtime, missing evidence and stopped machines
-  are unavailable, not inferred VM scope. Collection uses an authenticated runner
-  `resourceObservation` operation, not arbitrary exec or model prompts.
+  remain unavailable. Collection uses the enrolled runner's `resourceObservation`
+  operation with a five-second deadline. It skips busy command queues and
+  checkpoints. The server verifies the immutable source scope, management
+  authority, logical sandbox, physical VM and runtime epoch before dispatch
+  and again when storing a point. A resumed VM can have different physical,
+  lifecycle and enrollment generations. The guest supplies counters only.
+  No Modal management call, shell or model prompt is required for this read.
+  The five-second budget starts after the cooldown claim and covers the guest
+  request and persistence, including database waits. Samplers skip busy
+  sandbox rows and limit lock waits in a sampling transaction to 250 ms.
+  Access and history reads have their own database latency. When a reading is
+  unavailable, the route still checks access before returning existing history.
 
 The sampler reads only boot ID, uptime, aggregate CPU ticks, memory gauges, CPU
 pressure and kernel OOM count. Reads are bracketed by boot ID and uptime; crossing

@@ -29,6 +29,7 @@ async function dispatchSandboxRestControl(
   caller: Caller,
   body: Record<string, unknown>,
   options: ControlOptions & Required<Pick<ControlOptions, "data" | "providers">>,
+  signal?: AbortSignal,
 ) {
   const data = options.data(caller);
   try {
@@ -127,28 +128,31 @@ async function dispatchSandboxRestControl(
         if (!store)
           throw new ToolApiError("dependency_unavailable", "Resource observation persistence is unavailable.");
         const now = options.now ?? (() => new Date());
+        const viaHost = runtimeBridgeProfile(found.provider)?.hostPorts;
         const admission =
+          !signal?.aborted &&
           supportsResourceSampling(found.provider) &&
-          runtimeBridgeProfile(found.provider)?.hostPorts &&
+          (viaHost || options.runtimeResourceSample) &&
           ["ready", "running"].includes(found.status)
             ? await store.claim(found.id, now())
             : null;
         if (admission) {
-          let observation = null;
-          try {
-            const provider = await measureRequestPhase(options.timing, "provider", () =>
-              options.providers.resolve(found, caller),
-            );
-            observation = (await provider.observeResources?.(found.providerSandboxId)) ?? null;
-          } catch {}
+          const sample = await measureRequestPhase(options.timing, "provider", async () => {
+            if (!viaHost) return options.runtimeResourceSample?.(caller, found, admission, signal);
+            const provider = await options.providers.resolve(found, caller);
+            if (signal?.aborted) return null;
+            return { observation: await provider.observeResources?.(found.providerSandboxId), current: undefined };
+          }).catch(() => null);
+          const observation = sample?.observation;
           if (
+            !signal?.aborted &&
             observation &&
             validateProviderResourceObservation(observation) &&
             observation.reading.cpuLogicalCpus !== null &&
             observation.reading.memoryTotalBytes !== null
           ) {
             try {
-              await store.append(found.id, observation, now(), admission);
+              await store.append(found.id, observation, now(), admission, sample?.current);
             } catch (error) {
               if (!(error instanceof GoldenError && error.code === "conflict")) throw error;
             }
@@ -236,7 +240,10 @@ export const sandboxRestRoutes = defineRoutes("sandbox REST", {
   },
 });
 
-async function sandboxRestRoute(name: SandboxRestOperation, { route, caller, body, options }: ControlRouteContext) {
+async function sandboxRestRoute(
+  name: SandboxRestOperation,
+  { route, caller, body, options, request }: ControlRouteContext,
+) {
   if (name === "extendSandbox") {
     if (Object.hasOwn(body, "ttlSeconds") && Object.hasOwn(body, "ttl_seconds"))
       throw new VaultError("invalid", "Send one lifetime field: ttlSeconds.");
@@ -255,5 +262,5 @@ async function sandboxRestRoute(name: SandboxRestOperation, { route, caller, bod
   if (!data || !providers) throw new VaultError("unavailable", "Sandbox control is not configured.");
   const org = optional(body, "org");
   const scopedCaller = await selectedCaller(options, caller, org);
-  return dispatchSandboxRestControl(name, route, scopedCaller, body, { ...options, data, providers });
+  return dispatchSandboxRestControl(name, route, scopedCaller, body, { ...options, data, providers }, request?.signal);
 }

@@ -11,7 +11,8 @@ import {
 import { capabilities } from "@armada/core/machine-capabilities";
 import { validateProviderResourceObservation } from "../../core/src/resource-validation.ts";
 import type { Caller } from "./caller.ts";
-import { resourceSql } from "./resource-sql.ts";
+import { runtimeBridgeProfile } from "./provider-runtime-admission.ts";
+import { type ResourceBudget, resourceSql } from "./resource-sql.ts";
 import { claimSandboxResourceSample, RESOURCE_SAMPLING_VISIBLE } from "./sandbox-lifecycle.ts";
 
 const resourceProvenance = {
@@ -31,7 +32,15 @@ export interface ResourceHistory {
 export interface ResourceStore {
   /** One atomic ten-second admission per sandbox, bound to its lifecycle generation. */
   claim(sandboxId: string, now: Date): Promise<string | null>;
-  append(sandboxId: string, observation: ProviderResourceObservation, now: Date, admissionToken: string): Promise<void>;
+  append(
+    sandboxId: string,
+    observation: ProviderResourceObservation,
+    now: Date,
+    admissionToken: string,
+    current?: ResourceBudget & {
+      verify(tx: Sql, target: string, token: string, value: ProviderResourceObservation): Promise<boolean>;
+    },
+  ): Promise<void>;
   history(sandboxId: string, now: Date): Promise<ResourceHistory>;
 }
 interface ResourceRow extends SandboxRow {
@@ -78,7 +87,7 @@ export function createResourceStore(sql: Sql, caller: Caller): ResourceStore {
       await target(sql, id);
       return null;
     },
-    async append(id, observation, now, admissionToken) {
+    async append(id, observation, now, admissionToken, current) {
       const at = validNow(now);
       if (!UUID.test(admissionToken)) throw conflict();
       if (
@@ -88,7 +97,7 @@ export function createResourceStore(sql: Sql, caller: Caller): ResourceStore {
         Buffer.byteLength(JSON.stringify(observation)) > 16384
       )
         throw new LaunchError("invalid_request", "Invalid resource observation.");
-      await resourceSql(sql).transaction(async (db) => {
+      await resourceSql(sql, current).transaction(async (db) => {
         const row = await target(db, id, true);
         const replay = await db.query<{ same: boolean }>(
           `select o.observation=$5::text::jsonb as same from public.resource_observations o
@@ -168,6 +177,11 @@ export function createResourceStore(sql: Sql, caller: Caller): ResourceStore {
             if (seen.rows.length) throw conflict();
           }
         }
+        if (
+          !runtimeBridgeProfile(row.provider)?.hostPorts &&
+          (!current || !(await current.verify(db, id, admissionToken, observation)))
+        )
+          throw conflict();
         await db.query(
           `insert into public.resource_observations(sandbox_id,physical_id,generation,boot_id,uptime_ms,observed_at,observation,admission_claim_id)
            select s.id,$4,$5,$6::uuid,$7,$8::timestamptz,$9::text::jsonb,$10::uuid from public.sandboxes s
