@@ -156,7 +156,6 @@ export function createAvailabilitySampler(
           if (!(error instanceof DockerEngineError && error.status === 404)) throw error;
         }
       };
-      // Keep at most 32 probes in flight. One slow container must not stall the next 32.
       const remaining = ids.values();
       const worker = async () => {
         for (const id of remaining) await sampleStats(id);
@@ -168,7 +167,6 @@ export function createAvailabilitySampler(
       counters = next;
     } catch (error) {
       failed?.(error);
-      // A partial scan cannot credit any containers. Never increase capacity on failure.
       previous = {
         availableCpus: Math.min(previous?.availableCpus ?? 0, fallback?.availableCpus ?? 0),
         availableMemoryBytes: Math.min(previous?.availableMemoryBytes ?? 0, fallback?.availableMemoryBytes ?? 0),

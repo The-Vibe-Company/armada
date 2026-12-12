@@ -204,7 +204,6 @@ test.each([10, 25, 50, 100])(
       { platform: "linux", observeLinux: async () => ({ memAvailable: 0, load: 0 }) },
     );
     const result = sample({ installationId: "installation", hostId: "host" } as State);
-    // Drain all ready probes while the first one remains deliberately blocked.
     await new Promise<void>((resolve) => setImmediate(resolve));
     const started = probes;
     first.resolve();

@@ -291,7 +291,6 @@ export function httpApi(
   platform = process.platform,
   now = () => performance.now(),
 ) {
-  // Avoid a full Engine scan per job during bursts. macOS must recheck the VM size.
   const resourceSample =
     resources &&
     backgroundSample(
@@ -516,7 +515,6 @@ export function httpApi(
         (platform === "darwin"
           ? unverifiedVmResources
           : { ...dockerHostResources(), ...(unverified ? noHeadroom : {}) });
-      // Keep polling for cleanup while the first sample runs. Publish it promptly.
       const waitSeconds = options?.saturated
         ? undefined
         : unverified && options?.waitSeconds
