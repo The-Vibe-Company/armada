@@ -241,13 +241,14 @@ and confirmed recovery first. For direct API callers, use
 after an uncertain Docker deletion. The dashboard
 uses the REST operations for extension and stopped Docker sandbox deletion.
 
-Between turns, an owner can save declared Docker Git work off host with
-`POST /api/v1/sandbox/save-work` and `id`. Allow over 20 seconds.
-Check for `saved` and keep
-the recovery ID and digest. A clean read keeps the previous copy. Confirm
-the latest save after an uncertain reply and download before deletion.
-Protect recovery data from logs and transcripts. Use a private destination
-for `armada api sandbox/recovery '{"id":"SANDBOX"}'`.
+To save declared Docker Git work off host, the owner can use
+`armada work save SANDBOX --after --json > receipt.json`. This waits for the
+turn to settle once. Use a new receipt file outside the disposable host.
+For `saved`, use
+`armada work download --receipt receipt.json -o work.tar` to verify the
+saved bytes. A clean read keeps the previous copy. After an uncertain reply
+use `armada work download SANDBOX -o latest.tar` before deciding whether to
+save again. Download before deletion. Keep archive contents out of logs.
 
 For resource advice, use `armada api sandbox/advice '{"id":"SANDBOX"}'`.
 If a route needs organization scope, include

@@ -20,8 +20,7 @@ rescue-ref pushing and external object storage are deliberately out of scope.
 ## Saving work before a Docker host disappears
 
 After a turn finishes, the owner can request a private off-host copy with
-`POST /api/v1/sandbox/save-work` and the sandbox `id`.
-Allow more than 20 seconds for the request. Use a runtime supporting
+`armada work save SANDBOX`. Use a runtime supporting
 private Git reads and a Docker launch or snapshot with declared repositories.
 Busy, stale, application-secret-bound and tainted sandboxes are ineligible.
 The read does not stop or resume compute, push code or call a model.
@@ -34,10 +33,37 @@ server can recover a confirmed save after the host disappears. Later edits
 and in-flight work may be lost. There is no automatic cross-host resume.
 Download before deletion or host cleanup. Treat the archive as sensitive.
 
+To make a save at the next idle point, wait once for up to 60 seconds
+and keep the receipt. Adjust the wait with `--timeout` from 1 to 600 seconds.
+Run the command outside the disposable host. Use a fresh private destination
+for each attempt so a failed command or clean result cannot truncate the
+last confirmed receipt.
+
+```sh
+armada work save SANDBOX --after --json > receipt.json
+```
+
+For a `saved` receipt, download the exact recovery ID into a new private
+file. The CLI checks the expected byte count and SHA-256 before publishing
+the file. It never overwrites a file or extracts its contents.
+
+```sh
+armada work download --receipt receipt.json -o work.tar
+```
+
+If the CLI reports `outcome_unknown`, the server may have committed the
+save before the reply was lost. The CLI does not repeat the write. Use
+`armada work download SANDBOX -o latest.tar` in the same organization
+and check the result before deciding whether to save again. The latest copy
+may predate this attempt. Without a matching receipt, the download reports
+`verified: false` even though it computes a digest. A `clean` response cannot
+serve as a receipt for an earlier save. Downloading also works for existing
+provider stop archives.
+
 ## Retrieval and restore
 
-`armada info <sandbox-id>` and `armada ls` show a preservation receipt.
-Use `armada api sandbox/recovery '{"id":"SANDBOX"}'` to retrieve the latest archive as base64 JSON.
+`armada info <sandbox-id>` and `armada ls` show the stop preservation receipt.
+For raw base64 JSON, use `POST /api/v1/sandbox/recovery` with `id`.
 To retrieve an older archive, pass its `recovery_id` to `POST /api/v1/sandbox/recovery`.
 Subsequent stops never overwrite older archives. These are sensitive responses:
 redirect to a private file, not a shared transcript. Ordinary archives are retained until

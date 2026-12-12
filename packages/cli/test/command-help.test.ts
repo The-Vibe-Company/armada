@@ -15,6 +15,7 @@ for (const command of [
   "prompt",
   "exec",
   "outputs",
+  "work",
   "template",
   "snapshot",
   "snapshot new",

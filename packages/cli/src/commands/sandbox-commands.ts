@@ -10,6 +10,7 @@ import report from "./report.ts";
 import rm from "./rm.ts";
 import shell from "./shell.ts";
 import stop from "./stop.ts";
+import work from "./work.ts";
 
 export const sandboxCommands = [
   newSandbox,
@@ -24,4 +25,5 @@ export const sandboxCommands = [
   portForward,
   events,
   outputs,
+  work,
 ] as const;
