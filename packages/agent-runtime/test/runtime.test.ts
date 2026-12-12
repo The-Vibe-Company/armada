@@ -60,6 +60,191 @@ async function call(runner: Runner, body: Record<string, unknown>, token = grant
     }),
   );
 }
+test("a follow-up checks its own conversation's original harness without decoding unrelated turns", async () => {
+  const journal = new Journal(":memory:", (text) => text);
+  try {
+    const runner = new Runner(journal, grant, {});
+    journal.db.query("INSERT INTO prompts VALUES('unrelated','old','failed','not-json')").run();
+    const input = { sandboxId: grant.sandboxId, conversationId: "target", harness: "claude", text: "question" };
+    for (const harness of ["codex", "claude"] as const) {
+      journal.transition(
+        { promptId: harness, conversationId: "target", status: "finished", request: { ...input, harness } },
+        "finished",
+      );
+    }
+    const response = await call(runner, { op: "prompt", input });
+    expect(await response.json()).toMatchObject({ error: "conversation_harness_mismatch" });
+    expect(journal.highWatermark()).toBe(2);
+  } finally {
+    journal.close();
+  }
+});
+
+test("a missing or misindexed turn cannot switch the harness of a saved session", async () => {
+  const journal = new Journal(":memory:", (text) => text);
+  try {
+    const runner = new Runner(journal, grant, {});
+    journal.saveSession("c", "codex", "session");
+    const input = { sandboxId: grant.sandboxId, conversationId: "c", harness: "claude", text: "question" };
+    const body = JSON.stringify({
+      promptId: "p",
+      conversationId: "c",
+      status: "finished",
+      request: { ...input, harness: "codex" },
+    });
+    journal.db.query("INSERT INTO prompts VALUES('p','other','finished',?)").run(body);
+    const response = await call(runner, { op: "prompt", input });
+    expect(await response.json()).toMatchObject({ error: "conversation_harness_mismatch" });
+    expect(journal.highWatermark()).toBe(0);
+    expect(() => new Runner(journal, grant, {})).toThrow("invalid_prompt_identity");
+    journal.checkpointFence(grant, "complete");
+    expect(() => journal.requireCheckpoint(grant, 0, "c")).toThrow("resume_checkpoint_mismatch");
+  } finally {
+    journal.close();
+  }
+});
+
+test("restart repairs every unfinished turn once in journal order, including replaced rows", () => {
+  const journal = new Journal(":memory:", (text) => text);
+  try {
+    journal.bindIdentity(grant);
+    for (const status of ["running", "finished", "queued", "interrupted"] as const) {
+      journal.transition(
+        {
+          promptId: status,
+          conversationId: status,
+          status,
+          request: { sandboxId: grant.sandboxId, harness: "codex", text: "question" },
+        },
+        status,
+      );
+    }
+    new Runner(journal, grant, {});
+    new Runner(journal, grant, {});
+    expect(journal.events(4).map(({ event }) => event.promptId)).toEqual(["running", "queued"]);
+    for (const id of ["running", "queued"]) expect(journal.get(id)?.status).toBe("failed");
+    for (const id of ["finished", "interrupted"] as const) expect(journal.get(id)?.status).toBe(id);
+  } finally {
+    journal.close();
+  }
+});
+
+test("restart refuses a queued body that identifies a different turn before it can replace that turn", () => {
+  const journal = new Journal(":memory:", (text) => text);
+  try {
+    journal.bindIdentity(grant);
+    const body = JSON.stringify({ promptId: "other", conversationId: "c", status: "queued" });
+    journal.db.query("INSERT INTO prompts VALUES('queued','c','queued',?)").run(body);
+    expect(() => new Runner(journal, grant, {})).toThrow("invalid_prompt_identity");
+    expect(journal.get("other")).toBeUndefined();
+    expect(journal.highWatermark()).toBe(0);
+  } finally {
+    journal.close();
+  }
+});
+
+test("process selection keeps unverified exits for checkpoints and tracks replaced process IDs", () => {
+  const journal = new Journal(":memory:", (text) => text);
+  try {
+    const save = journal.db.query("INSERT OR REPLACE INTO processes VALUES(?,?)");
+    const ids = (scope: "activity" | "checkpoint") => Array.from(journal.processRows(scope), (row) => row.pid);
+    save.run(8, JSON.stringify({ status: "exited", quiesced: true }));
+    save.run(7, JSON.stringify({ status: "exited", quiesced: "false" }));
+    save.run(6, JSON.stringify({ status: "exited" }));
+    save.run(5, JSON.stringify({ status: "unknown_after_restart" }));
+    save.run(4, JSON.stringify({ status: "running_after_restart" }));
+    save.run(3, JSON.stringify({ status: "running" }));
+    save.run(2, "not-json");
+    expect(ids("activity")).toEqual([2, 3, 4, 5]);
+    expect(ids("checkpoint")).toEqual([2, 3, 4, 5, 6, 7]);
+    save.run(8, JSON.stringify({ status: "running" }));
+    journal.db
+      .query("UPDATE processes SET body=? WHERE pid=6")
+      .run(JSON.stringify({ status: "exited", quiesced: true }));
+    expect(ids("activity")).toEqual([2, 3, 4, 5, 8]);
+    expect(ids("checkpoint")).toEqual([2, 3, 4, 5, 7, 8]);
+  } finally {
+    journal.close();
+  }
+});
+
+test("conflicting JSON members cannot hide writers or certify a completed turn", () => {
+  const journal = new Journal(":memory:", (text) => text);
+  try {
+    journal.bindIdentity(grant);
+    journal.saveSession("c", "codex", "session");
+    journal.checkpointFence(grant, "complete");
+    const save = journal.db.query("INSERT INTO processes VALUES(?,?)");
+    save.run(1, '{"status":"exited","status":"running"}');
+    save.run(2, '{"status":"exited","quiesced":true,"quie\\u0073ced":false}');
+    expect(Array.from(journal.processRows("activity"), (row) => row.pid)).toContain(1);
+    expect(Array.from(journal.processRows("checkpoint"), (row) => row.pid)).toEqual([1, 2]);
+    const body = '{"promptId":"p","conversationId":"c","status":"finished","\\u0073tatus":"running"}';
+    journal.db.query("INSERT INTO prompts VALUES('p','c','finished',?)").run(body);
+    expect(journal.get("p")?.status).toBe("running");
+    expect(() => journal.requireCheckpoint(grant, 0, "c")).toThrow("resume_checkpoint_mismatch");
+    expect(() => Array.from(journal.restartPrompts())).toThrow("invalid_prompt_identity");
+  } finally {
+    journal.close();
+  }
+});
+
+test("idle, startup and checkpoint checks leave completed transcript and quiesced command bodies in SQLite", async () => {
+  const journal = new Journal(":memory:", (text) => text);
+  try {
+    journal.bindIdentity(grant);
+    journal.transition(
+      {
+        promptId: "done",
+        conversationId: "c",
+        status: "finished",
+        request: { sandboxId: grant.sandboxId, harness: "codex", text: "archived-question" },
+      },
+      "finished",
+    );
+    journal.saveSession("c", "codex", "session");
+    journal.ack = journal.highWatermark();
+    const command = JSON.stringify({ status: "exited", quiesced: true, stdout: "archived-output" });
+    journal.db.query("insert into processes values(?,?)").run(42, command);
+    const parsed = spyOn(JSON, "parse");
+    try {
+      const runner = new Runner(journal, grant, {});
+      const observation = await call(runner, { op: "observeOrchestrator", conversationId: "c" });
+      expect(await observation.json()).toMatchObject({ result: { state: "quiescent", nativeSessionId: "session" } });
+      expect((await call(runner, { op: "checkpoint" })).status).toBe(200);
+      journal.requireCheckpoint(grant, 1, "c");
+      expect(parsed.mock.calls.some(([text]) => text.includes("archived-"))).toBe(false);
+    } finally {
+      parsed.mockRestore();
+    }
+    expect(journal.db.query("select body from processes where pid=42").get()).toEqual({ body: command });
+    expect(journal.get("done")?.request.text).toBe("archived-question");
+  } finally {
+    journal.close();
+  }
+});
+
+test("checkpoint rejects prompt status disagreement and unreadable history even under a complete seal", () => {
+  const journal = new Journal(":memory:", (text) => text);
+  try {
+    journal.bindIdentity(grant);
+    journal.saveSession("c", "codex", "session");
+    journal.checkpointFence(grant, "complete");
+    const check = () => journal.requireCheckpoint(grant, 0, "c");
+    for (const [status, body] of [
+      ["finished", '{"promptId":"p","conversationId":"c","status":"running"}'],
+      ["queued", '{"promptId":"p","conversationId":"c","status":"finished"}'],
+      ["finished", '{"promptId":"p","conversationId":"c","status":"finished"}\0junk'],
+      ["finished", "not-json"],
+    ] as const) {
+      journal.db.query("insert or replace into prompts values('p','c',?,?)").run(status, body);
+      expect(check).toThrow("resume_checkpoint_mismatch");
+    }
+  } finally {
+    journal.close();
+  }
+});
+
 // Reconstructing a Runner exercises lost-turn reconciliation without disk-reopen latency.
 test("auth refuses before dispatch; a fresh Runner reconciles lost turns and retains redacted sessions", async () => {
   const journal = new Journal(":memory:", (t) => t.replaceAll(grant.token, "[REDACTED]"));

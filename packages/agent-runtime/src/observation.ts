@@ -19,10 +19,7 @@ export function observeRuntime({ journal, grant, barrier, active, commands, conv
   );
   let state: "active" | "quiescent" | "unknown" = barrier || journal.checkpointPending(grant) ? "unknown" : "quiescent";
   const processes: Array<{ pid: number; state: string }> = [];
-  for (const row of journal.db.query("SELECT pid,body FROM processes").all() as {
-    pid: number;
-    body: string;
-  }[]) {
+  for (const row of journal.processRows("activity")) {
     const saved = JSON.parse(row.body) as { status: string; identity?: ProcessIdentity };
     if (!["running", "running_after_restart", "unknown_after_restart"].includes(saved.status)) continue;
     const status = groupState(row.pid, saved.identity);
