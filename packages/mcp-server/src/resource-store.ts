@@ -11,6 +11,7 @@ import {
 import { capabilities } from "@armada/core/machine-capabilities";
 import { validateProviderResourceObservation } from "../../core/src/resource-validation.ts";
 import type { Caller } from "./caller.ts";
+import { resourceSql } from "./resource-sql.ts";
 import { claimSandboxResourceSample, RESOURCE_SAMPLING_VISIBLE } from "./sandbox-lifecycle.ts";
 
 const resourceProvenance = {
@@ -56,10 +57,14 @@ export function createResourceStore(sql: Sql, caller: Caller): ResourceStore {
     if (!UUID.test(id)) throw notFound();
     const result = await db.query<ResourceRow>(
       `select s.*,s.lifecycle_generation::text as lifecycle_generation,
-        s.resource_sampling_generation::text as resource_sampling_generation from public.sandboxes s where ${RESOURCE_SAMPLING_VISIBLE} and s.id=$3::uuid${lock ? " for update of s" : ""}`,
+        s.resource_sampling_generation::text as resource_sampling_generation from public.sandboxes s where ${RESOURCE_SAMPLING_VISIBLE} and s.id=$3::uuid${lock ? " for update of s skip locked" : ""}`,
       [...scope, id],
     );
     const row = result.rows[0];
+    if (!row && lock) {
+      await target(db, id);
+      throw conflict();
+    }
     if (!row) throw notFound();
     return row;
   }
@@ -76,7 +81,6 @@ export function createResourceStore(sql: Sql, caller: Caller): ResourceStore {
     async append(id, observation, now, admissionToken) {
       const at = validNow(now);
       if (!UUID.test(admissionToken)) throw conflict();
-      if (!sql.transaction) throw new GoldenError("conflict", "Atomic resource persistence is unavailable.");
       if (
         !validateProviderResourceObservation(observation) ||
         observation.reading.cpuLogicalCpus === null ||
@@ -84,7 +88,7 @@ export function createResourceStore(sql: Sql, caller: Caller): ResourceStore {
         Buffer.byteLength(JSON.stringify(observation)) > 16384
       )
         throw new LaunchError("invalid_request", "Invalid resource observation.");
-      await sql.transaction(async (db) => {
+      await resourceSql(sql).transaction(async (db) => {
         const row = await target(db, id, true);
         const replay = await db.query<{ same: boolean }>(
           `select o.observation=$5::text::jsonb as same from public.resource_observations o

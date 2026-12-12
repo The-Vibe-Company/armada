@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { machineCapacity, type ProviderResourceObservation, type Sql } from "@armada/core";
 import type { Caller } from "../src/caller.ts";
 import { createJobsStore } from "../src/jobs/store.ts";
+import { resourceSql } from "../src/resource-sql.ts";
 import { createResourceStore, pruneResourceObservations } from "../src/resource-store.ts";
 import { retentionMaintenanceJob, seedRetentionMaintenance } from "../src/retention-maintenance.ts";
 import { useMigratedDatabase } from "./migrated-database.ts";
@@ -110,6 +111,101 @@ async function fixture() {
   }
   return { org, owner, other, golden, caller, store, sandbox, reading, admit };
 }
+
+test("sampling skips busy sandbox rows and bounds lock and statement waits only inside its transaction", async () => {
+  const f = await fixture();
+  const id = await f.sandbox();
+  const statements: string[] = [];
+  const limits = () =>
+    `select current_setting('lock_timeout') as lock, current_setting('statement_timeout') as statement`;
+  const original = (await sql.query(limits())).rows;
+  const store = createResourceStore(
+    {
+      query: (text, args) => {
+        statements.push(text);
+        return sql.query(text, args);
+      },
+      transaction: (work) =>
+        sql.transaction!(async (tx) => {
+          const result = await work({
+            query: (text, args) => {
+              statements.push(text);
+              return tx.query(text, args);
+            },
+          });
+          expect((await tx.query(limits())).rows).toEqual([{ lock: "250ms", statement: "1s" }]);
+          return result;
+        }),
+    },
+    f.caller,
+  );
+  const token = (await store.claim(id, now))!;
+  await store.append(id, f.reading(id), now, token);
+  expect(statements.filter((text) => /for update of s skip locked/i.test(text))).toHaveLength(2);
+  expect((await sql.query(limits())).rows).toEqual(original);
+});
+
+test.each(["pool", "commit"])("sampling cancelled at %s cannot execute a delayed write or commit it", async (block) => {
+  const stop = new AbortController();
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const drained = Promise.withResolvers<void>();
+  const id = crypto.randomUUID();
+  const pause = async () => {
+    entered.resolve();
+    await release.promise;
+  };
+  const limited = resourceSql(
+    {
+      query: sql.query,
+      async transaction(work) {
+        try {
+          if (block === "pool") await pause();
+          return await sql.transaction!(work);
+        } finally {
+          drained.resolve();
+        }
+      },
+    },
+    { signal: stop.signal, expired: () => false },
+  );
+  let started = false;
+  const attempt = limited.transaction(async (tx) => {
+    started = true;
+    await tx.query("insert into auth.users(id) values($1)", [id]);
+    if (block === "commit") await pause();
+  });
+  try {
+    await entered.promise;
+    stop.abort();
+    await expect(attempt).rejects.toMatchObject({ code: "conflict" });
+  } finally {
+    release.resolve();
+    await drained.promise;
+  }
+  expect(started).toBe(block === "commit");
+  expect((await sql.query("select id from auth.users where id=$1", [id])).rows).toEqual([]);
+});
+
+test.each(["55P03", "57014"])("database refusal %s rolls back the sample and preserves history", async (code) => {
+  const f = await fixture();
+  const id = await f.sandbox();
+  const token = await f.admit(id, now);
+  const store = createResourceStore(
+    {
+      query: sql.query,
+      transaction: (work) =>
+        sql.transaction!(async (tx) => {
+          const result = await work(tx);
+          await tx.query(`do $$ begin raise exception using errcode='${code}', message='busy'; end $$`);
+          return result;
+        }),
+    },
+    f.caller,
+  );
+  await expect(store.append(id, f.reading(id), now, token)).rejects.toMatchObject({ code: "conflict" });
+  expect((await store.history(id, now)).targetObservation).toBeNull();
+});
 
 test("observations persist once per admission and reject chronology, capacity and physical generation conflicts", async () => {
   const f = await fixture(),
