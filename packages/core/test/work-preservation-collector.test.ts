@@ -5,7 +5,10 @@ import path from "node:path";
 import { runInNewContext } from "node:vm";
 import { RECOVERY_COLLECTOR } from "../src/work-preservation-collector.ts";
 
-function collect(change?: "short" | "growth" | "replacement" | "edit" | "between") {
+function collect(
+  change?: "short" | "growth" | "replacement" | "edit" | "between",
+  git?: (args: string[]) => string | null,
+) {
   const count = 64;
   let opens = 0;
   let closes = 0;
@@ -27,10 +30,10 @@ function collect(change?: "short" | "growth" | "replacement" | "edit" | "between
     "node:path": path,
     "node:crypto": { ...crypto, publicEncrypt: () => Buffer.alloc(0) },
     "node:child_process": {
-      spawnSync: (_cmd: string, args: string[]) => ({
-        status: 0,
-        stdout: Buffer.from(args.includes("status") ? "dirty" : args.includes("--others") ? names : ""),
-      }),
+      spawnSync: (_cmd: string, args: string[]) => {
+        const out = git ? git(args) : args.includes("status") ? "dirty" : args.includes("--others") ? names : "";
+        return { status: out === null ? 1 : 0, stdout: Buffer.from(out ?? "") };
+      },
       spawn: () => ({ unref() {} }),
     },
     "node:fs": {
@@ -82,3 +85,35 @@ test.each(["short", "growth", "replacement", "edit", "between"] as const)(
     expect(collect(change).result).toEqual({ status: "failed", reason: "collector_failed", workAtRisk: true });
   },
 );
+
+test.each(["--branches", "--tags", "unborn"])("an unpublished commit outside HEAD is bundled (%s)", (ref) => {
+  const bundles: string[][] = [];
+  const { result } = collect(undefined, (args) => {
+    if (args.includes("rev-parse")) return ref === "unborn" ? null : "published";
+    if (args.includes("rev-list") && args.includes(ref === "unborn" ? "--branches" : ref)) return "local";
+    if (args.includes("bundle")) {
+      bundles.push(args.slice(args.indexOf("-") + 1));
+      return "packed";
+    }
+    return "";
+  });
+  expect(result).toMatchObject({ status: "preserved" });
+  expect(bundles).toEqual([[...(ref === "unborn" ? [] : ["HEAD"]), "--branches", "--tags", "--not", "--remotes"]]);
+});
+
+test("published history without dirty work requires no bundle", () => {
+  expect(collect(undefined, (args) => (args.includes("rev-parse") ? "published" : "")).result).toEqual({
+    status: "clean",
+  });
+});
+
+test("a local ref moving during pack invalidates the archive even when HEAD stays put", () => {
+  let packed = false;
+  const { result } = collect(undefined, (args) => {
+    if (args.includes("rev-parse") || args.includes("rev-list")) return "local";
+    if (args.includes("for-each-ref")) return packed ? "moved" : "original";
+    if (args.includes("bundle")) packed = true;
+    return "";
+  });
+  expect(result).toEqual({ status: "failed", reason: "collector_failed", workAtRisk: true });
+});
