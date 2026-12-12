@@ -53,6 +53,43 @@ test("malformed candidate logs fail collection instead of reporting missing matc
   expect(() => scopedEvidence("", "{malformed")).toThrow("Invalid candidate log record.");
 });
 
+test("failed launch responses select only correlated staging diagnostics and never their request keys", () => {
+  const requestId = crypto.randomUUID();
+  const other = crypto.randomUUID();
+  const missing = crypto.randomUUID();
+  const failure = {
+    step: "real_model_launch",
+    pass: false,
+    code: "dependency_unavailable",
+    launchResponse: { httpStatus: 503, timeoutMs: 10000, requestId, requestKey: other },
+  };
+  const lines = (rows: unknown[]) => rows.map((row) => JSON.stringify(row)).join("\n");
+  const smoke = lines([
+    failure,
+    failure,
+    { ...failure, step: "expiry_launch", launchResponse: { requestId: missing } },
+    { ...failure, pass: true, launchResponse: { requestId: other } },
+    ...[null, [], 1, other, { requestId: [other] }, { requestId: `${other} OR *` }].map((launchResponse) => ({
+      ...failure,
+      launchResponse,
+    })),
+  ]);
+  expect(scopedEvidenceFilter(smoke)).toBe(
+    `@event:operator_failure AND (@requestId:${requestId} OR @requestId:${missing})`,
+  );
+  const phase = "docker.launch.reservation";
+  const logs = lines([
+    { event: "operator_failure", phase, requestId, message: "withheld", requestKey: other },
+    { event: "operator_failure", phase, requestId: other },
+    { event: "other", phase, requestId: missing },
+  ]);
+  expect(scopedEvidence(smoke, logs)).toMatchObject({
+    diagnostics: [{ phase, requestId }],
+    unmatchedRequestIds: [missing],
+  });
+  expect(JSON.stringify(scopedEvidence(smoke, logs))).not.toContain(other);
+});
+
 test("collects Modal parent setup failures before any scoped tool call", () => {
   const parentId = "00000000-0000-4000-8000-000000000001";
   const unrelatedId = "00000000-0000-4000-8000-000000000002";
