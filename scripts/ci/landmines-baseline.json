@@ -231,7 +231,7 @@
     "packages/agent-runtime/src/children.ts": 1,
     "packages/agent-runtime/src/claude-endpoint.ts": 1,
     "packages/agent-runtime/src/claude-messages.ts": 3,
-    "packages/agent-runtime/src/claude-resume-usage.ts": 5,
+    "packages/agent-runtime/src/claude-resume-usage.ts": 4,
     "packages/agent-runtime/src/claude.ts": 18,
     "packages/agent-runtime/src/codex-endpoint.ts": 1,
     "packages/agent-runtime/src/codex-rate-limit.ts": 1,

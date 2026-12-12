@@ -1,4 +1,4 @@
-import { lstatSync, readdirSync, readFileSync } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, openSync, readdirSync, readSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 
@@ -49,6 +49,42 @@ function costState(row: any): ClaudeUsageBaseline | null {
   return { modelUsage: models, totalCostUSD: row.totalCostUSD };
 }
 
+function matchingBaseline(session: string, line: Buffer) {
+  // Native fBo ignores malformed rows and strips leading NUL padding.
+  try {
+    const row = JSON.parse(line.toString("utf8").replace(/^\0+/, ""));
+    return row?.type === "cost-state" && row.sessionId === session ? costState(row) : null;
+  } catch {
+    return null;
+  }
+}
+
+export function readClaudeBaseline(session: string, size: number, read: (start: number, buffer: Buffer) => number) {
+  if (size > 32 * 1024 * 1024) return null;
+  const fragments: Buffer[] = [];
+  let offset = size;
+  while (offset > 0) {
+    const chunk = Buffer.allocUnsafe(Math.min(offset, 64 * 1024));
+    offset -= chunk.length;
+    if (read(offset, chunk) !== chunk.length) return null;
+    let end = chunk.length;
+    while (end > 0) {
+      const newline = chunk.lastIndexOf(10, end - 1);
+      const part = chunk.subarray(newline + 1, end);
+      if (newline < 0 && offset > 0) {
+        fragments.push(part);
+        break;
+      }
+      const line = fragments.length ? Buffer.concat([part, ...fragments.reverse()]) : part;
+      fragments.length = 0;
+      const baseline = line.length && matchingBaseline(session, line);
+      if (baseline) return baseline;
+      end = newline;
+    }
+  }
+  return null;
+}
+
 /** Read before creating the native query, so the baseline is exactly what resume restores.
  * Bounded, local-only lookup; never copy transcript text into events or error messages.
  */
@@ -73,22 +109,14 @@ export function claudeResumeUsage(
       }
     }
     if (found.length !== 1) return null;
-    const path = found[0]!;
-    const stat = lstatSync(path);
-    if (stat.size > 32 * 1024 * 1024) return null;
-    const raw = readFileSync(path, "utf8");
-    let baseline: ClaudeUsageBaseline | null = null;
-    for (const line of raw.split("\n")) {
-      if (!line) continue;
-      // Native fBo ignores malformed rows and strips leading NUL padding.
-      try {
-        const row = JSON.parse(line.replace(/^\0+/, ""));
-        if (row?.type === "cost-state" && row.sessionId === session) baseline = costState(row) ?? baseline;
-      } catch {
-        /* Same tolerant row parser as the pinned native loader. */
-      }
+    const fd = openSync(found[0]!, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    try {
+      const stat = fstatSync(fd);
+      if (!stat.isFile()) return null;
+      return readClaudeBaseline(session, stat.size, (start, buffer) => readSync(fd, buffer, 0, buffer.length, start));
+    } finally {
+      closeSync(fd);
     }
-    return baseline;
   } catch {
     return null;
   }
