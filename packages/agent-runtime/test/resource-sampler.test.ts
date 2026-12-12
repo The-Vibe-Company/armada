@@ -1,5 +1,19 @@
 import { expect, test } from "bun:test";
+import { gitWorkInterpreter } from "../src/git-work.ts";
 import { AUTH_HEADER, type Driver, Journal, Runner } from "../src/index.ts";
+
+test("the compiled runtime selects the isolated stdin interpreter for private Git reads", () => {
+  const signal = new AbortController().signal;
+  expect(gitWorkInterpreter(signal)).toEqual([
+    process.execPath,
+    ["--no-install", "--no-env-file", "--config=/dev/null", "-"],
+    {
+      cwd: "/",
+      env: { PATH: "/usr/bin:/bin", HOME: "/home/user", BUN_BE_BUN: "1" },
+      signal,
+    },
+  ]);
+});
 
 test("private Git reads reject invalid scope, busy runtimes and checkpoints without replaying or recording results", async () => {
   const grant = {
