@@ -29,6 +29,7 @@ test("row-only reset preserves relation storage and restores empty rows, identit
       await db.query(`
       select pg_relation_filenode('auth.users') as storage,
              (select count(*) from auth.users) as users,
+             (select count(*) from armada_auth.oauth_device_requests) as devices,
              nextval(pg_get_serial_sequence('public.runtime_commands', 'sequence')) as first_id,
              current_setting('session_replication_role') as trigger_mode
     `)
@@ -36,7 +37,14 @@ test("row-only reset preserves relation storage and restores empty rows, identit
   };
   const db = await connection();
   const initial = await snapshot(db);
-  await db.query("insert into auth.users(id) values ($1)", [crypto.randomUUID()]);
+  const user = crypto.randomUUID();
+  await db.query("insert into auth.users(id) values ($1)", [user]);
+  await db.query(
+    `insert into armada_auth.oauth_device_requests
+       (id, device_hash, user_code, hostname, created_at, expires_at, next_poll_at, state, user_id)
+     values ($1, repeat('a',64), 'test', 'test', now(), now(), now(), 'approved', $2)`,
+    [crypto.randomUUID(), user],
+  );
   await db.query("select nextval(pg_get_serial_sequence('public.runtime_commands', 'sequence'))");
   expect(await snapshot(await connection())).toEqual(initial);
 });

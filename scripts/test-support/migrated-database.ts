@@ -38,25 +38,26 @@ export async function resetMigratedDatabaseRows(db: PGlite, reset: string): Prom
 }
 
 export async function rowResetCommand(db: PGlite) {
-  const tables = await db.query<{ name: string }>(
-    `select format('%I.%I', schemaname, tablename) as name
-     from pg_tables where schemaname in ('public', 'auth')`,
-  );
-  const sequences = await db.query<{ name: string }>(`
-    select distinct format('%I.%I', sn.nspname, s.relname) as name
+  const targets = await db.query<{ statement: string }>(`
+    with recursive tables(oid) as (
+      select t.oid from pg_class t join pg_namespace n on n.oid=t.relnamespace
+      where n.nspname in ('public', 'auth') and t.relkind in ('r', 'p')
+      union
+      select fk.conrelid from pg_constraint fk join tables t on fk.confrelid=t.oid
+      where fk.contype='f'
+    )
+    select format('delete from %I.%I', n.nspname, t.relname) as statement
+    from tables join pg_class t on t.oid=tables.oid join pg_namespace n on n.oid=t.relnamespace
+    union all
+    select distinct format('alter sequence %I.%I restart', sn.nspname, s.relname)
     from pg_class s
     join pg_namespace sn on sn.oid=s.relnamespace
     join pg_depend d on d.classid='pg_class'::regclass and d.objid=s.oid
       and d.refclassid='pg_class'::regclass and d.deptype in ('a','i')
-    join pg_class t on t.oid=d.refobjid
-    join pg_namespace tn on tn.oid=t.relnamespace
-    where s.relkind='S' and tn.nspname in ('public','auth')
+    join tables t on t.oid=d.refobjid
+    where s.relkind='S'
   `);
-  const statements = [
-    "set local session_replication_role=replica",
-    ...tables.rows.map((row) => `delete from ${row.name}`),
-    ...sequences.rows.map((row) => `alter sequence ${row.name} restart`),
-  ];
+  const statements = ["set local session_replication_role=replica", ...targets.rows.map((row) => row.statement)];
   return (
     await db.query<{ command: string }>("select format('do %L', $1::text) as command", [
       `begin\n${statements.join(";\n")};\nend;`,
