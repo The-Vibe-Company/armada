@@ -66,7 +66,7 @@ import { createJobsRunner } from "../src/jobs/runner.ts";
 import { createJobsStore, JOBS_WAKE, recordResumeAuthority } from "../src/jobs/store.ts";
 import { readLaunchAccountDefault } from "../src/launch-account-pool.ts";
 import { launchCredentials } from "../src/launch-credentials.ts";
-import { observeRequest } from "../src/request-observability.ts";
+import { continueRequest, observeRequest } from "../src/request-observability.ts";
 import { createRuntimeCommands } from "../src/runtime-commands.ts";
 import { createRuntimeEnrolments } from "../src/runtime-enrolment.ts";
 import { createRuntimeEvents } from "../src/runtime-events.ts";
@@ -881,6 +881,55 @@ test("a plain Docker launch refuses a draining host even after a long drain", as
     message: expect.stringContaining("draining for uninstall"),
   });
   expect(await counts(f)).toEqual({ sandboxes: 0, claims: 0, jobs: 0, commands: 0 });
+});
+
+test("the operator can distinguish a rejected Docker binding from SQL failure before dispatch", async () => {
+  const f = await fixture();
+  const failure = Object.assign(new Error("private_value"), {
+    name: "PostgresError",
+    errno: "23514",
+    detail: "private_detail",
+    hint: "private_hint",
+  });
+  const failing: Sql = {
+    ...sql,
+    transaction: (work) =>
+      sql.transaction!((tx) =>
+        work({
+          query(q, v) {
+            if (q.includes("select c.id from public.credentials c where c.id=$1 and c.version=$2")) throw failure;
+            return tx.query(q, v);
+          },
+        }),
+      ),
+  };
+  const attempt = async (target: Sql) => {
+    const requestId = randomUUID();
+    const logs: string[] = [];
+    const caught = await continueRequest(
+      requestId,
+      () => f.service(target).launch(f.caller, f.body),
+      (line) => logs.push(line),
+    ).catch((error: unknown) => error);
+    expect(caught).toBeInstanceOf(VaultError);
+    expect(apiFailureCode(caught)).toBe("dependency_unavailable");
+    expect((caught as Error).message).toContain("before dispatch (reservation)");
+    expect(JSON.stringify([logs, caught, (caught as Error).message])).not.toContain("private_");
+    expect(await counts(f)).toEqual({ sandboxes: 0, claims: 0, jobs: 0, commands: 0 });
+    const record = logs.map((line) => JSON.parse(line)).find((entry) => entry.phase === "docker.launch.reservation");
+    expect(record.requestId).toBe(requestId);
+    return { record, message: (caught as Error).message };
+  };
+  const dbFailure = await attempt(failing);
+  await hosts.revoke(f.admin, f.hostId);
+  const denied = await attempt(sql);
+  expect(dbFailure.message).toBe(denied.message);
+  expect(dbFailure.record).toMatchObject({
+    errorClass: "PostgresError",
+    message: "SQLSTATE 23514",
+    causeCode: "transaction_failure",
+  });
+  expect(denied.record.causeCode).toBe("host_binding");
 });
 
 test("admission and bound create roll back together when claim persistence fails; revoked host cannot allocate", async () => {

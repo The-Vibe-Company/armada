@@ -60,7 +60,7 @@ import { DockerMachinePending } from "./docker-machine-adapter.ts";
 import { dockerRepositoryCheckout } from "./docker-repository-checkout.ts";
 import { reservationDatabaseDiagnostic, reservationSql } from "./docker-reservation-sql.ts";
 import { createDockerRuntimeLifecycle, projectDockerPromptReceipt } from "./docker-runtime-lifecycle.ts";
-import { createDockerSandboxService } from "./docker-sandbox-service.ts";
+import { createDockerSandboxService, dockerSandboxDenialCode } from "./docker-sandbox-service.ts";
 import { resolveDockerSnapshot } from "./docker-snapshot-data.ts";
 import { enqueueLaunch } from "./jobs/launch.ts";
 import type { Job, JobContext } from "./jobs/runner.ts";
@@ -778,6 +778,7 @@ export function createDockerLaunchPlacement(sql: Sql, key: string, options: Opti
     } catch (error) {
       recordOperatorDiagnostic(`docker.launch.${reason}`, failureDiagnostic(error), {
         sandboxId: diagnosticSandboxId,
+        causeCode: dockerSandboxDenialCode(error),
       });
       warnLaunchFailure(error, reason, dispatchPossible);
       if (!dispatchPossible) {
@@ -1226,7 +1227,7 @@ export function createDockerLaunchPlacement(sql: Sql, key: string, options: Opti
         warnLaunchFailure(error, reason, true);
         recordOperatorDiagnostic(`docker.launch.${reason}`, failureDiagnostic(error), {
           sandboxId: jobRequest.requestId,
-          causeCode: reason === "runtime_readiness" ? readinessCause : undefined,
+          causeCode: reason === "runtime_readiness" ? readinessCause : dockerSandboxDenialCode(error),
         });
       }
       throw error;

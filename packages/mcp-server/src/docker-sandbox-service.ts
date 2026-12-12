@@ -8,7 +8,7 @@ import {
   type Sql,
   VaultError,
 } from "@armada/core";
-import { admitLaunchPlan, isLaunchTtlSeconds } from "@armada/core/server";
+import { admitLaunchPlan, isLaunchTtlSeconds, retainFailureDiagnostic } from "@armada/core/server";
 import { activeBorrowGrantSql } from "./account-borrows.ts";
 import { admitLaunchAccount } from "./account-capacity.ts";
 import {
@@ -40,14 +40,32 @@ type Reservation = {
   force?: boolean;
 };
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+type Denial =
+  | "input"
+  | "transaction_required"
+  | "transaction_failure"
+  | "visibility"
+  | "host_missing"
+  | "membership"
+  | "reservation_exists"
+  | "credential_binding"
+  | "host_binding"
+  | "snapshot_binding"
+  | "image_retired"
+  | "insert_empty";
+const denialCodes = new WeakMap<Error, Denial>();
+export function dockerSandboxDenialCode(error: unknown) {
+  return error instanceof Error ? denialCodes.get(error) : undefined;
+}
 class DockerSandboxDenied extends Error {
-  constructor() {
+  constructor(code: Denial) {
     super("Docker sandbox denied");
     this.name = "DockerSandboxDenied";
+    denialCodes.set(this, code);
   }
 }
-function deny(): never {
-  throw new DockerSandboxDenied();
+function deny(code: Denial = "input"): never {
+  throw new DockerSandboxDenied(code);
 }
 function id(value: unknown): asserts value is string {
   if (typeof value !== "string" || !uuid.test(value)) deny();
@@ -143,18 +161,19 @@ function record(row: DockerSandboxRow) {
 export function createDockerSandboxService(sql: Sql) {
   async function transaction<T>(work: (tx: Sql) => Promise<T>): Promise<T> {
     try {
-      if (!sql.transaction) deny();
+      if (!sql.transaction) deny("transaction_required");
       return await sql.transaction(work);
     } catch (error) {
       // Only trusted transaction-local placement policy raises public VaultError refusals.
       if (
+        error instanceof DockerSandboxDenied ||
         error instanceof VaultError ||
         error instanceof DockerHostFull ||
         error instanceof DockerHostDraining ||
         error instanceof DockerLimitsRefused
       )
         throw error;
-      return deny();
+      throw retainFailureDiagnostic(new DockerSandboxDenied("transaction_failure"), error);
     }
   }
   async function visible(tx: Sql, actor: Actor, sandboxId: string) {
@@ -167,7 +186,7 @@ export function createDockerSandboxService(sql: Sql) {
         [sandboxId, actor.userId, actor.orgId],
       )
     ).rows[0];
-    return row ?? deny();
+    return row ?? deny("visibility");
   }
   return {
     reserve(
@@ -188,17 +207,17 @@ export function createDockerSandboxService(sql: Sql) {
               `select owner_id,installation_id from public.docker_hosts where id=$1 and org_id=$2`,
               [request.hostId, actor.orgId],
             )
-          ).rows[0] ?? deny();
+          ).rows[0] ?? deny("host_missing");
         // Exclusive prelocks precede the INSERT trigger's SHARE locks and the bound store.
         const members = await tx.query<{ user_id: string }>(
           `select user_id from public.members where org_id=$1 and user_id in ($2,$3) order by user_id for update`,
           [actor.orgId, actor.userId, hint.owner_id],
         );
         const present = new Set(members.rows.map((member) => member.user_id));
-        if (!present.has(actor.userId) || !present.has(hint.owner_id)) deny();
+        if (!present.has(actor.userId) || !present.has(hint.owner_id)) deny("membership");
         await tx.query(`select pg_advisory_xact_lock(hashtextextended($1,0))`, [`docker-reserve:${request.requestId}`]);
         const existing = (await tx.query(`select 1 from public.sandboxes where id=$1`, [request.requestId])).rows[0];
-        if (existing) deny();
+        if (existing) deny("reservation_exists");
         if (selectAccount) request = normalize({ ...input, ...(await selectAccount(tx)) });
         const credential = await tx.query(
           `select c.id from public.credentials c where c.id=$1 and c.version=$2 and c.kind = any($5::public.credential_kind[])
@@ -207,7 +226,7 @@ export function createDockerSandboxService(sql: Sql) {
              or ${activeBorrowGrantSql("c", "$3::uuid", "$4::uuid", "now()")}) for share of c`,
           [request.credentialId, request.credentialVersion, actor.userId, actor.orgId, HARNESS_KINDS[request.harness]],
         );
-        if (!credential.rows.length) deny();
+        if (!credential.rows.length) deny("credential_binding");
         await authorize?.(tx);
         const host =
           (
@@ -217,7 +236,7 @@ export function createDockerSandboxService(sql: Sql) {
              and registration_hash is null and revoked_at is null for update`,
               [request.hostId, actor.orgId, hint.owner_id, hint.installation_id],
             )
-          ).rows[0] ?? deny();
+          ).rows[0] ?? deny("host_binding");
         if (host.draining) throw new DockerHostDraining();
         const snapshot = snapshotId ? await resolveDockerSnapshot(tx, actor, snapshotId) : undefined;
         if (
@@ -226,7 +245,7 @@ export function createDockerSandboxService(sql: Sql) {
             snapshot.image_id !== request.image ||
             snapshot.installation_id !== hint.installation_id)
         )
-          deny();
+          deny("snapshot_binding");
         if (
           !snapshot &&
           request.image.startsWith("sha256:") &&
@@ -238,7 +257,7 @@ export function createDockerSandboxService(sql: Sql) {
             )
           ).rows.length
         )
-          deny();
+          deny("image_retired");
         await admitLaunchPlan(
           () =>
             admitLaunchAccount(
@@ -273,7 +292,7 @@ export function createDockerSandboxService(sql: Sql) {
             generation,
             requestedTtlSeconds: input.ttlSeconds ?? null,
             snapshotId: snapshotId ?? null,
-          })) ?? deny();
+          })) ?? deny("insert_empty");
         return record(row);
       });
     },
