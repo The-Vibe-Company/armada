@@ -43,17 +43,62 @@ Every request body is limited to 128 KiB of serialized JSON: a larger body fails
 
 `launchFromTemplate` accepts the server's `org`, template `id`, optional `revision`, and durable `requestKey`, plus supported prompt/resource overrides. Retain the original key and identical input after uncertain delivery. The result is a receipt with a `requestId` and `state` (`succeeded`, `failed` with a `reason`, or still in progress) or, when golden admission refuses the launch before any request is recorded, a refusal: HTTP 200, `state: "failed"`, a golden `reason` and `message`, and no `requestId`. Nothing was launched in that case. Check `"requestId" in result` before using the receipt. Ordinary launches also support a durable `idempotencyKey` when enabled by the server. Native send operations do not guarantee deduplication even when given a `request_id`.
 
-All methods accept a final `{ signal, timeoutMs }` request option. The per-call `timeoutMs` wins over the client `timeoutMs`; without either, requests stop after five minutes by default. When no per-call `timeoutMs` is passed, `wait` uses at least its server wait plus 30 seconds (`Math.max(clientTimeoutMs, (timeout_seconds + 30) * 1000)`), and `exec` uses at least the longer of five minutes and its command timeout plus 30 seconds, so a short client `timeoutMs` does not abort long `wait` or `exec` calls early. `wait` performs one bounded server wait and returns `timedOut`; call it again when necessary. Logs return one page by default; pass `cursor` into the next call. `follow` is bounded by the request timeout.
+All methods accept a final `{ signal, timeoutMs }` request option. A per-call
+`timeoutMs` wins. Otherwise the client timeout applies, with three exceptions.
+
+- `wait` allows at least the requested wait plus 30 seconds.
+- `exec` allows at least five minutes and at least the command timeout plus 30 seconds.
+- `work.save` allows at least 30 seconds.
+
+With no timeout configured, these three methods use their minimums. Other
+methods default to five minutes. `wait` performs one bounded server wait and
+returns `timedOut`. Call it again when necessary. Logs return one page by
+default. Pass `cursor` into the next call. The request timeout bounds `follow`.
 
 `ArmadaError` exposes a typed `code`, HTTP `status`, optional original `serverCode`, `outcomeUnknown`, and `retryAfterSeconds` when the server asked for a delay. Recognized server codes come from the operation contract and shared API failures. Codes with a dedicated help message use the core’s safe text. Unknown codes are preserved separately; untrusted server messages and details never enter errors. A transport failure (including a connection that fails or times out while a successful response body is being read) is `transport_error`; a successful JSON endpoint response that is not a JSON object is `unknown_response`. A transport failure or server failure during a mutation can mean the operation was accepted: inspect status/receipts before retrying.
 
-For individual JSON requests, automatic retries default to zero. Set `readRetries` (maximum 3) to replay only read-only status, wait, logs, list, outputs and durable agent reads after HTTP 429/502/503/504. For these requests, the client performs no retries when the server asks for a delay (a `Retry-After` header, or `retryAfterSeconds` in the failure body such as a provider rate limit). The caller owns delayed scheduling: wait at least `error.retryAfterSeconds` before trying again. A draining server refuses with HTTP 503 before dispatching anything: that error has code `unavailable` and `outcomeUnknown: false`, so a mutation can be sent again after the delay. These requests never retry transport failures or mutations automatically. A request's timeout and abort signal cover all attempts.
+For individual JSON requests, automatic retries default to zero. Set `readRetries` (maximum 3) to replay only read-only status, wait, logs, list, outputs, work archive reads and durable agent reads after HTTP 429/502/503/504. For these requests, the client performs no retries when the server asks for a delay (a `Retry-After` header, or `retryAfterSeconds` in the failure body such as a provider rate limit). The caller owns delayed scheduling: wait at least `error.retryAfterSeconds` before trying again. A draining server refuses with HTTP 503 before dispatching anything: that error has code `unavailable` and `outcomeUnknown: false`, so a mutation can be sent again after the delay. These requests never retry transport failures or mutations automatically. A request's timeout and abort signal cover all attempts.
 
 `list({ status, externalRef, page, limit })` returns a page of sandbox metadata and a `nextPage` when more results are available. Use `steer({ id, text, request_id })` and `interrupt({ id, request_id })` on the current turn. Use `exec({ id, command, cwd, timeout_seconds, request_id })` to run a command. Inspect its `exitCode`, `timedOut` and `truncated` fields. For runtime operations, keep the same request ID and input if replaying an uncertain result.
 
 On your backend, construct an `Armada` client with the direct Armada server origin in `url` to mint a short-lived sandbox viewer token with `createViewerToken({ id })`. For Armada Cloud, the direct origin is listed in the [onboarding guide](dave-onboarding.md). See [sandbox viewers](api/sandbox-viewer.md) for authorization requirements.
 
 `outputs.list({ id })` lists the stored snapshot of the sandbox's declared outputs directory. `outputs.get({ id, name })` returns a streaming Fetch `Response`. Read its `body` for large files or call `arrayBuffer()` to buffer the bytes. Optional `range` and `ifRange` fields support HTTP range requests. Inspect the response's status, `ETag` and `Content-Range` headers. An unsatisfiable range returns a response with status 416 and the current file size in `Content-Range`. Request cancellation and deadlines apply while streaming. Failures after the response arrives surface when reading the body. See [sandbox outputs](sandbox-outputs.md).
+
+### Save and recover work
+
+After a Docker turn settles, the owner can call `work.save` with
+`SaveWorkInput`. This asks the enrolled runtime to preserve declared
+repositories while it is idle. No model or stop is requested. The SDK
+allows at least 30 seconds unless the caller sets a per-call timeout.
+A `SaveWorkResult` with status `saved` confirms replacement of the previous
+Docker archive. Keep the receipt. A `clean` result keeps the previous copy.
+
+```ts
+const turn = await armada.wait({ id, timeout_seconds: 60 });
+if (
+  turn.id === id && turn.timedOut === false && turn.settled === true &&
+  (turn.status === "ready" || turn.status === "running")
+) {
+  const receipt = await armada.work.save({ id });
+  if (receipt.status === "saved") {
+    // Keep the receipt in your own durable store for later verification.
+    await storeReceipt(id, receipt);
+  }
+}
+```
+
+The owner or an organization admin can use
+`armada.work.get({ id, recovery_id: receipt.recovery_id })` even after the
+Docker host goes offline. Omit `recovery_id` for the latest copy. Unknown
+input fields are rejected so a misspelled ID cannot select the latest copy. The input
+is `RecoverWorkInput`. The `archive` field of `RecoverWorkResult` contains a
+private base64 tar or null. Verify the decoded byte count and SHA-256 against
+the receipt. On an uncertain save, inspect the latest copy before deciding
+whether to save again. Never log the body or extract it automatically.
+See [work preservation](work-preservation.md) for limits and retention.
+
+### Webhooks
 
 Verify outbound webhook signatures against the exact raw request body before parsing JSON:
 

@@ -27,6 +27,78 @@ void dockerInputMatchesCore;
 const dockerPrompt: SandboxStatus["prompt"] = null as DockerSandboxStatus["prompt"];
 void dockerPrompt;
 
+test("work save returns a validated receipt and its private read preserves the selected ID", async () => {
+  const id = crypto.randomUUID();
+  const recovery_id = crypto.randomUUID();
+  const org = crypto.randomUUID();
+  const saved = {
+    status: "saved" as const,
+    generation: "7",
+    recovery_id,
+    bytes: 4096,
+    sha256: "a".repeat(64),
+    saved_at: new Date(0).toISOString(),
+  };
+  const calls: unknown[] = [];
+  const client = new Armada({
+    token: "test",
+    fetch: async (url, init) => {
+      calls.push([new URL(String(url)).pathname, init?.method, JSON.parse(String(init?.body))]);
+      return Response.json(calls.length === 1 ? saved : { archive: null });
+    },
+  });
+  const receipt = await client.work.save({ id, org });
+  expect(receipt).toEqual(saved);
+  if (receipt.status !== "saved") throw Error("save failed");
+  const typo = { id, org, recoveryId: receipt.recovery_id };
+  await expect(client.work.get(typo)).rejects.toBeInstanceOf(TypeError);
+  expect(await client.work.get({ id, org, recovery_id: receipt.recovery_id })).toEqual({ archive: null });
+  expect(calls).toEqual([
+    ["/api/v1/sandbox/save-work", "POST", { id, org }],
+    ["/api/v1/sandbox/recovery", "POST", { id, org, recovery_id }],
+  ]);
+});
+
+test("a save is never retried and an unrecognized receipt is an uncertain outcome", async () => {
+  const id = crypto.randomUUID();
+  let calls = 0;
+  const client = new Armada({
+    token: "test",
+    readRetries: 3,
+    fetch: async () => {
+      calls++;
+      if (calls === 1) return new Response(null, { status: 503 });
+      return Response.json({ status: "saved", archive: "private" }, { status: 202 });
+    },
+  });
+  await expect(client.work.save({ id: "invalid" })).rejects.toBeInstanceOf(TypeError);
+  expect(calls).toBe(0);
+  await expect(client.work.save({ id })).rejects.toMatchObject({ status: 503 });
+  expect(calls).toBe(1);
+  await expect(client.work.save({ id })).rejects.toMatchObject({
+    code: "unknown_response",
+    status: 202,
+    outcomeUnknown: true,
+  });
+  expect(calls).toBe(2);
+});
+
+test("work reads retry only on request and reject malformed archives without disclosing the response", async () => {
+  let calls = 0;
+  const client = new Armada({
+    token: "test",
+    readRetries: 1,
+    fetch: async () =>
+      ++calls === 1
+        ? new Response(null, { status: 502 })
+        : Response.json({ archive: { value: "private" } }, { status: 206 }),
+  });
+  const error = await client.work.get({ id: crypto.randomUUID() }).catch((error: unknown) => error);
+  expect(error).toMatchObject({ code: "unknown_response", status: 206, outcomeUnknown: false });
+  expect(inspect(error)).not.toContain("private");
+  expect(calls).toBe(2);
+});
+
 test("service-token methods use the REST routes and preserve wire field names", async () => {
   const requests: { path: string; body: unknown }[] = [];
   const client = new Armada({

@@ -16,6 +16,7 @@
     "./contract/sandbox": "./src/contract/sandbox.ts",
     "./contract/sandbox-events": "./src/contract/sandbox-events.ts",
     "./contract/sandbox-outputs": "./src/contract/sandbox-outputs.ts",
+    "./contract/sandbox-rest": "./src/contract/sandbox-rest.ts",
     "./contract/sandbox-relay": "./src/contract/sandbox-relay.ts",
     "./contract/sandbox-viewer": "./src/contract/sandbox-viewer.ts",
     "./contract/tokens": "./src/contract/tokens.ts",
