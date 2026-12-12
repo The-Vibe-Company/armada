@@ -123,6 +123,8 @@ test("The advice API collects bounded samples, pins project identity and abstain
     };
   };
   const defaultId = crypto.randomUUID();
+  const dialoutId = crypto.randomUUID();
+  let dialoutLookups = 0;
   const control = {
     authStore: server.auth,
     supabase: { supabaseUrl: "https://unused.test", anonKey: "test" },
@@ -130,12 +132,14 @@ test("The advice API collects bounded samples, pins project identity and abstain
     encryptionKey: ENCRYPTION_KEY,
     data: createSqlData(server.db),
     providers: {
-      resolve: async (target: ProviderTarget) =>
-        createRuntimeProvider(
+      resolve: async (target: ProviderTarget) => {
+        if (target.id === dialoutId) dialoutLookups++;
+        return createRuntimeProvider(
           server.boat.provider,
           target.id === defaultId ? defaultId : physical.id,
           server.boat.provider,
-        ),
+        );
+      },
     },
     now: () => server.clock.now,
   };
@@ -224,4 +228,16 @@ test("The advice API collects bounded samples, pins project identity and abstain
     window: { considered: 1, sufficient: 0 },
     recommendedSize: null,
   });
+  await sql.query(
+    `with image as (
+       insert into goldens(org_id,owner_id,name,visibility,provider,provider_sandbox_id,provider_snapshot_id,modal_workspace,modal_environment,modal_app_id,config)
+       select org_id,owner_id,'dialout-advice','private','modal','master','image','workspace','main','app','{"repos":[],"init":[]}' from sandboxes where id=$3
+       returning id,org_id,owner_id
+     )
+     insert into sandboxes(id,golden_id,org_id,owner_id,provider,provider_sandbox_id,harness,status,runtime_transport,visibility)
+     select $1,id,org_id,owner_id,'modal',$2,'codex','ready','dialout','private' from image`,
+    [dialoutId, dialoutId, id],
+  );
+  expect((await http(token, dialoutId)).status).toBe(200);
+  expect(dialoutLookups).toBe(0);
 });

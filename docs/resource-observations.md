@@ -39,8 +39,8 @@ and shared-host `/proc` totals are not Sandbox observations.
 
 These guest samples are **not** proof of lifetime peak memory or hypervisor
 throttling. Their envelope explicitly reports these limitations. Low average CPU
-alone cannot authorize downsizing. Existing/unknown generations must remain
-unavailable. No monetary savings are calculated.
+alone cannot authorize downsizing. A generation without verified VM identity
+and runtime provenance cannot supply a sample. No monetary savings are calculated.
 
 Recommendation logic requires comparable, complete, fresh sessions and explicit
 current/candidate scheduler-quota evidence in the same unit. It cannot infer
@@ -86,8 +86,9 @@ Apply additive migration 207 **after 206 and before deploying the server**, with
 adds an immutable nullable launch project and service-only bounded observations;
 it never backfills usage or changes existing compute. Regenerated database types
 come from the migrations. Deploy the server with its matching rebuilt runner
-artifact; the new read-only operation is additive to protocol v1. Existing rows
-and unknown runtimes stay unavailable. Rolling the server back leaves nullable
+artifact. The new read-only operation is additive to protocol v1. Existing rows
+with verified runtime evidence but no launch project or requested capacity can
+only report their own readings. Rolling the server back leaves nullable
 columns/table intact and does not resize or stop VM launches already created.
 No production migrations or provider resources are modified by development.
 
