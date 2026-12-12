@@ -15,10 +15,12 @@ import {
 } from "../account-turn-dispatch.ts";
 import type { ModalLaunchHandoff } from "../modal-launch-handoff.ts";
 import { unresolvedResume } from "../modal-launch-handoff.ts";
+import { PERIODIC_OUTPUT_CANDIDATE } from "../output-transfers.ts";
 import { deferTransactionWake, runtimeWakes } from "../wake-bus.ts";
 import { DURABLE_WAKE, type Job, type JobStore } from "./runner.ts";
 
 export const JOBS_WAKE = "jobs";
+export const OUTPUTS_CAPTURE = "outputs_capture";
 
 export function dockerStopPending(sandboxId: string, generation: string, requireDispatchBudget = false) {
   const budget = requireDispatchBudget
@@ -874,6 +876,22 @@ export function createJobsStore(sql: Sql, encryptionKey?: string) {
       );
     },
     enqueueWithDisposition,
+    async enqueueOutputCaptures() {
+      const { rows } = await sql.query(
+        `with candidates as (
+           select id, org_id, lifecycle_generation, created_at,
+             replace(json_build_array('internal',org_id,$1::text,id,lifecycle_generation,'periodic')::text, ', ', ',') as idem
+           from public.sandboxes where ${PERIODIC_OUTPUT_CANDIDATE}
+         )
+         insert into public.jobs(kind, sandbox_id, generation, idem_key, org_id, max_attempts)
+         select $1, id, lifecycle_generation, idem, org_id, 2147483646 from candidates
+         where not exists (select 1 from public.jobs where idem_key=candidates.idem)
+         order by created_at, id limit 128
+         on conflict (idem_key) do nothing returning id`,
+        [OUTPUTS_CAPTURE],
+      );
+      if (rows.length && !deferTransactionWake(sql, JOBS_WAKE)) runtimeWakes.notify(JOBS_WAKE);
+    },
     async enqueue(...args: Parameters<typeof enqueueWithDisposition>) {
       return (await enqueueWithDisposition(...args)).id;
     },
@@ -1053,6 +1071,7 @@ export function createJobsStore(sql: Sql, encryptionKey?: string) {
     claim: (kind: string, owner: string, seconds: number, concurrency: number) => Promise<Job | undefined>;
     enqueue: (...args: Parameters<typeof enqueueWithDisposition>) => Promise<string>;
     enqueueWithDisposition: typeof enqueueWithDisposition;
+    enqueueOutputCaptures: () => Promise<void>;
     modalLaunchJournal: (job: Job, createIfAuthorized?: AuthorizeJournalCreate) => ModalMachineJournal;
     modalDurableVolumeJournal: (job: Job, allocationJobId?: string) => ModalMachineJournal;
     modalFailedLaunchJournal: (

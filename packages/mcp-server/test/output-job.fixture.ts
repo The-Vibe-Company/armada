@@ -1,7 +1,7 @@
 import type { Sql } from "@armada/core/server";
 import { createJobsRunner } from "../src/jobs/runner.ts";
-import { createJobsStore } from "../src/jobs/store.ts";
-import { createSandboxOutputs, OUTPUTS_CAPTURE } from "../src/sandbox-outputs.ts";
+import { createJobsStore, OUTPUTS_CAPTURE } from "../src/jobs/store.ts";
+import { createSandboxOutputs } from "../src/sandbox-outputs.ts";
 
 export function outputJobFixture(sql: Sql, ...args: Tail<Parameters<typeof createSandboxOutputs>>) {
   const service = createSandboxOutputs(sql, ...args);

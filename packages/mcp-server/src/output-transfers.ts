@@ -14,6 +14,10 @@ type ChunkedOutputReader = Required<Pick<Provider, "listOutputEntries" | "readOu
 export const OUTPUT_COLLECTOR_ELIGIBLE = `provider in ('boat','modal','docker') and not application_secret_tainted
   and not ('collector_unsupported' = any(outputs_failure_reasons))`;
 export const LIVE_OUTPUT_CANDIDATE = `(${OUTPUT_COLLECTOR_ELIGIBLE}) and status in ('running','ready') and stopped_at is null`;
+export const PERIODIC_OUTPUT_CANDIDATE = `provider_sandbox_id is not null
+  and not exists(select 1 from public.jobs stop where stop.sandbox_id=sandboxes.id
+    and stop.generation=sandboxes.lifecycle_generation and stop.kind='stop' and stop.state in ('queued','leased'))
+  and (${LIVE_OUTPUT_CANDIDATE})`;
 
 export const CAN_WRITE_LIVE = `status in ('ready','running','stopping')
           or (status='failed' and stop_requested_at is not null and stopped_at is null)`;

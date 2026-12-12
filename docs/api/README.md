@@ -355,8 +355,9 @@ Authorized owners and organization admins can list metadata with
 `GET /api/v1/sandboxes/{id}/outputs` and download bytes with
 `GET /api/v1/sandboxes/{id}/outputs/{encodedName}`.
 
-Only regular files directly in that directory are collected. The snapshot is
-limited to 32 files, 32 KiB per file and 32 KiB total. A directory with more than
+Only regular files directly in that directory are collected. Chunked collection
+supports up to 32 files, 32 MiB per file and 64 MiB total per snapshot. The
+organization budget is 1 GiB. MCP inline reads are limited to 32 KiB. A directory with more than
 4,096 entries is skipped. Armada samples while compute is live and serves the
 last successful capture after stop. A provider-initiated stop can leave writes
 since the last capture unavailable. Sandboxes exposed to application secrets

@@ -6,8 +6,10 @@ import {
   readCollectorEntries,
   type Sql,
 } from "@armada/core/server";
+import { createJobsStore, JOBS_WAKE } from "../src/jobs/store.ts";
 import { captureFinalOutputs, createSandboxOutputs } from "../src/sandbox-outputs.ts";
 import { startServerWorkers } from "../src/server-workers.ts";
+import { runtimeWakes } from "../src/wake-bus.ts";
 import { outputJobFixture } from "./output-job.fixture.ts";
 import { publishedGetResponse } from "./published-response.ts";
 import { rowOnlyDatabase } from "./row-only-database.ts";
@@ -17,16 +19,14 @@ const KEY = Buffer.alloc(32, 7).toString("base64");
 const signal = () => new AbortController().signal;
 const file = (name: string, text: string): OutputFile => ({ name, bytes: new Uint8Array(Buffer.from(text)) });
 
-async function fixture(
-  options: { boatId: string; boatRuntime?: boolean; newer?: boolean } = { boatId: "output_fixture" },
-) {
+async function fixture(options: { boatId: string; boatRuntime?: boolean } = { boatId: "output_fixture" }) {
   const { db, people } = await database();
   const id = crypto.randomUUID();
   await db.query(
-    `insert into sandboxes(id,golden_id,org_id,owner_id,boat_id,harness,status,boat_runtime,created_at)
-    select $1,id,org_id,owner_id,$2,'codex','ready',$3,now()+case when $5 then interval '1 minute' else interval '0' end from goldens
+    `insert into sandboxes(id,golden_id,org_id,owner_id,boat_id,harness,status,boat_runtime)
+    select $1,id,org_id,owner_id,$2,'codex','ready',$3 from goldens
     where owner_id=$4 and visibility='private' limit 1`,
-    [id, options.boatId, options.boatRuntime === true, people.owner, options.newer === true],
+    [id, options.boatId, options.boatRuntime === true, people.owner],
   );
   const sql: Sql = {
     query: (q, p) => db.query(q, p),
@@ -44,6 +44,81 @@ async function fixture(
   };
   return { db, people, id, sql };
 }
+
+test("a launch burst seeds bounded periodic batches with one statement and wake per nonempty sweep", async () => {
+  const { db, sql, id } = await fixture();
+  await db.query(
+    `insert into sandboxes(id,golden_id,org_id,owner_id,boat_id,harness,status,created_at)
+     select gen_random_uuid(),golden_id,org_id,owner_id,'burst_' || n,harness,'ready',created_at + n * interval '1 second'
+     from sandboxes cross join generate_series(1,129) n where id=$1`,
+    [id],
+  );
+  let queries = 0;
+  const counted: Sql = {
+    query: (q, p) => {
+      queries++;
+      return sql.query(q, p);
+    },
+  };
+  const jobs = createJobsStore(counted);
+  const service = createSandboxOutputs(counted, KEY, async () => ({}));
+  const sweep = () => service.enqueueCaptures(jobs, signal());
+  const tally = async () =>
+    (
+      await db.query(
+        `select count(*)::int as total,count(*) filter (where s.boat_id='burst_129')::int as newest
+     from jobs j join sandboxes s on s.id=j.sandbox_id where j.kind='outputs_capture'`,
+      )
+    ).rows[0];
+  let wakes = 0;
+  const unsubscribe = runtimeWakes.subscribe(JOBS_WAKE, () => wakes++);
+  try {
+    await service.enqueueCaptures(jobs, AbortSignal.abort());
+    await createSandboxOutputs(counted, undefined, async () => ({})).enqueueCaptures(jobs, signal());
+    expect(queries).toBe(0);
+    await sweep();
+    expect(await tally()).toEqual({ total: 128, newest: 0 });
+    expect([queries, wakes]).toEqual([1, 1]);
+    await sweep();
+    await sweep();
+    expect(await tally()).toEqual({ total: 130, newest: 1 });
+    expect([queries, wakes]).toEqual([3, 2]);
+  } finally {
+    unsubscribe();
+  }
+});
+
+test("periodic scheduling keeps earlier job keys and skips stop, tainted and unsupported generations", async () => {
+  const { db, sql, id, people } = await fixture();
+  const jobs = createJobsStore(sql);
+  const service = createSandboxOutputs(sql, KEY, async () => ({}));
+  const seed = await jobs.enqueue("outputs_capture", id, 1, "periodic", null, {
+    orgId: people.org,
+    maxAttempts: 2147483646,
+  });
+  const stopping = crypto.randomUUID();
+  await db.query(
+    `insert into sandboxes(id,golden_id,org_id,owner_id,boat_id,harness,status,application_secret_tainted,outputs_failure_reasons)
+     select case when n=1 then $2::uuid else gen_random_uuid() end,golden_id,org_id,owner_id,'excluded_' || n,harness,'ready',n=2,
+       case when n=3 then array['collector_unsupported'] else '{}'::text[] end
+     from sandboxes cross join generate_series(1,3) n where id=$1`,
+    [id, stopping],
+  );
+  await jobs.enqueue("stop", stopping, 1, "stop", null, {
+    orgId: people.org,
+    maxAttempts: 1,
+    deadline: new Date("2099-01-01"),
+  });
+  await service.enqueueCaptures(jobs, signal());
+  expect((await db.query("select id from jobs where kind='outputs_capture'")).rows).toEqual([{ id: seed }]);
+  await db.query("update sandboxes set lifecycle_generation=2 where id=$1", [id]);
+  await service.enqueueCaptures(jobs, signal());
+  expect(
+    (await db.query("select sandbox_id,idem_key from jobs where kind='outputs_capture' and generation=2")).rows,
+  ).toEqual([
+    { sandbox_id: id, idem_key: JSON.stringify(["internal", people.org, "outputs_capture", id, 2, "periodic"]) },
+  ]);
+});
 
 async function admitStop(sql: Sql, id: string, status: "stopping" | "failed") {
   await sql.query(
@@ -506,7 +581,7 @@ test("a hanging provider read yields at the caller deadline, stays tracked and n
 });
 
 async function stalledModalFixture() {
-  const healthy = await fixture({ boatId: "healthy_boat", newer: true });
+  const healthy = await fixture({ boatId: "healthy_boat" });
   const { db, people } = healthy;
   const golden = (
     await db.query<{ id: string }>(
@@ -541,6 +616,8 @@ test("expired Modal lookups leave sampling capacity for a healthy Boat sandbox",
     onLookup();
     return lookups <= 4 ? hold.promise : provider;
   });
+  await service.enqueueCaptures(createJobsStore(sql), signal());
+  await sql.query("update jobs set run_after='infinity' where sandbox_id=$1 and kind='outputs_capture'", [id]);
   try {
     for (const _ of stalled.slice(0, 4)) {
       const entered = Promise.withResolvers<void>();
@@ -553,6 +630,7 @@ test("expired Modal lookups leave sampling capacity for a healthy Boat sandbox",
     }
     expect(await sample(service)).toBe(true);
     expect(lookups).toBe(4);
+    await sql.query("update jobs set run_after=now() where sandbox_id=$1 and kind='outputs_capture'", [id]);
     expect(await sample(service)).toBe(true);
     expect(await names()).toEqual([{ sandbox_id: id, name: "memo.txt" }]);
     expect(lookups).toBe(4);

@@ -718,7 +718,7 @@
     "packages/mcp-server/src/sandbox-extend.ts": 3,
     "packages/mcp-server/src/sandbox-finish.ts": 8,
     "packages/mcp-server/src/sandbox-lifecycle.ts": 11,
-    "packages/mcp-server/src/sandbox-outputs.ts": 36,
+    "packages/mcp-server/src/sandbox-outputs.ts": 35,
     "packages/mcp-server/src/sandbox-pull-requests.ts": 86,
     "packages/mcp-server/src/serve.ts": 9,
     "packages/mcp-server/src/server-request-drain.ts": 4,
