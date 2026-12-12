@@ -128,10 +128,7 @@ async function dispatchSandboxRestControl(
           throw new ToolApiError("dependency_unavailable", "Resource observation persistence is unavailable.");
         const now = options.now ?? (() => new Date());
         const admission =
-          supportsResourceSampling(found.provider) &&
-          found.resourceProject &&
-          found.machineSize?.capacity &&
-          ["ready", "running"].includes(found.status)
+          supportsResourceSampling(found.provider) && ["ready", "running"].includes(found.status)
             ? await store.claim(found.id, now())
             : null;
         if (admission) {

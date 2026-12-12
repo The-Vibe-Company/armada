@@ -334,10 +334,54 @@ test("retention maintenance prunes expired mcp_invalidations and cascading deliv
   ).toEqual([{ event_id: recentId! }]);
 });
 
-test("unknown launch/capacity and arbitrary extra transport fields never become evidence", async () => {
+test.each([
+  { options: { project: null }, reason: "unknown_project" },
+  { options: { size: null }, reason: "unknown_capacity" },
+  { options: { project: null, size: null }, reason: "unknown_project" },
+])("an incomplete launch identity keeps readings on its own sandbox ($reason)", async ({ options, reason }) => {
+  const { summarizeResourceHistory } = await import("../src/resource-advice.ts");
+  const f = await fixture();
+  const id = await f.sandbox(options);
+  const other = await f.sandbox(options);
+  for (const target of [id, other]) {
+    const sample = f.reading(target);
+    await f.store.append(target, sample, now, await f.admit(target, now));
+    expect(await f.store.claim(target, now)).toBeNull();
+  }
+  const history = await f.store.history(id, now);
+  expect(history.sessions.map((s) => s.sandbox.id)).toEqual([id]);
+  expect(summarizeResourceHistory(history, now)).toMatchObject({
+    reason,
+    recommendedSize: null,
+    sampled: { points: 1, capacity: { guestLogicalCpus: 4 } },
+  });
+});
+
+test("bounded history reads keep the target capacity even when it predates the ten latest sessions", async () => {
+  const f = await fixture();
+  const target = await f.sandbox({ created: new Date(now.getTime() - 10000).toISOString() });
+  await f.store.append(target, f.reading(target), now, await f.admit(target, now));
+  for (let i = 0; i < 10; i++) await f.sandbox();
+  let reads = 0;
+  const store = createResourceStore(
+    {
+      query(q, args) {
+        reads++;
+        return sql.query(q, args);
+      },
+    },
+    f.caller,
+  );
+  const history = await store.history(target, now);
+  expect(history.targetObservation?.observation).toEqual(f.reading(target));
+  expect(history.sessions).toHaveLength(10);
+  expect(history.sessions.every((s) => s.observations.length === 0)).toBe(true);
+  expect(reads).toBeLessThanOrEqual(3);
+});
+
+test("unclaimed readings, missing guest capacity and arbitrary extra fields never become evidence", async () => {
   const f = await fixture();
   const unknown = await f.sandbox({ project: null });
-  expect(await f.store.claim(unknown, now)).toBeNull();
   await expect(f.store.append(unknown, f.reading(unknown), now, crypto.randomUUID())).rejects.toMatchObject({
     code: "conflict",
   });

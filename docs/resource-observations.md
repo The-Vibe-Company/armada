@@ -57,7 +57,10 @@ selector is an authorized Armada sandbox ID. Requests collect at most one sample
 with a ten-second cooldown; there is no background workload or model invocation.
 
 New launches pin URL, branch and configured directory from the actual launch
-config. Existing rows are not reconstructed. History selects at most ten sessions
+config. Existing rows are never reconstructed. If either the launch project or
+requested capacity is unknown, the sandbox can still show its own verified guest
+readings. It cannot contribute to another sandbox's history or borrow samples
+from similar launches. Otherwise history selects at most ten sessions
 with the same owner, org, golden, project identity, provider, harness, model,
 effort and requested capacity. Observed guest CPU/memory capacity must also match
 the selected session before samples aggregate. Missing/invalid latest sessions

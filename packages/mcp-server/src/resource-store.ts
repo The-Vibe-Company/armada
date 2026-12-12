@@ -114,7 +114,12 @@ export function createResourceStore(sql: Sql, caller: Caller): ResourceStore {
           observation.runtimeProvenance !== resourceProvenance[row.provider]
         )
           throw conflict();
-        if (!row.resource_project || !row.machine_size?.capacity || !["ready", "running"].includes(row.status))
+        if (
+          row.stop_requested_at ||
+          row.deleted_at ||
+          (row.expires_at && new Date(row.expires_at).getTime() <= now.getTime()) ||
+          !["ready", "running"].includes(row.status)
+        )
           throw conflict();
         const previous = await db.query<{ observation: ProviderResourceObservation; observed_at: string | Date }>(
           `select o.observation,o.observed_at from public.resource_observations o join public.sandboxes s on s.id=o.sandbox_id
@@ -188,53 +193,67 @@ export function createResourceStore(sql: Sql, caller: Caller): ResourceStore {
       const at = validNow(now);
       const selected = await target(sql, id);
       const selectedRecord = mapSandboxRow(selected);
-      if (!selected.resource_project || !selected.machine_size?.capacity)
-        return { target: selectedRecord, targetObservation: null, sessions: [] };
-      const result = await sql.query<SandboxRow>(
-        `select s.* from public.sandboxes s where ${RESOURCE_SAMPLING_VISIBLE} and s.owner_id=$3::uuid and s.org_id=$4::uuid
+      const capacity = selected.machine_size?.capacity;
+      const comparable = !!selected.resource_project && !!capacity;
+      const rows = comparable
+        ? (
+            await sql.query<SandboxRow>(
+              `select s.* from public.sandboxes s where ${RESOURCE_SAMPLING_VISIBLE} and s.owner_id=$3::uuid and s.org_id=$4::uuid
          and s.golden_id=$5::uuid and s.provider=$6::public.sandbox_provider and s.harness=$7::public.harness
          and s.model is not distinct from $8::text and s.reasoning_effort is not distinct from $9::text
          and s.resource_project=$10::text::jsonb and s.machine_size->'capacity'=$11::text::jsonb
          order by s.created_at desc,s.id desc limit 10`,
-        [
-          ...scope,
-          selected.owner_id,
-          selected.org_id,
-          selected.golden_id,
-          selected.provider,
-          selected.harness,
-          selected.model,
-          selected.reasoning_effort,
-          JSON.stringify(selected.resource_project),
-          JSON.stringify(selected.machine_size.capacity),
-        ],
+              [
+                ...scope,
+                selected.owner_id,
+                selected.org_id,
+                selected.golden_id,
+                selected.provider,
+                selected.harness,
+                selected.model,
+                selected.reasoning_effort,
+                JSON.stringify(selected.resource_project),
+                JSON.stringify(capacity),
+              ],
+            )
+          ).rows
+        : [selected];
+      const readings = await sql.query<{
+        sandbox_id: string;
+        observed_at: string | Date;
+        observation: ProviderResourceObservation;
+      }>(
+        `select s.id as sandbox_id,r.observed_at,r.observation
+         from public.sandboxes s cross join lateral (
+           select o.id,o.observed_at,o.observation from public.resource_observations o
+           where o.sandbox_id=s.id and o.observed_at >= $4::timestamptz-interval '14 days'
+             and o.observed_at <= $4::timestamptz
+           order by o.id desc limit (case when s.id=any($3::uuid[]) then 720 else 1 end)
+         ) r where ${RESOURCE_SAMPLING_VISIBLE} and (s.id=any($3::uuid[]) or s.id=$5::uuid)
+         order by s.id,r.id`,
+        [...scope, rows.map((row) => row.id), at, selected.id],
       );
-      const latest = await sql.query<{ observed_at: string | Date; observation: ProviderResourceObservation }>(
-        `select o.observed_at,o.observation from public.resource_observations o join public.sandboxes s on s.id=o.sandbox_id
-         where ${RESOURCE_SAMPLING_VISIBLE} and s.id=$3::uuid and o.observed_at >= $4::timestamptz-interval '7 days' and o.observed_at <= $4::timestamptz order by o.id desc limit 1`,
-        [...scope, id, at],
-      );
-      const latestRow = latest.rows[0];
-      const targetObservation = latestRow
-        ? { at: new Date(latestRow.observed_at).toISOString(), observation: latestRow.observation }
-        : null;
-      const sessions: ResourceHistory["sessions"] = [];
-      for (const row of result.rows) {
-        const readings = await sql.query<{ observed_at: string | Date; observation: ProviderResourceObservation }>(
-          `select o.observed_at,o.observation from public.resource_observations o join public.sandboxes s on s.id=o.sandbox_id
-           where ${RESOURCE_SAMPLING_VISIBLE} and s.id=$3::uuid and o.observed_at >= $4::timestamptz-interval '14 days' and o.observed_at <= $4::timestamptz
-           order by o.id desc limit 720`,
-          [...scope, row.id, at],
-        );
-        sessions.push({
-          sandbox: mapSandboxRow(row),
-          observations: readings.rows.reverse().map((reading) => ({
-            at: new Date(reading.observed_at).toISOString(),
-            activity: "unknown",
-            observation: reading.observation,
-          })),
+      const bySandbox = new Map<string, ResourceHistory["sessions"][number]["observations"]>();
+      for (const reading of readings.rows) {
+        const points = bySandbox.get(reading.sandbox_id) ?? [];
+        points.push({
+          at: new Date(reading.observed_at).toISOString(),
+          activity: "unknown",
+          observation: reading.observation,
         });
+        bySandbox.set(reading.sandbox_id, points);
       }
+      const latest = bySandbox
+        .get(selected.id)
+        ?.findLast((point) => Date.parse(point.at) >= now.getTime() - 7 * 86400000);
+      const targetObservation = latest ? { at: latest.at, observation: latest.observation } : null;
+      const sessions =
+        !comparable && !targetObservation
+          ? []
+          : rows.map((row) => ({
+              sandbox: mapSandboxRow(row),
+              observations: bySandbox.get(row.id) ?? [],
+            }));
       return { target: selectedRecord, targetObservation, sessions };
     },
   };
