@@ -93,6 +93,29 @@ test("SQL worker merging keeps every file once and leaves native or global-mock 
   expect(workerBatches(files, changed, measured).find((batch) => batch.includes(sql[1]!))).toEqual([sql[1]!]);
 });
 
+test("SQL hooks and schema builders reuse separate workers without absorbing long or stateful files", () => {
+  const hook = 'import { useMigratedDatabase } from "./migrated-database.ts"; const get = useMigratedDatabase();';
+  const builder = 'import { openDatabase } from "../../../scripts/db/apply.ts"; const db = await openDatabase();';
+  const sources: Record<string, string> = {
+    "packages/core/test/a.test.ts": builder,
+    "packages/core/test/b.test.ts": builder,
+    "packages/mcp-server/test/c.test.ts": hook,
+    "packages/mcp-server/test/d.test.ts": "const db = rowOnlyDatabase();",
+    "packages/mcp-server/test/e.test.ts": hook,
+    "packages/mcp-server/test/f.test.ts": hook + "spyOn(console, 'warn')",
+    "packages/core/test/g.test.ts": builder + "process.env.NAME = 'temp'",
+    "packages/core/test/h.test.ts": 'import { openDatabase } from "./other.ts"; await openDatabase();',
+  };
+  const files = Object.keys(sources);
+  const batches = workerBatches([...files].reverse(), sources, [], { [files[4]!]: 16 });
+  const shared = batches.filter((batch) => batch.length > 1);
+  expect(shared).toHaveLength(2);
+  expect(shared).toContainEqual(files.slice(0, 2));
+  expect(shared).toContainEqual(files.slice(2, 4));
+  expect(shared.every((batch) => !isolateFiles(batch, sources))).toBe(true);
+  expect(batches.flat().sort()).toEqual([...files].sort());
+});
+
 test("only measured short suites without native, global or database state share isolated workers", () => {
   const short = Array.from({ length: 14 }, (_, i) => `unit-${i}.test.ts`).sort();
   const separate = {

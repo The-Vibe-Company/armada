@@ -69,8 +69,12 @@ Measured short tests (at most 0.5 seconds) without recognized shared state run
 in groups of up to 12 with `--isolate`, giving each file a fresh Bun global.
 The planner charges the full sum of their individual times until measured as a group.
 Database-only core/MCP suites can share bounded workers of at most
-12 files. This reuses the existing immutable migrated schema Blob, never a live
-connection between suites. The measured largest bounded SQL worker used 1.57 GB
+12 files. Fixture suites, including `useMigratedDatabase`, reuse the immutable
+migrated schema Blob. Core suites importing `openDatabase` from the migration
+runner form separate groups. They reuse the compiled PGlite engine and each
+builds its own schema. Every suite retains its own database and close hook.
+Files measured at 15 seconds or longer already occupy about as much time as a
+large SQL group and stay on their own. The measured largest bounded SQL worker used 1.57 GB
 RSS locally; two fit the hosted runner's memory envelope without unbounded
 parallel test discovery. Artifact fixtures use temporary directories.
 Files using explicit process/server/driver/global-mock/environment manipulation
@@ -86,8 +90,9 @@ A grouped worker logs its actual total (`Completed SQL worker in ...: files` or
 `Completed <file> in <seconds>s` format. Recorded weights keep raw isolated-file observations and actual SQL-worker totals
 from completed CI separately. The planner schedules measured workers atomically,
 preserving their membership instead of redistributing fictional per-file costs.
-New/unmeasured SQL cohorts use cold-file sums minus a conservative 1.5-second
-startup credit for each file after the first; estimates are never logged as measurements.
+New fixture groups use cold-file sums minus a 1.5-second startup credit for
+each file after the first. Schema builders keep their full cold-file costs
+until measured together. The log records only actual elapsed time.
 A source change requiring isolation invalidates the entire old cohort automatically.
 Reviewed SQL owners include the direct migrated/row-only helpers and the existing
 `database` and `harness` wrappers. Runtime fixtures/Runner/Journal suites retain

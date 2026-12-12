@@ -60,8 +60,8 @@ export function planShards(
       if (!Number.isFinite(value) || value <= 0) throw new Error(`Invalid test duration: ${path}`);
       return total + value;
     }, 0);
-    // Only a shared SQL worker avoids repeated schema startup.
-    const shared = batch.length > 1 && !isolateFiles(batch, sources);
+    // Schema builders still run their own migrations. Only fixture suites share the migrated image.
+    const shared = batch.length > 1 && sqlOwner(batch[0]!, sources[batch[0]!] ?? "") === "fixture";
     const value = observed ?? (shared ? Math.max(0.1, cold - (batch.length - 1) * 1.5) : cold);
     if (!Number.isFinite(value) || value <= 0) throw new Error(`Invalid worker duration: ${workerKey(batch)}`);
     return value;
@@ -106,16 +106,23 @@ const dedicated =
   /Bun\.(spawn|serve|env|SQL|std(in|out|err))|runtimeFixture|runtime\.fixture|\b(Journal|Runner)\b|captureGitHubAuditLogs|mock\.(module|restore)|\b(CodexDriver|ClaudeDriver|OpencodeDriver)\b|\b(globalThis|console)\b|process\.(env|on|once|chdir|std(in|out|err))|spyOn\(|child_process|test\.concurrent|setSystemTime|Date\.now\s*=/;
 
 /** Reviewed helpers own per-suite SQL/row cleanup, never global hooks or mocks. */
-function shareSqlWorker(file: string, source: string) {
-  return (
-    /^(packages\/(core|mcp-server)\/test\/)/.test(file) &&
-    (/\b(migratedDatabase|openMigratedDatabase|rowOnlyDatabase|rowOnlyConnection)\s*\(/.test(source) ||
-      /import\s*\{[^}]*\b(database|harness)\b[^}]*\}\s*from "\.\/support\.ts"/.test(source))
-  );
+function sqlOwner(file: string, source: string) {
+  if (!/^packages\/(core|mcp-server)\/test\//.test(file)) return;
+  if (
+    file.startsWith("packages/core/test/") &&
+    /import\s*\{[^}]*\bopenDatabase\b[^}]*\}\s*from "\.\.\/\.\.\/\.\.\/scripts\/db\/apply\.ts"/.test(source)
+  )
+    return "schema";
+  if (
+    /\b(migratedDatabase|openMigratedDatabase|rowOnlyDatabase|rowOnlyConnection)\s*\(/.test(source) ||
+    /import\s*\{[^}]*\buseMigratedDatabase\b[^}]*\}\s*from "\.\/migrated-database\.ts"/.test(source) ||
+    /import\s*\{[^}]*\b(database|harness)\b[^}]*\}\s*from "\.\/support\.ts"/.test(source)
+  )
+    return "fixture";
 }
 
 export function isolateFiles(batch: string[], sources: Record<string, string>) {
-  return batch.length > 1 && !shareSqlWorker(batch[0]!, sources[batch[0]!] ?? "");
+  return batch.length > 1 && !sqlOwner(batch[0]!, sources[batch[0]!] ?? "");
 }
 
 export function workerBatches(
@@ -124,14 +131,18 @@ export function workerBatches(
   observations: WorkerObservation[] = [],
   weights: Record<string, number> = {},
 ) {
-  const sql: string[] = [];
+  const sql = { fixture: new Set<string>(), schema: new Set<string>() };
   const short: string[] = [];
   const isolated: string[][] = [];
   for (const file of files) {
     const source = sources[file];
+    const owner = source && sqlOwner(file, source);
     if (!source || processTests.has(file) || dedicated.test(source)) isolated.push([file]);
-    else if (shareSqlWorker(file, source)) sql.push(file);
-    else if (
+    else if (owner) {
+      // A long file already occupies a full SQL worker on hosted runners.
+      if ((weights[file] ?? 0) >= 15) isolated.push([file]);
+      else sql[owner].add(file);
+    } else if (
       (weights[file] ?? 1) <= 0.5 &&
       !/\b(Bun|process|global|window|document)\b/.test(source) &&
       !/^packages\/(agent-runtime|docker-host)\//.test(file) &&
@@ -143,17 +154,17 @@ export function workerBatches(
     else isolated.push([file]);
   }
   const batches: string[][] = [];
-  const remaining = new Set(sql);
-  for (const { files: cohort } of observations) {
-    // Source changes that require isolation invalidate the whole measured cohort.
-    if (cohort.length < 2 || cohort.length > 12 || new Set(cohort).size !== cohort.length) continue;
-    if (!cohort.every((file) => remaining.has(file))) continue;
-    batches.push([...cohort]);
-    for (const file of cohort) remaining.delete(file);
+  for (const remaining of Object.values(sql)) {
+    for (const { files: cohort } of observations) {
+      // Source changes that require isolation invalidate the whole measured cohort.
+      if (cohort.length < 2 || cohort.length > 12 || new Set(cohort).size !== cohort.length) continue;
+      if (!cohort.every((file) => remaining.has(file))) continue;
+      batches.push([...cohort]);
+      for (const file of cohort) remaining.delete(file);
+    }
+    const unmeasured = [...remaining].sort();
+    for (let offset = 0; offset < unmeasured.length; offset += 12) batches.push(unmeasured.slice(offset, offset + 12));
   }
-  const unmeasured = [...remaining].sort();
-  // Bound memory/lifetime without rebuilding the pristine image for every SQL suite.
-  for (let offset = 0; offset < unmeasured.length; offset += 12) batches.push(unmeasured.slice(offset, offset + 12));
   short.sort();
   for (let offset = 0; offset < short.length; offset += 12) batches.push(short.slice(offset, offset + 12));
   return [...batches, ...isolated];
