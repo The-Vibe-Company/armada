@@ -876,7 +876,7 @@
     "scripts/ci/sdk-declarations.ts": 2,
     "scripts/ci/table-owners.ts": 1,
     "scripts/ci/tables.ts": 2,
-    "scripts/ci/unit-shards.ts": 12,
+    "scripts/ci/unit-shards.ts": 11,
     "scripts/cleanup-staging-smoke.ts": 3,
     "scripts/dashboard-read-smoke.test.ts": 2,
     "scripts/dashboard-read-smoke.ts": 1,
