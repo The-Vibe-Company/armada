@@ -31,10 +31,9 @@ jobs:
       - uses: ./.github/actions/setup-bun
       - name: Install locked dependencies
         run: |
+          bun install --frozen-lockfile --omit=optional --ignore-scripts
           if [ "${{ matrix.shard }}" = 1 ]; then
-            bun install --frozen-lockfile
-          else
-            bun install --frozen-lockfile --omit=optional --ignore-scripts
+            bun install --frozen-lockfile --filter armada --ignore-scripts
           fi
       - run: bun scripts/generate-ios-harness.ts --check
         if: matrix.shard == 1

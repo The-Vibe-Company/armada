@@ -1,5 +1,12 @@
 import { expect, test } from "bun:test";
+import manifest from "../../package.json";
+import { OPENCODE_ARTIFACT } from "../../packages/agent-runtime/src/opencode-artifact.ts";
 import { planShards, SHARD_COUNT, validatePlan, workerBatches } from "./unit-shards.ts";
+
+test("the filtered CI install pins both Linux OpenCode test binaries to the runtime artifact", () => {
+  expect(manifest.optionalDependencies?.["opencode-linux-x64"]).toBe(OPENCODE_ARTIFACT.version);
+  expect(manifest.optionalDependencies?.["opencode-linux-arm64"]).toBe(OPENCODE_ARTIFACT.version);
+});
 
 test("balanced shards include new files exactly once without depending on discovery order", () => {
   const files = [
@@ -91,7 +98,7 @@ test("the slowest suite starts first and its sibling worker stays productive", (
   expect(heavy.flat()).toHaveLength(3);
 });
 
-test("the verified OpenCode binary suite stays on the full-install runner even with a large static reserve", () => {
+test("the verified OpenCode binary suite stays on the native runner even with a large static reserve", () => {
   const native = "packages/agent-runtime/test/enrolled-harness.test.ts";
   const files = [native, ...Array.from({ length: 60 }, (_, i) => `unit-${i}.test.ts`)];
   const plan = planShards(files, { [native]: 4 }, { 1: 50 });

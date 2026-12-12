@@ -97,11 +97,13 @@ PR/merge-queue CI uses six unit runners plus one final aggregate (seven, formerl
 ten). PR-ref concurrency keys stay stable across pushes and explicitly cancel
 superseded PR runs; distinct merge-group candidates never cancel each other.
 Static checks no longer pay a separate checkout/Bun/dependency installation.
-Every runner uses the frozen lockfile. Shard 1 installs the full dependency
-tree for native TypeScript, lint and the real pinned OpenCode artifact test.
+Every runner installs the frozen workspace tree without optional dependencies
+or install scripts. Shard 1 then includes optional dependencies of the root
+workspace for native TypeScript, lint and the real pinned OpenCode artifact
+test. The two Linux packages in the root manifest are already dependencies of
+the runtime. Keep their versions aligned with `OPENCODE_ARTIFACT` on upgrades.
 The planner reserves that test on shard 1 and charges its cost to one worker.
-The other five runners omit optional dependencies and skip install scripts.
-Their tests must run without native harness binaries. No test is skipped when
+The other five runners run without native harness binaries. No test is skipped when
 a dependency is missing. Release installs are unchanged.
 
 Static checks retain lint, generated iOS wire parity, strict typecheck and the
