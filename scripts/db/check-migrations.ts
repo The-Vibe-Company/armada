@@ -355,16 +355,15 @@ function checkMigrationSql(paths: string[], base: string, head: string) {
   if (errors.length) throw new Error(errors.join("\n"));
 }
 
-function main() {
-  const base = process.argv[2];
-  if (!base) throw new Error("Usage: bun scripts/db/check-migrations.ts <base-ref> [head-ref]");
-  const headRef = process.argv[3] ?? "HEAD";
-  const head = migrations(headRef);
-  const baseline = migrations(base);
+export function planMigrations(
+  base: string,
+  baseline: ReadonlyMap<string, string>,
+  head: ReadonlyMap<string, string>,
+  now: number,
+) {
   const errors: string[] = [];
   const versions = new Map<string, string>();
   const latest = [...baseline.values()].sort().at(-1);
-  const now = guardNow();
   const newest = formatVersion(new Date(now + FUTURE_WINDOW_MS));
   for (const [path, version] of head) {
     const previous = versions.get(version);
@@ -396,11 +395,17 @@ function main() {
     );
     throw new Error(errors.join("\n"));
   }
-  checkMigrationSql(
-    [...head.keys()].filter((path) => !baseline.has(path)),
-    base,
-    headRef,
-  );
+  return { latest, additions: [...head.keys()].filter((path) => !baseline.has(path)) };
+}
+
+function main() {
+  const base = process.argv[2];
+  if (!base) throw new Error("Usage: bun scripts/db/check-migrations.ts <base-ref> [head-ref]");
+  const headRef = process.argv[3] ?? "HEAD";
+  const head = migrations(headRef);
+  const baseline = migrations(base);
+  const { latest, additions } = planMigrations(base, baseline, head, guardNow());
+  checkMigrationSql(additions, base, headRef);
   console.log(`Migration versions OK (${head.size} files; base ${base}, latest ${latest ?? "none"})`);
 }
 

@@ -881,7 +881,7 @@
     "scripts/dashboard-read-smoke.test.ts": 2,
     "scripts/dashboard-read-smoke.ts": 1,
     "scripts/db/apply.ts": 1,
-    "scripts/db/check-migrations.test.ts": 4,
+    "scripts/db/check-migrations.test.ts": 2,
     "scripts/db/check-migrations.ts": 6,
     "scripts/default-skill-smoke.ts": 2,
     "scripts/dev.ts": 1,
