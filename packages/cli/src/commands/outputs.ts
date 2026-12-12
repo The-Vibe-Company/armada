@@ -1,10 +1,10 @@
-import { link, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { AuthError } from "@armada/auth";
 import { GoldenError } from "@armada/core";
 import { sandboxOutputOperations } from "@armada/core/contract/sandbox-outputs";
 import { acceptedOptions, flag, parseArgs, single, uuid } from "../args.ts";
 import { resolveSandboxId } from "../current-sandbox.ts";
+import { publishDownload } from "../private-download.ts";
 import { createArmadaSdkReader } from "../sdk-session.ts";
 import type { Command } from "./command.ts";
 
@@ -60,30 +60,7 @@ const outputs: Command["run"] = async (argv, { io, deps, auth }) => {
     await response.body?.cancel();
     throw new AuthError("Armada did not return a complete output file.", "unavailable");
   }
-  let temporaryDir: string | undefined;
-  try {
-    await mkdir(dir, { recursive: true });
-    temporaryDir = await mkdtemp(join(dir, ".armada-output-"));
-    const temporaryFile = join(temporaryDir, "download");
-    await writeFile(temporaryFile, "", { mode: 0o600 });
-    if (response.body) await Bun.write(temporaryFile, response);
-    try {
-      await link(temporaryFile, path);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException)?.code === "EEXIST")
-        throw new AuthError(
-          `Output file ${JSON.stringify(path)} already exists. Choose a different destination directory or remove the existing file.`,
-          "conflict",
-        );
-      throw error;
-    }
-  } catch (error) {
-    if (error instanceof AuthError) throw error;
-    throw new AuthError("Could not save the sandbox output. Check the destination and retry.", "unavailable");
-  } finally {
-    if (temporaryDir) await rm(temporaryDir, { recursive: true, force: true });
-    if (response.body && !response.bodyUsed) await response.body.cancel().catch(() => {});
-  }
+  await publishDownload(path, response);
   io.out(json ? `${JSON.stringify({ path })}\n` : `Saved ${JSON.stringify(path)}.\n`);
   return 0;
 };

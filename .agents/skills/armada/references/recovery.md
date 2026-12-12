@@ -38,8 +38,12 @@ not establish a successful agent outcome.
   and a pushed branch/PR independently before claiming recovery or stopping again.
   A new snapshot launch is a new environment, not recovery of the old disk.
 
-There is no standalone CLI `resume`/`recover` command or general archive
-extraction command. For a retained stopped Docker sandbox restart without
+For a confirmed private save, `armada work download --receipt receipt.json -o work.tar`
+checks the exact copy, including when a Docker host is offline. Use
+`armada work download SANDBOX -o work.tar` for the latest available archive.
+Protect it as sensitive and treat its paths, links and contents as untrusted.
+Download before deletion or host cleanup. No automatic extraction or
+cross-host resume occurs. For a retained stopped Docker sandbox restart without
 starting a new prompt turn, use the owner REST route `POST /api/v1/sandbox/resume`
 with `id` and a `request_id` UUID (reusing that UUID after an uncertain outcome).
 For explicit runtime checkpoint resume that queues a prompt turn, use

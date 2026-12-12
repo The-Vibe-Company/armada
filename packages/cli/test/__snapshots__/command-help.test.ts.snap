@@ -72,6 +72,10 @@ Interactive & Relay:
                                            Read or follow (-f) agent events
   armada outputs [NAME] [-o DIR] [--id ID] [--org UUID] [--json]
                                            List or download saved sandbox outputs
+  armada work save [sandbox-id] [--after [--timeout S]] [--org UUID] [--json]
+                                           Save Git changes from an idle Docker sandbox
+  armada work download [sandbox-id] -o FILE [--receipt JSON_FILE] [--org UUID] [--json]
+                                           Download a private archive and optionally verify it
 
 Templates & Snapshots:
   armada template --help                   Inspect and launch published template versions
@@ -310,6 +314,26 @@ List saved outputs for the current sandbox or the sandbox selected with --id.
 With NAME, download the file into DIR (default the current directory).
 Choose a directory without a file of the same name.
 Use --org to scope sandbox prefix lookup.
+"
+`;
+
+exports[`armada work help preserves its output 1`] = `
+"Usage: armada work save [sandbox-id] [--after [--timeout S]] [--org UUID] [--json]
+       armada work download [sandbox-id] -o FILE [--receipt JSON_FILE] [--org UUID] [--json]
+Save Git changes from the owner's idle Docker sandbox without stopping compute.
+--after waits once for the current turn (1–600 seconds, default 60).
+Requires declared repositories and a launch without application secrets.
+The tar must fit 2 MiB and compress to at most 720 KiB. Ignored files are excluded.
+A new save replaces the previous Docker copy. A clean result keeps the old one.
+Keep each JSON receipt in a new file outside the disposable host.
+Download writes a private tar to a new file without extracting it. By default
+it reads the latest archive. Use the JSON receipt to select and verify a save.
+The receipt supplies the sandbox ID. Otherwise the current sandbox is used
+when no ID is given. Download before deleting the sandbox.
+
+Save after a turn, then download if the receipt says "saved".
+  armada work save SANDBOX_UUID --after --json > receipt.json
+  armada work download --receipt receipt.json -o work.tar
 "
 `;
 
