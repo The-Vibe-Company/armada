@@ -1111,7 +1111,7 @@ logical capacity cannot repair unavailable storage.
 
 Apply `20261114160000_docker_available_resources.sql` through the authorized
 release path before deploying the server, then upgrade the host daemon.
-Each poll samples Linux MemAvailable and one-minute load, plus the current
+Polls use a background sample of Linux MemAvailable and one-minute load, plus the current
 registration's labelled running sandbox containers using
 [Docker stats](https://docs.docker.com/reference/cli/docker/container/stats/).
 The CLI's memory metric excludes inactive file cache. Linux MemAvailable includes
@@ -1119,12 +1119,18 @@ reclaimable memory. Armada credits back its working-set memory and CPU use to
 avoid charging its running agents twice. Unrelated containers and host processes
 consume the remaining headroom.
 Snapshot builders are conservatively treated as other work during their build.
+Linux shares a completed scan for one second across bursts of polls. Up to 32
+container stats requests run concurrently. A slow request occupies only one slot.
+Until the first result, or if a refresh stalls for 60 seconds, the daemon
+reports zero automatic headroom and shortens held polls to one second.
 
 Headroom decreases immediately and recovers through a quarter-weight EWMA
-on successful polls (at least every 20 seconds while idle), snapping within 0.05 CPU /
-16 MiB to avoid permanently losing an integer boundary slot. This deliberately
-favors safety over instant recovery after a load spike. Sampling errors report
-zero headroom, not invented free hardware; cleanup remains available.
+on successful samples, snapping within 0.05 CPU /
+16 MiB to avoid permanently losing an integer boundary slot. A failed
+container scan can only reduce the last headroom estimate and credits no
+container usage. Missing host measurements report zero headroom. Cleanup
+remains available. HTTP refusals include the status code in daemon logs
+without the response body.
 These are estimates, not reservations against unrelated workloads; Docker's
 per-container caps remain the enforcement boundary.
 

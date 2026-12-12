@@ -2988,7 +2988,7 @@ test("held polls report running work without retrying a refused request", async 
   expect(bodies).toHaveLength(1);
   expect(startupPreferences).toEqual(["1"]);
   expect(bodies[0]).not.toHaveProperty("preferStartup");
-  expect(bodies[0]).toMatchObject({ waitSeconds: 20, running: [running], resumeClaimProtocol: 1 });
+  expect(bodies[0]).toMatchObject({ waitSeconds: 1, running: [running], resumeClaimProtocol: 1 });
   expect(bodies[0]).not.toHaveProperty("skipSnapshots");
 });
 
@@ -3611,4 +3611,52 @@ test("macOS polls for cleanup while VM capacity is unknown and reports only veri
   await afterRefresh();
   await poll();
   verifyReport({ ...verified, availableCpus: 0, availableMemoryBytes: 0 }, 0);
+});
+
+test("Linux poll bursts share resource scans and expire stale capacity without blocking cleanup", async () => {
+  const state = await fixture().store.load();
+  let time = 0;
+  let scans = 0;
+  const reports: { resources: DockerHostResources; waitSeconds: number }[] = [];
+  const stalled = Promise.withResolvers<DockerHostResources>();
+  const api = httpApi(
+    (async (_url, init) => {
+      reports.push(JSON.parse(String(init?.body)));
+      return Response.json({ job: null });
+    }) as typeof fetch,
+    async () =>
+      ++scans === 1
+        ? { cpus: 4, memoryBytes: 12 * GIB, availableCpus: 4, availableMemoryBytes: 12 * GIB }
+        : stalled.promise,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    "linux",
+    () => time,
+  );
+  const poll = () => api.poll(state, { waitSeconds: 20 });
+  await poll();
+  expect(reports[0]?.waitSeconds).toBe(1);
+  expect(dockerResourcePolicy(reports[0]!.resources).capacity).toBe(0);
+  for (let i = 0; i < 100; i++) await poll();
+  expect(scans).toBe(1);
+  expect(reports.at(-1)?.waitSeconds).toBe(20);
+  expect(dockerResourcePolicy(reports.at(-1)!.resources).capacity).toBe(2);
+  time = 1000;
+  await poll();
+  expect(scans).toBe(2);
+  time = 60_000;
+  await poll();
+  expect(dockerResourcePolicy(reports.at(-1)!.resources).capacity).toBe(0);
+  time = 61_000;
+  stalled.resolve({ cpus: 4, memoryBytes: 12 * GIB, availableCpus: 4, availableMemoryBytes: 12 * GIB });
+  await new Promise((resolve) => setImmediate(resolve));
+  await poll();
+  expect(dockerResourcePolicy(reports.at(-1)!.resources).capacity).toBe(0);
+  time += 1000;
+  await poll();
+  await new Promise((resolve) => setImmediate(resolve));
+  await poll();
+  expect(dockerResourcePolicy(reports.at(-1)!.resources).capacity).toBe(2);
 });

@@ -28,7 +28,7 @@ import { DOCKER_OUTPUT_DIRECTORY_MISSING } from "../../core/src/docker-output-ar
 import { type DockerHostResources, dockerHostResources } from "../../core/src/docker-resources.ts";
 import { OUTPUT_ARCHIVE_LIMIT } from "../../core/src/sandbox-output-limits.ts";
 import { VERSION } from "../../core/src/version.ts";
-import { unverifiedVmResources } from "./availability.ts";
+import { noHeadroom, unverifiedVmResources } from "./availability.ts";
 import { createDockerContainerInventory } from "./container-inventory.ts";
 import {
   type Api,
@@ -243,25 +243,41 @@ export function hostFailureClass(error: unknown) {
   return error instanceof Error ? "Error" : "Unknown";
 }
 
-function backgroundSample<T>(sample: (state: State) => Promise<T>, interval: number, failed: (error: unknown) => void) {
+export function hostFailureDetails(error: unknown) {
+  return {
+    errorClass: hostFailureClass(error),
+    ...(error instanceof HostRequestDenied ? { httpStatus: error.status } : {}),
+  };
+}
+
+function backgroundSample<T>(
+  sample: (state: State) => Promise<T>,
+  interval: number,
+  failed: (error: unknown) => void,
+  now = () => performance.now(),
+  maxAge = Infinity,
+) {
   let value: T | undefined;
   let pending = false;
   let next = 0;
+  let expires = 0;
   return (state: State) => {
-    if (!pending && performance.now() >= next) {
+    if (!pending && now() >= next) {
+      const started = now();
       pending = true;
       void Promise.resolve()
         .then(() => sample(state))
         .then((result) => {
           value = result;
+          expires = started + maxAge;
         })
         .catch(failed)
         .finally(() => {
-          next = performance.now() + interval;
+          next = now() + interval;
           pending = false;
         });
     }
-    return value;
+    return now() < expires ? value : undefined;
   };
 }
 
@@ -274,8 +290,17 @@ export function httpApi(
   inventory?: { engine: DockerEngineClient; failed(phase: InventoryPhase, error: unknown): void },
   probeFailed: (phase: string, error: unknown) => void = () => {},
   platform = process.platform,
+  now = () => performance.now(),
 ) {
-  const resourceSample = resources && backgroundSample(resources, 0, (error) => probeFailed("availability", error));
+  const resourceSample =
+    resources &&
+    backgroundSample(
+      resources,
+      platform === "linux" ? 1000 : 0,
+      (error) => probeFailed("availability", error),
+      now,
+      60_000,
+    );
   const diskSample = diskFreeBytes && backgroundSample(diskFreeBytes, 0, (error) => probeFailed("disk_free", error));
   const stoppedSample =
     stoppedBytes && backgroundSample(stoppedBytes, 60_000, (error) => probeFailed("stopped_usage", error));
@@ -484,9 +509,18 @@ export function httpApi(
       };
       const disk = diskFreeBytes ? { diskFreeBytes: diskSample?.(state) ?? null } : {};
       const stopped = stoppedBytes ? { stoppedSandboxBytes: stoppedSample?.(state) ?? null } : {};
+      const sample = resourceSample?.(state);
+      const unverified = resourceSample && !sample;
       const sampledResources =
-        resourceSample?.(state) ?? (platform === "darwin" ? unverifiedVmResources : dockerHostResources());
-      const waitSeconds = options?.saturated ? undefined : options?.waitSeconds;
+        sample ??
+        (platform === "darwin"
+          ? unverifiedVmResources
+          : { ...dockerHostResources(), ...(unverified ? noHeadroom : {}) });
+      const waitSeconds = options?.saturated
+        ? undefined
+        : unverified && options?.waitSeconds
+          ? 1
+          : options?.waitSeconds;
       return await poll(
         {
           ...body,

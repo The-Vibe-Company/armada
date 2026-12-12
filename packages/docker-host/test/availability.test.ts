@@ -153,3 +153,62 @@ test("macOS withholds unknown VM capacity and preserves verified totals if Engin
   expect(await sample(state)).toEqual({ cpus: 2, memoryBytes: 8 * GIB, availableCpus: 0, availableMemoryBytes: 0 });
   expect(failures).toHaveLength(3);
 });
+
+test("failed collection cannot replay idle capacity under Linux memory pressure", async () => {
+  let available = 16 * GIB;
+  const sample = createAvailabilitySampler(
+    createDockerEngineClient("unix:///test.sock", {
+      async fetch() {
+        return available < 16 * GIB ? new Response(null, { status: 503 }) : Response.json([]);
+      },
+    }),
+    undefined,
+    {
+      platform: "linux",
+      resources: () => ({ cpus: 8, memoryBytes: 16 * GIB }),
+      observeLinux: async () => {
+        if (available < 0) throw Error("missing meminfo");
+        return { memAvailable: available, load: 0 };
+      },
+    },
+  );
+  const state = { installationId: "installation", hostId: "host" } as State;
+  expect(dockerResourcePolicy(await sample(state)).capacity).toBe(3);
+  available = GIB;
+  expect(dockerResourcePolicy(await sample(state)).capacity).toBe(0);
+  available = -1;
+  expect(await sample(state)).toMatchObject({ availableCpus: 0, availableMemoryBytes: 0 });
+});
+
+test.each([10, 25, 50, 100])(
+  "samples %i containers without waiting on the slowest probe in each group",
+  async (count) => {
+    const Labels = { "dev.armada.machine.installation": "installation", "dev.armada.machine.host": "host" };
+    const rows = Array.from({ length: count }, (_, i) => ({ Id: i.toString(16).padStart(64, "0"), Labels }));
+    const first = Promise.withResolvers<void>();
+    let probes = 0,
+      active = 0,
+      peak = 0;
+    const sample = createAvailabilitySampler(
+      createDockerEngineClient("unix:///test.sock", {
+        async fetch(url) {
+          if (new URL(url).pathname === "/containers/json") return Response.json(rows);
+          peak = Math.max(peak, ++active);
+          if (++probes === 1) await first.promise;
+          else await Promise.resolve();
+          active--;
+          return Response.json({ cpu_stats: { cpu_usage: { total_usage: 1 } }, memory_stats: { usage: 1024 } });
+        },
+      }),
+      undefined,
+      { platform: "linux", observeLinux: async () => ({ memAvailable: 0, load: 0 }) },
+    );
+    const result = sample({ installationId: "installation", hostId: "host" } as State);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    const started = probes;
+    first.resolve();
+    expect((await result).availableMemoryBytes).toBe(count * 1024);
+    expect(started).toBe(count);
+    expect(peak).toBe(Math.min(count, 32));
+  },
+);
