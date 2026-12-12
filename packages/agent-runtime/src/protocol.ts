@@ -170,6 +170,7 @@ export type RunnerRequest = { version: 1; requestId: string; sandboxId: string }
   | { op: "configureGitHub"; configuration: GitHubBrokerConfiguration | null }
   | { op: "extendCommandAuthority"; epoch: string; expiresAt: number }
   | { op: "resourceObservation" }
+  | { op: "readGitWork"; directories: string[] }
   | { op: "readOutputs"; part?: OutputChunkRequest | null }
   | ConfigureMcpRequest
   | InstallOrchestratorEpochRequest

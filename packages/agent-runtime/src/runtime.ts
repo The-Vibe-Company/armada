@@ -7,6 +7,7 @@ import { validateHarnessCwd } from "./cwd.ts";
 import { validateDurableActorEvent } from "./durable-actor-driver.ts";
 import { HarnessError, RequestRefused } from "./errors.ts";
 import { execCredentialValues, validateExecEnvironment, validateExecReadables } from "./exec-env.ts";
+import { readGitWork } from "./git-work.ts";
 import { githubRuntimeEnvironment } from "./github-tools.ts";
 import { checkpointIdentityKey } from "./identity.ts";
 import type { Journal } from "./journal.ts";
@@ -361,6 +362,27 @@ export class Runner {
         const result = await sampleVmResources();
         return Response.json({ version: 1, requestId: r.requestId, result });
       }
+      if (r.op === "readGitWork") {
+        if (
+          !this.execution.enrolled ||
+          this.credentialFreeBuilder ||
+          this.execution.durableActor ||
+          r.requestId.length > 128 ||
+          Object.keys(r).some((key) => !["version", "requestId", "sandboxId", "op", "directories"].includes(key))
+        )
+          throw Error("invalid_request");
+        const busy = () =>
+          this.closing ||
+          this.barrier ||
+          this.journal.checkpointPending(this.grant) ||
+          this.active.size ||
+          this.commands.size ||
+          this.resumingNative;
+        if (busy()) throw Error("sandbox_not_ready");
+        const result = await this.trackCommand(readGitWork(this.execChildren, r.directories, request.signal));
+        if (busy() || Date.now() >= this.grant.expiresAt) throw Error("sandbox_not_ready");
+        return Response.json({ version: 1, requestId: r.requestId, result });
+      }
       if (r.op === "readOutputs") {
         if (
           this.credentialFreeBuilder ||
@@ -409,6 +431,7 @@ export class Runner {
           | "configureReadableVariables"
           | "testModelConnection"
           | "resourceObservation"
+          | "readGitWork"
           | "readOutputs"
           | "installOrchestratorEpoch"
           | "scrubOrchestratorEpoch";
