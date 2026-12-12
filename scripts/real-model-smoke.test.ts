@@ -36,6 +36,8 @@ test.each([
   const timeouts = new Map<string, number[]>();
   const timeout = spyOn(AbortSignal, "timeout");
   let now = 0;
+  const bothWaiting = Promise.withResolvers<void>();
+  const waitDeadlines: number[] = [];
   const launches: { provider: string; credentialId: string }[] = [];
   let dockerAllocation: { id: string; externalRef: string } | undefined;
   const sent: string[] = [];
@@ -63,6 +65,9 @@ test.each([
         timeouts.set(request, values);
       }
       switch (path) {
+        case "/api/v1/docker/hosts/list":
+          expect(body).toEqual({ org: docker.org });
+          return Response.json({ hosts: [{ id: docker.hostId.toUpperCase(), state: "online" }] });
         case "/api/v1/sandbox/launch":
           if (body.provider === "docker") {
             expect(body.idempotencyKey).toBe(body.externalRef);
@@ -106,7 +111,12 @@ test.each([
           return Response.json({ promptId: body.id });
         case "/api/v1/sandbox/wait":
           if (scenario === "wait request reaches the model deadline") {
-            now += budgets(body.id === id(7) ? "docker" : "modal").real_model_wait ?? 120_000;
+            waitDeadlines.push(now + (budgets(body.id === id(7) ? "docker" : "modal").real_model_wait ?? 120_000));
+            if (waitDeadlines.length === 2) {
+              now = Math.max(...waitDeadlines);
+              bothWaiting.resolve();
+            }
+            await bothWaiting.promise;
             throw new DOMException("Timed out", "TimeoutError");
           }
           return Response.json({
@@ -142,6 +152,7 @@ test.each([
     },
   }).finally(() => timeout.mockRestore());
   if (scenario === "finished with complete text") {
+    expect(timeouts.get("list")).toEqual([5000]);
     const providers = ["modal", "docker"];
     for (const [request, step, fallback] of [
       ["launch", "real_model_launch", 600_000],
@@ -184,6 +195,47 @@ test.each([
   expect(receipts.filter((row) => row.model === "real").map((row) => row.provider)).toEqual(["modal", "docker"]);
   expect(receipts.filter((row) => row.step === "real_model_wait").map((row) => row.code)).toEqual([code, code]);
 });
+
+test.each([
+  { state: "revoked", code: "docker_host_revoked" },
+  { state: "pending", code: "docker_host_pending" },
+  { state: "unlisted", code: "docker_host_unlisted" },
+  { state: "private_state", code: "invalid_response" },
+])(
+  "the real-model lane refuses host state $state before launch without selecting a sibling",
+  async ({ state, code }) => {
+    const calls: string[] = [];
+    const logs: string[] = [];
+    const result = await postDeploySmoke(env, ["--real-model"], {
+      now: () => 0,
+      sleep: async () => {
+        throw new Error("Unexpected observation");
+      },
+      out: (line) => logs.push(line),
+      fetch: async (url, init) => {
+        const path = new URL(url).pathname;
+        const body = JSON.parse(String(init.body));
+        calls.push(body.provider ?? path);
+        if (path === "/api/v1/docker/hosts/list") {
+          const hosts = [{ id: id(10), state: "online", name: "private_name" }];
+          if (state !== "unlisted") hosts.push({ id: docker.hostId, state, name: "private_name" });
+          return Response.json({ hosts });
+        }
+        return Response.json({ error: { code: "forbidden" } }, { status: 403 });
+      },
+    });
+    expect(result).toBe(false);
+    expect(calls.sort()).toEqual(["/api/v1/docker/hosts/list", "modal"]);
+    const failure = logs
+      .filter((line) => line.startsWith("{"))
+      .map((line) => JSON.parse(line))
+      .find((r) => r.step === "real_model_launch" && r.provider === "docker");
+    expect(failure).toMatchObject({ pass: false, code });
+    expect(failure).not.toHaveProperty("launchResponse");
+    expect(logs.join(" ")).not.toContain("private_");
+    expect(logs.join(" ")).not.toContain(docker.hostId);
+  },
+);
 
 test("real-model staging smoke refuses a missing provider before allocating", async () => {
   const receipts: Record<string, unknown>[] = [];
@@ -242,6 +294,8 @@ test.each([
     fetch: async (url, init) => {
       const body = JSON.parse(String(init.body));
       switch (new URL(url).pathname) {
+        case "/api/v1/docker/hosts/list":
+          return Response.json({ hosts: [{ id: docker.hostId, state: "offline" }] });
         case "/api/v1/sandbox/launch":
           if (body.provider === "docker") return Response.json({ sandbox: { id: id(7), status: "starting" } });
           return Response.json({
