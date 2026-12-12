@@ -10,7 +10,7 @@ import {
 } from "@armada/core/server";
 import { dockerRuntimeConfiguration } from "../src/docker-runtime-configuration.ts";
 import { runtimeConfiguration } from "../src/runtime-configuration.ts";
-import { createRuntimeEnrolments } from "../src/runtime-enrolment.ts";
+import { createRuntimeEnrolments, scopedRuntimeSql } from "../src/runtime-enrolment.ts";
 import { createRuntimeEvents } from "../src/runtime-events.ts";
 import { createRuntimeModelAccess } from "../src/runtime-model-access.ts";
 import { createRuntimeNativeAuth } from "../src/runtime-native-auth.ts";
@@ -58,6 +58,43 @@ async function fixture() {
     validator.withSession(active.runtimeToken, active.epoch, async (_tx, scope) => scope);
   return { db, people, host, installation, id, sql, validator, issuer, input, issue, enrol, session };
 }
+
+test("Docker runtime reads lock members, the bound host, the sandbox and the runtime in four statements", async () => {
+  const f = await fixture();
+  const statements: string[] = [];
+  const reader = createRuntimeEnrolments(
+    {
+      ...f.sql,
+      transaction: (work) =>
+        f.sql.transaction!((tx) =>
+          work({
+            query(text, values) {
+              statements.push(text);
+              return tx.query(text, values);
+            },
+          }),
+        ),
+    },
+    ENCRYPTION_KEY,
+  );
+  const locks = () => {
+    const batch = statements.splice(0);
+    expect(batch).toHaveLength(4);
+    expect(batch[0]).toContain("for share of m");
+    expect(batch[1]).toContain("public.mcp_actor_epochs");
+    expect(batch[1]).toContain("for share of h");
+    expect(batch[2]).toContain("for update of s");
+    expect(batch[3]).toContain("for update");
+  };
+  const { enrolmentToken } = await f.issue();
+  expect(await reader.withBootstrap(enrolmentToken, async (_tx, scope) => scope.sandboxId)).toBe(f.id);
+  locks();
+  const active = await f.validator.enrol(enrolmentToken);
+  expect(await reader.withSession(active.runtimeToken, active.epoch, async (_tx, scope) => scope.sandboxId)).toBe(f.id);
+  locks();
+  expect(await reader.withOwner(f.id, f.people.owner, async (_tx, scope) => scope.epoch)).toBe(active.epoch);
+  locks();
+});
 
 // Docker has no public issuer. This boundary owns opt-in, retained validation and transport reuse.
 test("Docker issuance is trusted opt-in; default validators exchange once, journal and fence replacement", async () => {
@@ -257,6 +294,20 @@ test("source membership prelocks cannot authorize a later transaction after issu
     ),
   ).rejects.toThrow("runtime_enrolment_denied");
   expect(committed).toBe(false);
+});
+
+test("Docker runtime host validation keeps the issuer epoch captured before a credential operation", async () => {
+  const f = await fixture();
+  const active = await f.enrol();
+  await f.sql.transaction!(async (tx) => {
+    const source = await f.validator.lockSourceMembers(tx, f.id, f.people.owner);
+    const reader = createRuntimeEnrolments(scopedRuntimeSql(tx), ENCRYPTION_KEY);
+    const read = () =>
+      reader.withSession(active.runtimeToken, active.epoch, async (_tx, scope) => scope.sandboxId, source);
+    expect(await read()).toBe(f.id);
+    await tx.query("update members set role='admin' where org_id=$1 and user_id=$2", [f.people.org, f.people.member]);
+    await expect(read()).rejects.toThrow("runtime_enrolment_denied");
+  });
 });
 
 async function configurationFixture(f: Awaited<ReturnType<typeof fixture>>) {
