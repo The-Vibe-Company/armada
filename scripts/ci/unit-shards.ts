@@ -45,12 +45,12 @@ export function planShards(
   sources: Record<string, string> = {},
   observations: WorkerObservation[] = [],
 ) {
-  const shards: string[][] = Array.from({ length: SHARD_COUNT }, () => []);
+  const shards: string[][][] = Array.from({ length: SHARD_COUNT }, () => []);
   const loads = shards.map((_, index) => {
     const shard = index + 1;
     const seconds = staticReserve[shard] ?? 0;
     if (!Number.isFinite(seconds) || seconds < 0) throw new Error(`Invalid static reserve for shard ${shard}`);
-    return seconds;
+    return Array.from({ length: WORKERS_PER_SHARD }, () => seconds);
   });
   const measured = new Map(observations.map((worker) => [workerKey(worker.files), worker.seconds]));
   const weight = (batch: string[]) => {
@@ -71,17 +71,26 @@ export function planShards(
     const batch = ordered.find((batch) => batch.length > 1)!;
     ordered.push([batch.pop()!]);
   }
-  const wallSeconds = (batch: string[]) => weight(batch) / WORKERS_PER_SHARD;
-  ordered.sort((a, b) => wallSeconds(b) - wallSeconds(a) || workerKey(a).localeCompare(workerKey(b)));
-  for (const [position, batch] of ordered.entries()) {
+  const queue = ordered.map((batch) => ({ batch, seconds: weight(batch), key: workerKey(batch) }));
+  queue.sort((a, b) => b.seconds - a.seconds || a.key.localeCompare(b.key));
+  for (const [position, { batch, seconds }] of queue.entries()) {
     const empty = shards.flatMap((shard, index) => (shard.length === 0 ? [index] : []));
-    // Retain nonempty coverage even for small plans where static work dominates.
-    const index = ordered.length - position === empty.length ? empty[0]! : loads.indexOf(Math.min(...loads));
-    shards[index]!.push(...batch);
-    loads[index] = loads[index]! + wallSeconds(batch);
+    // A batch occupies one worker for its full duration. Break ties across runners.
+    const available = loads.map((workers) => Math.min(...workers));
+    const earliest = Math.min(...available);
+    const index =
+      queue.length - position === empty.length
+        ? empty[0]!
+        : (empty.find((i) => available[i] === earliest) ?? available.indexOf(earliest));
+    const workers = loads[index]!;
+    const lane = workers.indexOf(available[index]!);
+    workers[lane] = workers[lane]! + seconds;
+    shards[index]!.push(batch);
   }
-  for (const shard of shards) shard.sort();
-  validatePlan(files, shards);
+  validatePlan(
+    files,
+    shards.map((shard) => shard.flat()),
+  );
   return shards;
 }
 
@@ -129,15 +138,14 @@ if (import.meta.main) {
   const sources = Object.fromEntries(allFiles.map((path) => [path, readFileSync(join(root, path), "utf8")]));
   const shards = planShards(allFiles, durations.files, STATIC_RESERVE_SECONDS, sources, durations.workers);
   console.log(
-    `Validated ${shards.flat().length} test files, assigned exactly once: ${shards.map((s) => s.length).join(" / ")}`,
+    `Validated ${shards.flat(2).length} test files, assigned exactly once: ${shards.map((s) => s.flat().length).join(" / ")}`,
   );
   if (process.argv[2] !== "--check") {
     const index = Number(process.argv[2]);
     if (!Number.isInteger(index) || index < 1 || index > SHARD_COUNT)
       throw new Error(`Expected shard 1..${SHARD_COUNT} or --check`);
     let failed = false;
-    const files = shards[index - 1]!;
-    const batches = workerBatches(files, sources, durations.workers);
+    const batches = shards[index - 1]!;
     const templateDirectory = mkdtempSync(join(tmpdir(), "armada-unit-schema-"));
     const templatePath = join(templateDirectory, "schema.tar");
     try {

@@ -11,16 +11,15 @@ test("balanced shards include new files exactly once without depending on discov
   const weights = { "slow.test.ts": 10, "medium.test.ts": 8, "small.test.ts": 6 };
   const plan = planShards(files, weights, {});
   expect(plan).toEqual(planShards([...files].reverse(), weights, {}));
-  expect(plan.flat().sort()).toEqual([...files].sort());
-  expect(plan.find((shard) => shard.includes("slow.test.ts"))).toEqual(["slow.test.ts"]);
+  expect(plan.flat(2).sort()).toEqual([...files].sort());
   const sql = Array.from({ length: 12 }, (_, i) => `packages/mcp-server/test/atomic-${i}.test.ts`);
   const sources = Object.fromEntries(sql.map((file) => [file, "await migratedDatabase()"]));
   const observations = Array.from({ length: 6 }, (_, i) => ({ files: sql.slice(i * 2, i * 2 + 2), seconds: 10 }));
   const atomic = planShards(sql, {}, {}, sources, observations);
   expect(atomic).toEqual(planShards([...sql].reverse(), {}, {}, sources, observations));
-  expect(observations.every(({ files }) => atomic.some((shard) => files.every((file) => shard.includes(file))))).toBe(
-    true,
-  );
+  expect(
+    observations.every(({ files }) => atomic.flat().some((batch) => files.every((file) => batch.includes(file)))),
+  ).toBe(true);
 });
 
 test("the planner budgets different serial check costs against two parallel test workers", () => {
@@ -82,4 +81,12 @@ test("SQL worker merging keeps every file once and leaves native or global-mock 
   expect(workerBatches(files, sources, measured)[0]).toEqual(measured[0]!.files);
   const changed = { ...sources, [sql[1]!]: "Bun.spawn()" };
   expect(workerBatches(files, changed, measured).find((batch) => batch.includes(sql[1]!))).toEqual([sql[1]!]);
+});
+
+test("the slowest suite starts first and its sibling worker stays productive", () => {
+  const files = ["z", ...Array.from({ length: 22 }, (_, i) => "a" + i)];
+  const plan = planShards(files, { z: 2 }, {});
+  const heavy = plan.find((shard) => shard.flat().includes("z"))!;
+  expect(heavy[0]).toEqual(["z"]);
+  expect(heavy.flat()).toHaveLength(3);
 });
