@@ -145,23 +145,68 @@ test("sampling skips busy sandbox rows and bounds lock and statement waits only 
   expect((await sql.query(limits())).rows).toEqual(original);
 });
 
-test.each(["pool", "commit"])("sampling cancelled at %s cannot execute a delayed write or commit it", async (block) => {
+test.each(["pool", "work"])(
+  "sampling cancelled during %s cannot execute a delayed write or commit it",
+  async (block) => {
+    const stop = new AbortController();
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const drained = Promise.withResolvers<void>();
+    const id = crypto.randomUUID();
+    const pause = async () => {
+      entered.resolve();
+      await release.promise;
+    };
+    const limited = resourceSql(
+      {
+        query: sql.query,
+        async transaction(work) {
+          try {
+            if (block === "pool") await pause();
+            return await sql.transaction!(work);
+          } finally {
+            drained.resolve();
+          }
+        },
+      },
+      { signal: stop.signal, expired: () => false },
+    );
+    let started = false;
+    const attempt = limited.transaction(async (tx) => {
+      started = true;
+      await tx.query("insert into auth.users(id) values($1)", [id]);
+      if (block === "work") await pause();
+    });
+    try {
+      await entered.promise;
+      stop.abort();
+      await expect(attempt).rejects.toMatchObject({ code: "conflict" });
+    } finally {
+      release.resolve();
+      await drained.promise;
+    }
+    expect(started).toBe(block === "work");
+    expect((await sql.query("select id from auth.users where id=$1", [id])).rows).toEqual([]);
+  },
+);
+
+test("cancellation during driver commit leaves the outcome unknown and never replays the write", async () => {
   const stop = new AbortController();
   const entered = Promise.withResolvers<void>();
   const release = Promise.withResolvers<void>();
   const drained = Promise.withResolvers<void>();
   const id = crypto.randomUUID();
-  const pause = async () => {
-    entered.resolve();
-    await release.promise;
-  };
   const limited = resourceSql(
     {
       query: sql.query,
       async transaction(work) {
         try {
-          if (block === "pool") await pause();
-          return await sql.transaction!(work);
+          return await sql.transaction!(async (tx) => {
+            const result = await work(tx);
+            entered.resolve();
+            await release.promise;
+            return result;
+          });
         } finally {
           drained.resolve();
         }
@@ -169,22 +214,21 @@ test.each(["pool", "commit"])("sampling cancelled at %s cannot execute a delayed
     },
     { signal: stop.signal, expired: () => false },
   );
-  let started = false;
+  let writes = 0;
   const attempt = limited.transaction(async (tx) => {
-    started = true;
+    writes++;
     await tx.query("insert into auth.users(id) values($1)", [id]);
-    if (block === "commit") await pause();
   });
   try {
     await entered.promise;
     stop.abort();
-    await expect(attempt).rejects.toMatchObject({ code: "conflict" });
+    await expect(attempt).rejects.toThrow("commit outcome is unknown");
   } finally {
     release.resolve();
     await drained.promise;
   }
-  expect(started).toBe(block === "commit");
-  expect((await sql.query("select id from auth.users where id=$1", [id])).rows).toEqual([]);
+  expect(writes).toBe(1);
+  expect((await sql.query("select id from auth.users where id=$1", [id])).rows).toEqual([{ id }]);
 });
 
 test.each(["55P03", "57014"])("database refusal %s rolls back the sample and preserves history", async (code) => {

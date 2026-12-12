@@ -13,8 +13,12 @@ export function resourceSql(sql: Sql, budget?: ResourceBudget) {
   async function transaction<T>(work: (tx: Sql) => Promise<T>) {
     if (!sql.transaction) throw new GoldenError("conflict", "Atomic resource sampling is unavailable.");
     check();
-    const cancellation = Promise.withResolvers<never>();
-    const cancel = () => cancellation.reject(expired());
+    let handedOff = false;
+    const cancellation = budget && Promise.withResolvers<never>();
+    const cancel = () =>
+      cancellation?.reject(
+        handedOff ? new GoldenError("conflict", "Resource sampling commit outcome is unknown.") : expired(),
+      );
     budget?.signal.addEventListener("abort", cancel, { once: true });
     try {
       const pending = sql.transaction(async (tx) => {
@@ -23,9 +27,10 @@ export function resourceSql(sql: Sql, budget?: ResourceBudget) {
         check();
         const result = await work(tx);
         check();
+        handedOff = true;
         return result;
       });
-      return await Promise.race([pending, cancellation.promise]);
+      return await (cancellation ? Promise.race([pending, cancellation.promise]) : pending);
     } catch (error) {
       const db = error as { errno?: string; code?: string };
       const code = db?.errno ?? db?.code;

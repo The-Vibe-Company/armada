@@ -92,6 +92,11 @@ only report their own readings. Rolling the server back leaves nullable
 columns/table intact and does not resize or stop VM launches already created.
 No production migrations or provider resources are modified by development.
 
+Sampling transactions check cancellation before returning to the database
+driver. Once the driver takes over, a commit may already be in progress.
+Cancellation at that point leaves the outcome unknown. The caller reads the
+authorized history and never repeats the write on that basis.
+
 Sampling admission is an atomic server-owned ten-second token claim, not a
 read-then-check cooldown. It snapshots the lifecycle generation and refuses busy
 lifecycle leases. Persistence locks the sandbox, requires the current unexpired
