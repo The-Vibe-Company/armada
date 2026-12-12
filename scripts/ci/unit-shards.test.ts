@@ -90,3 +90,11 @@ test("the slowest suite starts first and its sibling worker stays productive", (
   expect(heavy[0]).toEqual(["z"]);
   expect(heavy.flat()).toHaveLength(3);
 });
+
+test("the verified OpenCode binary suite stays on the full-install runner even with a large static reserve", () => {
+  const native = "packages/agent-runtime/test/enrolled-harness.test.ts";
+  const files = [native, ...Array.from({ length: 60 }, (_, i) => `unit-${i}.test.ts`)];
+  const plan = planShards(files, { [native]: 4 }, { 1: 50 });
+  expect(plan[0]?.flat()).toContain(native);
+  expect(plan.flat(2).sort()).toEqual(files.sort());
+});

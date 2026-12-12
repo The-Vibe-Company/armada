@@ -73,6 +73,12 @@ export function planShards(
   }
   const queue = ordered.map((batch) => ({ batch, seconds: weight(batch), key: workerKey(batch) }));
   queue.sort((a, b) => b.seconds - a.seconds || a.key.localeCompare(b.key));
+  const native = queue.findIndex(({ batch }) => batch.includes("packages/agent-runtime/test/enrolled-harness.test.ts"));
+  if (native >= 0) {
+    const pinned = queue.splice(native, 1)[0]!;
+    shards[0]!.push(pinned.batch);
+    loads[0]![0] = loads[0]![0]! + pinned.seconds;
+  }
   for (const [position, { batch, seconds }] of queue.entries()) {
     const empty = shards.flatMap((shard, index) => (shard.length === 0 ? [index] : []));
     // A batch occupies one worker for its full duration. Break ties across runners.

@@ -40,7 +40,7 @@ for run in runs:
         shard = int(job["name"].split("(")[1].split("/")[0])
         steps = job["steps"]
         names = [step["name"] for step in steps]
-        first = names.index("Run bun install --frozen-lockfile") + 1
+        first = next(i for i, name in enumerate(names) if name in {"Install locked dependencies", "Run bun install --frozen-lockfile"}) + 1
         last = names.index("Run bun scripts/prepare-runtime.ts")
         assert first <= last, "Expected static steps before runtime preparation"
         seconds = sum(
@@ -97,8 +97,12 @@ PR/merge-queue CI uses six unit runners plus one final aggregate (seven, formerl
 ten). PR-ref concurrency keys stay stable across pushes and explicitly cancel
 superseded PR runs; distinct merge-group candidates never cancel each other.
 Static checks no longer pay a separate checkout/Bun/dependency installation.
-Each unit runner still uses `bun install --frozen-lockfile`; no multi-gigabyte
-node_modules archive is added to the critical path.
+Every runner uses the frozen lockfile. Shard 1 installs the full dependency
+tree for native TypeScript, lint and the real pinned OpenCode artifact test.
+The planner reserves that test on shard 1 and charges its cost to one worker.
+The other five runners omit optional dependencies and skip install scripts.
+Their tests must run without native harness binaries. No test is skipped when
+a dependency is missing. Release installs are unchanged.
 
 Static checks retain lint, generated iOS wire parity, strict typecheck and the
 migration-version/complete-coverage guards in shard 1. Native artifact/Codex/OS
