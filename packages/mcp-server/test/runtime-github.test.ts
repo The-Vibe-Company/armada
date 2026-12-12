@@ -21,7 +21,7 @@ async function fixture(
   options: {
     now?: () => number;
     commandGrantExpiresAt?: number;
-    idle?: boolean;
+    initialPrompt?: boolean;
     githubFetch?: typeof fetch;
     sibling?: NonNullable<Parameters<typeof runtimeFixture>[0]> & { access: string; goldenId: string };
   } = {},
@@ -30,7 +30,7 @@ async function fixture(
     options.sibling ?? (await sharedDatabase()),
     provider,
     "codex",
-    options.idle,
+    !options.initialPrompt,
     options.commandGrantExpiresAt,
     options.sibling ? { goldenId: options.sibling.goldenId, providerSandboxId: "sibling-physical" } : undefined,
   );
@@ -122,12 +122,14 @@ test.each([
   const { f, service, close } = await fixture();
   const state = async (tx: Sql) =>
     (
-      await tx.query<{ capabilities: number; issued: number; commands: number; delivered: number }>(
+      await tx.query<{ capabilities: number; issued: number; commands: number; unrelated: number; delivered: number }>(
         `select
         (select count(*)::int from runtime_github_capabilities where sandbox_id=$1) as capabilities,
         (select count(*)::int from github_runtime_issued where sandbox_id=$1) as issued,
-        (select count(*)::int from runtime_commands where sandbox_id=$1 and starts_with(request_id, 'github_')) as commands,
-        (select count(*)::int from runtime_github_capabilities where sandbox_id=$1 and delivered_at is not null) as delivered`,
+        count(*) filter (where starts_with(request_id, 'github_'))::int as commands,
+        count(*) filter (where not starts_with(request_id, 'github_'))::int as unrelated,
+        (select count(*)::int from runtime_github_capabilities where sandbox_id=$1 and delivered_at is not null) as delivered
+       from runtime_commands where sandbox_id=$1`,
         [f.row.id],
       )
     ).rows[0]!;
@@ -147,7 +149,7 @@ test.each([
       }),
     ).rejects.toThrow();
     expect(expired).toBe(true);
-    expect(await state(f.sql)).toEqual({ capabilities, issued: capabilities, commands, delivered: 0 });
+    expect(await state(f.sql)).toEqual({ capabilities, issued: capabilities, commands, unrelated: 0, delivered: 0 });
 
     await service.prepareLaunch(f.caller, f.row.id, async () => {});
     expect((await service.status(f.caller, f.row.id)).configured).toBe(true);
@@ -224,7 +226,7 @@ test("an expired GitHub capability is refused and logged against its sandbox", a
 test("Modal runtime GitHub credentials still work beyond the original deadline after extension", async () => {
   let clock = Date.now();
   const ceiling = new Date(clock + 20 * 60_000);
-  const x = await fixture("modal", { now: () => clock, commandGrantExpiresAt: ceiling.getTime(), idle: true }),
+  const x = await fixture("modal", { now: () => clock, commandGrantExpiresAt: ceiling.getTime() }),
     { f, service } = x;
   try {
     const { initial } = (
@@ -245,7 +247,7 @@ test("Modal runtime GitHub credentials still work beyond the original deadline a
 test.each(["modal"] as const)(
   "checkpoint revokes acquisition immediately and a fresh epoch requires a new GitHub configuration (%s)",
   async (provider) => {
-    const x = await fixture(provider),
+    const x = await fixture(provider, { initialPrompt: true }),
       { f, service } = x;
     try {
       await service.prepare(f.caller, f.row.id);
@@ -487,7 +489,7 @@ test.each(["modal", "boat"] as const)(
       if (auth !== `Bearer ${activeToken}`) return Response.json({ message: "Bad credentials" }, { status: 401 });
       return Response.json({ id: 123, login: "owner", name: "Owner" });
     }) as typeof fetch;
-    const x = await fixture(provider, { now: () => clock, githubFetch });
+    const x = await fixture(provider, { now: () => clock, githubFetch, initialPrompt: true });
     const { f, service } = x;
     activeToken = x.access;
     try {
