@@ -123,6 +123,7 @@ export interface Api {
     state: State,
     options?: {
       skipSnapshots?: boolean;
+      signal?: AbortSignal;
       saturated?: true;
       waitSeconds?: number;
       running?: string[];
@@ -371,6 +372,8 @@ function verifiedPhysicalDeadlines(state: State) {
 export type TickOutcome = "worked" | "held" | "busy" | "idle";
 type IterationPhase = "admission" | "poll" | "resume_claim" | "job_decode" | "job";
 export type TickOptions = {
+  stopping?: () => boolean;
+  pollSignal?: AbortSignal | undefined;
   phase?: (phase: IterationPhase) => void;
   monotonicNow?: () => number;
   waitSeconds?: number;
@@ -442,6 +445,7 @@ export async function runJobs(
   executor: Executor,
   loop: {
     stopping(): boolean;
+    pollSignal?: AbortSignal;
     sleep(ms: number): Promise<unknown>;
     beforeTick?(): Promise<void>;
     update?: TickOptions["update"];
@@ -465,6 +469,7 @@ export async function runJobs(
   try {
     while (!loop.stopping()) {
       await loop.beforeTick?.();
+      if (loop.stopping()) break;
       const finishedBefore = finished;
       const excluded = new Set(deferUncertain.keys());
       const preferStartup =
@@ -475,6 +480,8 @@ export async function runJobs(
       let phase: IterationPhase = "admission";
       try {
         outcome = await tick(store, api, executor, live.snapshots.size > 0, loop.now ?? Date.now, {
+          stopping: () => loop.stopping(),
+          pollSignal: loop.pollSignal,
           phase(next) {
             phase = next;
           },
@@ -532,6 +539,7 @@ async function admitLocked(
   lock: AdmissionLock,
 ): Promise<TickOutcome> {
   const saturated = (options.running?.size ?? 0) >= DOCKER_HOST_CONCURRENT_JOBS;
+  if (options.stopping?.()) return "idle";
   let state = await store.load();
   state.retention ??= [];
   let baseline = JSON.stringify(state);
@@ -644,12 +652,14 @@ async function admitLocked(
   const excludedRequestIds = [...exclusions].slice(0, MAX_POLL_EXCLUSIONS);
   const reload = Boolean(options.running?.size || api.retainedOutputs);
   if (reload) await saveIfChanged();
+  if (options.stopping?.()) return "idle";
   lock.release();
   const updateResult = options.updateResult?.();
   let polled: Awaited<ReturnType<Api["poll"]>> | undefined;
   let pollFailure: { phase: "poll" | "resume_claim"; error: unknown } | undefined;
   try {
     polled = await api.poll(state, {
+      ...(options.pollSignal && { signal: options.pollSignal }),
       skipSnapshots,
       ...(saturated ? { saturated: true } : {}),
       ...(updateResult ? { updateResult } : {}),
@@ -661,14 +671,16 @@ async function admitLocked(
             ...(options.preferStartup ? { preferStartup: true } : {}),
           }),
     });
-    if (await options.update?.(state, polled.targetVersion)) return "idle";
+    if (options.stopping?.() || (await options.update?.(state, polled.targetVersion))) return "idle";
   } catch (error) {
     pollFailure = { phase: "poll", error };
   } finally {
     lock.release = await acquire(store);
   }
+  if (options.stopping?.()) return "idle";
   if (reload) {
     state = await store.load();
+    if (options.stopping?.()) return "idle";
     state.retention ??= [];
     baseline = JSON.stringify(state);
     legacyCleanupGenerations = fenceLegacyCleanup(state);
@@ -706,6 +718,7 @@ async function admitLocked(
       await settleLegacyBootstrapFailure(state, pendingLegacyCleanup);
     } catch {}
   }
+  if (options.stopping?.()) return "idle";
   if (polled?.restoreRecovery && executor.reconcileRestore) {
     const recovery = parseDockerHostJob(polled.restoreRecovery);
     if (recovery.operation !== "restore") throw Error("Invalid restore reconciliation");
@@ -747,6 +760,7 @@ async function admitLocked(
   }
   let unacknowledged = 0;
   for (const intent of polled?.resumeClaims ?? []) {
+    if (options.stopping?.()) return "idle";
     state.resumeClaims ??= [];
     let claim = state.resumeClaims.find((item) => item.requestId === intent.requestId);
     if (!claim) {
@@ -855,6 +869,7 @@ async function admitLocked(
   function inUse(request: DockerMachineRequest) {
     return activeJob?.request.sandboxId === request.sandboxId || options.sandboxes?.has(request.sandboxId);
   }
+  if (options.stopping?.()) return "idle";
   const step = await admitJob({
     store,
     state,
@@ -1203,7 +1218,10 @@ async function admitLocked(
           ? undefined
           : setInterval(async () => {
               if (sweeping) return;
-              sweeping = tick(store, api, executor, true).catch(() => {});
+              sweeping = tick(store, api, executor, true, now, {
+                ...(options.stopping && { stopping: options.stopping }),
+                pollSignal: options.pollSignal,
+              }).catch(() => {});
               await sweeping;
               sweeping = undefined;
             }, 10000);

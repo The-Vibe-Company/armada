@@ -18,6 +18,11 @@ function correlationKeys(smoke: string) {
   const keys = new Set<string>();
   const failedSetupCases = new Set<number>();
   for (const record of records(smoke)) {
+    const launch = record.launchResponse;
+    if (record.pass === false && launch && typeof launch === "object" && "requestId" in launch) {
+      const id = launch.requestId;
+      if (typeof id === "string" && uuid.test(id)) keys.add(`requestId:${id}`);
+    }
     if (typeof record.case === "number") {
       if (
         record.step === "readiness_diagnostic" &&

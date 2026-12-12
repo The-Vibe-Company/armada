@@ -143,6 +143,80 @@ function fixture(
   };
 }
 
+test("shutdown discards a late held poll and leaves the same request replayable after restart", async () => {
+  const f = fixture();
+  const polled = Promise.withResolvers<void>();
+  const reply = Promise.withResolvers<void>();
+  let stopping = false;
+  let updates = 0;
+  const drain = runJobs(
+    f.store,
+    {
+      ...f.api,
+      async poll() {
+        polled.resolve();
+        await reply.promise;
+        return { job: f.job, held: true };
+      },
+    },
+    f.executor,
+    {
+      stopping: () => stopping,
+      sleep: async () => fail(),
+      async update() {
+        updates++;
+        return false;
+      },
+    },
+  );
+  await polled.promise;
+  stopping = true;
+  reply.resolve();
+  await drain;
+  expect([updates, f.executed.length, f.acknowledgements.length, f.state().receipts.length]).toEqual([0, 0, 0, 0]);
+  await tick(f.store, f.api, f.executor);
+  await tick(f.store, f.api, f.executor);
+  expect(f.executed).toEqual(["create"]);
+  expect(f.acknowledgements).toEqual(["completed", "completed"]);
+});
+
+test("shutdown during a resume acknowledgement preserves that claim and declines the next job", async () => {
+  const f = fixture();
+  const claim = { requestId: crypto.randomUUID(), sandboxId: crypto.randomUUID(), generation: crypto.randomUUID() };
+  let stopping = false;
+  f.api.poll = async () => ({ job: f.job, resumeClaims: [claim, { ...claim, requestId: crypto.randomUUID() }] });
+  f.api.claim = async () => {
+    stopping = true;
+  };
+  await runJobs(f.store, f.api, f.executor, { stopping: () => stopping, sleep: async () => fail() });
+  expect(f.state().resumeClaims).toEqual([{ ...claim, accepted: true, active: true }]);
+  expect(f.state().receipts).toHaveLength(0);
+  expect(f.executed).toEqual([]);
+});
+
+test("a shutdown aborts the HTTP long poll without reporting a tick failure or aborting receipts", async () => {
+  const f = fixture();
+  const shutdown = new AbortController();
+  const failures: string[] = [];
+  const signals: boolean[] = [];
+  const api = httpApi((async (url, init) => {
+    const poll = String(url).endsWith("/poll");
+    if (poll) shutdown.abort();
+    signals.push(Boolean(init?.signal?.aborted));
+    init?.signal?.throwIfAborted();
+    return Response.json(poll ? { job: null } : {});
+  }) as typeof fetch);
+  await runJobs(f.store, api, f.executor, {
+    stopping: () => shutdown.signal.aborted,
+    pollSignal: shutdown.signal,
+    failed: (what) => failures.push(what),
+    sleep: async () => fail(),
+  });
+  await api.result(f.state(), { ...f.job, operation: "create", outcome: "completed" });
+  expect(signals).toEqual([true, false]);
+  expect(failures).toEqual([]);
+});
+
 test.each(["create", "stop", "delete"] as const)(
   "%s durably records intent before execution and repeats only its saved acknowledgement",
   async (operation) => {

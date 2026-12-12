@@ -477,7 +477,9 @@ To uninstall, first confirm every retained sandbox for this host is deleted; the
 revoke `POST /api/v1/docker/hosts/revoke` with `{"org":"<org>","hostId":"<HOST_ID>"}`
 using normal private bearer delivery. Verify the saved PID belongs to the exact
 installed `armada-docker-host run --state-dir ...armada-docker-smoke` process before
-sending SIGTERM; wait for it to exit (up to a poll period). Only then remove that
+sending SIGTERM. The daemon cancels idle waits and the outstanding poll, declines
+late offers and drains work already admitted to its ledger. Wait for it to exit.
+Only then remove that
 private smoke state directory and `.local/bin/armada-docker-host`. Do not remove
 a pre-existing binary/state or a shared pulled image. The managed installer below provides an ownership-checked uninstall CLI.
 
