@@ -6,6 +6,10 @@ export function migrations(ref: string) {
   const paths = execFileSync("git", ["ls-tree", "-r", "--name-only", "-z", ref, "--", "supabase/migrations"], {
     encoding: "utf8",
   });
+  return parseMigrationPaths(paths);
+}
+
+export function parseMigrationPaths(paths: string) {
   const result = new Map<string, string>();
   for (const path of paths.split("\0")) {
     if (!path.endsWith(".sql")) continue;

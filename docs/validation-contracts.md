@@ -484,7 +484,7 @@ discovery.
 ## Repository-script subprocess cases
 
 The [process-test allowlist](../scripts/ci/process-tests.txt) selects files by
-spawn syntax. The inventory covers 373 cases across 13 files and follows helper calls,
+spawn syntax. The inventory follows helper calls across ten files,
 including the post-deploy preservation bundle verifier. Linux timings use Bun 1.4.2
 (744846f84) at `f9bf5dd6`, with the sandbox-access row remeasured after the
 fixture change described below. Each timing is for one case in an untraced
@@ -496,7 +496,8 @@ The audit traced helper callers in the local-port, changed-workspace,
 artifact publishing, model-price, architecture-counter, migration-renumbering,
 release publication, receipt, rollback, agents, docs, ratchet, table-owner and
 unit-shard tests. Those cases either inject command results or exercise pure
-helpers. They started no child processes.
+helpers. They started no child processes. Migration version tests now pass fixed
+Git path inventories and a clock value to the same functions as the CLI.
 
 ### `scripts/build.test.ts`
 
@@ -591,14 +592,6 @@ The parameterized case name is `one-launch coordinator check is fail-closed (<ca
 | `workspace-late` | 12.73 |
 | `workspace-resume-rerun` | 12.79 |
 | `old-workspace` | 9.67 |
-
-### `scripts/db/check-migrations.test.ts`
-
-Local Git builds a temporary migration history and Bun runs the migration CLI against it.
-
-| Case | Local (ms) |
-| --- | ---: |
-| `migration CLI rejects collisions, placeholder versions and non-increasing additions against the current base` | 371.08 |
 
 ### `scripts/golden-runtime-smoke.test.ts`
 
