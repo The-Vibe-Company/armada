@@ -13,26 +13,44 @@ function stat(pid: number) {
     return undefined;
   }
 }
+const procfs = {
+  linux: process.platform === "linux",
+  probe: (pid: number, signal: 0) => {
+    process.kill(pid, signal);
+  },
+  boot: () => readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim(),
+  names: () => readdirSync("/proc"),
+  stat,
+};
 export function processIdentity(pid: number): ProcessIdentity | undefined {
   const value = stat(pid);
   if (!value) return undefined;
   return {
-    boot: readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim(),
+    boot: procfs.boot(),
     start: value.start,
     group: value.group,
   };
 }
-/** Never signal a persisted numeric PID: it may now belong to another process. */
-export function groupState(pid: number, identity?: ProcessIdentity): "live" | "gone" | "unverifiable" {
-  if (identity && readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim() !== identity.boot) return "gone";
-  // Every exec starts a fresh detached group whose ID is its leader PID. Even if
-  // the short-lived leader's birth record was lost, an empty group proves there
-  // are no remaining writers. Never infer quiescence from the leader alone.
+/** Signal zero only queries existence. Never reuse absence across journal rows. */
+export function journalGroupState(pid: number, identity?: ProcessIdentity, source = procfs) {
+  const group = identity?.group ?? pid;
+  if (source.linux && Number.isInteger(group) && group > 1 && group <= 0x7fffffff) {
+    try {
+      source.probe(-group, 0);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ESRCH") return "gone";
+    }
+  }
+  return groupState(pid, identity, source);
+}
+/** Never signal a persisted numeric PID. Descendants can survive their group leader. */
+export function groupState(pid: number, identity?: ProcessIdentity, source = procfs): "live" | "gone" | "unverifiable" {
+  if (identity && source.boot() !== identity.boot) return "gone";
   const group = identity?.group ?? pid;
   let present = false;
-  for (const name of readdirSync("/proc")) {
+  for (const name of source.names()) {
     if (!/^\d+$/.test(name)) continue;
-    const member = stat(Number(name));
+    const member = source.stat(Number(name));
     if (member && member.group === group && member.state !== "Z" && member.state !== "X") {
       present = true;
       break;
@@ -40,7 +58,7 @@ export function groupState(pid: number, identity?: ProcessIdentity): "live" | "g
   }
   if (!present) return "gone";
   if (!identity) return "unverifiable";
-  const leader = stat(pid);
+  const leader = source.stat(pid);
   if (leader && leader.start !== identity.start) return "unverifiable";
   return "live";
 }
