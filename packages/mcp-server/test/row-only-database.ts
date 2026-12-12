@@ -1,5 +1,9 @@
 import { afterAll, beforeAll } from "bun:test";
-import { openMigratedDatabase, resetMigratedDatabaseRows } from "../../../scripts/test-support/migrated-database.ts";
+import {
+  openMigratedDatabase,
+  resetMigratedDatabaseRows,
+  rowResetCommand,
+} from "../../../scripts/test-support/migrated-database.ts";
 import { seedDatabase } from "./support.ts";
 
 /**
@@ -49,10 +53,7 @@ export function rowOnlyConnection() {
 async function prepareConnection() {
   const db = await openMigratedDatabase();
   try {
-    const tables = await db.query<{ name: string }>(
-      "select format('%I.%I', schemaname, tablename) as name from pg_tables where schemaname in ('public', 'auth')",
-    );
-    const reset = `truncate table ${tables.rows.map((row) => row.name).join(", ")} restart identity cascade`;
+    const reset = await rowResetCommand(db);
     return { db, reset };
   } catch (error) {
     try {

@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import type { PGlite } from "@electric-sql/pglite";
+import { rowOnlyConnection } from "./row-only-database.ts";
 import { harness } from "./support.ts";
 
 test("harness closes its database when handler setup fails", async () => {
@@ -18,4 +19,24 @@ test("harness closes its database when handler setup fails", async () => {
   } finally {
     if (opened && !opened.closed) await opened.close();
   }
+});
+
+const connection = rowOnlyConnection();
+
+test("row-only reset preserves relation storage and restores empty rows, identities and trigger checks", async () => {
+  const snapshot = async (db: PGlite) => {
+    return (
+      await db.query(`
+      select pg_relation_filenode('auth.users') as storage,
+             (select count(*) from auth.users) as users,
+             nextval(pg_get_serial_sequence('public.runtime_commands', 'sequence')) as first_id,
+             current_setting('session_replication_role') as trigger_mode
+    `)
+    ).rows[0];
+  };
+  const db = await connection();
+  const initial = await snapshot(db);
+  await db.query("insert into auth.users(id) values ($1)", [crypto.randomUUID()]);
+  await db.query("select nextval(pg_get_serial_sequence('public.runtime_commands', 'sequence'))");
+  expect(await snapshot(await connection())).toEqual(initial);
 });
