@@ -129,8 +129,7 @@ async function dispatchSandboxRestControl(
         const now = options.now ?? (() => new Date());
         const admission =
           supportsResourceSampling(found.provider) &&
-          found.resourceProject &&
-          found.machineSize?.capacity &&
+          runtimeBridgeProfile(found.provider)?.hostPorts &&
           ["ready", "running"].includes(found.status)
             ? await store.claim(found.id, now())
             : null;

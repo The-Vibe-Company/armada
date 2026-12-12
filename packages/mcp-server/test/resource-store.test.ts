@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { machineCapacity, type ProviderResourceObservation, type Sql } from "@armada/core";
 import type { Caller } from "../src/caller.ts";
 import { createJobsStore } from "../src/jobs/store.ts";
+import { resourceSql } from "../src/resource-sql.ts";
 import { createResourceStore, pruneResourceObservations } from "../src/resource-store.ts";
 import { retentionMaintenanceJob, seedRetentionMaintenance } from "../src/retention-maintenance.ts";
 import { useMigratedDatabase } from "./migrated-database.ts";
@@ -110,6 +111,145 @@ async function fixture() {
   }
   return { org, owner, other, golden, caller, store, sandbox, reading, admit };
 }
+
+test("sampling skips busy sandbox rows and bounds lock and statement waits only inside its transaction", async () => {
+  const f = await fixture();
+  const id = await f.sandbox();
+  const statements: string[] = [];
+  const limits = () =>
+    `select current_setting('lock_timeout') as lock, current_setting('statement_timeout') as statement`;
+  const original = (await sql.query(limits())).rows;
+  const store = createResourceStore(
+    {
+      query: (text, args) => {
+        statements.push(text);
+        return sql.query(text, args);
+      },
+      transaction: (work) =>
+        sql.transaction!(async (tx) => {
+          const result = await work({
+            query: (text, args) => {
+              statements.push(text);
+              return tx.query(text, args);
+            },
+          });
+          expect((await tx.query(limits())).rows).toEqual([{ lock: "250ms", statement: "1s" }]);
+          return result;
+        }),
+    },
+    f.caller,
+  );
+  const token = (await store.claim(id, now))!;
+  await store.append(id, f.reading(id), now, token);
+  expect(statements.filter((text) => /for update of s skip locked/i.test(text))).toHaveLength(2);
+  expect((await sql.query(limits())).rows).toEqual(original);
+});
+
+test.each(["pool", "work"])(
+  "sampling cancelled during %s cannot execute a delayed write or commit it",
+  async (block) => {
+    const stop = new AbortController();
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const drained = Promise.withResolvers<void>();
+    const id = crypto.randomUUID();
+    const pause = async () => {
+      entered.resolve();
+      await release.promise;
+    };
+    const limited = resourceSql(
+      {
+        query: sql.query,
+        async transaction(work) {
+          try {
+            if (block === "pool") await pause();
+            return await sql.transaction!(work);
+          } finally {
+            drained.resolve();
+          }
+        },
+      },
+      { signal: stop.signal, expired: () => false },
+    );
+    let started = false;
+    const attempt = limited.transaction(async (tx) => {
+      started = true;
+      await tx.query("insert into auth.users(id) values($1)", [id]);
+      if (block === "work") await pause();
+    });
+    try {
+      await entered.promise;
+      stop.abort();
+      await expect(attempt).rejects.toMatchObject({ code: "conflict" });
+    } finally {
+      release.resolve();
+      await drained.promise;
+    }
+    expect(started).toBe(block === "work");
+    expect((await sql.query("select id from auth.users where id=$1", [id])).rows).toEqual([]);
+  },
+);
+
+test("cancellation during driver commit leaves the outcome unknown and never replays the write", async () => {
+  const stop = new AbortController();
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const drained = Promise.withResolvers<void>();
+  const id = crypto.randomUUID();
+  const limited = resourceSql(
+    {
+      query: sql.query,
+      async transaction(work) {
+        try {
+          return await sql.transaction!(async (tx) => {
+            const result = await work(tx);
+            entered.resolve();
+            await release.promise;
+            return result;
+          });
+        } finally {
+          drained.resolve();
+        }
+      },
+    },
+    { signal: stop.signal, expired: () => false },
+  );
+  let writes = 0;
+  const attempt = limited.transaction(async (tx) => {
+    writes++;
+    await tx.query("insert into auth.users(id) values($1)", [id]);
+  });
+  try {
+    await entered.promise;
+    stop.abort();
+    await expect(attempt).rejects.toThrow("commit outcome is unknown");
+  } finally {
+    release.resolve();
+    await drained.promise;
+  }
+  expect(writes).toBe(1);
+  expect((await sql.query("select id from auth.users where id=$1", [id])).rows).toEqual([{ id }]);
+});
+
+test.each(["55P03", "57014"])("database refusal %s rolls back the sample and preserves history", async (code) => {
+  const f = await fixture();
+  const id = await f.sandbox();
+  const token = await f.admit(id, now);
+  const store = createResourceStore(
+    {
+      query: sql.query,
+      transaction: (work) =>
+        sql.transaction!(async (tx) => {
+          const result = await work(tx);
+          await tx.query(`do $$ begin raise exception using errcode='${code}', message='busy'; end $$`);
+          return result;
+        }),
+    },
+    f.caller,
+  );
+  await expect(store.append(id, f.reading(id), now, token)).rejects.toMatchObject({ code: "conflict" });
+  expect((await store.history(id, now)).targetObservation).toBeNull();
+});
 
 test("observations persist once per admission and reject chronology, capacity and physical generation conflicts", async () => {
   const f = await fixture(),
@@ -334,10 +474,54 @@ test("retention maintenance prunes expired mcp_invalidations and cascading deliv
   ).toEqual([{ event_id: recentId! }]);
 });
 
-test("unknown launch/capacity and arbitrary extra transport fields never become evidence", async () => {
+test.each([
+  { options: { project: null }, reason: "unknown_project" },
+  { options: { size: null }, reason: "unknown_capacity" },
+  { options: { project: null, size: null }, reason: "unknown_project" },
+])("an incomplete launch identity keeps readings on its own sandbox ($reason)", async ({ options, reason }) => {
+  const { summarizeResourceHistory } = await import("../src/resource-advice.ts");
+  const f = await fixture();
+  const id = await f.sandbox(options);
+  const other = await f.sandbox(options);
+  for (const target of [id, other]) {
+    const sample = f.reading(target);
+    await f.store.append(target, sample, now, await f.admit(target, now));
+    expect(await f.store.claim(target, now)).toBeNull();
+  }
+  const history = await f.store.history(id, now);
+  expect(history.sessions.map((s) => s.sandbox.id)).toEqual([id]);
+  expect(summarizeResourceHistory(history, now)).toMatchObject({
+    reason,
+    recommendedSize: null,
+    sampled: { points: 1, capacity: { guestLogicalCpus: 4 } },
+  });
+});
+
+test("bounded history reads keep the target capacity even when it predates the ten latest sessions", async () => {
+  const f = await fixture();
+  const target = await f.sandbox({ created: new Date(now.getTime() - 10000).toISOString() });
+  await f.store.append(target, f.reading(target), now, await f.admit(target, now));
+  for (let i = 0; i < 10; i++) await f.sandbox();
+  let reads = 0;
+  const store = createResourceStore(
+    {
+      query(q, args) {
+        reads++;
+        return sql.query(q, args);
+      },
+    },
+    f.caller,
+  );
+  const history = await store.history(target, now);
+  expect(history.targetObservation?.observation).toEqual(f.reading(target));
+  expect(history.sessions).toHaveLength(10);
+  expect(history.sessions.every((s) => s.observations.length === 0)).toBe(true);
+  expect(reads).toBeLessThanOrEqual(3);
+});
+
+test("unclaimed readings, missing guest capacity and arbitrary extra fields never become evidence", async () => {
   const f = await fixture();
   const unknown = await f.sandbox({ project: null });
-  expect(await f.store.claim(unknown, now)).toBeNull();
   await expect(f.store.append(unknown, f.reading(unknown), now, crypto.randomUUID())).rejects.toMatchObject({
     code: "conflict",
   });
