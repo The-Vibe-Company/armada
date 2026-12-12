@@ -1683,8 +1683,12 @@ test("runtime-idle skips non-idleStop and non-idle sandboxes before FOR UPDATE a
       ]);
   }
   let transactions = 0;
+  let statements = 0;
   const countedSql = {
-    query: f.sql.query.bind(f.sql),
+    query<T>(query: string, values?: unknown[]) {
+      statements++;
+      return f.sql.query<T>(query, values);
+    },
     transaction: <T>(work: (tx: typeof f.sql) => Promise<T>) => {
       transactions++;
       return f.sql.transaction!(work);
@@ -1704,7 +1708,8 @@ test("runtime-idle skips non-idleStop and non-idle sandboxes before FOR UPDATE a
   const firstMore = await idle.reconcileOne(new AbortController().signal);
   const secondMore = await idle.reconcileOne(new AbortController().signal);
   expect([firstMore, secondMore]).toEqual([true, false]);
-  expect(transactions).toBe(1);
+  expect(transactions).toBe(0);
+  expect(statements).toBe(4);
   expect(checkpointed).toEqual([ids[19]!]);
 });
 
@@ -1791,4 +1796,125 @@ test("per-sandbox idle_stop_seconds overrides the default idle delay on checkpoi
   now = 65_000;
   await idle.reconcileOne(new AbortController().signal);
   expect(checkpointed).toEqual([f.id]);
+});
+
+async function idleBatch(size: number) {
+  const f = await fixture();
+  const ids = (
+    await f.db.query<{ id: string }>(
+      `insert into sandboxes(golden_id,org_id,owner_id,boat_id,harness,status,boat_runtime,task_prompt_id,expires_at)
+     select golden_id,org_id,owner_id,'sweep-'||n,harness,'ready',true,'settled',now()+interval '1 hour'
+     from sandboxes cross join generate_series(1,$2::integer) n where id=$1 returning id`,
+      [f.id, size],
+    )
+  ).rows
+    .map((row) => row.id)
+    .sort();
+  await f.db.exec(`
+    insert into runtime_enrolments(sandbox_id,lifecycle_generation,epoch,runtime_hash)
+      select id,lifecycle_generation,1,repeat(md5(id::text),2) from sandboxes where boat_id like 'sweep-%';
+    insert into runtime_idle_evidence(sandbox_id,last_activity)
+      select sandbox_id,1 from runtime_enrolments;
+    insert into runtime_idle_turns(sandbox_id,prompt_id,settled)
+      select sandbox_id,'settled',true from runtime_enrolments;
+  `);
+  return { ...f, ids };
+}
+
+test("a stale idle selection cannot settle or checkpoint a newer generation", async () => {
+  const f = await idleBatch(1);
+  const id = f.ids[0]!;
+  await f.db.query("update sandboxes set status='running' where id=$1", [id]);
+  let selected = false;
+  const checkpoint = mock(async () => {
+    throw Error("Unexpected checkpoint");
+  });
+  const idle = createRuntimeIdle(
+    {
+      ...f.sql,
+      async query<T>(query: string, values?: unknown[]) {
+        const result = await f.sql.query<T>(query, values);
+        if (!selected) {
+          selected = true;
+          await f.db.query("update sandboxes set lifecycle_generation=lifecycle_generation+1 where id=$1", [id]);
+          await f.db.query(
+            "update runtime_enrolments set lifecycle_generation=lifecycle_generation+1,epoch=epoch+1,runtime_hash=repeat(md5(sandbox_id::text),2) where sandbox_id=$1",
+            [id],
+          );
+        }
+        return result;
+      },
+    },
+    ENCRYPTION_KEY,
+    checkpoint,
+    { delayMs: 10, now: () => 100 },
+  );
+  await idle.reconcileOne(new AbortController().signal);
+  expect((await f.db.query("select status from sandboxes where id=$1", [id])).rows).toEqual([{ status: "running" }]);
+  expect(checkpoint).not.toHaveBeenCalled();
+});
+
+test("an idle sweep keeps two checkpoints in flight, drains both and resumes after the last claimed row", async () => {
+  const f = await idleBatch(21);
+  const release = Promise.withResolvers<void>();
+  const reached = Promise.withResolvers<void>();
+  const controller = new AbortController();
+  const calls: string[] = [];
+  let active = 0;
+  let peak = 0;
+  const idle = createRuntimeIdle(
+    f.sql,
+    ENCRYPTION_KEY,
+    async (_actor, input) => {
+      calls.push(input.id);
+      peak = Math.max(peak, ++active);
+      if (calls.length === 20) reached.resolve();
+      if (calls.length === 1 || calls.length === 20) await release.promise;
+      active--;
+      throw Error("No checkpoint ACK");
+    },
+    { delayMs: 10, now: () => 100 },
+  );
+  const sweep = idle.reconcileOne(controller.signal);
+  await Promise.race([reached.promise, sweep]);
+  controller.abort();
+  await expect(sweep).rejects.toBe(controller.signal.reason);
+  const draining = idle.drain().then(() => active);
+  expect(await idle.reconcileOne(new AbortController().signal)).toBe(false);
+  expect(active).toBe(2);
+  release.resolve();
+  expect(await draining).toBe(0);
+  expect(peak).toBe(2);
+  expect(calls.slice().sort()).toEqual(f.ids.slice(0, 20));
+  expect(await idle.reconcileOne(new AbortController().signal)).toBe(false);
+  expect(calls.slice(20)).toEqual(f.ids.slice(20));
+  expect(f.queries).toHaveLength(0);
+});
+
+test("a cancelled idle sweep leaves unclaimed rows for the following tick", async () => {
+  const f = await idleBatch(4);
+  const controller = new AbortController();
+  const calls: string[] = [];
+  const reason = Error("Tick deadline");
+  let received: unknown[] = [];
+  const idle = createRuntimeIdle(
+    f.sql,
+    ENCRYPTION_KEY,
+    async (_actor, input, _guard, signals) => {
+      calls.push(input.id);
+      if (!controller.signal.aborted) {
+        received = [signals?.admission, signals?.wait];
+        controller.abort(reason);
+      }
+      throw Error("No checkpoint ACK");
+    },
+    { delayMs: 10, now: () => 100 },
+  );
+  await expect(idle.reconcileOne(controller.signal)).rejects.toBe(reason);
+  expect(received).toEqual([controller.signal, controller.signal]);
+  await idle.drain();
+  expect(calls).toHaveLength(1);
+  await idle.reconcileOne(new AbortController().signal);
+  expect(calls.includes(f.ids[3]!)).toBe(true);
+  expect(new Set(calls).size).toBe(calls.length);
 });
