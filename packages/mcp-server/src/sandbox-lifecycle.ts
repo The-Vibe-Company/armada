@@ -52,9 +52,10 @@ import {
 } from "./provider-runtime-admission.ts";
 import { recordOperatorFailure } from "./request-observability.ts";
 import { dispatchableRuntimeCommand } from "./runtime-authority-extension.ts";
-import { expiredOutputRead, pruneRuntimeCommandsBatch } from "./runtime-commands.ts";
+import { pruneRuntimeCommandsBatch } from "./runtime-commands.ts";
 import { pruneRuntimeEventsBatch } from "./runtime-events.ts";
 import { unsettledRuntimeCommands } from "./runtime-idle-evidence.ts";
+import { expiredRuntimeRead } from "./runtime-reads.ts";
 import { SandboxStopTargetChanged } from "./runtime-reconciliation-conflict.ts";
 import { requireGenerationHeadroom } from "./sandbox-activity.ts";
 import { SANDBOX_DELETION_MANAGED, SANDBOX_VISIBLE } from "./sandbox-visibility.ts";
@@ -979,7 +980,7 @@ export async function admitDirectIdleStop(
     `select 1 from public.runtime_commands c join public.runtime_enrolments r
      on r.sandbox_id=c.sandbox_id and r.epoch=c.epoch
      where c.sandbox_id=$1 and r.lifecycle_generation=$2 and c.result_enc is null
-       and not ${expiredOutputRead("c.request_id", "$3")}
+       and not ${expiredRuntimeRead("c.request_id", "$3")}
        and ${dispatchableRuntimeCommand("c.sandbox_id", "c.epoch", "c.request_id")} limit 1`,
     [sandboxId, generation, String(nowMs)],
   );
