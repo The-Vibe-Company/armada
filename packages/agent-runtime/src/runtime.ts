@@ -128,7 +128,7 @@ export class Runner {
       },
     );
     if (mcp) this.configureMcp(mcp);
-    for (const row of journal.db.query("SELECT pid,body FROM processes").all() as { pid: number; body: string }[]) {
+    for (const row of journal.processRows("activity")) {
       const state = JSON.parse(row.body);
       if (state.status === "running" || state.status === "running_after_restart")
         journal.db.query("UPDATE processes SET body=? WHERE pid=?").run(
@@ -139,9 +139,7 @@ export class Runner {
           row.pid,
         );
     }
-    for (const p of journal.prompts())
-      if (p.status === "running" || p.status === "queued")
-        journal.transition(p, "failed", "runner_restarted_outcome_unknown");
+    for (const p of journal.restartPrompts()) journal.transition(p, "failed", "runner_restarted_outcome_unknown");
   }
   /** Dial-out has no independent process lifetime: only bounded synchronous commands may run. */
   handleDialout(request: RunnerRequest, signal?: AbortSignal): Promise<Response> {
@@ -546,12 +544,9 @@ export class Runner {
       this.nativeEpoch.assertEmpty();
       this.barrier = true;
       this.journal.checkpointFence(this.grant, "preparing");
-      for (const row of this.journal.db.query("SELECT pid,body FROM processes").all() as {
-        pid: number;
-        body: string;
-      }[]) {
+      for (const row of this.journal.processRows("checkpoint")) {
         const value = JSON.parse(row.body) as { identity?: ProcessIdentity; quiesced?: boolean };
-        if (value.quiesced) continue;
+        if (value.quiesced === true) continue;
         const state = groupState(row.pid, value.identity);
         if (state === "live") throw Error("checkpoint_exec_processes_live");
         if (state === "unverifiable") throw Error("checkpoint_exec_identity_unverifiable");
@@ -682,11 +677,8 @@ export class Runner {
         [...this.active.values()].some((value) => value.prompt.request.harness === "codex")
       )
         throw new RequestRefused("native_auth_writer_busy");
-      if (r.input.conversationId) {
-        const existing = this.journal.prompts().find((p) => p.conversationId === r.input.conversationId);
-        if (existing && existing.request.harness !== r.input.harness)
-          throw new RequestRefused("conversation_harness_mismatch");
-      }
+      if (r.input.conversationId && !this.journal.matchesHarness(r.input.conversationId, r.input.harness))
+        throw new RequestRefused("conversation_harness_mismatch");
       if (
         r.input.sandboxId !== this.grant.sandboxId ||
         !(HARNESSES as readonly string[]).includes(r.input.harness) ||

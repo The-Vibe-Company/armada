@@ -9,6 +9,30 @@ import { createRedactor, createShortSecretTextRedactor } from "./state.ts";
 
 const MAX_EVENT_BYTES = 262144;
 const MAX_COLLISION_ALIASES = MAX_EVENT_BYTES / 4;
+// SQLite reads the first occurrence of a key, JSON.parse the last. Removing the
+// same paths twice must not change anything the second time. Drop large payloads first.
+function repeatedKeys(payload: string[], keys: string[]) {
+  const paths = (fields: string[]) => fields.map((field) => `'$.${field}'`).join(",");
+  const once = paths([...payload, ...keys]);
+  return `json_remove(body,${once}) IS NOT json_remove(body,${once},${paths(keys)})`;
+}
+const invalidBody = "NOT json_valid(body) OR instr(CAST(body AS BLOB), x'00') > 0";
+const finalStatuses = PROMPT_STATUSES.filter(isFinalPromptStatus)
+  .map((value) => `'${value}'`)
+  .join(",");
+const unsettledPrompt = `CASE
+  WHEN status NOT IN (${finalStatuses}) THEN 1
+  WHEN ${invalidBody} THEN 1
+  WHEN json_extract(body,'$.status') IS NOT status OR json_extract(body,'$.promptId') IS NOT id
+    OR json_extract(body,'$.conversationId') IS NOT conversation THEN 1
+  ELSE ${repeatedKeys(["request"], ["status", "promptId", "conversationId"])} END`;
+const processCheck = `CASE
+  WHEN ${invalidBody} THEN 'inspect'
+  WHEN json_extract(body,'$.status') IS NOT 'exited' THEN 'inspect'
+  WHEN ${repeatedKeys(["stdout", "stderr"], ["status", "quiesced"])} THEN 'inspect'
+  WHEN json_type(body,'$.quiesced') IS 'true' THEN 'quiesced'
+  ELSE 'exited' END`;
+type BodyTable = "events" | "prompts" | "requests" | "processes";
 const CLAUDE_RESULT_PAYLOAD_FIELDS = [
   "result",
   "errors",
@@ -573,7 +597,10 @@ export class Journal {
  CREATE TABLE IF NOT EXISTS events(seq INTEGER PRIMARY KEY AUTOINCREMENT,body TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS metadata(key TEXT PRIMARY KEY,value TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS requests(id TEXT PRIMARY KEY,body TEXT NOT NULL);
- CREATE TABLE IF NOT EXISTS processes(pid INTEGER PRIMARY KEY,body TEXT NOT NULL);`);
+ CREATE TABLE IF NOT EXISTS processes(pid INTEGER PRIMARY KEY,body TEXT NOT NULL);
+ CREATE INDEX IF NOT EXISTS prompts_by_conversation ON prompts(conversation);
+ CREATE INDEX IF NOT EXISTS prompt_checks ON prompts(${unsettledPrompt});
+ CREATE INDEX IF NOT EXISTS process_checks ON processes(${processCheck});`);
   }
   // The listener only schedules work, so a synchronous transaction can commit before it runs.
   onAppend: ((sequence: number) => void) | undefined;
@@ -769,6 +796,39 @@ export class Journal {
   prompts(): StoredPrompt[] {
     return (this.db.query("SELECT body FROM prompts").all() as { body: string }[]).map((r) => JSON.parse(r.body));
   }
+  matchesHarness(conversation: string, harness: string) {
+    if (this.db.query("SELECT 1 FROM sessions WHERE conversation=? AND harness<>?").get(conversation, harness))
+      return false;
+    const row = this.db
+      .query("SELECT id,body FROM prompts WHERE conversation=? ORDER BY rowid LIMIT 1")
+      .get(conversation) as { id: string; body: string } | null;
+    if (!row) return true;
+    const prompt = JSON.parse(row.body) as StoredPrompt;
+    if (prompt.promptId !== row.id || prompt.conversationId !== conversation) throw Error("invalid_prompt_identity");
+    return prompt.request.harness === harness;
+  }
+  *restartPrompts() {
+    for (const { body, recordId } of this.records("prompts", `${unsettledPrompt}=1`)) {
+      const prompt = JSON.parse(body) as StoredPrompt;
+      if (
+        (prompt.status !== "running" && prompt.status !== "queued") ||
+        !this.db
+          .query("SELECT 1 FROM prompts WHERE rowid=? AND id=? AND conversation=? AND status=?")
+          .get(recordId, prompt.promptId, prompt.conversationId, prompt.status)
+      )
+        throw Error("invalid_prompt_identity");
+      yield prompt;
+    }
+  }
+  *processRows(scope: "activity" | "checkpoint") {
+    // Exited leaders can leave descendants. Only a verified quiescence check can skip those at checkpoint.
+    const where = scope === "activity" ? `${processCheck}='inspect'` : `${processCheck} IN ('inspect','exited')`;
+    for (const { body, recordId } of this.records("processes", where)) {
+      const pid = Number(recordId);
+      if (!Number.isSafeInteger(pid)) throw Error("invalid_process_identity");
+      yield { pid, body };
+    }
+  }
   get(id: string): StoredPrompt | undefined {
     if (typeof id !== "string") return undefined;
     const row = this.db.query("SELECT body FROM prompts WHERE id=?").get(id) as { body: string } | null;
@@ -906,9 +966,10 @@ export class Journal {
       high !== watermark ||
       this.ack !== watermark ||
       (conversationId === null
-        ? this.prompts().length !== 0 || this.db.query("SELECT conversation FROM sessions LIMIT 1").get() !== null
+        ? this.db.query("SELECT 1 FROM prompts LIMIT 1").get() !== null ||
+          this.db.query("SELECT conversation FROM sessions LIMIT 1").get() !== null
         : !this.session(conversationId)) ||
-      this.prompts().some((prompt) => !isFinalPromptStatus(prompt.status))
+      this.db.query(`SELECT 1 FROM prompts WHERE ${unsettledPrompt}=1 LIMIT 1`).get() !== null
     )
       throw Error("resume_checkpoint_mismatch");
   }
@@ -926,26 +987,31 @@ export class Journal {
       .query("INSERT OR REPLACE INTO metadata VALUES(?,?)")
       .run(`checkpoint:v2:${checkpointIdentityKey(identity)}`, phase);
   }
+  private *records(table: BodyTable, where = "1") {
+    const first = this.db.query(
+      `SELECT CAST(rowid AS TEXT) AS recordId,body FROM ${table} WHERE ${where} ORDER BY rowid LIMIT 1`,
+    );
+    const next = this.db.query(
+      `SELECT CAST(rowid AS TEXT) AS recordId,body FROM ${table} WHERE rowid>? AND ${where} ORDER BY rowid LIMIT 1`,
+    );
+    let cursor: string | undefined;
+    for (;;) {
+      const row = (cursor === undefined ? first.get() : next.get(cursor)) as {
+        recordId: string;
+        body: string;
+      } | null;
+      if (!row) return;
+      cursor = row.recordId;
+      yield row;
+    }
+  }
   sanitize() {
     this.db.transaction(() => {
       for (const table of ["events", "prompts", "requests", "processes"] as const) {
-        // A batch is one row: retain O(largest body + its redacted copy), not
-        // cumulative history. Prompts/requests/processes have no body-size cap.
-        // Keyset reads finish before UPDATE; text preserves every SQLite rowid without numeric rounding.
-        const first = this.db.query(`SELECT CAST(rowid AS TEXT) AS recordId,body FROM ${table} ORDER BY rowid LIMIT 1`);
-        const next = this.db.query(
-          `SELECT CAST(rowid AS TEXT) AS recordId,body FROM ${table} WHERE rowid>? ORDER BY rowid LIMIT 1`,
-        );
         const update = this.db.query(`UPDATE ${table} SET body=? WHERE rowid=?`);
-        let cursor: string | undefined;
-        for (;;) {
-          const row = (cursor === undefined ? first.get() : next.get(cursor)) as {
-            recordId: string;
-            body: string;
-          } | null;
-          if (!row) break;
-          update.run(table === "events" ? this.sanitizeEvent(row.body) : this.redact(row.body, table), row.recordId);
-          cursor = row.recordId;
+        for (const row of this.records(table)) {
+          const clean = table === "events" ? this.sanitizeEvent(row.body) : this.redact(row.body, table);
+          if (clean !== row.body) update.run(clean, row.recordId);
         }
       }
     })();

@@ -20,7 +20,10 @@ test("sanitation visits every one-row batch, preserves identities and repeats fo
     journal.sanitize();
     journal.registerSecrets(["later_secret"]);
     journal.sanitize();
+    const changes = () => journal.db.query("SELECT total_changes() AS writes").get();
+    const afterRedaction = changes();
     journal.sanitize();
+    expect(changes()).toEqual(afterRedaction);
     for (const table of ["events", "prompts", "requests", "processes"]) {
       expect(journal.db.query(`SELECT CAST(rowid AS TEXT) AS id,body FROM ${table} ORDER BY rowid`).all()).toEqual(
         [-1n, 2n, 9n, 9007199254740993n].map((id) => ({ id: String(id), body: `keep_${id} [REDACTED] [REDACTED]` })),
