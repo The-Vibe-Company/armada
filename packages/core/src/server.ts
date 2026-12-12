@@ -31,6 +31,7 @@ export {
   type ParsedDockerSnapshotTokens,
   parseDockerSnapshotTokens,
 } from "./docker-snapshot-build.ts";
+export { decodeGitWork, expandWorkRecovery } from "./git-work-archive.ts";
 export {
   type FetchGitHubInstallationRepositoriesOptions,
   fetchGitHubInstallationRepositories,
