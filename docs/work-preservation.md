@@ -68,17 +68,27 @@ ephemeral private key and password never enter command arguments or logs.
 
 Capture skips hidden directories (including agent/tool caches) and node_modules.
 Repositories from the launch snapshot live in nonhidden directories under the sandbox home.
-Version 2 bundles include HEAD, local branches and tags, excluding objects already
-reachable from remote-tracking refs. This keeps published history outside the
-2 MiB limit. No network access is used during capture.
+Version 2 checks HEAD (when present), all local branches and tags for commits
+outside remote-tracking history. A clean checkout still produces a bundle if
+another branch or a tag has unpublished commits. A change to these refs or the
+remote-tracking base during packing invalidates the capture. Bundles exclude
+published history to stay within the 2 MiB limit. Branch names pointing only
+to published commits are not guaranteed. Capture uses no network access.
 
-For version 2, first clone/fetch the original repository so the published base
-commits are available, then run `git fetch /private/path/commits.bundle HEAD`
-and `git checkout --detach FETCH_HEAD`. The bundle may require published
-prerequisite commits; `git bundle verify` lists any missing prerequisites.
-If the manifest's `bundle` is false, there are no unpublished commits: check out
-the manifest's `head` in the original clone before applying patches. For an
-unborn repository (`head: null`), initialize an empty repository.
+For version 2, start with a fresh clone of the original repository so the
+published base commits are available. When `bundle` is true, use
+`git bundle verify /private/path/commits.bundle` to check the prerequisites and
+`git bundle list-heads /private/path/commits.bundle` to see which refs it contains.
+Import the advertised branches and tags into an unused namespace with
+`git fetch --no-tags /private/path/commits.bundle 'refs/*:refs/recovered/*'`.
+Fetch `HEAD` separately if advertised. A published HEAD may be absent from a
+bundle that only contains another branch.
+
+With or without a bundle, check out the manifest's `head` commit with
+`git checkout --detach <commit>` before applying patches. For an unborn
+repository (`head: null`), create an empty orphan branch instead. Its other
+refs may still have commits in the bundle. Inspect `git for-each-ref refs/recovered`
+and create local branches or tags from the refs you want to keep.
 Version 1 archives remain standalone and use the original instructions above.
 
 Failures use closed receipt reasons: missing_git, missing_bun,

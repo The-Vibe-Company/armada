@@ -25,6 +25,12 @@ function head(root) {
   if(p.error||p.signal) fail(p.error?.code==='ETIMEDOUT'?'timeout':'collector_failed');
   return p.status===0?p.stdout.toString().trim():null;
 }
+function revisions(h) {
+  return [...(h?['HEAD']:[]),'--branches','--tags','--not','--remotes'];
+}
+function unpublished(root,h) {
+  return git(root,'rev-list','--max-count=1',...revisions(h)).length>0;
+}
 const patches=[['index.patch',['diff','--no-ext-diff','--no-textconv','--cached','--binary']],['worktree.patch',['diff','--no-ext-diff','--no-textconv','--binary']]];
 function untracked(root) {
   const raw=git(root,'ls-files','--others','--exclude-standard','-z'), decoded=raw.toString();
@@ -57,7 +63,8 @@ function file(root,name) {
 }
 function fingerprint(root,capture) {
   if(git(root,'ls-files','--unmerged','-z').length) fail('collector_failed');
-  const hash=crypto.createHash('sha256').update(head(root)||'');
+  const hash=crypto.createHash('sha256').update(head(root)||'')
+    .update(git(root,'for-each-ref','--format=%(objectname) %(refname)','refs/heads','refs/tags','refs/remotes'));
   let minimum=0;
   function record(name,data,mode,link) {
     minimum+=512+Math.ceil(data.length/512)*512;
@@ -85,7 +92,7 @@ try {
       const dirty=git(root,'status','--porcelain=v1','-z','--untracked-files=all');
       if(dirty.length) workAtRisk=true;
       const h=head(root);
-      if(dirty.length||(h&&git(root,'rev-list','--max-count=1','HEAD','--not','--remotes').length)) { workAtRisk=true; repos.push([root,h]); }
+      if(dirty.length||unpublished(root,h)) { workAtRisk=true; repos.push([root,h]); }
     }
     for(const e of entries) if(e.isDirectory()&&!e.name.startsWith('.')&&e.name!=='node_modules') walk(path.join(root,e.name));
   }
@@ -114,9 +121,9 @@ try {
     for(const [i,[root,h]] of repos.entries()) {
       const capture=[],before=fingerprint(root,capture),prefix='repo-'+i;
       if(head(root)!==h) fail('collector_failed');
-      const bundle=!!(h&&git(root,'rev-list','--max-count=1','HEAD','--branches','--tags','--not','--remotes').length);
+      const bundle=unpublished(root,h);
       manifest.push({path:root,directory:prefix,head:h,bundle});
-      if(bundle) add(prefix+'/commits.bundle',git(root,'bundle','create','-','HEAD','--branches','--tags','--not','--remotes'));
+      if(bundle) add(prefix+'/commits.bundle',git(root,'bundle','create','-',...revisions(h)));
       for(const [name,data,mode,link] of capture) add(prefix+'/'+name,data,mode,link);
       if(fingerprint(root)!==before) fail('collector_failed');
     }
