@@ -1055,3 +1055,36 @@ test.each([
     message: expect.stringContaining(message),
   });
 });
+
+test("the idle deadline stops waiting for a checkpoint without losing its late ACK", async () => {
+  const f = await checkpointFixture("modal");
+  try {
+    const input = args(f.row.id);
+    const tick = new AbortController();
+    let interrupted = false;
+    const slow = createRuntimeCommands(f.authority, ENCRYPTION_KEY, {
+      now: () => 10,
+      async wait(_ms, signal) {
+        tick.abort();
+        interrupted = signal.aborted;
+        if (!interrupted) throw Error("The runtime wait ignored the tick deadline");
+      },
+    });
+    const checkpoint = createRuntimeCheckpoint(f.sql, ENCRYPTION_KEY, slow);
+    await expect(
+      checkpoint(f.caller, input, undefined, { admission: tick.signal, wait: tick.signal }),
+    ).rejects.toMatchObject({ code: "conflict" });
+    expect(interrupted).toBe(true);
+    const pending = (await f.bridge.next(f.active.runtimeToken, f.active.epoch)).command;
+    expect(pending).toMatchObject({ op: "checkpoint", requestId: `checkpoint_${input.request_id}` });
+    if (!pending) throw Error("Missing durable checkpoint");
+    await f.bridge.call(f.people.owner, pending, { expectedEpoch: f.active.epoch });
+    const recovered = await checkpoint(f.caller, input);
+    expect(recovered.checkpoint.state).toBe("complete");
+    expect(
+      (await f.db.query("select request_id::text from runtime_checkpoints where sandbox_id=$1", [f.row.id])).rows,
+    ).toEqual([{ request_id: input.request_id }]);
+  } finally {
+    await f.close();
+  }
+});

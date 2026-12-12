@@ -184,7 +184,7 @@ export function createRuntimeCheckpoint(
     caller: Caller,
     input: RuntimeCheckpointInput,
     beforeIntent?: (tx: Sql) => Promise<void | boolean>,
-    admissionSignal?: AbortSignal,
+    { admission: admissionSignal, wait: waitSignal }: { admission?: AbortSignal; wait?: AbortSignal } = {},
   ) => {
     const requestId = input.request_id.toLowerCase();
     if (input.runtimeVersion !== 1 || !uuid.test(input.id) || !uuid.test(requestId))
@@ -402,7 +402,7 @@ export function createRuntimeCheckpoint(
           const reply = await commands.call(
             caller.userId,
             { version: 1, sandboxId: sandbox.id, requestId: scrubId, op: "scrubOrchestratorEpoch" },
-            { expectedEpoch: intent.epoch, accept },
+            { expectedEpoch: intent.epoch, accept, ...(waitSignal && { signal: waitSignal }) },
           );
           if (!accept(reply)) throw new Error("Scoped parent scrub was not acknowledged.");
         }
@@ -413,6 +413,7 @@ export function createRuntimeCheckpoint(
         { version: 1, sandboxId: sandbox.id, requestId: `checkpoint_${requestId}`, op: "checkpoint" },
         {
           expectedEpoch: intent.epoch,
+          ...(waitSignal && { signal: waitSignal }),
           accept: (reply) => checkpointProof(reply, intent.epoch, `checkpoint_${requestId}`) !== undefined,
         },
       );
@@ -480,7 +481,7 @@ export function createRuntimeStopCheckpoint(sql: Sql, checkpoint: RuntimeCheckpo
             onlyIfIdle || current.request_id ? undefined : new SandboxStopTargetChanged(),
           );
       },
-      signal,
+      signal ? { admission: signal } : {},
     ).catch(async (error: unknown) => {
       if (signal && !current.request_id && error instanceof RuntimeEnrolmentDenied) {
         const target = await createSqlData(sql)(caller).sandboxes.getForStop?.(sandbox.id);
