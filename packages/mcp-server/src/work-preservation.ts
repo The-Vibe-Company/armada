@@ -1,6 +1,7 @@
 import {
   decryptSecret,
   encryptSecret,
+  expandWorkRecovery,
   HOST_CAPABILITIES,
   type Provider,
   ProviderError,
@@ -401,5 +402,5 @@ export async function readWorkRecovery(
     )
   ).rows[0];
   if (!row) return undefined;
-  return row.archive_enc ? decryptSecret(row.archive_enc) : null;
+  return row.archive_enc ? expandWorkRecovery(await decryptSecret(row.archive_enc)) : null;
 }

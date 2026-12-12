@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
+import { gzipSync } from "node:zlib";
 import { createMemoryAuthStore } from "@armada/auth";
 import { createSqlVaultStore, encryptSecret } from "@armada/core/server";
 import { dispatchControlCommand } from "../src/control.ts";
@@ -104,6 +105,13 @@ test("recovery authorizes a Docker archive without a golden, live host or provid
     expect(await recover(people.owner, crypto.randomUUID())).toEqual({ archive: null });
     await expect(recover(people.member)).rejects.toMatchObject({ code: "not_found" });
     await expect(recover(people.owner, recoveryId, people.otherOrg)).rejects.toMatchObject({ code: "not_found" });
+    const tar = await new Bun.Archive({ "repo-0/untracked/work": "saved" }).bytes();
+    const compressed = "gzip:" + gzipSync(tar).toString("base64");
+    await db.query("update sandbox_work_recovery set archive_enc=$1 where id=$2", [
+      await encryptSecret(compressed, ENCRYPTION_KEY),
+      recoveryId,
+    ]);
+    expect(await recover(people.owner, recoveryId)).toEqual({ archive: Buffer.from(tar).toString("base64") });
     await db.query("update sandboxes set application_secret_tainted=true where id=$1", [id]);
     expect(await recover(people.owner)).toEqual({ archive: null });
   } finally {
