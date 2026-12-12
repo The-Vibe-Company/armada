@@ -20,7 +20,14 @@ import { runtimeHttpFailure } from "./runtime-http-failure.ts";
 import { expiredRuntimeRead, runtimeRead, runtimeReadDeadline, runtimeReadQueueBusy } from "./runtime-reads.ts";
 import { logWorkspaceCommand } from "./runtime-workspace-diagnostics.ts";
 import { recordDockerPromptAccepted, settleRuntimeTurn } from "./sandbox-lifecycle.ts";
-import { deferTransactionWake, runtimeWakes, waitForTimeout } from "./wake-bus.ts";
+import {
+  deferTransactionWake,
+  EVENT_NOTIFY_CHANNEL,
+  remoteReplyKey,
+  runtimeNotifyPayload,
+  runtimeWakes,
+  waitForTimeout,
+} from "./wake-bus.ts";
 
 const MAX_COMMAND = 1048576;
 const MAX_REPLY = MAX_COMMAND * 2;
@@ -193,8 +200,14 @@ export function createRuntimeCommands(
         if (rebound) {
           const updated = await tx.query(
             `update public.runtime_commands set request_enc=$3
-             where sandbox_id=$1 and request_id=$2 and result_enc is null returning request_id`,
-            [scope.sandboxId, request.requestId, sealed],
+             where sandbox_id=$1 and request_id=$2 and result_enc is null returning request_id,pg_catalog.pg_notify($4,$5)`,
+            [
+              scope.sandboxId,
+              request.requestId,
+              sealed,
+              EVENT_NOTIFY_CHANNEL,
+              runtimeNotifyPayload("command", scope.sandboxId),
+            ],
           );
           if (updated.rows.length) {
             for (const wakeKey of wakeKeys) deferred = deferTransactionWake(tx, wakeKey);
@@ -242,13 +255,15 @@ export function createRuntimeCommands(
         ) - 4; // Replace the JSON null with the already serialized command.
       if (Buffer.byteLength(serialized) + overhead > MAX_COMMAND) throw new RuntimeCommandRefused();
       await tx.query(
-        "insert into public.runtime_commands(sandbox_id,request_id,epoch,request_enc,correlation_id) values($1,$2,$3,$4,$5)",
+        "insert into public.runtime_commands(sandbox_id,request_id,epoch,request_enc,correlation_id) values($1,$2,$3,$4,$5) returning pg_catalog.pg_notify($6,$7)",
         [
           scope.sandboxId,
           request.requestId,
           scope.epoch,
           sealed ?? (await encryptSecret(serialized, key)),
           request.op === "prompt" ? (currentRequestId() ?? null) : null,
+          EVENT_NOTIFY_CHANNEL,
+          runtimeNotifyPayload("command", scope.sandboxId),
         ],
       );
       await assertClaim?.(tx);
@@ -480,8 +495,16 @@ export function createRuntimeCommands(
         await tx.query<{ request_id: string; result_enc: Uint8Array<ArrayBuffer> }>(
           `update public.runtime_commands set result_enc=coalesce(result_enc,$4),
            accepted_prompt_id=case when result_enc is null then $5::uuid else accepted_prompt_id end
-         where sandbox_id=$1 and request_id=$2 and epoch=$3 returning request_id,result_enc`,
-          [scope.sandboxId, value.requestId, scope.epoch, sealed, promptId],
+         where sandbox_id=$1 and request_id=$2 and epoch=$3 returning request_id,result_enc,pg_catalog.pg_notify($6,$7)`,
+          [
+            scope.sandboxId,
+            value.requestId,
+            scope.epoch,
+            sealed,
+            promptId,
+            EVENT_NOTIFY_CHANNEL,
+            runtimeNotifyPayload("reply", scope.sandboxId),
+          ],
         )
       ).rows[0];
       if (!row) throw new RuntimeCommandConflict();
@@ -647,7 +670,10 @@ export function createRuntimeCommands(
         signal.throwIfAborted();
         const started = time.now();
         const deadline = started + timeout;
-        const wake = runtimeWakes.watch(`reply:${request.sandboxId}:${request.requestId}`);
+        const wake = runtimeWakes.watch(
+          `reply:${request.sandboxId}:${request.requestId}`,
+          remoteReplyKey(request.sandboxId),
+        );
         let scope: { sandboxId: string; epoch: string } | undefined;
         let admittedAt = started;
         let resultReads = 0;
@@ -679,7 +705,8 @@ export function createRuntimeCommands(
           const waitForReply = async () => {
             const remaining = deadline - time.now();
             if (remaining <= 0) throw new RuntimeCommandPending();
-            await wake.wait(signal, Math.min(interval, remaining), time.wait.bind(time));
+            const recheck = interval === 250 && remaining > 2000 && runtimeWakes.isNotifyHealthy() ? 1000 : interval;
+            await wake.wait(signal, Math.min(recheck, remaining), time.wait.bind(time));
           };
           while (true) {
             signal.throwIfAborted();
@@ -760,12 +787,14 @@ export function createRuntimeCommands(
       const deadline = time.now() + 20000;
       while (!request.signal.aborted) {
         let wake: ReturnType<typeof runtimeWakes.watch> | undefined;
+        let boundId: string | undefined;
         try {
           const response = await withNext(
             token,
             epoch,
             async (value) => value,
             (sandboxId) => {
+              boundId = sandboxId;
               wake = runtimeWakes.watch(`poll:${sandboxId}`);
             },
           );
@@ -784,7 +813,12 @@ export function createRuntimeCommands(
             return Response.json(response, { headers });
           }
           if (remaining <= 0) return Response.json(response, { headers });
-          await wake?.wait(request.signal, Math.min(1000, remaining), time.wait.bind(time));
+          const revalidate = Math.min(deadline, time.now() + 5000);
+          while (wake && boundId && !request.signal.aborted) {
+            const wait = Math.min(runtimeWakes.isNotifyHealthy() ? 2000 : 1000, revalidate - time.now());
+            if (wait <= 0 || (await wake.wait(request.signal, wait, time.wait.bind(time)))) break;
+            if (request.signal.aborted || time.now() >= revalidate || (await pendingHead(boundId, epoch))) break;
+          }
         } finally {
           wake?.close();
         }

@@ -106,6 +106,19 @@ export interface PgNotifyClient {
 }
 const NOTIFY_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
+const origin = crypto.randomUUID();
+export const runtimeNotifyPayload = (kind: "command" | "reply", id: string) => `runtime-${kind}:${origin}:${id}`;
+export const remoteReplyKey = (id: string) => `remote-reply:${id.toLowerCase()}`;
+
+function receiveRuntimeWake(wakes: ReturnType<typeof createWakeBus>, payload: string) {
+  const [kind, sender, id, extra] = payload.split(":");
+  if (extra !== undefined || !sender || sender === origin || !NOTIFY_UUID.test(sender) || !id || !NOTIFY_UUID.test(id))
+    return;
+  if (kind !== "runtime-command" && kind !== "runtime-reply") return;
+  wakes.notify(`socket:${id.toLowerCase()}`);
+  wakes.notify(kind === "runtime-command" ? `poll:${id.toLowerCase()}` : remoteReplyKey(id));
+}
+
 export function startEventNotifyListener(
   clientOrFactory: PgNotifyClient | (() => PgNotifyClient),
   wakes = runtimeWakes,
@@ -157,6 +170,7 @@ export function startEventNotifyListener(
           if (NOTIFY_UUID.test(p)) wakes.notify(eventFeedWakeKey(p));
           else if (p.startsWith(SNAPSHOT_PROGRESS_NOTIFY_PREFIX))
             options.onSnapshotProgress?.(p.slice(SNAPSHOT_PROGRESS_NOTIFY_PREFIX.length));
+          else if (p.startsWith("runtime-")) receiveRuntimeWake(wakes, p);
           else if (p === "jobs") wakes.notify(p);
           else if (p.startsWith("host:") && NOTIFY_UUID.test(p.slice(5))) wakes.notify(p.toLowerCase());
         });

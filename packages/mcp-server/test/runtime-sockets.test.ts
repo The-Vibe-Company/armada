@@ -5,7 +5,7 @@ import { createRuntimeCommands } from "../src/runtime-commands.ts";
 import { createRuntimeEnrolments, scopedRuntimeSql } from "../src/runtime-enrolment.ts";
 import { createRuntimeSockets, type RuntimeSocketData } from "../src/runtime-sockets.ts";
 import { sqlOver } from "../src/sql.ts";
-import { runtimeWakes } from "../src/wake-bus.ts";
+import { runtimeNotifyPayload, runtimeWakes, startEventNotifyListener } from "../src/wake-bus.ts";
 import { rowOnlyDatabase } from "./row-only-database.ts";
 import { ENCRYPTION_KEY } from "./support.ts";
 
@@ -340,6 +340,68 @@ test("idle and waiting sockets skip FOR UPDATE polling and avoid duplicate withS
     await f.tick(15_000);
     expect(socket.code()).toBe(1001);
   } finally {
+    await f.sockets.stop();
+  }
+});
+
+test("remote commit notifications wake the socket and reply waiter without a timer or another delivery", async () => {
+  const waiting = Promise.withResolvers<number>();
+  const delay = Promise.withResolvers<void>();
+  const f = await fixture((ms) => {
+    waiting.resolve(ms);
+    return delay.promise;
+  });
+  let receive!: (payload: string) => void;
+  const listener = startEventNotifyListener({
+    async listen(_channel, notify) {
+      receive = notify;
+      return async () => {};
+    },
+  });
+  const abort = new AbortController();
+  try {
+    await listener.ready;
+    const active = await f.enrol();
+    const delivered = Promise.withResolvers<string>();
+    const socket = await f.connect(active, (id) => delivered.resolve(id));
+    await socket.message({ type: "ready", epoch: active.epoch });
+    const command = { version: 1 as const, sandboxId: f.id, requestId: "remote", op: "health" as const };
+    await f.db.query("insert into runtime_commands(sandbox_id,request_id,epoch,request_enc) values($1,$2,$3,$4)", [
+      f.id,
+      command.requestId,
+      active.epoch,
+      await encryptSecret(JSON.stringify(command), ENCRYPTION_KEY),
+    ]);
+    const result = f.commands.call(f.people.owner, command, { signal: abort.signal });
+    void result.catch(() => {});
+    expect(await waiting.promise).toBe(1000);
+    const origin = crypto.randomUUID();
+    let wakes = 0;
+    const off = runtimeWakes.subscribe(`poll:${f.id}`, () => wakes++);
+    try {
+      receive(runtimeNotifyPayload("command", f.id));
+      receive(`runtime-command:invalid:${f.id}`);
+      receive(`runtime-command:${origin}:${f.id}:unexpected`);
+      expect(wakes).toBe(0);
+      receive(`runtime-command:${origin}:${f.id}`);
+      expect(wakes).toBe(1);
+    } finally {
+      off();
+    }
+    expect(await delivered.promise).toBe(command.requestId);
+    const reply = { epoch: active.epoch, requestId: command.requestId, status: 200, body: {} };
+    await f.db.query("update runtime_commands set result_enc=$1 where sandbox_id=$2 and request_id=$3", [
+      await encryptSecret(JSON.stringify(reply), ENCRYPTION_KEY),
+      f.id,
+      command.requestId,
+    ]);
+    receive(`runtime-reply:${origin}:${f.id}`);
+    expect(await result).toEqual(reply);
+    expect(socket.sent).toHaveLength(1);
+  } finally {
+    abort.abort();
+    delay.resolve();
+    await listener.close();
     await f.sockets.stop();
   }
 });
