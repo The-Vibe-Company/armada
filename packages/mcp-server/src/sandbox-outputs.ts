@@ -21,7 +21,7 @@ import {
 } from "@armada/core/server";
 import type { Caller, CallerResult } from "./caller.ts";
 import type { Job, JobContext, JobResult } from "./jobs/runner.ts";
-import { clearStopCapture, type createJobsStore, mergeStopOutcome } from "./jobs/store.ts";
+import { clearStopCapture, type createJobsStore, mergeStopOutcome, OUTPUTS_CAPTURE } from "./jobs/store.ts";
 import {
   CAN_WRITE_LIVE,
   collectOutputTransfers,
@@ -29,6 +29,7 @@ import {
   lockOutputSandbox,
   OUTPUT_COLLECTOR_ELIGIBLE,
   OUTPUT_SCAN_UNPUBLISHED,
+  PERIODIC_OUTPUT_CANDIDATE,
   type PublishedFile,
   publishOutputTransfers,
   recordOutputPublication,
@@ -50,11 +51,6 @@ export type OutputReader = Pick<
 /** SDKs may ignore cancellation once a request reached the provider. Callers wait at most until
  * their signal aborts; the outstanding read stays tracked, bounded and fenced from persisting. */
 const OUTSTANDING_MAX = 4;
-const CAPTURE_CANDIDATE = `not application_secret_tainted and provider_sandbox_id is not null
-  and not exists(select 1 from public.jobs stop where stop.sandbox_id=sandboxes.id
-    and stop.generation=sandboxes.lifecycle_generation and stop.kind='stop' and stop.state in ('queued','leased'))
-  and (${LIVE_OUTPUT_CANDIDATE})`;
-export const OUTPUTS_CAPTURE = "outputs_capture";
 
 type OutputTarget = {
   provider: SandboxPlacementProviderId;
@@ -671,24 +667,12 @@ export function createSandboxOutputs(
 
   return {
     readSnapshot,
-    async enqueueCaptures(jobs: Pick<ReturnType<typeof createJobsStore>, "enqueue">, signal: AbortSignal) {
+    async enqueueCaptures(
+      jobs: Pick<ReturnType<typeof createJobsStore>, "enqueueOutputCaptures">,
+      signal: AbortSignal,
+    ) {
       if (!key || signal.aborted) return;
-      const { rows } = await sql.query<{ id: string; org_id: string; generation: string }>(
-        `select id, org_id, lifecycle_generation::text as generation from public.sandboxes
-         where ${CAPTURE_CANDIDATE} and not exists (
-           select 1 from public.jobs j where j.idem_key =
-             replace(json_build_array('internal',sandboxes.org_id,$1::text,sandboxes.id,sandboxes.lifecycle_generation,'periodic')::text, ', ', ',')
-         ) order by created_at, id limit 1`,
-        [OUTPUTS_CAPTURE],
-      );
-      for (const row of rows) {
-        if (signal.aborted) return;
-        await jobs.enqueue(OUTPUTS_CAPTURE, row.id, Number(row.generation), "periodic", null, {
-          orgId: row.org_id,
-          // This recurring job uses run_after for cadence; attempts span the full generation.
-          maxAttempts: 2_147_483_646,
-        });
-      }
+      await jobs.enqueueOutputCaptures();
     },
     captureJob: {
       concurrency: OUTSTANDING_MAX,
@@ -709,7 +693,7 @@ export function createSandboxOutputs(
           await sql.query<OutputTarget & { id: string; provider_sandbox_id: string; scan: string }>(
             `select id,provider::text,status,provider_sandbox_id,
                clock_timestamp()::text as scan
-             from public.sandboxes where id=$1 and lifecycle_generation=$2::bigint and ${CAPTURE_CANDIDATE}`,
+             from public.sandboxes where id=$1 and lifecycle_generation=$2::bigint and ${PERIODIC_OUTPUT_CANDIDATE}`,
             [id, job.generation],
           )
         ).rows[0];
@@ -717,7 +701,7 @@ export function createSandboxOutputs(
         if (!row) {
           const waiting = await sql.query(
             `select 1 from public.sandboxes where id=$1 and lifecycle_generation=$2::bigint
-             and ((${CAPTURE_CANDIDATE}) or (
+             and ((${PERIODIC_OUTPUT_CANDIDATE}) or (
                status in ('starting','ready','running','stopping','failed') and stopped_at is null
                and not application_secret_tainted and (provider='boat' or not ('collector_unsupported'=any(outputs_failure_reasons)))
              ))`,
