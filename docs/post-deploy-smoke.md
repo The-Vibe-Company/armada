@@ -2016,6 +2016,23 @@ staging host UUID in `hostId`, and an authorized real Codex
 image. Use the named scripted account only in `scriptedModelAccountId` on
 the Modal case.
 
+The Docker real-model lane reads `docker/hosts/list` for the configured
+organization before dispatch. It checks the exact `hostId` and never substitutes
+another registration. The following failures occur before a launch request.
+
+| Smoke code | Operator action |
+| --- | --- |
+| `docker_host_unlisted` | Check the staging organization and host ID. An expired unused registration can disappear from the list. |
+| `docker_host_pending` | Finish registration on the designated staging machine and confirm its heartbeat. |
+| `docker_host_revoked` | Confirm the owner-approved replacement installation and update only the Docker case's `hostId` in the staging `ARMADA_SMOKE_CASES` secret. |
+
+Keep the configured organization and model account paired with the intended
+machine. Never paste the case configuration or the host inventory into logs.
+An offline heartbeat alone does not establish a lost installation. The server
+still decides admission and checks for concurrent draining or revocation.
+After a launch request, the usual receipt observation and cleanup rules apply.
+The lane passes only after completing the real turn and stopping the sandbox.
+
 | Lane | Model | Coverage |
 | --- | --- | --- |
 | Modal Codex authentication | real | Launch, one plain prompt, completed turn with non-empty completed assistant message, stop |

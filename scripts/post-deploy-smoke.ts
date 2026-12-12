@@ -43,12 +43,15 @@ import { helperProbe, skillpackProbe } from "./golden-runtime-smoke.ts";
 import { createScopedProbe, ScopedAccessSmokeFailure } from "./scoped-access-smoke.ts";
 import deadlineTable from "./smoke-deadlines.json";
 import { deadlinesFor, SMOKE_POLL_INTERVAL_MS, USAGE_STATUS_MIN_REQUEST_MS } from "./smoke-deadlines.ts";
-import { modalSmokeSetupFailed, modalSmokeSetupReason, observeSmokeLaunch } from "./smoke-launch.ts";
+import { modalSmokeSetupFailed, modalSmokeSetupReason, observeSmokeLaunch, smokeHostRefusal } from "./smoke-launch.ts";
 import { runTemplateSkillCase, TemplateSkillSmokeFailure, verifyReceipts } from "./template-skill-smoke.ts";
 import { runVaultCase, VaultSmokeFailure } from "./vault-smoke.ts";
 
 type Code =
   | ApiFailureCode
+  | "docker_host_pending"
+  | "docker_host_revoked"
+  | "docker_host_unlisted"
   | "sandbox_not_ready"
   | "modal_launch_setup_failed"
   | "invalid_configuration"
@@ -1150,6 +1153,11 @@ async function runPostDeploySmoke(env: NodeJS.ProcessEnv, args: readonly string[
     out(JSON.stringify({ step: "real_model", model: "real", provider: item.provider }));
     try {
       await step("real_model_launch", async () => {
+        if ("hostId" in source) {
+          const inventory = await request("docker/hosts/list", { org: item.org.toLowerCase() }, undefined, 5_000);
+          const refusal = smokeHostRefusal(inventory, source.hostId);
+          if (refusal) fail(refusal);
+        }
         const { result } = await launchWithObservation<{ sandbox: { id: string } }>(
           item,
           {
