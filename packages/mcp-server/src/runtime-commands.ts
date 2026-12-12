@@ -345,26 +345,40 @@ export function createRuntimeCommands(
       return use({ epoch: scope.epoch, command: null });
     });
   }
-  async function pendingHeads(scopes: { sandboxId: string; epoch: string }[]) {
-    const { rows } = await authority.query<{ request_id: string | null }>(
-      `select (select c.request_id from public.runtime_commands c
-         where c.sandbox_id=scope.id and c.epoch=scope.epoch and c.result_enc is null
-           and not ${expiredRuntimeRead("c.request_id", "$3")}
+  function headSql(id: string, epoch: string, at: string) {
+    return `select c.request_id from public.runtime_commands c
+         where c.sandbox_id=${id} and c.epoch=${epoch} and c.result_enc is null
+           and not ${expiredRuntimeRead("c.request_id", at)}
            and not (starts_with(c.request_id,'outputs_') and exists(select 1 from public.sandboxes s
              where s.id=c.sandbox_id and s.application_secret_tainted))
            and not (${runtimeRead("c.request_id")} and exists(select 1 from public.runtime_commands later
              where later.sandbox_id=c.sandbox_id and later.epoch=c.epoch and later.sequence>c.sequence
              and later.result_enc is not null))
            and ${dispatchableRuntimeCommand("c.sandbox_id", "c.epoch", "c.request_id")}
-         order by c.sequence limit 1) as request_id
-       from unnest($1::uuid[],$2::bigint[]) with ordinality as scope(id,epoch,position)
-       order by scope.position`,
-      [scopes.map(({ sandboxId }) => sandboxId), scopes.map(({ epoch }) => epoch), String(time.now())],
-    );
-    return rows.map(({ request_id }) => request_id);
+         order by c.sequence limit 1`;
   }
   async function pendingHead(sandboxId: string, epoch: string) {
-    return (await pendingHeads([{ sandboxId, epoch }]))[0] ?? null;
+    const { rows } = await authority.query<{ request_id: string }>(headSql("$1", "$2", "$3"), [
+      sandboxId,
+      epoch,
+      String(time.now()),
+    ]);
+    return rows[0]?.request_id ?? null;
+  }
+  async function pendingHeads(scopes: { sandboxId: string; epoch: string }[]) {
+    const first = scopes[0];
+    if (!first) return [];
+    if (scopes.length === 1) return [await pendingHead(first.sandboxId, first.epoch)];
+    const { rows } = await authority.query<{ request_id: string | null }>(
+      `select (${headSql("scope.id", "scope.epoch", "$2")}) as request_id
+       from jsonb_to_recordset($1::jsonb) as scope(id uuid,epoch bigint,position integer)
+       order by scope.position`,
+      [
+        JSON.stringify(scopes.map(({ sandboxId, epoch }, position) => ({ id: sandboxId, epoch, position }))),
+        String(time.now()),
+      ],
+    );
+    return rows.map(({ request_id }) => request_id);
   }
   async function isResultPending(ownerId: string, sandboxId: string, id: string, expectedEpoch: string) {
     const row = (
