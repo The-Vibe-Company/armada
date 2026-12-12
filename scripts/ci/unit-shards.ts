@@ -103,7 +103,7 @@ export function planShards(
 
 const processTests = new Set(readFileSync(join(root, "scripts/ci/process-tests.txt"), "utf8").trim().split(/\r?\n/));
 const dedicated =
-  /Bun\.(spawn|serve|env)|runtimeFixture|runtime\.fixture|\b(Journal|Runner)\b|captureGitHubAuditLogs|mock\.(module|restore)|\b(CodexDriver|ClaudeDriver|OpencodeDriver)\b|globalThis\.|process\.(env|on|once|chdir)|spyOn\(|child_process|test\.concurrent|setSystemTime|Date\.now\s*=/;
+  /Bun\.(spawn|serve|env|SQL|std(in|out|err))|runtimeFixture|runtime\.fixture|\b(Journal|Runner)\b|captureGitHubAuditLogs|mock\.(module|restore)|\b(CodexDriver|ClaudeDriver|OpencodeDriver)\b|\b(globalThis|console)\b|process\.(env|on|once|chdir|std(in|out|err))|spyOn\(|child_process|test\.concurrent|setSystemTime|Date\.now\s*=/;
 
 /** Reviewed helpers own per-suite SQL/row cleanup, never global hooks or mocks. */
 function shareSqlWorker(file: string, source: string) {
@@ -133,8 +133,9 @@ export function workerBatches(
     else if (shareSqlWorker(file, source)) sql.push(file);
     else if (
       (weights[file] ?? 1) <= 0.5 &&
+      !/\b(Bun|process|global|window|document)\b/.test(source) &&
       !/^packages\/(agent-runtime|docker-host)\//.test(file) &&
-      !/pglite|migrated.database|row.only.database|migratedDatabase|rowOnly|support\.ts|fixture|beforeAll|afterAll|beforeEach|afterEach|Bun\.\$|\bmock\b/i.test(
+      !/pglite|migrated.database|row.only.database|migratedDatabase|rowOnly|support\.ts|fixture|beforeAll|afterAll|beforeEach|afterEach|\bmock\b/i.test(
         source,
       )
     )

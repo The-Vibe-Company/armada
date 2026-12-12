@@ -101,12 +101,19 @@ test("only measured short suites without native, global or database state share 
     "driver.test.ts": "CodexDriver",
     "stub.test.ts": "mock.module",
     "globals.test.ts": "process.env",
+    "assign.test.ts": "Object.assign(globalThis, {})",
+    "console.test.ts": "console.warn = replacement",
+    "sql-constructor.test.ts": "Bun.SQL = mockSql",
+    "stdin.test.ts": 'Object.defineProperty(Bun, "stdin", {})',
     "sql.test.ts": "migratedDatabase()",
     "packages/cli/test/npm.test.ts": "test()",
     "packages/agent-runtime/test/enrolled-harness.test.ts": "test()",
   };
   const files = [...short, ...Object.keys(separate)];
-  const sources = { ...Object.fromEntries(short.map((file) => [file, "test()"])), ...separate };
+  const sources = {
+    ...Object.fromEntries(short.map((file) => [file, 'import { test } from "bun:test";'])),
+    ...separate,
+  };
   const weights = Object.fromEntries(files.filter((file) => file !== "unknown.test.ts").map((file) => [file, 0.1]));
   weights["slow.test.ts"] = 1;
   const batches = workerBatches(files.reverse(), sources, [], weights);
