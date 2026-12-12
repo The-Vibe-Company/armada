@@ -304,7 +304,7 @@ async function main(args: string[]) {
           if (!Array.isArray(ids)) throw Error("Invalid snapshot image authorization");
           return new Set<string>(ids);
         },
-        () => stopping || updating,
+        () => shutdown.signal.aborted || updating,
       )
         .catch((error) => failed("snapshot_image_cleanup", error))
         .finally(() => {
@@ -355,10 +355,10 @@ async function main(args: string[]) {
       failed("builder_cleanup", error);
     }
     if (warmSharedArtifacts) void warmCachedRuntimeArtifacts(runtimeCacheDir, warmSharedArtifacts);
-    let stopping = false;
+    const shutdown = new AbortController();
     let updating = false;
     const stop = () => {
-      stopping = true;
+      shutdown.abort();
       void api.stopInventory();
     };
     process.once("SIGINT", stop);
@@ -384,17 +384,18 @@ async function main(args: string[]) {
       let nextImageCleanup = 0;
       const jobs = { ...runtime, stopIfExpired: expiry.stopIfExpired };
       await runJobs(store, api, jobs, {
-        stopping: () => stopping || updating,
+        stopping: () => shutdown.signal.aborted || updating,
+        pollSignal: shutdown.signal,
         async update(state, target) {
           try {
-            if (!stopping && (await updater?.stage(state, target))) updating = !stopping;
+            if (!shutdown.signal.aborted && (await updater?.stage(state, target))) updating = !shutdown.signal.aborted;
           } catch {
             console.error("Docker host self-update staging failed.");
           }
           return updating;
         },
         updateResult: updater?.result,
-        sleep: (ms) => delay(ms, undefined, { signal: lockLost.signal }).catch(() => {}),
+        sleep: (ms) => delay(ms, undefined, { signal: shutdown.signal }).catch(() => {}),
         async beforeTick() {
           if (Date.now() < nextImageCleanup) return;
           nextImageCleanup = Date.now() + 60 * 60_000;
@@ -417,7 +418,7 @@ async function main(args: string[]) {
       await Promise.all([expiry.drain(), outputs.drain(), api.stopInventory(), imageCleanup, snapshotCleanup]);
     }
     lockLost.signal.throwIfAborted();
-    if (updating && !stopping && (await updater?.swap())) {
+    if (updating && !shutdown.signal.aborted && (await updater?.swap())) {
       await release();
       process.exit(RESTART_AFTER_UPDATE);
     }
