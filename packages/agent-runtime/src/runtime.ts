@@ -47,6 +47,7 @@ export class Runner {
   private execReleases = new Set<Promise<void>>();
   private closing = false;
   private outboxWindow: { timer: ReturnType<typeof setTimeout>; firstSequence: number } | undefined;
+  private delivering = false;
   private outboxRetry: ReturnType<typeof setInterval> | undefined;
   private shutdown: Promise<void> | undefined;
   private requests = new Set<Promise<Response>>();
@@ -201,7 +202,8 @@ export class Runner {
         ...[...this.active.values()].map((active) => active.done),
       ]);
     }
-    if (this.outboxRetry !== undefined) {
+    if (this.delivering) {
+      this.delivering = false;
       clearInterval(this.outboxRetry);
       this.outboxRetry = undefined;
       this.journal.onAppend = undefined;
@@ -817,11 +819,17 @@ export class Runner {
     }
   }
   startOutboxDelivery(): void {
-    if (!this.ingest || this.closing || this.outboxRetry !== undefined) return;
+    if (!this.ingest || this.closing || this.delivering) return;
+    this.delivering = true;
     const flush = () => {
       void this.flushScheduledOutbox().catch(() => {});
     };
+    const armRetry = () => {
+      this.outboxRetry ??= setInterval(flush, 1000).unref();
+    };
+    if (this.journal.highWatermark() > this.journal.ack) armRetry();
     this.journal.onAppend = (firstSequence) => {
+      armRetry();
       if (this.outboxWindow) return;
       const timer = setTimeout(() => {
         this.outboxWindow = undefined;
@@ -829,7 +837,6 @@ export class Runner {
       }, 20).unref();
       this.outboxWindow = { timer, firstSequence };
     };
-    this.outboxRetry = setInterval(flush, 1000).unref();
   }
   private flushing: Promise<void> | undefined;
   async flushOutbox(): Promise<void> {
@@ -851,26 +858,32 @@ export class Runner {
     if (!this.ingest) return;
     // Give writes during a POST their own window, even if the ACK arrives early.
     for (;;) {
-      const pending = this.journal.events(this.journal.ack, 100);
-      const firstCoalescingSequence = this.outboxWindow?.firstSequence ?? Infinity;
-      if (!pending.length || pending[0]!.sequence >= firstCoalescingSequence) return;
-      const batch = {
+      const pending = this.journal.pendingEvents(this.journal.ack, this.outboxWindow?.firstSequence ?? Infinity);
+      const batch: Parameters<IngestClient["append"]>[0] = {
         sandboxId: this.grant.sandboxId,
         generation: this.grant.generation,
-        events: [] as typeof pending,
+        events: [],
       };
       // Modal ingest caps the entire JSON body at 1 MiB, not 100 events.
       // Count UTF-8 bytes (including envelope, sequence wrappers and commas);
       // never truncate or skip a journal entry to make a batch fit.
       let bytes = Buffer.byteLength(JSON.stringify(batch));
       for (const item of pending) {
-        if (item.sequence >= firstCoalescingSequence) break;
         const size = Buffer.byteLength(JSON.stringify(item)) + (batch.events.length ? 1 : 0);
-        if (bytes + size > 1048576) break;
+        if (bytes + size > 1048576) {
+          if (!batch.events.length) throw Error("ingest_event_too_large");
+          break;
+        }
         batch.events.push(item);
         bytes += size;
       }
-      if (!batch.events.length) throw Error("ingest_event_too_large");
+      if (!batch.events.length) {
+        if (!this.outboxWindow) {
+          clearInterval(this.outboxRetry);
+          this.outboxRetry = undefined;
+        }
+        return;
+      }
       const { events } = batch;
       const result: unknown = await this.ingest.append(batch);
       if (
