@@ -40,7 +40,7 @@ for run in runs:
         shard = int(job["name"].split("(")[1].split("/")[0])
         steps = job["steps"]
         names = [step["name"] for step in steps]
-        first = names.index("Run bun install --frozen-lockfile") + 1
+        first = next(i for i, name in enumerate(names) if name in {"Install locked dependencies", "Run bun install --frozen-lockfile"}) + 1
         last = names.index("Run bun scripts/prepare-runtime.ts")
         assert first <= last, "Expected static steps before runtime preparation"
         seconds = sum(
@@ -63,9 +63,12 @@ green run ID and attempt and measure the added step from its timestamps.
 
 ## Worker isolation
 
-Each runner executes at most **two** Bun workers concurrently (no configurable
-fanout). Native, driver, global-mock and other suites keep one process per file
-with `--no-orphans`. Database-only core/MCP suites can share bounded workers of at most
+Each runner executes at most **two** Bun workers concurrently with `--no-orphans`.
+Native, driver, global-mock and process suites keep one process per file.
+Measured short tests (at most 0.5 seconds) without recognized shared state run
+in groups of up to 12 with `--isolate`, giving each file a fresh Bun global.
+The planner charges the full sum of their individual times until measured as a group.
+Database-only core/MCP suites can share bounded workers of at most
 12 files. This reuses the existing immutable migrated schema Blob, never a live
 connection between suites. The measured largest bounded SQL worker used 1.57 GB
 RSS locally; two fit the hosted runner's memory envelope without unbounded
@@ -78,8 +81,8 @@ unsupported sources fall back to their own worker. Do not add transitive native
 process or global mock behavior to database-only suites; keep those contracts in
 separate isolated files.
 
-A merged worker logs its actual total (`Completed SQL worker in ...: files`),
-not invented per-file durations. Single-file measurements retain the original
+A grouped worker logs its actual total (`Completed SQL worker in ...: files` or
+`Completed isolated worker in ...: files`). Single-file measurements retain the original
 `Completed <file> in <seconds>s` format. Recorded weights keep raw isolated-file observations and actual SQL-worker totals
 from completed CI separately. The planner schedules measured workers atomically,
 preserving their membership instead of redistributing fictional per-file costs.
@@ -97,8 +100,14 @@ PR/merge-queue CI uses six unit runners plus one final aggregate (seven, formerl
 ten). PR-ref concurrency keys stay stable across pushes and explicitly cancel
 superseded PR runs; distinct merge-group candidates never cancel each other.
 Static checks no longer pay a separate checkout/Bun/dependency installation.
-Each unit runner still uses `bun install --frozen-lockfile`; no multi-gigabyte
-node_modules archive is added to the critical path.
+Every runner installs the frozen workspace tree without optional dependencies
+or install scripts. Shard 1 then includes optional dependencies of the root
+workspace for native TypeScript, lint and the real pinned OpenCode artifact
+test. The two Linux packages in the root manifest are already dependencies of
+the runtime. Keep their versions aligned with `OPENCODE_ARTIFACT` on upgrades.
+The planner reserves that test on shard 1 and charges its cost to one worker.
+The other five runners run without native harness binaries. No test is skipped when
+a dependency is missing. Release installs are unchanged.
 
 Static checks retain lint, generated iOS wire parity, strict typecheck and the
 migration-version/complete-coverage guards in shard 1. Native artifact/Codex/OS
