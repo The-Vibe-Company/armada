@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import type { Journal } from "./journal.ts";
-import { groupState, type ProcessIdentity } from "./processes.ts";
+import { journalGroupState, type ProcessIdentity } from "./processes.ts";
 import type { Grant } from "./protocol.ts";
 
 interface RuntimeObservation {
@@ -22,7 +22,7 @@ export function observeRuntime({ journal, grant, barrier, active, commands, conv
   for (const row of journal.processRows("activity")) {
     const saved = JSON.parse(row.body) as { status: string; identity?: ProcessIdentity };
     if (!["running", "running_after_restart", "unknown_after_restart"].includes(saved.status)) continue;
-    const status = groupState(row.pid, saved.identity);
+    const status = journalGroupState(row.pid, saved.identity);
     processes.push({ pid: row.pid, state: status });
     if (status === "unverifiable") state = "unknown";
     else if (status === "live" && state !== "unknown") state = "active";

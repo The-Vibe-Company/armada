@@ -16,7 +16,7 @@ import { withNativeAuthPublication } from "./native-auth-publication.ts";
 import { NativeEpoch } from "./native-epoch.ts";
 import { observeRuntime } from "./observation.ts";
 import { readOutputDirectory, readOutputPart } from "./outputs.ts";
-import { groupState, type ProcessIdentity, processIdentity } from "./processes.ts";
+import { groupState, journalGroupState, type ProcessIdentity, processIdentity } from "./processes.ts";
 import {
   AUTH_HEADER,
   type ConfigureMcpResult,
@@ -134,7 +134,8 @@ export class Runner {
         journal.db.query("UPDATE processes SET body=? WHERE pid=?").run(
           JSON.stringify({
             ...state,
-            status: groupState(row.pid, state.identity) === "live" ? "running_after_restart" : "unknown_after_restart",
+            status:
+              journalGroupState(row.pid, state.identity) === "live" ? "running_after_restart" : "unknown_after_restart",
           }),
           row.pid,
         );
@@ -547,7 +548,7 @@ export class Runner {
       for (const row of this.journal.processRows("checkpoint")) {
         const value = JSON.parse(row.body) as { identity?: ProcessIdentity; quiesced?: boolean };
         if (value.quiesced === true) continue;
-        const state = groupState(row.pid, value.identity);
+        const state = journalGroupState(row.pid, value.identity);
         if (state === "live") throw Error("checkpoint_exec_processes_live");
         if (state === "unverifiable") throw Error("checkpoint_exec_identity_unverifiable");
         this.journal.db
