@@ -2,14 +2,22 @@ import { gitWorkCollector } from "@armada/core/work-recovery";
 import type { ChildOwner } from "./children.ts";
 import { MAX_COMMAND_RESPONSE_BYTES } from "./protocol.ts";
 
+export function gitWorkInterpreter(signal: AbortSignal) {
+  return [
+    process.execPath,
+    ["--no-install", "--no-env-file", "--config=/dev/null", "-"],
+    {
+      cwd: "/",
+      env: { PATH: "/usr/bin:/bin", HOME: "/home/user", BUN_BE_BUN: "1" },
+      signal,
+    },
+  ] satisfies Parameters<ChildOwner["spawn"]>;
+}
+
 export async function readGitWork(owner: ChildOwner, directories: unknown, signal: AbortSignal) {
   const program = gitWorkCollector(directories);
   const deadline = AbortSignal.any([signal, AbortSignal.timeout(12_000)]);
-  const child = owner.spawn(process.execPath, ["-"], {
-    cwd: "/",
-    env: { PATH: "/usr/bin:/bin", HOME: "/home/user" },
-    signal: deadline,
-  });
+  const child = owner.spawn(...gitWorkInterpreter(deadline));
   try {
     const data = await new Promise<Buffer>((resolve, reject) => {
       let total = 0;

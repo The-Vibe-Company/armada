@@ -111,7 +111,10 @@ compute. Its internal `readGitWork` operation accepts up to 16 distinct launch
 directory names under `/home/user`. It never discovers repositories by walking
 the home. Missing directories, symlinked roots, linked Git directories and
 redirected worktrees fail the entire read. Builder runtimes, active turns,
-in-flight commands and pending checkpoints prevent collection.
+in-flight commands and pending checkpoints prevent collection. The packaged
+Docker runtime starts its bundled Bun interpreter for this child only. It
+reads the fixed collector from stdin with automatic dependency installation,
+environment file loading and local Bun configuration disabled.
 
 An owned Bun child runs the fixed collector for up to 12 seconds without
 inheriting the agent's environment. Git prompts, hooks, remote protocols and
