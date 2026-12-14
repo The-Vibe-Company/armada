@@ -1,5 +1,33 @@
 # Changelog
 
+## [14.22.0](https://github.com/The-Vibe-Company/armada/compare/v14.21.2...v14.22.0) (2026-12-14)
+
+
+### Features
+
+* **agent-runtime:** collect Git work without interrupting an enrolled sandbox ([#4683](https://github.com/The-Vibe-Company/armada/issues/4683)) ([4c7ac10](https://github.com/The-Vibe-Company/armada/commit/4c7ac102c8921dac21d709363f93604273f4baba))
+* **agent-runtime:** ship Codex 0.177.4 for GPT-6.3 Astra ([#4693](https://github.com/The-Vibe-Company/armada/issues/4693)) ([f7becc3](https://github.com/The-Vibe-Company/armada/commit/f7becc35dd46b44559becae30852dbb3affcde4a))
+* **cli:** save work after a turn and verify private archive downloads ([#4691](https://github.com/The-Vibe-Company/armada/issues/4691)) ([e154bce](https://github.com/The-Vibe-Company/armada/commit/e154bcee17563af5e3701abf66cbf9fb239a63f4))
+* **core:** offer GPT-6.3 Astra for Codex sandboxes and templates ([#4694](https://github.com/The-Vibe-Company/armada/issues/4694)) ([3066f79](https://github.com/The-Vibe-Company/armada/commit/3066f79044df7f8b49f65ab8a4de7cd25ad5e0f7))
+* **core:** validate incremental Git archives before durable publication ([#4685](https://github.com/The-Vibe-Company/armada/issues/4685)) ([72eb73d](https://github.com/The-Vibe-Company/armada/commit/72eb73db48d96204fbf98ef43ff34beca71eedd9))
+* **sdk:** expose confirmed Git saves and private archive reads ([#4690](https://github.com/The-Vibe-Company/armada/issues/4690)) ([6449d36](https://github.com/The-Vibe-Company/armada/commit/6449d36f0eaaf530e309beb870beb7260e1f54b6))
+* **server:** expand compressed work after authorized recovery reads ([#4688](https://github.com/The-Vibe-Company/armada/issues/4688)) ([bd50148](https://github.com/The-Vibe-Company/armada/commit/bd50148bf5177c4a8e81c4339c3e444208d767fc))
+* **server:** save Docker Git work off host with a confirmed receipt ([#4689](https://github.com/The-Vibe-Company/armada/issues/4689)) ([009c815](https://github.com/The-Vibe-Company/armada/commit/009c815b65a698d644c498869fdbff904ba442fc))
+
+
+### Bug Fixes
+
+* **agent-runtime:** run Git reads in the compiled Docker runtime ([#4687](https://github.com/The-Vibe-Company/armada/issues/4687)) ([2a86252](https://github.com/The-Vibe-Company/armada/commit/2a8625231eaddfd813dc78bb9256e6ac99b25bba))
+* **core:** preserve unpublished commits on inactive branches and tags ([#4680](https://github.com/The-Vibe-Company/armada/issues/4680)) ([5a2c1f0](https://github.com/The-Vibe-Company/armada/commit/5a2c1f01022c1be66746fa7a0a63db6e7214a90b))
+* **server:** read private Docker recovery offline and purge archives on deletion ([#4681](https://github.com/The-Vibe-Company/armada/issues/4681)) ([3fab239](https://github.com/The-Vibe-Company/armada/commit/3fab23914273a0ac869464b727c7832fbd314c00))
+
+
+### Performance Improvements
+
+* **agent-runtime:** bound journal reads on restart and idle checks ([#4671](https://github.com/The-Vibe-Company/armada/issues/4671)) ([e757ac6](https://github.com/The-Vibe-Company/armada/commit/e757ac6124ba29cf856046cc923d3cda3a422510))
+* **agent-runtime:** skip process scans for confirmed absent groups ([#4674](https://github.com/The-Vibe-Company/armada/issues/4674)) ([d10221e](https://github.com/The-Vibe-Company/armada/commit/d10221e7584dd3d3b9e38aa89359d6845ebe9fde))
+* **server:** schedule output capture in batches after launch bursts ([#4679](https://github.com/The-Vibe-Company/armada/issues/4679)) ([a052b18](https://github.com/The-Vibe-Company/armada/commit/a052b1846670e4dda14abe27593c3babb4df60fa))
+
 ## [14.21.2](https://github.com/The-Vibe-Company/armada/compare/v14.21.1...v14.21.2) (2026-12-07)
 
 
