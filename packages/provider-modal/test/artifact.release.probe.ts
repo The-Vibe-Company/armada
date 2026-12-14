@@ -3,6 +3,8 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+import { dependencies } from "../../agent-runtime/package.json";
+
 const dist = join(import.meta.dir, "../../agent-runtime/dist");
 const manifest = Bun.file(join(dist, "manifest.json"));
 const nativeBuild = (await manifest.exists()) && (await manifest.json()).artifact !== "portable-bundle";
@@ -12,7 +14,7 @@ async function verifyArtifact(root: string) {
   const deadline = AbortSignal.timeout(15_000);
   for (const [name, version] of [
     ["claude", "2.1.322"],
-    ["codex", "0.167.0"],
+    ["codex", dependencies["@openai/codex"]],
     ["opencode", "1.19.5"],
   ]) {
     const native = Bun.spawn([join(dist, name ?? ""), "--version"], {

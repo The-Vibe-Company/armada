@@ -20,7 +20,11 @@ nativeTest("Codex waits for interrupt terminal then sends steer once on the same
       started = true;
     },
     cwd: import.meta.dir,
-    env: { PATH: process.env.PATH ?? "/usr/bin:/bin", ARMADA_RESUME_USAGE_BASELINE: "before" },
+    env: {
+      PATH: process.env.PATH ?? "/usr/bin:/bin",
+      ARMADA_RESUME_USAGE_BASELINE: "before",
+      ARMADA_EXPECT_EFFORT: "persistent",
+    },
   });
   let turn: Turn | undefined;
   let steering: Promise<void> | undefined;
@@ -28,7 +32,13 @@ nativeTest("Codex waits for interrupt terminal then sends steer once on the same
   const sessions: string[] = [];
   try {
     turn = driver.start({
-      request: { sandboxId: "s", harness: "codex", text: "initial" },
+      request: {
+        sandboxId: "s",
+        harness: "codex",
+        model: "gpt-6.3-astra",
+        reasoningEffort: "persistent",
+        text: "initial",
+      },
       sessionId: "persisted-thread",
       signal: new AbortController().signal,
       session: (id) => sessions.push(id),
@@ -62,7 +72,7 @@ nativeTest("Codex waits for interrupt terminal then sends steer once on the same
         kind: "other",
         type: "armada/turnUsage",
         data: {
-          model: "gpt-6.2-sol",
+          model: "gpt-6.3-astra",
           inputTokens: 200,
           outputTokens: 40,
           cachedTokens: 60,

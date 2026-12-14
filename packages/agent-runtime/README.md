@@ -6,7 +6,7 @@ Owned by #510–512; no provider/server/SQL-registry integration is included.
 
 `bun install --frozen-lockfile` with Bun 1.4.2, then
 `cd packages/agent-runtime && bun run build` on the target Linux architecture.
-`dist/` contains `main.js`, native `claude` 2.1.322, native `codex` 0.167.0,
+`dist/` contains `main.js`, native `claude` 2.1.322, native `codex` 0.177.4,
 and a version manifest. Codex retains its complete native resource tree
 (`codex-runtime/`, including code-mode host, bubblewrap and ripgrep); `codex`
 is an internal symlink to that tree. Add `dist/codex-runtime/codex-path` to
@@ -150,14 +150,30 @@ integers within the previously acknowledged/sent range can advance SQLite.
 Malformed responses leave the durable watermark unchanged; old poisoned
 metadata is refused explicitly rather than silently interpreted as a cursor.
 
-`src/codex-schema/PROVENANCE.json` records pinned native 0.167.0 regeneration:
-79 checked-in generated files compared, 31 initially byte-identical and 48
-formatting-only differences reconciled, 79/79 now byte-identical. Type syntax
-review found no type changes (property quoting, parentheses and type-only
-import ordering differed). The package-local Biome override excludes only
-these upstream generated TypeScript bytes from rewriting; handwritten code
-and tests still undergo normal lint/format verification. No inventory test
-or global Codex installation is used as provenance.
+The native Codex package supplies the app-server types in `src/codex-schema/`.
+The runtime consumes only the declarations reachable from the driver. To
+refresh them on Linux x64, run the following from the repository root with
+the locked dependencies installed.
+
+```bash
+bun packages/agent-runtime/build.ts
+work=$(mktemp -d)
+runtime=packages/agent-runtime
+"$runtime/dist/codex" app-server generate-ts --out "$work/native"
+rg -o --no-filename 'from "\./codex-schema/[^"]+' "$runtime"/src/*.ts |
+  cut -d/ -f3- | sort -u > "$work/roots"
+node node_modules/typescript/bin/tsc --target esnext --module preserve --skipLibCheck \
+  --declaration --emitDeclarationOnly --removeComments --rootDir "$work/native" \
+  --outDir "$work/types" $(sed "s|^|$work/native/|" "$work/roots")
+(cd "$work/types" && find . -name '*.d.ts') | while read -r file; do
+  install -Dm644 "$work/types/$file" "$runtime/src/codex-schema/${file%.d.ts}.ts"
+done
+```
+
+Remove any files no longer reachable and update `PROVENANCE.json` with
+the binary SHA-256, file count and SHA-256 of the concatenated declaration
+bytes in ascending relative path order. Keep historical recordings tied to
+the version that produced them.
 
 ## Secret-bearing MCP transport
 

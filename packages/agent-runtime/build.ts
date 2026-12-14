@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { chmod, copyFile, cp, mkdir, rm, symlink } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
+import { dependencies } from "./package.json";
 import { OPENCODE_ARTIFACT } from "./src/opencode-artifact.ts";
 
 if (process.platform !== "linux" || (process.arch !== "x64" && process.arch !== "arm64"))
@@ -49,7 +50,7 @@ await Bun.write(
     bun: "1.4.2",
     claudeSdk: "0.3.322",
     claude: "2.1.322",
-    codex: "0.167.0",
+    codex: dependencies["@openai/codex"],
     opencode: { version: OPENCODE_ARTIFACT.version, sha256: opencodeDigest },
     architecture: process.arch,
   }),

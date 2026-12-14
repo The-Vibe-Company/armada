@@ -4,7 +4,7 @@ import { chmod, copyFile, mkdir, rm } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { parseArgs } from "node:util";
-import { version } from "./package.json";
+import { dependencies, version } from "./package.json";
 import { harnessInventory } from "./src/harness-cache.ts";
 
 const { values } = parseArgs({ options: { arch: { type: "string" }, out: { type: "string" } } });
@@ -98,7 +98,7 @@ await Bun.write(
           files: await harnessInventory(claudeRoot),
         },
         codex: {
-          version: "0.167.0",
+          version: dependencies["@openai/codex"],
           archive: await file("codex.tar.gz"),
           executable: "bin/codex",
           files: await harnessInventory(codexRoot),

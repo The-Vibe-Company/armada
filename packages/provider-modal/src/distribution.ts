@@ -1,3 +1,4 @@
+import { MANAGED_CODEX_VERSION } from "@armada/core/harnesses";
 import { snapshotBaselineInstall } from "@armada/core/server";
 import { refusal } from "./errors.ts";
 import type { RunnerDistribution } from "./ports.ts";
@@ -35,7 +36,7 @@ export function modalImage(options: Pick<DistributionOptions, "base" | "apt">) {
         },
         [`openssh-server=${options.apt.opensshServer}`, `sudo=${options.apt.sudo}`],
       )} && rm -f /etc/ssh/ssh_host_*`,
-      `RUN npm install -g @anthropic-ai/claude-agent-sdk@0.3.322 @anthropic-ai/claude-code@2.1.322 @openai/codex@0.167.0 && npm cache clean --force`,
+      `RUN npm install -g @anthropic-ai/claude-agent-sdk@0.3.322 @anthropic-ai/claude-code@2.1.322 @openai/codex@${MANAGED_CODEX_VERSION} && npm cache clean --force`,
       "RUN useradd --create-home --shell /bin/bash --password '*' user && mkdir -p /opt/armada /home/user/repos && chown -R user:user /home/user && printf '%s\\n' 'user ALL=(ALL:ALL) NOPASSWD: ALL' > /etc/sudoers.d/armada-build-user && chmod 440 /etc/sudoers.d/armada-build-user && visudo -cf /etc/sudoers.d/armada-build-user",
       "WORKDIR /home/user",
     ];

@@ -1,16 +1,8 @@
 {
-  "nativeVersion": "0.167.0",
-  "binarySha256": "cdcb45aaa01d0f14e298985e09465aebccd47f64ecd298aea44814af7b62bbda",
+  "nativeVersion": "0.177.4",
+  "binarySha256": "3a06dba71debee8e224a2456767df20081b94478eae5341af05a8ba5f132885f",
   "command": "codex app-server generate-ts --out <system-temp>",
-  "checkedInFiles": 79,
-  "matchedBefore": 31,
-  "mismatchedBefore": 48,
-  "matchedAfter": 79,
-  "missingUpstream": 0,
-  "subsetAggregateSha256": "5cc7367553462c38c201798d4968b7b857182d53c12562dbbb87f38439057e48",
-  "syntaxReview": {
-    "reviewedFiles": 79,
-    "equivalentTypes": 79,
-    "differences": "Property-name quotes, redundant parentheses and type-only import ordering; no type changes."
-  }
+  "declarations": "TypeScript 5.9.3 --target esnext --module preserve --skipLibCheck --declaration --emitDeclarationOnly --removeComments",
+  "checkedInFiles": 88,
+  "subsetAggregateSha256": "46884a53748c1a3b4e35ffb211fc4a91365b0ea41325b36066fad625f819b2ad"
 }
