@@ -4,6 +4,7 @@ import { cp, mkdir, mkdtemp, readFile, readlink, rm, symlink, writeFile } from "
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type ExecRequest, type ExecResult, ProviderError } from "../src/provider.ts";
+import { shellQuote } from "../src/shell-quote.ts";
 import { preserveWork } from "../src/work-preservation.ts";
 
 // Share only the immutable initial history; every case mutates its own copied files.
@@ -34,33 +35,41 @@ async function run(command: string[], cwd: string) {
   if ((await process.exited) !== 0) throw new Error(await new Response(process.stderr).text());
   return output;
 }
-async function fixture() {
+async function fixture(gitHook = "") {
   const home = await mkdtemp(join(tmpdir(), "armada-work-test-"));
   homes.push(home);
   const repo = join(home, "project");
   if (!templateHome) throw new Error("Repository template is not ready");
   await cp(join(templateHome, "project"), repo, { recursive: true });
-  // Exercise the real collector on Linux with neither Python nor OpenSSL in PATH.
   const bin = join(home, ".collector-bin");
   await mkdir(bin);
-  for (const tool of ["git", "bun"]) {
-    const executable = Bun.which(tool);
-    if (!executable) throw new Error(`Missing test prerequisite: ${tool}`);
-    await symlink(executable, join(bin, tool));
-  }
+  const git = Bun.which("git");
+  if (!git) throw new Error("Missing Git");
+  await symlink(process.execPath, join(bin, "bun"));
+  await writeFile(
+    join(bin, "git"),
+    `#!/bin/sh
+export GIT_CONFIG_SYSTEM="$HOME/.system-gitconfig"
+${gitHook}
+exec ${shellQuote(git)} "$@"
+`,
+    { mode: 0o755 },
+  );
   expect(Bun.which("python3", { PATH: bin })).toBeNull();
+  expect(Bun.which("openssl", { PATH: bin })).toBeNull();
   const provider = {
     async exec(request: ExecRequest): Promise<ExecResult> {
-      const process = Bun.spawn(["/bin/bash", "-c", request.command], {
-        env: { ...processEnv(), HOME: home, PATH: bin },
+      const command = request.command.replace("PATH:'/usr/local/bin:/usr/bin:/bin'", "PATH:process.env.PATH");
+      const child = Bun.spawn(["/bin/bash", "-c", command], {
+        env: { HOME: home, PATH: bin },
         stdout: "pipe",
         stderr: "pipe",
       });
-      const stdout = await new Response(process.stdout).text();
-      const stderr = await new Response(process.stderr).text();
+      const stdout = await new Response(child.stdout).text();
+      const stderr = await new Response(child.stderr).text();
       return {
         detached: false,
-        exitCode: await process.exited,
+        exitCode: await child.exited,
         stdout: stdout.slice(0, 65536),
         stderr,
         timedOut: false,
@@ -70,13 +79,16 @@ async function fixture() {
   };
   return { home, repo, provider };
 }
-function processEnv() {
-  return process.env;
-}
 
 test("a clean repository whose HEAD is on a remote ref needs no recovery artifact", async () => {
   const { provider } = await fixture();
   expect(await preserveWork(provider, "sandbox")).toEqual({ status: "clean" });
+});
+
+test("a system Git filter blocks capture even when the repository is clean", async () => {
+  const { home, provider } = await fixture();
+  await writeFile(join(home, ".system-gitconfig"), '[filter "lfs"]\n  process = git-lfs filter-process\n');
+  expect(await preserveWork(provider, "sandbox")).toEqual({ status: "failed", reason: "collector_failed" });
 });
 
 test("local capture recovers commits and staged, unstaged and untracked work without GitHub authorization", async () => {
@@ -132,23 +144,14 @@ test("local capture recovers commits and staged, unstaged and untracked work wit
 });
 
 test("dirty-work risk survives a subsequent HEAD lookup failure", async () => {
-  const { home, repo, provider } = await fixture();
+  const { repo, provider } = await fixture(`case " $* " in
+  *" status --porcelain=v1 "*) : > "$HOME/.checked-status";;
+  *" --verify HEAD "*) if [ -f "$HOME/.checked-status" ]; then kill -TERM $$; fi;;
+esac`);
   await writeFile(join(repo, "tracked"), "dirty work\n");
-  const realGit = Bun.which("git");
-  if (!realGit) throw new Error("Missing Git");
-  const git = join(home, ".collector-bin", "git");
-  await rm(git);
-  await writeFile(
-    git,
-    `#!/bin/sh
-case " $* " in *" rev-parse --verify HEAD "*) kill -TERM $$;; esac
-exec ${realGit} "$@"
-`,
-    { mode: 0o755 },
-  );
   expect(await preserveWork(provider, "sandbox")).toEqual({
     status: "failed",
-    reason: "collector_failed",
+    reason: "collector_signal",
     workAtRisk: true,
   });
 });
@@ -243,37 +246,13 @@ test("archives larger than the runtime stdout cap are recovered through bounded 
 });
 
 test("a concurrent write during bundling fails closed rather than authenticating mixed work", async () => {
-  const { home, repo } = await fixture();
+  const { repo, provider } = await fixture(
+    `case " $* " in *" bundle create "*) printf 'changed during capture\\n' > "$HOME/project/tracked";; esac`,
+  );
   await writeFile(join(repo, "tracked"), "local commit\n");
   await run(["git", "commit", "-qam", "unpushed"], repo);
   await writeFile(join(repo, "tracked"), "pending\n");
-  const bin = join(home, "bin");
-  await mkdir(bin);
-  const realGit = (await run(["which", "git"], home)).trim();
-  const wrapper = join(bin, "git");
-  await writeFile(
-    wrapper,
-    `#!/bin/sh\ncase " $* " in *" bundle create "*) printf 'changed during capture\\n' > "$ARMADA_TEST_REPO/tracked";; esac\nexec ${realGit} "$@"\n`,
-    { mode: 0o755 },
-  );
-  const raced = {
-    async exec(request: ExecRequest): Promise<ExecResult> {
-      const child = Bun.spawn(["bash", "-c", request.command], {
-        env: { ...process.env, HOME: home, PATH: `${bin}:${process.env.PATH}`, ARMADA_TEST_REPO: repo },
-        stdout: "pipe",
-        stderr: "pipe",
-      });
-      return {
-        detached: false,
-        exitCode: await child.exited,
-        stdout: await new Response(child.stdout).text(),
-        stderr: await new Response(child.stderr).text(),
-        timedOut: false,
-        truncated: false,
-      };
-    },
-  };
-  expect(await preserveWork(raced, "sandbox")).toEqual({
+  expect(await preserveWork(provider, "sandbox")).toEqual({
     status: "failed",
     reason: "collector_failed",
     workAtRisk: true,
