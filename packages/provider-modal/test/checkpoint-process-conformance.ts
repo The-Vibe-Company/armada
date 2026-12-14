@@ -12,7 +12,25 @@ const bun = process.execPath;
 const codex = join(import.meta.dir, "../../agent-runtime/dist/codex");
 if (process.argv.includes("--parent")) {
   const home = mkdtempSync(join(tmpdir(), "checkpoint-codex-"));
-  const mcp = `import{createInterface}from'node:readline';createInterface({input:process.stdin}).on('line',l=>{const x=JSON.parse(l);if(x.id!==undefined)console.log(JSON.stringify({jsonrpc:'2.0',id:x.id,result:x.method==='initialize'?{protocolVersion:'2024-11-05',capabilities:{},serverInfo:{name:'fixture',version:'1'}}:{tools:[]}}));});`;
+  const mcp = `
+    import { createInterface } from "node:readline";
+    createInterface({ input: process.stdin }).on("line", (line) => {
+      const { id, method } = JSON.parse(line);
+      if (id === undefined) return;
+      const reply = { jsonrpc: "2.0", id };
+      if (method === "initialize") {
+        reply.result = {
+          protocolVersion: "2025-06-18",
+          capabilities: { tools: {} },
+          serverInfo: { name: "fixture", version: "1" },
+        };
+      } else if (method === "tools/list") {
+        reply.result = { tools: [] };
+      } else {
+        reply.error = { code: -32601, message: "Method not found" };
+      }
+      console.log(JSON.stringify(reply));
+    });`;
   const servers = ["armada_orchestrator", "armada_fixture"].map(
     (name) => `${name}={command=${JSON.stringify(bun)},args=${JSON.stringify(["-e", mcp])}}`,
   );
