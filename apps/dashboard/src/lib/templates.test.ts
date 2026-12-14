@@ -210,6 +210,15 @@ describe("template form", () => {
     });
   });
 
+  test("a Codex template can pin and display GPT-6.3 Astra with persistent reasoning", () => {
+    const selection = { harness: "codex", model: "gpt-6.3-astra", reasoningEffort: "persistent" } as const;
+    expect(templateRequest(form(selection), lookups)).toMatchObject({
+      ok: true,
+      value: { definition: selection },
+    });
+    expect(agentSummary(selection)).toBe("Codex · GPT-6.3 Astra · Persistent");
+  });
+
   test("publishes explicit exact skills, preserving an edited revision until the person changes or clears them", () => {
     const skills = ["team/testing@1.2.3", "review-code@2.1.0"];
     const previous = { connections: [], variables: [], skills };

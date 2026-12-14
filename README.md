@@ -141,6 +141,7 @@ armada prompt SANDBOX_ID "Push the branch"   # resumes only if the stopped sandb
 Extend an accessible running or idle sandbox as its owner or an org admin. The new deadline must be later than the current one and within server/provider limits. Boat resets its hard timer; Modal extensions must fit before the existing physical deadline minus a five-minute stop margin, without replacing the machine. Modal launch headroom is server-configured; see [sandbox lifetime limits](docs/sandbox-expiry-investigation.md#initial-delivery-scope).
 
 `armada --help` lists every command. Without flags, Claude Code runs `claude-opus-5-5` and Codex `gpt-6.2-sol`, both at `medium` effort.
+Choose GPT-6.3 Astra with `--agent codex --model gpt-6.3-astra` on a new sandbox or select it when editing a Codex template. Existing sandboxes keep their launch model.
 
 ### Claude Fable 5.2
 

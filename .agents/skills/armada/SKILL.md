@@ -80,7 +80,11 @@ any receipt UUID returned. On success, pass `sandbox.id` to subsequent tools.
 - Idempotency keys: ordinary Docker launches and pinned Modal templates on `sandbox/launch` require `idempotencyKey` (`armada new --provider docker --idempotency-key KEY`; add `--external-ref REF` to find it later with `armada ls --ref REF`, and `--wait --timeout 120` to block until the agent settles); replay the exact request after an uncertain outcome. Template launches via `POST /api/v1/templates/launch` or `armada template launch` use `requestKey` / `--request-key` — check `"requestId" in result` before reading the receipt.
 - The TypeScript SDK infers request, response, and error types from the API contract; use `SendInput` for follow-up prompts and `outputs.list` / `outputs.get` for stored outputs.
 - Choose the harness and a model/effort it supports. Launch selections persist
-  for later turns. Do not assume provider sizes have equal price or performance.
+  for later turns. For GPT-6.3 Astra, use `--agent codex --model gpt-6.3-astra` with
+  an eligible OpenAI account. On a Codex template, `armada template update TEMPLATE --model gpt-6.3-astra`
+  publishes a new revision and keeps the selected effort. Existing sandboxes and
+  routines pinned to older revisions keep their model.
+  Do not assume provider sizes have equal price or performance.
 - If a runtime launch returns `credential_binding_required`, add the model account
   in Models → Add account or run `armada account add KIND --name NAME --file PATH`.
   Use `armada account ls` to find the account ID, then retry the launch with

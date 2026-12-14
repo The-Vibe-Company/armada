@@ -83,11 +83,11 @@ test("one upstream snapshot and the reviewed overlay supply the model catalog", 
   expect(result.vendorLimitHints["anthropic/demo"]).toEqual({ context: 128_000 });
 });
 
-test("the vendored model catalog preserves the pre-consolidation values", () => {
+test("the vendored model catalog matches the reviewed sources and generated options", () => {
   const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
   expect(buildModelCatalog(catalog.snapshot, overlay)).toEqual(catalog);
   expect(MODEL_CATALOG).toEqual(catalog.harnesses);
-  const { antigravity, ...preConsolidationHarnesses } = MODEL_CATALOG;
+  const { antigravity, ...otherHarnesses } = MODEL_CATALOG;
   expect(antigravity.defaultModel).toBe("default");
   expect(antigravity.defaultReasoningEffort).toBe("default");
   expect(antigravity.reasoningEfforts).toEqual(["default", "low", "medium", "high", "xhigh"]);
@@ -106,16 +106,16 @@ test("the vendored model catalog preserves the pre-consolidation values", () => 
   const generatedMorph = { models: MORPH_MODEL_IDS, ...MORPH_ENDPOINTS };
   expect<unknown>(generatedMorph).toEqual(catalog.compatibleProviders.morph);
   expect<unknown>(CONNECTION_MODELS).toEqual(catalog.snapshot.providers);
-  // Captured from the original catalogs at 22f9482b, before switching them to generated data.
+  // Update these fingerprints only after reviewing the upstream and overlay changes.
   expect({
-    harnesses: digest(preConsolidationHarnesses),
+    harnesses: digest(otherHarnesses),
     compatibleProviders: digest({ morph: generatedMorph }),
     models: digest(catalog.snapshot.models),
     providers: digest(CONNECTION_MODELS),
   }).toEqual({
-    harnesses: "eaa18ffb23a7bd6ef560724f16c20afa4b177a9de43ad945d1723bbbc9046b5c",
+    harnesses: "a925a1568da742d37d389ea8a55926b9ff0f67ac2950b2f859601965188e3c83",
     compatibleProviders: "8d65b0d96776542cad4e82aa89b5d80fa99c974e0fcfa985fdde7b081e717f7f",
-    models: "1af5ed948b629427bce3901b1b49e38bf52736520ebd2dfe3fdeee352edec3b8",
-    providers: "b984237a591f34027dab98818eea97633744f7330c83e8f66cd0b61c7d5ea3b1",
+    models: "3c89d772fdd93d7421de6fb192aee1b82a108ebd35a836a46644fd1074f1f30f",
+    providers: "e65f263581aa42799dff79a5a908cf04c14d98de4bcb0a10cd9513911456f785",
   });
 });

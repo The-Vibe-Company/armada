@@ -39,6 +39,7 @@ test("pattern matching and known Armada model detection across all harnesses and
     "claude-haiku-5-5",
     "gpt-6.2-sol",
     "gpt-6.2-astra",
+    "gpt-6.3-astra",
     "gpt-6.1-sol",
     "armada/deepseek-flash",
     "deepseek-flash",
@@ -171,6 +172,7 @@ test("summarizeLangfuseModels covers all 4 harnesses + Morph, avoids deepseek-ch
   expect(s("claude-sonnet-5-5")).toEqual(sug(px(2, 10, 0.1, 2.5, 10), "catalog", "anthropic/claude-sonnet-5-5"));
   expect(s("claude-haiku-5-5")).toEqual(sug(px(0.1, 0.5, 0.01, 0.125, 0.5), "catalog", "anthropic/claude-haiku-5-5"));
   expect(s("gpt-6.2-sol")).toEqual(sug(px(2, 10, 0.1, 2.5, 10), "catalog", "openai/gpt-6.2-sol"));
+  expect(s("gpt-6.3-astra")).toEqual(sug(px(8, 40, 0.4, 10, 40), "catalog", "openai/gpt-6.3-astra"));
   expect(s("gpt-6.2-astra")).toEqual(sug(px(8, 40, 0.4, 10, 40), "catalog", "openai/gpt-6.2-astra"));
   expect(s("gemini-4-neon")).toEqual(sug(px(3, 15, 0.15, 3, 15), "catalog", "google/gemini-4-neon"));
   expect(s("morph-dsv41flash")).toEqual(sug(px(0.12, 0.8, 0.008, 0.12, 0.8), "catalog", "morph/morph-dsv41flash"));

@@ -13,6 +13,7 @@ export const EFFORT_LABEL: Record<string, string> = {
   xhigh: "Extra high",
   max: "Max",
   ultra: "Ultra",
+  persistent: "Persistent",
 };
 
 export const CLOUD_PROVIDERS_LABEL = "Cloud providers";

@@ -14,7 +14,7 @@ for (const org of [
     session: "large",
     name: "Large",
     snapshot: "snapshot-002",
-    account: "model-account-006",
+    account: "model-account-010",
     routineTemplate: "template-001",
     history: "routine-0-international-platform-observability-and-release-engineering-with-a-very-long-unbroken-suffix",
   },
@@ -32,6 +32,10 @@ for (const org of [
       await screen.getByRole("button", /^Snapshot:/).tap();
       await screen.getByPlaceholder("Search snapshot").fill(org.snapshot);
       await screen.getByRole("option", new RegExp(`^${org.snapshot} · Boat cloud`)).tap();
+      await screen.getByRole("button", "Codex", { exact: true }).tap();
+      await screen.getByRole("button", /^Model: GPT-6\.2 Sol/).tap();
+      await screen.getByRole("option", "GPT-6.3 Astra").tap();
+      await screen.getByRole("button", "Persistent", { exact: true }).tap();
     } else await screen.getByRole("button", new RegExp(`^${org.snapshot} · Boat cloud`)).tap();
     await screen.getByRole("button", /^Model account:/).tap();
     await screen.getByRole("option", org.account).tap();
@@ -44,6 +48,9 @@ for (const org of [
     await expect(browser.locator('[role="log"][aria-label="Messages"]')).toBeVisible();
     await app.open("/templates");
     await screen.getByRole("link", name, { exact: true }).tap();
+    if (org.session === "large") {
+      await expect(browser.locator(`[data-template-panel="${name}"]`)).toContainText("GPT-6.3 Astra, Persistent");
+    }
     await screen.getByRole("button", "Change", { exact: true }).tap();
     await screen.getByRole("button", "Low", { exact: true }).tap();
     await screen.getByRole("button", "Save as version 2").tap();

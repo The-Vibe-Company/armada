@@ -20,12 +20,17 @@
     "codex": {
       "defaultModel": "gpt-6.2-sol",
       "defaultReasoningEffort": "medium",
-      "reasoningEfforts": ["low", "medium", "high", "xhigh", "max", "ultra"],
+      "reasoningEfforts": ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"],
       "models": [
         {
           "id": "gpt-6.2-sol",
           "label": "GPT-6.2 Sol",
           "reasoningEfforts": ["low", "medium", "high", "xhigh", "max", "ultra"]
+        },
+        {
+          "id": "gpt-6.3-astra",
+          "label": "GPT-6.3 Astra",
+          "reasoningEfforts": ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"]
         },
         {
           "id": "gpt-6.2-astra",
