@@ -97,7 +97,7 @@ test("launch initialization carries personal agent choices through the account p
   expect(initialLaunchSelection(missing, MODEL_CATALOG, "codex").credentialId).toBe("");
 });
 
-test("OpenAI key and subscription accounts offer GPT-6.2 and select GPT-6.2 Sol by default", () => {
+test("OpenAI key and subscription accounts offer GPT-6.3 Astra and select GPT-6.2 Sol by default", () => {
   for (const kind of ["openai", "codex_auth"] as const) {
     const list = launchAccounts(
       { state: "ready", accounts: [{ ...account, kind, maxAgents: null }], orgId: "org", orgName: "Work" },
@@ -105,7 +105,7 @@ test("OpenAI key and subscription accounts offer GPT-6.2 and select GPT-6.2 Sol 
     );
     if (list.state !== "ready") throw new Error(`Expected ready launch accounts for ${kind}, got ${list.state}`);
     expect(launchPickerGroups(list.accounts, MODEL_CATALOG, "codex", 1)[0]?.options.map((model) => model.id)).toEqual(
-      expect.arrayContaining(["gpt-6.2-sol", "gpt-6.2-astra"]),
+      expect.arrayContaining(["gpt-6.2-sol", "gpt-6.3-astra", "gpt-6.2-astra"]),
     );
     expect(initialLaunchSelection(list, MODEL_CATALOG, "codex").model).toBe("gpt-6.2-sol");
   }

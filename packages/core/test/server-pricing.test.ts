@@ -77,7 +77,7 @@ test("rated token classes do not claim unreported non-token image charges", () =
 test.each([
   { provider: "anthropic" as const, model: "claude-opus-5-5", harness: "claude" as const, usd: "4" },
   { provider: "openai" as const, model: "gpt-5.4-nano", harness: "codex" as const, usd: "0.2" },
-  { provider: "openai" as const, model: "gpt-5-nano", harness: "codex" as const, usd: "0.05" },
+  { provider: "openai" as const, model: "gpt-6.3-astra", harness: "codex" as const, usd: "8" },
   { provider: "google" as const, model: "gemini-4-neon", harness: "antigravity" as const, usd: "3" },
   { provider: "morph" as const, model: "morph-dsv41flash", harness: "opencode" as const, usd: "0.12" },
 ])("catalogue alternate modes do not veto the default token rates: $model", ({ provider, model, harness, usd }) => {
@@ -197,10 +197,11 @@ test("Claude coordinator turn prices 1h and mixed cache writes without double ch
   ).toBe("pricing_dimensions");
 });
 
-test("GPT-6.2 token usage resolves public prices including cache reads and writes", () => {
+test("GPT-6 token usage resolves public prices including cache reads and writes", () => {
   for (const [model, usd] of [
     ["gpt-6.2-sol", "0.00467"],
     ["gpt-6.2-astra", "0.01868"],
+    ["gpt-6.3-astra", "0.01868"],
   ]) {
     const snapshot = resolvePrice({ provider: "openai", model: model!, customEndpoint: false });
     expect(priceTurn({ ...turn, model: model! }, "codex", snapshot, "30m").usd).toBe(usd!);

@@ -20,12 +20,17 @@ export const GENERATED_HARNESS_MODELS = {
   codex: {
     defaultModel: "gpt-6.2-sol",
     defaultReasoningEffort: "medium",
-    reasoningEfforts: ["low", "medium", "high", "xhigh", "max", "ultra"],
+    reasoningEfforts: ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"],
     models: [
       {
         id: "gpt-6.2-sol",
         label: "GPT-6.2 Sol",
         reasoningEfforts: ["low", "medium", "high", "xhigh", "max", "ultra"],
+      },
+      {
+        id: "gpt-6.3-astra",
+        label: "GPT-6.3 Astra",
+        reasoningEfforts: ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"],
       },
       {
         id: "gpt-6.2-astra",
@@ -140,18 +145,39 @@ export const CONNECTION_MODELS = {
   ],
   openrouter: [
     {
-      id: "qwen/qwen4-35b-a3b",
-      name: "Qwen4 35B-A3B",
-      input: "0.06",
-      output: "0.36",
-      cacheRead: "0.003",
+      id: "openai/gpt-6.3-astra",
+      name: "GPT-6.3 Astra",
+      input: "8",
+      output: "40",
+      cacheRead: "0.4",
     },
     {
-      id: "stealth/tinsel-alpha",
-      name: "Tinsel Alpha",
+      id: "google/gemini-nano-banana-3",
+      name: "Nano Banana 3",
+      input: "1.5",
+      output: "7.5",
+      cacheRead: null,
+    },
+    {
+      id: "meta/muse-ember-1.1:free",
+      name: "Muse Ember 1.1 (free)",
       input: "0",
       output: "0",
       cacheRead: null,
+    },
+    {
+      id: "qwen/qwen4-35b-a3b",
+      name: "Qwen4 35B-A3B",
+      input: "0.024",
+      output: "0.144",
+      cacheRead: "0.0012",
+    },
+    {
+      id: "qwen/qwen4-35b-a3b:tee",
+      name: "Qwen4 35B A3B (TEE)",
+      input: "0.029",
+      output: "0.175",
+      cacheRead: "0.00145",
     },
     {
       id: "minimax/minimax-m4",
@@ -159,6 +185,13 @@ export const CONNECTION_MODELS = {
       input: "0.8",
       output: "3.1",
       cacheRead: "0.05",
+    },
+    {
+      id: "upstage/solar-mini-4-5",
+      name: "Solar Mini 4.5",
+      input: "0.01",
+      output: "0.04",
+      cacheRead: "0.001",
     },
     {
       id: "recursive/flint-v1.1:free",
@@ -173,6 +206,13 @@ export const CONNECTION_MODELS = {
       input: "1",
       output: "3",
       cacheRead: "0.03",
+    },
+    {
+      id: "amazon/ergo-1.0:tee",
+      name: "Amazon Ergo (TEE)",
+      input: "0.6375",
+      output: "1.9875",
+      cacheRead: "0.021356",
     },
     {
       id: "scaledown/toolcall:free",
@@ -196,13 +236,6 @@ export const CONNECTION_MODELS = {
       cacheRead: "0.05",
     },
     {
-      id: "upstage/solar-mini-4-5",
-      name: "Solar Mini 4.5",
-      input: "0.01",
-      output: "0.04",
-      cacheRead: "0.001",
-    },
-    {
       id: "upstage/solar-pro-4-contributor",
       name: "Solar Pro 4 Contributor",
       input: "0.09",
@@ -217,25 +250,18 @@ export const CONNECTION_MODELS = {
       cacheRead: "0.26",
     },
     {
-      id: "radixark/daisyrose-27b",
-      name: "DaisyRose 27B",
-      input: "0.15",
-      output: "1.875",
-      cacheRead: "0.0375",
-    },
-    {
       id: "thinkingmachines/inkling-2-mini",
       name: "Inkling 2 Mini",
-      input: "0.06",
-      output: "0.24",
-      cacheRead: "0.012",
+      input: "0.075",
+      output: "0.3",
+      cacheRead: "0.015",
     },
     {
-      id: "inclusionai/lingsante-3.1-air-vl",
-      name: "LingSante 3.1 Air VL",
-      input: "0.06",
-      output: "0.18",
-      cacheRead: "0.012",
+      id: "thinkingmachines/inkling-2-mini:tee",
+      name: "Inkling 2 Mini (TEE)",
+      input: "0.0241",
+      output: "0.0965",
+      cacheRead: "0.011399",
     },
     {
       id: "google/gemini-4-neon",
@@ -243,6 +269,13 @@ export const CONNECTION_MODELS = {
       input: "3",
       output: "15",
       cacheRead: "0.15",
+    },
+    {
+      id: "radixark/daisyrose-27b",
+      name: "DaisyRose-27B",
+      input: "0.15",
+      output: "1.875",
+      cacheRead: "0.0375",
     },
     {
       id: "openai/gpt-6.2-astra",
@@ -294,11 +327,11 @@ export const CONNECTION_MODELS = {
       cacheRead: "0.075",
     },
     {
-      id: "baidu/ernie-5.5-flash-preview:free",
-      name: "ERNIE-5.5-Flash-Preview (free)",
-      input: "0",
-      output: "0",
-      cacheRead: null,
+      id: "baidu/ernie-5.5-flash-preview",
+      name: "ERNIE-5.5-Flash-Preview",
+      input: "0.28",
+      output: "1.13",
+      cacheRead: "0.028",
     },
     {
       id: "baidu/ernie-light-dt-1.0-intl",
@@ -329,6 +362,13 @@ export const CONNECTION_MODELS = {
       cacheRead: "0.004",
     },
     {
+      id: "inclusionai/ling-3.2-flash",
+      name: "Ling 3.2 Flash",
+      input: "0.3",
+      output: "0.9",
+      cacheRead: "0.06",
+    },
+    {
       id: "kt/midm-k-3.0-pro",
       name: "Mi:dm K 3.0 Pro",
       input: "0.2",
@@ -338,16 +378,16 @@ export const CONNECTION_MODELS = {
     {
       id: "thinkingmachines/inkling-2-small",
       name: "Inkling 2 Small",
-      input: "0.15",
-      output: "0.5",
+      input: "0.3",
+      output: "1",
       cacheRead: "0.03",
     },
     {
       id: "tencent/hy4",
       name: "Hy4",
-      input: "0.834",
-      output: "2.501",
-      cacheRead: "0.042",
+      input: "0.417",
+      output: "1.2505",
+      cacheRead: "0.021",
     },
     {
       id: "motif-technologies/motif-3",
@@ -369,13 +409,6 @@ export const CONNECTION_MODELS = {
       input: "0.07",
       output: "0.5",
       cacheRead: "0.03",
-    },
-    {
-      id: "particle-ai/particle-1:free",
-      name: "Particle-1 (free)",
-      input: "0",
-      output: "0",
-      cacheRead: null,
     },
     {
       id: "liquid/lfm-3-1.7b",
@@ -408,7 +441,7 @@ export const CONNECTION_MODELS = {
     {
       id: "moonshotai/kimi-k3.1-pro",
       name: "Kimi K3.1 Pro",
-      input: "0.253",
+      input: "0.23",
       output: "8.1",
       cacheRead: "0.18",
     },
@@ -422,9 +455,9 @@ export const CONNECTION_MODELS = {
     {
       id: "deepseek/deepseek-v4.1-flash-1017",
       name: "DeepSeek V4.1 Flash 1017",
-      input: "0.02",
-      output: "0.2",
-      cacheRead: "0.001",
+      input: "0.15",
+      output: "0.6",
+      cacheRead: "0.003",
     },
     {
       id: "deepseek/deepseek-v4.1-flash-1017:tee",
@@ -513,9 +546,9 @@ export const CONNECTION_MODELS = {
     {
       id: "reflection/beam-1.0-501b-a23b",
       name: "Beam 1.0 501B A23B",
-      input: "0.3",
+      input: "0.25",
       output: "1",
-      cacheRead: "0.04",
+      cacheRead: "0.05",
     },
     {
       id: "inclusionai/ling-3.1-flash",
@@ -548,9 +581,9 @@ export const CONNECTION_MODELS = {
     {
       id: "xiaomi/mimo-v2.6-flash-mopd",
       name: "MiMo-V2.6-Flash-MOPD",
-      input: "0.25",
-      output: "0.5",
-      cacheRead: "0.025",
+      input: "0.5",
+      output: "1",
+      cacheRead: "0.05",
     },
     {
       id: "perceptron/perceptron-mk1.5",
@@ -695,16 +728,9 @@ export const CONNECTION_MODELS = {
     {
       id: "deepseek/deepseek-v4.1-flash",
       name: "DeepSeek V4.1 Flash",
-      input: "0.0503",
+      input: "0.05",
       output: "0.48",
       cacheRead: "0.018",
-    },
-    {
-      id: "inclusionai/ling-3.0-flash-vl",
-      name: "Ling 3.0 Flash VL",
-      input: "0.06",
-      output: "0.18",
-      cacheRead: "0.012",
     },
     {
       id: "openai/gpt-6-astra",
@@ -756,13 +782,6 @@ export const CONNECTION_MODELS = {
       cacheRead: "0.25",
     },
     {
-      id: "tencent/hy4-preview",
-      name: "Hy4 preview",
-      input: "0.834",
-      output: "2.501",
-      cacheRead: "0.042",
-    },
-    {
       id: "qwen/qwen3.8-flash",
       name: "Qwen3.8 Flash",
       input: "0.15",
@@ -772,9 +791,9 @@ export const CONNECTION_MODELS = {
     {
       id: "z-ai/glm-5.3-flash",
       name: "GLM-5.3-Flash",
-      input: "0.0356",
-      output: "0.0815",
-      cacheRead: "0.03",
+      input: "0.074",
+      output: "0.24",
+      cacheRead: "0.02",
     },
     {
       id: "z-ai/glm-5.3-flash:tee",
@@ -807,9 +826,16 @@ export const CONNECTION_MODELS = {
     {
       id: "qwen/qwen3.8-27b",
       name: "Qwen3.8 27B",
+      input: "0.45",
+      output: "3",
+      cacheRead: "0.1",
+    },
+    {
+      id: "qwen/qwen3.8-27b:tee",
+      name: "Qwen3.8 27B (TEE)",
       input: "0.06",
-      output: "1.96",
-      cacheRead: "0.059",
+      output: "1.25",
+      cacheRead: "0.01632",
     },
     {
       id: "z-ai/glm-5.3",
@@ -821,8 +847,8 @@ export const CONNECTION_MODELS = {
     {
       id: "deepseek/deepseek-v4-pro-0813",
       name: "DeepSeek V4 Pro 0813",
-      input: "0.3",
-      output: "4.4",
+      input: "0.55",
+      output: "2",
       cacheRead: "0.3",
     },
     {
@@ -849,9 +875,9 @@ export const CONNECTION_MODELS = {
     {
       id: "nvidia/nemotron-3.5-lightning",
       name: "Nemotron 3.5 Lightning 30B A3B",
-      input: "0.06",
-      output: "0.16",
-      cacheRead: "0.03",
+      input: "0.02",
+      output: "0.09",
+      cacheRead: "0.005",
     },
     {
       id: "nvidia/nemotron-3.5-lightning:free",
@@ -863,9 +889,9 @@ export const CONNECTION_MODELS = {
     {
       id: "meta/muse-glimmer-30b",
       name: "Muse Glimmer 30B",
-      input: "0.3",
-      output: "1.2",
-      cacheRead: "0.04",
+      input: "0.13",
+      output: "0.9",
+      cacheRead: "0.02",
     },
     {
       id: "upstage/solar-pro4",
@@ -933,9 +959,9 @@ export const CONNECTION_MODELS = {
     {
       id: "moonshotai/kimi-k3",
       name: "Kimi K3",
-      input: "0.192",
-      output: "15.9",
-      cacheRead: "0.182",
+      input: "1.5",
+      output: "7.5",
+      cacheRead: "0.15",
     },
     {
       id: "qwen/qwen3.7-flash",
@@ -947,9 +973,9 @@ export const CONNECTION_MODELS = {
     {
       id: "thinkingmachines/inkling",
       name: "Inkling",
-      input: "1",
-      output: "4.05",
-      cacheRead: "0.17",
+      input: "1.2",
+      output: "5",
+      cacheRead: "0.27",
     },
     {
       id: "openai/gpt-5.6-luna",
@@ -1001,13 +1027,6 @@ export const CONNECTION_MODELS = {
       cacheRead: "0.3",
     },
     {
-      id: "tencent/hy3",
-      name: "Hy3",
-      input: "0.132",
-      output: "0.528",
-      cacheRead: "0.033",
-    },
-    {
       id: "anthropic/claude-sonnet-5",
       name: "Claude Sonnet 5",
       input: "2",
@@ -1022,18 +1041,18 @@ export const CONNECTION_MODELS = {
       cacheRead: null,
     },
     {
+      id: "z-ai/glm-5.2",
+      name: "GLM-5.2",
+      input: "0.62",
+      output: "2.42",
+      cacheRead: "0.14",
+    },
+    {
       id: "sakana/fugu-ultra",
       name: "Fugu Ultra",
       input: "5",
       output: "30",
       cacheRead: "0.5",
-    },
-    {
-      id: "z-ai/glm-5.2",
-      name: "GLM-5.2",
-      input: "0.007",
-      output: "5.8",
-      cacheRead: "0.006",
     },
     {
       id: "moonshotai/kimi-k2.7-code",
@@ -1052,9 +1071,9 @@ export const CONNECTION_MODELS = {
     {
       id: "nvidia/nemotron-3-ultra-550b-a55b",
       name: "Nemotron 3 Ultra 550B A55B",
-      input: "0.5",
-      output: "2.15",
-      cacheRead: "0.1",
+      input: "0.3",
+      output: "1.2",
+      cacheRead: "0.06",
     },
     {
       id: "nvidia/nemotron-3-ultra-550b-a55b:free",
@@ -1066,9 +1085,9 @@ export const CONNECTION_MODELS = {
     {
       id: "qwen/qwen3.7-plus",
       name: "Qwen3.7 Plus",
-      input: "0.32",
-      output: "1.28",
-      cacheRead: "0.064",
+      input: "0.2208",
+      output: "0.8808",
+      cacheRead: "0.0448",
     },
     {
       id: "minimax/minimax-m3",
@@ -1178,7 +1197,7 @@ export const CONNECTION_MODELS = {
     {
       id: "deepseek/deepseek-v4-pro",
       name: "DeepSeek V4 Pro",
-      input: "0.89",
+      input: "0.888188",
       output: "1.5069",
       cacheRead: "0.2",
     },
@@ -1199,23 +1218,30 @@ export const CONNECTION_MODELS = {
     {
       id: "qwen/qwen3.6-27b",
       name: "Qwen3.6 27B",
-      input: "0.25",
-      output: "2",
-      cacheRead: "0.025",
+      input: "0.32",
+      output: "3.2",
+      cacheRead: null,
+    },
+    {
+      id: "qwen/qwen3.6-27b:tee",
+      name: "Qwen3.6 27B (TEE)",
+      input: "0.249",
+      output: "2.43",
+      cacheRead: "0.09462",
     },
     {
       id: "moonshotai/kimi-k2.6",
       name: "Kimi K2.6",
-      input: "0.95",
-      output: "4",
-      cacheRead: "0.16",
+      input: "0.65",
+      output: "3.41",
+      cacheRead: "0.15",
     },
     {
       id: "qwen/qwen3.6-35b-a3b",
       name: "Qwen3.6 35B-A3B",
-      input: "0.117",
-      output: "0.875",
-      cacheRead: "0.105",
+      input: "0.12",
+      output: "0.9",
+      cacheRead: "0.108",
     },
     {
       id: "x-ai/grok-4.3",
@@ -1246,11 +1272,18 @@ export const CONNECTION_MODELS = {
       cacheRead: "0.26",
     },
     {
+      id: "z-ai/glm-5.1:tee",
+      name: "GLM 5.1 (TEE)",
+      input: "0.94",
+      output: "2.95",
+      cacheRead: "0.17014",
+    },
+    {
       id: "google/gemma-4-26b-a4b-it",
       name: "Gemma 4 26B A4B IT",
-      input: "0.0675",
-      output: "0.225",
-      cacheRead: "0.0375",
+      input: "0.09",
+      output: "0.27",
+      cacheRead: "0.045",
     },
     {
       id: "google/gemma-4-26b-a4b-it:free",
@@ -1258,6 +1291,13 @@ export const CONNECTION_MODELS = {
       input: "0",
       output: "0",
       cacheRead: null,
+    },
+    {
+      id: "google/gemma-4-26b-a4b-it:tee",
+      name: "Gemma 4 26B A4B  (TEE)",
+      input: "0.032",
+      output: "0.117",
+      cacheRead: "0.00864",
     },
     {
       id: "google/gemma-4-31b-it",
@@ -1272,6 +1312,13 @@ export const CONNECTION_MODELS = {
       input: "0",
       output: "0",
       cacheRead: null,
+    },
+    {
+      id: "google/gemma-4-31b-it:tee",
+      name: "Gemma 4 31B (TEE)",
+      input: "0.096",
+      output: "0.296",
+      cacheRead: "0.05664",
     },
     {
       id: "qwen/qwen3.6-plus",
@@ -1386,6 +1433,13 @@ export const CONNECTION_MODELS = {
       cacheRead: null,
     },
     {
+      id: "qwen/qwen3.5-27b:tee",
+      name: "Qwen3.5-27B (TEE)",
+      input: "0.18",
+      output: "1.5",
+      cacheRead: "0.045",
+    },
+    {
       id: "qwen/qwen3.5-35b-a3b",
       name: "Qwen3.5 35B-A3B",
       input: "0.14",
@@ -1423,9 +1477,9 @@ export const CONNECTION_MODELS = {
     {
       id: "qwen/qwen3.5-397b-a17b",
       name: "Qwen3.5 397B-A17B",
-      input: "0.5",
+      input: "0.6",
       output: "3.6",
-      cacheRead: "0.3",
+      cacheRead: "0.12",
     },
     {
       id: "bytedance-seed/seed-2.0-lite",
@@ -1496,13 +1550,6 @@ export const CONNECTION_MODELS = {
       input: "0.0605",
       output: "0.4",
       cacheRead: null,
-    },
-    {
-      id: "z-ai/glm-4.7",
-      name: "GLM-4.7",
-      input: "0.4",
-      output: "1.75",
-      cacheRead: "0.08",
     },
     {
       id: "aion-labs/aion-2.0",
@@ -1703,9 +1750,9 @@ export const CONNECTION_MODELS = {
     {
       id: "qwen/qwen3-vl-235b-a22b-instruct",
       name: "Qwen3 VL 235B A22B Instruct",
-      input: "0.21",
-      output: "1.9",
-      cacheRead: "0.1",
+      input: "0.2",
+      output: "0.88",
+      cacheRead: "0.11",
     },
     {
       id: "deepseek/deepseek-v3.1-terminus",
@@ -1717,9 +1764,9 @@ export const CONNECTION_MODELS = {
     {
       id: "qwen/qwen3-next-80b-a3b-instruct",
       name: "Qwen3-Next 80B-A3B Instruct",
-      input: "0.1",
+      input: "0.09",
       output: "1.1",
-      cacheRead: "0.07",
+      cacheRead: null,
     },
     {
       id: "openai/gpt-audio",
@@ -1759,16 +1806,9 @@ export const CONNECTION_MODELS = {
     {
       id: "qwen/qwen3-coder-30b-a3b-instruct",
       name: "Qwen3-Coder 30B-A3B Instruct",
-      input: "0.07",
-      output: "0.28",
+      input: "0.15",
+      output: "0.6",
       cacheRead: null,
-    },
-    {
-      id: "mistralai/codestral-2508",
-      name: "Codestral 25.08",
-      input: "0.3",
-      output: "0.9",
-      cacheRead: "0.03",
     },
     {
       id: "qwen/qwen3-30b-a3b-instruct-2507",
@@ -1792,6 +1832,13 @@ export const CONNECTION_MODELS = {
       cacheRead: "0.03",
     },
     {
+      id: "google/gemini-2.5-flash-lite",
+      name: "Gemini 2.5 Flash-Lite",
+      input: "0.1",
+      output: "0.4",
+      cacheRead: "0.01",
+    },
+    {
       id: "qwen/qwen3-coder",
       name: "Qwen3 Coder 480B A35B",
       input: "0.3",
@@ -1801,9 +1848,9 @@ export const CONNECTION_MODELS = {
     {
       id: "qwen/qwen3-235b-a22b-2507",
       name: "Qwen3 235B A22B Instruct 2507",
-      input: "0.14",
-      output: "0.8",
-      cacheRead: "0.05",
+      input: "0.09",
+      output: "0.55",
+      cacheRead: null,
     },
     {
       id: "mistralai/voxtral-small-24b-2507",
@@ -2035,13 +2082,6 @@ export const CONNECTION_MODELS = {
       input: "2.5",
       output: "10",
       cacheRead: "1.25",
-    },
-    {
-      id: "openai/gpt-4o-2024-05-13",
-      name: "GPT-4o (2024-05-13)",
-      input: "5",
-      output: "15",
-      cacheRead: null,
     },
     {
       id: "qwen/qwen-plus",

@@ -757,13 +757,22 @@ describe("control API", () => {
         capabilities: { launch: false },
         unsupportedReasons: { launch: expect.any(String) },
       });
-      expect(
-        body.harnesses
-          .find((harness) => harness.id === "codex")
-          ?.models.slice(0, 2)
-          .map((model) => model.id),
-      ).toEqual(["gpt-6.2-sol", "gpt-6.2-astra"]);
-      expect(body.harnesses.find((harness) => harness.id === "codex")?.defaultModel).toBe("gpt-6.2-sol");
+      const codex = body.harnesses.find((harness) => harness.id === "codex");
+      expect(codex?.defaultModel).toBe("gpt-6.2-sol");
+      expect(codex?.models.slice(0, 3).map((model) => model.id)).toEqual([
+        "gpt-6.2-sol",
+        "gpt-6.3-astra",
+        "gpt-6.2-astra",
+      ]);
+      expect(codex?.models[1]?.reasoningEfforts).toEqual([
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+        "ultra",
+        "persistent",
+      ]);
       expect(body.dockerRuntime?.opencodeMcpProofVersion).toBe(0);
       expect(body.boatRuntime.opencodeMcpProofVersion).toBe(0);
       const hiddenDocker = body.providers.find((provider) => provider.id === "docker");
