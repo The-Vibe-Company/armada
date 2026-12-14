@@ -87,7 +87,7 @@ export async function requestDurableIdle(tx: Sql, store: ReturnType<typeof durab
   if (actor.status !== "running" || (await first(tx.query(`select 1 ${pending} limit 1`, [actor.id, actor.orgId]))))
     throw new VaultError("conflict", "Durable agent is busy.");
   await store.set(tx, actor, "draining");
-  await store.schedule(tx, DURABLE_WAKE, actor, `drain:${actor.generation}`);
+  await store.schedule(tx, DURABLE_WAKE, actor, `drain:${actor.id}:${actor.generation}`);
 }
 
 type Services = {
