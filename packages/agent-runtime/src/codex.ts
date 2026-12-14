@@ -97,7 +97,7 @@ export class CodexDriver implements Driver {
       return result;
     };
     const effort = c.request.reasoningEffort ?? "medium";
-    if (!["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"].includes(effort))
+    if (!["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"].includes(effort))
       throw new RequestRefused("invalid_effort");
     if (this.options.exclusiveAuth && this.nativeWriter) throw new RequestRefused("native_auth_writer_busy");
     if (this.options.exclusiveAuth) this.nativeWriter = true;

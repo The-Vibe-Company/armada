@@ -214,6 +214,8 @@ createInterface({ input: process.stdin }).on("line", (line) => {
     const params = m.params as TurnStartParams;
     turn++;
     if (params.threadId !== thread || params.approvalPolicy !== "never") throw Error("incorrect turn parameters");
+    if (process.env.ARMADA_EXPECT_EFFORT && params.effort !== process.env.ARMADA_EXPECT_EFFORT)
+      throw Error("incorrect turn effort");
     reply({ turn: { id: `turn-${turn}`, status: "inProgress" } });
     if (process.env.ARMADA_HYDRATION_FAILURE && thread === "recovered-thread") {
       writeFileSync("recovered-rollout.jsonl", JSON.stringify({ type: "session_meta", payload: { id: thread } }));

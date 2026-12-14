@@ -4,6 +4,7 @@ import * as fs from "node:fs/promises";
 import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { dependencies } from "../package.json";
 import { installRuntimeArtifact } from "../src/artifact-cache.ts";
 import { installSelectedHarness } from "../src/harness-cache.ts";
 
@@ -17,7 +18,7 @@ async function fixture() {
   const root = await mkdtemp(join(tmpdir(), "harness-cache-"));
   const archive = await new Bun.Archive(files, { compress: "gzip" }).bytes();
   const codex = {
-    version: "0.167.0",
+    version: dependencies["@openai/codex"],
     executable: "bin/codex",
     archive: { sha256: sha(archive), bytes: archive.byteLength },
     files: Object.entries(files).map(([path, value]) => ({

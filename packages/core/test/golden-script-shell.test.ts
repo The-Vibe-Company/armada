@@ -14,6 +14,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { dependencies } from "../../agent-runtime/package.json";
 import { GITHUB_TOKEN_PATTERN, goldenScript, OUTPUT_COLLECTOR_MANAGED_PROBE, withGoldenDirs } from "../src/server.ts";
 import { shellQuote } from "../src/shell-quote.ts";
 
@@ -37,6 +38,7 @@ function fakeBin(dir: string, names: readonly string[]): void {
           ? `#!/bin/sh
 if [ "$1" = "install" ] && [ "$2" = "--global" ] && [ "$3" = "--prefix" ] && [ "\${5#bun@}" != "$5" ]; then mkdir -p "$4/bin"; printf '#!/bin/sh\necho PINNED\n' > "$4/bin/bun"; chmod +x "$4/bin/bun"; fi
 if [ "$1" = install ] && [ "$2" = --global ] && [ "$3" = --prefix ] && [ "$5" = @anthropic-ai/claude-code@2.1.322 ]; then mkdir -p "$4/bin"; printf '#!/bin/sh\necho "2.1.322 (Claude Code)"\n' > "$4/bin/claude"; chmod +x "$4/bin/claude"; fi
+if [ "$1" = install ] && [ "$2" = --global ] && [ "$3" = --prefix ] && [ "$5" = @openai/codex@${dependencies["@openai/codex"]} ]; then mkdir -p "$4/bin"; printf '#!/bin/sh\necho "codex-cli ${dependencies["@openai/codex"]}"\n' > "$4/bin/codex"; chmod +x "$4/bin/codex"; fi
 echo "FAKE npm called with: $*"
 exit 0
 `
@@ -55,7 +57,7 @@ test("the inline check shares the exact tightened pattern with the independent s
   expect(script).not.toContain("gh[suo]_[A-Za-z0-9_-]+");
 });
 
-test("real shell: the baseline tolerates a repo with no package.json, pins across repos, and installs claude/codex when missing", () => {
+test("real shell: the baseline tolerates a repo with no package.json, pins across repos, and replaces outdated Codex", () => {
   const base = mkdtempSync(join(tmpdir(), "armada-baseline-"));
   try {
     const home = join(base, "home");
@@ -67,6 +69,9 @@ test("real shell: the baseline tolerates a repo with no package.json, pins acros
       JSON.stringify({ packageManager: "bun@9.9.9", devDependencies: { "@playwright/test": "2.0.0" } }),
     );
     fakeBin(bin, ["npm", "curl", "bunx", "bun"]);
+    const system = join(home, "system", "bin");
+    mkdirSync(system, { recursive: true });
+    writeFileSync(join(system, "codex"), "#!/bin/sh\necho codex-cli 0.167.0\n", { mode: 0o755 });
 
     const prepared = withGoldenDirs([
       { owner: "acme", repo: "nopin", id: 1, installationId: 2, branch: "main" },
@@ -75,10 +80,10 @@ test("real shell: the baseline tolerates a repo with no package.json, pins acros
     const script = goldenScript(prepared)
       .replace(/\/home\/user/g, home)
       .replaceAll("/usr/local", join(home, "system"));
-    const block = extract(script, 'bun_pin=""', "npm install --global @openai/codex");
+    const block = extract(script, 'bun_pin=""', "Codex at");
 
     const result = spawnSync("/bin/bash", ["-euo", "pipefail", "-c", block], {
-      env: { PATH: `${bin}:/usr/bin:/bin`, HOME: home },
+      env: { PATH: `${bin}:${system}:/usr/bin:/bin`, HOME: home },
       encoding: "utf8",
     });
     expect(result.status).toBe(0);
@@ -87,7 +92,7 @@ test("real shell: the baseline tolerates a repo with no package.json, pins acros
     expect(readlinkSync(join(bin, "bun"))).toBe(join(home, ".bun-npm", "bin", "bun"));
     expect(result.stdout).toContain("@playwright/test@2.0.0");
     expect(result.stdout).toContain("@anthropic-ai/claude-code@2.1.322");
-    expect(result.stdout).toContain("FAKE npm called with: install --global @openai/codex");
+    expect(result.stdout).toContain(`@openai/codex@${dependencies["@openai/codex"]}`);
   } finally {
     rmSync(base, { recursive: true, force: true });
   }
@@ -120,8 +125,7 @@ printf 'installed\n' >> "${base}/receipt"
     );
     writeFileSync(join(bin, "sudo"), '#!/bin/sh\n[ "$1" = -n ] || exit 95\nshift\nexec "$@"\n', { mode: 0o755 });
     const prepared = withGoldenDirs([{ owner: "acme", repo: "web", id: 1, installationId: 2 }]);
-    const block = extract(goldenScript(prepared), "armada_phase=harness", "npm install --global @openai/codex");
-    writeFileSync(join(bin, "codex"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+    const block = extract(goldenScript(prepared), "armada_phase=harness", "Claude Code at");
     const result = spawnSync(
       "sudo",
       [

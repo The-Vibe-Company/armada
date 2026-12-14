@@ -1,6 +1,7 @@
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { MANAGED_CODEX_VERSION } from "@armada/core/harnesses";
 import type { Image, ModalClient, Sandbox } from "modal";
 import {
   captureProcessBaseline,
@@ -139,7 +140,8 @@ if (import.meta.main) {
       "/usr/local/bin/codex",
       "--version",
     ]);
-    if (!launchVersion.includes("0.167.0")) throw Error("Global npm Codex did not launch with composed PATH");
+    if (launchVersion.trim() !== `codex-cli ${MANAGED_CODEX_VERSION}`)
+      throw Error("Global npm Codex did not launch with composed PATH");
     await run([
       "docker",
       "exec",

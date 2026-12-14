@@ -12,6 +12,8 @@ interface HarnessDescriptor {
   runtimePlacements?: readonly SandboxPlacementProviderId[];
 }
 
+export const MANAGED_CODEX_VERSION = "0.177.4";
+
 const COMMON_CAPABILITIES = {
   interrupt: true,
   resume: true,
