@@ -187,7 +187,7 @@ the sandbox and checks provider state.
 
 Default-pin reads and the vault family (no compute) run first, in case order.
 After that every independent sandbox runs concurrently in its own lane, one per
-case and family: `templates`, `expiry`, `scoped`, and `lifecycle` (the clean
+case and family: `templates`, `expiry`, `real-model`, `scoped`, and `lifecycle` (the clean
 worker, then the dirty preservation worker of the same case, in that order). The expiry TTL
 wait therefore overlaps the lifecycle work instead of adding to it (work on one
 model account takes turns, see below).
@@ -212,11 +212,12 @@ launch, ready, and stop receipts have distinct step names in the journal.
 A model account admits a bounded number of working agents, possibly one, and
 every launch reserves a slot before its fork. Work that occupies the same
 `modelAccountId` therefore takes turns across lanes, first come first served:
-the template cases first, then every expiry lane, then the clean lifecycle
-runs. The expiry lane holds the account only until its sandbox is ready and
-idle, so queued right before the lifecycle runs its TTL wait overlaps them; a
-template probe (up to a 10-minute launch) queued after it could outlast the
-TTL before any lifecycle work started. A case's dirty preservation run queues
+the template cases first, then every expiry lane, then real-model checks
+and clean lifecycle runs. A template launch can take up to 10 minutes, so it
+finishes before starting the expiry clock. The expiry lane releases its slot
+only once the sandbox is ready and idle. The same account can then run real
+turns and lifecycle checks during the natural expiry wait. All lanes finish
+their own cleanup, including on failure. A case's dirty preservation run queues
 when its clean run ends. A lane is never refused with a conflict caused by its
 sibling. Cases on distinct model accounts stay concurrent.
 
