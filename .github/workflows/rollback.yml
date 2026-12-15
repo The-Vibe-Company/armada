@@ -59,7 +59,9 @@ jobs:
     needs: approval
     runs-on: ubuntu-latest
     timeout-minutes: 25
-    environment: production
+    environment:
+      name: production
+      url: ${{ github.server_url }}/${{ github.repository }}/commit/${{ steps.hosts.outputs.sha }}
     concurrency:
       group: production-supabase-migrations
       cancel-in-progress: false

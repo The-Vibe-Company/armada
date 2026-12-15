@@ -89,8 +89,15 @@ a 10s timeout, and requires no token or billable compute. It defaults to the
 production API origin documented in dave-onboarding.md. Repository variables
 ARMADA_PRODUCTION_ORIGIN and ARMADA_PRODUCTION_DEPLOYMENT_ENVIRONMENT may
 override the origin and Railway event environment (default armada / production).
-Verify that event name against actual Railway payloads; the schedule is
-independent of event routing and staging feature flags.
+Verify that event name against actual Railway payloads. The schedule runs
+independently of event routing and staging.
+
+Release and Rollback also publish a GitHub `production` deployment. Their
+[environment URL](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idenvironment)
+points to the exact commit selected for the hosts. Terminal deployment events
+with that URL trigger the same independent health job. The configuration
+preflight shares the environment but has no target URL. Keep the Railway
+override separate from the GitHub environment name.
 
 Failures fail the workflow and open one deduplicated GitHub incident issue.
 Operators must enable Actions failure notifications and subscribe to repository
@@ -130,8 +137,9 @@ pooler validation is claimed here.
    in an approved non-production environment, or record **unverified**.
    Live/saturated-pooler boot retry is currently **unverified**.
 
-Successful production deployment events also read packages/core/package.json
-at the event's deployment SHA using the GitHub Contents API and compare its
-version with /healthz. Missing/invalid expected version fails closed.
-Scheduled/manual probes test availability without a target version. Version
-comparison distinguishes releases, not two SHAs sharing the same version.
+Successful deployments read `packages/core/package.json` through the GitHub
+Contents API and check both the version and the full commit against `/healthz`.
+Use the marked commit for a release, recovery or rollback because the workflow
+can run on a different commit. Railway events use the deployment SHA.
+Missing or invalid identity fails the probe. Scheduled, manual and failed
+deployment probes test availability without assuming a rollout completed.
