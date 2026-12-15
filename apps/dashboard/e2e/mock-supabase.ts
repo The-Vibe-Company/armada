@@ -11,15 +11,19 @@ import {
   ROUTINE_REASON_HELP,
   resolveMachineSize,
 } from "@armada/core";
+import { budgetPeriod } from "@armada/core/accounts";
 import {
+  type ApiBudgetSummary,
+  accountOperations,
   antigravityLoginOperations,
   createInboundTrigger,
   isAntigravityLoginPath,
   type LaunchEnvelope,
   type ModalLaunchReceipt,
   streamSandboxEvents,
+  templateAccountSteps,
 } from "@armada/core/contract";
-import { type ModelCredentialKind, runtimeHarnessSupported } from "@armada/core/harnesses";
+import { METERED_CREDENTIAL_KINDS, type ModelCredentialKind, runtimeHarnessSupported } from "@armada/core/harnesses";
 import type { Database } from "../../../packages/core/src/database.types";
 import { largeSandboxExpiry } from "./fixture-expiry";
 
@@ -104,6 +108,7 @@ type State = {
   templates: Row[];
   templateRevisions: Row[];
   templateRequests: Map<string, Row>;
+  apiBudgets: Map<string, Pick<ApiBudgetSummary, "id" | "capUsd" | "reset">>;
   routines: Row[];
   routineHistory: Row[];
   inboundTriggers: Map<string, { org: string; summary: TriggerSummary }>;
@@ -240,6 +245,7 @@ function seed(): State {
       templateRevision(id(92), 1, { goldenId: id(22), provider: "boat", harness: "claude" }),
     ],
     templateRequests: new Map(),
+    apiBudgets: new Map(),
     routines: [
       routineRow(id(2200), "org", ALICE, "Morning review", "enabled", id(90), 2),
       routineRow(id(2201), "personal", ALICE, "Release notes", "paused", id(91), 1),
@@ -2226,6 +2232,8 @@ function templateRoute(route: string, body: Row, request: Request): Response {
       if (v.version !== binding.version)
         return controlFail(409, "conflict", "Template launch refused: variable_version_changed.");
     }
+    const steps = d.accountSteps === undefined ? undefined : templateAccountSteps.safeParse(d.accountSteps);
+    if (steps && (!steps.success || d.modelAccount !== undefined)) return invalid();
     if (d.modelAccount !== undefined) {
       const pinned = d.modelAccount as Row;
       const account = state.credentials.find((row) => row.id === pinned.id && row.status === "active");
@@ -2235,6 +2243,7 @@ function templateRoute(route: string, body: Row, request: Request): Response {
     }
     return {
       ...(d.modelAccount === undefined ? {} : { modelAccount: d.modelAccount }),
+      ...(steps ? { accountSteps: steps.data } : {}),
       goldenId: d.goldenId,
       provider: d.provider,
       goldenBinding: null,
@@ -2298,6 +2307,7 @@ function templateRoute(route: string, body: Row, request: Request): Response {
     const revision = revisionOf(row, body.revision);
     if (!revision) return controlFail(404, "not_found", "Template revision unavailable.");
     const def = revision.definition as Row;
+    if (def.accountSteps && body.modelAccount) return invalid();
     const golden = liveGoldens(userId).find((g) => g.id === def.goldenId);
     let result: Row;
     if (!golden) {
@@ -3143,6 +3153,41 @@ function singleton(route: string, body: Row, scope: "user" | "org", owner: strin
   return json({ ok: true });
 }
 
+function apiBudgets(route: string, body: Row, request: Request) {
+  const user = viewer(request);
+  if (!user || !isMember(body.org, user)) return controlFail(403, "forbidden", "Organization membership required.");
+  const list = accountOperations.listApiBudgets.input.body.safeParse(body);
+  const set = accountOperations.setApiBudget.input.body.safeParse(body);
+  const invalid = () => controlFail(400, "invalid", "Invalid budget request.");
+  if (route === "budgets/list" ? !list.success : !set.success) return invalid();
+  const resources =
+    body.scope === "template"
+      ? state.templates.filter(
+          (row) => row.orgId === body.org && row.status === "active" && (row.scope === "org" || row.ownerId === user),
+        )
+      : state.credentials.filter(
+          (row) =>
+            row.status !== "deleted" &&
+            METERED_CREDENTIAL_KINDS.some((k) => k === row.kind) &&
+            ((row.scope === "org" && row.owner_id === body.org) || (row.scope === "user" && row.owner_id === user)),
+        );
+  const summary = (id: string) => {
+    const budget = state.apiBudgets.get(id);
+    return budget
+      ? { ...budget, ...budgetPeriod(budget.reset, Date.now()), spentUsd: "0", unpricedTurns: 0, approximateTurns: 0 }
+      : null;
+  };
+  if (list.success) return json({ budgets: resources.map((row) => summary(String(row.id))).filter(Boolean) });
+  if (!set.success) return invalid();
+  const { id, budget } = set.data;
+  const resource = resources.find((row) => row.id === id);
+  if (!resource) return controlFail(404, "not_found", "Missing resource.");
+  if (resource.scope === "org" && !isAdmin(body.org, user)) return controlFail(403, "forbidden", "Admin required.");
+  if (budget) state.apiBudgets.set(id, { id, ...budget });
+  else state.apiBudgets.delete(id);
+  return json({ budget: summary(id) });
+}
+
 function accounts(route: string, body: Row, request: Request): Response {
   const userId = viewer(request);
   if (!userId) return controlFail(401, "unauthorized", "Sign in again.");
@@ -3729,6 +3774,7 @@ export const mockSupabase = {
           ],
         });
       }
+      if (route === "budgets/list" || route === "budgets/set") return apiBudgets(route, body, request);
       if (route === "auth/email/start") return json({ ok: true });
       if (route === "skillpack/catalog" || route === "skillpack/versions")
         return skillCatalogRoute(route, body, request);
