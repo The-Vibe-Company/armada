@@ -9,7 +9,7 @@ import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { CREDIT_REQUEST_QUERY_PARAM, parseCreditRequestParam } from "@/lib/account-borrows";
 import { loadCreditBorrows, loadTeamSubscriptions } from "@/lib/data/account-borrows";
-import { type AccountList, listSelectedAccounts, readAccountUsage } from "@/lib/data/model-accounts";
+import { type AccountList, listSelectedAccounts, readAccountUsage, readApiBudgets } from "@/lib/data/model-accounts";
 import { selectedOrganization } from "@/lib/data/selected-org";
 import { HARNESS_PATH } from "@/lib/model-accounts";
 
@@ -141,6 +141,7 @@ async function HarnessSections({
   return (
     <ModelsOverview
       accounts={list.accounts}
+      budgets={readApiBudgets(selected.org.id, "account")}
       defaults={list.defaults}
       orgId={selected.org.id}
       orgName={selected.org.name}

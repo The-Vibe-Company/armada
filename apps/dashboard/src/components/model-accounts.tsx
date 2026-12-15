@@ -10,6 +10,7 @@ import {
   MODEL_CATALOG,
   shellQuote,
 } from "@armada/core";
+import { METERED_CREDENTIAL_KINDS } from "@armada/core/harnesses";
 import {
   ChevronDownIcon,
   ChevronRightIcon,
@@ -46,6 +47,7 @@ import {
   updateAccountLimits,
 } from "@/app/actions/model-accounts";
 import { SubmitButton } from "@/components/action-form";
+import { ApiBudgetPanel } from "@/components/api-budget";
 import { CatalogDrawer } from "@/components/catalog-drawer";
 import { ResultLine } from "@/components/connection-badges";
 import { PresetConnectionFields } from "@/components/connection-preset-fields";
@@ -90,6 +92,7 @@ import { usePreservedActionForm } from "@/components/use-preserved-action-form";
 import { formatBorrowPercent } from "@/lib/account-borrows";
 import type { ActionResult } from "@/lib/action";
 import { ANTIGRAVITY_METHODS, antigravityMethod } from "@/lib/antigravity-account";
+import type { BudgetRead } from "@/lib/api-budgets";
 import { clientMutation } from "@/lib/client-mutation";
 import { HARNESS_LABELS } from "@/lib/labels";
 import {
@@ -504,6 +507,7 @@ export function AccountRow({
   isAdmin,
   canManage,
   usage,
+  budgets,
   now,
 }: {
   account: ModelAccount;
@@ -513,6 +517,7 @@ export function AccountRow({
   isAdmin: boolean;
   canManage: boolean;
   usage: UsageReports;
+  budgets: BudgetRead;
   now: number;
 }) {
   const [expanded, setExpanded] = useState(false);
@@ -737,6 +742,15 @@ export function AccountRow({
               >
                 <UsagePanel usage={usage} account={account} now={now} />
               </Suspense>
+            ) : !account.borrowed && METERED_CREDENTIAL_KINDS.includes(account.kind) ? (
+              <ApiBudgetPanel
+                budgets={budgets}
+                id={account.id}
+                org={orgId}
+                scope="account"
+                manage={canManage}
+                now={now}
+              />
             ) : (
               <span className="text-xs text-muted-foreground">Not reported</span>
             )}
@@ -2327,6 +2341,7 @@ export function ModelsOverview({
   orgName,
   isAdmin,
   usage,
+  budgets,
   now,
   emptyAction,
   defaults,
@@ -2340,6 +2355,7 @@ export function ModelsOverview({
   orgName: string;
   isAdmin: boolean;
   usage: UsageReports;
+  budgets: BudgetRead;
   now: number;
   emptyAction: ReactNode;
   teamSubscriptions?: LoadedTeamSubscriptions | undefined;
@@ -2456,6 +2472,7 @@ export function ModelsOverview({
                 isAdmin={isAdmin}
                 canManage={!account.borrowed && (account.scope === "user" || isAdmin)}
                 usage={usage}
+                budgets={budgets}
                 now={now}
               />
             ))}

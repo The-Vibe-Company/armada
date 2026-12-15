@@ -2,6 +2,7 @@ import { MODEL_CATALOG } from "@armada/core";
 import { CircleAlertIcon, InfoIcon, LayoutTemplateIcon, TriangleAlertIcon } from "lucide-react";
 import type { Metadata } from "next";
 import Link from "next/link";
+import { ApiBudgetPanel } from "@/components/api-budget";
 import { CatalogHarnessMark } from "@/components/catalog-harness-mark";
 import { CreatedAt } from "@/components/created-at";
 import { DockerLaunchLimitList } from "@/components/docker-launch-limit-list";
@@ -13,11 +14,12 @@ import { AccountOrder } from "@/components/template-account-steps";
 import { CreateTemplateDialog, NoSecretsNote, TemplateLaunchDialog, TemplateManage } from "@/components/templates";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
+import type { BudgetRead } from "@/lib/api-budgets";
 import { listSelectedConnections } from "@/lib/data/connections";
 import { readSelectedDockerHosts } from "@/lib/data/docker-hosts";
 import { readSelectedDockerSnapshots } from "@/lib/data/docker-snapshots";
 import { type GoldenRow, listGoldens } from "@/lib/data/goldens";
-import { launchAccounts, listSelectedAccounts } from "@/lib/data/model-accounts";
+import { launchAccounts, listSelectedAccounts, readApiBudgets } from "@/lib/data/model-accounts";
 import { selectedOrganization } from "@/lib/data/selected-org";
 import { listSelectedTemplates, lookupsFrom } from "@/lib/data/templates";
 import { listSelectedVault } from "@/lib/data/variables";
@@ -123,6 +125,7 @@ export default async function TemplatesPage({ searchParams }: Props) {
     );
   }
 
+  const budgets = readApiBudgets(selected.org.id, "template");
   const results = await lookupsRead;
   const goldens = fulfilled(results[0]);
   const connections = fulfilled(results[1]);
@@ -141,7 +144,9 @@ export default async function TemplatesPage({ searchParams }: Props) {
   const viewer = { userId: list.userId, admin: isAdmin };
   const now = Date.now();
   const rows = sortResources(
-    list.items.map((item) => row(item, { org, lookups, goldens, manage: canManageTemplate(item, viewer), now })),
+    list.items.map((item) =>
+      row(item, { org, lookups, goldens, budgets, manage: canManageTemplate(item, viewer), now }),
+    ),
   );
   const requested = typeof query[ITEM_PARAM] === "string" ? query[ITEM_PARAM] : null;
 
@@ -186,6 +191,7 @@ export default async function TemplatesPage({ searchParams }: Props) {
 }
 
 type RowContext = {
+  budgets: BudgetRead;
   org: { id: string; name: string };
   lookups: TemplateLookups;
   goldens: readonly GoldenRow[];
@@ -341,6 +347,14 @@ function row(item: TemplateItem, context: RowContext): ResourceRow & { bucket: B
           Its current version could not be read. Refresh the page to try again.
         </p>
       )}
+      <ApiBudgetPanel
+        budgets={context.budgets}
+        id={item.id}
+        org={org.id}
+        scope="template"
+        manage={context.manage}
+        now={context.now}
+      />
       <PanelSection title="About">
         <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-1.5 text-sm">
           <dt className="text-muted-foreground">Version</dt>
