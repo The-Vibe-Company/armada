@@ -220,6 +220,29 @@ test("drain recovery settles an observed exit only under a current lease", async
   expect(await f.read()).toMatchObject({ status: "sleeping", activeSandboxId: null });
 });
 
+test("idle requests give each actor at the same generation its own idempotent drain", async () => {
+  const { actor, db, sql, store, jobs, claim, run, owner } = await fixture();
+  const other = { ...actor, id: crypto.randomUUID() };
+  await db.query(
+    `insert into durable_agents(id,org_id,owner_id,golden_id,external_ref,provider,entrypoint,volume_name,actor_token_hash)
+     select $1,org_id,owner_id,golden_id,'other',provider,entrypoint,'other-volume',actor_token_hash
+     from durable_agents where id=$2`,
+    [other.id, actor.id],
+  );
+  const drain = (scope: typeof actor) =>
+    store.transaction(async (tx) => requestDurableIdle(tx, store, (await store.read(tx, scope, true))!));
+  for (const scope of [actor, other]) {
+    await store.set(sql, (await store.read(sql, scope))!, "running", null, 1);
+    await drain(scope);
+    await expect(drain(scope)).rejects.toThrow("Durable agent is busy");
+    const wake = await claim(DURABLE_WAKE);
+    expect(wake?.payload).toMatchObject(scope);
+    expect(await jobs.complete(wake!, owner, await run(wake!))).toBe(true);
+    expect(await store.read(sql, scope)).toMatchObject({ status: "sleeping", generation: 1 });
+  }
+  expect(await claim(DURABLE_WAKE)).toBeUndefined();
+});
+
 test("scheduled alarms use run_after and hand off one event and wake transactionally", async () => {
   const { db, actor, store, claim, run } = await fixture();
   const at = new Date("2100-01-01");
