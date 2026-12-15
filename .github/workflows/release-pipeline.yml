@@ -594,7 +594,9 @@ jobs:
     if: ${{ !cancelled() && needs.production-approval.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 40
-    environment: production
+    environment:
+      name: production
+      url: ${{ github.server_url }}/${{ github.repository }}/commit/${{ needs.release-metadata.outputs.sha }}
     concurrency:
       group: production-supabase-migrations
       cancel-in-progress: false

@@ -10,16 +10,18 @@ permissions:
   contents: read
   issues: write
 
-concurrency:
-  group: production-health
-  cancel-in-progress: false
-
 jobs:
   health:
-    # Failed/crashed production deployment events must alert too, not only successes.
+    # Release preflight also uses production. Only host deployments carry the target commit URL.
     if: >-
       github.event_name != 'deployment_status' ||
-      github.event.deployment.environment == (vars.ARMADA_PRODUCTION_DEPLOYMENT_ENVIRONMENT || 'armada / production')
+      github.event.deployment.environment == (vars.ARMADA_PRODUCTION_DEPLOYMENT_ENVIRONMENT || 'armada / production') ||
+      (github.event.deployment.environment == 'production' &&
+       contains(fromJSON('["success","failure","error"]'), github.event.deployment_status.state) &&
+       startsWith(github.event.deployment_status.environment_url, format('{0}/{1}/commit/', github.server_url, github.repository)))
+    concurrency:
+      group: production-health
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 3
     steps:
@@ -34,7 +36,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           DEPLOYMENT_SHA: ${{ github.event.deployment.sha }}
+          PRODUCTION_TARGET_URL: ${{ github.event.deployment.environment == 'production' && github.event.deployment_status.environment_url || '' }}
         run: |
+          prefix="$GITHUB_SERVER_URL/$GH_REPO/commit/"
+          if [[ "$PRODUCTION_TARGET_URL" == "$prefix"* ]]; then
+            DEPLOYMENT_SHA=${PRODUCTION_TARGET_URL#"$prefix"}
+          fi
           [[ "$DEPLOYMENT_SHA" =~ ^[a-fA-F0-9]{40}$ ]] || { echo "::error::Deployment SHA missing"; exit 1; }
           version="$(gh api "repos/$GH_REPO/contents/packages/core/package.json?ref=$DEPLOYMENT_SHA" --jq .content | base64 --decode | jq -er .version)"
           [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.+-]+)?$ ]] || { echo "::error::Deployment version invalid"; exit 1; }

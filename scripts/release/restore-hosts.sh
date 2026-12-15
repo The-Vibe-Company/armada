@@ -8,6 +8,7 @@ target=$(jq -er '.previous.tag' <<< "$plan")
 target_sha=$(jq -er '.previous.sha' <<< "$plan")
 target_version=${target#v}
 printf 'tag=%s\nphase=pre-mutation checks\n' "$target" >> "${GITHUB_OUTPUT:?}"
+printf 'sha=%s\n' "$target_sha" >> "$GITHUB_OUTPUT"
 required=(RAILWAY_TOKEN RAILWAY_PROJECT_ID RAILWAY_ENVIRONMENT_ID RAILWAY_SERVICE_ID
   VERCEL_TOKEN VERCEL_ORG_ID VERCEL_PROJECT_ID SUPABASE_DB_URL SUPABASE_DB_PASSWORD)
 for key in "${required[@]}"; do

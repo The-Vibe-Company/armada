@@ -15,7 +15,7 @@ type Job = {
   steps: Step[];
   needs?: string | string[];
   if?: string;
-  environment?: string;
+  environment?: string | { name: string; url: string };
   permissions?: Record<string, string>;
   outputs?: Record<string, string>;
   env?: Record<string, string>;
@@ -144,6 +144,72 @@ test("production approval gates deployment after finalization accepts work or re
   expect(approval?.environment).toBe("production-deploy");
   expect(approval?.needs).toEqual(["release-metadata", "finalize-release"]);
   expect(workflow.jobs.production?.needs).toContain("production-approval");
+});
+
+const monitor = Bun.YAML.parse(
+  readFileSync(resolve(import.meta.dir, "../../.github/workflows/production-health.yml"), "utf8"),
+) as {
+  jobs: { health: Job };
+};
+
+test("the public health monitor recognizes the deployment target of release and rollback without marking preflight", () => {
+  const rollback = Bun.YAML.parse(
+    readFileSync(resolve(import.meta.dir, "../../.github/workflows/rollback.yml"), "utf8"),
+  ) as { jobs: { restore: Job } };
+  const prefix = `\${{ github.server_url }}/\${{ github.repository }}/commit/`;
+  expect(workflow.jobs.production?.environment).toEqual({
+    name: "production",
+    url: `${prefix}\${{ needs.release-metadata.outputs.sha }}`,
+  });
+  expect(workflow.jobs["release-configuration"]?.environment).toBe(`\${{ matrix.environment }}`);
+  expect(rollback.jobs.restore.environment).toEqual({
+    name: "production",
+    url: `${prefix}\${{ steps.hosts.outputs.sha }}`,
+  });
+  const restore = readFileSync(resolve(import.meta.dir, "restore-hosts.sh"), "utf8");
+  expect(restore).toContain(`printf 'sha=%s\\n' "$target_sha" >> "$GITHUB_OUTPUT"`);
+  const condition = monitor.jobs.health.if;
+  expect(condition).toContain("github.event.deployment.environment == 'production'");
+  expect(condition).toContain("startsWith(github.event.deployment_status.environment_url");
+  expect(condition).toContain("ARMADA_PRODUCTION_DEPLOYMENT_ENVIRONMENT");
+  expect(condition).toContain("github.event_name != 'deployment_status'");
+});
+
+test("recovery and rollback probe the delivered commit even if the workflow ran from another SHA", () => {
+  const expected = monitor.jobs.health.steps.find((step) => step.name?.startsWith("Read expected version"));
+  const command = `
+    GITHUB_ENV="$GITHUB_OUTPUT"
+    gh() {
+      echo "$2" >> "$CALLS"
+      printf '{"version":"1.0.0"}' | base64
+    }
+    ${script(expected)}`;
+  const trigger = "a".repeat(40);
+  const target = "b".repeat(40);
+  const probe = (url: string) =>
+    execute(command, {
+      DEPLOYMENT_SHA: trigger,
+      PRODUCTION_TARGET_URL: url,
+      GITHUB_SERVER_URL: "https://github.com",
+      GH_REPO: "org/repo",
+    });
+  const prefix = "https://github.com/org/repo/commit/";
+  expect(expected?.env?.PRODUCTION_TARGET_URL).toContain("github.event.deployment_status.environment_url");
+  for (const [url, commit] of [
+    [prefix + target, target],
+    ["", trigger],
+    ["https://service.example", trigger],
+  ] as const) {
+    const result = probe(url);
+    expect(result.code).toBe(0);
+    expect(result.calls).toEqual([`repos/org/repo/contents/packages/core/package.json?ref=${commit}`]);
+    expect(result.output).toContain(`ARMADA_EXPECTED_COMMIT=${commit}`);
+  }
+  for (const invalid of ["main", target + "?ref=main", target + "\nextra"]) {
+    const result = probe(prefix + invalid);
+    expect(result.code).not.toBe(0);
+    expect(result.calls).toEqual([]);
+  }
 });
 
 test("a recovery that reuses check, binary and smoke receipts still reaches production", () => {
