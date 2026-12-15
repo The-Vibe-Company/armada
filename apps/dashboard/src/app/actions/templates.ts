@@ -62,9 +62,10 @@ async function guarded(run: (context: Context) => Promise<ActionResult>, data: F
 /** The form's choices against what the viewer can see now, with exact skills validated before publication. */
 async function request(data: FormData, scope: string, previous?: TemplateDefinition) {
   const credential = formString(data, "credential");
+  const accountSteps = formString(data, "account_steps");
   const [lookups, accounts] = await Promise.all([
     templateLookups(),
-    credential ? listSelectedAccounts() : Promise.resolve(null),
+    credential || accountSteps ? listSelectedAccounts() : Promise.resolve(null),
   ]);
   return templateRequest(
     {
@@ -81,6 +82,7 @@ async function request(data: FormData, scope: string, previous?: TemplateDefinit
       skills: data.getAll("skills").map(String),
       secrets: data.getAll("secrets").map(String),
       credential,
+      ...(data.has("account_steps") ? { accountSteps } : {}),
     },
     { ...lookups, ...(accounts ? { accounts: launchAccounts(accounts, Date.now()) } : {}) },
     previous,
@@ -112,6 +114,7 @@ export async function publishTemplate(_previous: ActionResult | null, data: Form
     const parsed = await request(data, formString(data, "scope"), kept);
     if (!parsed.ok) return fail(parsed.error);
     const keepAccount =
+      !parsed.value.definition.accountSteps &&
       kept.modelAccount &&
       kept.harness === parsed.value.definition.harness &&
       formString(data, "keep_account") === "on";
@@ -184,6 +187,7 @@ export async function launchFromTemplate(
       const version = Number(accountVersion);
       if (
         saved.definition.modelAccount ||
+        saved.definition.accountSteps ||
         !accountId ||
         !isUuid(accountId) ||
         extra !== undefined ||

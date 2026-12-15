@@ -6,11 +6,14 @@ import {
   isSandboxProvider,
   MODEL_CATALOG,
   PROVIDER_LIMITS,
+  resolveModelChoice,
   type SandboxPlacementProviderId,
   type SandboxProviderId,
   templateRefusalHelp,
   validateSkillPins,
 } from "@armada/core";
+import { templateAccountSteps } from "@armada/core/contract";
+import { METERED_CREDENTIAL_KINDS } from "@armada/core/harnesses";
 import { EFFORT_LABEL, HARNESS_LABELS } from "./labels.ts";
 import { accountProblem, accountsFor, type LaunchAccounts } from "./model-accounts";
 import { type ModelFields, modelChoice } from "./model-choice.ts";
@@ -133,6 +136,8 @@ function parseTemplateDefinition(d: unknown) {
   const account = isRecord(d.modelAccount) ? d.modelAccount : null;
   const modelAccount =
     account && isId(account.id) && isCount(account.version) ? { id: account.id, version: account.version } : undefined;
+  const steps = d.accountSteps === undefined ? undefined : templateAccountSteps.safeParse(d.accountSteps);
+  if (steps && (!steps.success || d.modelAccount !== undefined)) return null;
   return {
     ...placement,
     harness: d.harness,
@@ -143,6 +148,7 @@ function parseTemplateDefinition(d: unknown) {
     ...(secrets.length ? { secrets } : {}),
     skills,
     ...(modelAccount ? { modelAccount } : {}),
+    ...(steps ? { accountSteps: steps.data } : {}),
   } satisfies TemplateDefinition;
 }
 
@@ -289,6 +295,7 @@ export type TemplateFormFields = {
   skills?: readonly string[];
   secrets?: readonly string[];
   credential?: string;
+  accountSteps?: string;
 } & ModelFields;
 
 export type TemplateRequest = { name: string; scope: TemplateScope; definition: Record<string, unknown> };
@@ -304,7 +311,7 @@ export function templateRequest(
   fields: TemplateFormFields,
   lookups: TemplateLookups,
   /** The revision a new one starts from: its unreadable selections block, its variable keys are kept. */
-  previous?: Pick<TemplateDefinition, "connections" | "variables" | "secrets" | "skills">,
+  previous?: Pick<TemplateDefinition, "connections" | "variables" | "secrets" | "skills" | "accountSteps">,
 ): Parsed<TemplateRequest> {
   const lost = previous ? unreadableSelections(previous, lookups) : null;
   if (lost) return { ok: false, error: lost };
@@ -347,6 +354,44 @@ export function templateRequest(
     if (scope === "org" && account.scope !== "org")
       return { ok: false, error: "Organization templates use organization model accounts only." };
     modelAccount = { id: account.id, version: account.version };
+  }
+  if (previous?.accountSteps && fields.accountSteps === undefined)
+    return { ok: false, error: "Reload the template to confirm its account order." };
+  let accountSteps: TemplateDefinition["accountSteps"];
+  if (fields.accountSteps) {
+    if (modelAccount) return { ok: false, error: "Choose one account or an ordered list." };
+    if (lookups.accounts?.state !== "ready")
+      return { ok: false, error: "Model accounts could not be read. Refresh and try again." };
+    try {
+      accountSteps = templateAccountSteps.parse(JSON.parse(fields.accountSteps));
+    } catch {
+      return { ok: false, error: "Choose an account for each step and enter percentages above 0 and up to 100." };
+    }
+    const available = accountsFor(lookups.accounts.accounts, model.args.harness);
+    const seen = new Set<string>();
+    for (const [index, step] of accountSteps.entries()) {
+      const account = available.find((row) => row.id === step.credentialId);
+      const label = `Step ${index + 1}`;
+      if (
+        !account ||
+        account.borrowed ||
+        account.version !== step.credentialVersion ||
+        accountProblem(account, lookups.accounts.now) ||
+        (scope === "org" && account.scope !== "org")
+      )
+        return { ok: false, error: `${label} needs an available account. Select it again to use the current version.` };
+      if (step.thresholdPercent !== undefined && METERED_CREDENTIAL_KINDS.includes(account.kind))
+        return { ok: false, error: `${label} uses an API key. Set a USD budget instead of a percentage.` };
+      const choice = step.model ?? model.args.model;
+      const key = JSON.stringify([account.id, choice]);
+      if (seen.has(key)) return { ok: false, error: `${label} repeats a previous account and model.` };
+      seen.add(key);
+      try {
+        resolveModelChoice(model.args.harness, { model: choice, reasoningEffort: model.args.reasoningEffort });
+      } catch {
+        return { ok: false, error: `${label} needs a model that supports this agent and reasoning effort.` };
+      }
+    }
   }
   const skills = fields.skills ?? previous?.skills ?? [];
   try {
@@ -422,6 +467,7 @@ export function templateRequest(
         model: model.args.model,
         reasoningEffort: model.args.reasoningEffort,
         ...(modelAccount ? { modelAccount } : {}),
+        ...(accountSteps ? { accountSteps } : {}),
         ...(connections.length ? { connections } : {}),
         ...(variables.length ? { variables } : {}),
         ...(skills.length ? { skills: [...skills] } : {}),
@@ -449,6 +495,8 @@ export function unreadableSelections(
 
 /** Why a launch was refused, in words, from the server's value-free reason code. */
 export function launchReason(reason: string | null | undefined): string {
+  if (reason === "account_low_quota")
+    return "The usage threshold has been reached. Wait for a reset or edit the template’s account order.";
   if (reason?.startsWith("skillpack_")) return skillLaunchFailure(reason);
   return templateRefusalHelp(reason);
 }
@@ -458,7 +506,18 @@ export function launchReason(reason: string | null | undefined): string {
  * each one means here; a `Template launch refused: <reason>.` names its reason.
  */
 export function templateFailure(status: number | undefined, message: string, code?: string): string {
-  if (["missing_credential", "credential_refused", "credential_busy"].includes(code ?? "")) return launchReason(code);
+  if (
+    [
+      "missing_credential",
+      "credential_refused",
+      "credential_busy",
+      "account_low_quota",
+      "budget_exhausted",
+      "budget_unavailable",
+      "pricing_unknown",
+    ].includes(code ?? "")
+  )
+    return launchReason(code);
   const refused = /^Template launch refused: ([a-z_]+)\.$/.exec(message);
   if (refused) return launchReason(refused[1]);
   switch (status) {

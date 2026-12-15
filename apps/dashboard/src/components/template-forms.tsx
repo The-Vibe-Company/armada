@@ -2,7 +2,7 @@
 
 import { type Harness, isSandboxProvider } from "@armada/core";
 import { capabilities } from "@armada/core/machine-capabilities";
-import { BracesIcon, LockIcon, LockKeyholeIcon, PlugIcon } from "lucide-react";
+import { BracesIcon, ListOrderedIcon, LockIcon, LockKeyholeIcon, PlugIcon } from "lucide-react";
 import Link from "next/link";
 import { Children, isValidElement, type ReactNode, useCallback, useEffect, useId, useRef, useState } from "react";
 import { readLaunchDialogOptions } from "@/app/actions/sandboxes";
@@ -28,6 +28,7 @@ import { LaunchChoice } from "@/components/launch-surface";
 import { MachineSizeField } from "@/components/machine-size-field";
 import type { ModelCatalog } from "@/components/model-fields";
 import { SkillPicker } from "@/components/skill-picker";
+import { AccountOrder, TemplateAccountSteps } from "@/components/template-account-steps";
 import {
   AlertDialog,
   AlertDialogCancel,
@@ -109,6 +110,7 @@ export function TemplateForm({
       : "",
   );
   const [harness, setHarness] = useState<Harness>(editing?.definition.harness ?? "claude");
+  const [ordered, setOrdered] = useState<boolean | undefined>(editing?.definition.accountSteps ? true : undefined);
   const [keepAccount, setKeepAccount] = useState(true);
   const [credential, setCredential] = useState("");
   const [skills, setSkills] = useState<string[]>(() => [...(editing?.definition.skills ?? [])]);
@@ -116,6 +118,11 @@ export function TemplateForm({
   const keepingPinnedAccount = Boolean(
     keepAccount && editing?.definition.modelAccount && harness === editing.definition.harness,
   );
+  const firstAccount = keepingPinnedAccount
+    ? editing?.definition.modelAccount
+    : lookups.accounts?.state === "ready"
+      ? lookups.accounts.accounts.find((a) => a.id === credential)
+      : undefined;
   const accountSelection =
     lookups.accounts?.state === "ready"
       ? launchDefault(lookups.accounts.accounts, harness, lookups.accounts.now).state
@@ -336,8 +343,31 @@ export function TemplateForm({
               </option>
             ))}
           </SentenceChoice>
-          <span className="mt-4 mb-2 block font-medium">Model account</span>
-          {keepingPinnedAccount ? (
+          <div className="mt-4 mb-2 flex flex-wrap items-center justify-between gap-2">
+            <span className="font-medium">Model account</span>
+            <Button type="button" variant="outline" aria-pressed={!!ordered} onClick={() => setOrdered(!ordered)}>
+              <ListOrderedIcon /> {ordered ? "Use one account" : "Use accounts in order"}
+            </Button>
+          </div>
+          {ordered !== undefined && (
+            <fieldset className="min-w-0" hidden={!ordered} disabled={!ordered}>
+              <TemplateAccountSteps
+                key={harness}
+                accounts={lookups.accounts}
+                scope={scope}
+                harness={harness}
+                model={model}
+                catalog={catalog}
+                initial={
+                  (editing?.definition.harness === harness ? editing.definition.accountSteps : undefined) ??
+                  (firstAccount
+                    ? [{ credentialId: firstAccount.id, credentialVersion: firstAccount.version }]
+                    : undefined)
+                }
+              />
+            </fieldset>
+          )}
+          {ordered ? null : keepingPinnedAccount ? (
             <span>its pinned account</span>
           ) : (
             <SentenceChoice
@@ -365,6 +395,7 @@ export function TemplateForm({
             </SentenceChoice>
           )}
         </div>
+        {!ordered && <input type="hidden" name="account_steps" value="" />}
         {goldenProblem && (
           <p role="alert" className="text-sm text-destructive">
             {goldenProblem}
@@ -388,7 +419,7 @@ export function TemplateForm({
             Model accounts could not be loaded. Refresh to choose one.
           </p>
         )}
-        {!keepingPinnedAccount && !credential && accountSelection && accountSelection !== "resolved" && (
+        {!ordered && !keepingPinnedAccount && !credential && accountSelection && accountSelection !== "resolved" && (
           <p role="status" className="text-sm text-warning">
             No unambiguous usable account is available.{" "}
             <Link href={HARNESS_PATH} className="underline">
@@ -397,7 +428,7 @@ export function TemplateForm({
             before launching.
           </p>
         )}
-        {editing?.definition.modelAccount && harness === editing.definition.harness && (
+        {!ordered && editing?.definition.modelAccount && harness === editing.definition.harness && (
           <Label className="flex items-center gap-2 text-sm">
             <Checkbox
               name="keep_account"
@@ -682,12 +713,13 @@ export function TemplateLaunchForm({
 
   const [account, setAccount] = useState(preset);
   const named = target.definition.modelAccount;
+  const ordered = target.definition.accountSteps;
   const chosen = eligible.find((row) => `${row.id}:${row.version}` === account);
   const namedLabel =
     accountList?.state === "ready"
       ? (accountList.accounts.find((row) => row.id === named?.id)?.name ?? "Unavailable account")
       : "Unavailable account";
-  const accountHold = !named && eligible.length > 0 && !chosen;
+  const accountHold = !ordered && !named && eligible.length > 0 && !chosen;
   const holds = launchHoldIds(id, { account: accountHold, template: Boolean(target.blocker) });
   const { provider } = target.definition;
   const chips = composerChips(provider, target.repositories.length, Boolean(target.sizing), true);
@@ -712,7 +744,9 @@ export function TemplateLaunchForm({
       <input type="hidden" name="revision" value={target.revision} />
       <input type="hidden" name="request_key" value={requestKey} />
       {capabilities(provider).launchSource === "golden" && <input type="hidden" name="repo" value={project} />}
-      {!named && eligible.length > 0 && <input type="hidden" name="model_account" value={chosen ? account : ""} />}
+      {!ordered && !named && eligible.length > 0 && (
+        <input type="hidden" name="model_account" value={chosen ? account : ""} />
+      )}
       <LaunchComposer
         id={id}
         headline={`What should we build ${chips.docker ? "on" : "in"} ${chips.docker ? (target.hostName ?? name) : project || name}?`}
@@ -738,7 +772,12 @@ export function TemplateLaunchForm({
             <div className="space-y-2 p-2 text-sm">
               <p>{target.agent}</p>
               {named && <p>Account · {namedLabel}</p>}
-              <p>Agent, model and effort come from the template.</p>
+              {ordered && <AccountOrder definition={target.definition} accounts={accountList} />}
+              <p>
+                {ordered
+                  ? "Armada tries these steps in order before each new message."
+                  : "Agent, model and effort come from the template."}
+              </p>
             </div>
           </LaunchChip>
         }
@@ -784,7 +823,7 @@ export function TemplateLaunchForm({
             {isSandboxProvider(provider) && chips.machine && target.sizing && (
               <MachineSizeField provider={provider} policy={target.sizing.policy} repositoryDir={project} />
             )}
-            {!named && (
+            {!ordered && !named && (
               <ChoiceChip
                 title="Account"
                 label={`Account · ${chosen?.name ?? "Choose an account"}`}

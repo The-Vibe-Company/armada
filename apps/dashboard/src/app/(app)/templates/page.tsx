@@ -9,6 +9,7 @@ import { IngredientLink } from "@/components/ingredient-link";
 import { Empty, PageHeader } from "@/components/page-header";
 import { ResourceBrowser, type ResourceRow } from "@/components/resource-browser";
 import { PanelSection, RowTag, StateCell } from "@/components/state-cell";
+import { AccountOrder } from "@/components/template-account-steps";
 import { CreateTemplateDialog, NoSecretsNote, TemplateLaunchDialog, TemplateManage } from "@/components/templates";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
@@ -248,11 +249,15 @@ function row(item: TemplateItem, context: RowContext): ResourceRow & { bucket: B
               {HARNESS_LABELS[definition.harness]}, {modelLabel(definition.harness, definition.model)},{" "}
               {EFFORT_LABEL[definition.reasoningEffort] ?? definition.reasoningEffort} effort
             </IngredientLink>
-            <p className="text-xs text-muted-foreground">
-              {definition.modelAccount
-                ? "Runs on a pinned model account, whoever launches it."
-                : "Runs on the launcher's own model account."}
-            </p>
+            {definition.accountSteps ? (
+              <AccountOrder definition={definition} accounts={lookups.accounts} />
+            ) : (
+              <p className="text-xs text-muted-foreground">
+                {definition.modelAccount
+                  ? "Runs on a pinned model account, whoever launches it."
+                  : "Runs on the launcher's own model account."}
+              </p>
+            )}
           </PanelSection>
           {definition.skills.length > 0 && (
             <PanelSection title="Skills">
