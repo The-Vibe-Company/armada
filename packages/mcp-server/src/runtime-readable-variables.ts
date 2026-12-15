@@ -1,5 +1,6 @@
 import { isHarness, parseApplicationSecretBindings } from "@armada/core";
 import { type Sql, VaultError, validateReadableVariables } from "@armada/core/server";
+import { matchesTemplateStep } from "./account-template-turn.ts";
 import { type RuntimeConfigurationInput, runtimeConfiguration } from "./runtime-configuration.ts";
 
 /** Read frozen readable values and value-free, version-pinned application-secret references. */
@@ -33,6 +34,7 @@ export async function readRuntimeTemplateEnvironment(
             harness?: string;
             model?: string;
             reasoningEffort?: string;
+            accountSteps?: unknown;
             secrets?: unknown;
             variables?: { key?: unknown }[];
           };
@@ -62,11 +64,14 @@ export async function readRuntimeTemplateEnvironment(
       m.actorId !== actor.userId ||
       m.golden?.id !== row.golden_id ||
       m.golden.provider !== provider ||
-      m.account?.id !== row.credential_id ||
-      m.account.version !== row.credential_version ||
+      !m.account ||
       m.definition?.provider !== provider ||
       m.definition.harness !== row.harness ||
-      (m.account.model ?? m.definition.model) !== row.model ||
+      (m.definition.accountSteps !== undefined
+        ? String(m.actorEpoch) !== row.actor_epoch || !matchesTemplateStep(m.definition, row)
+        : m.account.id !== row.credential_id ||
+          m.account.version !== row.credential_version ||
+          m.definition.model !== row.model) ||
       m.definition.reasoningEffort !== row.reasoning_effort
     )
       throw Error();

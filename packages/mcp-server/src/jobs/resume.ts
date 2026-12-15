@@ -19,6 +19,7 @@ import {
 } from "@armada/core/server";
 import type { startBoatRuntime } from "@armada/provider-boat";
 import type { ModalProvider } from "@armada/provider-modal";
+import { lockTemplateResume, recordTemplateResume } from "../account-template-turn.ts";
 import { failTurnReceipt, resetResumeTurn } from "../account-turn-dispatch.ts";
 import { type AccountTurnQueue, accountTurnInputDigest } from "../account-turn-queue.ts";
 import type { Caller } from "../caller.ts";
@@ -147,6 +148,7 @@ export function createResumeJob(options: {
     if (docker && !options.docker) throw conflict("Docker resume is unavailable.");
     if (isSandboxProvider(provider))
       await environment.validate(provider, { userId: caller.userId, orgId: found.orgId }, id);
+    let step: Awaited<ReturnType<typeof lockTemplateResume>>;
     const lockAccount = async (tx: Sql) => {
       await tx.query("set local lock_timeout = '750ms'");
       await tx.query("lock table public.account_turn_queue in row exclusive mode");
@@ -157,7 +159,17 @@ export function createResumeJob(options: {
           [found.hostId, caller.userId],
         );
       }
-      await lockRuntimeAccount(tx, caller, found, "Pinned runtime account is unavailable.");
+      if (claim) step = await lockTemplateResume(tx, id, caller.userId, found.orgId, key);
+      await lockRuntimeAccount(
+        tx,
+        caller,
+        step
+          ? { ...found, credentialId: step.credentialId, credentialVersion: step.credentialVersion, model: step.model }
+          : found,
+        "Pinned runtime account is unavailable.",
+        undefined,
+        !step,
+      );
       if (docker) {
         const host = await tx.query<{ restore_recovery_supported: boolean }>(
           `select restore_recovery_supported from public.docker_hosts where id=$1 and org_id=$2 and installation_id=$3
@@ -285,6 +297,8 @@ export function createResumeJob(options: {
         ],
       });
       if (moved.kind !== "applied") throw conflict("Resume admission lost its stopped generation.");
+      await prepareResumeGeneration(tx, id, moved.generation, step);
+      if (step) await recordTemplateResume(tx, id, requestId, step);
       if (
         !(await recordResumeAuthority(
           tx,
@@ -298,7 +312,6 @@ export function createResumeJob(options: {
         ))
       )
         throw conflict("Resume owner authority changed.");
-      await prepareResumeGeneration(tx, id, moved.generation);
     };
     if (claim) {
       await claim.handoffGeneration({

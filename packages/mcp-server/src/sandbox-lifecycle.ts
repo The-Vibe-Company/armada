@@ -855,10 +855,17 @@ export async function enqueueModalStop(
   return true;
 }
 
-export async function prepareResumeGeneration(tx: Sql, id: string, generation: number) {
+export async function prepareResumeGeneration(
+  tx: Sql,
+  id: string,
+  generation: number,
+  step?: { credentialId: string; credentialVersion: number; model: string },
+) {
   await tx.query(
-    "update public.sandboxes set task_prompt_id=null,task_outcome=null where id=$1 and lifecycle_generation=$2 and status='starting'",
-    [id, generation],
+    `update public.sandboxes set task_prompt_id=null,task_outcome=null,
+       credential_id=coalesce($3,credential_id),credential_version=coalesce($4,credential_version),model=coalesce($5,model)
+       where id=$1 and lifecycle_generation=$2 and status='starting'`,
+    [id, generation, step?.credentialId ?? null, step?.credentialVersion ?? null, step?.model ?? null],
   );
   await detachBoatExtension(tx, id, generation, true);
 }
