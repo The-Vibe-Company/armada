@@ -35,6 +35,48 @@ export type Database = {
           },
         ];
       };
+      account_api_budgets: {
+        Row: {
+          id: string;
+          account_id: string | null;
+          template_id: string | null;
+          cap_usd: number;
+          frequency: string;
+          reset_anchor: string | null;
+        };
+        Insert: {
+          id?: string;
+          account_id?: string | null;
+          template_id?: string | null;
+          cap_usd: number;
+          frequency: string;
+          reset_anchor?: string | null;
+        };
+        Update: {
+          id?: string;
+          account_id?: string | null;
+          template_id?: string | null;
+          cap_usd?: number;
+          frequency?: string;
+          reset_anchor?: string | null;
+        };
+        Relationships: [
+          {
+            foreignKeyName: "account_api_budgets_account_id_fkey";
+            columns: ["account_id"];
+            isOneToOne: true;
+            referencedRelation: "credentials";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "account_api_budgets_template_id_fkey";
+            columns: ["template_id"];
+            isOneToOne: true;
+            referencedRelation: "launch_templates";
+            referencedColumns: ["id"];
+          },
+        ];
+      };
       account_credit_requests: {
         Row: {
           id: string;
@@ -219,6 +261,8 @@ export type Database = {
           account_id: string | null;
           usd: number;
           unpriced: boolean;
+          completed_at: string | null;
+          recorded_at: string;
         };
         Insert: {
           sandbox_id: string;
@@ -227,6 +271,8 @@ export type Database = {
           account_id?: string | null;
           usd: number;
           unpriced: boolean;
+          completed_at?: string | null;
+          recorded_at?: string;
         };
         Update: {
           sandbox_id?: string;
@@ -235,6 +281,8 @@ export type Database = {
           account_id?: string | null;
           usd?: number;
           unpriced?: boolean;
+          completed_at?: string | null;
+          recorded_at?: string;
         };
         Relationships: [
           {
