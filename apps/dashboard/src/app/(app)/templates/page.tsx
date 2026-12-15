@@ -25,11 +25,11 @@ import { PROVIDER_LABELS } from "@/lib/golden-form";
 import { DOCKER_HOST_LABEL, EFFORT_LABEL, HARNESS_LABELS } from "@/lib/labels";
 import { type Bucket, ITEM_PARAM, sortResources } from "@/lib/resource-list";
 import { createClient } from "@/lib/supabase/server";
+import { modelLabel } from "@/lib/template-fields";
 import { launchTarget } from "@/lib/template-launch";
 import {
   agentSummary,
   canManageTemplate,
-  modelLabel,
   type TemplateItem,
   type TemplateLookups,
   templateAudience,

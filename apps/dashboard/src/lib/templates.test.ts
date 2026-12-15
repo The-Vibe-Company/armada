@@ -1,5 +1,6 @@
 import { describe, expect, spyOn, test } from "bun:test";
 import { createTemplateControl, LAUNCH_TIMEOUT_MS } from "./control.ts";
+import { ttlOptions } from "./template-fields.ts";
 import { launchTarget } from "./template-launch.ts";
 import {
   agentSummary,
@@ -14,7 +15,6 @@ import {
   templateRequest,
   templateState,
   ttlChoice,
-  ttlOptions,
 } from "./templates.ts";
 
 const ORG = "00000000-0000-4000-8000-000000000010";

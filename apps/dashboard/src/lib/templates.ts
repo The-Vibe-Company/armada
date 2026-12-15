@@ -1,10 +1,8 @@
 import {
   type TemplateDefinition as CoreTemplateDefinition,
-  type Harness,
   isHarness,
   isSandboxPlacementProvider,
   isSandboxProvider,
-  MODEL_CATALOG,
   PROVIDER_LIMITS,
   resolveModelChoice,
   type SandboxPlacementProviderId,
@@ -19,6 +17,7 @@ import { accountProblem, accountsFor, type LaunchAccounts } from "./model-accoun
 import { type ModelFields, modelChoice } from "./model-choice.ts";
 import type { Bucket, ResourceState } from "./resource-list.ts";
 import { skillLaunchFailure } from "./skills";
+import { MAX_TEMPLATE_NAME, modelLabel, unreadableSelections } from "./template-fields.ts";
 
 /**
  * The Templates page (#949, slice 6b of #906): launch presets as the control API's `templates/*` routes return them.
@@ -51,8 +50,6 @@ export type TemplateRevision = { id: string; revision: number; definition: Templ
 export type TemplateItem = TemplateHeader & { revision: Omit<TemplateRevision, "id"> | null };
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-export const MAX_TEMPLATE_NAME = 200;
-
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -252,11 +249,6 @@ export function templateState(
           ? "Secret changed"
           : "Variable changed";
   return { bucket: "action", tone: "warning", label, problems };
-}
-
-/** The model's name as the catalog says it, or its id. */
-export function modelLabel(harness: Harness, model: string): string {
-  return MODEL_CATALOG[harness].models.find((option) => option.id === model)?.label ?? model;
 }
 
 /** "Claude Code · Opus 5.5 · High": the agent, model and effort of a revision. */
@@ -477,22 +469,6 @@ export function templateRequest(
   };
 }
 
-/**
- * Why a new revision cannot be published from this page now: a list it needs could not be read, so the tools or
- * variables the current revision uses would be dropped without the person seeing them. Null when nothing is lost.
- */
-export function unreadableSelections(
-  previous: Pick<TemplateDefinition, "connections" | "variables" | "secrets">,
-  lookups: Pick<TemplateLookups, "connections" | "variables" | "secrets">,
-): string | null {
-  if (previous.connections.length > 0 && !lookups.connections)
-    return "Tools could not be read, so this version's tools would be lost. Refresh and try again.";
-  if (previous.secrets?.length && !lookups.secrets) return "Secrets could not be read. Refresh before publishing.";
-  if (previous.variables.length > 0 && !lookups.variables)
-    return "Variables could not be read, so this version's variables would be lost. Refresh and try again.";
-  return null;
-}
-
 /** Why a launch was refused, in words, from the server's value-free reason code. */
 export function launchReason(reason: string | null | undefined): string {
   if (reason === "account_low_quota")
@@ -576,19 +552,6 @@ export function parseLaunchOutcome(value: unknown): LaunchOutcome | null {
 
 /** A launch's idempotency key: one per opening of the dialog, so a retry after a lost answer starts nothing new. */
 export const REQUEST_KEY = /^dashboard:[0-9a-f-]{36}$/;
-export const newRequestKey = () => `dashboard:${crypto.randomUUID()}`;
-
-/** The lifetimes offered at launch, within the provider's limit. Empty: the server's default. */
-export function ttlOptions(provider: SandboxPlacementProviderId): { value: string; label: string }[] {
-  return [
-    { value: "", label: "Default (4 hours)" },
-    { value: "3600", label: "1 hour" },
-    { value: "28800", label: "8 hours" },
-    { value: "86400", label: "24 hours" },
-    { value: "604800", label: "7 days" },
-  ].filter((option) => !option.value || Number(option.value) <= PROVIDER_LIMITS[provider].maxTtlSeconds);
-}
-
 /** The launch form's lifetime, checked against the provider's limit; undefined is the server's default. */
 export function ttlChoice(value: string, provider: SandboxPlacementProviderId): Parsed<number | undefined> {
   if (!value) return { ok: true, value: undefined };

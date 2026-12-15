@@ -51,15 +51,9 @@ import { PROVIDER_LABELS } from "@/lib/golden-form";
 import { EFFORT_LABEL, HARNESS_LABELS } from "@/lib/labels";
 import { composerChips, launchHoldIds, templateStartAfterRemoval } from "@/lib/launch-composer";
 import { accountProblem, accountsFor, HARNESS_PATH, launchDefault } from "@/lib/model-accounts";
+import { MAX_TEMPLATE_NAME, newRequestKey, unreadableSelections } from "@/lib/template-fields";
 import type { TemplateLaunchTarget } from "@/lib/template-launch";
-import {
-  MAX_TEMPLATE_NAME,
-  newRequestKey,
-  type TemplateDefinition,
-  type TemplateLookups,
-  type TemplateScope,
-  unreadableSelections,
-} from "@/lib/templates";
+import type { TemplateDefinition, TemplateLookups, TemplateScope } from "@/lib/templates";
 import { cn } from "@/lib/utils";
 
 type Action = (previous: ActionResult | null, data: FormData) => Promise<ActionResult>;

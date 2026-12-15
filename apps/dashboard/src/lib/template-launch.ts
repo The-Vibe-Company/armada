@@ -34,10 +34,6 @@ export type TemplateLaunchTarget = {
   agent: string;
 };
 
-export function templatePlacementId(definition: TemplateDefinition) {
-  return "hostId" in definition ? (definition.snapshotId ?? definition.hostId) : definition.goldenId;
-}
-
 /**
  * What the launch dialog needs, built on the server from the template and the environment it names. Null when its
  * revision could not be read: nothing is launched from choices the page cannot show.
