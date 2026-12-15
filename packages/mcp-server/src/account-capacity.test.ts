@@ -46,7 +46,7 @@ const sql = { query: (q: string, values?: unknown[]) => database().query(q, valu
 beforeAll(async () => {
   connection = new PGlite();
   await database().exec(`create role anon; create role authenticated; create role service_role;
-    create table credentials(id uuid primary key,name text,max_agents integer,version integer not null default 2,status text not null default 'active',expires_at timestamptz,scope text not null default 'org',owner_id uuid);
+    create table credentials(id uuid primary key,kind text default 'codex_auth',name text,max_agents integer,version integer not null default 2,status text not null default 'active',expires_at timestamptz,scope text not null default 'org',owner_id uuid);
     create table account_exhaustion(account_id uuid primary key,account_version integer,resets_at timestamptz);
     create table account_quota(account_id uuid primary key,account_version integer not null,source text not null,observed_at timestamptz not null,event_at bigint not null,payload jsonb not null,updated_at timestamptz not null default now());
     create table sandboxes(id uuid primary key,org_id uuid,credential_id uuid,deleted_at timestamptz,stopped_at timestamptz,
@@ -217,7 +217,7 @@ test("new launch admission blocks at <= 10% quota unless forced, while existing 
 
   await setQuota(89.9);
   await expect(admitNew()).resolves.toBeUndefined();
-  await expect(checkStarting()).resolves.toBeUndefined();
+  await expect(checkStarting()).resolves.toBe("codex_auth");
   await clear();
 
   for (const usedPercent of [90, 97]) {
@@ -236,7 +236,7 @@ test("new launch admission blocks at <= 10% quota unless forced, while existing 
   await expect(admitAccountCapacity(sql, account, ids[1]!)).resolves.toBeUndefined();
   await clear();
   await expect(admitNew(true)).resolves.toBeUndefined();
-  await expect(checkStarting(true)).resolves.toBeUndefined();
+  await expect(checkStarting(true)).resolves.toBe("codex_auth");
   await clear();
 
   for (const [used, reset, extra, version] of [

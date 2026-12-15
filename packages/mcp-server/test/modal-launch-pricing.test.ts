@@ -194,4 +194,19 @@ test("Modal and Boat launch admission persist sandbox_usage_pricing for single c
     billing: "per_token",
     classification: "priced",
   });
+
+  await db.query("insert into account_api_budgets(account_id,cap_usd,frequency) values($1,0,'never')", [apiCred.id]);
+  const count = async () => (await db.query("select id from sandboxes where org_id=$1", [orgId])).rows.length;
+  const before = await count();
+  await expect(
+    admitModal(actor, modalGolden, data, {
+      golden: modalGolden.name,
+      provider: "modal",
+      harness: "claude",
+      credentialId: apiCred.id,
+      model: "claude-opus-5-5",
+      force: true,
+    }),
+  ).rejects.toMatchObject({ code: "budget_exhausted" });
+  expect(await count()).toBe(before);
 });

@@ -6,6 +6,7 @@ import {
   isDockerImageReference,
   resolveModelChoice,
   type Sql,
+  type UsagePricingContext,
   VaultError,
 } from "@armada/core";
 import { admitLaunchPlan, isLaunchTtlSeconds, retainFailureDiagnostic } from "@armada/core/server";
@@ -197,6 +198,7 @@ export function createDockerSandboxService(sql: Sql) {
       selectAccount?: (
         tx: Sql,
       ) => Promise<Pick<Reservation, "credentialId" | "credentialVersion" | "model" | "reasoningEffort">>,
+      pricing?: () => UsagePricingContext | undefined,
     ) {
       return transaction(async (tx) => {
         actorInput(actor);
@@ -271,6 +273,8 @@ export function createDockerSandboxService(sql: Sql) {
                 orgId: actor.orgId,
               },
               request.force,
+              pricing?.(),
+              request.harness,
             ),
           async () => {
             await admitDockerDisk(tx, request.hostId);

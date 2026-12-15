@@ -247,7 +247,8 @@ export async function insertStartingModalSandbox(
   sandbox: ModalLaunchSandbox,
 ) {
   const { sandboxId, orgId, ownerId, generation, visibility, snapshot, provider = "modal" } = target;
-  await tx.query(
+  // WARNING: Check for new caps in the first statement after locking the credential.
+  const { rows } = await tx.query<{ capped: boolean }>(
     `with sandbox as (
        insert into public.sandboxes
        (id, org_id, owner_id, access_owner_id, golden_id, provider, status, runtime_transport, lifecycle_generation,
@@ -258,7 +259,8 @@ export async function insertStartingModalSandbox(
        returning id
      )
      insert into public.sandbox_source_snapshots (sandbox_id,snapshot_id)
-     select id,$21 from sandbox`,
+     select id,$21 from sandbox
+     returning exists(select 1 from public.account_api_budgets where account_id=$13::uuid) as capped`,
     [
       sandboxId,
       orgId,
@@ -283,6 +285,7 @@ export async function insertStartingModalSandbox(
       snapshot,
     ],
   );
+  return rows[0]!.capped;
 }
 
 export async function taintStartingModalSandbox(tx: Sql, sandboxId: string, generation: number) {

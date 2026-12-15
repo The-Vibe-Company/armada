@@ -31,7 +31,7 @@ export function apiFailureCode(error: unknown): ApiFailureCode | undefined {
     if (error.code === "unavailable" || error.code === "unknown") return "provider_unavailable";
   }
   if (error instanceof VaultError) {
-    if (error.code === "credential_refused") return "credential_refused";
+    if (Object.hasOwn(API_FAILURE_STATUS, error.code)) return error.code as ApiFailureCode;
     if (error.code === "unavailable") return "dependency_unavailable";
   }
   if (error instanceof EncryptionKeyError) return "dependency_unavailable";

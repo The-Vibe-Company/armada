@@ -247,7 +247,15 @@ export function launchCredentials(
     },
     enrollAccount,
     async admit(actor, credentials, sandboxId, model) {
-      if (credentials.binding) await ownership?.admitLaunch(credentials.binding, sandboxId, model);
+      if (credentials.binding)
+        await ownership?.admitLaunch(
+          credentials.binding,
+          sandboxId,
+          model,
+          { ownerId: actor.userId, orgId: actor.orgId },
+          false,
+          credentials.usagePricing,
+        );
       await enrollAccount(actor, credentials);
     },
     async admitExistingSandbox(actor, credentials, sandboxId, model) {

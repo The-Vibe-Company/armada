@@ -1,5 +1,6 @@
 export type VaultErrorCode =
   | "account_low_quota"
+  | import("./api-budget.ts").BudgetRefusal["code"]
   | "credential_binding_required"
   | "credential_binding_unsafe"
   | "credential_binding_unsupported"

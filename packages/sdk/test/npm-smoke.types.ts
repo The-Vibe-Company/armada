@@ -24,6 +24,8 @@ import {
   type WaitResult,
 } from "@the-vibe-company/armada-sdk";
 
+type BudgetFailures = "budget_exhausted" | "budget_unavailable" | "pricing_unknown";
+export type BudgetFailureCodes = Assert<Equal<Extract<FailureCode, BudgetFailures>, BudgetFailures>>;
 const code: FailureCode = "outcome_unknown";
 export type ContractFailureCode = Assert<Equal<Extract<FailureCode, "provider_mismatch">, "provider_mismatch">>;
 export type UnknownCodesExcluded = Assert<Equal<Extract<"arbitrary_failure", FailureCode>, never>>;

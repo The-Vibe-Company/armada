@@ -10,6 +10,9 @@ export const API_FAILURE_STATUS = {
   extension_state: 409,
   sandbox_retention_ended: 409,
   extension_maximum: 400,
+  budget_exhausted: 409,
+  budget_unavailable: 409,
+  pricing_unknown: 409,
   credential_refused: 422,
   provider_unavailable: 502,
   dependency_unavailable: 503,
@@ -29,6 +32,11 @@ export const API_FAILURE_HELP: Record<ApiFailureCode, string> = {
   sandbox_retention_ended:
     "This sandbox's local retention period has ended, so its disk was removed. Launch a new sandbox.",
   extension_maximum: "Requested lifetime exceeds the provider maximum.",
+  budget_exhausted:
+    "An API spending limit has been reached. Wait for a reset, adjust the limit or choose a subscription.",
+  budget_unavailable: "Armada could not verify the current API budget. Refresh the budget before retrying.",
+  pricing_unknown:
+    "API pricing is missing for the selected model or usage in this budget period. Check pricing or choose a subscription.",
   credential_refused:
     "The account credential was refused, revoked or expired. Replace or reconnect it before retrying.",
   provider_unavailable: "The sandbox provider is temporarily unavailable. Try again later.",
