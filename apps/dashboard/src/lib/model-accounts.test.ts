@@ -10,6 +10,7 @@ import {
   type AccountUsage,
   accountCardQuota,
   accountHasSubscriptionQuota,
+  accountLimitControls,
   accountLowQuotaWindow,
   accountState,
   accountsFor,
@@ -964,4 +965,10 @@ describe("persisted quota on creds/list and /harness card helpers", () => {
     expect(requested).toEqual([bareZai.id]);
     expect(usage[zaiWithQuota.id]).toEqual(zaiWithQuota.quota!);
   });
+});
+
+test("Antigravity exposes both possible limits without assuming that missing quota means API billing", () => {
+  expect(accountLimitControls({ kind: "antigravity" })).toEqual({ percent: true, usd: true });
+  expect(accountLimitControls({ kind: "codex_auth" })).toEqual({ percent: true, usd: false });
+  expect(accountLimitControls({ kind: "openai" })).toEqual({ percent: false, usd: true });
 });

@@ -23,7 +23,7 @@ import {
   streamSandboxEvents,
   templateAccountSteps,
 } from "@armada/core/contract";
-import { METERED_CREDENTIAL_KINDS, type ModelCredentialKind, runtimeHarnessSupported } from "@armada/core/harnesses";
+import { API_BUDGET_KINDS, type ModelCredentialKind, runtimeHarnessSupported } from "@armada/core/harnesses";
 import type { Database } from "../../../packages/core/src/database.types";
 import { largeSandboxExpiry } from "./fixture-expiry";
 
@@ -3168,7 +3168,7 @@ function apiBudgets(route: string, body: Row, request: Request) {
       : state.credentials.filter(
           (row) =>
             row.status !== "deleted" &&
-            METERED_CREDENTIAL_KINDS.some((k) => k === row.kind) &&
+            API_BUDGET_KINDS.some((k) => k === row.kind) &&
             ((row.scope === "org" && row.owner_id === body.org) || (row.scope === "user" && row.owner_id === user)),
         );
   const summary = (id: string) => {

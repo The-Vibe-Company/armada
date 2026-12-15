@@ -10,7 +10,6 @@ import {
   MODEL_CATALOG,
   shellQuote,
 } from "@armada/core";
-import { METERED_CREDENTIAL_KINDS } from "@armada/core/harnesses";
 import {
   ChevronDownIcon,
   ChevronRightIcon,
@@ -101,6 +100,7 @@ import {
   type AccountUsage,
   accountCardQuota,
   accountHasSubscriptionQuota,
+  accountLimitControls,
   accountProblem,
   accountsFor,
   compactResetTime,
@@ -536,6 +536,7 @@ export function AccountRow({
   const canChangeVisibility = canShare || canMakePrivate;
   const info = KIND_INFO[account.kind];
   const showQuotaPanel = accountHasSubscriptionQuota(account, account.quota ?? null);
+  const limits = accountLimitControls(account);
   const isAntigravityGoogle = account.kind === "antigravity" && showQuotaPanel;
   const spendLabel = monthlyApiSpendLabel(account);
   const spokenSpendLabel = spendLabel?.replace("—", "unknown");
@@ -742,19 +743,21 @@ export function AccountRow({
               >
                 <UsagePanel usage={usage} account={account} now={now} />
               </Suspense>
-            ) : !account.borrowed && METERED_CREDENTIAL_KINDS.includes(account.kind) ? (
-              <ApiBudgetPanel
-                budgets={budgets}
-                id={account.id}
-                org={orgId}
-                scope="account"
-                manage={canManage}
-                now={now}
-              />
-            ) : (
+            ) : !limits.usd ? (
               <span className="text-xs text-muted-foreground">Not reported</span>
-            )}
+            ) : null}
           </div>
+          {limits.usd && (
+            <ApiBudgetPanel
+              gemini={limits.percent}
+              budgets={budgets}
+              id={account.id}
+              org={orgId}
+              scope="account"
+              manage={canManage}
+              now={now}
+            />
+          )}
           <div>
             {canManage ? (
               <div className="flex flex-wrap items-center gap-1">

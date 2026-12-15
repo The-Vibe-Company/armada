@@ -13,7 +13,15 @@ import { useMutationState } from "@/components/use-mutation-state";
 import { usePreservedActionForm } from "@/components/use-preserved-action-form";
 import { type BudgetRead, budgetStatus, nextReset } from "@/lib/api-budgets";
 
-type Target = { org: string; scope: BudgetScope; id: string; manage: boolean; now: number; budgets: BudgetRead };
+type Target = {
+  gemini?: boolean;
+  org: string;
+  scope: BudgetScope;
+  id: string;
+  manage: boolean;
+  now: number;
+  budgets: BudgetRead;
+};
 const labels = { daily: "Daily", weekly: "Weekly", monthly: "Monthly", once: "Once", never: "Never" };
 
 function timestamp(iso: string) {
@@ -77,7 +85,9 @@ function BudgetDetails(props: Target) {
       <p className="text-xs leading-relaxed text-muted-foreground">
         {props.scope === "template"
           ? "Counts all API keys across versions of this template."
-          : "Counts API usage on this key across all templates and direct launches."}{" "}
+          : props.gemini
+            ? "Counts Gemini API key usage only. Google sign-in uses subscription quota."
+            : "Counts API usage on this key across all templates and direct launches."}{" "}
         The first limit reached blocks new API work. Running work may exceed the limit.
       </p>
       {props.manage &&
