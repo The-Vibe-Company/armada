@@ -1,9 +1,10 @@
 import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { mkdtemp, readdir, rm, stat } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readdir, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parsePublishArgs, publishManifest } from "./publish-runtime-artifacts.ts";
+import { splitSandboxLayers } from "./release/sandbox-layers.ts";
 
 test("parsePublishArgs supports --runtime-only for sandbox images and rejects unknown options", () => {
   expect(parsePublishArgs([], "/repo")).toEqual({
@@ -20,6 +21,47 @@ test("parsePublishArgs supports --runtime-only for sandbox images and rejects un
   });
   expect(() => parsePublishArgs(["--unknown"], "/repo")).toThrow("Unknown option: --unknown");
   expect(() => parsePublishArgs(["/out", "/extra"], "/repo")).toThrow("Unexpected argument: /extra");
+});
+
+test("the sandbox harness layer contains only the same verified public bytes across runtime changes", async () => {
+  const root = await mkdtemp(join(tmpdir(), "sandbox-layers-"));
+  const pin = async (path: string) => {
+    const bytes = Buffer.from(path);
+    await Bun.write(join(root, path), bytes);
+    return { path, bytes: bytes.length, sha256: createHash("sha256").update(bytes).digest("hex") };
+  };
+  try {
+    const codex = await pin("codex.tar.gz");
+    const opencode = await pin("opencode");
+    for (const version of ["first", "second"]) {
+      const dist = join(root, version);
+      const artifacts = join(dist, "runtime-artifacts");
+      const layer = join(dist, "sandbox-harnesses");
+      const installed = join(layer, "opt/armada/runtime-artifacts");
+      const runtime = await pin(version + "-runtime");
+      const manifest = { architecture: "x64", runtime, harnesses: { codex: { archive: codex } }, opencode };
+      await mkdir(join(dist, "runtime-manifests"), { recursive: true });
+      await Bun.write(join(dist, "runtime-manifests/x64.json"), JSON.stringify(manifest));
+      await publishManifest(manifest, root, artifacts);
+      await chmod(artifacts, 0o555);
+      await splitSandboxLayers(dist);
+      expect(await readdir(artifacts)).toEqual([runtime.sha256]);
+      expect((await stat(artifacts)).mode & 0o777).toBe(0o555);
+      expect((await readdir(installed)).sort()).toEqual([codex.sha256, opencode.sha256].sort());
+      for (const path of [layer, join(layer, "opt"), join(layer, "opt/armada"), installed])
+        expect((await stat(path)).mtimeMs).toBe(0);
+      for (const artifact of [codex, opencode]) {
+        const path = join(installed, artifact.sha256);
+        expect(await Bun.file(path).text()).toBe(artifact.path);
+        expect((await stat(path)).mtimeMs).toBe(0);
+        expect((await stat(path)).mode & 0o777).toBe(0o444);
+      }
+      await chmod(artifacts, 0o755);
+      await chmod(installed, 0o755);
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
 });
 
 test("publication includes bundled harness digests only and refuses missing or corrupt pinned bytes", async () => {
