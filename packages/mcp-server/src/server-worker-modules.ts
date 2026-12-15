@@ -1,3 +1,4 @@
+import { createTemplatePause } from "./account-template-pause.ts";
 import { createTurnDispatchJob } from "./account-turn-dispatch.ts";
 import { createQueuedSandboxDispatch } from "./control.ts";
 import { createDockerHostStore } from "./docker-host-store.ts";
@@ -45,6 +46,9 @@ const jobsLane: LaneFactory = ({
   config,
   providers,
   runtimeCommands,
+  runtimeCheckpoint,
+  relayHub,
+  dockerBootstrap,
   runtimeGitHub,
   runtimeMcp,
   webhooks,
@@ -120,7 +124,23 @@ const jobsLane: LaneFactory = ({
               runtimeGitHub,
               control.sandboxArmadaAccess?.restoreEnrolled,
             ),
-            turn_dispatch: createTurnDispatchJob(sql, config.encryptionKey, createQueuedSandboxDispatch(control)),
+            turn_dispatch: createTurnDispatchJob(
+              sql,
+              config.encryptionKey,
+              createQueuedSandboxDispatch(control),
+              Date.now,
+              createTemplatePause(sql, runtimeCheckpoint, {
+                hasActiveRelay: (id) => relayHub.hasActiveRelay(id),
+                ...(dockerBootstrap
+                  ? {
+                      dockerStop: (actor, id, requestId) =>
+                        createDockerHostStore(sql, config.encryptionKey).enqueueStop(actor, id, requestId, {
+                          checkpoint: requestId,
+                        }),
+                    }
+                  : {}),
+              }),
+            ),
           }
         : {}),
       golden_build: createGoldenBuildJob(goldenBuilds),

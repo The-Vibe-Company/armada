@@ -26,6 +26,11 @@ export function matchesTemplateStep(definition: FrozenDefinition, binding: Bindi
   );
 }
 
+export function hasTemplateSteps(parent: string) {
+  return `exists(select 1 from public.template_launch_requests r where r.sandbox_id=${parent}
+    and r.manifest->'definition' ? 'accountSteps')`;
+}
+
 export async function readTemplateTurn(tx: Sql, sandboxId: string, userId: string, orgId: string) {
   const {
     rows: [row],
@@ -66,7 +71,7 @@ export async function readTemplateTurn(tx: Sql, sandboxId: string, userId: strin
     definition.reasoningEffort !== row.reasoning_effort ||
     !matchesTemplateStep(definition, row)
   )
-    throw new VaultError("credential_refused", "The template account policy is no longer authorized.");
+    return null;
   return {
     actor: { userId, orgId, role: row.role },
     templateId: row.id,
@@ -76,9 +81,13 @@ export async function readTemplateTurn(tx: Sql, sandboxId: string, userId: strin
   };
 }
 
-export async function lockTemplateResume(tx: Sql, id: string, userId: string, orgId: string, key: string) {
-  const policy = await readTemplateTurn(tx, id, userId, orgId);
-  if (!policy) return;
+export async function templateTurnChange(
+  tx: Sql,
+  policy: NonNullable<Awaited<ReturnType<typeof readTemplateTurn>>>,
+  id: string,
+  key: string | undefined,
+  clock = Date.now,
+) {
   const { actor, templateId, scope, definition } = policy;
   const { credentialId, credentialVersion, model } = await selectTemplateAccount(
     tx,
@@ -88,6 +97,7 @@ export async function lockTemplateResume(tx: Sql, id: string, userId: string, or
     definition,
     key,
     id,
+    clock,
   );
   if (
     credentialId === policy.current.credentialId &&
@@ -95,6 +105,18 @@ export async function lockTemplateResume(tx: Sql, id: string, userId: string, or
     model === policy.current.model
   )
     return;
+  return { credentialId, credentialVersion, model };
+}
+
+export async function lockTemplateResume(tx: Sql, id: string, userId: string, orgId: string, key: string) {
+  const policy = await readTemplateTurn(tx, id, userId, orgId);
+  if (policy === null)
+    throw new VaultError("credential_refused", "The template account policy is no longer authorized.");
+  if (!policy) return;
+  const replacement = await templateTurnChange(tx, policy, id, key);
+  if (!replacement) return;
+  const { actor, definition } = policy;
+  const { credentialId, credentialVersion, model } = replacement;
   const credentials = await launchCredentials(createSqlVaultStore(tx), key).resolve(
     actor,
     definition.harness,

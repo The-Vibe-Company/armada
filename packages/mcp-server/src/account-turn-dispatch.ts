@@ -9,12 +9,15 @@ import {
   VaultError,
 } from "@armada/core/server";
 import { budgetError, meteredAccount, sandboxBudgetRefusal } from "./account-budget-admission.ts";
-import { admitAccountCapacity } from "./account-capacity.ts";
+import { AccountCapacityRefusal, admitAccountCapacity } from "./account-capacity.ts";
+import { hasTemplatePause, type TemplatePause, templatePauseTarget } from "./account-template-pause.ts";
+import { hasTemplateSteps, readTemplateTurn, templateTurnChange } from "./account-template-turn.ts";
 import type { Caller } from "./caller.ts";
 import type { Job, JobKind } from "./jobs/runner.ts";
 import { type LaunchAuthority, launchAuthorityCurrent } from "./jobs/template-launch-authority.ts";
 import { unresolvedResume } from "./modal-launch-handoff.ts";
 import { continueRequest, recordOperatorDiagnostic } from "./request-observability.ts";
+import { RuntimeCheckpointRejected } from "./runtime-checkpoint.ts";
 import type { RuntimeFollowupInput } from "./runtime-followup.ts";
 import type { RuntimeTurnClaim } from "./runtime-resume.ts";
 import { ToolApiError } from "./tool-api.ts";
@@ -159,6 +162,7 @@ const dispatchRefusalCodes = new Set([
 ]);
 
 type DispatchEntry = {
+  ordered?: boolean;
   account_id: string;
   sandbox_id: string;
   sequence: string;
@@ -194,23 +198,71 @@ export function turnJobRequest(job: Job) {
   return { sandboxId: sandbox_id, requestId: payload.requestId };
 }
 
-export async function admitClaimedAccountTurn(sql: Sql, claim: TurnClaim, clock: () => number = Date.now) {
+type TurnPolicyOptions = { key: string; pause?: TemplatePause | undefined; signal: AbortSignal };
+
+export async function admitClaimedAccountTurn(
+  sql: Sql,
+  claim: TurnClaim,
+  clock: () => number = Date.now,
+  options?: TurnPolicyOptions,
+) {
   const { sandboxId, requestId } = turnJobRequest(claim.job);
   const {
     rows: [candidate],
   } = await sql.query<AdmissionEntry>(
-    "select * from public.account_turn_queue where sandbox_id=$1 and request_id=$2 and state in ('queued','dispatching')",
+    `select q.*, (${hasTemplateSteps("q.sandbox_id")}
+      and not exists(select 1 from public.jobs j where j.id=q.request_id and j.sandbox_id=q.sandbox_id and j.kind='launch_initial_turn')) as ordered
+      from public.account_turn_queue q where q.sandbox_id=$1 and q.request_id=$2 and q.state in ('queued','dispatching')`,
     [sandboxId, requestId],
   );
-  return candidate ? admitAccountTurn(sql, candidate, claim, clock) : null;
+  if (!candidate) return null;
+  const result = await admitAccountTurn(sql, candidate, claim, clock, options?.key);
+  if (!result || !("pause" in result)) return result;
+  if (!options?.pause) throw new VaultError("unavailable", "Template account pause is unavailable.");
+  try {
+    await options.pause(result.pause, { canDispatch: claim.canDispatch, signal: options.signal });
+  } catch (error) {
+    if (error instanceof RuntimeCheckpointRejected) {
+      await sql.transaction!(async (tx) => {
+        const live = await tx.query(
+          "select id from public.sandboxes where id=$1 and lifecycle_generation=$2 for update",
+          [sandboxId, claim.job.generation],
+        );
+        if (live.rows.length && (await claim.canDispatch(tx)))
+          await refuseQueuedTurn(
+            tx,
+            candidate,
+            "The runtime refused the account change checkpoint. Inspect the sandbox before retrying.",
+          );
+      });
+    } else if (!(error instanceof VaultError && ["conflict", "unavailable"].includes(error.code))) throw error;
+  }
+  return null;
 }
 
-async function admitAccountTurn(sql: Sql, candidate: AdmissionEntry, claim: TurnClaim, clock: () => number) {
+function refuseQueuedTurn(tx: Sql, candidate: AdmissionEntry, reason: string) {
+  return tx.query(
+    "update public.account_turn_queue set state='failed',failure_reason=$3 where sandbox_id=$1 and request_id=$2 and state='queued'",
+    [candidate.sandbox_id, candidate.request_id, reason],
+  );
+}
+
+async function admitAccountTurn(
+  sql: Sql,
+  candidate: AdmissionEntry,
+  claim: TurnClaim,
+  clock: () => number,
+  key?: string,
+) {
   if (!sql.transaction) throw new VaultError("unavailable", "Transactional account admission unavailable.");
   const recovering = candidate.state === "dispatching";
   return sql
     .transaction(async (tx) => {
       await lockTurnReceiptWrites(tx);
+      const policy =
+        candidate.ordered && !recovering
+          ? await readTemplateTurn(tx, candidate.sandbox_id, candidate.owner_id, candidate.org_id)
+          : undefined;
       const member = (
         await tx.query<{ role: "admin" | "member"; epoch: string }>(
           `select m.role,e.epoch::text from public.members m join public.mcp_actor_epochs e using(org_id,user_id)
@@ -218,7 +270,13 @@ async function admitAccountTurn(sql: Sql, candidate: AdmissionEntry, claim: Turn
           [candidate.org_id, candidate.owner_id],
         )
       ).rows[0];
-      await tx.query("select id from public.credentials where id=$1 for update", [candidate.account_id]);
+      if (policy)
+        await tx.query(
+          `select id from public.credentials where id=any($1::uuid[]) and
+          ((scope='user' and owner_id=$2) or (scope='org' and owner_id=$3)) order by id for update`,
+          [policy.definition.accountSteps!.map((step) => step.credentialId), candidate.owner_id, candidate.org_id],
+        );
+      else await tx.query("select id from public.credentials where id=$1 for update", [candidate.account_id]);
       const {
         rows: [live],
       } = await tx.query<{ generation: string }>(
@@ -226,25 +284,35 @@ async function admitAccountTurn(sql: Sql, candidate: AdmissionEntry, claim: Turn
         [candidate.sandbox_id],
       );
       if (!live || live.generation !== claim.job.generation || !(await claim.canDispatch(tx))) return null;
-      const current = await tx.query(
-        `select q.request_id from public.account_turn_queue q join public.sandboxes s on s.id=q.sandbox_id
-      where q.sandbox_id=$1 and q.request_id=$2 and q.state=$3
+      const current = await tx.query<{ eligible: boolean }>(
+        `select (${TURN_FIFO_ELIGIBLE}) as eligible from public.account_turn_queue q join public.sandboxes s on s.id=q.sandbox_id
+      where q.sandbox_id=$1 and q.request_id=$2 and q.state=$3 and q.account_id=$4 and q.credential_version=$5
       and (q.state<>'queued' or not ${TURN_LIFECYCLE_WAITING})
-      and ${TURN_FIFO_ELIGIBLE} for update of q`,
-        [candidate.sandbox_id, candidate.request_id, candidate.state],
+      and (not $6::boolean or not exists(select 1 from public.account_turn_queue earlier where
+        earlier.sandbox_id=q.sandbox_id and earlier.state='queued' and earlier.sequence<q.sequence))
+      for update of q`,
+        [
+          candidate.sandbox_id,
+          candidate.request_id,
+          candidate.state,
+          candidate.account_id,
+          candidate.credential_version,
+          !!policy,
+        ],
       );
       if (!current.rows.length) return null;
       const valid = await tx.query<{
         id: string;
         runtime: boolean;
+        status: string;
         kind: CredentialKind;
         harness: Harness;
         model: string | null;
       }>(
-        `select s.id,c.kind,s.harness,s.model,${RUNTIME_LANE} as runtime from public.sandboxes s join public.credentials c on c.id=s.credential_id
+        `select s.id,c.kind,s.harness,s.model,s.status,${RUNTIME_LANE} as runtime from public.sandboxes s join public.credentials c on c.id=s.credential_id
      where s.id=$1 and s.owner_id=$2 and s.org_id=$3 and s.credential_id=$4 and s.credential_version=$5
-     and c.version=$5 and c.status='active' and (c.expires_at is null or c.expires_at>now())
-     and ((c.scope='user' and c.owner_id=$2) or (c.scope='org' and c.owner_id=$3))
+     and ($8::boolean or (c.version=$5 and c.status='active' and (c.expires_at is null or c.expires_at>now())
+     and ((c.scope='user' and c.owner_id=$2) or (c.scope='org' and c.owner_id=$3))))
      and s.deleted_at is null and s.stop_requested_at is null and s.expires_at>now()
      and (s.status<>'stopped' or s.lifecycle_generation=$7::bigint)
      and (s.status in ('ready','running','stopped') or ($6::boolean and s.status='starting')) for update of s`,
@@ -256,16 +324,21 @@ async function admitAccountTurn(sql: Sql, candidate: AdmissionEntry, claim: Turn
           candidate.credential_version,
           recovering,
           candidate.queued_generation,
+          !!policy,
         ],
       );
-      if (!member || member.epoch !== String(candidate.actor_epoch) || !valid.rows.length) {
-        await tx.query(
-          "update public.account_turn_queue set state='failed',failure_reason='Authorization or sandbox lifecycle changed.' where sandbox_id=$1 and request_id=$2 and state='queued'",
-          [candidate.sandbox_id, candidate.request_id],
-        );
+      const refuse = async (reason: string) => {
+        await refuseQueuedTurn(tx, candidate, reason);
         if (!(await claim.canDispatch(tx))) throw new TurnAdmissionLeaseLost();
         return null;
-      }
+      };
+      if (
+        !member ||
+        member.epoch !== String(candidate.actor_epoch) ||
+        !valid.rows.length ||
+        (candidate.ordered && !recovering && !policy)
+      )
+        return refuse("Authorization or sandbox lifecycle changed.");
       if (recovering) {
         const { rows } = await tx.query(
           `select q.request_id from public.account_turn_queue q join public.sandboxes s on s.id=q.sandbox_id
@@ -288,7 +361,43 @@ async function admitAccountTurn(sql: Sql, candidate: AdmissionEntry, claim: Turn
       );
       if (!recovering && busy.rows.length) return null;
       const target = valid.rows[0]!;
-      if (!recovering && meteredAccount(target.kind)) {
+      let changing = false;
+      if (policy) {
+        const id = candidate.sandbox_id;
+        const requestId = candidate.request_id;
+        try {
+          const pending = target.status !== "stopped" && (await hasTemplatePause(tx, id, requestId));
+          if (!pending) changing = !!(await templateTurnChange(tx, policy, id, key, clock));
+          if (pending || changing) {
+            if (!target.runtime)
+              return refuse("This sandbox cannot safely change template accounts. Launch a new sandbox.");
+            if (target.status !== "stopped") {
+              const pause = await templatePauseTarget(tx, id, requestId, live.generation);
+              if (!pause) return refuse("No retained runtime checkpoint is available for this account change.");
+              if (pause.busy || !(await claim.canDispatch(tx))) return null;
+              return { pause };
+            }
+          }
+        } catch (error) {
+          if (error instanceof AccountCapacityRefusal) return null;
+          if (
+            error instanceof VaultError &&
+            [
+              "budget_exhausted",
+              "budget_unavailable",
+              "pricing_unknown",
+              "credential_binding_unsupported",
+              "account_low_quota",
+              "credential_refused",
+            ].includes(error.code)
+          )
+            return refuse(error.message);
+          throw error;
+        }
+      }
+      // WARNING: A changed stopped binding reserves the selected capacity in the atomic resume handoff.
+      if (!changing && !current.rows[0]!.eligible) return null;
+      if (!recovering && !changing && meteredAccount(target.kind)) {
         const refusal = await sandboxBudgetRefusal(
           tx,
           candidate.sandbox_id,
@@ -297,19 +406,12 @@ async function admitAccountTurn(sql: Sql, candidate: AdmissionEntry, claim: Turn
           candidate.model ?? target.model,
           clock,
         );
-        if (refusal) {
-          await tx.query(
-            "update public.account_turn_queue set state='failed',failure_reason=$3 where sandbox_id=$1 and request_id=$2 and state='queued'",
-            [candidate.sandbox_id, candidate.request_id, budgetError(refusal).message],
-          );
-          if (!(await claim.canDispatch(tx))) throw new TurnAdmissionLeaseLost();
-          return null;
-        }
+        if (refusal) return refuse(budgetError(refusal).message);
       }
       try {
-        if (!recovering)
+        if (!recovering && !changing)
           await admitAccountCapacity(tx, candidate.account_id, candidate.sandbox_id, candidate.model ?? undefined);
-        else
+        else if (recovering)
           await tx.query(
             "insert into public.account_agent_reservations(sandbox_id,account_id,model) values($1,$2,$3) on conflict(sandbox_id) do nothing",
             [candidate.sandbox_id, candidate.account_id, candidate.model],
@@ -350,7 +452,13 @@ export type DispatchTurn = (caller: Caller, input: RuntimeFollowupInput, claim?:
 
 export const TURN_DISPATCH_BUDGET_EXPIRED = "dispatch_budget_expired";
 
-export function createTurnDispatchJob(sql: Sql, key: string, dispatch: DispatchTurn, now = Date.now) {
+export function createTurnDispatchJob(
+  sql: Sql,
+  key: string,
+  dispatch: DispatchTurn,
+  now = Date.now,
+  pause?: TemplatePause,
+) {
   return {
     concurrency: 32,
     async run(job, context) {
@@ -379,7 +487,7 @@ export function createTurnDispatchJob(sql: Sql, key: string, dispatch: DispatchT
           },
         };
       const claim = { job, canDispatch: context.canDispatch, handoffGeneration: context.handoffGeneration };
-      const admitted = await admitClaimedAccountTurn(sql, claim, now);
+      const admitted = await admitClaimedAccountTurn(sql, claim, now, { key, pause, signal: context.signal });
       if (admitted) await dispatchAccountTurn(sql, key, admitted.entry, admitted.caller, dispatch, claim);
       const {
         rows: [receipt],
@@ -513,7 +621,7 @@ export async function dispatchAccountTurn(
       : claim;
     await checkLaunchAuthority();
     const result = await continueRequest(correlationId, () =>
-      dispatch(caller, { id, request_id, prompt, model, reasoning_effort }, guarded),
+      dispatch(caller, { id, request_id, prompt, model: entry.ordered ? undefined : model, reasoning_effort }, guarded),
     );
     phase = "publish_receipt";
     const resultEnc = await encryptSecret(JSON.stringify(result), key);
