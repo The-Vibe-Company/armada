@@ -22,7 +22,7 @@ import {
   budgetRefusal,
   isBudgetRefusal,
   lockApiBudgets,
-  meteredAccount,
+  supportsApiBudget,
 } from "./account-budget-admission.ts";
 import {
   AccountCapacityRefusal,
@@ -213,7 +213,7 @@ export async function admitAccount<
   const candidates = await readPoolAccounts(tx, userId, ids, clock(), orgId);
   const apiIds = ids.filter((id) => {
     const account = candidates.get(id);
-    return account && meteredAccount(account.kind);
+    return account && supportsApiBudget(account.kind);
   });
   const budgets = await lockApiBudgets(tx, apiIds, { sandboxId }, clock);
   const now = budgets.now;
@@ -238,7 +238,7 @@ export async function admitAccount<
       skips.push({ credentialId, reason: { code: "account_version_changed" } });
       continue;
     }
-    if (meteredAccount(candidates.get(credentialId)!.kind)) {
+    if (supportsApiBudget(candidates.get(credentialId)!.kind)) {
       const reason = budgetRefusal(budgets, decision, candidate.model, {
         harness: pool.harness,
         book: candidate.usagePricing,

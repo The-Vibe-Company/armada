@@ -19,7 +19,7 @@ import {
   VaultError,
 } from "@armada/core/server";
 import { activeBorrowGrantSql, assertActiveBorrowAllowance } from "./account-borrows.ts";
-import { checkApiBudget, meteredAccount } from "./account-budget-admission.ts";
+import { checkApiBudget, supportsApiBudget } from "./account-budget-admission.ts";
 
 export interface CapacityAccount {
   name: string;
@@ -46,7 +46,7 @@ export async function admitLaunchAccount(
   harness?: Harness,
 ) {
   const account = await lockLaunchAccount(tx, binding, now, authorization, force);
-  if (meteredAccount(account.kind)) {
+  if (supportsApiBudget(account.kind)) {
     const agent = harness ?? harnessForCredential(account.kind);
     await checkApiBudget(
       tx,

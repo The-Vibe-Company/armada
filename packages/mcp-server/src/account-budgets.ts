@@ -1,6 +1,6 @@
 import { budgetPeriod } from "@armada/core/accounts";
 import { type ApiBudgetSummary, type accountOperations, budgetResetSchema } from "@armada/core/contract";
-import { METERED_CREDENTIAL_KINDS } from "@armada/core/harnesses";
+import { API_BUDGET_KINDS } from "@armada/core/harnesses";
 import { type Sql, VaultError } from "@armada/core/server";
 import type { z } from "zod";
 
@@ -77,7 +77,7 @@ export function createAccountBudgets(sql: Sql, clock: () => number = Date.now) {
              : `join public.launch_templates t on t.id=b.template_id where ${templateVisibility}`
          }
          order by b.id`,
-        account ? [user, input.org, METERED_CREDENTIAL_KINDS] : [user, input.org],
+        account ? [user, input.org, API_BUDGET_KINDS] : [user, input.org],
       );
       return { budgets: await measureBudgets(sql, rows, clock()) };
     },
@@ -96,7 +96,7 @@ export function createAccountBudgets(sql: Sql, clock: () => number = Date.now) {
             : `select t.scope='org' as shared,m.role='admin' as admin from public.members m
                join public.launch_templates t on t.id=$3 where m.user_id=$1 and m.org_id=$2 and ${templateVisibility}
                for share of m for update of t`,
-          account ? [user, input.org, METERED_CREDENTIAL_KINDS, input.id] : [user, input.org, input.id],
+          account ? [user, input.org, API_BUDGET_KINDS, input.id] : [user, input.org, input.id],
         );
         if (!target) throw new VaultError("not_found", "API account or template not found.");
         if (target.shared && !target.admin)

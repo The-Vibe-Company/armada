@@ -1,10 +1,20 @@
 import { expect, test } from "bun:test";
-import { createUsagePricingContext, type UsagePricingContext } from "@armada/core/server";
+import {
+  createSqlVaultStore,
+  createUsagePricingContext,
+  encryptSecret,
+  type UsagePricingContext,
+} from "@armada/core/server";
+import { createAccountBudgets } from "../src/account-budgets.ts";
 import { admitLaunchAccount } from "../src/account-capacity.ts";
+import { publishAccountSpend } from "../src/account-spend.ts";
 import { controlFailureResponse } from "../src/control-errors.ts";
 import { admitAccount } from "../src/launch-account-pool.ts";
+import { launchCredentials } from "../src/launch-credentials.ts";
+import { selectTemplateAccount } from "../src/template-account-selection.ts";
+import { admittedTurnContexts, stampTurnPricing } from "../src/turn-pricing.ts";
 import { useMigratedDatabase } from "./migrated-database.ts";
-import { bunLikeSql } from "./support.ts";
+import { bunLikeSql, ENCRYPTION_KEY } from "./support.ts";
 
 const getDb = useMigratedDatabase();
 const uid = () => crypto.randomUUID();
@@ -109,7 +119,7 @@ async function fixture() {
         () => now,
       ),
     );
-  return { api, other, plan, statements, publish, setCaps, pinned, pool };
+  return { db, sql, user, org, template, sandbox, prior, api, other, plan, statements, publish, setCaps, pinned, pool };
 }
 
 test("a forced launch cannot bypass the per-key cap but another key on the same template is eligible", async () => {
@@ -166,4 +176,100 @@ test("unpriced API usage blocks either scope until the quote is corrected or its
   await f.pinned(f.api, boundary);
   await f.publish("0.5");
   await f.pinned(f.api);
+});
+
+test("Antigravity counts Gemini keys and keeps Google subscriptions eligible under the same template limit", async () => {
+  const { db, sql, user, org, template, sandbox, prior } = await fixture();
+  const api = uid(),
+    plan = uid();
+  const harness = "antigravity",
+    model = "gemini-4-neon";
+  const actor = { userId: user, orgId: org, role: "admin" as const };
+  const key = ENCRYPTION_KEY;
+  await db.query(
+    `insert into credentials(id,scope,owner_id,kind,name,value_enc) values
+    ($1,'user',$3,'antigravity','Key',$4),($2,'user',$3,'antigravity','Google',$5)`,
+    [
+      api,
+      plan,
+      user,
+      await encryptSecret(JSON.stringify({ method: "gemini-api-key", apiKey: "example" }), key),
+      await encryptSecret(
+        JSON.stringify({ method: "google", token: { access_token: "placeholder", refresh_token: "example" } }),
+        key,
+      ),
+    ],
+  );
+  const resolver = launchCredentials(createSqlVaultStore(sql), key);
+  const apiBook = (await resolver.resolve(actor, harness, api, 1)).usagePricing;
+  const subBook = (await resolver.resolve(actor, harness, plan, 1)).usagePricing;
+  expect(apiBook).toMatchObject({ billing: "per_token", basis: "estimated", credentialId: api });
+  expect(subBook).toMatchObject({ billing: "subscription", basis: "api_equivalent", credentialId: plan });
+  const manager = createAccountBudgets(sql, () => boundary);
+  const limit = { capUsd: "1", reset: { frequency: "daily" as const, anchor } };
+  await manager.set(user, { org, scope: "template", id: template, budget: limit });
+  await manager.set(user, { org, scope: "account", id: api, budget: limit });
+  const select = () =>
+    sql.transaction!((tx) =>
+      selectTemplateAccount(
+        tx,
+        actor,
+        template,
+        "personal",
+        {
+          harness,
+          model,
+          reasoningEffort: "high",
+          provider: "modal",
+          goldenId: uid(),
+          goldenBinding: null,
+          connections: [],
+          variables: [],
+          skills: [],
+          accountSteps: [api, plan].map((credentialId) => ({ credentialId, credentialVersion: 1 })),
+        },
+        key,
+        null,
+        () => boundary,
+      ),
+    );
+  expect(await select()).toMatchObject({ credentialId: api });
+  const publish = async (book: UsagePricingContext | undefined, promptId: string) => {
+    const rows = [
+      {
+        promptId,
+        model,
+        inputTokens: 1000000,
+        outputTokens: 0,
+        reasoningTokens: 0,
+        cachedTokens: 0,
+        cacheWriteTokens: 0,
+      },
+    ];
+    const priced = stampTurnPricing(rows, [], rows, admittedTurnContexts(book, rows, harness), harness);
+    await publishAccountSpend(sql, prior, new Map([[promptId, anchor]]), rows, priced, []);
+  };
+  await publish(subBook, "sub");
+  await publish(apiBook, "paid");
+  for (const scope of ["account", "template"] as const) {
+    expect((await manager.list(user, { scope, org })).budgets).toMatchObject([{ spentUsd: "3", unpricedTurns: 0 }]);
+  }
+  expect(await select()).toMatchObject({ credentialId: plan });
+  const admit = (credentialId: string, book: UsagePricingContext | undefined) =>
+    sql.transaction!((tx) =>
+      admitLaunchAccount(
+        tx,
+        { credentialId, credentialVersion: 1 },
+        sandbox,
+        model,
+        () => boundary,
+        { ownerId: user, orgId: org },
+        false,
+        book,
+        harness,
+      ),
+    );
+  await expect(admit(api, apiBook)).rejects.toMatchObject({ code: "budget_exhausted" });
+  await expect(admit(api, subBook)).rejects.toMatchObject({ code: "budget_exhausted" });
+  await admit(plan, subBook);
 });

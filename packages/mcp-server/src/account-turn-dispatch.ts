@@ -8,7 +8,7 @@ import {
   type Sql,
   VaultError,
 } from "@armada/core/server";
-import { budgetError, meteredAccount, sandboxBudgetRefusal } from "./account-budget-admission.ts";
+import { budgetError, sandboxBudgetRefusal, supportsApiBudget } from "./account-budget-admission.ts";
 import { AccountCapacityRefusal, admitAccountCapacity } from "./account-capacity.ts";
 import { hasTemplatePause, type TemplatePause, templatePauseTarget } from "./account-template-pause.ts";
 import { hasTemplateSteps, readTemplateTurn, templateTurnChange } from "./account-template-turn.ts";
@@ -397,7 +397,7 @@ async function admitAccountTurn(
       }
       // WARNING: A changed stopped binding reserves the selected capacity in the atomic resume handoff.
       if (!changing && !current.rows[0]!.eligible) return null;
-      if (!recovering && !changing && meteredAccount(target.kind)) {
+      if (!recovering && !changing && supportsApiBudget(target.kind)) {
         const refusal = await sandboxBudgetRefusal(
           tx,
           candidate.sandbox_id,

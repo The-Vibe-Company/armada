@@ -1,3 +1,4 @@
+import type { AntigravityCredential } from "./antigravity-credential.ts";
 import type { Harness } from "./contract.ts";
 import type { CredentialKind } from "./database.types.ts";
 import { METERED_CREDENTIAL_KINDS } from "./harnesses.ts";
@@ -190,11 +191,13 @@ export function priceTurn(
 export function createUsagePricingContext(input: {
   harness: Harness;
   credentialKind: CredentialKind | null;
+  antigravityMethod?: AntigravityCredential["method"];
   credentialId?: string;
   credentialVersion?: number;
   modelPrices?: ModelPriceOverrides;
   customEndpoint: boolean;
 }): UsagePricingContext {
+  const method = input.credentialKind === "antigravity" ? input.antigravityMethod : undefined;
   const isMorph = input.credentialKind === "morph";
   const customEndpoint = isMorph ? false : input.customEndpoint;
   const provider: PriceProvider = isMorph
@@ -240,12 +243,17 @@ export function createUsagePricingContext(input: {
     catalogRevision: catalog.snapshot.sha256,
     provider,
     basis:
-      input.harness === "opencode" && !customEndpoint && !isMorph ? "api_equivalent" : costBasis(input.credentialKind),
-    ...(input.credentialKind === "codex_auth" ||
+      method === "gemini-api-key"
+        ? "estimated"
+        : input.harness === "opencode" && !customEndpoint && !isMorph
+          ? "api_equivalent"
+          : costBasis(input.credentialKind),
+    ...(method === "google" ||
+    input.credentialKind === "codex_auth" ||
     input.credentialKind === "claude_oauth" ||
     input.credentialKind === "zai"
       ? { billing: "subscription" as const }
-      : METERED_CREDENTIAL_KINDS.some((kind) => kind === input.credentialKind)
+      : method === "gemini-api-key" || METERED_CREDENTIAL_KINDS.some((kind) => kind === input.credentialKind)
         ? { billing: "per_token" as const }
         : {}),
     credentialId: input.credentialId ?? null,

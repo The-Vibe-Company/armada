@@ -6,8 +6,8 @@ import {
   budgetError,
   isBudgetRefusal,
   lockApiBudgets,
-  meteredAccount,
   pricedModel,
+  supportsApiBudget,
 } from "./account-budget-admission.ts";
 import { AccountCapacityRefusal, checkAccountLimits } from "./account-capacity.ts";
 import { dockerPoolOpenCodeModel } from "./docker-launch-account.ts";
@@ -31,7 +31,7 @@ export async function selectTemplateAccount(
   const rows = [...visible.values()].filter((row) => scope === "personal" || row.scope === "org");
   const budgets = await lockApiBudgets(
     tx,
-    rows.filter((row) => meteredAccount(row.kind)).map((row) => row.id),
+    rows.filter((row) => supportsApiBudget(row.kind)).map((row) => row.id),
     { templateId },
     clock,
   );
@@ -47,11 +47,12 @@ export async function selectTemplateAccount(
     const budget = budgets.accounts.get(row.id);
     const pricedModels = new Set<string>();
     const models: string[] = [];
-    const metered = meteredAccount(row.kind);
+    let metered = supportsApiBudget(row.kind);
     const requested = steps.filter((step) => step.credentialId === row.id && step.credentialVersion === row.version);
     if (!requested.length) continue;
     if (
       (metered && (budget || budgets.template)) ||
+      row.kind === "antigravity" ||
       row.kind === "morph" ||
       row.kind === "zai" ||
       harness === "opencode"
@@ -59,6 +60,7 @@ export async function selectTemplateAccount(
       const pin = { credentialId: row.id, credentialVersion: row.version };
       try {
         const credentials = await resolver.resolve(actor, harness, row.id, row.version);
+        if (row.kind === "antigravity") metered = credentials.usagePricing?.billing !== "subscription";
         for (const step of requested) {
           const model = step.model ?? definition.model;
           const allowed = credentials.morphModels ?? credentials.zaiModels;

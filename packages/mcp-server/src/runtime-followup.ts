@@ -7,7 +7,7 @@ import {
   sandboxActivity,
   VaultError,
 } from "@armada/core/server";
-import { budgetError, meteredAccount, sandboxBudgetRefusal } from "./account-budget-admission.ts";
+import { budgetError, sandboxBudgetRefusal, supportsApiBudget } from "./account-budget-admission.ts";
 import type { Caller } from "./caller.ts";
 import { createSqlData } from "./data.ts";
 import { createGoldenRuntimeEnvironment } from "./golden-runtime-environment.ts";
@@ -384,7 +384,7 @@ export function createRuntimeFollowup(
             commandSaved: Boolean(saved),
           };
         }
-        if (!fromQueue && meteredAccount(accountKind)) {
+        if (!fromQueue && supportsApiBudget(accountKind)) {
           const refusal = await sandboxBudgetRefusal(
             locked,
             found.id,

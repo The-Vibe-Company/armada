@@ -1,13 +1,13 @@
 import { type AccountRefusal, API_FAILURE_HELP, type CredentialKind, type Harness } from "@armada/core";
 import { type ApiBudget, apiBudgetRefusal } from "@armada/core/accounts";
-import { METERED_CREDENTIAL_KINDS } from "@armada/core/harnesses";
+import { API_BUDGET_KINDS } from "@armada/core/harnesses";
 import { type CredentialBinding, createSqlSandboxStore, type Sql, VaultError } from "@armada/core/server";
 import { BUDGET_COLUMNS, type BudgetRow, measureBudgets } from "./account-budgets.ts";
 import { unmeasuredUsage } from "./account-spend.ts";
 import { admittedTurnContexts } from "./turn-pricing.ts";
 
-export function meteredAccount(kind: CredentialKind) {
-  return METERED_CREDENTIAL_KINDS.some((candidate) => candidate === kind);
+export function supportsApiBudget(kind: CredentialKind) {
+  return API_BUDGET_KINDS.some((candidate) => candidate === kind);
 }
 
 export async function lockApiBudgets(
@@ -46,15 +46,17 @@ export async function lockApiBudgets(
   return { accounts, template, now };
 }
 
-export function pricedModel(binding: CredentialBinding, harness: Harness, model: string, book: unknown) {
+function budgetBilling(binding: CredentialBinding, harness: Harness, model: string | null, book: unknown) {
   const [quote] = admittedTurnContexts(book, [{ ...unmeasuredUsage("budget"), model }], harness);
-  return (
-    quote?.billing === "per_token" &&
-    quote.credentialId === binding.credentialId &&
-    quote.credentialVersion === binding.credentialVersion &&
-    quote.snapshot?.rates.input != null &&
-    quote.snapshot.rates.output != null
-  );
+  if (!quote || quote.credentialId !== binding.credentialId || quote.credentialVersion !== binding.credentialVersion)
+    return;
+  if (harness === "antigravity" && quote.billing === "subscription") return quote.billing;
+  if (quote.billing === "per_token" && quote.snapshot?.rates.input != null && quote.snapshot.rates.output != null)
+    return quote.billing;
+}
+
+export function pricedModel(binding: CredentialBinding, harness: Harness, model: string, book: unknown) {
+  return budgetBilling(binding, harness, model, book) === "per_token";
 }
 
 type Refusal = NonNullable<ReturnType<typeof apiBudgetRefusal>>;
@@ -80,8 +82,9 @@ export function budgetRefusal(
 ) {
   const account = budgets.accounts.get(binding.credentialId);
   if (!account && !budgets.template) return;
-  const priced = !!model && !!pricing && pricedModel(binding, pricing.harness, model, pricing.book);
-  return apiBudgetRefusal(budgets.now, priced, account, budgets.template);
+  const billing = pricing && budgetBilling(binding, pricing.harness, model ?? null, pricing.book);
+  if (billing === "subscription") return;
+  return apiBudgetRefusal(budgets.now, billing === "per_token", account, budgets.template);
 }
 
 export async function checkApiBudget(
