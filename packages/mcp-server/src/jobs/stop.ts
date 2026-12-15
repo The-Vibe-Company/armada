@@ -1,5 +1,6 @@
 import { type MachineIdentity, type Provider, ProviderError, type Sql, VaultError } from "@armada/core/server";
 import type { ModalProvider } from "@armada/provider-modal";
+import { carryPausedTurns } from "../account-template-pause.ts";
 import { createDockerHostStore, DockerHostDenied } from "../docker-host-store.ts";
 import { DockerMachinePending } from "../docker-machine-adapter.ts";
 import { createDockerOutputReader } from "../docker-outputs.ts";
@@ -324,6 +325,7 @@ export function createStopJob(
                 effects: [],
               });
               if (result.kind === "conflict") throw new Error("Docker stop target changed.");
+              if (intent.checkpoint && !intent.workMerged) await carryPausedTurns(tx, sandboxId, result.generation);
               if (target) return dispatch(tx);
               const settled = await recordDockerCleanupReceipt(tx, sandboxId, result.generation, "stop");
               if (settled.kind === "conflict") throw new Error("Docker stop settlement changed generation.");

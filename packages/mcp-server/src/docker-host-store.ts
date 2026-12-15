@@ -43,6 +43,7 @@ import {
 import type { DockerHostResultTelemetry } from "../../core/src/docker-host-wire.ts";
 import type { DockerHostResources } from "../../core/src/docker-resources.ts";
 import { type DockerResourceOverrides, dockerResourcePolicy } from "../../core/src/docker-resources.ts";
+import { TEMPLATE_PAUSE_HEAD, TEMPLATE_PAUSE_ID } from "./account-template-pause.ts";
 import {
   admitDockerCapacity,
   DOCKER_CAPACITY_USAGE_SQL,
@@ -669,8 +670,10 @@ export function createDockerHostStore(sql: Sql, key: string) {
        and p.watermark=(select coalesce(max(sequence),0) from public.runtime_events where sandbox_id=s.id)
        and s.status in ('ready','running') and s.stop_requested_at is null and s.expires_at>now()
        and s.activity_lease_id is null and not s.application_secret_tainted
-       and not exists(select 1 from public.account_turn_queue q where q.sandbox_id=s.id
-         and q.state in ('queued','dispatching'))`,
+       and (not exists(select 1 from public.account_turn_queue q where q.sandbox_id=s.id
+         and q.state in ('queued','dispatching')) or (not p.merge_stop and exists(
+            select 1 from public.account_turn_queue q where ${TEMPLATE_PAUSE_HEAD}
+              and p.request_id=${TEMPLATE_PAUSE_ID} and q.queued_generation=s.lifecycle_generation)))`,
       [row.id, checkpoint],
     );
     return proof.rows[0] ?? deny();

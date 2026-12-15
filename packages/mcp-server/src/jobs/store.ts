@@ -22,6 +22,14 @@ import { DURABLE_WAKE, type Job, type JobStore } from "./runner.ts";
 export const JOBS_WAKE = "jobs";
 export const OUTPUTS_CAPTURE = "outputs_capture";
 
+export function carryTurnJobs(tx: Sql, id: string, generation: number | string, requests: string[]) {
+  return tx.query(
+    `update public.jobs set generation=$2 where sandbox_id=$1 and kind='turn_dispatch' and state in ('queued','leased')
+      and generation<$2 and idem_key::jsonb->>5=any($3::text[])`,
+    [id, generation, requests],
+  );
+}
+
 export function dockerStopPending(sandboxId: string, generation: string, requireDispatchBudget = false) {
   const budget = requireDispatchBudget
     ? `and stop.deadline_at > clock_timestamp()
