@@ -498,12 +498,7 @@ export async function admitModalLaunch(
           input.force,
         );
       await input.revalidateTemplate?.(tx);
-      if (pinnedKind && meteredAccount(pinnedKind) && credentialId != null && credentialVersion != null)
-        await checkApiBudget(tx, { credentialId, credentialVersion }, sandboxId, sandbox.model, {
-          harness: sandbox.harness,
-          book: usagePricing,
-        });
-      await insertStartingModalSandbox(
+      const capped = await insertStartingModalSandbox(
         tx,
         {
           sandboxId,
@@ -516,6 +511,17 @@ export async function admitModalLaunch(
         },
         sandbox,
       );
+      if (
+        (capped || reservation) &&
+        pinnedKind &&
+        meteredAccount(pinnedKind) &&
+        credentialId != null &&
+        credentialVersion != null
+      )
+        await checkApiBudget(tx, { credentialId, credentialVersion }, sandboxId, sandbox.model, {
+          harness: sandbox.harness,
+          book: usagePricing,
+        });
       if (usagePricing)
         await createSqlSandboxStore(scopedRuntimeSql(tx), { turnModels: true }).recordUsagePricingContext!(
           sandboxId,
