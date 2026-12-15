@@ -3,6 +3,8 @@ import { expect } from "e2e";
 
 for (const session of ["alice", "large"]) {
   test(`${session}: inspect a provider and configure an API account`, { session }, async ({ app, screen, browser }) => {
+    const name = `Journey model connection ${session}`;
+    const renamedName = `Journey renamed connection ${session}`;
     await app.open("/harness");
     await screen.getByPlaceholder("Search accounts").fill("no_matching_account");
     await expect(screen.getByText("Nothing matches", { exact: true })).toBeVisible();
@@ -16,7 +18,7 @@ for (const session of ["alice", "large"]) {
     await screen.getByRole("button", "Add an account", { exact: true }).first().tap();
     const dialog = screen.getByRole("dialog", "Add an account");
     await dialog.getByRole("radio", "OpenAI API key", { exact: true }).check();
-    await dialog.getByLabel("Name", { exact: true }).fill("Journey model connection");
+    await dialog.getByLabel("Name", { exact: true }).fill(name);
     await dialog.getByLabel("Maximum agents running at the same time").fill("0");
     await dialog.getByRole("button", "Add account", { exact: true }).tap();
     await expect(dialog.getByLabel("Name", { exact: true })).toBeVisible();
@@ -24,12 +26,12 @@ for (const session of ["alice", "large"]) {
     await dialog.getByLabel("API key", { exact: true }).fill("example_api_key");
     await dialog.getByRole("button", "Add account", { exact: true }).tap();
     await expect(dialog).toBeHidden();
-    const added = browser.locator('[data-account="Journey model connection"]');
+    const added = browser.locator(`[data-account="${name}"]`);
     await expect(added).toBeVisible();
-    await added.getByRole("button", /^Journey model connection/).tap();
-    await screen.getByRole("dialog").getByLabel("Display name").fill("Journey renamed connection");
+    await added.getByRole("button", `${name} Details`, { exact: true }).tap();
+    await screen.getByRole("dialog").getByLabel("Display name").fill(renamedName);
     await screen.getByRole("dialog").getByRole("button", "Save name", { exact: true }).tap();
-    const renamed = browser.locator('[data-account="Journey renamed connection"]');
+    const renamed = browser.locator(`[data-account="${renamedName}"]`);
     await expect(renamed).toBeVisible();
     if (session === "alice") {
       await expect(renamed.getByText("Personal", { exact: true })).toBeVisible();
