@@ -43,7 +43,8 @@ function deploy(failure = "", missing = "", pinVersion?: string, source = "", pr
       "git",
       `if [[ "$1" == ls-remote ]]; then printf '%s\\trefs/heads/main\\n' "$REMOTE_HEAD"; else exec ${JSON.stringify(actualGit)} "$@"; fi`,
     );
-    if (production) run(["mkfifo", join(dir, "build-ready")]);
+    const handshake = !failure || failure === "wrong-commit";
+    if (handshake) run(["mkfifo", join(dir, "build-ready")]);
     executable("supabase", 'echo "supabase $*" >> "$CALLS"; [[ "$FAILURE" != migrations ]]');
     executable(
       "railway",
@@ -55,7 +56,7 @@ if [[ "$1" == up ]]; then
   fi
   echo '{"deploymentId":"selected"}'
 else
-  if [[ "$RELEASE_ENVIRONMENT" == production && ! -e "$HOME/build-seen" ]]; then
+  if [[ -p "$HOME/build-ready" && ! -e "$HOME/build-seen" ]]; then
     read -r -u 3
     : > "$HOME/build-seen"
   fi
@@ -80,7 +81,7 @@ if [[ "$FAILURE" == wrong-commit ]]; then printf '{"ok":true,"version":"1.2.3","
     executable(
       "vercel",
       `echo "vercel $*" >> "$CALLS"
-if [[ "$RELEASE_ENVIRONMENT" == production && "$1" == build ]]; then
+if [[ -p "$HOME/build-ready" && "$1" == build ]]; then
   echo ready >&3
 fi
 [[ "$FAILURE" != "dashboard-$1" ]]`,
@@ -117,11 +118,11 @@ fi
     ])
       env[key] = "fixture";
     delete env[missing];
-    const args = production
+    const args = handshake
       ? ["bash", "-c", 'exec 3<> "$HOME/build-ready"; exec bash "$1"', "fixture", script]
       : ["bash", script];
-    // The production handshake blocks on a FIFO; the kill timeout only guards a regression deadlock.
-    const result = Bun.spawnSync(args, { cwd: dir, env, ...(production ? { timeout: 30_000 } : {}) });
+    // The FIFO establishes order. The timeout only guards a regression deadlock.
+    const result = Bun.spawnSync(args, { cwd: dir, env, ...(handshake ? { timeout: 30_000 } : {}) });
     let calls = "";
     try {
       calls = readFileSync(log, "utf8");
@@ -140,42 +141,24 @@ fi
   }
 }
 
-test("release uploads and gates providers in migration/server/health/dashboard order", () => {
-  const result = deploy();
-  expect(result.code).toBe(0);
-  expect(
-    result.calls
-      .split("\n")
-      .filter(Boolean)
-      .map((line) => line.split(" ")[0]),
-  ).toEqual([
-    "supabase",
-    "supabase",
-    "supabase",
-    "supabase",
-    "supabase",
-    "railway",
-    "railway",
-    "curl",
-    "vercel",
-    "vercel",
-    "vercel",
-  ]);
-  expect(result.calls).toContain("vercel pull --yes --environment=production");
-  expect(result.calls).toContain("vercel build --prod");
-  expect(result.calls).toContain("vercel deploy --prebuilt --prod --yes");
-  expect(result.calls).not.toContain("--token");
-});
-
-test("production builds while Railway is pending and publishes only after exact health", () => {
-  const result = deploy("", "", undefined, "", true);
-  expect(result.code).toBe(0);
-  expect(result.calls).toMatch(/vercel build --prod\n(?:[^\n]*\n)*curl\nvercel deploy --prebuilt/);
-  const failed = deploy("wrong-commit", "", undefined, "", true);
-  expect(failed.code).not.toBe(0);
-  expect(failed.calls).toContain("vercel build --prod");
-  expect(failed.calls).not.toContain("vercel deploy");
-});
+test.each(["staging", "production"])(
+  "%s builds locally while Railway is pending and publishes after exact health",
+  (environment) => {
+    const result = deploy("", "", undefined, "", environment === "production");
+    expect(result.code).toBe(0);
+    expect(result.calls).toMatch(/^(supabase [^\n]+\n){5}railway up /);
+    expect(result.calls).toContain("railway deployment list");
+    expect(result.calls).toContain("vercel pull --yes --environment=production");
+    expect(result.calls).toMatch(/vercel build --prod\n(?:[^\n]*\n)*curl\nvercel deploy --prebuilt --prod --yes/);
+    expect(result.calls).not.toContain("--token");
+    expect(result.stdout.match(/completed in \d+s/g)).toHaveLength(4);
+    const failed = deploy("wrong-commit", "", undefined, "", environment === "production");
+    expect(failed.code).not.toBe(0);
+    expect(failed.calls).toContain("vercel build --prod");
+    expect(failed.calls).not.toContain("vercel deploy");
+    expect(failed.stdout).not.toContain("Railway upload through exact public health completed");
+  },
+);
 
 test.each([
   ["staging", "list-failed"],
@@ -189,13 +172,17 @@ test.each([
   expect(result.stdout).toContain("Railway deployment list failed or was unparseable; retrying until the deadline.");
 });
 
-test.each(["migrations", "server", "health", "wrong-commit", "dashboard-pull", "dashboard-build", "dashboard-deploy"])(
+test.each(["migrations", "server", "health", "dashboard-pull", "dashboard-build", "dashboard-deploy"])(
   "%s failure stops later release stages",
   (failure) => {
     const result = deploy(failure);
     expect(result.code).not.toBe(0);
-    if (failure === "migrations") expect(result.calls).not.toContain("railway");
-    if (!failure.startsWith("dashboard-")) expect(result.calls).not.toContain("vercel");
+    if (failure === "migrations") {
+      expect(result.calls).not.toMatch(/railway|vercel/);
+    } else if (failure === "server" || failure === "health") {
+      expect(result.calls).toContain("vercel build --prod");
+      expect(result.calls).not.toContain("vercel deploy");
+    }
     if (failure === "dashboard-pull") expect(result.calls).not.toContain("vercel build");
     if (failure === "dashboard-pull" || failure === "dashboard-build")
       expect(result.calls).not.toContain("vercel deploy");

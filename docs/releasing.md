@@ -249,9 +249,10 @@ Boat remains outside the release gate.
 staging Git auto-deploy before the next Actions server upload; never use missing
 or invalid credentials as permission to return to Git deployment.
 
-Main pushes start **Release**, whose completion wakes **Pinned staging smoke**: migrate staging → deploy pinned server
-→ wait for that Railway deployment and public version health → build dashboard
-in Actions → upload prebuilt output → sandbox smoke. There is one staging writer,
+Main pushes start **Release**, whose completion wakes **Pinned staging smoke**.
+After migrations and the pinned Railway upload, Actions builds the dashboard
+while Railway deploys the server. The prebuilt upload waits for both the build
+and exact public server health. Sandbox smoke follows. There is one staging writer,
 not an independent migration job plus provider-triggered deployments. No PR,
 merge-queue or release-please branch deployment triggers smoke. The main-only
 manual **Post-deploy smoke** entry point calls the same deploy/smoke workflow,
@@ -411,8 +412,12 @@ Railway CLI 5.71.0 uploads clean pinned source, then the workflow waits for the
 both the source version and full release SHA. The clean upload archive carries
 `packages/mcp-server/src/source-identity.json`, bundled into the server binary;
 this identity takes precedence over provider Git metadata. Missing or wrong
-commit evidence (including a same-version older server) fails closed. Only then does it build/upload the dashboard. Vercel waits
-for Ready. npm only follows successful production for publishing releases.
+commit evidence (including a same-version older server) fails closed. Staging and
+production can prepare the dashboard locally during that wait. Either failure
+blocks the prebuilt upload. Vercel waits for Ready. The deployment summary times
+migrations, Railway through public health, the local build and the dashboard
+upload separately. The Railway and local build times overlap. A recovered stage
+that already succeeded has no new duration. npm only follows successful production for publishing releases.
 No deploy hook or moving main checkout substitutes for the validated source.
 
 Steady-state releases do **not** require a merge freeze: continue merging green
