@@ -823,7 +823,7 @@
     "scripts/perf/dashboard-fetch.cjs": 2,
     "scripts/perf/dashboard-navigation.mjs": 2,
     "scripts/post-deploy-smoke.test.ts": 41,
-    "scripts/post-deploy-smoke.ts": 53,
+    "scripts/post-deploy-smoke.ts": 42,
     "scripts/prepare-runtime.ts": 3,
     "scripts/production-health.ts": 1,
     "scripts/provider-parity-client-send.test.ts": 1,
