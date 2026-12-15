@@ -12,10 +12,18 @@ import {
   LaunchError,
   MODEL_CATALOG,
   OPENCODE_CONNECTION_PROVIDER,
+  type UsagePricingContext,
   VaultError,
 } from "@armada/core";
 import { formatLowQuotaLaunchRefusal } from "@armada/core/model-quota";
 import type { Sql } from "@armada/core/server";
+import {
+  budgetError,
+  budgetRefusal,
+  isBudgetRefusal,
+  lockApiBudgets,
+  meteredAccount,
+} from "./account-budget-admission.ts";
 import {
   AccountCapacityRefusal,
   blockingLowQuotaWindow,
@@ -140,6 +148,8 @@ export async function chooseLaunchPoolAccount(
 }
 
 function poolRefusal(skips: AccountSkip[], candidates?: ReadonlyMap<string, { name: string | null }>) {
+  const budget = skips.map(({ reason }) => reason).find(isBudgetRefusal);
+  if (budget) return budgetError(budget);
   const lowQuota = skips.filter(
     (skip): skip is AccountSkip & { reason: Extract<AccountRefusal, { code: "account_low_quota" }> } =>
       skip.reason.code === "account_low_quota",
@@ -173,7 +183,9 @@ function poolRefusal(skips: AccountSkip[], candidates?: ReadonlyMap<string, { na
   return new VaultError("credential_refused", `No eligible account in the launch pool (${reasons.join(", ")}).`);
 }
 
-export async function admitAccount<T extends { credentialVersion: number; model: string }>(
+export async function admitAccount<
+  T extends { credentialVersion: number; model: string; usagePricing?: UsagePricingContext },
+>(
   tx: Sql,
   userId: string,
   pool: AccountPool,
@@ -189,9 +201,14 @@ export async function admitAccount<T extends { credentialVersion: number; model:
      where id=any($1::uuid[]) and ((scope='user' and owner_id=$2)${orgId ? " or (scope='org' and owner_id=$3)" : ""}) order by id for update`,
     orgId ? [pool.credentialIds, userId, orgId] : [pool.credentialIds, userId],
   );
-  const now = clock();
   const ids = locked.rows.map(({ id }) => id);
-  const candidates = await readPoolAccounts(tx, userId, ids, now, orgId);
+  const candidates = await readPoolAccounts(tx, userId, ids, clock(), orgId);
+  const apiIds = ids.filter((id) => {
+    const account = candidates.get(id);
+    return account && meteredAccount(account.kind);
+  });
+  const budgets = await lockApiBudgets(tx, apiIds, { sandboxId }, clock);
+  const now = budgets.now;
   const skips: AccountSkip[] = [];
   for (const credentialId of pool.credentialIds) {
     const decision = choose({ ...pool, credentialIds: [credentialId] }, undefined, {
@@ -212,6 +229,16 @@ export async function admitAccount<T extends { credentialVersion: number; model:
     if (candidate.credentialVersion !== decision.credentialVersion) {
       skips.push({ credentialId, reason: { code: "account_version_changed" } });
       continue;
+    }
+    if (meteredAccount(candidates.get(credentialId)!.kind)) {
+      const reason = budgetRefusal(budgets, decision, candidate.model, {
+        harness: pool.harness,
+        book: candidate.usagePricing,
+      });
+      if (reason) {
+        skips.push({ credentialId, reason });
+        continue;
+      }
     }
     try {
       await checkAccountLimits(tx, candidates.get(credentialId)!, credentialId, sandboxId, candidate.model);

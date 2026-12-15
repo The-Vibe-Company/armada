@@ -1,6 +1,6 @@
 import { type DurableActorConfiguration, parseDurableActorConfiguration } from "@armada/agent-runtime";
 import { sha256Hex } from "@armada/auth";
-import type { AccountPool, AccountSkip, UsagePricingContext } from "@armada/core";
+import type { AccountPool, AccountSkip, CredentialKind, UsagePricingContext } from "@armada/core";
 import {
   EncryptionKeyError,
   type GoldenActor,
@@ -36,6 +36,7 @@ import {
 } from "@armada/core/server";
 import { createModalMachine, type ModalMachineOptions, modalError, scopeKey } from "@armada/provider-modal";
 import { z } from "zod";
+import { checkApiBudget, meteredAccount } from "../account-budget-admission.ts";
 import { lockAndCheckStartingLaunchAccount } from "../account-capacity.ts";
 import type { AccountTurnQueue } from "../account-turn-queue.ts";
 import type { Caller } from "../caller.ts";
@@ -389,8 +390,9 @@ export async function admitModalLaunch(
       const imageId = input.boat ? snapshot : snapshotState?.image_id;
       const { credentialId: plannedAccount, credentialVersion: plannedVersion } = plannedSandbox;
       // WARNING: Parent turn workers lock the account before the parent sandbox.
+      let pinnedKind: CredentialKind | undefined;
       if (child && plannedAccount != null && plannedVersion != null)
-        await lockAndCheckStartingLaunchAccount(
+        pinnedKind = await lockAndCheckStartingLaunchAccount(
           tx,
           { credentialId: plannedAccount, credentialVersion: plannedVersion },
           sandboxId,
@@ -483,7 +485,7 @@ export async function admitModalLaunch(
       const actor = { userId: ownerId, orgId };
       const { credentialId, credentialVersion } = sandbox;
       if (!child && !input.accountPool && credentialId != null && credentialVersion != null)
-        await lockAndCheckStartingLaunchAccount(
+        pinnedKind = await lockAndCheckStartingLaunchAccount(
           tx,
           { credentialId, credentialVersion },
           sandboxId,
@@ -496,6 +498,11 @@ export async function admitModalLaunch(
           input.force,
         );
       await input.revalidateTemplate?.(tx);
+      if (pinnedKind && meteredAccount(pinnedKind) && credentialId != null && credentialVersion != null)
+        await checkApiBudget(tx, { credentialId, credentialVersion }, sandboxId, sandbox.model, {
+          harness: sandbox.harness,
+          book: usagePricing,
+        });
       await insertStartingModalSandbox(
         tx,
         {

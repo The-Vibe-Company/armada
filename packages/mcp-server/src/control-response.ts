@@ -17,6 +17,9 @@ export function fail(
 }
 
 export const VAULT_STATUS: Record<VaultErrorCode, number> = {
+  budget_exhausted: 409,
+  budget_unavailable: 409,
+  pricing_unknown: 409,
   account_low_quota: 409,
   credential_busy: 409,
   credential_binding_required: 409,

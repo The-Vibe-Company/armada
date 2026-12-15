@@ -1,4 +1,4 @@
-import type { CredentialBinding, GoldenActor, Harness, Sql } from "@armada/core/server";
+import type { CredentialBinding, GoldenActor, Harness, Sql, UsagePricingContext } from "@armada/core/server";
 import { VaultError } from "@armada/core/server";
 import {
   admitAccountCapacity,
@@ -68,8 +68,11 @@ export function createModelAuthOwnership(
       model?: string,
       authorization?: LaunchAccountAuthorization,
       force = false,
+      usagePricing?: UsagePricingContext,
     ) {
-      await sql.transaction!((tx) => admitLaunchAccount(tx, binding, sandboxId, model, now, authorization, force));
+      await sql.transaction!((tx) =>
+        admitLaunchAccount(tx, binding, sandboxId, model, now, authorization, force, usagePricing),
+      );
     },
     async admitSandboxCapacity(sandboxId: string) {
       await sql.transaction!(async (tx) => {

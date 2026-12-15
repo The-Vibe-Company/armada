@@ -241,6 +241,9 @@ function modelChoice(
 }
 
 const pinnedModalRefusals = new Map([
+  ["budget_exhausted", "budget_exhausted"],
+  ["budget_unavailable", "budget_unavailable"],
+  ["pricing_unknown", "pricing_unknown"],
   ["account_low_quota", "account_low_quota"],
   ["credential_busy", "conflict"],
   ["credential_binding_required", "credential_binding_required"],

@@ -608,6 +608,7 @@ export function createDockerLaunchPlacement(sql: Sql, key: string, options: Opti
                 ...choice,
                 model: compatibleModel,
                 resolved: entry.resolved,
+                ...(entry.resolved.usagePricing ? { usagePricing: entry.resolved.usagePricing } : {}),
               };
             },
             request.force,
@@ -711,7 +712,7 @@ export function createDockerLaunchPlacement(sql: Sql, key: string, options: Opti
                     undefined,
                     allowOrgScope ? request.org : undefined,
                   );
-                  const { resolved: selectedCredentials, ...candidate } = selected.candidate;
+                  const { resolved: selectedCredentials, usagePricing: _pricing, ...candidate } = selected.candidate;
                   resolved = selectedCredentials;
                   manifest.credentialId = candidate.credentialId;
                   manifest.credentialVersion = candidate.credentialVersion;
@@ -719,6 +720,7 @@ export function createDockerLaunchPlacement(sql: Sql, key: string, options: Opti
                   return candidate;
                 }
               : undefined,
+            () => resolved.usagePricing,
           );
           if (resolved.usagePricing)
             await createSqlSandboxStore(scopedRuntimeSql(tx), { turnModels: true }).recordUsagePricingContext?.(

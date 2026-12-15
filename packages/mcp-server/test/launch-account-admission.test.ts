@@ -82,6 +82,9 @@ test("launch pool skips low-quota accounts, refuses with account_low_quota when 
     const futureReset = "2026-11-19T14:00:00.000Z";
     const now = Date.parse(nowIso);
     await db.exec(`
+      create table public.launch_templates(id uuid);
+      create table public.template_launch_requests(template_id uuid,sandbox_id uuid);
+      create table public.account_api_budgets(id uuid,account_id uuid,template_id uuid,cap_usd numeric,frequency text,reset_anchor timestamptz);
       create table public.agent_defaults(user_id text,harness text,credential_id uuid,credential_ids uuid[],model text);
       create table public.credentials(id uuid,owner_id text,scope text,kind text,name text,version int,status text,expires_at timestamptz,max_agents int,model_limits jsonb not null default '{}'::jsonb);
       create table public.account_exhaustion(account_id uuid,account_version int,code text,resets_at timestamptz);

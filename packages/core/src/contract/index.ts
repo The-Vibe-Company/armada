@@ -167,7 +167,7 @@ export const launch = {
   destructive: false,
   audience: "agent",
   description: "Launch a sandbox and optionally start its first turn.",
-  errors: ["invalid"],
+  errors: ["invalid", "budget_exhausted", "budget_unavailable", "pricing_unknown"],
 } as const satisfies Operation<typeof launchInput, typeof launchResponse>;
 
 export const createInboundTrigger = {

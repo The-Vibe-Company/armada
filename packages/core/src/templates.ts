@@ -1,3 +1,4 @@
+import { API_FAILURE_HELP } from "./api-failure.ts";
 import type { Harness } from "./contract.ts";
 import type { ModalBinding, SandboxPlacementProviderId, SandboxProviderId } from "./sandbox-provider.ts";
 
@@ -37,6 +38,9 @@ export interface LaunchTemplate {
 
 /** Closed, value-free launch refusal diagnostics shared by API clients and receipts. */
 export const TEMPLATE_REFUSAL_HELP = {
+  budget_exhausted: API_FAILURE_HELP.budget_exhausted,
+  budget_unavailable: API_FAILURE_HELP.budget_unavailable,
+  pricing_unknown: API_FAILURE_HELP.pricing_unknown,
   account_low_quota:
     "The selected model account has 10% or less quota remaining. Wait for the quota window to reset, choose another account, or pass --force (API: force: true) to launch anyway.",
   missing_credential: "No usable model credential is available. Add a model account before retrying.",

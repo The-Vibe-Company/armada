@@ -1,4 +1,10 @@
-import type { AccountRefusal } from "@armada/core";
+import {
+  type AccountRefusal,
+  type CredentialKind,
+  type Harness,
+  harnessForCredential,
+  type UsagePricingContext,
+} from "@armada/core";
 import {
   type AccountQuotaPayload,
   findLowQuotaBlockingWindow,
@@ -13,6 +19,7 @@ import {
   VaultError,
 } from "@armada/core/server";
 import { activeBorrowGrantSql, assertActiveBorrowAllowance } from "./account-borrows.ts";
+import { checkApiBudget, meteredAccount } from "./account-budget-admission.ts";
 
 export interface CapacityAccount {
   name: string;
@@ -34,8 +41,21 @@ export async function admitLaunchAccount(
   now: () => number = Date.now,
   authorization?: LaunchAccountAuthorization,
   force = false,
+  usagePricing?: UsagePricingContext,
+  harness?: Harness,
 ) {
   const account = await lockLaunchAccount(tx, binding, now, authorization, force);
+  if (meteredAccount(account.kind)) {
+    const agent = harness ?? harnessForCredential(account.kind);
+    await checkApiBudget(
+      tx,
+      binding,
+      sandboxId,
+      model,
+      agent ? { harness: agent, book: usagePricing } : undefined,
+      now,
+    );
+  }
   await reserveAccountCapacity(tx, account, binding.credentialId, sandboxId, model);
 }
 
@@ -50,6 +70,7 @@ export async function lockAndCheckStartingLaunchAccount(
 ) {
   const account = await lockLaunchAccount(tx, binding, now, authorization, force);
   await checkAccountLimits(tx, account, binding.credentialId, sandboxId, model);
+  return account.kind;
 }
 
 export function blockingLowQuotaWindow(payload: unknown, nowMs: number) {
@@ -75,6 +96,7 @@ async function lockLaunchAccount(
     ...(authorization ? [authorization.ownerId, authorization.orgId] : []),
   ];
   type Row = CapacityAccount & {
+    kind: CredentialKind;
     scope: string;
     owner_id: string;
     resets_at: Date | string | null;
@@ -82,7 +104,7 @@ async function lockLaunchAccount(
   };
   const account = (
     await tx.query<Row>(
-      `select c.scope::text as scope,c.owner_id,c.name,c.max_agents,c.model_limits,e.resets_at,q.payload as quota_payload from public.credentials c
+      `select c.scope::text as scope,c.owner_id,c.name,c.max_agents,c.model_limits,c.kind,e.resets_at,q.payload as quota_payload from public.credentials c
        left join public.account_exhaustion e on e.account_id=c.id and e.account_version=c.version
        left join public.account_quota q on q.account_id=c.id and q.account_version=c.version
        where c.id=$1 and c.version=$2 and c.status='active'
