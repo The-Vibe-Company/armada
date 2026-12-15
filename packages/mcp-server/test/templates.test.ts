@@ -14,7 +14,7 @@ import {
   type TemplateRuntime,
 } from "@armada/core/server";
 import { resetMigratedDatabaseRows } from "../../../scripts/test-support/migrated-database.ts";
-import { type ControlOptions, handleControlRequest } from "../src/control.ts";
+import { type ControlOptions, handleControlRequest, templateRuntime } from "../src/control.ts";
 import { createSqlData } from "../src/data.ts";
 import { launchCredentials } from "../src/launch-credentials.ts";
 import { enrolledLaunchPolicy } from "./launch-runtime.fixture.ts";
@@ -579,6 +579,170 @@ test("template list keeps headers with missing revisions within the caller's vis
     const { items } = await f.service.command(f.actor(), "list", { org: f.people.org });
     expect(items).toEqual([expect.objectContaining(rows[0]!)]);
     expect(Object.hasOwn((items as LaunchTemplate[])[0]!, "currentDefinition")).toBe(false);
+  } finally {
+    await f.close();
+  }
+});
+
+test("template publication validates ordered, versioned steps against the owner, harness and shared scope", async () => {
+  const f = await fixture();
+  try {
+    const [plan, personal] = [crypto.randomUUID(), crypto.randomUUID()];
+    await f.db.query(
+      `insert into credentials(id,scope,owner_id,kind,name,value_enc) values
+      ($1,'user',$3,'codex_auth','Plan',$5),($2,'user',$4,'codex_auth','Admin plan',$5)`,
+      [plan, personal, f.people.owner, f.people.admin, new Uint8Array([1])],
+    );
+    const api = { credentialId: f.credential, credentialVersion: 1 };
+    const sub = { credentialId: plan, credentialVersion: 1, thresholdPercent: 50 };
+    const steps = [sub, { ...api, model: "gpt-5.3-codex" }];
+    const create = (accountSteps: unknown, extra = {}) =>
+      f.create(f.people.owner, "personal", { ...f.definition, accountSteps, ...extra });
+    const saved = await create(steps);
+    expect(saved).toMatchObject({ revision: { definition: { accountSteps: steps } } });
+    for (const entries of [
+      [],
+      [sub, sub],
+      [{ ...sub, thresholdPercent: 0 }],
+      [{ ...sub, thresholdPercent: 101 }],
+      [{ ...api, thresholdPercent: 50 }],
+      [{ ...sub, harness: "claude" }],
+      [{ ...sub, model: "two words" }],
+      Array(33).fill(sub),
+    ]) {
+      await expect(create(entries)).rejects.toMatchObject({ code: "invalid" });
+    }
+    await expect(create([sub], { modelAccount: { id: f.credential, version: 1 } })).rejects.toMatchObject({
+      code: "invalid",
+    });
+    await expect(create([{ ...sub, credentialVersion: 2 }])).rejects.toThrow("version_changed");
+    await expect(create([{ ...sub, credentialId: personal }])).rejects.toThrow("account_unavailable");
+    await expect(create([sub], { harness: "claude", model: "claude-sonnet-4-5" })).rejects.toThrow(
+      "account_incompatible",
+    );
+    await expect(
+      f.create(f.people.admin, "org", {
+        ...f.definition,
+        variables: [],
+        accountSteps: [{ ...sub, credentialId: personal }],
+      }),
+    ).rejects.toThrow("account_unavailable");
+    const id = (saved.item as LaunchTemplate).id;
+    const updated = await f.service.command(f.actor(), "publish", {
+      org: f.people.org,
+      id,
+      expectedRevision: 1,
+      definition: { ...f.definition, accountSteps: [...steps].reverse() },
+    });
+    expect(updated).toMatchObject({ revision: { revision: 2, definition: { accountSteps: [...steps].reverse() } } });
+    expect(await f.service.command(f.actor(), "get", { org: f.people.org, id, revision: 1 })).toMatchObject({
+      revision: { definition: { accountSteps: steps } },
+    });
+  } finally {
+    await f.close();
+  }
+});
+
+test("an ordered launch freezes its selected model and source revision across retries, even when another step becomes eligible", async () => {
+  const f = await fixture();
+  try {
+    const first = crypto.randomUUID();
+    await f.db.query(
+      "insert into credentials(id,scope,owner_id,kind,name,value_enc) values($1,'user',$2,'codex_auth','Plan',$3)",
+      [first, f.people.owner, new Uint8Array([1])],
+    );
+    const accountSteps = [
+      { credentialId: first, credentialVersion: 1, thresholdPercent: 50 },
+      { credentialId: f.credential, credentialVersion: 1, model: "gpt-5.3-codex" },
+    ];
+    const t = (await f.create(f.people.owner, "personal", { ...f.definition, accountSteps })).item as LaunchTemplate;
+    await expect(f.launch(t.id, "missing-selector")).rejects.toMatchObject({ code: "unavailable" });
+    let selections = 0;
+    f.runtime.selectAccountStep = async (_tx, actor, id, scope, definition) => {
+      expect([actor.userId, id, scope]).toEqual([f.people.owner, t.id, "personal"]);
+      expect(definition.accountSteps).toEqual(accountSteps);
+      return ++selections === 1 ? 1 : 0;
+    };
+    await expect(f.launch(t.id, "override", { modelAccount: { id: f.credential, version: 1 } })).rejects.toMatchObject({
+      code: "invalid",
+    });
+    const result = await f.launch(t.id, "ordered", { force: true });
+    expect(result).toMatchObject({
+      state: "succeeded",
+      manifest: {
+        definition: { model: f.definition.model, accountSteps },
+        account: { id: f.credential, model: "gpt-5.3-codex" },
+      },
+    });
+    expect((await f.db.query("select credential_id,model from sandboxes where id=$1", [result.id])).rows).toEqual([
+      { credential_id: f.credential, model: "gpt-5.3-codex" },
+    ]);
+    expect(await f.launch(t.id, "ordered", { force: true })).toEqual(result);
+    expect(selections).toBe(1);
+  } finally {
+    await f.close();
+  }
+});
+
+test("template launches walk real quotas, capacity and both budget scopes, then prefer the reset subscription", async () => {
+  const f = await fixture();
+  try {
+    const [first, second, backup] = [crypto.randomUUID(), crypto.randomUUID(), crypto.randomUUID()];
+    const enc = await encryptSecret(JSON.stringify({ tokens: { access_token: "placeholder" } }), ENCRYPTION_KEY);
+    await f.db.query(
+      `insert into credentials(id,scope,owner_id,kind,name,value_enc) values
+      ($1,'user',$4,'codex_auth','First',$5),($2,'user',$4,'codex_auth','Second',$5),($3,'user',$4,'openai','Backup',$6)`,
+      [first, second, backup, f.people.owner, enc, await encryptSecret("placeholder", ENCRYPTION_KEY)],
+    );
+    const setQuota = (id: string, usedPercent: number, resetsAt = "2100-01-01T00:00:00.000Z") =>
+      f.db.query(
+        `insert into account_quota(account_id,account_version,source,observed_at,event_at,payload)
+        values($1,1,'codex_rate_limits',now(),1,$2::jsonb) on conflict(account_id) do update set payload=excluded.payload`,
+        [
+          id,
+          JSON.stringify({ windows: [{ id: "primary", label: "5h limit", kind: "primary", usedPercent, resetsAt }] }),
+        ],
+      );
+    const step = (credentialId: string) => ({ credentialId, credentialVersion: 1 });
+    const accountSteps = [
+      { ...step(first), thresholdPercent: 50 },
+      { ...step(second), thresholdPercent: 95, model: "gpt-5.3-codex" },
+      step(f.credential),
+      step(backup),
+    ];
+    const { id } = (await f.create(f.people.owner, "personal", { ...f.definition, accountSteps }))
+      .item as LaunchTemplate;
+    const runtime = templateRuntime(
+      { store: createSqlVaultStore(f.sql), data: createSqlData(f.sql), encryptionKey: ENCRYPTION_KEY },
+      f.actor(),
+    )!;
+    f.runtime.selectAccountStep = runtime.selectAccountStep;
+    f.runtime.stores.credentials = runtime.stores.credentials;
+    await setQuota(first, 50);
+    await setQuota(second, 93);
+    const launch = async (key: string) => f.launch(id, key, { force: true });
+    const chosen = await launch("second");
+    expect(chosen).toMatchObject({ state: "succeeded", manifest: { account: { id: second, model: "gpt-5.3-codex" } } });
+    await f.db.query("update credentials set max_agents=1 where id=$1", [second]);
+    await f.db.query("insert into account_api_budgets(account_id,cap_usd,frequency) values($1,0,'never')", [
+      f.credential,
+    ]);
+    await f.db.query("insert into account_api_budgets(template_id,cap_usd,frequency) values($1,100,'never')", [id]);
+    expect(await launch("backup")).toMatchObject({ state: "succeeded", manifest: { account: { id: backup } } });
+    await setQuota(second, 95);
+    await f.db.query("update account_api_budgets set cap_usd=0 where template_id=$1", [id]);
+    await expect(launch("capped")).rejects.toMatchObject({ code: "budget_exhausted" });
+    await setQuota(first, 99, "2020-01-01T00:00:00.000Z");
+    expect(await launch("reset")).toMatchObject({
+      state: "succeeded",
+      manifest: { account: { id: first, model: f.definition.model } },
+    });
+    expect(await launch("second")).toEqual(chosen);
+    await f.db.query("update credentials set value_enc=$2 where id=$1", [
+      first,
+      await encryptSecret(JSON.stringify({ tokens: { access_token: "rotated" } }), ENCRYPTION_KEY),
+    ]);
+    await expect(launch("rotated")).rejects.toMatchObject({ code: "budget_exhausted" });
   } finally {
     await f.close();
   }

@@ -3,14 +3,14 @@ import { parseApplicationSecretBindings } from "./application-secret-bindings.ts
 import type { ApplicationVaultActor } from "./application-vault.ts";
 import type { ModalLaunchReceipt } from "./contract/launch-response.ts";
 import { launchTemplateOperation } from "./contract/resources.ts";
-import type { TemplateListItem } from "./contract/templates.ts";
+import { type TemplateListItem, templateAccountSteps } from "./contract/templates.ts";
 import { HARNESS_KINDS } from "./credentials.ts";
 import type { DockerLaunchResult } from "./docker-api.ts";
 import type { GoldenActor, GoldenRecord } from "./golden.ts";
 import { GoldenError } from "./golden-config.ts";
 import type { LaunchOptions, LaunchRequest, LaunchStores } from "./golden-launch-admission.ts";
 import { GOLDEN_SELECT, type GoldenRow, mapGoldenRow, type Sql } from "./golden-store.ts";
-import { isHarness, runtimeHarnessSupported } from "./harnesses.ts";
+import { isHarness, METERED_CREDENTIAL_KINDS, runtimeHarnessSupported } from "./harnesses.ts";
 import { LaunchError } from "./launch-error.ts";
 import { assertLaunchSecretBindings, LaunchSecretRefusal, resolveLaunchSecrets } from "./launch-secrets.ts";
 import { resolveLaunchVariables } from "./launch-variables.ts";
@@ -41,6 +41,13 @@ export class DockerTemplateAdmissionRefused extends Error {
 
 export interface TemplateRuntime {
   stores: LaunchStores;
+  selectAccountStep?(
+    tx: Sql,
+    actor: GoldenActor,
+    templateId: string,
+    scope: LaunchTemplate["scope"],
+    definition: TemplateDefinition,
+  ): Promise<number>;
   /** Validate the selected definition at admission and the frozen definition on replay. */
   validateDefinition?(definition: TemplateDefinition): void | Promise<void>;
   explicitModal?: true;
@@ -49,7 +56,7 @@ export interface TemplateRuntime {
     actor: GoldenActor,
     golden: GoldenRecord,
     request: LaunchRequest,
-    pin: { id: string; credentialVersion: number; revalidate(tx: Sql): Promise<void> },
+    pin: { id: string; credentialVersion: number; thresholdPercent?: number; revalidate(tx: Sql): Promise<void> },
   ): Promise<ModalLaunchReceipt>;
   options?: Pick<LaunchOptions, "runtime" | "boatRuntime">;
   launchDocker?(
@@ -58,6 +65,7 @@ export interface TemplateRuntime {
       beforeReserve(tx: Sql): Promise<void>;
       id: string;
       scheduled: boolean;
+      thresholdPercent?: number;
     },
   ): Promise<DockerLaunchResult>;
   fenceAdmission?(tx: Sql, sandboxId?: string): Promise<void>;
@@ -88,7 +96,7 @@ type Manifest = {
   connections: { id: string; version: number; generation: number }[];
   variables: Record<string, string>;
   variableProvenance: TemplateDefinition["variables"];
-  account: { id: string; version: number };
+  account: { id: string; version: number; model?: string };
   actorEpoch: number;
   actorId: string;
   requestKey: string;
@@ -353,6 +361,7 @@ export function createTemplateService(sql: Sql, encryptionKey?: string) {
       "model",
       "reasoningEffort",
       "modelAccount",
+      "accountSteps",
       "connections",
       "variables",
       "secrets",
@@ -411,6 +420,36 @@ export function createTemplateService(sql: Sql, encryptionKey?: string) {
       fields(a, ["id", "version"]);
       modelAccount = { id: id(a.id), version: integer(a.version) };
     }
+    let accountSteps: TemplateDefinition["accountSteps"];
+    if (d.accountSteps !== undefined) {
+      const parsed = templateAccountSteps.safeParse(d.accountSteps);
+      if (modelAccount || !parsed.success) invalid();
+      accountSteps = parsed.data;
+      const { rows } = await tx.query<{ id: string; scope: string; kind: string; version: number }>(
+        `select id,scope,kind,version from public.credentials where id=any($1::uuid[]) and status='active'
+          and (expires_at is null or expires_at>now()) and ((scope='user' and owner_id=$2) or (scope='org' and owner_id=$3))
+          order by id for share`,
+        [accountSteps.map((step) => step.credentialId), actor.userId, actor.orgId],
+      );
+      const seen = new Set<string>();
+      for (const step of accountSteps) {
+        const c = rows.find((row) => row.id === step.credentialId);
+        if (!c || (scope === "org" && c.scope !== "org")) unavailable("model_account_unavailable");
+        if (c.version !== step.credentialVersion) unavailable("model_account_version_changed");
+        if (!HARNESS_KINDS[d.harness].some((kind) => kind === c.kind)) unavailable("model_account_incompatible");
+        if (step.thresholdPercent !== undefined && METERED_CREDENTIAL_KINDS.some((kind) => kind === c.kind))
+          throw new VaultError("invalid", "Usage percentages apply to subscriptions. Set a USD budget for an API key.");
+        const model = step.model ?? choice.model;
+        const key = JSON.stringify([step.credentialId, model]);
+        if (seen.has(key)) throw new VaultError("invalid", "Choose a different account or model for each step.");
+        seen.add(key);
+        try {
+          resolveModelChoice(d.harness, { model, reasoningEffort: choice.reasoningEffort });
+        } catch {
+          invalid();
+        }
+      }
+    }
     const result: TemplateDefinition = {
       ...(g
         ? { goldenId: g.id, provider: g.provider, goldenBinding: g.modal }
@@ -428,6 +467,7 @@ export function createTemplateService(sql: Sql, encryptionKey?: string) {
       ...(secrets.length ? { secrets } : {}),
       skills,
       ...(modelAccount ? { modelAccount } : {}),
+      ...(accountSteps ? { accountSteps } : {}),
     };
     await references(tx, actor, scope, result);
     return result;
@@ -604,14 +644,27 @@ export function createTemplateService(sql: Sql, encryptionKey?: string) {
     const selection = await transaction(async (tx) => {
       const a = await member(tx, actor, org);
       const h = await header(tx, a, id(input.id));
-      return { a, h, r: await revision(tx, h, input.revision) };
+      const r = await revision(tx, h, input.revision);
+      const steps = r.definition.accountSteps;
+      if (!steps) return { a, h, r };
+      if (input.modelAccount !== undefined)
+        throw new VaultError(
+          "invalid",
+          "This template selects an account in order. Remove the explicit account override.",
+        );
+      if (!runtime.selectAccountStep) throw new VaultError("unavailable", "Template account selection is unavailable.");
+      const index = await runtime.selectAccountStep(tx, a, h.id, h.scope, r.definition);
+      const step = steps[index];
+      if (!step) unavailable("model_account_unavailable");
+      return { a, h, r, step };
     });
     const def = selection.r.definition;
     if (!runtimeHarnessSupported(def.provider, def.harness)) unavailable("environment_admission_unavailable");
     // Host launches record no external reference; refuse rather than drop it.
     if (input.externalRef !== undefined && usesHostPlacement(def)) unavailable("external_ref_unavailable");
     await runtime.validateDefinition?.(def);
-    let account = def.modelAccount;
+    const step = selection.step;
+    let account = step ? { id: step.credentialId, version: step.credentialVersion } : def.modelAccount;
     if (input.modelAccount !== undefined) {
       const requested = object(input.modelAccount);
       fields(requested, ["id", "version"]);
@@ -620,8 +673,8 @@ export function createTemplateService(sql: Sql, encryptionKey?: string) {
 
     const credentials = await runtime.stores.credentials
       .resolve(selection.a, def.harness, account?.id, account?.version, {
-        force: input.force === true,
-        model: def.model,
+        force: !step && input.force === true,
+        model: step?.model ?? def.model,
       })
       .catch((error: unknown) => {
         // These are model-resolution failures, not a missing template/revision. Keep unrelated
@@ -685,7 +738,11 @@ export function createTemplateService(sql: Sql, encryptionKey?: string) {
         connections: resolved.connections,
         variables: resolved.variables,
         variableProvenance: def.variables,
-        account: { id: credentials.binding!.credentialId, version: credentials.binding!.credentialVersion },
+        account: {
+          id: credentials.binding!.credentialId,
+          version: credentials.binding!.credentialVersion,
+          ...(step ? { model: step.model ?? def.model } : {}),
+        },
         actorEpoch: await epoch(tx, a),
         actorId: a.userId,
         requestKey: key,
@@ -710,17 +767,23 @@ export function createTemplateService(sql: Sql, encryptionKey?: string) {
       return {
         credentialId: m.account.id,
         harness: m.definition.harness,
-        model: m.definition.model,
+        model: m.account.model ?? m.definition.model,
         reasoningEffort: m.definition.reasoningEffort,
         connections: m.definition.connections,
         skills: m.resolvedSkills ?? m.definition.skills,
         skipSkillDefaults: true as const,
         ...(input.stopWhenWorkMerged === false ? { stopWhenWorkMerged: false } : {}),
         ...(input.stopOnIdleSeconds === undefined ? {} : { stopOnIdleSeconds: input.stopOnIdleSeconds as number }),
-        ...(input.force === true ? { force: true } : {}),
+        ...(!m.definition.accountSteps && input.force === true ? { force: true } : {}),
         ...(input.prompt === undefined ? {} : { prompt: input.prompt as string }),
         ...(input.ttlSeconds === undefined ? {} : { ttlSeconds: input.ttlSeconds as number }),
       };
+    }
+    function stepQuota(m: Manifest) {
+      const step = m.definition.accountSteps?.find(
+        (entry) => entry.credentialId === m.account.id && (entry.model ?? m.definition.model) === m.account.model,
+      );
+      return step?.thresholdPercent === undefined ? {} : { thresholdPercent: step.thresholdPercent };
     }
     async function admitDocker(row: RequestRow) {
       const m = row.manifest;
@@ -749,6 +812,7 @@ export function createTemplateService(sql: Sql, encryptionKey?: string) {
           {
             id: row.id,
             scheduled: runtime!.scheduled === true,
+            ...stepQuota(m),
             beforeReserve: async (tx) => {
               await revalidateInTransaction(tx, actor, org, m);
               if (runtime!.fenceAdmission) await runtime!.fenceAdmission(tx, row.sandbox_id);
@@ -839,6 +903,7 @@ export function createTemplateService(sql: Sql, encryptionKey?: string) {
           {
             id: row.id,
             credentialVersion: m.account.version,
+            ...stepQuota(m),
             revalidate: async (tx) => {
               await revalidateInTransaction(tx, actor, org, m);
               const secrets = await resolveLaunchSecrets(tx, a, m.definition.secrets ?? [], encryptionKey);
@@ -951,6 +1016,8 @@ export function createTemplateService(sql: Sql, encryptionKey?: string) {
       );
       if (!rows.length) unavailable("environment_unavailable");
     }
+    if (definition.accountSteps)
+      throw new VaultError("conflict", "Inbound triggers require a single matching account binding.");
     return { harness: definition.harness, modelAccount: definition.modelAccount };
   }
   async function revalidateDockerLaunch(

@@ -78,6 +78,9 @@ export type SendInputContract = Assert<Equal<Extract<"conversationId" | "convers
 
 type FullLaunchResult = Exclude<LaunchResult, ModalLaunchReceipt>;
 export type BoatReceiptContract = Assert<Equal<Awaited<ReturnType<typeof boat>>, FullLaunchResult>>;
+export type OrderedLaunchModel = Assert<
+  Equal<PinnedModalLaunchReceipt["sandbox"]["templateManifest"]["account"]["model"], string | undefined>
+>;
 export type PinnedModalReceiptContract = Assert<
   Equal<Awaited<ReturnType<typeof pinnedModal>>, PinnedModalLaunchReceipt>
 >;

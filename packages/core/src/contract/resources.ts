@@ -189,9 +189,7 @@ export const launchTemplateOperation = {
       modelAccount: z
         .strictObject({ id: z.guid(), version: z.number().int().positive() })
         .optional()
-        .describe(
-          "Model credential account to run with, by id and version, when the revision pins none. Refused when the revision pins one.",
-        ),
+        .describe("Explicit model account and version. Cannot override a template with ordered account steps."),
       externalRef: launchExternalRef.describe(
         "Opaque caller reference recorded on the sandbox. Refused for Docker templates.",
       ),
@@ -209,7 +207,7 @@ export const launchTemplateOperation = {
         .boolean()
         .optional()
         .describe(
-          "Allow launching a new sandbox even when the selected model account has 10% or less quota remaining.",
+          "Override the default low-quota refusal. Ordered account thresholds and API spending limits still apply.",
         ),
     }),
   },

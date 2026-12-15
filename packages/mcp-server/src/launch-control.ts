@@ -36,6 +36,7 @@ import { controlLaunchReceiptPayload, freshBoatAdmission } from "./ordinary-laun
 import { usesHostLaunch } from "./provider-runtime-admission.ts";
 import { type GoldenLaunchTiming, observeGoldenLaunch } from "./request-timing.ts";
 import { type ControlRouteContext, defineRoutes } from "./routes.ts";
+import { selectTemplateAccount } from "./template-account-selection.ts";
 import { ToolApiError } from "./tool-api.ts";
 
 type LaunchControlOptions = Pick<
@@ -194,6 +195,8 @@ export function templateRuntime(options: LaunchControlOptions, caller: Caller) {
   if (!stores) return undefined;
   const launch = options.launch ?? {};
   return {
+    selectAccountStep: async (tx, actor, id, scope, definition) =>
+      (await selectTemplateAccount(tx, actor, id, scope, definition, options.encryptionKey)).index,
     stores: {
       goldens: stores.goldens,
       sandboxes: stores.sandboxes,

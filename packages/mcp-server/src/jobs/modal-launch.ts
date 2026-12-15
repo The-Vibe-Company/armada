@@ -124,6 +124,7 @@ export interface ModalLaunchAdmission {
   ownerId: string;
   request?: { key: string; payload: unknown };
   templateReceiptId?: string;
+  thresholdPercent?: number;
   child?: ChildOperation;
   revalidateTemplate?(tx: Sql): Promise<void>;
   sandbox: ModalLaunchSandbox;
@@ -493,6 +494,7 @@ export async function admitModalLaunch(
           {
             ownerId,
             orgId,
+            thresholdPercent: input.thresholdPercent,
           },
           undefined,
           input.force,

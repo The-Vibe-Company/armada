@@ -480,6 +480,7 @@ export function createDockerLaunchPlacement(sql: Sql, key: string, options: Opti
     body: Record<string, unknown>,
     admission?: {
       beforeReserve(tx: Sql): Promise<void>;
+      thresholdPercent?: number;
       id: string;
       scheduled: boolean;
     },
@@ -721,6 +722,7 @@ export function createDockerLaunchPlacement(sql: Sql, key: string, options: Opti
                 }
               : undefined,
             () => resolved.usagePricing,
+            launchAdmission?.thresholdPercent,
           );
           if (resolved.usagePricing)
             await createSqlSandboxStore(scopedRuntimeSql(tx), { turnModels: true }).recordUsagePricingContext?.(

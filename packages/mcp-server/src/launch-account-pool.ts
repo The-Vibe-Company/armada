@@ -82,7 +82,14 @@ export async function readOrgFailoverPool(
   return [primary.id, ...sameKind.filter((row) => row.id !== primary.id).map((row) => row.id)];
 }
 
-async function readPoolAccounts(sql: Sql, userId: string, ids: readonly string[], nowMs: number, orgId?: string) {
+export async function readPoolAccounts(
+  sql: Sql,
+  userId: string,
+  ids: readonly string[],
+  nowMs: number,
+  orgId?: string,
+  lock = false,
+) {
   const { rows } = await sql.query<
     CapacityAccount & {
       id: string;
@@ -101,7 +108,8 @@ async function readPoolAccounts(sql: Sql, userId: string, ids: readonly string[]
      from public.credentials c
      left join public.account_exhaustion e on e.account_id=c.id and e.account_version=c.version
      left join public.account_quota q on q.account_id=c.id and q.account_version=c.version
-     where c.id=any($1::uuid[]) and ((c.scope='user' and c.owner_id=$2)${orgId ? " or (c.scope='org' and c.owner_id=$3)" : ""})`,
+     where c.id=any($1::uuid[]) and ((c.scope='user' and c.owner_id=$2)${orgId ? " or (c.scope='org' and c.owner_id=$3)" : ""})
+       ${lock ? "order by c.id for update of c" : ""}`,
     orgId ? [ids, userId, orgId] : [ids, userId],
   );
   return new Map(
