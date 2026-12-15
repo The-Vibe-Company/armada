@@ -257,6 +257,50 @@ test("candidate configuration failure blocks production migrations", () => {
   expect(steps[validate]?.["continue-on-error"]).not.toBe(true);
 });
 
+const validation = script(
+  workflow.jobs.production?.steps.find((step) => step.run?.includes("armada-server --check-config")),
+);
+
+test.each(["none", "source", "archive", "build", "install", "config", "device"])(
+  "production joins client installation and image build before reading configuration (%s)",
+  (failure) => {
+    const result = execute(
+      `git() {
+         if [[ "$1" == rev-parse ]]; then echo pinned; return; fi
+         [[ "$1" == archive && "$2" == pinned && "$FAILURE" != archive ]]
+       }
+       npm() {
+         echo install >> "$CALLS"
+         [[ "$1" == install && "$BASHPID" != "$$" && "$FAILURE" != install ]]
+       }
+       docker() {
+         if [[ "$1" == build ]]; then
+           echo build >> "$CALLS"
+           [[ "$FAILURE" != build ]]
+         else
+           echo validate >> "$CALLS"
+           [[ "$FAILURE" != config ]]
+         fi
+       }
+       railway() { echo read >> "$CALLS"; }
+       timeout() { shift; "$@"; }
+       bun() { echo device >> "$CALLS"; [[ "$FAILURE" != device ]]; }
+       ${validation}`,
+      { ...commonValues, RELEASE_SHA: failure === "source" ? "wrong" : "pinned", FAILURE: failure },
+    );
+    expect(result.code === 0).toBe(failure === "none");
+    if (failure === "source") expect(result.calls).toEqual([]);
+    else {
+      expect(result.calls.slice(0, 2).sort()).toEqual(["build", "install"]);
+      if (["install", "archive", "build"].includes(failure)) expect(result.calls).toHaveLength(2);
+      else {
+        expect(result.calls).toContain("validate");
+        expect(result.calls.includes("device")).toBe(failure !== "config");
+      }
+    }
+  },
+);
+
 test("device login configuration is checked before staging and production deployment", () => {
   const stagingWorkflow = Bun.YAML.parse(
     readFileSync(resolve(import.meta.dir, "../../.github/workflows/staging-gated-production.yml"), "utf8"),
