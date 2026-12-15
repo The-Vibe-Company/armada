@@ -750,6 +750,14 @@ The release sequence follows the design in [#2838](https://github.com/The-Vibe-C
    Docker [copies an index](https://docs.docker.com/reference/cli/docker/buildx/imagetools/create/)
    unchanged when given a single index source. The flag also preserves the
    single-manifest format. Promotion leaves the embedded binary pin intact.
+
+   Candidate builds export [BuildKit inline cache](https://docs.docker.com/build/cache/backends/inline/).
+   The only import source is the immutable image digest from the previous
+   stable ancestor's production receipt. Its version and commit must match the
+   tag. Missing evidence leaves the build cold. The baseline layer refreshes
+   on each new UTC release day and when its inputs change. The final image
+   verifies the toolchain after copying the release manifests. All builds
+   still require exact-source, exact-image staging acceptance.
 4. **Publish and reconcile the labels.** Create the GitHub release with
    `gh release create "v<version>" --target "<sha>" --notes-file "<notes>"`
    as the final publication step before production. A failed smoke leaves the
