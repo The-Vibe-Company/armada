@@ -1,5 +1,13 @@
 # Changelog
 
+## [14.22.1](https://github.com/The-Vibe-Company/armada/compare/v14.22.0...v14.22.1) (2026-12-15)
+
+
+### Bug Fixes
+
+* **mcp-server:** scope durable drain jobs to the actor and generation ([#4699](https://github.com/The-Vibe-Company/armada/issues/4699)) ([49bf840](https://github.com/The-Vibe-Company/armada/commit/49bf840ed9073a95a4aacc3188cfc85d66b2ecc8))
+* **server:** report terminal quota refusals to durable parents ([#4702](https://github.com/The-Vibe-Company/armada/issues/4702)) ([a82ae9d](https://github.com/The-Vibe-Company/armada/commit/a82ae9d8ae93a8013ad659682b53c88ea95b7c17))
+
 ## [14.22.0](https://github.com/The-Vibe-Company/armada/compare/v14.21.2...v14.22.0) (2026-12-14)
 
 
