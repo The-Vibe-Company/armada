@@ -27,6 +27,7 @@ export type AdmitModalLaunch = (
     pin?: {
       id: string;
       credentialVersion: number;
+      thresholdPercent?: number;
       revalidate: NonNullable<ModalLaunchAdmission["revalidateTemplate"]>;
     };
   },
@@ -169,6 +170,7 @@ export function createModalLaunchAdmission(
       ...(armadaAccess ? { armadaAccess } : {}),
       ...(child ? { child: child.operation } : {}),
       ...(pin ? { templateReceiptId: pin.id, revalidateTemplate: pin.revalidate } : {}),
+      ...(pin?.thresholdPercent !== undefined ? { thresholdPercent: pin.thresholdPercent } : {}),
       ...(plan.prompt === undefined ? {} : { initialPrompt: plan.prompt }),
       ...(request.connections === undefined ? {} : { connections: request.connections }),
       ...(plan.request.skills ? { resolvedSkills: plan.request.skills } : {}),

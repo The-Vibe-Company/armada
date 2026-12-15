@@ -17,6 +17,7 @@ export type TemplateDefinition = TemplatePlacement & {
   model: string;
   reasoningEffort: string;
   modelAccount?: { id: string; version: number };
+  accountSteps?: import("./account-pool.ts").TemplateAccountStep[];
   /** Stable connection identities; live connected grant versions resolve only at launch admission. */
   connections: string[];
   variables: import("./readable-variables.ts").ReadableVariableBinding[];

@@ -28,6 +28,7 @@ export interface CapacityAccount {
 }
 
 export interface LaunchAccountAuthorization {
+  thresholdPercent?: number | undefined;
   ownerId: string;
   orgId: string;
 }
@@ -73,9 +74,9 @@ export async function lockAndCheckStartingLaunchAccount(
   return account.kind;
 }
 
-export function blockingLowQuotaWindow(payload: unknown, nowMs: number) {
+export function blockingLowQuotaWindow(payload: unknown, nowMs: number, thresholdPercent?: number) {
   if (!isRecord(payload) || payload.unavailable === true || !Array.isArray(payload.windows)) return null;
-  return findLowQuotaBlockingWindow((payload as unknown as AccountQuotaPayload).windows, nowMs);
+  return findLowQuotaBlockingWindow((payload as unknown as AccountQuotaPayload).windows, nowMs, thresholdPercent);
 }
 
 async function lockLaunchAccount(
@@ -130,8 +131,14 @@ async function lockLaunchAccount(
       account.quota_payload,
       currentNow,
     );
-  } else if (!force) {
-    const blocking = blockingLowQuotaWindow(account.quota_payload, currentNow);
+  } else if (!force || authorization?.thresholdPercent !== undefined) {
+    const threshold = authorization?.thresholdPercent;
+    const blocking = blockingLowQuotaWindow(account.quota_payload, currentNow, threshold);
+    if (blocking && threshold !== undefined)
+      throw new VaultError(
+        "account_low_quota",
+        `The selected template account reached its ${threshold}% usage threshold.`,
+      );
     if (blocking) throw new VaultError("account_low_quota", formatLowQuotaLaunchRefusal(account.name, blocking));
   }
   return account;
@@ -192,7 +199,7 @@ export async function checkAccountLimits(
   tx: Sql,
   account: CapacityAccount,
   accountId: string,
-  sandboxId: string,
+  sandboxId: string | null,
   model?: string,
 ) {
   if (account.max_agents != null) {

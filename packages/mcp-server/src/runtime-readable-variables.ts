@@ -27,7 +27,7 @@ export async function readRuntimeTemplateEnvironment(
           actorId?: string;
           version?: number;
           golden?: { id?: string; provider?: string };
-          account?: { id?: string; version?: number };
+          account?: { id?: string; version?: number; model?: string };
           definition?: {
             provider?: string;
             harness?: string;
@@ -66,7 +66,7 @@ export async function readRuntimeTemplateEnvironment(
       m.account.version !== row.credential_version ||
       m.definition?.provider !== provider ||
       m.definition.harness !== row.harness ||
-      m.definition.model !== row.model ||
+      (m.account.model ?? m.definition.model) !== row.model ||
       m.definition.reasoningEffort !== row.reasoning_effort
     )
       throw Error();

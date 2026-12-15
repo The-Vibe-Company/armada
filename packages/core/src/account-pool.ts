@@ -72,12 +72,7 @@ export const choose: (pool: AccountPool, requestedModel: string | undefined, fac
     return selectAccount(pool.harness, model, steps, facts.explicit ? { ...facts, allowOrgScope: true } : facts);
   };
 
-export interface TemplateAccountStep {
-  credentialId: string;
-  credentialVersion: number;
-  model?: string;
-  thresholdPercent?: number;
-}
+export type TemplateAccountStep = import("./contract/templates.ts").TemplateAccountStep;
 
 export type TemplateAccountCandidate = Omit<AccountCandidate, "lowQuota" | "api"> &
   (

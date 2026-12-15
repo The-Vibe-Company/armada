@@ -91,6 +91,7 @@ export {
   sandboxIdInput,
   sandboxOperations,
 } from "./sandbox.ts";
+export { templateAccountSteps } from "./templates.ts";
 
 export function controlRouteKey<Path extends string>(route: { readonly path: `/api/v1/${Path}` }) {
   return route.path.slice("/api/v1/".length) as Path;

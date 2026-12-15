@@ -26,11 +26,27 @@ The target has one selection policy for direct, template and routine launches. I
 
 Launch refuses when all accounts are full and reports each authorized account's reason. A wait result permits an existing queued send to retry the same binding. Budget and pricing failures give a refusal even on a path that supports waiting.
 
+## Ordered template accounts
+
+A template revision can have a single `modelAccount`, an ordered `accountSteps` list, or neither. Use between 1 and 32 entries. Supply the account ID and its version for each step. An optional model uses the same harness and reasoning effort as the template. The same account can appear again for a different model. A shared template can only name shared accounts in its own organization. Personal templates may use the owner's accounts and accessible organization accounts.
+
+```json
+{
+  "accountSteps": [
+    { "credentialId": "11111111-1111-4111-8111-111111111111", "credentialVersion": 1, "thresholdPercent": 50 },
+    { "credentialId": "22222222-2222-4222-8222-222222222222", "credentialVersion": 2, "model": "gpt-5.3-codex", "thresholdPercent": 95 },
+    { "credentialId": "33333333-3333-4333-8333-333333333333", "credentialVersion": 1 }
+  ]
+}
+```
+
+A subscription is skipped when usage in an active quota window reaches its threshold (default 90%). After a reset, the next evaluation starts from the first step. Set dollar budgets separately for API keys. Stale versions, incompatible models, exhausted accounts and full capacity can move the selection to a later step. Update the revision after rotating an account. Explicit account overrides are refused for ordered templates. Force cannot bypass their thresholds. The durable launch receipt keeps the chosen version and model in `manifest.account` and the original revision in `manifest.definition`. Replaying the same launch key always uses its recorded choice.
+
 ## Health and pinned work
 
 Keep the last exhaustion fact `{code, resetsAt}` for the account version that produced it. Qualifying runtime evidence supplies the code and reset. A missing reset supplies no timed exclusion and must never be filled with a guessed timestamp. Late events for an older version cannot mark the current version exhausted. Ordinary transient provider 429 handling stays with the runtime. Exhaustion with a known future reset skips the account for new selection.
 
-Admission binds the sandbox to the selected account and version. Sends and resumed work reauthorize the binding and apply admission limits to it. If it is exhausted, report the reset and keep the binding. A pool edit, provider error or exhausted account never switches a running turn or silently moves the next send to another account. Send-time failover is deferred under D5.
+Admission binds the sandbox to the selected account and version. Sends and resumed work reauthorize the binding and apply admission limits to it. If it is exhausted, report the reset and keep the binding. A pool edit, provider error or exhausted account never switches a running turn. Ordinary launches and single-account templates keep their existing binding across messages.
 
 ## API budgets
 

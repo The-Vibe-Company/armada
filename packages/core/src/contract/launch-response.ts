@@ -54,7 +54,7 @@ export const pinnedModalLaunchReceipt = modalLaunchReceipt.extend({
       revision: z.number(),
       revisionId: z.string(),
       golden: z.object({ id: z.string(), orgId: z.string(), provider: z.literal("modal") }),
-      account: z.object({ id: z.string(), version: z.number() }),
+      account: z.object({ id: z.string(), version: z.number(), model: z.string().optional() }),
       definition: z.record(z.string(), z.unknown()),
       variables: z.record(z.string(), z.string()),
       resolvedSkills: z.array(z.string()).optional(),
