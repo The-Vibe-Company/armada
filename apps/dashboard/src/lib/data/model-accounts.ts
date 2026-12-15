@@ -1,4 +1,5 @@
 import { isHarness, isSandboxProvider } from "@armada/core";
+import type { BudgetScope } from "@armada/core/accounts";
 import { cache } from "react";
 import { type AccountControl, createAccountControl } from "@/lib/account-control";
 import { ControlError } from "@/lib/control";
@@ -15,6 +16,17 @@ export async function viewerAccountControl(): Promise<AccountControl | null> {
   const url = mcpUrl();
   if (!url || !viewer.token) return null;
   return createAccountControl({ serverUrl: url, token: viewer.token });
+}
+
+export async function readApiBudgets(org: string, scope: BudgetScope) {
+  const control = await viewerAccountControl();
+  if (!control) return null;
+  try {
+    return await control.listApiBudgets(org, scope);
+  } catch (error) {
+    if (error instanceof ControlError) return null;
+    throw error;
+  }
 }
 
 export type { AccountList } from "@/lib/model-accounts";

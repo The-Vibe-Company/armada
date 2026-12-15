@@ -37,6 +37,7 @@ test("the dashboard imports only browser-safe Armada core entry points", () => {
       expect([
         "@armada/core",
         "@armada/core/account-borrows",
+        "@armada/core/accounts",
         "@armada/core/contract",
         "@armada/core/docker-host",
         "@armada/core/harnesses",

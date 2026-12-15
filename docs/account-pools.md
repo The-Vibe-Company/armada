@@ -54,6 +54,8 @@ Admission binds the sandbox to the selected account and version. Outside ordered
 
 ## API budgets
 
+In **Templates**, choose **Use accounts in order** in the editor. Set each subscription’s **Skip at % used** and optionally override the template model. Save the template, open its details, then choose **API spending limit → Set limit**. Set a separate limit in **Models → account details** for each API key. Both limits take effect independently of template publication. For example, a $50 daily key limit and a $1,000 monthly template limit stop new work on that key when either is reached. Another key may still run if only the first key hit its limit. A subscription can run even if the template's API limit is reached.
+
 An account limit covers every use of one API account across models and templates, including direct launches. A template limit covers its API spend across all keys, revisions and sandboxes. Rotation of a credential preserves spend. Subscription usage contributes to neither limit. An owner may manage private limits. Only org admins can change shared limits. Members can see shared limits and totals.
 
 The dashboard uses personal login sessions for two administrative operations. `POST /api/v1/budgets/list` accepts `org` and `scope` (`account` or `template`). `POST /api/v1/budgets/set` also takes the resource `id` and a `budget` with `capUsd` as a decimal string and a `reset` schedule. A zero cap blocks new API work. A null budget removes the limit and retains the underlying usage history.

@@ -1,5 +1,8 @@
 import { type AgentDefault, isModelConnectionTestResult, MODEL_ACCOUNT_WRITE_TIMEOUT_MS } from "@armada/core";
-import { antigravityLoginOperations, antigravityLoginPath } from "@armada/core/contract";
+import type { BudgetScope } from "@armada/core/accounts";
+import { accountOperations, antigravityLoginOperations, antigravityLoginPath } from "@armada/core/contract";
+import { formString } from "./action.ts";
+import { utcAnchor } from "./api-budgets.ts";
 import { safeAuthorizationUrl } from "./connections.ts";
 import { type ArmadaApiOptions, ControlError, controlJson, controlPost } from "./control.ts";
 import {
@@ -51,6 +54,28 @@ const GOOGLE_SIGN_IN_TIMEOUT_MS = 310_000;
 /** What `controlPost` says for a route this server does not know. */
 const NOT_OFFERED = "This Armada server does not offer account usage yet.";
 
+const budgetInput = accountOperations.setApiBudget.input.body;
+type BudgetChange = ReturnType<typeof budgetInput.parse>;
+
+function schedule(frequency: string, value: string) {
+  return frequency === "never" ? { frequency } : { frequency, anchor: utcAnchor(value) };
+}
+
+export function budgetChange(data: FormData) {
+  const action = formString(data, "intent");
+  const resource = { org: formString(data, "org"), scope: formString(data, "scope"), id: formString(data, "id") };
+  const budget =
+    action === "remove"
+      ? null
+      : action === "save"
+        ? {
+            capUsd: formString(data, "cap").trim(),
+            reset: schedule(formString(data, "frequency"), formString(data, "anchor")),
+          }
+        : undefined;
+  return budgetInput.safeParse({ ...resource, budget });
+}
+
 export function createAccountControl(options: ArmadaApiOptions) {
   const post = (route: string, body: object) =>
     controlPost(
@@ -71,6 +96,20 @@ export function createAccountControl(options: ArmadaApiOptions) {
   }
 
   return {
+    async listApiBudgets(org: string, scope: BudgetScope) {
+      const op = accountOperations.listApiBudgets;
+      const result = op.output.safeParse(
+        await controlPost(options, op.route.path, { org, scope }, "API spending limits"),
+      );
+      if (!result.success) throw new ControlError("API spending limits could not be read.");
+      return Object.fromEntries(result.data.budgets.map((b) => [b.id, b]));
+    },
+    async setApiBudget(body: BudgetChange) {
+      const op = accountOperations.setApiBudget;
+      const result = op.output.safeParse(await controlPost(options, op.route.path, body, "API spending limits"));
+      if (!result.success || (body.budget === null ? result.data.budget !== null : result.data.budget?.id !== body.id))
+        throw new ControlError("The change could not be confirmed. Refresh to check the limit.");
+    },
     async startGoogleSignIn(body: { name: string; org?: string }) {
       const operation = antigravityLoginOperations.startAntigravityLogin;
       const payload = await controlPost(
