@@ -1,7 +1,7 @@
 "use client";
 
 import type { Harness } from "@armada/core";
-import { METERED_CREDENTIAL_KINDS } from "@armada/core/harnesses";
+import { HARNESS_CAPABILITIES } from "@armada/core/harnesses";
 import { ArrowDownIcon, ArrowUpIcon, PlusIcon, XIcon } from "lucide-react";
 import { useId, useRef, useState } from "react";
 import type { ModelCatalog } from "@/components/model-fields";
@@ -9,7 +9,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { NativeSelect } from "@/components/ui/native-select";
-import { accountProblem, accountsFor, type LaunchAccounts } from "@/lib/model-accounts";
+import { accountLimitControls, accountProblem, accountsFor, type LaunchAccounts } from "@/lib/model-accounts";
 import type { TemplateDefinition, TemplateScope } from "@/lib/templates";
 
 type Steps = NonNullable<TemplateDefinition["accountSteps"]>;
@@ -49,7 +49,7 @@ export function TemplateAccountSteps({
             value: `${a.id}:${a.version}`,
             name: a.name,
             scope: a.scope,
-            metered: METERED_CREDENTIAL_KINDS.includes(a.kind),
+            ...accountLimitControls(a),
             problem: accountProblem(a, accounts.now),
           }))
       : [];
@@ -60,7 +60,7 @@ export function TemplateAccountSteps({
       credentialId,
       credentialVersion: Number(version),
       ...(row.model.trim() && { model: row.model.trim() }),
-      ...(!account?.metered && { thresholdPercent: Number(row.threshold) }),
+      ...(account?.percent && { thresholdPercent: Number(row.threshold) }),
     };
   });
 
@@ -76,6 +76,11 @@ export function TemplateAccountSteps({
         At launch and before each new message, Armada picks the first available account from the top. A subscription
         becomes eligible again when usage resets. Work in progress finishes first.
       </p>
+      {!HARNESS_CAPABILITIES[harness].resume && (
+        <p role="status" className="text-sm text-warning">
+          This agent cannot resume on a different account. If the selection changes, start a new sandbox.
+        </p>
+      )}
       {accounts?.state === "ready" && !choices.some((a) => !a.problem) && (
         <p role="status" className="text-sm text-warning">
           No eligible accounts. Connect a model account in Models or change the template’s visibility.
@@ -149,7 +154,8 @@ export function TemplateAccountSteps({
                 )}
                 {choices.map((a) => (
                   <option key={a.value} value={a.value} disabled={!!a.problem}>
-                    {a.name} · {a.scope === "org" ? "Organization" : "Personal"} · {a.metered ? "API" : "Subscription"}
+                    {a.name} · {a.scope === "org" ? "Organization" : "Personal"} ·{" "}
+                    {a.usd ? (a.percent ? "Google or Gemini" : "API") : "Subscription"}
                     {a.problem && ` · ${a.problem}`}
                   </option>
                 ))}
@@ -169,7 +175,7 @@ export function TemplateAccountSteps({
                     onChange={(e) => change({ model: e.target.value })}
                   />
                 </div>
-                {selected && !selected.metered && (
+                {selected?.percent && (
                   <div className="min-w-0 flex-[1_1_7rem] space-y-1.5">
                     <Label htmlFor={`${field}-limit`}>Skip at % used</Label>
                     <Input
@@ -186,9 +192,11 @@ export function TemplateAccountSteps({
                   </div>
                 )}
               </div>
-              {selected?.metered && (
+              {selected?.usd && (
                 <p className="text-xs text-muted-foreground">
-                  Either the account or template USD limit can block this step.
+                  {selected.percent
+                    ? "The percentage applies to Google sign-in. Gemini keys use the USD limits."
+                    : "Either the account or template USD limit can block this step."}
                 </p>
               )}
             </li>
@@ -222,13 +230,14 @@ export function AccountOrder({
           accounts?.state === "ready" &&
           accounts.accounts.find((a) => a.id === step.credentialId && a.version === step.credentialVersion);
         const model = step.model ?? definition.model;
+        const limits = account && accountLimitControls(account);
         return (
           <li className="break-words" key={`${step.credentialId}:${model}`}>
             {account ? account.name : "Unavailable account"} · {model}
-            {account &&
-              (METERED_CREDENTIAL_KINDS.includes(account.kind)
-                ? " · API"
-                : ` · Skip at ${step.thresholdPercent ?? 90}% used`)}
+            {limits &&
+              limits.percent &&
+              ` · ${limits.usd ? "Google, skip" : "Skip"} at ${step.thresholdPercent ?? 90}% used`}
+            {limits && limits.usd && (limits.percent ? " · Gemini API" : " · API")}
           </li>
         );
       })}

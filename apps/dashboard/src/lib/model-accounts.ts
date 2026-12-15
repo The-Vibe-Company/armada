@@ -13,6 +13,7 @@ import {
   MODEL_CREDENTIAL_KINDS,
 } from "@armada/core";
 import { borrowRemainingPercent } from "@armada/core/account-borrows";
+import { API_BUDGET_KINDS, METERED_CREDENTIAL_KINDS } from "@armada/core/harnesses";
 import { findLowQuotaBlockingWindow, type QuotaWindow, selectPrimaryQuotaWindows } from "@armada/core/model-quota";
 import { type BorrowedAccountMeta, parseBorrowedAccountMeta } from "./account-borrows.ts";
 import type { ControlError } from "./control.ts";
@@ -821,6 +822,12 @@ function hasUsageReading(usage: AccountUsage | null | undefined) {
       (usage.status === "fresh" || usage.status === "stale") &&
       (usage.windows.length > 0 || usage.credits.length > 0 || usage.extraUsage !== null),
   );
+}
+
+export function accountLimitControls(account: Pick<ModelAccount, "kind" | "borrowed">) {
+  const usd = !account.borrowed && API_BUDGET_KINDS.includes(account.kind);
+  const percent = !account.borrowed && !METERED_CREDENTIAL_KINDS.includes(account.kind);
+  return { usd, percent };
 }
 
 export function accountHasSubscriptionQuota(
