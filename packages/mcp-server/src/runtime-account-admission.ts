@@ -1,4 +1,4 @@
-import { HARNESS_CATALOG, type Sql, VaultError } from "@armada/core/server";
+import { type CredentialKind, HARNESS_CATALOG, type Sql, VaultError } from "@armada/core/server";
 import { activeBorrowGrantSql, assertActiveBorrowAllowance } from "./account-borrows.ts";
 import { admitAccountCapacity } from "./account-capacity.ts";
 import type { Caller } from "./caller.ts";
@@ -12,7 +12,7 @@ export async function lockRuntimeAccount(
   accountError: string,
   now: () => number = Date.now,
   allowBorrow = true,
-): Promise<void> {
+) {
   const member = (
     await tx.query("select user_id from public.members where user_id=$1 and org_id=$2 for update", [
       caller.userId,
@@ -23,8 +23,15 @@ export async function lockRuntimeAccount(
   const currentNow = now();
   const nowIso = new Date(currentNow).toISOString();
   const account = (
-    await tx.query<{ id: string; name: string; scope: string; owner_id: string; quota_payload: unknown }>(
-      `select c.id, c.name, c.scope::text as scope, c.owner_id, q.payload as quota_payload
+    await tx.query<{
+      id: string;
+      kind: CredentialKind;
+      name: string;
+      scope: string;
+      owner_id: string;
+      quota_payload: unknown;
+    }>(
+      `select c.id, c.kind, c.name, c.scope::text as scope, c.owner_id, q.payload as quota_payload
        from public.credentials c
        left join public.account_quota q on q.account_id=c.id and q.account_version=c.version
        where c.id=$1 and c.version=$2
@@ -58,4 +65,5 @@ export async function lockRuntimeAccount(
     );
   }
   if (sandbox.credentialId) await admitAccountCapacity(tx, sandbox.credentialId, sandbox.id);
+  return account.kind;
 }

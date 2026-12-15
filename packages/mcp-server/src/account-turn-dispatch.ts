@@ -1,4 +1,4 @@
-import { API_FAILURE_STATUS } from "@armada/core";
+import { API_FAILURE_STATUS, type CredentialKind, type Harness } from "@armada/core";
 import { sandboxOperations } from "@armada/core/contract";
 import {
   decryptSecret,
@@ -8,6 +8,7 @@ import {
   type Sql,
   VaultError,
 } from "@armada/core/server";
+import { budgetError, meteredAccount, sandboxBudgetRefusal } from "./account-budget-admission.ts";
 import { admitAccountCapacity } from "./account-capacity.ts";
 import type { Caller } from "./caller.ts";
 import type { Job, JobKind } from "./jobs/runner.ts";
@@ -193,7 +194,7 @@ export function turnJobRequest(job: Job) {
   return { sandboxId: sandbox_id, requestId: payload.requestId };
 }
 
-export async function admitClaimedAccountTurn(sql: Sql, claim: TurnClaim) {
+export async function admitClaimedAccountTurn(sql: Sql, claim: TurnClaim, clock: () => number = Date.now) {
   const { sandboxId, requestId } = turnJobRequest(claim.job);
   const {
     rows: [candidate],
@@ -201,10 +202,10 @@ export async function admitClaimedAccountTurn(sql: Sql, claim: TurnClaim) {
     "select * from public.account_turn_queue where sandbox_id=$1 and request_id=$2 and state in ('queued','dispatching')",
     [sandboxId, requestId],
   );
-  return candidate ? admitAccountTurn(sql, candidate, claim) : null;
+  return candidate ? admitAccountTurn(sql, candidate, claim, clock) : null;
 }
 
-async function admitAccountTurn(sql: Sql, candidate: AdmissionEntry, claim: TurnClaim) {
+async function admitAccountTurn(sql: Sql, candidate: AdmissionEntry, claim: TurnClaim, clock: () => number) {
   if (!sql.transaction) throw new VaultError("unavailable", "Transactional account admission unavailable.");
   const recovering = candidate.state === "dispatching";
   return sql
@@ -233,8 +234,14 @@ async function admitAccountTurn(sql: Sql, candidate: AdmissionEntry, claim: Turn
         [candidate.sandbox_id, candidate.request_id, candidate.state],
       );
       if (!current.rows.length) return null;
-      const valid = await tx.query<{ id: string; runtime: boolean }>(
-        `select s.id,${RUNTIME_LANE} as runtime from public.sandboxes s join public.credentials c on c.id=s.credential_id
+      const valid = await tx.query<{
+        id: string;
+        runtime: boolean;
+        kind: CredentialKind;
+        harness: Harness;
+        model: string | null;
+      }>(
+        `select s.id,c.kind,s.harness,s.model,${RUNTIME_LANE} as runtime from public.sandboxes s join public.credentials c on c.id=s.credential_id
      where s.id=$1 and s.owner_id=$2 and s.org_id=$3 and s.credential_id=$4 and s.credential_version=$5
      and c.version=$5 and c.status='active' and (c.expires_at is null or c.expires_at>now())
      and ((c.scope='user' and c.owner_id=$2) or (c.scope='org' and c.owner_id=$3))
@@ -280,6 +287,25 @@ async function admitAccountTurn(sql: Sql, candidate: AdmissionEntry, claim: Turn
         [candidate.sandbox_id],
       );
       if (!recovering && busy.rows.length) return null;
+      const target = valid.rows[0]!;
+      if (!recovering && meteredAccount(target.kind)) {
+        const refusal = await sandboxBudgetRefusal(
+          tx,
+          candidate.sandbox_id,
+          { credentialId: candidate.account_id, credentialVersion: candidate.credential_version },
+          target.harness,
+          candidate.model ?? target.model,
+          clock,
+        );
+        if (refusal) {
+          await tx.query(
+            "update public.account_turn_queue set state='failed',failure_reason=$3 where sandbox_id=$1 and request_id=$2 and state='queued'",
+            [candidate.sandbox_id, candidate.request_id, budgetError(refusal).message],
+          );
+          if (!(await claim.canDispatch(tx))) throw new TurnAdmissionLeaseLost();
+          return null;
+        }
+      }
       try {
         if (!recovering)
           await admitAccountCapacity(tx, candidate.account_id, candidate.sandbox_id, candidate.model ?? undefined);
@@ -353,7 +379,7 @@ export function createTurnDispatchJob(sql: Sql, key: string, dispatch: DispatchT
           },
         };
       const claim = { job, canDispatch: context.canDispatch, handoffGeneration: context.handoffGeneration };
-      const admitted = await admitClaimedAccountTurn(sql, claim);
+      const admitted = await admitClaimedAccountTurn(sql, claim, now);
       if (admitted) await dispatchAccountTurn(sql, key, admitted.entry, admitted.caller, dispatch, claim);
       const {
         rows: [receipt],
