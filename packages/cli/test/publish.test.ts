@@ -28,6 +28,7 @@ printf '%s\\n' "$*" >> "$TEST_ROOT/events"
 case "$1" in
   view) [ "$MODE" = already-present ] ;;
   publish)
+    if [ "$MODE" = rejected ] && [[ "$2" = *linux-arm64* ]]; then exit 1; fi
     # This upload completes only after another platform has started its registry check.
     # Open the FIFO before checking the marker so a signal sent in between is never lost.
     # The bounded read is only a deadlock guard: a serial script fails instead of hanging.
@@ -44,7 +45,16 @@ case "$1" in
     file="\${file//\\//-}-$VERSION.tgz"
     while [ "$1" != --pack-destination ]; do shift; done
     destination="$2"
-    if [ "$MODE" = unavailable ]; then exit 1; fi
+    if [ "$MODE" = unavailable ]; then echo "npm error code E404" >&2; exit 1; fi
+    if [ "$MODE" = changing ]; then
+      if [ ! -f "$TEST_ROOT/changing-$file" ]; then
+        : > "$TEST_ROOT/changing-$file"
+        echo "npm error code ETARGET" >&2
+      else
+        echo "npm error code EAI_AGAIN" >&2
+      fi
+      exit 1
+    fi
     if [ "$MODE" = overlap ] && [[ "$file" = *linux-x64* ]]; then
       : > "$TEST_ROOT/check-started"
       # A read-write open never blocks, even when no upload is waiting any more.
@@ -56,7 +66,11 @@ case "$1" in
       if [ -f "$countfile" ]; then IFS= read -r count < "$countfile"; fi
       count=$((count + 1))
       echo "$count" > "$countfile"
-      if [ "$count" -le 5 ]; then exit 1; fi
+      if [ "$count" -le 5 ]; then
+        echo "npm error code ETARGET" >&2
+        echo "registry detail outside the diagnostic allowlist" >&2
+        exit 1
+      fi
     fi
     if [ "$MODE" = delayed ] && [ ! -f "$TEST_ROOT/retried-$file" ]; then
       : > "$TEST_ROOT/retried-$file"
@@ -85,6 +99,7 @@ esac
         DIST_TAG: "latest",
         PUBLISH: String(publishRelease),
         MODE: mode,
+        GITHUB_STEP_SUMMARY: join(root, "summary"),
         NPM_PUBLISH_WAIT_SECONDS: "8",
         NPM_PUBLISH_POLL_SECONDS: "1",
       },
@@ -92,6 +107,8 @@ esac
     return {
       exitCode: result.exitCode,
       stderr: result.stderr.toString(),
+      stdout: result.stdout.toString(),
+      summary: Bun.file(join(root, "summary")).size ? readFileSync(join(root, "summary"), "utf8") : "",
       events: readFileSync(join(root, "events"), "utf8").trim().split("\n"),
     };
   } finally {
@@ -136,6 +153,35 @@ test("each platform starts its registry check without waiting for the other uplo
   }
 });
 
+test("registry propagation records per-package timings and suppresses repeated npm errors", () => {
+  const result = publish("independent-delay");
+  expect(result.exitCode).toBe(0);
+  expect(result.stdout.match(/Waiting for registry tarball/g)).toHaveLength(platforms.length);
+  for (const name of platforms) {
+    expect(result.summary).toMatch(new RegExp(`\\| ${name} \\| \\d+s \\| \\d+s \\| 6 \\| ETARGET \\| verified \\|`));
+  }
+  expect(result.stderr + result.stdout + result.summary).not.toContain("registry detail");
+});
+
+test("registry timeouts report the latest reason and log changes immediately", () => {
+  const result = publish("changing");
+  expect(result.exitCode).not.toBe(0);
+  expect(result.stdout.match(/Waiting for registry tarball/g)).toHaveLength(2 * platforms.length);
+  expect(result.stdout).toContain("ETARGET");
+  expect(result.stderr).toContain("EAI_AGAIN");
+  expect(result.summary.match(/EAI_AGAIN \| timed out/g)).toHaveLength(platforms.length);
+});
+
+test("rejected uploads stop that platform before retrieval and prevent launcher publication", () => {
+  const result = publish("rejected");
+  expect(result.exitCode).not.toBe(0);
+  expect(result.summary).toContain("upload failed");
+  expect(result.events.some((event) => event.startsWith(`pack ${main}-linux-arm64@`))).toBe(false);
+  expect(result.events.some((event) => event.startsWith(`publish ./the-vibe-company-armada-${version}.tgz `))).toBe(
+    false,
+  );
+});
+
 for (const mode of ["unavailable", "corrupt"]) {
   test(`publication refuses the launcher when platform tarballs are ${mode}`, () => {
     const result = publish(mode);
@@ -152,11 +198,15 @@ test("recovery retrieves existing artifacts even when the rebuild differs", () =
   expect(result.exitCode).toBe(0);
   expect(result.events.filter((event) => event.startsWith("publish "))).toEqual([]);
   expect(result.events.filter((event) => event.startsWith("pack ")).length).toBe(platforms.length);
+  expect(result.summary.match(/\| existing \|/g)).toHaveLength(platforms.length + 2);
+  expect(result.summary.match(/\| retrieved \|/g)).toHaveLength(platforms.length);
+  expect(result.summary.match(/\| skipped \|/g)).toHaveLength(2);
 });
 
 test("dry runs publish every staged tarball without querying registry availability", () => {
   const result = publish("unavailable", false);
   expect(result.exitCode).toBe(0);
+  expect(result.summary).toBe("");
   expect(result.events.length).toBe(platforms.length + 2);
   for (const event of result.events) {
     expect(event).toStartWith("publish ");
