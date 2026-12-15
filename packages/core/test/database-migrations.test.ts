@@ -318,3 +318,138 @@ async function labels(db: PGlite, name: string): Promise<string[]> {
   );
   return result.rows.map((row) => row.label);
 }
+
+describe("metered API budget periods", () => {
+  const org = crypto.randomUUID();
+  const owner = crypto.randomUUID();
+  const template = crypto.randomUUID();
+  const account = crypto.randomUUID();
+  const first = crypto.randomUUID();
+  const next = crypto.randomUUID();
+  const direct = crypto.randomUUID();
+  const before = "2026-12-15T13:59:59.999Z";
+  const boundary = "2026-12-15T14:00:00.000Z";
+  const after = "2026-12-15T14:00:00.001Z";
+  const save =
+    "insert into account_api_budgets(account_id,template_id,cap_usd,frequency,reset_anchor) values ($1,$2,$3,$4,$5)";
+
+  beforeAll(async () => {
+    const db = migrationDatabase.get();
+    const golden = crypto.randomUUID();
+    await db.query("insert into auth.users(id) values ($1)", [owner]);
+    await db.query("insert into orgs(id,name) values ($1,'API budget fixture')", [org]);
+    await db.query("insert into credentials(id,scope,owner_id,kind,value_enc) values ($1,'user',$2,'openai',$3)", [
+      account,
+      owner,
+      new Uint8Array([1]),
+    ]);
+    await db.query(
+      "insert into goldens(id,org_id,name,boat_snapshot_id,visibility,owner_id) values ($1,$2,'Budget','budget-snapshot','org',$3)",
+      [golden, org, owner],
+    );
+    await db.query(
+      "insert into launch_templates(id,org_id,owner_id,scope,name) values ($1,$2,$3,'personal','Budget')",
+      [template, org, owner],
+    );
+    await db.query(save, [account, null, "1000", "daily", boundary]);
+    await db.query(save, [null, template, "100", "never", null]);
+    for (const [index, id] of [first, next, direct].entries()) {
+      await db.query(
+        `insert into sandboxes(id,provider,provider_sandbox_id,golden_id,org_id,owner_id,harness,status)
+         values ($1,'boat',$2,$3,$4,$5,'codex','ready')`,
+        [id, "budget-" + index, golden, org, owner],
+      );
+      if (id !== direct)
+        await db.query(
+          `with revision as (
+           insert into launch_template_revisions(template_id,revision,definition,digest,created_by)
+           values ($1,$2,'{}',repeat('b',64),$3) returning id
+         ) insert into template_launch_requests(org_id,actor_id,client_key,digest,template_id,revision_id,manifest,sandbox_id)
+         select $4,$3,$5,repeat('b',64),$1,id,'{}',$6 from revision`,
+          [template, index + 1, owner, org, "request-" + index, id],
+        );
+    }
+  });
+
+  async function spend(accountId: string | null, templateId: string | null, start: string | null, end: string | null) {
+    return (
+      await migrationDatabase.get().query(
+        `select trim_scale(spent_usd)::text as usd,unpriced_turns::int as unknown,approximate_turns::int as approximate
+       from api_budget_usage($1,$2,$3,$4)`,
+        [accountId, templateId, start, end],
+      )
+    ).rows[0];
+  }
+
+  test("one turn contributes to both scopes once, retaining its original time and account through corrections", async () => {
+    const db = migrationDatabase.get();
+    const publish = (sandbox: string, key: string, completed: string | null, usd: string, unpriced = false) =>
+      db.query("select publish_account_spend($1,$2::jsonb)", [
+        sandbox,
+        JSON.stringify([
+          {
+            prompt_id: "same-prompt",
+            account_id: key,
+            completed_at: completed,
+            usd,
+            unpriced,
+          },
+        ]),
+      ]);
+    await publish(first, account, before, "1.1", true);
+    expect(await spend(null, template, before, boundary)).toEqual({ usd: "1.1", unknown: 1, approximate: 0 });
+    await publish(first, account, null, "0.999999999999999999");
+    await publish(first, account, after, "0.999999999999999999");
+    await publish(first, crypto.randomUUID(), after, "500");
+    await publish(next, crypto.randomUUID(), boundary, "0.000000000000000001");
+    await publish(direct, account, boundary, "2");
+    expect(await spend(account, null, before, after)).toEqual({
+      usd: "2.999999999999999999",
+      unknown: 0,
+      approximate: 0,
+    });
+    expect(await spend(null, template, before, after)).toEqual({ usd: "1", unknown: 0, approximate: 0 });
+    expect(await spend(null, template, boundary, after)).toEqual({
+      usd: "0.000000000000000001",
+      unknown: 0,
+      approximate: 0,
+    });
+    expect((await db.query("select usd::text as usd from account_spend where account_id=$1", [account])).rows).toEqual([
+      { usd: "2.999999999999999999" },
+    ]);
+  });
+
+  test("a historical month-only contribution is marked approximate until the next reset", async () => {
+    const db = migrationDatabase.get();
+    const historical = crypto.randomUUID();
+    await db.query(
+      `insert into account_spend_turns(sandbox_id,prompt_id,period_start,account_id,usd,unpriced,recorded_at)
+       values ($1,'historical','2026-12-01',$2,6,false,$3)`,
+      [direct, historical, before],
+    );
+    expect(await spend(historical, null, null, boundary)).toEqual({ usd: "6", unknown: 0, approximate: 1 });
+    expect(await spend(historical, null, boundary, null)).toEqual({ usd: "0", unknown: 0, approximate: 0 });
+  });
+
+  test("the database enforces a single scope, a nonnegative amount and an anchor for every timed reset", async () => {
+    for (const values of [
+      [null, null, "10", "never", null],
+      [account, template, "10", "never", null],
+      [account, null, "-1", "never", null],
+      [account, null, "10", "once", null],
+      [null, template, "10", "never", boundary],
+    ])
+      await expect(migrationDatabase.get().query(save, values)).rejects.toMatchObject({ code: "23514" });
+  });
+
+  test("only the server can access budget settings and read scoped usage", async () => {
+    const db = migrationDatabase.get();
+    await db.exec("set role authenticated");
+    try {
+      await expect(db.query("select cap_usd from account_api_budgets")).rejects.toMatchObject({ code: "42501" });
+      await expect(spend(account, null, null, null)).rejects.toMatchObject({ code: "42501" });
+    } finally {
+      await db.exec("reset role");
+    }
+  });
+});
