@@ -8,7 +8,9 @@ import type { SandboxView } from "./data.ts";
 export async function lockRuntimeAccount(
   tx: Sql,
   caller: Pick<Caller, "userId">,
-  sandbox: Pick<SandboxView, "id" | "orgId" | "credentialId" | "credentialVersion" | "harness">,
+  sandbox: Pick<SandboxView, "id" | "orgId" | "credentialId" | "credentialVersion" | "harness"> & {
+    model?: string | null | undefined;
+  },
   accountError: string,
   now: () => number = Date.now,
   allowBorrow = true,
@@ -64,6 +66,7 @@ export async function lockRuntimeAccount(
       currentNow,
     );
   }
-  if (sandbox.credentialId) await admitAccountCapacity(tx, sandbox.credentialId, sandbox.id);
+  if (sandbox.credentialId)
+    await admitAccountCapacity(tx, sandbox.credentialId, sandbox.id, sandbox.model ?? undefined);
   return account.kind;
 }
