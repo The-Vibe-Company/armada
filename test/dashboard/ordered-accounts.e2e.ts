@@ -29,6 +29,12 @@ test("save, reorder and launch a Codex template with an independent monthly API 
     );
   await expect(screen.getByLabel("Skip at % used")).toHaveCount(2);
   await screen.getByRole("button", "Move step 3 up").tap();
+  expect(
+    await browser.evaluate(() => {
+      const dialog = document.querySelector('[role="dialog"]');
+      return dialog instanceof HTMLElement && dialog.scrollWidth <= dialog.clientWidth;
+    }),
+  ).toBe(true);
   await screen.getByRole("button", "Save template").tap();
   await expect(screen.getByRole("dialog", "New template")).toBeHidden();
   await screen.getByRole("link", name, { exact: true }).tap();
@@ -42,6 +48,12 @@ test("save, reorder and launch a Codex template with an independent monthly API 
   await limit.getByLabel("Limit in USD").fill("1000");
   await limit.getByLabel("Reference date and time (UTC)").fill("2026-01-31T12:15");
   await expect(limit).toContainText("Shorter months");
+  expect(
+    await browser.evaluate(() => {
+      const form = document.querySelector('[aria-label="API spending limit"] form');
+      return form instanceof HTMLFormElement && form.scrollWidth <= form.clientWidth;
+    }),
+  ).toBe(true);
   await limit.getByRole("button", "Save limit").tap();
   await expect(limit).toContainText("$0 of $1000");
   await screen.getByRole("button", "Change", { exact: true }).tap();
@@ -88,4 +100,15 @@ test("edit, verify and remove an API key limit", { session: "alice" }, async ({ 
   await limit.getByRole("button", "Remove limit").tap();
   await limit.getByRole("button", "Confirm removal").tap();
   await expect(limit).toContainText("No limit on this account");
+});
+
+test("an organization member can inspect the key limit without editing it", { session: "large" }, async ({
+  app,
+  screen,
+}) => {
+  await app.open("/harness");
+  await screen.getByRole("button", "model-account-003 Details", { exact: true }).tap();
+  const limit = screen.getByRole("region", "API spending limit");
+  await expect(limit).toContainText("No limit on this account");
+  await expect(limit.getByRole("button")).toHaveCount(0);
 });
