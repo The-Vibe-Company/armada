@@ -3,6 +3,11 @@
 set -euo pipefail
 
 fail() { echo "::error::$*" >&2; exit 1; }
+report_duration() {
+  local line="- $1 completed in $((SECONDS - $2))s"
+  printf '%s\n' "$line"
+  printf '%s\n' "$line" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
+}
 required=(SUPABASE_ACCESS_TOKEN SUPABASE_DB_PASSWORD SUPABASE_PROJECT_ID
   VERCEL_TOKEN VERCEL_ORG_ID VERCEL_PROJECT_ID ARMADA_SERVER_URL RELEASE_SHA RELEASE_VERSION
   RAILWAY_TOKEN RAILWAY_PROJECT_ID RAILWAY_ENVIRONMENT_ID RAILWAY_SERVICE_ID)
@@ -57,6 +62,7 @@ health_tool="$(dirname "$history_tool")/deployment-health.ts"
 skip_tool="$(dirname "$history_tool")/stage-skip.ts"
 cd "$source_dir"
 
+migration_started=$SECONDS
 supabase link --project-ref "$SUPABASE_PROJECT_ID"
 if [[ "${STAGING_FORWARD_HISTORY:-}" == true ]]; then
   history_file=$(mktemp)
@@ -90,6 +96,7 @@ else
 fi
 # Discard CLI link metadata before either provider uploads the source tree.
 rm -rf supabase/.temp
+report_duration "Migration checks and apply ($decision)" "$migration_started"
 
 # --ci can finish after build logs; explicitly poll this upload's deployment ID instead.
 list_deployments() {
@@ -117,6 +124,7 @@ if [[ "${RELEASE_RESUME:-}" == true ]]; then
   fi
 fi
 if [[ "$server_done" == false ]]; then
+  server_started=$SECONDS
   upload=$(railway up --detach --json --project "$RAILWAY_PROJECT_ID" \
     --environment "$RAILWAY_ENVIRONMENT_ID" --service "$RAILWAY_SERVICE_ID" \
     --message "$deployment_message")
@@ -154,17 +162,21 @@ wait_for_server() {
     sleep 5
   done
   [[ "$healthy" == true ]] || fail 'Public server did not report the expected version/commit; dashboard/npm not released.'
+  report_duration "Railway upload through exact public health" "$server_started"
 }
 
 # Build the archived commit on the Actions runner for both protected environments.
 # The Vercel project Root Directory remains apps/dashboard with workspace inclusion.
 # VERCEL_TOKEN is consumed from the environment, never exposed in argv.
 build_dashboard() {
+  local started=$SECONDS
   vercel pull --yes --environment=production
   vercel build --prod
+  report_duration "Local dashboard build" "$started"
 }
 
-if [[ "$server_done" == false && "$dashboard_done" == false && "${RELEASE_ENVIRONMENT:-}" == production ]]; then
+# Railway has accepted the clean archive. Only local work can overlap its health check.
+if [[ "$server_done" == false && "$dashboard_done" == false ]]; then
   wait_for_server &
   railway_wait_pid=$!
   build_dashboard
@@ -176,12 +188,14 @@ else
 fi
 # Wait for Ready; upload only the output, with no remote Vercel build.
 if [[ "$dashboard_done" == false ]]; then
+  dashboard_started=$SECONDS
   dashboard_url=$(vercel deploy --prebuilt --prod --yes \
     --meta "githubCommitSha=$RELEASE_SHA" --meta "armadaVersion=$RELEASE_VERSION")
   if [[ -n "${RELEASE_RECEIPT_DIR:-}" ]]; then
     [[ "$dashboard_url" == https://* ]] || fail 'Missing Vercel deployment URL.'
     dashboard_id=$(bun "$skip_tool" dashboard-id "$dashboard_url")
   fi
+  report_duration "Dashboard upload through Ready" "$dashboard_started"
 fi
 if [[ -n "${RELEASE_RECEIPT_DIR:-}" ]]; then
   printf '%s\n' "$deployment_id" > "$RELEASE_RECEIPT_DIR/server"
