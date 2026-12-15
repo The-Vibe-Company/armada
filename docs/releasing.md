@@ -92,8 +92,20 @@ candidate=$(bun scripts/release/readiness.ts candidate "$run_id") &&
   bun run e2e
 ```
 
-Fetch main first and use a clean checkout with dependencies installed. At the
-approval prompt, prepare the payload from that run and the local report.
+Fetch main first and use a clean checkout with dependencies installed.
+During the pinned deployment, the coordinator can prefetch the official image
+on the designated staging Docker host. This overlaps a cold download with
+deployment. The read-only lookup checks the release metadata, the successful
+image build and the exact staging SHA and digest. Run the pull only on that
+host, using its local Docker context. Record the download time and cache state
+with the smoke result. Never use a mutable tag or skip the readiness checks.
+
+```bash
+image=$(bun scripts/release/readiness.ts image "$run_id") &&
+  time docker image pull --platform linux/amd64 "$image"
+```
+
+At the approval prompt, prepare the payload from that run and the local report.
 This read-only command verifies the candidate again, checks for a staging
 incident, and requires a complete desktop and phone pass without retries. The
 payload records the report ID, SHA-256, journey counts and source commit.

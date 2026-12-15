@@ -80,6 +80,29 @@ function github(path: string, ...args: string[]) {
   return result.stdout.toString().trim();
 }
 
+interface ReleaseJob {
+  name: string;
+  conclusion: string | null;
+  steps?: { name: string }[];
+}
+
+function stagingImage(candidate: string, pages: { jobs: ReleaseJob[] }[]) {
+  const jobs = pages.flatMap((page) => page.jobs);
+  const build = jobs.filter((job) => job.name === "Release pipeline / Build candidate sandbox image (linux/amd64)");
+  if (build.length !== 1 || build[0]?.conclusion !== "success")
+    throw new Error("Wait for a successful candidate image build.");
+  const staging = jobs.filter(
+    (job) => job.name === "Release pipeline / Smoke exact release commit on staging / staging",
+  );
+  if (staging.length !== 1) throw new Error("Expected one pinned staging job.");
+  const pins = staging[0]?.steps?.filter(({ name }) => name.startsWith("Record release/staging-smoke success ("));
+  const pin = pins?.[0]?.name.match(
+    /^Record release\/staging-smoke success \(([a-f0-9]{40}), (sha256:[a-f0-9]{64})\)$/,
+  );
+  if (pins?.length !== 1 || pin?.[1] !== candidate) throw new Error("Missing or ambiguous candidate image digest.");
+  return `ghcr.io/the-vibe-company/armada-sandbox@${pin[2]}`;
+}
+
 export function coordinator(args: string[], read = github, report = () => readFileSync(".e2e/report.json", "utf8")) {
   const [command, id] = args;
   const requireClearStaging = () => {
@@ -105,8 +128,10 @@ export function coordinator(args: string[], read = github, report = () => readFi
       throw new Error("Wait for staging/smoke to pass on current main.");
     return main;
   }
-  if (args.length !== 2 || !id || !/^[1-9]\d*$/.test(id) || (command !== "candidate" && command !== "approval"))
-    throw new Error("Usage: bun scripts/release/readiness.ts train | candidate RUN_ID | approval RUN_ID");
+  if (args.length !== 2 || !id || !/^[1-9]\d*$/.test(id) || !["candidate", "image", "approval"].includes(command ?? ""))
+    throw new Error(
+      "Usage: bun scripts/release/readiness.ts train | candidate RUN_ID | image RUN_ID | approval RUN_ID",
+    );
   const run = `actions/runs/${id}`;
   const path = read(
     run,
@@ -123,6 +148,8 @@ export function coordinator(args: string[], read = github, report = () => readFi
   if (!/^[1-9]\d*$/.test(job)) throw new Error("Release metadata is unavailable or ambiguous.");
   const candidate = releaseCandidate(read(`actions/jobs/${job}/logs`));
   if (command === "candidate") return candidate;
+  if (command === "image")
+    return stagingImage(candidate, JSON.parse(read(`${run}/jobs?per_page=100`, "--paginate", "--slurp")));
   const comment = fixtureEvidence(candidate, report());
   requireClearStaging();
   const environment = read(

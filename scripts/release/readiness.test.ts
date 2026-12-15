@@ -17,7 +17,10 @@ const jobs = {
 function read(changes: Record<string, string> = {}) {
   const responses: Record<string, string> = { ...jobs, ...changes };
   return (path: string, ...args: string[]) => {
-    if (!(path in responses) || args.some((arg) => !["--jq", "--paginate"].includes(arg) && arg.startsWith("-")))
+    if (
+      !(path in responses) ||
+      args.some((arg) => !["--jq", "--paginate", "--slurp"].includes(arg) && arg.startsWith("-"))
+    )
       throw new Error("Unexpected GitHub request");
     return responses[path]!;
   };
@@ -71,6 +74,25 @@ test("candidate evidence requires a single successful metadata job and one exact
   expect(() => coordinator(["candidate", "12"], read({ "actions/runs/12": "other" }))).toThrow("Release run");
   for (const input of ["", log + log, log.replace(source, source + "c")])
     expect(() => releaseCandidate(input)).toThrow("one validated");
+});
+
+test("the staging host only receives the exact official image of the validated candidate", () => {
+  const digest = `sha256:${"f".repeat(64)}`;
+  const step = `Record release/staging-smoke success (${source}, ${digest})`;
+  const image = { name: "Release pipeline / Build candidate sandbox image (linux/amd64)", conclusion: "success" };
+  const staging = {
+    name: "Release pipeline / Smoke exact release commit on staging / staging",
+    steps: [{ name: step }],
+  };
+  const resolve = (...jobs: unknown[]) =>
+    coordinator(["image", "12"], read({ "actions/runs/12/jobs?per_page=100": JSON.stringify([{ jobs }]) }));
+  expect(resolve(image, staging)).toBe(`ghcr.io/the-vibe-company/armada-sandbox@${digest}`);
+  expect(() => resolve({ ...image, conclusion: "failure" }, staging)).toThrow("image build");
+  expect(() => resolve(image, staging, staging)).toThrow("pinned staging");
+  expect(() => resolve(image, { ...staging, name: "staging" })).toThrow("pinned staging");
+  for (const name of [step.replace(source, other), step.replace(digest, "none"), step + "latest"]) {
+    expect(() => resolve(image, { ...staging, steps: [{ name }] })).toThrow("image digest");
+  }
 });
 
 test("approval evidence binds the report digest and counts to the candidate and only one pending environment", () => {
