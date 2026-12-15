@@ -506,8 +506,10 @@ test("the release image builds the verified baseline independently of the runtim
   expect(baseline).toContain("console.log(snapshotBaselineInstall()); console.log(snapshotBaselineVerify)");
   expect(baseline).not.toContain("from=build");
   expect(runtime).toContain("bun scripts/publish-runtime-artifacts.ts --runtime-only");
+  expect(runtime).toContain("&& bun scripts/release/sandbox-layers.ts");
   expect(image).toContain("from=baseline,source=/snapshot-baseline.sh,target=/snapshot-baseline.sh");
   expect(image).toContain("/bin/sh /snapshot-baseline.sh");
+  expect(image).toContain("COPY --link --from=build /src/dist/sandbox-harnesses/ /");
   expect(image).toContain("COPY --from=build /src/dist/runtime-artifacts");
   expect(image).toContain("COPY --from=build /src/dist/runtime-manifests");
 });

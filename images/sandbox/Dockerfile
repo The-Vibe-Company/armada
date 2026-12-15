@@ -6,7 +6,8 @@ WORKDIR /src
 FROM tools AS build
 COPY . .
 RUN bun install --frozen-lockfile --os linux --cpu x64 \
-    && bun scripts/publish-runtime-artifacts.ts --runtime-only
+    && bun scripts/publish-runtime-artifacts.ts --runtime-only \
+    && bun scripts/release/sandbox-layers.ts
 
 # Generate the shared installer without waiting for the runtime build.
 FROM tools AS baseline
@@ -18,6 +19,7 @@ RUN --mount=type=bind,from=baseline,source=/snapshot-baseline.sh,target=/snapsho
     /bin/sh /snapshot-baseline.sh \
     && groupadd --gid 1000 user \
     && useradd --uid 1000 --gid 1000 --create-home --shell /bin/bash user
+COPY --link --from=build /src/dist/sandbox-harnesses/ /
 COPY --from=build /src/dist/runtime-artifacts /opt/armada/runtime-artifacts
 COPY --from=build /src/dist/runtime-manifests /opt/armada/runtime-manifests
 # The release contains the compiled runtime and pinned harness archives; later
