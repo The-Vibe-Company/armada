@@ -72,7 +72,7 @@ export function fixtureEvidence(candidate: string, contents: string) {
   return `E2E passed for ${candidate}. ${pairs.size} desktop and ${pairs.size} phone journeys. Report ${run.id}, SHA-256 ${hash}.`;
 }
 
-function github(path: string, ...args: string[]) {
+export function github(path: string, ...args: string[]) {
   const result = Bun.spawnSync(["gh", "api", "--allow-escape-sequences", `repos/${repo}/${path}`, ...args], {
     stdin: "ignore",
   });
