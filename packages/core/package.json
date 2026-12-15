@@ -1,6 +1,6 @@
 {
   "name": "@armada/core",
-  "version": "14.23.1",
+  "version": "14.23.2",
   "private": true,
   "type": "module",
   "sideEffects": false,

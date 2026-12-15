@@ -1,5 +1,12 @@
 # Changelog
 
+## [14.23.2](https://github.com/The-Vibe-Company/armada/compare/v14.23.1...v14.23.2) (2026-12-15)
+
+
+### Bug Fixes
+
+* **release:** verify the deployed commit on production health events ([#4735](https://github.com/The-Vibe-Company/armada/issues/4735)) ([a4075db](https://github.com/The-Vibe-Company/armada/commit/a4075dbe5af479c20de350073baca5da170abc74))
+
 ## [14.23.1](https://github.com/The-Vibe-Company/armada/compare/v14.23.0...v14.23.1) (2026-12-15)
 
 
