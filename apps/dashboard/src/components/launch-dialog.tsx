@@ -49,7 +49,8 @@ import {
   compactResetTime,
   type LaunchAccounts,
 } from "@/lib/model-accounts";
-import { type TemplateLaunchTarget, templatePlacementId } from "@/lib/template-launch";
+import { templatePlacementId } from "@/lib/template-fields";
+import type { TemplateLaunchTarget } from "@/lib/template-launch";
 
 function LaunchFormLoading() {
   return <LaunchDialogHeader title="Launch a sandbox" description="Loading launch options…" />;

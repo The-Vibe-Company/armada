@@ -1,8 +1,8 @@
 import { SANDBOX_PLACEMENT_LABELS, type SandboxPlacementProviderId } from "@armada/core";
 import { capabilities } from "@armada/core/machine-capabilities";
 import type { LaunchStartTarget } from "./launch-picker";
-import { type TemplateLaunchTarget, templatePlacementId } from "./template-launch";
-import { ttlOptions } from "./templates";
+import { templatePlacementId, ttlOptions } from "./template-fields";
+import type { TemplateLaunchTarget } from "./template-launch";
 
 export function composerChips(
   provider: SandboxPlacementProviderId,

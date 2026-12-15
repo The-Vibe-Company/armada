@@ -1,6 +1,7 @@
 import { repositoryIdentity } from "@armada/core/launch-workdir";
 import type { LaunchStartTarget } from "./launch-picker";
-import { type TemplateLaunchTarget, templatePlacementId } from "./template-launch";
+import { templatePlacementId } from "./template-fields";
+import type { TemplateLaunchTarget } from "./template-launch";
 
 export function launchRepositoryChoices(starts: readonly LaunchStartTarget[]) {
   const choices = new Map<string, number>();

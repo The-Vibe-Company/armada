@@ -18,7 +18,7 @@ import { Sheet, SheetContent, SheetTitle, SheetTrigger } from "@/components/ui/s
 import { Textarea } from "@/components/ui/textarea";
 import { launchSendLabel, launchStopLabel, prioritizeRepositoryHold } from "@/lib/launch-composer";
 import type { LaunchStartTarget } from "@/lib/launch-picker";
-import { ttlOptions } from "@/lib/templates";
+import { ttlOptions } from "@/lib/template-fields";
 import { cn } from "@/lib/utils";
 
 const ChipFocus = createContext<{

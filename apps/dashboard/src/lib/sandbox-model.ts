@@ -1,5 +1,5 @@
 import type { Harness } from "@armada/core";
-import { modelLabel } from "./templates";
+import { modelLabel } from "./template-fields";
 
 const DEFAULT_MODEL_ALIAS = "default";
 const DEFAULT_MODEL_LABEL = "Account default";

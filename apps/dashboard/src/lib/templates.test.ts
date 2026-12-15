@@ -1,5 +1,6 @@
 import { describe, expect, spyOn, test } from "bun:test";
 import { createTemplateControl, LAUNCH_TIMEOUT_MS } from "./control.ts";
+import { ttlOptions } from "./template-fields.ts";
 import { launchTarget } from "./template-launch.ts";
 import {
   agentSummary,
@@ -14,7 +15,6 @@ import {
   templateRequest,
   templateState,
   ttlChoice,
-  ttlOptions,
 } from "./templates.ts";
 
 const ORG = "00000000-0000-4000-8000-000000000010";
@@ -510,4 +510,68 @@ test("template launch reasons distinguish unavailable and uncertain outcomes wit
   expect(launchReason("allocation_or_start_unknown")).toContain("uncertain");
   expect(launchReason("environment_snapshot_unavailable")).toContain("Template snapshot is unavailable or retired");
   expect(launchReason("private_value")).not.toContain("private_value");
+});
+
+describe("ordered template accounts", () => {
+  const shared = {
+    scope: "org" as const,
+    isDefault: false,
+    status: "active" as const,
+    expiresAt: null,
+    updatedAt: "2026-11-11T00:00:00.000Z",
+    version: 3,
+  };
+  const accounts = {
+    state: "ready" as const,
+    now: Date.parse(shared.updatedAt),
+    orgName: "Acme",
+    accounts: [
+      { ...shared, id: ALICE, name: "Plan", kind: "claude_oauth" as const },
+      { ...shared, id: SHARED, name: "Key", kind: "anthropic" as const, scope: "user" as const },
+    ],
+  };
+  const source = { ...lookups, accounts };
+  const first = { credentialId: ALICE, credentialVersion: 3, thresholdPercent: 50 };
+  const second = { credentialId: SHARED, credentialVersion: 3, model: "claude-sonnet-4-6" };
+  const accountSteps = [first, second];
+
+  test("a revision keeps the exact order, model override and thresholds through the editor and launch", () => {
+    const saved = parseRevision({ ...revision, definition: { ...definition, accountSteps } });
+    expect(saved?.definition.accountSteps).toEqual(accountSteps);
+    const target = launchTarget({ ...header, scope: "personal", revision: saved }, [], source);
+    expect(target?.definition.accountSteps).toEqual(accountSteps);
+    const reversed = [second, first];
+    const edited = templateRequest(form({ accountSteps: JSON.stringify(reversed) }), source, saved?.definition);
+    expect(edited.ok && edited.value.definition.accountSteps).toEqual(reversed);
+    expect(templateRequest(form(), source, saved?.definition).ok).toBe(false);
+    expect(templateRequest(form({ accountSteps: "" }), source, saved?.definition).ok).toBe(true);
+  });
+
+  test("malformed or conflicting choices never degrade to the launcher's default", () => {
+    for (const broken of [
+      { accountSteps: [] },
+      { accountSteps: [{ ...first, thresholdPercent: 101 }] },
+      { accountSteps, modelAccount: { id: ALICE, version: 3 } },
+    ]) {
+      expect(parseRevision({ ...revision, definition: { ...definition, ...broken } })).toBeNull();
+    }
+    const fields = form({ accountSteps: JSON.stringify(accountSteps) });
+    expect(templateRequest(fields, lookups).ok).toBe(false);
+    expect(templateRequest({ ...fields, scope: "org" }, source).ok).toBe(false);
+    expect(templateRequest({ ...fields, credential: ALICE }, source).ok).toBe(false);
+    for (const bad of [
+      "[",
+      "[]",
+      JSON.stringify([first, first]),
+      JSON.stringify([{ ...second, thresholdPercent: 90 }]),
+      JSON.stringify([{ ...first, credentialVersion: 2 }]),
+    ])
+      expect(templateRequest(form({ accountSteps: bad }), source).ok).toBe(false);
+  });
+
+  test("quota and cost refusals give actionable guidance even with a conflict status", () => {
+    expect(templateFailure(409, "", "account_low_quota")).toContain("threshold");
+    expect(templateFailure(409, "", "budget_exhausted")).toContain("spending limit");
+    expect(templateFailure(409, "", "pricing_unknown")).toContain("pricing");
+  });
 });
