@@ -13,8 +13,10 @@ so the package has no dependencies.
 1. Merge conventional commits (`feat`, `fix`, breaking changes) into `main`.
 2. The Release workflow runs Release Please and opens or updates `chore(release): <version>`.
    It updates the root package, every workspace package, the changelog and the release manifest.
-   The workflow also synchronizes Bun's lockfile and explicitly dispatches CI on that PR's branch.
-   This explicit dispatch matters: PRs and pushes created with `GITHUB_TOKEN` do not trigger ordinary CI.
+   The workflow also synchronizes Bun's lockfile. Review the final head after
+   that step and approve its pending **CI** run on the PR. GitHub requires
+   [approval for bot-created PR runs](https://docs.github.com/en/actions/concepts/security/github_token).
+   A separate manual CI dispatch leaves the PR approval pending.
 3. Review and merge the version PR after its checks pass. The Release workflow freezes a
    same-version main SHA and validates it. It creates the tag and GitHub release after
    the build and exact-source staging smoke pass.
