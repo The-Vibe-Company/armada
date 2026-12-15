@@ -27,9 +27,11 @@ import { tokenOperations } from "./tokens.ts";
 
 export * from "./account-borrows.ts";
 export {
+  type ApiBudgetSummary,
   accountOperations,
   antigravityLoginOperations,
   antigravityLoginPath,
+  apiBudgetSettings,
   budgetResetSchema,
   isAntigravityLoginPath,
 } from "./accounts.ts";
