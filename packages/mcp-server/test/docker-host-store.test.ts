@@ -13,6 +13,7 @@ import type { DockerHostPollResponse } from "../../core/src/docker-host-wire.ts"
 import { DockerMachineError } from "../../core/src/docker-machine.ts";
 import { type Api, type Executor, type State, type Store, tick } from "../../docker-host/src/daemon.ts";
 import { httpApi } from "../../docker-host/src/host.ts";
+import { templatePauseTarget } from "../src/account-template-pause.ts";
 import { createTurnDispatchJob } from "../src/account-turn-dispatch.ts";
 import { createAccountTurnQueue } from "../src/account-turn-queue.ts";
 import { admitDockerDisk, DockerHostDraining } from "../src/docker-capacity.ts";
@@ -4060,4 +4061,87 @@ test("only the service role can read and insert Docker Machine bindings, and can
     { role: "authenticated", readable: false, insertable: false, rewritable: false },
     { role: "service_role", readable: true, insertable: true, rewritable: false },
   ]);
+});
+
+test("only the exact template checkpoint carries queued Docker messages into the retained generation", async () => {
+  const a = await machineBootstrapFixture();
+  const boot = await store.poll(
+    a.hostToken,
+    a.installationId,
+    undefined,
+    false,
+    undefined,
+    undefined,
+    null,
+    null,
+    [],
+    null,
+    false,
+    false,
+    false,
+    true,
+  );
+  const session = await a.enrol();
+  await store.complete(a.hostToken, a.installationId, { requestId: boot!.requestId, outcome: "completed" });
+  const credential = randomUUID();
+  await sql.query("insert into credentials(id,scope,owner_id,kind,value_enc) values($1,'user',$2,'openai',$3)", [
+    credential,
+    a.owner.userId,
+    await encryptSecret("fixture", key),
+  ]);
+  await sql.query(
+    "update sandboxes set credential_id=$2,credential_version=1,model='gpt-5.4',reasoning_effort='high' where id=$1",
+    [a.sandboxId, credential],
+  );
+  await sql.query("update docker_hosts set restore_recovery_supported=true where id=$1", [a.hostId]);
+  const definition = {
+    provider: "docker",
+    model: "gpt-5.4",
+    harness: "codex",
+    reasoningEffort: "high",
+    accountSteps: [{ credentialId: credential, credentialVersion: 1 }],
+  };
+  await sql.query(
+    `with t as (insert into launch_templates(org_id,owner_id,scope,name) values($1,$2,'personal','Ordered') returning id),
+      r as (insert into launch_template_revisions(template_id,revision,definition,digest,created_by)
+        select id,1,$3,repeat('a',64),$2 from t returning id,template_id)
+    insert into template_launch_requests(actor_id,org_id,client_key,digest,template_id,revision_id,manifest,sandbox_id,state)
+      select $2,$1,'order',repeat('a',64),r.template_id,r.id,jsonb_build_object('definition',$3::jsonb,
+        'actorId',$2::uuid,'actorEpoch',1,'templateId',r.template_id,'revisionId',r.id),$4,'succeeded' from r`,
+    [a.owner.orgId, a.owner.userId, JSON.stringify(definition), a.sandboxId],
+  );
+  const turns = createAccountTurnQueue(sql, key);
+  const caller = { ...a.owner, via: "service" as const, orgs: [{ orgId: a.owner.orgId, role: "member" as const }] };
+  const first = randomUUID();
+  for (const request_id of [first, randomUUID()])
+    await turns.accept(caller, { id: a.sandboxId, prompt: "follow up", request_id });
+  const target = await templatePauseTarget(sql, a.sandboxId, first, "1");
+  if (!target) throw Error("No pause target");
+  const other = randomUUID();
+  await sql.query(
+    "insert into runtime_checkpoints(sandbox_id,epoch,request_id,watermark,completed_at) values($1,$2,$3,0,now())",
+    [a.sandboxId, session.epoch, other],
+  );
+  await denied(store.enqueueStop(a.owner, a.sandboxId, other, { checkpoint: other }));
+  const checkpoint = target.checkpoint;
+  await sql.query("update runtime_checkpoints set request_id=$2 where sandbox_id=$1", [a.sandboxId, checkpoint]);
+  await store.enqueueStop(a.owner, a.sandboxId, checkpoint, { checkpoint });
+  await runDockerStop(sql, key, a.sandboxId);
+  const stop = await store.poll(a.hostToken, a.installationId);
+  expect(stop?.operation).toBe("stop");
+  await store.complete(a.hostToken, a.installationId, {
+    requestId: stop!.requestId,
+    outcome: "completed",
+    machineId: a.machine.machineId,
+  });
+  await runDockerStop(sql, key, a.sandboxId);
+  const { rows } = await sql.query(
+    `select q.state, q.queued_generation=s.lifecycle_generation as current_receipt,
+    j.generation=s.lifecycle_generation as current_job, s.status from account_turn_queue q join sandboxes s on s.id=q.sandbox_id
+    join jobs j on j.sandbox_id=q.sandbox_id and j.kind='turn_dispatch' and j.idem_key::jsonb->>5=q.request_id::text
+    where q.sandbox_id=$1`,
+    [a.sandboxId],
+  );
+  expect(rows).toEqual(Array(2).fill({ state: "queued", current_receipt: true, current_job: true, status: "stopped" }));
+  await sql.query("delete from jobs where sandbox_id=$1 and kind='turn_dispatch'", [a.sandboxId]);
 });
