@@ -17,6 +17,17 @@ export const TEMPLATE_PAUSE_HEAD = `q.sandbox_id=s.id and q.owner_id=s.owner_id 
     and exists(select 1 from public.template_launch_requests r where r.sandbox_id=s.id and r.actor_id=s.owner_id
       and r.org_id=s.org_id and r.state='succeeded' and r.manifest->'definition' ? 'accountSteps')`;
 
+export async function hasTemplatePause(tx: Sql, id: string, requestId?: string) {
+  const { rows } = await tx.query(
+    `select 1 from public.runtime_checkpoints p join public.runtime_enrolments e using(sandbox_id,epoch)
+        join public.sandboxes s on s.id=e.sandbox_id join public.account_turn_queue q on q.sandbox_id=s.id
+        where s.id=$1 and ($2::uuid is null or q.request_id=$2) and p.request_id=${TEMPLATE_PAUSE_ID}
+          and not p.merge_stop and ${TEMPLATE_PAUSE_HEAD}`,
+    [id, requestId ?? null],
+  );
+  return rows.length > 0;
+}
+
 export async function carryPausedTurns(tx: Sql, id: string, generation: number | string) {
   const { rows } = await tx.query<{ request_id: string }>(
     `update public.account_turn_queue q set queued_generation=$2

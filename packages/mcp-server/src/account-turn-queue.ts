@@ -10,6 +10,8 @@ import {
   type Sql,
   VaultError,
 } from "@armada/core/server";
+import { hasTemplatePause } from "./account-template-pause.ts";
+import { hasTemplateSteps } from "./account-template-turn.ts";
 import { IDLE_STOP_PENDING, LAUNCH_PENDING, TURN_LIFECYCLE_WAITING, UNSETTLED_TASK } from "./account-turn-dispatch.ts";
 import type { Caller } from "./caller.ts";
 import { DOCKER_SEND_REFUSAL, DOCKER_SEND_REQUEST } from "./docker-send-request-schema.ts";
@@ -149,9 +151,11 @@ export function createAccountTurnQueue(sql: Sql, key: string) {
           credential_version: number;
           org_id: string;
           launch_setup_state: string | null;
+          ordered: boolean;
         }>(
           `select s.status,s.status_reason,s.preservation_note,s.expires_at,s.harness,s.provider,s.boat_runtime,
                   s.runtime_transport,s.model,s.reasoning_effort,s.credential_id,s.credential_version,s.org_id,
+                  (not $3::boolean and ${hasTemplateSteps("s.id")}) as ordered,
                   case when not $3::boolean then (
                     select j.state from public.jobs j where j.idem_key=${modalLaunchSetupKeySql()}
                   ) end as launch_setup_state
@@ -253,7 +257,8 @@ export function createAccountTurnQueue(sql: Sql, key: string) {
          and ((scope='user' and owner_id=$3) or (scope='org' and owner_id=$4)) for update`,
         [target.credential_id, target.credential_version, caller.userId, target.org_id],
       );
-      if (!credential.rows.length) throw new VaultError("not_found", "Pinned account is no longer authorized.");
+      if (!credential.rows.length && !target.ordered)
+        throw new VaultError("not_found", "Pinned account is no longer authorized.");
       if (initialLaunch) {
         const { rows: sandboxes } = await tx.query(
           `select id from public.sandboxes
@@ -309,7 +314,7 @@ export function createAccountTurnQueue(sql: Sql, key: string) {
               [input.id],
             )
           ).rows[0];
-          if (checkpoint)
+          if (checkpoint && !(target.ordered && !checkpoint.merge_stop && (await hasTemplatePause(tx, input.id))))
             throw new VaultError(
               "conflict",
               checkpoint.merge_stop
