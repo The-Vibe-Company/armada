@@ -503,11 +503,14 @@ test("the release image builds the verified baseline independently of the runtim
   const baseline = stages.find((stage) => stage.startsWith("tools AS baseline\n"));
   const runtime = stages.find((stage) => stage.startsWith("tools AS build\n"));
   const image = stages.at(-1);
-  expect(baseline).toContain("console.log(snapshotBaselineInstall()); console.log(snapshotBaselineVerify)");
+  expect(baseline).toContain('Bun.write("/snapshot-baseline.sh", snapshotBaselineInstall())');
+  expect(baseline).toContain('Bun.write("/verify.sh", snapshotBaselineVerify)');
   expect(baseline).not.toContain("from=build");
   expect(runtime).toContain("bun scripts/publish-runtime-artifacts.ts --runtime-only");
   expect(image).toContain("from=baseline,source=/snapshot-baseline.sh,target=/snapshot-baseline.sh");
   expect(image).toContain("/bin/sh /snapshot-baseline.sh");
   expect(image).toContain("COPY --from=build /src/dist/runtime-artifacts");
   expect(image).toContain("COPY --from=build /src/dist/runtime-manifests");
+  expect(image).toMatch(/ARG BASELINE_UTC_DAY\nRUN .*source=\/snapshot-baseline.sh/);
+  expect(image).toMatch(/COPY .*runtime-manifests\nRUN .*source=\/verify.sh.*\/bin\/sh \/verify.sh/);
 });

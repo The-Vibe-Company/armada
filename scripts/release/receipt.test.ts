@@ -1,5 +1,25 @@
 import { expect, test } from "bun:test";
-import { migrationChanges, protocolChange, surfaceBreaks } from "./receipt";
+import { cacheDigest, migrationChanges, productionReceipt, protocolChange, surfaceBreaks } from "./receipt";
+
+test("the sandbox cache accepts only a production digest bound to the exact stable tag and commit", () => {
+  const sha = "a".repeat(40);
+  const imageDigest = `sha256:${"f".repeat(64)}`;
+  const record = { version: "2.0.0", sha, imageDigest };
+  expect(cacheDigest(productionReceipt(record, "v2.0.0", sha))).toBe(imageDigest);
+  for (const [tag, commit] of [
+    ["v2.0.1", sha],
+    ["v2.0.0-beta", sha],
+    ["v2.0.0", "b".repeat(40)],
+  ] as const)
+    expect(cacheDigest(productionReceipt(record, tag, commit))).toBeUndefined();
+  for (const invalid of [
+    null,
+    {},
+    { ...record, imageDigest: "latest" },
+    { ...record, imageDigest: `${imageDigest},other` },
+  ])
+    expect(cacheDigest(productionReceipt(invalid, "v2.0.0", sha))).toBeUndefined();
+});
 
 test("migration receipt includes SQL applied in this attempt and by a prior attempt", () => {
   const baseline = "20261117090000";

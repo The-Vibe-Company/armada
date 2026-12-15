@@ -36,6 +36,7 @@ jobs:
       check-run: ${{ steps.receipts.outputs.check }}
       binary-run: ${{ steps.artifacts.outputs.run }}
       staging-digest: ${{ steps.receipts.outputs.staging-digest }}
+      cache-digest: ${{ steps.receipts.outputs.cache-digest }}
       production-run: ${{ steps.receipts.outputs.production }}
       npm-run: ${{ steps.receipts.outputs.npm }}
       version: ${{ steps.version.outputs.version }}
@@ -110,6 +111,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_SHA: ${{ steps.version.outputs.sha }}
+          RELEASE_VERSION: ${{ steps.version.outputs.version }}
         run: |
           gh api --paginate "repos/$GITHUB_REPOSITORY/commits/$RELEASE_SHA/status?per_page=100" \
             | jq -es --arg sha "$RELEASE_SHA" '
@@ -117,6 +119,9 @@ jobs:
                 then {sha: $sha, statuses: [.[].statuses[]]}
                 else error("Release status response did not match source SHA") end' \
             | bun .release-tools/scripts/release/stage-skip.ts receipts
+          if ! timeout 10s bun .release-tools/scripts/release/receipt.ts sandbox-cache >> "$GITHUB_OUTPUT"; then
+            echo "::notice::Previous sandbox cache unavailable. Building without an import."
+          fi
       - name: Check reusable binary artifacts
         id: artifacts
         if: steps.receipts.outputs.binaries != ''
@@ -330,6 +335,7 @@ jobs:
           SHA: ${{ needs.release-metadata.outputs.sha }}
           MODE: ${{ needs.release-metadata.outputs.mode }}
           BINARY_RUN: ${{ needs.release-metadata.outputs.binary-run }}
+          CACHE_DIGEST: ${{ needs.release-metadata.outputs.cache-digest }}
         run: |
           set -euo pipefail
           registry=ghcr.io/the-vibe-company/armada-sandbox
@@ -346,7 +352,12 @@ jobs:
           if [[ "$MODE" != recover && -z "$BINARY_RUN" && -z "$digest" ]]; then
             echo "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
             trap 'docker logout ghcr.io' EXIT
+            cache=()
+            if [[ "$CACHE_DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]; then
+              cache=(--cache-from "type=registry,ref=$registry@$CACHE_DIGEST")
+            fi
             docker buildx build --platform linux/amd64 --file images/sandbox/Dockerfile \
+              --cache-to type=inline "${cache[@]}" --build-arg "BASELINE_UTC_DAY=$(date -u +%F)" \
               --tag "$registry:$candidate" --push --metadata-file /tmp/sandbox-metadata.json .
             digest=$(jq -er '."containerimage.digest"' /tmp/sandbox-metadata.json)
           fi

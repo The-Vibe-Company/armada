@@ -123,7 +123,14 @@ function lines(value: string) {
   return value.split("\n").filter(Boolean);
 }
 
-function previousProductionHistory(ref: string, tag: string) {
+export function productionReceipt(input: unknown, tag: string, sha: string) {
+  const receipt = object(input);
+  if (!stableTag.test(tag) || !/^[a-f0-9]{40}$/.test(sha) || receipt.version !== tag.slice(1) || receipt.sha !== sha)
+    return null;
+  return receipt;
+}
+
+function previousReceipt(tag: string) {
   const result = Bun.spawnSync([
     "gh",
     "release",
@@ -141,10 +148,12 @@ function previousProductionHistory(ref: string, tag: string) {
   } catch {
     return null;
   }
-  const history: unknown = receipt.productionMigrationHistory;
+  return productionReceipt(receipt, tag, git("rev-parse", `refs/tags/${tag}^{commit}`));
+}
+
+function previousProductionHistory(tag: string) {
+  const history = previousReceipt(tag)?.productionMigrationHistory;
   if (
-    receipt.version !== tag.slice(1) ||
-    receipt.sha !== git("rev-parse", `${ref}^{commit}`) ||
     !Array.isArray(history) ||
     !history.every((version): version is string => typeof version === "string" && migrationVersion.test(version))
   )
@@ -152,7 +161,21 @@ function previousProductionHistory(ref: string, tag: string) {
   return history;
 }
 
-if (import.meta.main) {
+export function cacheDigest(receipt: Record<string, unknown> | null) {
+  const digest = receipt?.imageDigest;
+  return typeof digest === "string" && /^sha256:[a-f0-9]{64}$/.test(digest) ? digest : undefined;
+}
+
+if (import.meta.main && process.argv[2] === "sandbox-cache") {
+  const { RELEASE_SHA: sha, RELEASE_VERSION: version } = process.env;
+  if (!sha || !version || !stableTag.test(`v${version}`) || git("rev-parse", "HEAD") !== sha)
+    throw new Error("Invalid sandbox cache context");
+  const previous = lines(git("tag", "--merged", sha, "--list", "v*", "--sort=-version:refname")).find(
+    (tag) => stableTag.test(tag) && tag !== `v${version}`,
+  );
+  const digest = previous && cacheDigest(previousReceipt(previous));
+  if (digest) console.log(`cache-digest=${digest}`);
+} else if (import.meta.main) {
   const { RELEASE_SHA: sha, RELEASE_VERSION: version, RELEASE_RECEIPT_DIR: directory } = process.env;
   if (!sha || !version || !directory || !stableTag.test(`v${version}`) || git("rev-parse", "HEAD") !== sha)
     throw new Error("Invalid release receipt context");
@@ -171,7 +194,7 @@ if (import.meta.main) {
     ),
   );
   if (!serverDeployment || !dashboardDeployment || !pin) throw new Error("Missing deployment evidence");
-  const previousHistory = ref && previous ? previousProductionHistory(ref, previous) : null;
+  const previousHistory = previous ? previousProductionHistory(previous) : null;
   const productionMigrationHistory = parseMigrationHistory(after ?? "").remote;
   const migrations = migrationChanges(
     previousHistory,
