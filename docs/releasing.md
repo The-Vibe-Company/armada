@@ -17,8 +17,11 @@ so the package has no dependencies.
    that step and approve its pending **CI** run on the PR. GitHub requires
    [approval for bot-created PR runs](https://docs.github.com/en/actions/concepts/security/github_token).
    A separate manual CI dispatch leaves the PR approval pending.
-3. Review and merge the version PR after its checks pass. The Release workflow freezes a
-   same-version main SHA and validates it. It creates the tag and GitHub release after
+3. Review the version PR and run `bun scripts/release/readiness.ts train` before
+   enqueueing it. Wait for the [ordinary staging result](post-deploy-smoke.md#ordinary-main-smoke-status)
+   on current main and the version PR checks. Repeat if main changes.
+   The Release workflow freezes and validates a same-version main SHA.
+   It creates the tag and GitHub release after
    the build and exact-source staging smoke pass.
 4. After release metadata validates the version and source SHA, `check` runs lint, typecheck,
    release-only contracts and the named sentinel files in parallel with sandbox image preparation.
@@ -79,33 +82,41 @@ candidate SHA from release metadata. After the report is green, approve only
 `production-deploy` through the
 [pending deployments API](https://docs.github.com/en/rest/actions/workflow-runs#review-pending-deployments-for-a-workflow-run).
 Use the coordinator's authenticated GitHub CLI session with Actions read and
-Deployments write access. Set `run_id` to the numeric ID of the release run
-and `release_sha` to the SHA from the green report. The command checks the
-candidate in the release metadata job logs because the workflow trigger SHA can
-differ from the tested candidate.
+Deployments write access. Set `run_id` to the numeric Release run ID. Once
+the metadata job passes, use its exact candidate for the fixture run. The
+trigger commit can differ. The E2E run can overlap image preparation and smoke.
 
 ```bash
-repo="The-Vibe-Company/armada"
-run="repos/$repo/actions/runs/$run_id"
-pending="$run/pending_deployments"
-metadata_job=$(gh api --paginate "$run/jobs" --jq \
-  '.jobs[] | select((.name | split(" / ") | last) == "Validate the release version and source SHA" and .conclusion == "success") | .id')
-candidate_sha=$(gh api "repos/$repo/actions/jobs/$metadata_job/logs" |
-  sed -nE 's/^.*Release candidate SHA: ([0-9a-f]{40})[[:space:]]*$/\1/p')
-environment_id=$(gh api "$pending" --jq \
-  '.[] | select(.environment.name == "production-deploy" and .current_user_can_approve) | .environment.id')
-if [[ "$environment_id" =~ ^[0-9]+$ && "$candidate_sha" =~ ^[0-9a-f]{40}$ &&
-      "$candidate_sha" == "$release_sha" ]]; then
-  printf '{"environment_ids":[%s],"state":"approved","comment":"E2E journeys green for %s"}\n' \
-    "$environment_id" "$release_sha" | gh api --method POST "$pending" --input -
-else
-  echo "Approval requires a pending production-deploy and a matching tested SHA." >&2
-fi
+candidate=$(bun scripts/release/readiness.ts candidate "$run_id") &&
+  git switch --detach "$candidate" &&
+  bun run e2e
+```
+
+Fetch main first and use a clean checkout with dependencies installed. At the
+approval prompt, prepare the payload from that run and the local report.
+This read-only command verifies the candidate again, checks for a staging
+incident, and requires a complete desktop and phone pass without retries. The
+payload records the report ID, SHA-256, journey counts and source commit.
+
+```bash
+approval_run="$run_id"
+approval=$(bun scripts/release/readiness.ts approval "$approval_run") && printf '%s\n' "$approval"
+```
+
+Review the evidence, then explicitly submit the approval to the same run.
+
+```bash
+printf '%s\n' "${approval:?Missing reviewed evidence}" |
+  gh api --method POST "repos/The-Vibe-Company/armada/actions/runs/${approval_run}/pending_deployments" --input -
 ```
 
 Record the report and approval with the release run. If the journeys fail or
 the coordinator cannot approve within the window, cancel the run to release
 the lock and use the recovery procedure once the cause is resolved.
+If an ordinary smoke failure arrives after enqueueing, let live pinned smoke
+and cleanup finish. At the approval prompt, cancel the waiting run so ordinary
+staging can acquire the shared lock. After the incident clears, recover the
+same version and SHA using the authenticated stage receipts.
 For the first five releases using the gate, record the time from version PR
 merge to successful npm publication, including the approval window. The median
 target is at most 60 minutes.
