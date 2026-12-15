@@ -159,6 +159,35 @@ test("durable actor handlers scope membership, queue idempotently, and reuse sig
     sandbox_id: child.sandboxId,
   });
 
+  const quotaRequest = async (idempotencyKey: string, receipt: Record<string, string>) => {
+    const requestKey = childKey(key, actor, idempotencyKey);
+    const digest = hash(JSON.stringify({ id: templateId, org: actor.orgId, prompt: childRequest.prompt, requestKey }));
+    await db.query(
+      `insert into template_launch_requests(org_id,actor_id,client_key,digest,template_id,revision_id,manifest,sandbox_id,state,result)
+       select org_id,actor_id,$1,$2,template_id,revision_id,manifest,gen_random_uuid(),$3,$4::jsonb
+       from template_launch_requests where sandbox_id=$5`,
+      [requestKey, digest, receipt.state, JSON.stringify(receipt), child.sandboxId],
+    );
+    return () => request(ops.selfSpawnChild.route.path, bearer, { ...childRequest, idempotencyKey });
+  };
+  const failed = { state: "failed", failureCode: "account_low_quota" };
+  const refused = await quotaRequest("child-quota-replay", {
+    ...failed,
+    vaultCode: "account_low_quota",
+    message: "Account detail",
+  });
+  const result = await quotaRequest("child-quota-receipt", failed);
+  for (const replay of [refused, refused, result]) {
+    const response = await replay();
+    expect([response?.status, await response?.json()]).toEqual([
+      409,
+      { error: { code: "account_low_quota", message: "The child template's model account has insufficient quota." } },
+    ]);
+  }
+  expect(ops.selfSpawnChild.errors).toContain("account_low_quota");
+  const pending = await quotaRequest("child-pending-receipt", { ...failed, state: "claimed" });
+  expect((await pending())?.status).toBe(503);
+
   const secret = "fixture";
   await db.query(
     `insert into outbound_webhook_endpoints(org_id,url,secret_enc)
