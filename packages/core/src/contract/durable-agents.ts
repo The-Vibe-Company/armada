@@ -219,6 +219,7 @@ export const durableAgentOperations = {
   selfSpawnChild: {
     ...selfOperation,
     name: "selfSpawnChild",
+    errors: [...errors, "account_low_quota"],
     route: { method: "POST", path: "/api/v1/actors/self/children" },
     input: { body: selfSpawnChildRequest, maxBodyBytes: CONTROL_BODY_MAX_BYTES },
     output: selfSpawnChildResponse,

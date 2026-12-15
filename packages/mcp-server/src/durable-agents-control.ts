@@ -7,6 +7,7 @@ import { apiFailureCode } from "./api-failure.ts";
 import type { Caller } from "./caller.ts";
 import { bearerToken } from "./caller.ts";
 import { authenticatedControlCaller, selectedCaller, Unauthorized } from "./control-caller.ts";
+import { VAULT_STATUS } from "./control-response.ts";
 import { childKey } from "./durable-agents-children.ts";
 import { durableSource, requestDurableIdle } from "./durable-agents-jobs.ts";
 import { type Actor, durableStore, unavailable } from "./durable-agents-store.ts";
@@ -95,6 +96,9 @@ export function durableRoutes({ sql, config, jobs, handlerOptions, control, temp
             prompt,
           };
           const child = await templates.command(caller, "launch", launch, { ...runtime, fenceAdmission });
+          if (child.state === "failed" && child.failureCode === "account_low_quota") {
+            throw new VaultError("account_low_quota", "Child launch refused.");
+          }
           if (child.state !== "succeeded") throw unavailable();
           return result(ops.selfSpawnChild.output.parse({ sandboxId: child.id }));
         }
@@ -157,6 +161,9 @@ export function durableRoutes({ sql, config, jobs, handlerOptions, control, temp
       if (error instanceof BodyTooLargeError) return failure("invalid", 413, "Request body too large.");
       if (error instanceof Unauthorized) return failure("unauthorized", 401, error.message);
       const code = apiFailureCode(error) ?? (error instanceof VaultError ? error.code : "internal");
+      if (code === "account_low_quota" && url.pathname === ops.selfSpawnChild.route.path) {
+        return failure(code, VAULT_STATUS[code], "The child template's model account has insufficient quota.");
+      }
       return failure(
         code,
         code in API_FAILURE_STATUS
