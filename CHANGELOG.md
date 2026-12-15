@@ -1,5 +1,25 @@
 # Changelog
 
+## [14.23.1](https://github.com/The-Vibe-Company/armada/compare/v14.23.0...v14.23.1) (2026-12-15)
+
+
+### Bug Fixes
+
+* **release:** check the staging and fixture evidence before production approval ([#4729](https://github.com/The-Vibe-Company/armada/issues/4729)) ([977e848](https://github.com/The-Vibe-Company/armada/commit/977e8488a29c99308012e03c8ce01573fc69e330))
+* **release:** report registry delays and isolate publication failures ([#4731](https://github.com/The-Vibe-Company/armada/issues/4731)) ([8da8990](https://github.com/The-Vibe-Company/armada/commit/8da89900a83b55420c108691706351a08272ef4b))
+* **release:** stop dispatching duplicate CI for version pull requests ([#4724](https://github.com/The-Vibe-Company/armada/issues/4724)) ([c3a4727](https://github.com/The-Vibe-Company/armada/commit/c3a4727c366671feaae89b5c89e48a11b0a2f57c))
+
+
+### Performance Improvements
+
+* **release:** build the sandbox baseline alongside runtime artifacts ([#4725](https://github.com/The-Vibe-Company/armada/issues/4725)) ([648b507](https://github.com/The-Vibe-Company/armada/commit/648b507cecbb6b1a1af2d37c76c6b8657de8a5aa))
+* **release:** install deployment clients while building the configuration validator ([#4728](https://github.com/The-Vibe-Company/armada/issues/4728)) ([cfb2272](https://github.com/The-Vibe-Company/armada/commit/cfb22724faebf11edf4de9b2d99d22f00ba03a7d))
+* **release:** keep pinned agent archives in a reusable sandbox image layer ([#4732](https://github.com/The-Vibe-Company/armada/issues/4732)) ([f3d9be4](https://github.com/The-Vibe-Company/armada/commit/f3d9be47fa00b093a2e925abb89bc31bc957adfa))
+* **release:** overlap shared account probes with idle expiry observation ([#4727](https://github.com/The-Vibe-Company/armada/issues/4727)) ([27cbe18](https://github.com/The-Vibe-Company/armada/commit/27cbe180d4b924c01fdc82f6d9eaae1799be86f3))
+* **release:** overlap the staging dashboard build with Railway health checks ([#4726](https://github.com/The-Vibe-Company/armada/issues/4726)) ([8f1208e](https://github.com/The-Vibe-Company/armada/commit/8f1208e58c7d6e2d4e449f588ff2e25d8c52bbd3))
+* **release:** reuse the verified sandbox baseline within a UTC day ([#4733](https://github.com/The-Vibe-Company/armada/issues/4733)) ([2da5217](https://github.com/The-Vibe-Company/armada/commit/2da5217c999b39d67cadc4b8dd897ea6e79c341e))
+* **release:** verify published packages against the original binary run in parallel ([#4734](https://github.com/The-Vibe-Company/armada/issues/4734)) ([b63b634](https://github.com/The-Vibe-Company/armada/commit/b63b6345cc406100f5f98390ef95702ffdfc13b7))
+
 ## [14.23.0](https://github.com/The-Vibe-Company/armada/compare/v14.22.1...v14.23.0) (2026-12-15)
 
 
