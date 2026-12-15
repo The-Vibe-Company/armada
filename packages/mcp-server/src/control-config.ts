@@ -15,6 +15,7 @@ import {
   githubInstallationAppFromEnv,
 } from "@armada/core/server";
 import { createAccountBorrows } from "./account-borrows.ts";
+import { createAccountBudgets } from "./account-budgets.ts";
 import { boatDeploymentId, dashboardOrigin, databasePoolMax } from "./config.ts";
 import type { ConfiguredControlOptions } from "./control.ts";
 import { createSqlCredentialList } from "./credential-list-sql.ts";
@@ -114,6 +115,7 @@ export function controlOptionsFromEnv(env: Record<string, string | undefined>): 
       launchCredentials(store, encryptionKey, undefined, modelAuth),
     ),
     invitations: new Invitations(sql, env.ARMADA_ENCRYPTION_KEY, invitationMailFromEnv(env)),
+    accountBudgets: createAccountBudgets(sql),
     accountBorrows: createAccountBorrows({ sql, store, mail: resendMailFromEnv(env) }),
     templates,
     skillDefaults: createSkillDefaultsService(sql),

@@ -20,6 +20,7 @@ import {
 } from "@armada/core/server";
 import { startBoatRuntime } from "@armada/provider-boat";
 import { createAccountBorrows } from "./account-borrows.ts";
+import { createAccountBudgets } from "./account-budgets.ts";
 import { repairHistoricalTurnModels } from "./account-model-upgrade.ts";
 import { createAccountTurnQueue } from "./account-turn-queue.ts";
 import { createAntigravityLogin } from "./antigravity-login.ts";
@@ -527,6 +528,7 @@ export async function createServerServices(env: Record<string, string | undefine
     modelUsage: createModelUsageApi(sql),
     goldenRetirements,
     invitations: new Invitations(sql, config.encryptionKey, invitationMail),
+    accountBudgets: createAccountBudgets(sql),
     accountBorrows: createAccountBorrows({ sql, store, mail: resendMail }),
     templates,
     skillDefaults: createSkillDefaultsService(sql),

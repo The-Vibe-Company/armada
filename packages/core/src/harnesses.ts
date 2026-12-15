@@ -83,6 +83,8 @@ export type ModelCredentialKind = (typeof HARNESS_CATALOG)[Harness]["credentialK
 export const MODEL_CREDENTIAL_KINDS: readonly ModelCredentialKind[] = [
   ...new Set(HARNESSES.flatMap((id) => [...HARNESS_CATALOG[id].credentialKinds])),
 ];
+export const METERED_CREDENTIAL_KINDS: readonly ModelCredentialKind[] = ["openai", "anthropic", "opencode", "morph"];
+
 export function harnessForCredential(kind: CredentialKind): Harness | undefined {
   return HARNESSES.find((id) => (HARNESS_CATALOG[id].credentialKinds as readonly CredentialKind[]).includes(kind));
 }

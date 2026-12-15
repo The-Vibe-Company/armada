@@ -1,5 +1,6 @@
 import type { Harness } from "./contract.ts";
 import type { CredentialKind } from "./database.types.ts";
+import { METERED_CREDENTIAL_KINDS } from "./harnesses.ts";
 import type { ModelPriceOverrides } from "./model-price-overrides.ts";
 import catalog from "./pricing/model-catalog.json";
 import { type TokenRates, validRates } from "./pricing/rates.ts";
@@ -244,7 +245,7 @@ export function createUsagePricingContext(input: {
     input.credentialKind === "claude_oauth" ||
     input.credentialKind === "zai"
       ? { billing: "subscription" as const }
-      : ["openai", "anthropic", "opencode", "morph"].includes(input.credentialKind ?? "")
+      : METERED_CREDENTIAL_KINDS.some((kind) => kind === input.credentialKind)
         ? { billing: "per_token" as const }
         : {}),
     credentialId: input.credentialId ?? null,

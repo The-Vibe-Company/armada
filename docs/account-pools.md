@@ -32,11 +32,15 @@ Keep the last exhaustion fact `{code, resetsAt}` for the account version that pr
 
 Admission binds the sandbox to the selected account and version. Sends and resumed work reauthorize the binding and apply admission limits to it. If it is exhausted, report the reset and keep the binding. A pool edit, provider error or exhausted account never switches a running turn or silently moves the next send to another account. Send-time failover is deferred under D5.
 
-## Monthly API spend cap
+## API budgets
 
-An optional USD cap belongs to each API account and applies across the callers and models using that account. Only org admins can change an org account's cap. Subscription accounts use capacity and exhaustion signals and have no USD cap. Aggregate spend by account ID and UTC calendar month. Credential rotation preserves the account's spend. Publish each frozen turn quote and its ledger increment atomically, counting a replay once. Attribute usage to the pinned account and the UTC month of turn completion. Track unpriced turns separately from priced spend.
+An account limit covers every use of one API account across models and templates, including direct launches. A template limit covers its API spend across all keys, revisions and sandboxes. Rotation of a credential preserves spend. Subscription usage contributes to neither limit. An owner may manage private limits. Only org admins can change shared limits. Members can see shared limits and totals.
 
-For a budgeted account, refuse a new launch or new turn when recorded spend is at least the cap. Return `budget_exhausted` and the first instant of the next UTC month. Unknown requested-model pricing or unresolved unpriced usage in that month's ledger makes enforcement unreliable, so admission fails closed with a pricing reason. A pool may choose a later eligible account. Report the spend as estimated USD and recommend the vendor's hard limit for billing enforcement.
+The dashboard uses personal login sessions for two administrative operations. `POST /api/v1/budgets/list` accepts `org` and `scope` (`account` or `template`). `POST /api/v1/budgets/set` also takes the resource `id` and a `budget` with `capUsd` as a decimal string and a `reset` schedule. A zero cap blocks new API work. A null budget removes the limit and retains the underlying usage history.
+
+Reset schedules use UTC. Use `{"frequency":"never"}` for all recorded history. For `once`, `daily`, `weekly` or `monthly`, supply an ISO `anchor` such as `2026-12-15T10:00:00.000Z`. Recurring schedules extend in both directions. Monthly dates clamp to the last day of short months. The server computes the current period on each read and admission. A turn completed exactly at the boundary belongs to the new period. Changing a schedule recalculates usage from the ledger. Older turns recorded only to the month count conservatively when their possible completion dates overlap the period. The summary identifies these as `approximateTurns`.
+
+Each frozen turn quote and its ledger increment are published atomically, counting a replay once. Refuse new API work when recorded spend is at least either applicable cap. A pool may select a later eligible account. Unknown model pricing or unresolved unpriced usage in an applicable period blocks budgeted API work. Spend is estimated USD. Use the vendor's hard limit for billing enforcement.
 
 In-flight turns may finish. The accepted overrun is their unposted cost, including turns admitted while a threshold-crossing quote is being published. Admission and quote publication must serialize their view of the account's ledger so new work sees a committed threshold crossing. The bound is the set of turns admitted before that crossing, with no fixed dollar bound.
 

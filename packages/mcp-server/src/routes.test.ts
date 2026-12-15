@@ -28,6 +28,8 @@ test("registered command routes preserve their HTTP methods and names", () => {
       "POST /auth/email/verify",
       "POST /auth/exchange",
       "POST /auth/refresh",
+      "POST /budgets/list",
+      "POST /budgets/set",
       "POST /creds/accounts/auth-capabilities",
       "POST /creds/accounts/default",
       "POST /creds/accounts/limits",
