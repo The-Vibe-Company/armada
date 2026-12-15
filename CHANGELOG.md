@@ -1,5 +1,28 @@
 # Changelog
 
+## [14.23.0](https://github.com/The-Vibe-Company/armada/compare/v14.22.1...v14.23.0) (2026-12-15)
+
+
+### Features
+
+* **core:** select template accounts by quota and shared API budgets ([#4705](https://github.com/The-Vibe-Company/armada/issues/4705)) ([4451f70](https://github.com/The-Vibe-Company/armada/commit/4451f70ad62266b71868289e21e934b6fb7d69e9))
+* **dashboard:** edit ordered accounts and thresholds on templates ([#4716](https://github.com/The-Vibe-Company/armada/issues/4716)) ([b8134e1](https://github.com/The-Vibe-Company/armada/commit/b8134e17483bcf98e812fde6a1e8dbe56d342f85))
+* **dashboard:** manage per-account and per-template API spending limits ([#4717](https://github.com/The-Vibe-Company/armada/issues/4717)) ([d05544a](https://github.com/The-Vibe-Company/armada/commit/d05544a2cc26ad2b80312d9fe8227f79ff7caecc))
+* **db:** record API budget limits and exact turn completion periods ([#4706](https://github.com/The-Vibe-Company/armada/issues/4706)) ([a6c5693](https://github.com/The-Vibe-Company/armada/commit/a6c5693bd11840befd84e1381dc8718ab44aa0ab))
+* **server:** bind retained template turns atomically at resume ([#4713](https://github.com/The-Vibe-Company/armada/issues/4713)) ([eafc318](https://github.com/The-Vibe-Company/armada/commit/eafc318f1cbeaaff7bc6c7bf55d3c2e0d0cb5b63))
+* **server:** check API budgets before dispatching new messages ([#4710](https://github.com/The-Vibe-Company/armada/issues/4710)) ([41d8f02](https://github.com/The-Vibe-Company/armada/commit/41d8f02ea6e77e73fa63c597ec4f33b04b695a93))
+* **server:** enforce both API budgets before reserving launch capacity ([#4709](https://github.com/The-Vibe-Company/armada/issues/4709)) ([cf4ae92](https://github.com/The-Vibe-Company/armada/commit/cf4ae924b95dd30070a54e1a959e55d895010c86))
+* **server:** manage account and template API budgets through personal sessions ([#4708](https://github.com/The-Vibe-Company/armada/issues/4708)) ([1c57d85](https://github.com/The-Vibe-Company/armada/commit/1c57d85f712cdbe2db7c4e242eeb6c8ecad2933b))
+* **server:** preserve queued template prompts across retained pauses ([#4714](https://github.com/The-Vibe-Company/armada/issues/4714)) ([c9d9edd](https://github.com/The-Vibe-Company/armada/commit/c9d9edd5b3b339d4e69ce95646c32676e025a2dd))
+* **server:** re-evaluate ordered templates before queued messages ([#4715](https://github.com/The-Vibe-Company/armada/issues/4715)) ([133d604](https://github.com/The-Vibe-Company/armada/commit/133d604fe3b762d6e695c9aacd9c3570be76a539))
+* **templates:** select ordered accounts and models for each launch ([#4711](https://github.com/The-Vibe-Company/armada/issues/4711)) ([afbec90](https://github.com/The-Vibe-Company/armada/commit/afbec90a4d296c3c002ee9f637aab5a612e4346e))
+
+
+### Bug Fixes
+
+* **dashboard:** expose Gemini spending limits and agent resume constraints ([#4720](https://github.com/The-Vibe-Company/armada/issues/4720)) ([69169e8](https://github.com/The-Vibe-Company/armada/commit/69169e881d6c6e65f594cfa5e201071d110cf2cd))
+* **server:** meter Gemini API keys separately from Google subscriptions ([#4719](https://github.com/The-Vibe-Company/armada/issues/4719)) ([65ec7ee](https://github.com/The-Vibe-Company/armada/commit/65ec7ee65320e6a0ee3f32f7a69c09278f6849e1))
+
 ## [14.22.1](https://github.com/The-Vibe-Company/armada/compare/v14.22.0...v14.22.1) (2026-12-15)
 
 
