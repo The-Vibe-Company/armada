@@ -1,7 +1,7 @@
 import { type AccountRefusal, API_FAILURE_HELP, type CredentialKind, type Harness } from "@armada/core";
 import { type ApiBudget, apiBudgetRefusal } from "@armada/core/accounts";
 import { METERED_CREDENTIAL_KINDS } from "@armada/core/harnesses";
-import { type CredentialBinding, type Sql, VaultError } from "@armada/core/server";
+import { type CredentialBinding, createSqlSandboxStore, type Sql, VaultError } from "@armada/core/server";
 import { BUDGET_COLUMNS, type BudgetRow, measureBudgets } from "./account-budgets.ts";
 import { unmeasuredUsage } from "./account-spend.ts";
 import { admittedTurnContexts } from "./turn-pricing.ts";
@@ -95,4 +95,18 @@ export async function checkApiBudget(
   const budgets = await lockApiBudgets(tx, [binding.credentialId], { sandboxId }, clock);
   const refusal = budgetRefusal(budgets, binding, model, pricing);
   if (refusal) throw budgetError(refusal);
+}
+
+export async function sandboxBudgetRefusal(
+  tx: Sql,
+  sandboxId: string,
+  binding: CredentialBinding,
+  harness: Harness,
+  model: string | null | undefined,
+  clock: () => number = Date.now,
+) {
+  const budgets = await lockApiBudgets(tx, [binding.credentialId], { sandboxId }, clock);
+  if (!budgets.template && !budgets.accounts.has(binding.credentialId)) return;
+  const book = await createSqlSandboxStore(tx, { turnModels: true }).captureUsagePricingContext!(sandboxId);
+  return budgetRefusal(budgets, binding, model ?? undefined, { harness, book });
 }

@@ -7,6 +7,7 @@ import {
   sandboxActivity,
   VaultError,
 } from "@armada/core/server";
+import { budgetError, meteredAccount, sandboxBudgetRefusal } from "./account-budget-admission.ts";
 import type { Caller } from "./caller.ts";
 import { createSqlData } from "./data.ts";
 import { createGoldenRuntimeEnvironment } from "./golden-runtime-environment.ts";
@@ -226,7 +227,12 @@ export function createRuntimeFollowup(
     }
     if (!sql.transaction) throw new VaultError("unavailable", "Runtime send requires transactional admission.");
     const admitted = await sql.transaction(async (tx) => {
-      await lockRuntimeAccount(tx, caller, found, "The pinned runtime account is no longer authorized.");
+      const accountKind = await lockRuntimeAccount(
+        tx,
+        caller,
+        found,
+        "The pinned runtime account is no longer authorized.",
+      );
       // Reuse this transaction; never hold its locks across a second connection or runtime I/O.
       const local = runtimeTransaction(tx);
       return createRuntimeEnrolments(local, key).withOwner(found.id, caller.userId, async (locked, scope) => {
@@ -377,6 +383,16 @@ export function createRuntimeFollowup(
             freshClaim: false,
             commandSaved: Boolean(saved),
           };
+        }
+        if (!fromQueue && meteredAccount(accountKind)) {
+          const refusal = await sandboxBudgetRefusal(
+            locked,
+            found.id,
+            { credentialId: found.credentialId!, credentialVersion: found.credentialVersion! },
+            found.harness,
+            found.model,
+          );
+          if (refusal) throw budgetError(refusal);
         }
         await createSqlData(locked)(caller).sandboxes.update(found.id, {
           turnActivity: "claim",

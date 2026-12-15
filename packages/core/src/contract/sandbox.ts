@@ -350,7 +350,7 @@ export const sandboxOperations = {
       mcpDescription:
         "Start a new turn, or set steer to redirect a running turn. Model and effort overrides apply only to new turns. " +
         "Runtime follow-up requires a request ID. Reuse that ID with identical input after uncertain delivery.",
-      errors: sandboxControlErrors,
+      errors: [...sandboxControlErrors, "budget_exhausted", "budget_unavailable", "pricing_unknown"],
       description:
         "Gives the agent its next instruction as a new turn. The first send of an idle sandbox opens its " +
         "conversation and later sends continue it. Launch another sandbox for a separate conversation. To redirect a turn that is " +
