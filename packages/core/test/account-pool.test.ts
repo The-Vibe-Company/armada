@@ -6,11 +6,14 @@ const now = Date.parse("2026-12-31T23:00:00Z");
 const pool: AccountPool = { harness: "codex", credentialIds: ["first", "second"], model: "pool-model" };
 const active: AccountCandidate = { scope: "user", version: 3, status: "active", harnesses: ["codex"] };
 const budget = {
-  capUsd: 500,
-  spentUsd: 499,
-  pricedModels: new Set(["pool-model", "requested-model"]),
+  capUsd: "500",
+  spentUsd: "499",
+  startsAt: "2026-12-01T00:00:00.000Z",
+  resetsAt: "2027-01-01T00:00:00.000Z",
   hasUnpricedUsage: false,
 };
+
+const api = { budget, pricedModels: new Set(["pool-model", "requested-model"]) };
 
 test.each([
   ["inactive", { status: "deleted" }, { code: "account_inactive" }],
@@ -19,15 +22,11 @@ test.each([
   ["wrong model", { models: ["another-model"] }, { code: "incompatible_model" }],
   [
     "at USD cap",
-    { budget: { ...budget, spentUsd: 500 } },
-    { code: "budget_exhausted", resetsAt: "2027-01-01T00:00:00.000Z" },
+    { api: { ...api, budget: { ...budget, spentUsd: "500" } } },
+    { code: "budget_exhausted", scope: "account", resetsAt: "2027-01-01T00:00:00.000Z" },
   ],
-  [
-    "unknown model price",
-    { budget: { ...budget, pricedModels: new Set(["different-model"]) } },
-    { code: "pricing_unknown" },
-  ],
-  ["unpriced usage", { budget: { ...budget, hasUnpricedUsage: true } }, { code: "pricing_unknown" }],
+  ["unknown model price", { api: { ...api, pricedModels: new Set(["different-model"]) } }, { code: "pricing_unknown" }],
+  ["unpriced usage", { api: { ...api, budget: { ...budget, hasUnpricedUsage: true } } }, { code: "pricing_unknown" }],
   [
     "exhausted",
     { exhaustion: { version: 3, code: "plan_limit", resetsAt: "2027-01-01T00:00:00Z" } },
@@ -53,7 +52,7 @@ test.each([
   { version: 2, code: "plan_limit", resetsAt: "2027-01-01T00:00:00Z" },
 ])("selects the first eligible account when exhaustion does not apply (%j)", (exhaustion) => {
   const candidates = new Map<string, AccountCandidate>([
-    ["first", { ...active, exhaustion, budget, fullModels: new Set(["another-model"]) }],
+    ["first", { ...active, exhaustion, api, fullModels: new Set(["another-model"]) }],
     ["second", active],
   ]);
   expect(choose(pool, "requested-model", { now, candidates })).toEqual({
@@ -93,7 +92,7 @@ test("an explicit org account outside the pool uses the harness default model", 
 test.each([
   [3, { accountFull: true }, "wait", "account_full"],
   [2, {}, "refuse", "account_version_changed"],
-  [3, { budget: { ...budget, pricedModels: new Set(["different-model"]) } }, "refuse", "pricing_unknown"],
+  [3, { api: { ...api, pricedModels: new Set(["different-model"]) } }, "refuse", "pricing_unknown"],
 ] as const)("an explicit pin with version %d and facts %j returns %s", (credentialVersion, overrides, kind, code) => {
   const candidates = new Map<string, AccountCandidate>([
     ["first", active],

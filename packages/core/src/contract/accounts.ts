@@ -1,6 +1,15 @@
 import { z } from "zod";
 import type { Operation } from "./index.ts";
 
+export const budgetResetSchema = z.discriminatedUnion("frequency", [
+  z.strictObject({ frequency: z.literal("never") }),
+  z.strictObject({
+    frequency: z.enum(["once", "daily", "weekly", "monthly"]),
+    anchor: z.iso.datetime({ precision: 3 }),
+  }),
+]);
+export type BudgetReset = z.infer<typeof budgetResetSchema>;
+
 const successHeaders = { "Cache-Control": z.literal("no-store") };
 
 export const accountOperations = {

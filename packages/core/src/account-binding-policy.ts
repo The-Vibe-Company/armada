@@ -10,3 +10,7 @@ export function accountBindingAvailability(target: {
     ? { available: false, reason: NATIVE_ACCOUNT_CHANGE_UNSUPPORTED }
     : { available: true };
 }
+
+export { chooseTemplateAccount, type TemplateAccountCandidate, type TemplateAccountStep } from "./account-pool.ts";
+export { type ApiBudget, apiBudgetRefusal, type BudgetPeriod, type BudgetScope, budgetPeriod } from "./api-budget.ts";
+export type { BudgetReset } from "./contract/accounts.ts";
