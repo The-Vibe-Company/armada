@@ -657,11 +657,23 @@ jobs:
       - name: Install pinned deployment clients and validate candidate configuration
         run: |
           set -euo pipefail
-          npm install --global @railway/cli@5.71.0 vercel@65.14.0
           test "$(git rev-parse HEAD)" = "$RELEASE_SHA"
+          (
+            npm install --global @railway/cli@5.71.0 vercel@65.14.0
+            echo "Deployment clients installed in ${SECONDS}s."
+          ) &
+          clients_pid=$!
           # Use the candidate's image defaults and installed manifests. No production
           # values enter the build, and the validator has no network or host mounts.
-          git archive "$RELEASE_SHA" | docker build --platform linux/amd64 -t armada-release-config -
+          build_status=0
+          git archive "$RELEASE_SHA" | docker build --platform linux/amd64 -t armada-release-config - || build_status=$?
+          build_seconds=$SECONDS
+          wait "$clients_pid"
+          if (( build_status != 0 )); then
+            echo "::error::Could not build the configuration validator. Migrations were not started."
+            exit "$build_status"
+          fi
+          echo "Configuration validator built in ${build_seconds}s. Both prerequisites ready in ${SECONDS}s."
           if ! railway variable list --json --project "$RAILWAY_PROJECT_ID" \
               --environment "$RAILWAY_ENVIRONMENT_ID" --service "$RAILWAY_SERVICE_ID" 2>/dev/null \
               | docker run --rm --network none --read-only -i armada-release-config armada-server --check-config; then
