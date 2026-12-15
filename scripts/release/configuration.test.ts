@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 
 type Step = {
   id?: string;
@@ -155,11 +155,22 @@ test("a recovery that reuses check, binary and smoke receipts still reaches prod
   expect(production).toContain("needs.production-approval.result == 'success'");
 });
 
-test("the publishing token can write version PR labels through the reusable workflow", () => {
-  const caller = Bun.YAML.parse(
-    readFileSync(resolve(import.meta.dir, "../../.github/workflows/release.yml"), "utf8"),
-  ) as { jobs: Record<string, Job> };
+const caller = Bun.YAML.parse(
+  readFileSync(resolve(import.meta.dir, "../../.github/workflows/release.yml"), "utf8"),
+) as { jobs: Record<string, Job> };
 
+test("synchronizing a version PR keeps native PR checks without dispatching a second CI run", () => {
+  const ci = Bun.YAML.parse(readFileSync(resolve(import.meta.dir, "../../.github/workflows/ci.yml"), "utf8"));
+  const prepare = caller.jobs["release-please"];
+  expect(ci).toHaveProperty("on.pull_request");
+  expect(ci).toHaveProperty("on.merge_group");
+  expect(prepare?.permissions?.actions).not.toBe("write");
+  const sync = prepare?.steps.find((step) => step.run?.includes("bun install --lockfile-only"));
+  expect(sync?.run).toContain('git push origin "HEAD:$RELEASE_BRANCH"');
+  expect(prepare?.steps.map((step) => step.run).join("\n")).not.toMatch(/workflow run|\/dispatches/);
+});
+
+test("the publishing token can write version PR labels through the reusable workflow", () => {
   expect(caller.jobs["release-pipeline"]?.permissions?.["pull-requests"]).toBe("write");
   expect(workflow.jobs["finalize-release"]?.permissions?.["pull-requests"]).toBe("write");
 });
@@ -219,9 +230,11 @@ test.each(["intact", "tampered", "incomplete artifact"])("npm verifies tarballs 
       writeFileSync(join(tarballDir, `SHA256SUMS-${target}`), entries.join(""));
     }
 
+    const shasum = Bun.which("shasum");
+    if (!shasum) throw new Error("The release tarball check requires shasum.");
     const result = Bun.spawnSync(["bash", "-c", script(verifiedPublish)], {
       cwd: directory,
-      env: { PATH: "/usr/bin:/bin", VERSION: version },
+      env: { PATH: `/usr/bin:/bin:${dirname(shasum)}`, VERSION: version },
     });
     if (scenario === "intact") {
       expect(result.exitCode).toBe(0);

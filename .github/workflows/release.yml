@@ -65,7 +65,6 @@ jobs:
       contents: write
       issues: write
       pull-requests: write
-      actions: write # Explicitly dispatch CI for bot-authored release PRs.
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -90,10 +89,9 @@ jobs:
           ref: ${{ fromJSON(steps.release.outputs.pr || '{}').headBranchName }}
       - uses: ./.github/actions/setup-bun
         if: steps.release.outputs.prs_created == 'true'
-      - name: Sync Bun's workspace versions and run release PR checks
+      - name: Sync Bun's workspace versions on the release PR
         if: steps.release.outputs.prs_created == 'true'
         env:
-          GH_TOKEN: ${{ github.token }}
           RELEASE_BRANCH: ${{ fromJSON(steps.release.outputs.pr || '{}').headBranchName }}
         run: |
           set -euo pipefail
@@ -105,8 +103,8 @@ jobs:
             git commit -m "chore(release): synchronize Bun workspace versions"
             git push origin "HEAD:$RELEASE_BRANCH"
           fi
-          # Neither PR creation nor this bot push triggers pull_request/push CI.
-          gh workflow run ci.yml --ref "$RELEASE_BRANCH"
+          # GitHub opens an approval-required pull_request run for the bot's final head.
+          echo 'Review the final version PR head and approve its pending CI run on GitHub.' >> "$GITHUB_STEP_SUMMARY"
 
   release-pipeline:
     name: Release pipeline
