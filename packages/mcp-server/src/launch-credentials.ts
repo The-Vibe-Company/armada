@@ -301,6 +301,7 @@ export function launchCredentials(
       result.usagePricing = createUsagePricingContext({
         harness,
         credentialKind: resolved.sources[0]?.kind ?? null,
+        ...(result.antigravityCredential ? { antigravityMethod: result.antigravityCredential.method } : {}),
         ...(result.binding ?? {}),
         ...(result.modelPrices ? { modelPrices: result.modelPrices } : {}),
         customEndpoint: Boolean(

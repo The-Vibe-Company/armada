@@ -85,6 +85,8 @@ export const MODEL_CREDENTIAL_KINDS: readonly ModelCredentialKind[] = [
 ];
 export const METERED_CREDENTIAL_KINDS: readonly ModelCredentialKind[] = ["openai", "anthropic", "opencode", "morph"];
 
+export const API_BUDGET_KINDS: readonly ModelCredentialKind[] = [...METERED_CREDENTIAL_KINDS, "antigravity"];
+
 export function harnessForCredential(kind: CredentialKind): Harness | undefined {
   return HARNESSES.find((id) => (HARNESS_CATALOG[id].credentialKinds as readonly CredentialKind[]).includes(kind));
 }

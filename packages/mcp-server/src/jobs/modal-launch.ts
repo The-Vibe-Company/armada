@@ -36,7 +36,7 @@ import {
 } from "@armada/core/server";
 import { createModalMachine, type ModalMachineOptions, modalError, scopeKey } from "@armada/provider-modal";
 import { z } from "zod";
-import { checkApiBudget, meteredAccount } from "../account-budget-admission.ts";
+import { checkApiBudget, supportsApiBudget } from "../account-budget-admission.ts";
 import { lockAndCheckStartingLaunchAccount } from "../account-capacity.ts";
 import type { AccountTurnQueue } from "../account-turn-queue.ts";
 import type { Caller } from "../caller.ts";
@@ -516,7 +516,7 @@ export async function admitModalLaunch(
       if (
         (capped || reservation) &&
         pinnedKind &&
-        meteredAccount(pinnedKind) &&
+        supportsApiBudget(pinnedKind) &&
         credentialId != null &&
         credentialVersion != null
       )
