@@ -497,9 +497,17 @@ test("an invalid nested Git directory fails closed even under a valid repository
   }
 });
 
-test("the release image runs the shared baseline installer and verifier", async () => {
+test("the release image builds the verified baseline independently of the runtime artifacts", async () => {
   const dockerfile = await Bun.file(new URL("../../../images/sandbox/Dockerfile", import.meta.url)).text();
-  expect(dockerfile).toContain("console.log(snapshotBaselineInstall()); console.log(snapshotBaselineVerify)");
-  expect(dockerfile).toContain("from=build,source=/snapshot-baseline.sh,target=/snapshot-baseline.sh");
-  expect(dockerfile).toContain("/bin/sh /snapshot-baseline.sh");
+  const stages = dockerfile.split(/^FROM /m);
+  const baseline = stages.find((stage) => stage.startsWith("tools AS baseline\n"));
+  const runtime = stages.find((stage) => stage.startsWith("tools AS build\n"));
+  const image = stages.at(-1);
+  expect(baseline).toContain("console.log(snapshotBaselineInstall()); console.log(snapshotBaselineVerify)");
+  expect(baseline).not.toContain("from=build");
+  expect(runtime).toContain("bun scripts/publish-runtime-artifacts.ts --runtime-only");
+  expect(image).toContain("from=baseline,source=/snapshot-baseline.sh,target=/snapshot-baseline.sh");
+  expect(image).toContain("/bin/sh /snapshot-baseline.sh");
+  expect(image).toContain("COPY --from=build /src/dist/runtime-artifacts");
+  expect(image).toContain("COPY --from=build /src/dist/runtime-manifests");
 });
