@@ -43,10 +43,14 @@ packages from the publish step. The launcher waits for
 all four platform tarballs because a successful upload can precede download
 availability, leaving new CLI installs without a binary. Use the four
 `npm-tarballs-<version>-<sha>-<target>` artifacts
-from the binary run used by that job. For each of the six packages, retrieve the
-exact version with `npm pack "<package>@<version>" --ignore-scripts --prefer-online`
-in a separate directory. Compare its `shasum -a 256` output with the matching
-artifact manifest entry and record all six comparisons with the release run URL.
+from the binary run used by that job. Run
+`bun scripts/release/npm-evidence.ts VERSION PUBLISH_RUN_ID` after publication.
+The read-only command follows the binary receipt across recovery runs, checks
+the four artifact digests and prints a table for the issue when every package
+matches. It requires `gh`, `unzip` and `npm`. It retrieves each exact version
+with `npm pack "<package>@<version>" --ignore-scripts --prefer-online` in a
+separate temporary directory and compares its SHA-256 with the corresponding
+artifact manifest. Record all six comparisons with the release run URL.
 
 Production publication supports stable versions only, sent to `latest`. The
 mandatory production chain retains its existing latest-stable-tag guard, so a
