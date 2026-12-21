@@ -210,6 +210,17 @@ test("TCP loopback-only dialing, ::1 fallback on ECONNREFUSED, pause/resume, and
   expect([h.tcps[1]!.destroyed, h.timers.size]).toEqual([true, 0]);
 });
 
+test("a policy refusal on open ends the relay without a reconnect timer", async () => {
+  const h = harness();
+  const run = h.client.run(new AbortController().signal);
+  const socket = h.sockets[0]!.ws;
+  socket.open();
+  socket.close(4403);
+  await tick();
+  expect([h.client.revoked, h.timers.size]).toEqual([true, 0]);
+  await run;
+});
+
 test("reconnect backoff 1s->10s, 20s heartbeat, 4401 teardown, builder opt-out", async () => {
   const h = harness();
   const stop = new AbortController();

@@ -14,6 +14,7 @@ interface RuntimeSession {
   runtimeToken: string;
 }
 interface RuntimeEnrolment extends RuntimeSession {
+  relayDisabled?: true;
   configuration: Record<string, unknown>;
 }
 interface Socket extends EventTarget {
@@ -104,6 +105,7 @@ export async function enrolRuntime(
     epoch: body.epoch,
     runtimeToken: body.runtimeToken,
     configuration: body.configuration,
+    ...(body.relayDisabled === true ? { relayDisabled: true } : {}),
   };
 }
 

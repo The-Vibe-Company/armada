@@ -329,6 +329,12 @@ test("remaps stream IDs, enforces mode/port scope, tears down on disconnect/stop
     await f.db.query("update sandboxes set application_secret_tainted=true where id=$1", [f.id]);
     await f.timer.advance(20_000);
     expect([await rt3.closed, await ownerClient2.closed]).toEqual([4403, 4403]);
+    const denied = await f.connectRuntime(rt.active);
+    expect(denied.code()).toBe(4403);
+    expect(denied.ws.data).toEqual({ kind: "runtime-refused" });
+    expect(f.hub.isConnected(f.id, rt.active.epoch)).toBe(false);
+    await f.hub.websocket.message(denied.ws, pingFrame);
+    expect(denied.frames).toEqual([]);
   } finally {
     await f.hub.stop();
   }

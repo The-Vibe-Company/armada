@@ -163,10 +163,12 @@ export function createRuntimeEnrolments(sql: Sql, encryptionKey: string, options
         provider_sandbox_id: string;
         runtime_transport: string | null;
         boat_runtime: boolean;
+        application_secret_tainted: boolean;
         status: string;
         expires_at: Date;
       }>(
-        `select s.id,s.lifecycle_generation::text,s.provider_sandbox_id,s.runtime_transport,s.boat_runtime,s.status,s.expires_at from public.sandboxes s
+        `select s.id,s.lifecycle_generation::text,s.provider_sandbox_id,s.runtime_transport,s.boat_runtime,
+                s.application_secret_tainted,s.status,s.expires_at from public.sandboxes s
        where s.id=$1 and (s.provider in ('boat','docker') or (s.provider='modal' and s.runtime_transport='dialout'))
        and s.status in ('starting','ready','running')
        and s.stop_requested_at is null and s.deleted_at is null and s.expires_at>now()
@@ -387,7 +389,13 @@ export function createRuntimeEnrolments(sql: Sql, encryptionKey: string, options
         (await publishRuntimeReadiness(tx, sandbox.id, sandbox.lifecycle_generation, "bootstrap")) === "conflict"
       )
         throw new RuntimeEnrolmentDenied();
-      return { sandboxId: sandbox.id, epoch: updated.epoch, runtimeToken, configuration };
+      return {
+        sandboxId: sandbox.id,
+        epoch: updated.epoch,
+        runtimeToken,
+        configuration,
+        ...(sandbox.application_secret_tainted ? { relayDisabled: true } : {}),
+      };
     });
     if (result instanceof RuntimeProtocolUnsupported) throw result;
     runtimeWakes.notify(`enrol:${result.sandboxId}`);

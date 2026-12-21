@@ -10,6 +10,14 @@ and retained lifecycle controls behind its server opt-ins. Modal uses SDK exec t
 Neither a successful build nor a synthetic protocol check proves real-provider
 lifecycle acceptance.
 
+Enrolment returns `relayDisabled: true` for sandboxes restricted by application
+secrets. The runtime skips the terminal and port-forwarding WebSocket for that
+session. The command channel still runs. The relay hub independently checks
+access on every upgrade and revokes existing connections if access changes.
+If an authenticated runtime still attempts a forbidden relay, the hub closes
+the socket immediately with code 4403 without registering a relay or accepting
+traffic. This stops retries even for runtimes enrolled before the restriction.
+
 ## Build and publish
 
 Use installed workspace dependencies and pinned Bun 1.4.2 on Linux x64/arm64:

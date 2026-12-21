@@ -65,6 +65,16 @@ async function fixture(provider: "boat" | "modal" = "boat") {
   };
 }
 
+test("enrolment tells a runtime with application secrets to skip relay and keeps its command session live", async () => {
+  const f = await fixture("modal");
+  await f.db.query("update sandboxes set application_secret_tainted=true where id=$1", [f.id]);
+  const ticket = await f.issue();
+  const response = await f.request("enrol", ticket.enrolmentToken);
+  const session = (await response.json()) as { relayDisabled?: boolean; runtimeToken: string; epoch: string };
+  expect(session.relayDisabled).toBe(true);
+  expect((await f.request("session", session.runtimeToken, session.epoch)).status).toBe(200);
+});
+
 // One owner for one-use exchange, durable replay and replacement fencing: real route + SQL migrations.
 test("enrolment is single-use across replicas and replacement epochs fence every prior session", async () => {
   const f = await fixture();
@@ -82,6 +92,7 @@ test("enrolment is single-use across replicas and replacement epochs fence every
   const response = replies.find((r) => r.status === 200);
   expect(response?.headers.get("cache-control")).toBe("no-store");
   const first = (await response?.json()) as { epoch: string; runtimeToken: string; configuration: unknown };
+  expect(first).not.toHaveProperty("relayDisabled");
   expect(first.configuration).toEqual({ marker: "offline-bootstrap" });
   expect(first.epoch).toBe("1");
   const after = (

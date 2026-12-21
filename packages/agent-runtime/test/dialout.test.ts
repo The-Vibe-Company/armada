@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { type DialoutIo, enrolRuntime, RuntimeChannelRevoked, RuntimeDialout } from "../src/dialout.ts";
 import { type Driver, Journal, Runner } from "../src/index.ts";
 import { PROTOCOL_VERSION, type RunnerRequest } from "../src/protocol.ts";
+import { createRuntimeRelay } from "../src/relay-client.ts";
 
 const session = { sandboxId: "logical", epoch: "1", runtimeToken: `armada_runtime_${"a".repeat(64)}` };
 function clock() {
@@ -47,6 +48,20 @@ function deferred() {
   });
   return { promise, resolve };
 }
+
+test("a relay restriction from enrolment prevents the first connection without revoking dialout", async () => {
+  const origin = "https://armada.example";
+  const io: DialoutIo = {
+    ...clock(),
+    socket() {
+      throw Error("unexpected socket");
+    },
+    fetch: async () => Response.json({ ...session, relayDisabled: true, configuration: {} }),
+  };
+  const enrolled = await enrolRuntime({ serverUrl: origin, enrolmentToken: `armada_enrol_${"b".repeat(64)}` }, io);
+  expect(createRuntimeRelay(origin, enrolled, { cwd: "/tmp" })).toBeUndefined();
+  expect(new RuntimeDialout(origin, enrolled, io)).toBeInstanceOf(RuntimeDialout);
+});
 
 test("enrolment consumes one HTTPS ticket exchange and refuses invalid/lost replies without retry", async () => {
   const token = `armada_enrol_${"b".repeat(64)}`;
