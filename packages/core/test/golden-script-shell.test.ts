@@ -18,6 +18,8 @@ import { dependencies } from "../../agent-runtime/package.json";
 import { GITHUB_TOKEN_PATTERN, goldenScript, OUTPUT_COLLECTOR_MANAGED_PROBE, withGoldenDirs } from "../src/server.ts";
 import { shellQuote } from "../src/shell-quote.ts";
 
+const claudeVersion = dependencies["@anthropic-ai/claude-code"];
+
 /** Pulls one named line-range out of the generated script, by its start and end markers (both included). */
 function extract(script: string, startMarker: string, endMarker: string): string {
   const lines = script.split("\n");
@@ -37,7 +39,7 @@ function fakeBin(dir: string, names: readonly string[]): void {
         : name === "npm"
           ? `#!/bin/sh
 if [ "$1" = "install" ] && [ "$2" = "--global" ] && [ "$3" = "--prefix" ] && [ "\${5#bun@}" != "$5" ]; then mkdir -p "$4/bin"; printf '#!/bin/sh\necho PINNED\n' > "$4/bin/bun"; chmod +x "$4/bin/bun"; fi
-if [ "$1" = install ] && [ "$2" = --global ] && [ "$3" = --prefix ] && [ "$5" = @anthropic-ai/claude-code@2.1.322 ]; then mkdir -p "$4/bin"; printf '#!/bin/sh\necho "2.1.322 (Claude Code)"\n' > "$4/bin/claude"; chmod +x "$4/bin/claude"; fi
+if [ "$1" = install ] && [ "$2" = --global ] && [ "$3" = --prefix ] && [ "$5" = @anthropic-ai/claude-code@${claudeVersion} ]; then mkdir -p "$4/bin"; printf '#!/bin/sh\necho "${claudeVersion} (Claude Code)"\n' > "$4/bin/claude"; chmod +x "$4/bin/claude"; fi
 if [ "$1" = install ] && [ "$2" = --global ] && [ "$3" = --prefix ] && [ "$5" = @openai/codex@${dependencies["@openai/codex"]} ]; then mkdir -p "$4/bin"; printf '#!/bin/sh\necho "codex-cli ${dependencies["@openai/codex"]}"\n' > "$4/bin/codex"; chmod +x "$4/bin/codex"; fi
 echo "FAKE npm called with: $*"
 exit 0
@@ -91,7 +93,7 @@ test("real shell: the baseline tolerates a repo with no package.json, pins acros
     expect(result.stdout).toContain("bun@9.9.9");
     expect(readlinkSync(join(bin, "bun"))).toBe(join(home, ".bun-npm", "bin", "bun"));
     expect(result.stdout).toContain("@playwright/test@2.0.0");
-    expect(result.stdout).toContain("@anthropic-ai/claude-code@2.1.322");
+    expect(result.stdout).toContain(`@anthropic-ai/claude-code@${claudeVersion}`);
     expect(result.stdout).toContain(`@openai/codex@${dependencies["@openai/codex"]}`);
   } finally {
     rmSync(base, { recursive: true, force: true });
@@ -100,10 +102,10 @@ test("real shell: the baseline tolerates a repo with no package.json, pins acros
 
 // Linux CI has passwordless sudo; mount isolation keeps the host installation untouched.
 (process.platform === "linux" ? test : test.skip).each([
-  ["2.1.319", "2.1.322", true],
-  ["2.1.322", "2.1.322", true],
-  ["2.1.323", "2.1.322", true],
-  ["2.1.319", "2.1.319", false],
+  ["2.1.322", claudeVersion, true],
+  [claudeVersion, claudeVersion, true],
+  ["2.1.355", claudeVersion, true],
+  ["2.1.322", "2.1.322", false],
 ])("real shell: Boat absolute Claude pin (%s, installer yields %s, success=%s)", (initial, installed, success) => {
   const base = mkdtempSync(join(tmpdir(), "armada-claude-prefix-"));
   try {
@@ -117,7 +119,7 @@ test("real shell: the baseline tolerates a repo with no package.json, pins acros
       join(bin, "npm"),
       `#!/bin/sh
 set -eu
-[ "$1" = install ] && [ "$2" = --global ] && [ "$3" = --prefix ] && [ "$4" = /usr/local ] && [ "$5" = @anthropic-ai/claude-code@2.1.322 ] || exit 95
+[ "$1" = install ] && [ "$2" = --global ] && [ "$3" = --prefix ] && [ "$4" = /usr/local ] && [ "$5" = @anthropic-ai/claude-code@${claudeVersion} ] || exit 95
 printf '#!/bin/sh\necho "${installed} (Claude Code)"\n' > "$4/bin/claude"
 printf 'installed\n' >> "${base}/receipt"
 `,
@@ -146,7 +148,7 @@ printf 'installed\n' >> "${base}/receipt"
     expect(result.status).toBe(success ? 0 : 96);
     const version = spawnSync(join(local, "bin/claude"), ["--version"], { encoding: "utf8" });
     expect(version.stdout.trim()).toBe(`${installed} (Claude Code)`);
-    if (initial === "2.1.322") expect(() => readFileSync(join(base, "receipt"))).toThrow();
+    if (initial === claudeVersion) expect(() => readFileSync(join(base, "receipt"))).toThrow();
     else expect(readFileSync(join(base, "receipt"), "utf8")).toBe("installed\n");
     if (!success) expect(result.stderr).toContain("does not match the managed pin");
   } finally {

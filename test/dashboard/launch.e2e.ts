@@ -65,7 +65,7 @@ for (const organization of [
       golden: organization.source,
       provider: "boat",
       harness: "claude",
-      model: "claude-opus-5-5",
+      model: "claude-opus-5-6",
       prompt: `Inspect the ${organization.name} fixture`,
       repo: organization.folder,
       ttlSeconds: 3600,

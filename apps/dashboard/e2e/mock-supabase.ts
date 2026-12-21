@@ -153,7 +153,7 @@ function seed(): State {
           turns: [
             {
               promptId: "p-1",
-              model: "claude-opus-5-5",
+              model: "claude-opus-5-6",
               inputTokens: 12000,
               outputTokens: 9500,
               cachedTokens: 480000,
@@ -161,7 +161,7 @@ function seed(): State {
             },
             {
               promptId: "p-2",
-              model: "claude-opus-5-5",
+              model: "claude-opus-5-6",
               inputTokens: 3000,
               outputTokens: 4200,
               cachedTokens: 610000,
@@ -588,7 +588,7 @@ function seedLarge(target: State): void {
         goldenId: id(10000 + (i % 36)),
         provider: i % 3 === 0 ? "modal" : "boat",
         harness: "claude",
-        model: "claude-opus-5-5",
+        model: "claude-opus-5-6",
         reasoningEffort: "high",
         connections: [],
         variables: [],
@@ -2156,7 +2156,7 @@ function templateRevision(templateId: string, revision: number, definition: Row)
     revision,
     definition: {
       goldenBinding: null,
-      model: harness === "codex" ? "gpt-6.1-sol" : "claude-opus-5-5",
+      model: harness === "codex" ? "gpt-6.1-sol" : "claude-opus-5-6",
       reasoningEffort: "high",
       connections: [],
       variables: [],
@@ -2248,7 +2248,7 @@ function templateRoute(route: string, body: Row, request: Request): Response {
       provider: d.provider,
       goldenBinding: null,
       harness: d.harness,
-      model: d.model ?? (d.harness === "codex" ? "gpt-6.2-sol" : "claude-opus-5-5"),
+      model: d.model ?? (d.harness === "codex" ? "gpt-6.2-sol" : "claude-opus-5-6"),
       reasoningEffort: d.reasoningEffort ?? "high",
       connections: d.connections ?? [],
       variables: d.variables ?? [],

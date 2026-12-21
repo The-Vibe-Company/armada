@@ -1,10 +1,20 @@
 {
   "harnesses": {
     "claude": {
-      "defaultModel": "claude-opus-5-5",
+      "defaultModel": "claude-opus-5-6",
       "defaultReasoningEffort": "medium",
       "reasoningEfforts": ["low", "medium", "high", "xhigh", "max"],
       "models": [
+        {
+          "id": "claude-opus-5-6",
+          "label": "Claude Opus 5.6",
+          "reasoningEfforts": ["low", "medium", "high", "xhigh", "max"]
+        },
+        {
+          "id": "claude-sonnet-5-6",
+          "label": "Claude Sonnet 5.6",
+          "reasoningEfforts": ["low", "medium", "high", "xhigh", "max"]
+        },
         {
           "id": "claude-opus-5-5",
           "label": "Claude Opus 5.5",

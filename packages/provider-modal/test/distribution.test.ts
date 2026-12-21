@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import type { Image, ModalClient } from "modal";
+import { dependencies } from "../../agent-runtime/package.json";
 import { MODAL_IMAGE_LOCK, modalImage } from "../src/index.ts";
 
 test("the Modal golden image pins its toolchain and control Bun", async () => {
@@ -18,6 +19,8 @@ test("the Modal golden image pins its toolchain and control Bun", async () => {
     },
   } as unknown as ModalClient;
   await modalImage(MODAL_IMAGE_LOCK)(client);
+  expect(commands[1]).toContain(`@anthropic-ai/claude-code@${dependencies["@anthropic-ai/claude-code"]}`);
+  expect(commands[1]).toContain(`@anthropic-ai/claude-agent-sdk@${dependencies["@anthropic-ai/claude-agent-sdk"]}`);
   expect(commands[0]).toContain("python3-venv");
   expect(commands[0]).toContain("git-2.52.0.tar.xz");
   expect(commands[0]).toContain("pnpm@12.26.0");

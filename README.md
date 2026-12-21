@@ -123,7 +123,7 @@ A long build keeps running on the server. Check it with `armada snapshot show --
 **6. Launch an agent.** With a prompt the agent starts at once; without one the sandbox waits, ready, for your first prompt. In a snapshot with several repositories, `--repo owner/repo` starts the agent in that one ([details](docs/dave-onboarding.md#6-launch-from-the-cli)).
 
 ```sh
-armada new web --provider boat --agent claude --model claude-opus-5-5 --reasoning-effort high --ttl 4h \
+armada new web --provider boat --agent claude --model claude-opus-5-6 --reasoning-effort high --ttl 4h \
   "Find why the checkout test is flaky and fix it"
 ```
 
@@ -140,7 +140,7 @@ armada prompt SANDBOX_ID "Push the branch"   # resumes only if the stopped sandb
 
 Extend an accessible running or idle sandbox as its owner or an org admin. The new deadline must be later than the current one and within server/provider limits. Boat resets its hard timer; Modal extensions must fit before the existing physical deadline minus a five-minute stop margin, without replacing the machine. Modal launch headroom is server-configured; see [sandbox lifetime limits](docs/sandbox-expiry-investigation.md#initial-delivery-scope).
 
-`armada --help` lists every command. Without flags, Claude Code runs `claude-opus-5-5` and Codex `gpt-6.2-sol`, both at `medium` effort.
+`armada --help` lists every command. Without flags, Claude Code runs `claude-opus-5-6` and Codex `gpt-6.2-sol`, both at `medium` effort. Select Sonnet 5.6 with `--agent claude --model claude-sonnet-5-6`. Explicit Opus and Sonnet 5.5 selections remain available.
 Choose GPT-6.3 Astra with `--agent codex --model gpt-6.3-astra` on a new sandbox or select it when editing a Codex template. Existing sandboxes keep their launch model.
 
 ### Claude Fable 5.2

@@ -92,7 +92,7 @@ await Bun.write(
       runtime: await file("armada-runtime"),
       harnesses: {
         claude: {
-          version: "2.1.322",
+          version: dependencies["@anthropic-ai/claude-code"],
           archive: await file("claude.tar.gz"),
           executable: "claude",
           files: await harnessInventory(claudeRoot),

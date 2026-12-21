@@ -251,7 +251,7 @@ export function templateState(
   return { bucket: "action", tone: "warning", label, problems };
 }
 
-/** "Claude Code · Opus 5.5 · High": the agent, model and effort of a revision. */
+/** "Claude Code · Opus 5.6 · High": the agent, model and effort of a revision. */
 export function agentSummary(definition: Pick<TemplateDefinition, "harness" | "model" | "reasoningEffort">): string {
   return [
     HARNESS_LABELS[definition.harness],

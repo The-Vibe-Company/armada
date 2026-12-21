@@ -109,7 +109,7 @@ Where it lives:
     },
     "opus-design": {
       "harness": "claude",
-      "model": "claude-opus-5-5",
+      "model": "claude-opus-5-6",
       "reasoning_effort": "high",
       "cost_tier": "premium",
       "max_inflight": 2,

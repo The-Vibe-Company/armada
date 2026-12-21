@@ -22,8 +22,8 @@ await Bun.write(
   JSON.stringify({
     protocol: 1,
     bun: Bun.version,
-    claudeSdk: "0.3.322",
-    claude: "2.1.322",
+    claudeSdk: dependencies["@anthropic-ai/claude-agent-sdk"],
+    claude: dependencies["@anthropic-ai/claude-code"],
     codex: dependencies["@openai/codex"],
     opencode: {
       version: OPENCODE_ARTIFACT.version,

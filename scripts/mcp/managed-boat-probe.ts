@@ -26,7 +26,7 @@ type VmFacts = {
   stdio: Record<string, { processSeen: boolean; pinObserved: boolean; argvMatches: boolean }>;
 };
 const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
-const models = { claude: "claude-opus-5-5", codex: "gpt-6.1-sol" } as const;
+const models = { claude: "claude-opus-5-6", codex: "gpt-6.1-sol" } as const;
 function ensure(value: unknown, code: string): asserts value {
   if (!value) throw Error(code);
 }

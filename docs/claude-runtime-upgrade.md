@@ -1,33 +1,19 @@
-# Claude Code runtime upgrade (issue #870)
+# Claude Code runtime upgrade
 
 ## Pin and compatibility
 
-Managed runtime: Claude Code **2.1.322**, Claude Agent SDK **0.3.322**.
-These were npm's latest non-prerelease releases when checked on 2026-11-10;
-the older npm `stable` channel was 2.1.311 (below Fable's minimum).
-The [SDK changelog](https://github.com/anthropics/claude-agent-sdk-typescript/blob/main/CHANGELOG.md)
-explicitly declares parity with Code 2.1.322.
-The [Code changelog](https://github.com/anthropics/claude-code/blob/main/CHANGELOG.md)
-introduces `claude-fable-5-2` in 2.1.321. This upgrade precedes the catalogue PR #866.
+Armada pins Claude Code **2.1.354** and Claude Agent SDK **0.3.354**.
+The [Claude Code changelog](https://github.com/anthropics/claude-code/blob/main/CHANGELOG.md#21354)
+lists both new [Claude models](https://platform.claude.com/docs/en/models/overview).
+New Claude launches default to `claude-opus-5-6` with `medium` effort.
+Choose `claude-sonnet-5-6` for Sonnet. Both support `low`, `medium`, `high`,
+`xhigh` and `max`. Explicit 5.5 choices and stored session models are preserved.
 
-Compared 2.1.319 → 2.1.322 and SDK 0.3.319 → 0.3.322:
-- The SDK's `core.d.ts` and `agentSdkTypes.d.ts` are unchanged. Stream-json
-  assistant/tool/partial/result shapes used by our adapter remain compatible.
-- Native help still exposes stream-json input/output, partial messages,
-  `--resume`, `--mcp-config`, `--strict-mcp-config`, `--model` and permission
-  bypass flags. Existing real-SDK/local-JSONL-peer tests exercise steering,
-  merged results, interrupt, private MCP configuration and session resume.
-- SDK 0.3.321 improves resume initialization ordering; WarmQuery, dynamic
-  setMcpServers and hook fixes do not require changes to our per-turn query path.
-  Auto-mode queued subagent reports may have empty zero-turn results; Armada
-  uses bypassPermissions, not auto mode. No adapter rewrite is required.
-- Code 2.1.321 fixes MCP OAuth redirect secret leakage and Bash permission
-  checks; do not restore the old behaviour. Armada's strict private MCP config
-  and explicit permission mode remain unchanged.
-- The `fable` alias now resolves to Fable 5.2 (saved Fable 5.1 selections can
-  migrate subject to account policy). Explicit full model IDs remain supported.
-  Armada's explicit default `claude-opus-5-5` is unchanged. 2.1.322 adds Vertex
-  fast-mode support; Armada's fast-model policy is unchanged.
+Check account access before rollout. Enterprise admins may need to enable
+the models. Check the organization's data retention requirements for Opus 5.6.
+For [fast mode](https://code.claude.com/docs/en/fast-mode#opus-56-and-fast-mode),
+explicitly select `claude-opus-5-5`. The runtime refuses fast mode with 5.6
+to prevent a silent switch to 5.5.
 
 ## Build/distribution inventory
 
@@ -39,7 +25,7 @@ exact packages; runner SHA-256 is computed from the rebuilt bundle, not a static
 checksum to hand-edit. The server must be rebuilt with that artifact.
 
 The shared snapshot recipe upgrades an older preinstalled Claude executable to
-2.1.322 at `/usr/local/bin/claude` using `sudo -n npm install --global --prefix /usr/local`;
+2.1.354 at `/usr/local/bin/claude` using `sudo -n npm install --global --prefix /usr/local`;
 it verifies that absolute executable and fails the build on a mismatch. A newer
 image version is deliberately downgraded to the exact validated pin, rather than
 shadowed by a different PATH installation. Modal's base image is
@@ -72,12 +58,11 @@ Wait for each build to succeed; launch fresh sandboxes for validation.
 On each refreshed snapshot, replace `PROVIDER` with `boat` or `modal` to match
 the snapshot. Use `CLAUDE_ACCOUNT_UUID` for the UUID of a Claude account entitled to the
 requested model. Run Boat verification only on demand through the coordinator.
-For Fable on Boat, follow the [provider check](fable-provider-check.md): the
-native path is expected to refuse it.
+Omit the model on the first launch to verify the Opus 5.6 default.
 
 ```sh
-armada new "SNAPSHOT_NAME" --provider PROVIDER --org ORG_UUID --agent claude --credential-id CLAUDE_ACCOUNT_UUID --model claude-fable-5-2 "Which model are you running? Report your exact model ID."
-armada new "SNAPSHOT_NAME" --provider PROVIDER --org ORG_UUID --agent claude --credential-id CLAUDE_ACCOUNT_UUID --model claude-opus-5-5 "Which model are you running? Report your exact model ID."
+armada new "SNAPSHOT_NAME" --provider PROVIDER --org ORG_UUID --agent claude --credential-id CLAUDE_ACCOUNT_UUID "Which model are you running? Report your exact model ID."
+armada new "SNAPSHOT_NAME" --provider PROVIDER --org ORG_UUID --agent claude --credential-id CLAUDE_ACCOUNT_UUID --model claude-sonnet-5-6 "Which model are you running? Report your exact model ID."
 ```
 
 Inspect turn/model metadata as well as the response. Test with an entitled account;

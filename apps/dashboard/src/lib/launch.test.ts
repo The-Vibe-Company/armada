@@ -20,7 +20,7 @@ const args = {
   provider: "boat" as const,
   org: "11111111-1111-4111-8111-111111111111",
   harness: "claude" as const,
-  model: "claude-opus-5-5",
+  model: "claude-opus-5-6",
   reasoning_effort: "medium",
   visibility: "org" as const,
   connections: [],

@@ -91,9 +91,9 @@ export function GoldenFigure() {
 }
 
 const SANDBOXES = [
-  { agent: "Claude Code", model: "claude-opus-5-5", effort: "high", status: "running", ship: "is-lime" },
+  { agent: "Claude Code", model: "claude-opus-5-6", effort: "high", status: "running", ship: "is-lime" },
   { agent: "Codex", model: "gpt-6.2-sol", effort: "medium", status: "running", ship: "is-sky" },
-  { agent: "Claude Code", model: "claude-opus-5-5", effort: "low", status: "ready", ship: "is-orange" },
+  { agent: "Claude Code", model: "claude-opus-5-6", effort: "low", status: "ready", ship: "is-orange" },
   { agent: "Codex", model: "gpt-6.2-sol", effort: "high", status: "running", ship: "is-amber" },
 ];
 

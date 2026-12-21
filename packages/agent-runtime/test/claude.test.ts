@@ -157,6 +157,7 @@ nativeTest(
         noSymlink: true,
         configured: true,
         strict: true,
+        model: "claude-opus-5-6",
       });
       await turn.steer("redirect");
       expect(await turn.done).toBe("finished");
@@ -623,6 +624,18 @@ nativeTest("Claude refuses a steer after its stream closed with a replayable ref
   } finally {
     await driver.close();
   }
+});
+
+test("Claude refuses fast mode on the default model instead of switching to Opus 5.5", () => {
+  const driver = new ClaudeDriver({ executable: "unused", cwd: import.meta.dir, env: {} });
+  expect(() =>
+    driver.start({
+      request: { sandboxId: "s", harness: "claude", fast: true, text: "hello" },
+      signal: new AbortController().signal,
+      session: () => {},
+      emit: () => {},
+    }),
+  ).toThrow("unsupported_fast_model");
 });
 
 // Preflight validation runs before the SDK spawns anything, so the refusal is definite.

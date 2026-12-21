@@ -1,5 +1,6 @@
 import type { Options, SDKUserMessage } from "@anthropic-ai/claude-agent-sdk/core";
 import { query } from "@anthropic-ai/claude-agent-sdk/core";
+import { MODEL_CATALOG } from "@armada/core";
 import { ChildOwner } from "./children.ts";
 import { ClaudeBackgroundTasks, isMainThreadTurnActivity, isNonHumanResultOrigin } from "./claude-background.ts";
 import { ClaudeMessages } from "./claude-messages.ts";
@@ -100,10 +101,11 @@ export class ClaudeDriver implements Driver {
   }
   start(c: DriverContext): Turn {
     const cwd = validateHarnessCwd(c.request.cwd ?? this.options.cwd);
-    if (c.request.fast && (c.request.model ?? "claude-opus-5-5") !== "claude-opus-5-5")
-      throw new RequestRefused("unsupported_fast_model");
-    const effort = c.request.reasoningEffort ?? "medium";
-    if (!["low", "medium", "high", "xhigh", "max"].includes(effort)) throw new RequestRefused("invalid_effort");
+    const catalog = MODEL_CATALOG.claude;
+    const model = c.request.model ?? catalog.defaultModel;
+    if (c.request.fast && model !== "claude-opus-5-5") throw new RequestRefused("unsupported_fast_model");
+    const effort = c.request.reasoningEffort ?? catalog.defaultReasoningEffort;
+    if (!catalog.reasoningEfforts.includes(effort)) throw new RequestRefused("invalid_effort");
     let wake: (() => void) | undefined;
     let closed = false;
     let interrupted = false;
@@ -212,8 +214,9 @@ export class ClaudeDriver implements Driver {
       strictMcpConfig: true,
       settingSources: [],
       persistSession: true,
+      settingsDelivery: "initialize",
       ...(c.request.fast ? { settings: { fastMode: true } } : {}),
-      model: c.request.model ?? "claude-opus-5-5",
+      model,
       effort: effort as NonNullable<Options["effort"]>,
       ...(c.sessionId ? { resume: c.sessionId } : {}),
       ...(config ? { extraArgs: { "mcp-config": config.path } } : {}),

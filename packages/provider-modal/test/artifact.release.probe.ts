@@ -13,7 +13,7 @@ if (process.platform !== "linux" || !nativeBuild)
 async function verifyArtifact(root: string) {
   const deadline = AbortSignal.timeout(15_000);
   for (const [name, version] of [
-    ["claude", "2.1.322"],
+    ["claude", dependencies["@anthropic-ai/claude-code"]],
     ["codex", dependencies["@openai/codex"]],
     ["opencode", "1.19.5"],
   ]) {
