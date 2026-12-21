@@ -31,6 +31,7 @@ function fixture(kind = "stop", dispatchBudgetMs?: number) {
       (row) => row.id === job.id && row.owner === owner && row.lease_epoch === job.lease_epoch && row.expires > now,
     );
   const completed: string[] = [];
+  const diagnostics: string[] = [];
   const changed = new Map<string, ReturnType<typeof Promise.withResolvers<void>>>();
   let renewalGate: Promise<void> | undefined;
   const store: JobStore = {
@@ -82,7 +83,7 @@ function fixture(kind = "stop", dispatchBudgetMs?: number) {
       return createJobsRunner(
         store,
         { [kind]: { run, concurrency, ...options } },
-        () => {},
+        (line) => diagnostics.push(line),
         (ms, callback) => {
           timers.set(callback, now + ms);
           return () => timers.delete(callback);
@@ -106,6 +107,8 @@ function fixture(kind = "stop", dispatchBudgetMs?: number) {
       return settled.promise;
     },
     completed,
+    rows,
+    diagnostics,
     get claims() {
       return claims;
     },
@@ -119,6 +122,32 @@ function fixture(kind = "stop", dispatchBudgetMs?: number) {
 }
 
 const tick = new AbortController().signal;
+
+test("job failures identify the fenced attempt without recording private diagnostics or settling it", async () => {
+  const f = fixture("launch");
+  f.rows[0]!.id = "11111111-1111-4111-8111-111111111111";
+  f.rows[0]!.sandbox_id = "22222222-2222-4222-8222-222222222222";
+  const runner = f.runner(async (job) => {
+    job.payload = { private: "input" };
+    throw Object.assign(new Error("private diagnostic"), { code: "ECONNRESET" });
+  });
+  expect(await runner.reconcileOne(tick)).toBe(true);
+  await runner.drain();
+  expect(f.diagnostics).toHaveLength(1);
+  expect(f.diagnostics[0]).not.toContain("private");
+  expect(JSON.parse(f.diagnostics[0]!)).toMatchObject({
+    event: "operator_failure",
+    phase: "jobs.launch",
+    code: "job_execution_unavailable",
+    operationId: "11111111-1111-4111-8111-111111111111",
+    sandboxId: "22222222-2222-4222-8222-222222222222",
+    operationSequence: "1",
+    errorClass: "Error",
+    message: "ECONNRESET",
+  });
+  expect(f.completed).toEqual([]);
+  expect(await runner.reconcileOne(tick)).toBe(false);
+});
 
 test("a Boat launch stays fenced when the claiming worker cannot serve Boat", async () => {
   const f = fixture("launch");
