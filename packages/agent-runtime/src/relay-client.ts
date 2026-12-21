@@ -4,7 +4,7 @@ import { type AfterFn, defaultAfter, nativePtyHost, type PtyHost, RelayPtyManage
 import { nativeTcpHost, RelayTcpManager, type TcpHost } from "./relay-tcp.ts";
 
 const OP = r.RELAY_OPCODE;
-export type RelaySession = { sandboxId: string; epoch: string; runtimeToken: string };
+export type RelaySession = { sandboxId: string; epoch: string; runtimeToken: string; relayDisabled?: true };
 export interface RelaySocket extends EventTarget {
   send(d: Uint8Array): void;
   terminate(): void;
@@ -197,4 +197,7 @@ export const createRuntimeRelay = (
   serverUrl: string,
   session: RelaySession | undefined,
   options: RelayClientOptions & { credentialFreeBuilder?: boolean | undefined },
-) => (session && !options.credentialFreeBuilder ? new RuntimeRelayClient(serverUrl, session, options) : undefined);
+) =>
+  session && !session.relayDisabled && !options.credentialFreeBuilder
+    ? new RuntimeRelayClient(serverUrl, session, options)
+    : undefined;

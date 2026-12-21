@@ -35,6 +35,7 @@ const claimsSchema = z.strictObject({
 });
 export type RelayTicketClaims = z.infer<typeof claimsSchema>;
 export type RelaySocketData =
+  | { kind: "runtime-refused" }
   | { kind: "runtime-relay"; token: string; epoch: string; sandboxId: string }
   | { kind: "client-relay"; claims?: RelayTicketClaims };
 export type RelayClock = {
@@ -507,6 +508,7 @@ export function createRelayHub(options: RelayHubOptions) {
     idleTimeout: 60,
     sendPings: false,
     open(socket) {
+      if (socket.data.kind === "runtime-refused") return tryOr(() => socket.close(4403), undefined);
       if (stopping) return tryOr(() => socket.close(1012), undefined);
       if (socket.data.kind === "runtime-relay") {
         const { token, epoch, sandboxId } = socket.data,
@@ -528,6 +530,7 @@ export function createRelayHub(options: RelayHubOptions) {
       } else c.cancel = time.after(MS.auth, () => !c.authed && closeClient(c, 4401, null));
     },
     message(socket, raw) {
+      if (socket.data.kind === "runtime-refused") return;
       if (socket.data.kind === "runtime-relay") {
         const rt = runtimeByWs.get(socket);
         return rt ? onRuntimeMessage(rt, raw) : undefined;
@@ -541,6 +544,7 @@ export function createRelayHub(options: RelayHubOptions) {
       return track(onClientAuth(c, raw));
     },
     close(socket) {
+      if (socket.data.kind === "runtime-refused") return;
       if (socket.data.kind === "runtime-relay") {
         const rt = runtimeByWs.get(socket);
         if (rt) closeRuntime(rt, 1001);
@@ -574,7 +578,7 @@ export function createRelayHub(options: RelayHubOptions) {
         return { kind: "runtime-relay", token, epoch: s.epoch, sandboxId: s.sandboxId };
       } catch (e) {
         const code = rtErrCode(e);
-        if (code === 4403) return emptyRes(403);
+        if (code === 4403) return { kind: "runtime-refused" };
         if (code === 4401) return emptyRes(401);
         return emptyRes(503);
       }
