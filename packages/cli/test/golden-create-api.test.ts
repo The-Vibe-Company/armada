@@ -171,7 +171,7 @@ for (const outcome of ["succeeded", "failed", "billing", "recovery", "disconnect
               failureReason: outcome === "billing" || outcome === "recovery" ? "provider_payment_required" : null,
               state: outcome === "billing" ? "failed" : outcome === "recovery" ? "recovery_required" : outcome,
               phase: outcome === "failed" ? "secret_scan" : "complete",
-              errorCode: outcome === "failed" ? "build_failed" : null,
+              errorCode: outcome === "succeeded" ? null : "build_failed",
               result: outcome === "succeeded" ? { name: "web", visibility: "org", snapshot: "new-snapshot" } : null,
             });
           },
@@ -199,6 +199,72 @@ for (const outcome of ["succeeded", "failed", "billing", "recovery", "disconnect
     }
   });
 }
+
+test.each([
+  "disconnected",
+  "wrong_job",
+  "malformed",
+  "missing_result",
+  "invalid_result",
+  "bad_reason",
+  "no_error_code",
+  "failed",
+])("snapshot JSON wait classifies the original build receipt on %s", async (outcome) => {
+  const jobId = crypto.randomUUID();
+  const paths: string[] = [];
+  let out = "",
+    err = "";
+  const code = await run(
+    ["snapshot", "new", "web", "--repo", "https://github.com/acme/web.git", "--wait", "--json"],
+    { out: (s) => (out += s), err: (s) => (err += s) },
+    {
+      sleep: async () => {},
+      auth: {
+        out: () => {},
+        err: () => {},
+        env: { ARMADA_TOKEN: token },
+        session: memorySessionStore(),
+        now: () => new Date(),
+        open: () => {},
+        fetch: async (input) => {
+          const path = new URL(String(input)).pathname;
+          paths.push(path);
+          if (path.endsWith("/create"))
+            return Response.json(
+              { jobId, state: "running", phase: "checkout_baseline", errorCode: null, result: null },
+              { status: 202 },
+            );
+          if (outcome === "disconnected") throw new Error("transport details");
+          if (outcome === "malformed") return Response.json({ jobId, state: "unknown" });
+          if (outcome === "missing_result" || outcome === "invalid_result")
+            return Response.json({
+              jobId,
+              state: "succeeded",
+              phase: "complete",
+              errorCode: null,
+              result: outcome === "missing_result" ? null : { snapshot: 42 },
+            });
+          return Response.json({
+            jobId: outcome === "wrong_job" ? crypto.randomUUID() : jobId,
+            state: "failed",
+            phase: "secret_scan",
+            errorCode: outcome === "no_error_code" ? null : "build_failed",
+            failureReason: outcome === "bad_reason" ? {} : null,
+            result: null,
+          });
+        },
+      },
+    },
+  );
+  expect(paths).toEqual(["/api/v1/golden/create", "/api/v1/golden/build/status"]);
+  expect(code).toBe(1);
+  expect(out).toBe("");
+  const failure = JSON.parse(err.trim().split("\n").at(-1)!).error;
+  expect(failure.code).toBe(outcome === "failed" ? "build_failed" : "unavailable");
+  expect(failure.message).toContain(jobId);
+  if (outcome !== "failed") expect(failure.message).toContain(`snapshot show --build ${jobId}`);
+  expect(err).not.toContain("transport details");
+});
 
 for (const state of ["succeeded", "queued"] as const) {
   test(`golden JSON output is one complete document after durable admission: ${state}`, async () => {

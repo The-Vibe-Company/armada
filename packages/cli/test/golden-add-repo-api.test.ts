@@ -50,7 +50,16 @@ test("--add-repo sends only additions to its dedicated route and never reconstru
   const result = await invoke(
     ["--add-repo", "https://github.com/acme/new.git@develop", "--provider", "boat", "--org", "org"],
     () =>
-      Response.json({ jobId: "job", state: "queued", phase: "queued", errorCode: null, result: null }, { status: 202 }),
+      Response.json(
+        {
+          jobId: "11111111-1111-4111-8111-111111111111",
+          state: "queued",
+          phase: "queued",
+          errorCode: null,
+          result: null,
+        },
+        { status: 202 },
+      ),
   );
   expect(result.code).toBe(0);
   expect(result.calls).toEqual([
@@ -123,7 +132,16 @@ test("append and replacement cannot be requested together", async () => {
 
 test("--repo is explicitly warned as replacement rather than silently advertised as additive", async () => {
   const result = await invoke(["--replace", "--repo", "https://github.com/acme/new.git"], () =>
-    Response.json({ jobId: "job", state: "queued", phase: "queued", errorCode: null, result: null }, { status: 202 }),
+    Response.json(
+      {
+        jobId: "11111111-1111-4111-8111-111111111111",
+        state: "queued",
+        phase: "queued",
+        errorCode: null,
+        result: null,
+      },
+      { status: 202 },
+    ),
   );
   expect(result.code).toBe(0);
   expect(result.calls[0]?.path).toBe("/api/v1/golden/update");
@@ -152,7 +170,16 @@ test("update --config retains the explicit per-repository history and every othe
   const result = await invoke(
     ["--config", "golden.json", "--replace"],
     () =>
-      Response.json({ jobId: "job", state: "queued", phase: "queued", errorCode: null, result: null }, { status: 202 }),
+      Response.json(
+        {
+          jobId: "11111111-1111-4111-8111-111111111111",
+          state: "queued",
+          phase: "queued",
+          errorCode: null,
+          result: null,
+        },
+        { status: 202 },
+      ),
     config,
   );
   expect(result.code, result.errors).toBe(0);

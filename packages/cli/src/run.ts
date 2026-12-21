@@ -32,7 +32,7 @@ import {
 import { type AuthIo, loginCommand, productionAuthIo } from "./auth-commands.ts";
 import { commandWords, HELP } from "./command-catalog.ts";
 import { findCommand, focusedHelp, helpForPath } from "./commands/index.ts";
-import type { CurrentSandboxFile } from "./current-sandbox.ts";
+import { type CurrentSandboxFile, isFullUuid } from "./current-sandbox.ts";
 import { dockerSnapshotCommand } from "./docker-snapshots.ts";
 import { failureHint } from "./failure-hint.ts";
 import { type LocalHostIo, localHostCommand, productionLocalHostIo } from "./local-host.ts";
@@ -372,6 +372,11 @@ export async function snapshotCommand([verb, ...rest]: readonly string[], io: Io
     if (idempotencyKey !== undefined) uuid(org, "--org");
     const client = await createSdkCommandClient({ ...auth, fetch: deps.fetch ?? auth.fetch });
     const job = await client.golden<GoldenBuildStatus>("build/status", { jobId, idempotencyKey, org });
+    if (!matchesGoldenBuild(job, jobId))
+      throw new AuthError(
+        "The server did not return the requested build status. Check the original build before retrying.",
+        "unavailable",
+      );
     io.out(`${JSON.stringify(job)}\n`);
     if (job.state === "failed" || job.state === "recovery_required")
       throw new GoldenError("build_failed", `Build ${job.jobId}: ${goldenBuildFailureText(job)}`);
@@ -417,6 +422,38 @@ function buildWaitSeconds(args: Args) {
   return seconds;
 }
 
+function matchesGoldenBuild(job: GoldenBuildStatus, expectedId?: string) {
+  if (
+    !job ||
+    typeof job.jobId !== "string" ||
+    !isFullUuid(job.jobId) ||
+    (expectedId !== undefined && job.jobId.toLowerCase() !== expectedId.toLowerCase()) ||
+    typeof job.phase !== "string" ||
+    !job.phase ||
+    (job.failureReason != null && typeof job.failureReason !== "string")
+  )
+    return false;
+  if (job.state === "failed" || job.state === "recovery_required")
+    return job.errorCode === "build_failed" && job.result === null;
+  if (job.errorCode !== null) return false;
+  if (job.state === "queued" || job.state === "running") return job.result === null;
+  const result = job.result;
+  return (
+    job.state === "succeeded" &&
+    !!result &&
+    typeof result.name === "string" &&
+    !!result.name &&
+    typeof result.snapshot === "string" &&
+    !!result.snapshot &&
+    (result.visibility === "org" || result.visibility === "private") &&
+    (result.warnings === undefined ||
+      (Array.isArray(result.warnings) &&
+        result.warnings.every(
+          (warning) => warning === "skillpack_download_unavailable" || warning === "skillpack_user_local_only",
+        )))
+  );
+}
+
 async function admitGoldenBuild(
   client: import("./sdk-session.ts").ArmadaCommandClient,
   args: ReturnType<typeof parseArgs>,
@@ -433,16 +470,10 @@ async function admitGoldenBuild(
     { ...body, idempotencyKey: key },
     AbortSignal.timeout(10_000),
   );
-  if (
-    !job ||
-    typeof job.jobId !== "string" ||
-    !job.jobId ||
-    typeof job.phase !== "string" ||
-    !["queued", "running", "failed", "recovery_required", "succeeded"].includes(job.state)
-  )
-    throw new GoldenError(
-      "build_failed",
+  if (!matchesGoldenBuild(job))
+    throw new AuthError(
       "The server did not return a durable build receipt; the CLI/server may be out of date and the operation may already have completed. Upgrade them together and inspect snapshot ls before retrying; do not resubmit blindly.",
+      "unavailable",
     );
   if (!flag(args, "--json")) io.out(`Build job: ${job.jobId}\n`);
   let current: GoldenBuildStatus;
@@ -452,13 +483,16 @@ async function admitGoldenBuild(
       seconds,
       deps.sleep,
       ({ state }) => state === "queued" || state === "running",
-      (signal) => client.golden<GoldenBuildStatus>("build/status", { jobId: job.jobId }, signal),
+      async (signal) => {
+        const status = await client.golden<GoldenBuildStatus>("build/status", { jobId: job.jobId }, signal);
+        if (!matchesGoldenBuild(status, job.jobId)) throw new Error("Invalid build status.");
+        return status;
+      },
     );
-  } catch (error) {
-    if (error instanceof GoldenError) throw error;
-    throw new GoldenError(
-      "build_failed",
-      `Polling stopped; build ${job.jobId} may still be running. Use snapshot show --build ${job.jobId}; do not resubmit.`,
+  } catch {
+    throw new AuthError(
+      `Polling stopped. Build ${job.jobId} may still be running. Run armada snapshot show --build ${job.jobId} and do not resubmit.`,
+      "unavailable",
     );
   }
   if (seconds > 0 && current.state === "succeeded") {

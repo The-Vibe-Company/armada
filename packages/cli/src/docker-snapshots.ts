@@ -47,12 +47,16 @@ export async function dockerSnapshotCommand(
         seconds,
         sleep,
         ({ status }) => status === "building",
-        async (signal) => parseSnapshot((await post("get", { id: row.id }, signal)).snapshot),
+        async (signal) => {
+          const current = parseSnapshot((await post("get", { id: row.id }, signal)).snapshot);
+          if (current.id !== row.id) throw new Error("Unexpected snapshot ID.");
+          return current;
+        },
       );
     } catch {
-      throw new GoldenError(
-        "build_failed",
-        `Polling stopped; use snapshot show ${row.id} --provider docker --org ${org}.`,
+      throw new AuthError(
+        `Polling stopped. Run armada snapshot show ${row.id} --provider docker --org ${org} and do not resubmit.`,
+        "unavailable",
       );
     }
   }
@@ -105,9 +109,9 @@ export async function dockerSnapshotCommand(
     );
     const admitted = parseSnapshot((await post("rebuild", { id, requestId })).snapshot);
     if (admitted.id !== requestId)
-      throw new GoldenError(
-        "build_failed",
+      throw new AuthError(
         "Rebuild outcome unknown: the server returned a different snapshot. Inspect the printed request ID before retrying.",
+        "unavailable",
       );
     const row = await poll(admitted, seconds);
     io.out(
@@ -174,9 +178,9 @@ export async function dockerSnapshotCommand(
     ).snapshot,
   );
   if (admitted.id !== requestId)
-    throw new GoldenError(
-      "build_failed",
+    throw new AuthError(
       `Build outcome unknown. Inspect ${requestId} with snapshot show before retrying.`,
+      "unavailable",
     );
   const row = await poll(admitted, seconds);
   io.out(

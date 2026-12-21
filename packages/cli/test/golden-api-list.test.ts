@@ -80,12 +80,12 @@ describe("golden list through the Armada API", () => {
   });
 });
 
-test("snapshot show returns the durable build ID and state", async () => {
-  const jobId = "11111111-1111-4111-8111-111111111111";
+test("snapshot show matches an uppercase UUID selector to the canonical durable build ID", async () => {
+  const jobId = "abcdefab-1111-4111-8111-111111111111";
   let output = "";
   const requests: unknown[] = [];
   const code = await run(
-    ["snapshot", "show", "--build", jobId],
+    ["snapshot", "show", "--build", jobId.toUpperCase()],
     { out: (text) => (output += text), err: () => {} },
     {
       stdoutIsTTY: false,
@@ -104,7 +104,7 @@ test("snapshot show returns the durable build ID and state", async () => {
     },
   );
   expect(code).toBe(0);
-  expect(requests).toEqual([["/api/v1/golden/build/status", { jobId }]]);
+  expect(requests).toEqual([["/api/v1/golden/build/status", { jobId: jobId.toUpperCase() }]]);
   expect(JSON.parse(output)).toMatchObject({ jobId, state: "queued" });
 });
 
