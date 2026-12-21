@@ -431,49 +431,115 @@ For a snapshot-backed agent, pass `{"goldenId":"<current UUID>"}` in `expected` 
 
 > **Never run against production or real customer actors.** Run only on a non-production/staging direct Armada server (`ARMADA_URL`) using a disposable synthetic actor owned by your test user, and archive it afterward.
 >
-> Use exact pinned source configs: two ready Modal snapshots `A` and `B` in the **same Modal workspace, app, and environment**. For template-backed actors, publish two explicit revisions (`1` and `2`) of the **same template** whose pinned definitions are identical except for snapshot identity — **do not use revisions with secrets, variables, harness, or model differences** (those are rejected with `400 invalid`).
+> Use exact pinned source configs: two ready Modal snapshots `A` and `B` in the **same Modal workspace, app, and environment**. Bake the same `/app/actor.mjs` below into both snapshots, with `/app/image-id` containing `image-A` in snapshot A and `image-B` in snapshot B. For template-backed actors, publish two explicit revisions (`1` and `2`) of the **same template** whose pinned definitions are identical except for snapshot identity — **do not use revisions with secrets, variables, harness, or model differences** (those are rejected with `400 invalid`).
 
-1. **Create a disposable synthetic actor pinned to image A** (example uses a template pinned to revision `1`; for golden-backed actors pass `--golden-id GOLDEN_A` instead of `--template-id`/`--template-revision`):
+Bake this minimal Node HTTP actor at `/app/actor.mjs` (listens on `ARMADA_ACTOR_PORT`, serves `GET /health`, `POST /events`, `POST /drain`, and stores markers exclusively under `ARMADA_STATE_DIR` — `DurableActorDriver` ignores actor stdout, so pass/fail is observed via event `acked`/`failed` status):
+
+```js
+import { readFileSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import { join } from "node:path";
+
+const port = Number(process.env.ARMADA_ACTOR_PORT);
+const stateDir = process.env.ARMADA_STATE_DIR;
+const imageId = readFileSync(process.env.CANARY_IMAGE_FILE || "/app/image-id", "utf8").trim();
+const readTrim = (name) => readFileSync(join(stateDir, name), "utf8").trim();
+const send = (res, status, body) => {
+  res.writeHead(status, { "content-type": "application/json" });
+  res.end(JSON.stringify(body));
+};
+
+const server = createServer((req, res) => {
+  if (req.method === "GET" && req.url === "/health") return send(res, 200, { ok: true, imageId });
+  if (req.method === "POST" && req.url === "/drain") {
+    send(res, 200, { drained: true });
+    return server.close(() => process.exit(0));
+  }
+  if (req.method !== "POST" || req.url !== "/events") return send(res, 404, { error: "not_found" });
+  const chunks = [];
+  req.on("data", (c) => chunks.push(c));
+  req.on("end", () => {
+    try {
+      const { type, payload = {} } = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+      const { nonce } = payload;
+      if (typeof nonce !== "string" || !nonce) return send(res, 400, { error: "missing_nonce" });
+      if (type === "init-A") {
+        if (imageId !== payload.expectedImage) return send(res, 409, { error: "image_mismatch" });
+        writeFileSync(join(stateDir, "init-a.txt"), `${nonce}:${imageId}\n`, { flag: "wx" });
+        return send(res, 200, { ok: true, imageId });
+      }
+      if (type === "wake-B") {
+        if (imageId !== payload.expectedImage || imageId === payload.priorImage)
+          return send(res, 409, { error: "image_mismatch" });
+        if (readTrim("init-a.txt") !== `${nonce}:${payload.priorImage}`)
+          return send(res, 409, { error: "init_a_mismatch" });
+        writeFileSync(join(stateDir, "wake-b.txt"), `${nonce}:${imageId}\n`, { flag: "wx" });
+        return send(res, 200, { ok: true, imageId });
+      }
+      if (type === "rollback-A") {
+        if (imageId !== payload.expectedImage || imageId === payload.secondImage)
+          return send(res, 409, { error: "image_mismatch" });
+        if (readTrim("init-a.txt") !== `${nonce}:${payload.expectedImage}`)
+          return send(res, 409, { error: "init_a_mismatch" });
+        if (readTrim("wake-b.txt") !== `${nonce}:${payload.secondImage}`)
+          return send(res, 409, { error: "wake_b_mismatch" });
+        return send(res, 200, { ok: true, imageId });
+      }
+      return send(res, 400, { error: "unknown_event_type" });
+    } catch (err) {
+      return send(res, 500, { error: err?.code || "event_failed" });
+    }
+  });
+});
+server.listen(port, "127.0.0.1");
+```
+
+1. **Create a disposable synthetic actor pinned to image A and capture initial generation `G0`** (for golden-backed actors pass `--golden-id "$GOLDEN_A"` instead of `--template-id`/`--template-revision`):
    ```sh
+   RUN_NONCE="canary-$(date +%s)-$$"
    AGENT_ID=$(armada durable create \
-     --external-ref "synthetic-image-check-$(date +%s)" \
+     --external-ref "synthetic-image-$RUN_NONCE" \
      --provider modal --template-id "$TEMPLATE_ID" --template-revision 1 \
-     --entrypoint /bin/sh --entrypoint-arg -c \
-     --entrypoint-arg 'set -e; f=/var/lib/armada-state/marker.txt; [ -f "$f" ] || echo "marker-from-A" > "$f"; cat "$f"' \
+     --entrypoint /usr/bin/node --entrypoint-arg /app/actor.mjs \
      --idle-timeout-seconds 15 --org "$ORG_ID" --json | jq -r .id)
+   G0=$(armada durable get "$AGENT_ID" --org "$ORG_ID" --json | jq -r .generation)
    ```
-2. **Wake on A to write the marker, wait for sleep, and read current generation `G1`**:
+2. **Send `init-A`, verify `acked` via idempotent same-key replay, wait for `generation > G0` and `sleeping`, capture `G1`**:
    ```sh
-   armada durable send "$AGENT_ID" --type probe --payload '{"step":"init-A"}' \
-     --idempotency-key "synthetic-init-a-$(date +%s)-0001" --org "$ORG_ID" --json
-   # Poll until status=="sleeping" and activeSandboxId==null, then read current generation G1:
+   KEY_A="init-a-${RUN_NONCE}"
+   PAYLOAD_A="{\"nonce\":\"$RUN_NONCE\",\"expectedImage\":\"image-A\"}"
+   # Send once, then replay the exact same command until status == "acked" (fail immediately on "failed"):
+   armada durable send "$AGENT_ID" --type init-A --payload "$PAYLOAD_A" --idempotency-key "$KEY_A" --org "$ORG_ID" --json
+   # Poll `get` until status=="sleeping", activeSandboxId==null, and generation > G0:
    G1=$(armada durable get "$AGENT_ID" --org "$ORG_ID" --json | jq -r .generation)
    ```
-3. **Verify stale-observation rejection, then repin A → B using `G1`**:
+3. **Verify stale-observation rejection (`G0`), then repin A → B using `G1`**:
    ```sh
-   # Stale generation must fail with conflict (exit 1) without mutating the actor:
-   armada durable image "$AGENT_ID" --template-revision 2 --expected-generation "$((G1 - 1))" --org "$ORG_ID" --json
+   # Stale prior generation G0 must fail with conflict (exit 1) without mutating the actor:
+   armada durable image "$AGENT_ID" --template-revision 2 --expected-generation "$G0" --org "$ORG_ID" --json
    # Valid CAS repin A -> B (or --golden "$GOLDEN_B" for golden-backed actors):
    armada durable image "$AGENT_ID" --template-revision 2 --expected-generation "$G1" --org "$ORG_ID" --json
    ```
    Confirm `templateRevision` is `2` (`goldenId` is `$GOLDEN_B`) and `id`, `generation` (`G1`), and `status` are preserved.
-4. **Wake on B, verify the marker file survived, and read current generation `G2` before rolling back**:
+4. **Send `wake-B`, verify `acked` via same-key replay, wait for `generation > G1` and `sleeping`, capture `G2`**:
    ```sh
-   armada durable send "$AGENT_ID" --type probe --payload '{"step":"wake-B"}' \
-     --idempotency-key "synthetic-wake-b-$(date +%s)-0002" --org "$ORG_ID" --json
-   # Confirm wake output/logs show image B read "marker-from-A" from /var/lib/armada-state/marker.txt.
-   # Poll until status=="sleeping" (or "error" after a failed startup) and activeSandboxId==null, then read G2:
+   KEY_B="wake-b-${RUN_NONCE}"
+   PAYLOAD_B="{\"nonce\":\"$RUN_NONCE\",\"expectedImage\":\"image-B\",\"priorImage\":\"image-A\"}"
+   # Replay exact same command until status == "acked" (fails if init-a.txt is missing/wrong or image != image-B):
+   armada durable send "$AGENT_ID" --type wake-B --payload "$PAYLOAD_B" --idempotency-key "$KEY_B" --org "$ORG_ID" --json
+   # Poll `get` until status=="sleeping" (or "error" after failed startup), activeSandboxId==null, and generation > G1:
    G2=$(armada durable get "$AGENT_ID" --org "$ORG_ID" --json | jq -r .generation)
    ```
-   Every wake increments `generation`, so always read `G2` after the A→B wake before swapping source and target for rollback (reusing `G1` fails with `409 conflict`).
-5. **Roll back B → A using `G2`, wake on A, verify the marker file survived, and read `G3`**:
+   Every wake increments `generation`, so always capture `G2` (`> G1`) before swapping source and target for rollback.
+5. **Roll back B → A using `G2`, send `rollback-A`, verify `acked` via same-key replay, wait for `generation > G2`**:
    ```sh
-   # Swap target back to A using the fresh generation G2 (on REST/SDK, swap expected and target with expectedGeneration: G2):
+   # Swap target back to A using fresh G2 (on REST/SDK, swap expected and target with expectedGeneration: G2):
    armada durable image "$AGENT_ID" --template-revision 1 --expected-generation "$G2" --org "$ORG_ID" --json
-   armada durable send "$AGENT_ID" --type probe --payload '{"step":"wake-A"}' \
-     --idempotency-key "synthetic-wake-a-$(date +%s)-0003" --org "$ORG_ID" --json
-   # Confirm wake output/logs show image A still reads "marker-from-A" from /var/lib/armada-state/marker.txt.
-   # Poll until status=="sleeping" and activeSandboxId==null, then read G3:
+   KEY_RB="rollback-a-${RUN_NONCE}"
+   PAYLOAD_RB="{\"nonce\":\"$RUN_NONCE\",\"expectedImage\":\"image-A\",\"secondImage\":\"image-B\"}"
+   # Replay exact same command until status == "acked" (requires BOTH init-a.txt and wake-b.txt + image-A identity):
+   armada durable send "$AGENT_ID" --type rollback-A --payload "$PAYLOAD_RB" --idempotency-key "$KEY_RB" --org "$ORG_ID" --json
+   # Poll `get` until status=="sleeping", activeSandboxId==null, and generation > G2:
    G3=$(armada durable get "$AGENT_ID" --org "$ORG_ID" --json | jq -r .generation)
    ```
 6. **Clean up the disposable actor**:
