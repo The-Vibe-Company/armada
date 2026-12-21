@@ -38,6 +38,11 @@ additions and appends on the server, preserving stored repositories and init
 commands. On create or update, `--setup` reads a local file to send as setup
 content. Use `--init` for literal initialization commands.
 
+If `snapshot new`, `snapshot update` or `snapshot rebuild` loses track of an
+admitted build during `--wait`, the CLI exits with `unavailable`. Inspect the
+original job with the printed `armada snapshot show` command before taking
+further action. A confirmed failure or required recovery returns `build_failed`.
+
 Sandbox `wait` and `exec` requests get the server budget plus 15 seconds of
 transport grace. `send`, `stop`, and `bind-credential` use a 660-second
 request deadline. That budget gives `send` time to restore paused compute

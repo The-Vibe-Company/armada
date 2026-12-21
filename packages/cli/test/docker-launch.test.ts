@@ -517,4 +517,16 @@ test("Docker launch and snapshot protocol mismatches exit 1 as typed operational
   );
   expect(rebuilt.code).toBe(1);
   expect(rebuilt.err).toContain("Rebuild outcome unknown");
+  const interrupted = await capture(
+    ["snapshot", "rebuild", host, "--provider", "docker", "--org", org, "--request-id", requestId, "--wait", "--json"],
+    async (request) => {
+      if (request.url.endsWith("/get")) throw new Error("transport details");
+      return Response.json({ snapshot: { ...snap, id: requestId } });
+    },
+  );
+  expect(interrupted.code).toBe(1);
+  expect(JSON.parse(interrupted.err.trim().split("\n").at(-1)!).error).toMatchObject({
+    code: "unavailable",
+    message: expect.stringContaining(`snapshot show ${requestId} --provider docker`),
+  });
 });
