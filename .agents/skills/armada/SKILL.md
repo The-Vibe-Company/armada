@@ -143,11 +143,29 @@ a launch template UUID on a provider with durable volumes (currently Modal).
 armada durable create --external-ref triage --provider modal --template-id TEMPLATE_UUID --entrypoint /usr/bin/node --entrypoint-arg /app/actor.mjs --org ORG_UUID --json
 armada durable ls --org ORG_UUID --json
 armada durable get AGENT_UUID --org ORG_UUID --json
+armada durable image AGENT_UUID --template-revision 2 --expected-generation 0 --org ORG_UUID --json
 armada durable send AGENT_UUID --type triage.requested --payload '{"ticket":123}' --idempotency-key SAVED_EVENT_KEY_0001 --org ORG_UUID --json
 ```
 
 Use the ID from create or list. If creation is uncertain, check the list for the
-external reference before creating another agent. For an uncertain send, replay the
+external reference before creating another agent. To change a sleeping (or failed),
+detached, idle agent's image without losing its volume, identity or state, the
+agent owner can run
+`armada durable image AGENT_UUID (--template-revision N | --golden GOLDEN_UUID) --expected-generation G`
+(or `POST /api/v1/durable-agents/{id}/image`). `--expected-generation` is
+required for compare-and-set; the CLI reads the agent first to populate its
+current `expected` source and refuses the wrong flag for the actor's kind
+locally. Template agents only move to an explicit revision of the same template
+with identical non-snapshot fields, and golden agents only move golden-to-golden;
+the target snapshot must be ready, visible to the owner and in the same provider,
+Modal workspace, app and environment. No provider call or volume operation
+happens — status and state stay intact, and the next wake boots the new image
+with the same state volume. Replaying when the agent already matches the target
+at the same generation is idempotent (HTTP 200); roll back by targeting the
+previous revision or snapshot (swapping `expected` and `target` on the API,
+including after a failed start in `error`). Errors return 400 `invalid`, 403
+`forbidden` (non-owner, including org admins), 404 `not_found`, or 409 `conflict`
+(awake/busy or stale CAS). For an uncertain send, replay the
 same agent, organization, event body and saved key. Use `--payload -` with redirected
 stdin for payloads that should stay out of arguments. A queue receipt gives the
 event ID and delivery status. With explicit authorization,

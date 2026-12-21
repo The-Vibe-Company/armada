@@ -10,6 +10,8 @@ import {
   type GetDurableAgentResponse,
   type ListDurableAgentsResponse,
   type UpdateDurableAgentAccountsRequest,
+  type UpdateDurableAgentImageRequest,
+  type UpdateDurableAgentImageResponse,
 } from "@armada/core/contract/durable-agents";
 import type { RequestOptions } from "./index.ts";
 import { jsonPost } from "./request.ts";
@@ -48,6 +50,12 @@ export function durableAgentClient(
       options?: RequestOptions,
     ) {
       return call<GetDurableAgentResponse>(durableAgentOperations.updateAccounts, { id, org }, options, body);
+    },
+    async updateImage(
+      { id, org, ...body }: DurableAgentPath & DurableAgentOrgQuery & UpdateDurableAgentImageRequest,
+      options?: RequestOptions,
+    ) {
+      return call<UpdateDurableAgentImageResponse>(durableAgentOperations.updateImage, { id, org }, options, body);
     },
     async send(
       { id, org, ...body }: DurableAgentPath & DurableAgentOrgQuery & EnqueueDurableAgentEventRequest,

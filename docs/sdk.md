@@ -141,6 +141,12 @@ const { id } = await client.durableAgents.create({
 });
 const { agents } = await client.durableAgents.list();
 const agent = await client.durableAgents.get({ id });
+const upgraded = await client.durableAgents.updateImage({
+  id,
+  expectedGeneration: agent.generation,
+  expected: { templateId, templateRevision: 1 },
+  target: { templateId, templateRevision: 2 },
+});
 const event = await client.durableAgents.send({
   id, type: "triage.requested", payload: { ticket: 123 }, idempotencyKey: savedEventKey,
 });
@@ -158,6 +164,21 @@ Set `orgSubscriptionAccess: true` to make active organization model accounts ava
 access is off. The first active account per kind supplies that kind's credentials. Agent owners
 and organization admins can change either field with `updateAccounts({ id, orgSubscriptionAccess, modelAccountIds })`.
 Omitted fields keep their saved values. Changes take effect on the next wake.
+
+`updateImage({ id, org, expectedGeneration, expected, target })` moves a sleeping (or failed)
+detached, idle agent to another explicit revision of the same template
+(`{ templateId, templateRevision }`) or another snapshot (`{ goldenId }`) for golden-backed
+agents, returning the updated `UpdateDurableAgentImageResponse`. It is **owner-only**
+(non-owner organization admins receive 403 `forbidden`) and uses compare-and-set on both
+`expectedGeneration` and `expected`. The target snapshot must be active, visible to the owner,
+ready, and in the same provider, Modal workspace, app and environment as the current snapshot;
+template updates must also keep all non-snapshot revision fields unchanged. Status, volume,
+identity, generation, accounts, events and alarms are preserved with no provider call, and the
+next wake boots the new image with the same state volume. Replaying when the agent already
+matches `target` at `expectedGeneration` returns 200 idempotently; rollback swaps `expected`
+and `target` (including from `error` after a failed start). Errors use `ArmadaError` codes
+`invalid` (400), `forbidden` (403), `not_found` (404) and `conflict` (409, awake/busy or stale
+CAS).
 
 `send` queues a JSON value and returns an event ID and delivery status. Save the 16–128
 character idempotency key before sending and reuse it with the same agent, organization

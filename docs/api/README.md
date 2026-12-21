@@ -386,6 +386,167 @@ return 404 for outputs. The `sandbox.output.available` event includes file
 metadata, so fetch the bytes separately. See [sandbox outputs](../sandbox-outputs.md)
 for sampling, exclusions and stop-time limits.
 
+## Durable agents
+
+Durable agent routes run on the direct Armada server origin and accept an optional `org` query parameter (for scoped tokens, omit `org` or pass the scoped organization UUID):
+
+| Route | Purpose |
+| --- | --- |
+| `POST /api/v1/durable-agents` | Create a sleeping durable agent from a snapshot (`goldenId`) or launch template (`templateId`, optional `templateRevision`). |
+| `GET /api/v1/durable-agents` | List durable agents in the selected organization. |
+| `GET /api/v1/durable-agents/{id}` | Read durable agent metadata. |
+| `POST /api/v1/durable-agents/{id}/accounts` | Update `orgSubscriptionAccess` or `modelAccountIds` for the next wake (owner or org admin). |
+| `POST /api/v1/durable-agents/{id}/image` | Move a fully detached, idle agent (sleeping, or in `error` after a failed startup) to another template revision or snapshot without losing its status, volume, identity or state (owner only). |
+| `POST /api/v1/durable-agents/{id}/events` | Queue an idempotent event (`type`, `payload`, `idempotencyKey`). |
+| `POST /api/v1/durable-agents/{id}/archive` | Archive an agent and schedule permanent deletion of its state volume. |
+
+### Change a durable agent's image
+
+Send `POST /api/v1/durable-agents/{id}/image?org=<org>` with `expectedGeneration` (non-negative integer), `expected` (current source), and `target` (desired source of the same kind):
+
+```json
+{
+  "expectedGeneration": 3,
+  "expected": { "templateId": "<template UUID>", "templateRevision": 1 },
+  "target": { "templateId": "<template UUID>", "templateRevision": 2 }
+}
+```
+
+For a snapshot-backed agent, pass `{"goldenId":"<current UUID>"}` in `expected` and `{"goldenId":"<target UUID>"}` in `target`. The response returns the updated `DurableAgent` metadata (the actor token hash and volume name are never returned).
+
+- **Owner only**: only the agent owner (`ownerId`) can change the image. Organization admins who do not own the agent receive HTTP 403 `forbidden`.
+- **Sleeping (or error) and detached**: the agent must have `status: "sleeping"` (or `status: "error"` after a failed start, allowing rollback), `activeSandboxId: null`, and no queued/dispatched event or active sandbox job.
+- **Compare-and-set (CAS)**: `expectedGeneration` must equal the agent's current `generation` and `expected` must equal its current source.
+- **Compatible source**: template agents may only move to another explicit revision of the same template (no floating latest, no switching templates, and the target revision must keep the same definition except `goldenId`/`goldenBinding` snapshot identity). Snapshot agents may only move golden-to-golden. The target snapshot must be active, visible to the owner, ready, and in the same provider, Modal workspace, app and environment as the current snapshot (where the agent's durable volume lives).
+- **State preserved**: the agent's ID, organization, owner, external reference, provider, status, durable volume, state directory, entrypoint, allowed child templates, idle timeout, account access, generation, token hash, events and alarms remain unchanged. No provider call, archive/recreate or volume operation occurs; the next normal wake launches from the new image with the same volume.
+- **Idempotent replay**: if the agent already equals `target` and `generation === expectedGeneration`, the server returns HTTP 200 with the current metadata without writing.
+- **Rollback**: read the actor's current `generation` after any wake (or failed startup), then send the same request with `expected` and `target` swapped back to the previous revision or snapshot using that current `expectedGeneration`.
+- **Errors**:
+  - `400 invalid`: mismatched source kind or template ID, unready snapshot, different provider or Modal workspace/app/environment, or a template revision that changes non-snapshot fields.
+  - `403 forbidden`: caller is not the agent owner (including non-owner organization admins).
+  - `404 not_found`: agent or target template, revision or snapshot does not exist or is not visible to the owner.
+  - `409 conflict`: agent is not sleeping/failed, detached and idle (or has queued/dispatched events or active sandbox jobs), or `expectedGeneration` / `expected` no longer matches current state.
+
+#### Manual verification recipe (disposable synthetic actor only)
+
+> **Never run against production or real customer actors.** Run only on a non-production/staging direct Armada server (`ARMADA_URL`) using a disposable synthetic actor owned by your test user, and archive it afterward.
+>
+> Use exact pinned source configs: two ready Modal snapshots `A` and `B` in the **same Modal workspace, app, and environment**. Bake the same `/app/actor.mjs` below into both snapshots, with `/app/image-id` containing `image-A` in snapshot A and `image-B` in snapshot B. For template-backed actors, publish two explicit revisions (`1` and `2`) of the **same template** whose pinned definitions are identical except for snapshot identity — **do not use revisions with secrets, variables, harness, or model differences** (those are rejected with `400 invalid`).
+
+Bake this minimal Node HTTP actor at `/app/actor.mjs` (listens on `ARMADA_ACTOR_PORT`, serves `GET /health`, `POST /events`, `POST /drain`, and stores markers exclusively under `ARMADA_STATE_DIR` — `DurableActorDriver` ignores actor stdout, so pass/fail is observed via event `acked`/`failed` status):
+
+```js
+import { readFileSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import { join } from "node:path";
+
+const port = Number(process.env.ARMADA_ACTOR_PORT);
+const stateDir = process.env.ARMADA_STATE_DIR;
+const imageId = readFileSync(process.env.CANARY_IMAGE_FILE || "/app/image-id", "utf8").trim();
+const readTrim = (name) => readFileSync(join(stateDir, name), "utf8").trim();
+const send = (res, status, body) => {
+  res.writeHead(status, { "content-type": "application/json" });
+  res.end(JSON.stringify(body));
+};
+
+const server = createServer((req, res) => {
+  if (req.method === "GET" && req.url === "/health") return send(res, 200, { ok: true, imageId });
+  if (req.method === "POST" && req.url === "/drain") {
+    send(res, 200, { drained: true });
+    return server.close(() => process.exit(0));
+  }
+  if (req.method !== "POST" || req.url !== "/events") return send(res, 404, { error: "not_found" });
+  const chunks = [];
+  req.on("data", (c) => chunks.push(c));
+  req.on("end", () => {
+    try {
+      const { type, payload = {} } = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+      const { nonce } = payload;
+      if (typeof nonce !== "string" || !nonce) return send(res, 400, { error: "missing_nonce" });
+      if (type === "init-A") {
+        if (imageId !== payload.expectedImage) return send(res, 409, { error: "image_mismatch" });
+        writeFileSync(join(stateDir, "init-a.txt"), `${nonce}:${imageId}\n`, { flag: "wx" });
+        return send(res, 200, { ok: true, imageId });
+      }
+      if (type === "wake-B") {
+        if (imageId !== payload.expectedImage || imageId === payload.priorImage)
+          return send(res, 409, { error: "image_mismatch" });
+        if (readTrim("init-a.txt") !== `${nonce}:${payload.priorImage}`)
+          return send(res, 409, { error: "init_a_mismatch" });
+        writeFileSync(join(stateDir, "wake-b.txt"), `${nonce}:${imageId}\n`, { flag: "wx" });
+        return send(res, 200, { ok: true, imageId });
+      }
+      if (type === "rollback-A") {
+        if (imageId !== payload.expectedImage || imageId === payload.secondImage)
+          return send(res, 409, { error: "image_mismatch" });
+        if (readTrim("init-a.txt") !== `${nonce}:${payload.expectedImage}`)
+          return send(res, 409, { error: "init_a_mismatch" });
+        if (readTrim("wake-b.txt") !== `${nonce}:${payload.secondImage}`)
+          return send(res, 409, { error: "wake_b_mismatch" });
+        return send(res, 200, { ok: true, imageId });
+      }
+      return send(res, 400, { error: "unknown_event_type" });
+    } catch (err) {
+      return send(res, 500, { error: err?.code || "event_failed" });
+    }
+  });
+});
+server.listen(port, "127.0.0.1");
+```
+
+1. **Create a disposable synthetic actor pinned to image A and capture initial generation `G0`** (for golden-backed actors pass `--golden-id "$GOLDEN_A"` instead of `--template-id`/`--template-revision`):
+   ```sh
+   RUN_NONCE="canary-$(date +%s)-$$"
+   AGENT_ID=$(armada durable create \
+     --external-ref "synthetic-image-$RUN_NONCE" \
+     --provider modal --template-id "$TEMPLATE_ID" --template-revision 1 \
+     --entrypoint /usr/bin/node --entrypoint-arg /app/actor.mjs \
+     --idle-timeout-seconds 15 --org "$ORG_ID" --json | jq -r .id)
+   G0=$(armada durable get "$AGENT_ID" --org "$ORG_ID" --json | jq -r .generation)
+   ```
+2. **Send `init-A`, verify `acked` via idempotent same-key replay, wait for `generation > G0` and `sleeping`, capture `G1`**:
+   ```sh
+   KEY_A="init-a-${RUN_NONCE}"
+   PAYLOAD_A="{\"nonce\":\"$RUN_NONCE\",\"expectedImage\":\"image-A\"}"
+   # Send once, then replay the exact same command until status == "acked" (fail immediately on "failed"):
+   armada durable send "$AGENT_ID" --type init-A --payload "$PAYLOAD_A" --idempotency-key "$KEY_A" --org "$ORG_ID" --json
+   # Poll `get` until status=="sleeping", activeSandboxId==null, and generation > G0:
+   G1=$(armada durable get "$AGENT_ID" --org "$ORG_ID" --json | jq -r .generation)
+   ```
+3. **Verify stale-observation rejection (`G0`), then repin A → B using `G1`**:
+   ```sh
+   # Stale prior generation G0 must fail with conflict (exit 1) without mutating the actor:
+   armada durable image "$AGENT_ID" --template-revision 2 --expected-generation "$G0" --org "$ORG_ID" --json
+   # Valid CAS repin A -> B (or --golden "$GOLDEN_B" for golden-backed actors):
+   armada durable image "$AGENT_ID" --template-revision 2 --expected-generation "$G1" --org "$ORG_ID" --json
+   ```
+   Confirm `templateRevision` is `2` (`goldenId` is `$GOLDEN_B`) and `id`, `generation` (`G1`), and `status` are preserved.
+4. **Send `wake-B`, verify `acked` via same-key replay, wait for `generation > G1` and `sleeping`, capture `G2`**:
+   ```sh
+   KEY_B="wake-b-${RUN_NONCE}"
+   PAYLOAD_B="{\"nonce\":\"$RUN_NONCE\",\"expectedImage\":\"image-B\",\"priorImage\":\"image-A\"}"
+   # Replay exact same command until status == "acked" (fails if init-a.txt is missing/wrong or image != image-B):
+   armada durable send "$AGENT_ID" --type wake-B --payload "$PAYLOAD_B" --idempotency-key "$KEY_B" --org "$ORG_ID" --json
+   # Poll `get` until status=="sleeping" (or "error" after failed startup), activeSandboxId==null, and generation > G1:
+   G2=$(armada durable get "$AGENT_ID" --org "$ORG_ID" --json | jq -r .generation)
+   ```
+   Every wake increments `generation`, so always capture `G2` (`> G1`) before swapping source and target for rollback.
+5. **Roll back B → A using `G2`, send `rollback-A`, verify `acked` via same-key replay, wait for `generation > G2`**:
+   ```sh
+   # Swap target back to A using fresh G2 (on REST/SDK, swap expected and target with expectedGeneration: G2):
+   armada durable image "$AGENT_ID" --template-revision 1 --expected-generation "$G2" --org "$ORG_ID" --json
+   KEY_RB="rollback-a-${RUN_NONCE}"
+   PAYLOAD_RB="{\"nonce\":\"$RUN_NONCE\",\"expectedImage\":\"image-A\",\"secondImage\":\"image-B\"}"
+   # Replay exact same command until status == "acked" (requires BOTH init-a.txt and wake-b.txt + image-A identity):
+   armada durable send "$AGENT_ID" --type rollback-A --payload "$PAYLOAD_RB" --idempotency-key "$KEY_RB" --org "$ORG_ID" --json
+   # Poll `get` until status=="sleeping", activeSandboxId==null, and generation > G2:
+   G3=$(armada durable get "$AGENT_ID" --org "$ORG_ID" --json | jq -r .generation)
+   ```
+6. **Clean up the disposable actor**:
+   ```sh
+   armada durable archive "$AGENT_ID" --yes --org "$ORG_ID" --json
+   ```
+
 ## Handle errors
 
 Ordinary control errors use `{"error":{"code":"…","message":"…"}}`. Branch on the

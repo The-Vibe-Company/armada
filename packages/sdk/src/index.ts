@@ -43,12 +43,15 @@ import type {
   ArchiveDurableAgentResponse,
   CreateDurableAgentRequest,
   CreateDurableAgentResponse,
+  DurableAgentImageSource,
   DurableAgentOrgQuery,
   DurableAgentPath,
   EnqueueDurableAgentEventResponse,
   GetDurableAgentResponse,
   ListDurableAgentsResponse,
   UpdateDurableAgentAccountsRequest,
+  UpdateDurableAgentImageRequest,
+  UpdateDurableAgentImageResponse,
 } from "@armada/core/contract/durable-agents";
 import type { ServerFailureCode } from "@armada/core/contract/failures";
 import { streamSandboxEvents } from "@armada/core/contract/sandbox-events";
@@ -108,6 +111,7 @@ export type {
   DeleteDockerSnapshotInput,
   DeleteDockerSnapshotResult,
   DockerLaunchInput,
+  DurableAgentImageSource,
   DurableAgentOrgQuery,
   DurableAgentPath,
   EnqueueDurableAgentEventResponse,
@@ -145,6 +149,8 @@ export type {
   TemplateLaunchInput,
   TemplateLaunchResult,
   UpdateDurableAgentAccountsRequest,
+  UpdateDurableAgentImageRequest,
+  UpdateDurableAgentImageResponse,
   ViewerTokenInput,
   ViewerTokenResult,
   WaitInput,
@@ -176,6 +182,10 @@ export type DurableAgentsClient = {
     input: DurableAgentPath & DurableAgentOrgQuery & UpdateDurableAgentAccountsRequest,
     options?: RequestOptions,
   ): Promise<GetDurableAgentResponse>;
+  updateImage(
+    input: DurableAgentPath & DurableAgentOrgQuery & UpdateDurableAgentImageRequest,
+    options?: RequestOptions,
+  ): Promise<UpdateDurableAgentImageResponse>;
   send(
     input: DurableAgentPath & DurableAgentOrgQuery & EnqueueDurableAgentEventRequest,
     options?: RequestOptions,
