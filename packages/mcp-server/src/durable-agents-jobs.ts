@@ -16,6 +16,7 @@ import { admitModalLaunch, type ModalLaunchAdmission } from "./jobs/modal-launch
 import { DURABLE_ALARM, DURABLE_WAKE, type JobKind, type JobResult } from "./jobs/runner.ts";
 import { readRuntimeCommandSuccess } from "./runtime-commands.ts";
 import { scopedRuntimeSql } from "./runtime-enrolment.ts";
+import { requireGenerationHeadroom } from "./sandbox-activity.ts";
 import { requestFailedModalStop, settleModalStop, transitionSandbox } from "./sandbox-lifecycle.ts";
 import type { ServerServices } from "./server-services.ts";
 
@@ -192,7 +193,7 @@ export function durableWorkers(
         });
         return readRuntimeCommandSuccess(reply, epoch, requestId);
       };
-      const stopJob = (tx: Sql, sandboxId: string, generation: string | number, allocation: string) =>
+      const stopJob = (tx: Sql, sandboxId: string, generation: number, allocation: string) =>
         jobs.enqueue(
           "stop",
           sandboxId,
@@ -202,10 +203,10 @@ export function durableWorkers(
           { orgId: actor.orgId, maxAttempts: 30, deadline: new Date(now() + 900_000) },
           tx,
         );
-      // A failed runtime can still own the machine and the volume. Stop it before detaching.
       const stopFailed = ({ id, generation }: Sandbox, allocation: string) =>
         commit(retry(), async (tx) => {
-          if (await requestFailedModalStop(tx, id, generation)) await stopJob(tx, id, generation, allocation);
+          const current = requireGenerationHeadroom(generation, 0);
+          if (await requestFailedModalStop(tx, id, generation)) await stopJob(tx, id, current, allocation);
         });
       try {
         if (archiving || actor.status === "draining") {
@@ -394,7 +395,6 @@ export function durableWorkers(
         const actor = await store.read(sql, payload.durableActor);
         if (!actor || !job.generation || actor.activeSandboxId !== job.sandbox_id) return done;
         const sandbox = await sandboxRow(sql, actor);
-        // A failed row keeps the allocation generation; finishing bumps it before the stop.
         const failed = sandbox?.status === "failed";
         if (failed && sandbox.stopped_at) return done;
         if (!sandbox?.machine || (!failed && sandbox.status !== "stopping")) return retry();

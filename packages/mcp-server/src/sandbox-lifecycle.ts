@@ -917,8 +917,6 @@ export async function settleModalStop(
   if (!applied.rows.length) throw new Error("Modal stop exit lost its generation.");
 }
 
-// A runtime failure after allocation records failed without stopping the machine.
-// Record the stop intent once, while no launch, stop or reconciler owns the row.
 export async function requestFailedModalStop(tx: Sql, sandboxId: string, generation: string) {
   const { rows } = await tx.query(
     `update public.sandboxes s set stop_requested_at=coalesce(s.stop_requested_at,clock_timestamp())

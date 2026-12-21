@@ -70,7 +70,6 @@ async function setup() {
   };
   const [healthy, broken] = [await golden("snap-healthy"), await golden("snap-broken")];
 
-  // Modal fake: one machine per allocation, owned by the journal key of its incarnation.
   const deploymentId = modalDeploymentId(binding.environment, PUBLIC_URL);
   const machineKey = (sandboxId: string, generation: number) =>
     createHash("sha256")
@@ -118,7 +117,6 @@ async function setup() {
       runtimeCommands: { call: unexpected },
       runtimeMcp: { async bindLaunch() {} },
     },
-    // Fixed clock in the past: retries are due at once and stop deadlines are still open.
     () => clock,
     connect,
   );
@@ -169,7 +167,6 @@ async function setup() {
     ).rows[0]!;
   const liveJobs = async (kind: string) =>
     (await db.query("select id from jobs where kind=$1 and state in ('queued','leased')", [kind])).rows.length;
-  // The launch job finished allocation: the machine exists and owns the volume.
   const allocate = async (sandboxId: string) => {
     const machineId = `sb-${sandboxId.slice(0, 8)}`;
     const { generation } = await sandboxRow(sandboxId);
@@ -191,7 +188,6 @@ async function setup() {
     await db.query("update sandboxes set provider_sandbox_id=$2 where id=$1", [sandboxId, machineId]);
     await db.query("update jobs set state='done',lease_owner=null,lease_until=null where id=$1", [launch.id]);
   };
-  // The runtime reported runtime_failed (for example an unreadable actor entrypoint).
   const failRuntime = async (sandboxId: string) => {
     const { generation } = await sandboxRow(sandboxId);
     const result = await sql.transaction!((tx) =>
@@ -228,7 +224,6 @@ test("a runtime failure after allocation stops the machine, then fails the event
   await f.failRuntime(sandbox);
   expect(await f.sandboxRow(sandbox)).toMatchObject({ status: "failed", stop_requested: false, stopped: false });
 
-  // The wake requests a lifecycle stop and stays attached until the machine exits.
   await f.step(DURABLE_WAKE);
   expect(await f.sandboxRow(sandbox)).toMatchObject({ status: "failed", stop_requested: true, stopped: false });
   expect(await f.actorRow(actor.id)).toMatchObject({ status: "waking", active_sandbox_id: sandbox });
@@ -290,12 +285,13 @@ test("concurrent events request one stop, yield to the reconciler and settle onc
   expect(f.modal.terminations).toBe(1);
   expect(await f.sandboxRow(sandbox)).toMatchObject({ status: "failed", stopped: true });
 
-  // One event fails the attached sandbox; the other wakes a new generation with no sandbox yet.
   await f.step(DURABLE_WAKE);
   await f.step(DURABLE_WAKE);
   expect(await f.actorRow(actor.id)).toMatchObject({ status: "waking", generation: 2, active_sandbox_id: null });
   expect(
-    (await f.db.query("select status from durable_agent_events order by status")).rows.map((row) => row.status),
+    (await f.db.query<{ status: string }>("select status from durable_agent_events order by status")).rows.map(
+      (row) => row.status,
+    ),
   ).toEqual(["failed", "queued"]);
   expect(await f.liveJobs("launch")).toBe(0);
 });
