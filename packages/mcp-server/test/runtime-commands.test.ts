@@ -1,7 +1,7 @@
 import { expect, mock, spyOn, test } from "bun:test";
 import type { RunnerRequest } from "@armada/agent-runtime";
 import type { Sql } from "@armada/core/server";
-import { encryptSecret } from "@armada/core/server";
+import { encryptSecret, failureDiagnostic } from "@armada/core/server";
 import { runtimeOperatorDiagnostic } from "../../core/src/runtime-operator-diagnostic.ts";
 import { controlFailureResponse } from "../src/control-errors.ts";
 import { createJobsStore } from "../src/jobs/store.ts";
@@ -9,7 +9,12 @@ import { createOutboundWebhooks } from "../src/outbound-webhooks.ts";
 import { continueRequest, observeRequest } from "../src/request-observability.ts";
 import { createRuntimeAgent } from "../src/runtime-agent.ts";
 import { authorityExtensionRequestId } from "../src/runtime-authority-extension.ts";
-import { createRuntimeCommands, RuntimeCommandConflict, RuntimeCommandRefused } from "../src/runtime-commands.ts";
+import {
+  createRuntimeCommands,
+  RuntimeCommandConflict,
+  RuntimeCommandPending,
+  RuntimeCommandRefused,
+} from "../src/runtime-commands.ts";
 import { createRuntimeEnrolments, RuntimeEnrolmentDenied } from "../src/runtime-enrolment.ts";
 import { unsettledRuntimeCommands } from "../src/runtime-idle-evidence.ts";
 import { createRuntimeProgress } from "../src/runtime-progress.ts";
@@ -18,6 +23,20 @@ import { rowOnlyDatabase } from "./row-only-database.ts";
 import { ENCRYPTION_KEY } from "./support.ts";
 
 const sharedDatabase = rowOnlyDatabase();
+
+test("operator diagnostics distinguish runtime failures after constructor minification", () => {
+  for (const [expected, Failure] of Object.entries({
+    RuntimeCommandConflict,
+    RuntimeCommandPending,
+    RuntimeCommandRefused,
+    RuntimeEnrolmentDenied,
+  })) {
+    const error = new Failure();
+    Object.defineProperty(error, "constructor", { value: { name: "x" } });
+    error.message = "private command details";
+    expect(failureDiagnostic(error)).toMatchObject({ errorClass: expected, message: "Exception message withheld" });
+  }
+});
 
 async function fixture(waitAdvanceMs = 20_000, boatRuntime = false) {
   const { db, people } = await sharedDatabase();

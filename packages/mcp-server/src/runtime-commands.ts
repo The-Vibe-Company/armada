@@ -33,13 +33,19 @@ const MAX_COMMAND = 1048576;
 const MAX_REPLY = MAX_COMMAND * 2;
 
 export class RuntimeCommandConflict extends Error {
+  override readonly name: string = "RuntimeCommandConflict";
+
   constructor() {
     super("runtime_command_conflict");
   }
 }
 /** Refused before admission: no row exists for this request ID, so nothing can execute. */
-export class RuntimeCommandRefused extends RuntimeCommandConflict {}
+export class RuntimeCommandRefused extends RuntimeCommandConflict {
+  override readonly name = "RuntimeCommandRefused";
+}
 export class RuntimeCommandPending extends Error {
+  override readonly name = "RuntimeCommandPending";
+
   constructor() {
     super("runtime_command_pending");
   }
