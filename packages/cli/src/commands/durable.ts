@@ -177,7 +177,7 @@ Manage durable agents on the direct Armada server.
   create   Register an agent from a snapshot or launch template.
   ls       List agents in the selected organization.
   get      Read an agent by UUID.
-  image    Change a sleeping agent's template revision or snapshot.
+  image    Change a sleeping or failed agent's template revision or snapshot.
   send     Queue an event for an agent.
   archive  Archive an agent and remove its state volume.
 
@@ -198,10 +198,11 @@ List agents in the selected organization. JSON output contains an agents array.
 Read metadata for the given durable agent UUID. Use --json for all fields.
 `,
     "durable image": `Usage: ${usage.image}
-Move a sleeping or failed, detached durable agent to another revision of its
-template (--template-revision) or another snapshot (--golden) in the same
-Modal workspace, app and environment, preserving its state volume and identity.
-Owner-only. --expected-generation is required for compare-and-set.
+Move a fully detached, idle durable agent (sleeping, or in error after a failed
+startup to enable rollback) to another revision of its template
+(--template-revision) or another snapshot (--golden) in the same Modal
+workspace, app and environment, preserving its status, state volume and
+identity. Owner-only. --expected-generation is required for compare-and-set.
 `,
     "durable send": `Usage: ${usage.send}
 Queue an event and return its ID and delivery status. Pass a JSON value in

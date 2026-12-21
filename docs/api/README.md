@@ -396,7 +396,7 @@ Durable agent routes run on the direct Armada server origin and accept an option
 | `GET /api/v1/durable-agents` | List durable agents in the selected organization. |
 | `GET /api/v1/durable-agents/{id}` | Read durable agent metadata. |
 | `POST /api/v1/durable-agents/{id}/accounts` | Update `orgSubscriptionAccess` or `modelAccountIds` for the next wake (owner or org admin). |
-| `POST /api/v1/durable-agents/{id}/image` | Move a sleeping, detached agent to another template revision or snapshot without losing its volume, identity or state (owner only). |
+| `POST /api/v1/durable-agents/{id}/image` | Move a fully detached, idle agent (sleeping, or in `error` after a failed startup) to another template revision or snapshot without losing its status, volume, identity or state (owner only). |
 | `POST /api/v1/durable-agents/{id}/events` | Queue an idempotent event (`type`, `payload`, `idempotencyKey`). |
 | `POST /api/v1/durable-agents/{id}/archive` | Archive an agent and schedule permanent deletion of its state volume. |
 
