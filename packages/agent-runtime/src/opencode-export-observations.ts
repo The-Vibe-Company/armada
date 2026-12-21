@@ -26,6 +26,20 @@ function tokenCounts(value: unknown) {
   };
 }
 
+function finalizedStep(info: Record<string, unknown>, parsedTokens: ReturnType<typeof tokenCounts>) {
+  const completed = record(info.time) && count(info.time.completed) && absent(info.error);
+  const hasValidFinish = typeof info.finish === "string" && info.finish !== "" && info.finish !== "error";
+  const hasNonZeroTokens =
+    parsedTokens !== undefined &&
+    parsedTokens.input +
+      parsedTokens.output +
+      parsedTokens.reasoning +
+      parsedTokens.cacheRead +
+      parsedTokens.cacheWrite >
+      0;
+  return completed && (hasValidFinish || (absent(info.finish) && hasNonZeroTokens));
+}
+
 /** The ACP prompt response contains only the final model step in this pin. Exported native messages own full-turn usage. */
 export function exportedTurnUsage(saved: unknown, baseline: Set<string>) {
   const missing = {
@@ -54,18 +68,7 @@ export function exportedTurnUsage(saved: unknown, baseline: Set<string>) {
     if (!absent(info.finish) && typeof info.finish !== "string") return missing;
     const parsedTokens = absent(info.tokens) ? undefined : tokenCounts(info.tokens);
     if (!absent(info.tokens) && !parsedTokens) return missing;
-    const completed = record(info.time) && count(info.time.completed) && absent(info.error);
-    const hasValidFinish = typeof info.finish === "string" && info.finish !== "" && info.finish !== "error";
-    const hasNonZeroTokens =
-      parsedTokens !== undefined &&
-      parsedTokens.input +
-        parsedTokens.output +
-        parsedTokens.reasoning +
-        parsedTokens.cacheRead +
-        parsedTokens.cacheWrite >
-        0;
-    const finalized = completed && (hasValidFinish || (absent(info.finish) && hasNonZeroTokens));
-    if (!finalized) continue;
+    if (!finalizedStep(info, parsedTokens)) continue;
     if (
       !parsedTokens ||
       typeof info.providerID !== "string" ||
@@ -85,6 +88,35 @@ export function exportedTurnUsage(saved: unknown, baseline: Set<string>) {
     if (Object.values(totals).some((value) => !count(value))) return missing;
   }
   return measured ? { model: models.size === 1 ? [...models][0] : null, ...totals } : missing;
+}
+
+export function exportedReasoningOnly(
+  saved: unknown,
+  baseline: Set<string>,
+  usage: ReturnType<typeof exportedTurnUsage>,
+) {
+  if (!usage.reasoningTokens || usage.outputTokens !== usage.reasoningTokens) return false;
+  if (!record(saved) || !record(saved.info) || typeof saved.info.id !== "string" || !Array.isArray(saved.messages))
+    return false;
+  for (const message of saved.messages) {
+    if (!record(message) || !record(message.info)) return false;
+    const info = message.info;
+    if (typeof info.id !== "string") return false;
+    if (info.role !== "assistant" || baseline.has(info.id)) continue;
+    if (
+      info.sessionID !== saved.info.id ||
+      !Array.isArray(message.parts) ||
+      (!absent(info.finish) && info.finish !== "stop" && info.finish !== "length") ||
+      !finalizedStep(info, tokenCounts(info.tokens))
+    )
+      return false;
+    for (const part of message.parts) {
+      if (!record(part)) return false;
+      if (part.type === "text" && typeof part.text === "string" && !part.text.trim()) continue;
+      if (part.type !== "reasoning" && part.type !== "step-start" && part.type !== "step-finish") return false;
+    }
+  }
+  return true;
 }
 
 /** Native export, not ACP display titles, owns successful shell evidence. */

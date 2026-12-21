@@ -8,6 +8,7 @@ import { HarnessError, RequestRefused } from "./errors.ts";
 import { ModelRateLimitWait } from "./model-rate-limit.ts";
 import {
   exportedModelThrottle,
+  exportedReasoningOnly,
   exportedToolProofs,
   exportedTurnUsage,
   isOpenCodeRecord as record,
@@ -413,6 +414,12 @@ export class OpenCodeDriver implements Driver {
     let sessionId = c.sessionId;
     let interrupted = false;
     let waiting = false;
+    let visibleOutput = false;
+    const emit: DriverContext["emit"] = (event) => {
+      if (event.kind === "other" && event.type === "armada/turnUsage") return;
+      if (event.kind === "message" && (event.text.trim() || event.tools.length)) visibleOutput = true;
+      c.emit(event);
+    };
     const steers: string[] = [];
     const rateLimitWait = new ModelRateLimitWait();
     const startNative = async (context: DriverContext) => {
@@ -459,9 +466,7 @@ export class OpenCodeDriver implements Driver {
       await mkdir(join(this.options.root, "sessions"), { recursive: true, mode: 0o700 });
       native = await startNative({
         ...c,
-        emit: (event) => {
-          if (event.kind !== "other" || event.type !== "armada/turnUsage") c.emit(event);
-        },
+        emit,
         session: (id) => {
           const path = this.path(id, c.emit, "acp");
           writeFileSync(`${path}.pending`, "", { mode: 0o600, flag: "wx" });
@@ -482,6 +487,7 @@ export class OpenCodeDriver implements Driver {
             (error: unknown) => ({ ok: false as const, error }),
           );
           let throttle: { retryAfter?: string } | undefined;
+          let reasoningOnly = false;
           if (sessionId) {
             let exported: Record<string, unknown> | null = null;
             try {
@@ -498,7 +504,13 @@ export class OpenCodeDriver implements Driver {
               if (!throttle) {
                 for (const proof of exportedToolProofs(exported, baseline, c.mcp))
                   c.emit({ kind: "other", type: proof.type, data: proof.data });
-                c.emit({ kind: "other", type: "armada/turnUsage", data: exportedTurnUsage(exported, baseline) });
+                const usage = exportedTurnUsage(exported, baseline);
+                reasoningOnly =
+                  result.ok &&
+                  result.value === "finished" &&
+                  !visibleOutput &&
+                  exportedReasoningOnly(exported, baseline, usage);
+                c.emit({ kind: "other", type: "armada/turnUsage", data: usage });
               }
             } catch (error) {
               c.emit({ kind: "other", type: "armada/turnUsage", data: exportedTurnUsage(exported, baseline) });
@@ -528,9 +540,7 @@ export class OpenCodeDriver implements Driver {
                   ...steers.splice(0),
                 ].join("\n"),
               },
-              emit: (event) => {
-                if (event.kind !== "other" || event.type !== "armada/turnUsage") c.emit(event);
-              },
+              emit,
               session: (id) => {
                 if (id !== sessionId) {
                   this.emitProtocolDiagnostic(c.emit, {
@@ -549,6 +559,7 @@ export class OpenCodeDriver implements Driver {
             continue;
           }
           if (!result.ok) throw result.error;
+          if (reasoningOnly) throw new HarnessError("reasoning_only");
           return result.value;
         }
       })(),
