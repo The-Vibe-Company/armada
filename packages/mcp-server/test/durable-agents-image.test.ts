@@ -46,7 +46,7 @@ async function setup() {
     [scope, people.org, people.owner],
   );
   const golden = async (snapshot: string | null, place = binding, removed = false) => {
-    const id = crypto.randomUUID();
+    const id: string = crypto.randomUUID();
     await db.query(
       `insert into goldens (id,org_id,owner_id,name,visibility,provider,modal_workspace,modal_environment,modal_app_id,
        provider_snapshot_id,config,removed_at)
