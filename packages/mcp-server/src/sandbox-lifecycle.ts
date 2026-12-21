@@ -917,6 +917,19 @@ export async function settleModalStop(
   if (!applied.rows.length) throw new Error("Modal stop exit lost its generation.");
 }
 
+export async function requestFailedModalStop(tx: Sql, sandboxId: string, generation: string) {
+  const { rows } = await tx.query(
+    `update public.sandboxes s set stop_requested_at=coalesce(s.stop_requested_at,clock_timestamp())
+     where s.id=$1 and s.lifecycle_generation=$2 and s.provider='modal' and s.runtime_transport='dialout'
+       and s.status='failed' and s.stopped_at is null and s.deleted_at is null and s.provider_sandbox_id is not null
+       and (s.reconcile_lease_until is null or s.reconcile_lease_until<clock_timestamp())
+       and not ${unresolvedModalStop("s")} and not ${unresolvedModalLaunch("s")}
+     returning s.id`,
+    [sandboxId, generation],
+  );
+  return rows.length > 0;
+}
+
 export async function admitCheckpointedIdleStop(tx: Sql, sandboxId: string, generation: string, requestId: string) {
   const locked = await tx.query(
     `select id from public.sandboxes s where id=$1 and lifecycle_generation=$2

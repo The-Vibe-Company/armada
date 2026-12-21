@@ -16,7 +16,8 @@ import { admitModalLaunch, type ModalLaunchAdmission } from "./jobs/modal-launch
 import { DURABLE_ALARM, DURABLE_WAKE, type JobKind, type JobResult } from "./jobs/runner.ts";
 import { readRuntimeCommandSuccess } from "./runtime-commands.ts";
 import { scopedRuntimeSql } from "./runtime-enrolment.ts";
-import { settleModalStop, transitionSandbox } from "./sandbox-lifecycle.ts";
+import { requireGenerationHeadroom } from "./sandbox-activity.ts";
+import { requestFailedModalStop, settleModalStop, transitionSandbox } from "./sandbox-lifecycle.ts";
 import type { ServerServices } from "./server-services.ts";
 
 type Source = Pick<Actor, "provider"> & {
@@ -192,10 +193,26 @@ export function durableWorkers(
         });
         return readRuntimeCommandSuccess(reply, epoch, requestId);
       };
+      const stopJob = (tx: Sql, sandboxId: string, generation: number, allocation: string) =>
+        jobs.enqueue(
+          "stop",
+          sandboxId,
+          generation,
+          `actor:${actor.id}`,
+          { durableActor: scope, allocation },
+          { orgId: actor.orgId, maxAttempts: 30, deadline: new Date(now() + 900_000) },
+          tx,
+        );
+      const stopFailed = ({ id, generation }: Sandbox, allocation: string) =>
+        commit(retry(), async (tx) => {
+          const current = requireGenerationHeadroom(generation, 0);
+          if (await requestFailedModalStop(tx, id, generation)) await stopJob(tx, id, current, allocation);
+        });
       try {
         if (archiving || actor.status === "draining") {
           if (sandbox && !sandbox.stopped_at && (sandbox.machine || !sandbox.launch_failed)) {
             if (!sandbox.allocation || sandbox.status === "stopping") return retry();
+            if (sandbox.status === "failed") return stopFailed(sandbox, sandbox.allocation);
             if (
               typeof (await call(`actor-drain-${actor.generation}`, { op: "drainDurableActor" }))?.drained !== "boolean"
             )
@@ -210,16 +227,7 @@ export function durableWorkers(
                 code: "agent_finished",
                 effects: [],
               });
-              if (stopped.kind === "applied")
-                await jobs.enqueue(
-                  "stop",
-                  sandbox.id,
-                  stopped.generation,
-                  `actor:${actor.id}`,
-                  { durableActor: scope, allocation: sandbox.allocation },
-                  { orgId: actor.orgId, maxAttempts: 30, deadline: new Date(now() + 900_000) },
-                  tx,
-                );
+              if (stopped.kind === "applied") await stopJob(tx, sandbox.id, stopped.generation, sandbox.allocation!);
             });
           }
           if (archiving) {
@@ -317,6 +325,7 @@ export function durableWorkers(
             await store.set(tx, current, "waking", launched.id);
           });
         if (!sandbox.allocation) return retry();
+        if (sandbox.status === "failed") return stopFailed(sandbox, sandbox.allocation);
         if (actor.status === "waking") {
           const health = await call(`actor-health-${job.lease_epoch}`, { op: "health" });
           if (health?.ready !== true || (health.durableActor as { actorId?: string } | undefined)?.actorId !== actor.id)
@@ -386,12 +395,14 @@ export function durableWorkers(
         const actor = await store.read(sql, payload.durableActor);
         if (!actor || !job.generation || actor.activeSandboxId !== job.sandbox_id) return done;
         const sandbox = await sandboxRow(sql, actor);
-        if (!sandbox?.machine || sandbox.status !== "stopping") return retry();
+        const failed = sandbox?.status === "failed";
+        if (failed && sandbox.stopped_at) return done;
+        if (!sandbox?.machine || (!failed && sandbox.status !== "stopping")) return retry();
         const { golden } = await durableSource(sql, actor.orgId, actor.ownerId, actor, true);
         const journal = jobs.modalDurableVolumeJournal(job, payload.allocation);
         const request = {
           sandboxId: sandbox.id,
-          generation: Number(job.generation) - 1,
+          generation: Number(job.generation) - (failed ? 0 : 1),
           machineId: sandbox.machine,
           signal: context.signal,
         };
@@ -402,7 +413,8 @@ export function durableWorkers(
             if (observed.kind === "unknown" || observed.receipt?.operation !== "stop") throw unavailable();
           }
         });
-        return { ...done, commit: (tx) => settleModalStop(tx, sandbox.id, job.generation!, "stopping", false) };
+        const status = failed ? "failed" : "stopping";
+        return { ...done, commit: (tx) => settleModalStop(tx, sandbox.id, job.generation!, status, false) };
       },
     }) satisfies JobKind;
   return { [DURABLE_WAKE]: wake, [DURABLE_ALARM]: alarm, stop };
