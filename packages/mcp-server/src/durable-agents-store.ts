@@ -2,6 +2,7 @@ import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import type {
   createDurableAgentRequest,
   DurableAgent,
+  DurableAgentImageSource,
   SelfAlarmRequest,
   UpdateDurableAgentAccountsRequest,
 } from "@armada/core/contract";
@@ -131,6 +132,41 @@ export function durableStore(sql: Sql, key: string, jobs = createJobsStore(sql, 
       ),
     ))!;
   }
+  async function updateImage(
+    tx: Sql,
+    actor: Actor,
+    expectedGeneration: number,
+    expected: DurableAgentImageSource,
+    target: DurableAgentImageSource,
+  ) {
+    const golden = (source: DurableAgentImageSource) => ("goldenId" in source ? source.goldenId : null);
+    const revision = (source: DurableAgentImageSource) =>
+      "templateRevision" in source ? source.templateRevision : null;
+    const template = "templateId" in expected ? expected.templateId : null;
+    const updated = await first(
+      tx.query<Actor>(
+        `update public.durable_agents set golden_id=$4::uuid,template_revision=$5::int,updated_at=now()
+         where id=$1 and org_id=$2 and generation=$3 and status=$9 and status in ('sleeping','error')
+           and active_sandbox_id is null
+           and golden_id is not distinct from $6::uuid and template_id is not distinct from $7::uuid
+           and template_revision is not distinct from $8::int
+         returning ${actorColumns}`,
+        [
+          actor.id,
+          actor.orgId,
+          expectedGeneration,
+          golden(target),
+          revision(target),
+          golden(expected),
+          template,
+          revision(expected),
+          actor.status,
+        ],
+      ),
+    );
+    if (!updated) throw new VaultError("conflict", "Durable agent changed.");
+    return updated;
+  }
   async function authenticate(tx: Sql, bearer: string, scope: Scope) {
     const actor = await read(tx, scope, true);
     if (
@@ -183,6 +219,7 @@ export function durableStore(sql: Sql, key: string, jobs = createJobsStore(sql, 
     authenticate,
     create,
     updateAccounts,
+    updateImage,
     list,
     alarm,
     archive,

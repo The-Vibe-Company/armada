@@ -12,5 +12,10 @@ test("durable contracts are published in the integration projection", () => {
       security: [operation.audience === "agent" ? { actorToken: [] } : { serviceToken: [] }],
     });
   }
+  const image = durable.paths[durableAgentOperations.updateImage.route.path]?.post;
+  const body = JSON.stringify(image?.requestBody);
+  for (const field of ["expectedGeneration", "expected", "target", "templateRevision", "goldenId"])
+    expect(body).toContain(`"${field}"`);
+  expect(JSON.stringify(image?.responses?.["200"])).not.toContain("volumeName");
   expect(durable.components.securitySchemes.actorToken).toMatchObject({ type: "http", scheme: "bearer" });
 });

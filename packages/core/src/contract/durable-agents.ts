@@ -201,7 +201,7 @@ export const durableAgentOperations = {
     output: durableAgent,
     readOnly: false,
     description:
-      "Owner only: move a sleeping, detached durable agent to another revision of its template or another golden in the same Modal app and environment; the state volume is kept.",
+      "Owner only: move a detached, idle durable agent that is sleeping, or in error after a failed start, to another revision of its template or another golden in the same Modal workspace, app and environment. Status, state volume, identity and settings are kept; the next event wakes it from the new image. Swap expected and target to roll back.",
   },
   enqueueEvent: {
     ...orgOperation,

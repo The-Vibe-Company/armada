@@ -25,7 +25,7 @@ type Source = Pick<Actor, "provider"> & {
   templateRevision?: number | null | undefined;
 };
 const done = { status: "done" } as const;
-const pending = `from public.durable_agent_events where actor_id=$1 and org_id=$2 and status in ('queued','dispatched')`;
+export const pending = `from public.durable_agent_events where actor_id=$1 and org_id=$2 and status in ('queued','dispatched')`;
 type Sandbox = {
   id: string;
   status: string;
