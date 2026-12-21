@@ -254,7 +254,6 @@ test("owner moves a sleeping template actor N to N+1 and back; the next wake lau
   await wake(2);
   const failedStart = await admitted(1, "snap-a2", f.goldens.a2);
 
-  // The new image never starts: its launch fails, and the next wake run records the failure.
   await f.db.query("update jobs set state='failed' where kind='launch' and sandbox_id=$1", [failedStart]);
   await wake(1);
   const failed = await f.row(actor.id);
@@ -301,7 +300,6 @@ test("golden actors move between goldens of one Modal app; replays write nothing
   expect(replay?.status).toBe(200);
   expect(ops.updateImage.output.parse(await replay?.json())).toMatchObject({ goldenId: winner, generation: 0 });
   expect(await f.row(actor.id)).toEqual(settled);
-  // A lost response is replayed before the busy check: an event queued since then does not turn it into a 409.
   const event = { idempotencyKey: "queued-after-move", type: "wake", payload: null };
   expect((await f.request(`${ops.create.route.path}/${actor.id}/events`, f.owner, event))?.status).toBe(200);
   const busy = await f.row(actor.id);
@@ -362,9 +360,9 @@ test("image changes refuse non-owners, busy or changed actors, and incompatible 
   const unchanged = async () =>
     expect([await f.row(templated.id), await f.row(golden.id), await f.sideRows()]).toEqual(before);
   for (const [who, id, body, status, code] of refusals) {
-    const response = await f.image(id, credentials[who]!, body);
-    const { error } = (await response?.json()) as { error?: { code: string } };
-    expect([who, body, response?.status, error?.code]).toEqual([who, body, status, code]);
+    const response = (await f.image(id, credentials[who]!, body))!;
+    const { error } = (await response.json()) as { error?: { code: string } };
+    expect([who, body, response.status, error?.code]).toEqual([who, body, status, code]);
   }
   await unchanged();
 
@@ -385,7 +383,6 @@ test("image changes refuse non-owners, busy or changed actors, and incompatible 
      values($1,'modal','machine',$2,$3,$4,'codex','ready','dialout')`,
     [sandbox, goldens.a1, people.org, people.owner],
   );
-  // Sleeping and failed actors share every refusal: attached, a live job on a past sandbox, or a pending event.
   for (const status of ["sleeping", "error"]) {
     await setActor("status=$2,active_sandbox_id=$3", status, sandbox);
     await refuse(asleep);
