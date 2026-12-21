@@ -81,18 +81,15 @@ export function sandboxFailure(path: string, status: number, serverCode: unknown
     ["sandbox_terminal", "invalid_request", "conflict"].includes(String(serverCode)) &&
     typeof serverMessage === "string" &&
     ["boat", "modal", "docker"].some((provider) =>
-      ["stopped", "failed", "expired", "deleted", "removed"].some((state) =>
-        [false, true].some((runtime) =>
-          [null, "checkpoint_failed_disk_not_retained"].some((preservationNote) =>
-            [null, "idle_paused"].some(
-              (statusReason) =>
-                sandboxControlRefusal(
-                  { provider, status: state, boatRuntime: runtime, preservationNote, statusReason },
-                  new Date(0),
-                  "exec",
-                ) === serverMessage,
-            ),
-          ),
+      ["stopped", "failed", "expired", "deleted", "removed"].some((status) =>
+        [
+          {},
+          { statusReason: "idle_paused" },
+          { preservationNote: "checkpoint_failed_disk_not_retained" },
+          { preservationNote: "checkpoint_failed_disk_not_retained", boatRuntime: true },
+          { applicationSecretTainted: true },
+        ].some(
+          (control) => sandboxControlRefusal({ provider, status, ...control }, new Date(0), "exec") === serverMessage,
         ),
       ),
     )

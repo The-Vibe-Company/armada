@@ -11,6 +11,7 @@ export function sandboxControlRefusal(
     boatRuntime?: boolean;
     modalTransport?: string | null;
     preservationNote?: string | null;
+    applicationSecretTainted?: boolean;
   },
   now: Date,
   operation = "send",
@@ -22,7 +23,10 @@ export function sandboxControlRefusal(
   // Idle suspension and merge stops can wake through a retained checkpoint.
   const retained = sandbox.statusReason === "idle_paused" || sandbox.statusReason === "work_merged";
   const stoppedWithWork =
-    sandbox.status === "stopped" && !expired && sandbox.preservationNote !== "checkpoint_failed_disk_not_retained";
+    sandbox.status === "stopped" &&
+    !expired &&
+    !sandbox.applicationSecretTainted &&
+    sandbox.preservationNote !== "checkpoint_failed_disk_not_retained";
   const canWake =
     stoppedWithWork &&
     sandbox.statusReason !== "agent_finished" &&
@@ -31,6 +35,8 @@ export function sandboxControlRefusal(
   if (!expired && !["stopped", "failed", "expired", "deleted", "removed"].includes(sandbox.status)) return null;
   const reason = expired ? "expired" : sandbox.status;
   const prefix = `Cannot control ${sandbox.provider} sandbox: ${reason}. `;
+  if (sandbox.applicationSecretTainted)
+    return `${prefix}Resume and recovery are unavailable after application-secret exposure. Start a new sandbox on the same branch using pushed changes.`;
   if (machine?.stopRetention === "container") {
     if (stoppedWithWork && retained)
       return `${prefix}Send a message to resume its retained idle checkpoint before using this operation.`;
@@ -38,7 +44,7 @@ export function sandboxControlRefusal(
       return `${prefix}Send a message to resume its retained workspace; start a new sandbox on the same branch if recovery is unavailable.`;
     return `${prefix}Its container is removed after finish/stop; start a new sandbox on the same branch.`;
   }
-  if (stoppedWithWork && machine?.resumeAfterStop)
+  if (canWake && machine?.resumeAfterStop)
     return `${prefix}Send a message to resume its preserved work; start a new sandbox on the same branch if recovery is unavailable.`;
   if (sandbox.boatRuntime || sandbox.modalTransport === "dialout")
     return `${prefix}Use runtime_resume with a synchronized retained checkpoint if available; otherwise start a new sandbox on the same branch.`;

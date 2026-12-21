@@ -35,6 +35,25 @@ test("only send resumes preserved stopped sandboxes", () => {
   }
 });
 
+test("a finished sandbox does not recommend the send it just refused", () => {
+  const row = { provider: "modal", status: "stopped", statusReason: "agent_finished", modalTransport: "dialout" };
+  expect(sandboxControlRefusal(row, now, "send")).not.toContain("Send a message");
+});
+
+test("secret exposure prevents recovery guidance even when a stop otherwise looks retained", () => {
+  for (const provider of ["modal", "boat", "docker"]) {
+    const row = { provider, applicationSecretTainted: true };
+    expect(sandboxControlRefusal({ ...row, status: "running" }, now)).toBeNull();
+    for (const statusReason of ["agent_finished", "idle_paused", "work_merged", null]) {
+      for (const operation of ["send", "steer", "exec", "interrupt"]) {
+        expect(sandboxControlRefusal({ ...row, status: "stopped", statusReason }, now, operation)).toBe(
+          `Cannot control ${provider} sandbox: stopped. Resume and recovery are unavailable after application-secret exposure. Start a new sandbox on the same branch using pushed changes.`,
+        );
+      }
+    }
+  }
+});
+
 test("ordinary and checkpointed Docker stops can wake only while retained", () => {
   const row = { provider: "docker", status: "stopped", statusReason: "idle_paused", expiresAt: "2026-11-17T00:00:00Z" };
   expect(sandboxControlRefusal(row, now, "send")).toBeNull();

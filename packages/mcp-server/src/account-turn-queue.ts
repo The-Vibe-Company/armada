@@ -140,6 +140,7 @@ export function createAccountTurnQueue(sql: Sql, key: string) {
           status: string;
           status_reason: string | null;
           preservation_note: string | null;
+          application_secret_tainted: boolean;
           expires_at: string | null;
           harness: Harness;
           provider: string;
@@ -153,7 +154,7 @@ export function createAccountTurnQueue(sql: Sql, key: string) {
           launch_setup_state: string | null;
           ordered: boolean;
         }>(
-          `select s.status,s.status_reason,s.preservation_note,s.expires_at,s.harness,s.provider,s.boat_runtime,
+          `select s.status,s.status_reason,s.preservation_note,s.application_secret_tainted,s.expires_at,s.harness,s.provider,s.boat_runtime,
                   s.runtime_transport,s.model,s.reasoning_effort,s.credential_id,s.credential_version,s.org_id,
                   (not $3::boolean and ${hasTemplateSteps("s.id")}) as ordered,
                   case when not $3::boolean then (
@@ -204,6 +205,7 @@ export function createAccountTurnQueue(sql: Sql, key: string) {
           ...target,
           statusReason: target.status_reason,
           preservationNote: target.preservation_note,
+          applicationSecretTainted: target.application_secret_tainted,
           expiresAt: target.expires_at,
           boatRuntime: target.boat_runtime,
           modalTransport: target.runtime_transport,
@@ -290,7 +292,7 @@ export function createAccountTurnQueue(sql: Sql, key: string) {
         throw new VaultError("conflict", "Reuse the original request_id and identical input.");
       if (!saved) {
         const sandbox = await tx.query<Record<string, unknown> & { conversation_ids: string[] }>(
-          `select id,status,provider,status_reason,preservation_note,expires_at,boat_runtime,runtime_transport,conversation_ids, ${unresolvedResume("s")} as resuming from public.sandboxes s where id=$1 and credential_id=$2 and credential_version=$3
+          `select id,status,provider,status_reason,preservation_note,application_secret_tainted,expires_at,boat_runtime,runtime_transport,conversation_ids, ${unresolvedResume("s")} as resuming from public.sandboxes s where id=$1 and credential_id=$2 and credential_version=$3
            and deleted_at is null and expires_at>now()
            and (status='stopping' or (stop_requested_at is null
              and (status in ('ready','running','stopped') or (status='starting' and (${LAUNCH_PENDING} or ${unresolvedResume("s")}))))) for update`,
@@ -328,6 +330,7 @@ export function createAccountTurnQueue(sql: Sql, key: string) {
             provider: String(locked.provider),
             statusReason: locked.status_reason as string | null,
             preservationNote: locked.preservation_note as string | null,
+            applicationSecretTainted: !!locked.application_secret_tainted,
             expiresAt: locked.expires_at as string | null,
             boatRuntime: !!locked.boat_runtime,
             modalTransport: locked.runtime_transport as string | null,

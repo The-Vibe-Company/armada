@@ -91,22 +91,22 @@ export interface ServerSandboxPatch extends SandboxPatch {
   turnActivity?: "claim" | "finish";
 }
 
+type ControlState = Pick<
+  SandboxView,
+  | "provider"
+  | "status"
+  | "statusReason"
+  | "expiresAt"
+  | "boatRuntime"
+  | "modalTransport"
+  | "preservationNote"
+  | "credentialId"
+  | "conversationIds"
+> & { applicationSecretTainted: boolean };
+
 export interface ServerSandboxStore extends SandboxStore {
   update(id: string, patch: ServerSandboxPatch): Promise<void>;
-  controlState?(
-    id: string,
-  ): Promise<Pick<
-    SandboxView,
-    | "provider"
-    | "status"
-    | "statusReason"
-    | "expiresAt"
-    | "boatRuntime"
-    | "modalTransport"
-    | "preservationNote"
-    | "credentialId"
-    | "conversationIds"
-  > | null>;
+  controlState?(id: string): Promise<ControlState | null>;
   recordAccountRateLimit?(id: string, promptId: string, retryAt: number | null): Promise<void>;
   /** #2560: latest activation's recorded launch stages, for a visible sandbox; null before any. */
   launchTiming?(id: string): Promise<LaunchTiming | null>;
@@ -628,21 +628,8 @@ export function createSqlData(
       },
       async controlState(id) {
         if (!UUID.test(id)) return null;
-        const result = await sql.query<
-          Pick<
-            SandboxView,
-            | "provider"
-            | "status"
-            | "statusReason"
-            | "expiresAt"
-            | "boatRuntime"
-            | "modalTransport"
-            | "preservationNote"
-            | "credentialId"
-            | "conversationIds"
-          >
-        >(
-          `select s.credential_id as "credentialId",s.provider,s.status,s.preservation_note as "preservationNote",s.status_reason as "statusReason",s.expires_at as "expiresAt",s.boat_runtime as "boatRuntime",s.runtime_transport as "modalTransport",s.conversation_ids as "conversationIds"
+        const result = await sql.query<ControlState>(
+          `select s.credential_id as "credentialId",s.provider,s.status,s.application_secret_tainted as "applicationSecretTainted",s.preservation_note as "preservationNote",s.status_reason as "statusReason",s.expires_at as "expiresAt",s.boat_runtime as "boatRuntime",s.runtime_transport as "modalTransport",s.conversation_ids as "conversationIds"
            from public.sandboxes s where ${SANDBOX_VISIBLE} and s.id=$3`,
           [...scope, id],
         );
