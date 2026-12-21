@@ -9,6 +9,7 @@ import {
 import {
   ACCOUNT_WORKING_PREDICATE,
   type AgentDefault,
+  accountCapacityModelSql,
   type CredentialInfo,
   listCredentials,
   type OrgSummary,
@@ -22,9 +23,9 @@ const RATE_LIMITED_SQL = `exists(select 1 from public.sandboxes s join public.sa
 // Aggregate work once for the credentials selected by the visibility query. Model discovery is
 // separate because the wire contract also includes historical models with zero current work.
 const ACCOUNT_COUNTS_CTES = `visible_accounts as materialized (
-  select distinct id, max_agents, model_limits from entries where id is not null
+  select distinct id, kind, max_agents, model_limits from entries where id is not null
 ), account_turns as materialized (
-  select q.sandbox_id,q.account_id,q.model,q.state,q.credential_version,q.dispatch_generation,q.queued_generation
+  select q.sandbox_id,q.account_id,${accountCapacityModelSql("a", "q.model")} as model,q.state,q.credential_version,q.dispatch_generation,q.queued_generation
   from public.account_turn_queue q join visible_accounts a on a.id=q.account_id
 ), working_sandboxes as materialized (
   select s.id,s.credential_id,s.model
@@ -58,7 +59,10 @@ const ACCOUNT_COUNTS_CTES = `visible_accounts as materialized (
 ), work_by_sandbox as materialized (
   select account_id,sandbox_id,bool_or(all_models) as all_models,
     array_agg(distinct model) filter (where model is not null) as models
-  from work_sources group by account_id,sandbox_id
+  from (
+    select w.account_id,w.sandbox_id,w.all_models,${accountCapacityModelSql("a", "w.model")} as model
+    from work_sources w join visible_accounts a on a.id=w.account_id
+  ) normalized group by account_id,sandbox_id
 ), running_by_account as (
   select account_id,count(*) as running,count(*) filter (where all_models) as wildcard
   from work_by_sandbox group by account_id
@@ -93,13 +97,16 @@ const ACCOUNT_COUNTS_CTES = `visible_accounts as materialized (
   group by q.account_id,q.model
 ), waiting_by_account as (
   select account_id,sum(waiting)::bigint as waiting from waiting_by_model group by account_id
-), account_models as (
+), raw_models as (
   select id as account_id,jsonb_object_keys(model_limits) as model from visible_accounts
   union select s.credential_id,s.model
     from public.sandboxes s join visible_accounts a on a.id=s.credential_id where s.model is not null
   union select account_id,model from account_turns where model is not null
   union select r.account_id,r.model
     from public.account_agent_reservations r join visible_accounts a on a.id=r.account_id where r.model is not null
+), account_models as (
+  select distinct m.account_id,${accountCapacityModelSql("a", "m.model")} as model
+  from raw_models m join visible_accounts a on a.id=m.account_id
 ), model_counts as (
   select m.account_id,jsonb_object_agg(m.model,jsonb_build_object(
     'runningAgents',coalesce(ra.wildcard,0)+coalesce(rm.running,0),

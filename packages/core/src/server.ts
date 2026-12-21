@@ -8,6 +8,7 @@
 export {
   ACCOUNT_ACTIVE_WORK_PREDICATE,
   ACCOUNT_WORKING_PREDICATE,
+  accountCapacityModelSql,
   accountModelCountsSql,
   accountWaitingCountSql,
   accountWorkingCountSql,

@@ -47,7 +47,9 @@ beforeAll(async () => {
   connection = new PGlite();
   await database().exec(`create table credentials(id uuid primary key,name text,max_agents int,version int,status text,expires_at timestamptz,scope text,owner_id uuid);
     create table orgs(id uuid primary key);
-    create table template_launch_requests(sandbox_id uuid,manifest jsonb);
+    create table template_launch_requests(sandbox_id uuid,manifest jsonb,template_id uuid);
+    create table launch_templates(id uuid primary key);
+    create table account_api_budgets(id uuid,account_id uuid,template_id uuid,cap_usd numeric,frequency text,reset_anchor timestamptz);
     create table members(org_id uuid,user_id uuid,role text);
     create table mcp_actor_epochs(org_id uuid,user_id uuid,epoch bigint);
     create table sandboxes(id uuid primary key,harness text default 'codex',provider text,boat_runtime boolean,runtime_transport text,model text,reasoning_effort text,credential_id uuid,credential_version int,org_id uuid,owner_id uuid,
@@ -1446,6 +1448,42 @@ test.each([
   const input = { id: ids[1]!, request_id: requests[0]!, prompt: "queued instruction" };
   expect(await queue.accept(caller, input)).toMatchObject({ statusMessage: expected });
   expect(await queue.status(caller, input.id, input.request_id)).toMatchObject({ message: expected });
+});
+
+test("the seventh Morph turn waits on the shared upstream limit until its OpenCode model gets a separate cap", async () => {
+  const model = "armada/morph-dsv41flash";
+  await database().exec(`update credentials set kind='morph',max_agents=8,model_limits='{"morph-dsv41flash":6}';
+    update sandboxes set harness='opencode',model='armada/morph-dsv41flash';`);
+  try {
+    await sql.query("update sandboxes set status='running',task_prompt_id='active' where id=$1", [ids[0]]);
+    await sql.query(
+      `insert into account_agent_reservations(sandbox_id,account_id,model)
+       select gen_random_uuid(),$1,case when i=1 then 'morph-dsv41flash' else $2 end from generate_series(1,5) i`,
+      [account, model],
+    );
+    const blocked = await queue.accept(caller, { id: ids[1]!, request_id: requests[0]!, prompt: "next turn" });
+    expect(blocked?.statusMessage).toContain("model morph-dsv41flash on account Shared account (6/6)");
+    const counts = await sql.query(
+      `select ${accountModelCountsSql("c.id", "c.model_limits")} as counts from credentials c where c.id=$1`,
+      [account],
+    );
+    expect(counts.rows).toEqual([{ counts: { "morph-dsv41flash": { runningAgents: 6, waitingAgents: 1 } } }]);
+    const sent: string[] = [];
+    const dispatchNext = sharedDispatcher(async (_actor, input) => {
+      sent.push(input.id);
+      return { promptId: input.request_id, status: "running" };
+    });
+    await dispatchNext();
+    expect(sent).toEqual([]);
+    expect((await sql.query("select state,attempts from jobs")).rows).toEqual([{ state: "queued", attempts: 0 }]);
+    expect((await sql.query("select state,model from account_turn_queue")).rows).toEqual([{ state: "queued", model }]);
+    await database().exec(`update credentials set model_limits='{"morph-dsv41flash":6,"armada/morph-dsv41flash":6}';
+      update jobs set run_after='-infinity';`);
+    await dispatchNext();
+    expect(sent).toEqual([ids[1]!]);
+  } finally {
+    await database().exec("update credentials set kind='codex_auth'; update sandboxes set harness='codex',model=null;");
+  }
 });
 
 test("a full model queues its override without blocking another model and reports the real limit", async () => {

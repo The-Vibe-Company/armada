@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import {
   ACCOUNT_WORKING_PREDICATE,
+  accountCapacityModelSql,
   accountWorkingCountSql,
   decryptSecret,
   encryptSecret,
@@ -82,6 +83,7 @@ export function createAccountTurnQueue(sql: Sql, key: string) {
     );
   }
   async function waitingMessage(accountId: string, sandboxId: string, requestId: string) {
+    const model = accountCapacityModelSql("c", "coalesce(q.model,s.model)");
     const row = (
       await sql.query<{
         name: string;
@@ -93,7 +95,7 @@ export function createAccountTurnQueue(sql: Sql, key: string) {
         busy: boolean;
         has_slot: boolean;
       }>(
-        `select c.name,c.max_agents,coalesce(q.model,s.model) as model,(c.model_limits->>coalesce(q.model,s.model))::integer as model_limit,${accountWorkingCountSql("c.id", "$2", "q.model")} as model_working,${accountWorkingCountSql("c.id")} as working,
+        `select c.name,c.max_agents,${model} as model,(c.model_limits->>${model})::integer as model_limit,${accountWorkingCountSql("c.id", "$2", "coalesce(q.model,s.model)")} as model_working,${accountWorkingCountSql("c.id")} as working,
           (${TURN_LIFECYCLE_WAITING} or s.reconcile_lease_until>now() or s.activity_lease_id is not null
             or (${UNSETTLED_TASK})
             or exists(select 1 from public.account_turn_queue active where active.sandbox_id=s.id and active.state='dispatching')) as busy,

@@ -138,6 +138,23 @@ test("pending Docker prompt retains capacity until its receipt transfers ownersh
   await expect(admitAccountCapacity(sql, account, ids[1]!)).rejects.toThrow("1/1 agents working");
 });
 
+test("upstream admission counts existing OpenCode reservations only for managed accounts", async () => {
+  await database().exec(`truncate sandboxes,account_agent_reservations,runtime_idle_turns,account_turn_queue;
+    update credentials set kind='morph',max_agents=3,model_limits='{"morph-kimik31":1}'`);
+  const admit = (id: string, model: string) =>
+    database().transaction((tx) =>
+      admitAccountCapacity({ query: (q, v) => tx.query(q, v) } as Sql, account, id, model),
+    );
+  try {
+    await admit(ids[0]!, "armada/morph-kimik31");
+    await expect(admit(ids[1]!, "morph-kimik31")).rejects.toThrow("1/1 agents working");
+    await database().exec("update credentials set kind='opencode'");
+    await admit(ids[1]!, "morph-kimik31");
+  } finally {
+    await database().exec("update credentials set kind='codex_auth'");
+  }
+});
+
 test("model admission shares account locking but enforces each model independently", async () => {
   await database().exec(
     'truncate sandboxes,account_agent_reservations,runtime_idle_turns,account_turn_queue; update credentials set max_agents=3,model_limits=\'{"armada/morph-kimik31":1,"deepseek":2}\'',

@@ -12,6 +12,7 @@ import {
 } from "@armada/core/model-quota";
 import {
   ACCOUNT_ACTIVE_WORK_PREDICATE,
+  accountCapacityModelSql,
   accountWorkingCountSql,
   type CredentialBinding,
   isRecord,
@@ -214,23 +215,21 @@ export async function checkAccountLimits(
         `Account ${account.name} is at its limit: ${running}/${account.max_agents} agents working; wait for a turn to finish, raise the limit, or pick another account.`,
       );
   }
-  const modelLimit = model ? account.model_limits?.[model] : undefined;
-  if (modelLimit !== undefined) {
-    const used = Number(
-      (
-        await tx.query<{ running: string }>(`select ${accountWorkingCountSql("$1", "$2", "$3")} as running`, [
-          accountId,
-          sandboxId,
-          model,
-        ])
-      ).rows[0]?.running ?? 0,
+  if (!model || !Object.keys(account.model_limits ?? {}).length) return;
+  const row = (
+    await tx.query<{ model_limit: number | null; running: string }>(
+      `select (c.model_limits->>${accountCapacityModelSql("c", "$3::text")})::integer as model_limit,
+       ${accountWorkingCountSql("$1", "$2", "$3::text")} as running from public.credentials c where c.id=$1`,
+      [accountId, sandboxId, model],
+    )
+  ).rows[0];
+  if (!row) throw new VaultError("credential_refused", "The selected account is no longer available.");
+  const used = Number(row.running);
+  if (row.model_limit != null && used >= row.model_limit)
+    throw new AccountCapacityRefusal(
+      "model_full",
+      `Model ${model} on account ${account.name} is at its limit: ${used}/${row.model_limit} agents working.`,
     );
-    if (used >= modelLimit)
-      throw new AccountCapacityRefusal(
-        "model_full",
-        `Model ${model} on account ${account.name} is at its limit: ${used}/${modelLimit} agents working.`,
-      );
-  }
 }
 
 export const RELEASE_UPDATED_SANDBOX_RESERVATIONS = `released as (delete from public.account_agent_reservations r using updated u where r.sandbox_id=u.id)`;
