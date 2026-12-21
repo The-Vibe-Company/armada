@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { createMemoryAuthStore, generateToken, sha256Hex } from "@armada/auth";
+import { operations } from "@armada/core/contract";
 import { createSqlVaultStore, resolveOrg, type Sql } from "@armada/core/server";
 import { insertSandboxFixture } from "../../core/test/sandbox.fixture.ts";
 import { type ControlOptions, handleControlRequest } from "../src/control.ts";
@@ -92,6 +93,26 @@ async function fixture() {
   };
   return { db, people, ids, call, service, authStore };
 }
+
+test("sandbox UUID prefixes narrow visible rows before pagination and keep metadata boundaries", async () => {
+  const { people, ids, call, service } = await fixture();
+  for (const org of [people.org, "Example", undefined]) {
+    const result = await call({ org, idPrefix: "CCCCCCCC-CC", limit: 2 });
+    expect([result.status, result.queries]).toEqual([200, 1]);
+    expect(operations.listSandboxes.output.parse(result.body)).toMatchObject({
+      total: 1,
+      hasMore: false,
+      sandboxes: [{ id: ids[0], canOpen: false, usage: null, taskOutcome: null }],
+    });
+  }
+  expect((await call({ idPrefix: ids[1] })).body.total).toBe(1);
+  expect((await call({ org: people.org, idPrefix: "aaaaaaaa-" })).body.total).toBe(0);
+  expect((await call({ idPrefix: "aaaaaaaa" }, service)).body.total).toBe(0);
+  expect((await call({ idPrefix: "cccc", owner: "me" })).body.total).toBe(0);
+  for (const idPrefix of ["", "c%", "000000000", "cc-cc", ids[0] + "a"]) {
+    expect(operations.listSandboxes.input.body.safeParse({ idPrefix }).success).toBe(false);
+  }
+});
 
 test("UUID sandbox pages use one statement and retain totals, filters and private-source metadata boundaries", async () => {
   const { people, ids, call, authStore } = await fixture();

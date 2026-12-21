@@ -4,19 +4,17 @@ import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { AuthError } from "@armada/auth";
 import type { ListInput, ListResult } from "@armada/core/contract";
+import { sandboxIdPrefixInput } from "@armada/core/contract/sandbox";
 import type { AuthIo } from "./auth-commands.ts";
 
 const fullId = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const uuidTemplate = "00000000-0000-0000-0000-000000000000";
 
 export function isFullUuid(value: string) {
   return fullId.test(value);
 }
 
 export function isUuidPrefix(value: string) {
-  return (
-    value.length > 0 && value.length <= uuidTemplate.length && fullId.test(value + uuidTemplate.slice(value.length))
-  );
+  return sandboxIdPrefixInput.safeParse(value).success;
 }
 
 export interface CurrentSandboxFile {
@@ -137,33 +135,26 @@ export async function resolveSandboxReference(
   const id = explicit ?? current;
   if (!id) throw new AuthError("Pass a sandbox ID or set ARMADA_SANDBOX.", "usage");
   if (fullId.test(id)) return id.toLowerCase();
-  if (!fullId.test(id + uuidTemplate.slice(id.length))) {
+  if (!isUuidPrefix(id)) {
     if (explicit !== undefined) return id;
     throw new AuthError("The current sandbox must be a UUID or UUID prefix.", "usage");
   }
 
-  const prefix = id.toLowerCase();
-  const matches = new Set<string>();
-  let page = 1;
-  for (;;) {
-    const result = await list({ ...(org === undefined ? {} : { org }), page, limit: 200 });
-    if (
-      !Array.isArray(result.sandboxes) ||
-      !result.sandboxes.every((sandbox) => typeof sandbox?.id === "string" && fullId.test(sandbox.id))
+  const idPrefix = id.toLowerCase();
+  const result = await list({ ...(org === undefined ? {} : { org }), idPrefix, limit: 2 });
+  if (
+    !Array.isArray(result.sandboxes) ||
+    typeof result.hasMore !== "boolean" ||
+    !result.sandboxes.every(
+      (row) => typeof row?.id === "string" && fullId.test(row.id) && row.id.toLowerCase().startsWith(idPrefix),
     )
-      throw new AuthError("Armada returned an invalid sandbox page. Pass a full UUID.", "unavailable");
-    for (const sandbox of result.sandboxes) {
-      const candidate = sandbox.id.toLowerCase();
-      if (candidate.startsWith(prefix)) matches.add(candidate);
-      if (matches.size > 1)
-        throw new AuthError("Sandbox ID prefix is ambiguous. Pass a longer prefix or the full UUID.", "usage");
-    }
-    if (result.hasMore === false) break;
-    if (!Number.isSafeInteger(result.nextPage) || result.nextPage !== page + 1)
-      throw new AuthError("Armada returned invalid sandbox pagination. Pass a full UUID.", "unavailable");
-    page = result.nextPage;
-  }
-  const [match] = matches;
+  )
+    throw new AuthError("Armada returned an invalid sandbox page. Pass a full UUID.", "unavailable");
+  if (result.hasMore || result.sandboxes.length > 1 || result.total > 1)
+    throw new AuthError("Sandbox ID prefix is ambiguous. Pass a longer prefix or the full UUID.", "usage");
+  if (result.total !== result.sandboxes.length || result.nextPage !== null)
+    throw new AuthError("Armada returned inconsistent sandbox pagination. Pass a full UUID.", "unavailable");
+  const match = result.sandboxes[0]?.id.toLowerCase();
   if (!match) throw new AuthError("No visible sandbox matches that UUID prefix. Run armada ls.", "usage");
   return match;
 }

@@ -126,7 +126,7 @@ test("port-forward supports --json, disambiguates numeric sandbox prefix, and gi
   const numericId = "12345678-1111-4111-8111-111111111111";
   const prefixAuth = makeRelayAuth(async (url) =>
     String(url).endsWith("/sandbox/list")
-      ? Response.json({ sandboxes: [{ id: numericId }], hasMore: false, nextPage: null })
+      ? Response.json({ sandboxes: [{ id: numericId }], total: 1, hasMore: false, nextPage: null })
       : Response.json(TICKET),
   );
   const ws = createFakeWs(),

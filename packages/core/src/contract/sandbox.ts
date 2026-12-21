@@ -257,7 +257,17 @@ export const LOGS_OUTPUT = {
   runtimeFailure: z.object({ status: z.literal("failed"), reason: z.string() }).optional(),
 };
 
+export const sandboxIdPrefixInput = z
+  .string()
+  .min(1)
+  .max(36)
+  .regex(
+    /^(?:[\da-fA-F]{1,8}|[\da-fA-F]{8}-(?:[\da-fA-F]{4}-){0,2}[\da-fA-F]{0,4}|[\da-fA-F]{8}-(?:[\da-fA-F]{4}-){3}[\da-fA-F]{0,12})$/,
+  )
+  .describe("Case-insensitive prefix of a sandbox UUID, with hyphens in their canonical positions.");
+
 export const sandboxListInput = z.object({
+  idPrefix: sandboxIdPrefixInput.optional(),
   harness: z.enum(HARNESSES).optional(),
   golden: z.string().uuid().optional().describe("Filter by Boat or Modal snapshot UUID."),
   owner: z.union([z.string().uuid(), z.literal("me")]).optional(),
