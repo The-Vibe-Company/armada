@@ -33,6 +33,7 @@ export type ContractFailureCode = Assert<Equal<Extract<FailureCode, "provider_mi
 export type UnknownCodesExcluded = Assert<Equal<Extract<"arbitrary_failure", FailureCode>, never>>;
 
 const client = new Armada({ token: code });
+export const listByPrefix = () => client.list({ org: "team", idPrefix: "1a2b3c4d", limit: 2 });
 const boat = () => client.launch({ provider: "boat", golden: "worker", harness: "codex" });
 const modal = () => client.launch({ provider: "modal", golden: "worker", harness: "antigravity", model: "default" });
 const pinnedModal = () =>

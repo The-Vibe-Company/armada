@@ -94,7 +94,7 @@ test("rm --yes resolves a unique short UUID prefix and rejects invalid names bef
       const url = new URL(String(input));
       requests.push({ method: init?.method, path: url.pathname + url.search });
       return url.pathname === "/api/v1/sandbox/list"
-        ? Response.json({ sandboxes: [{ id: sandboxId }], hasMore: false, nextPage: null })
+        ? Response.json({ sandboxes: [{ id: sandboxId }], total: 1, hasMore: false, nextPage: null })
         : Response.json({ id: sandboxId, status: "deleted" });
     },
   };

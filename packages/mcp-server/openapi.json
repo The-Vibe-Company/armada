@@ -5325,6 +5325,13 @@
                 "$schema": "http://json-schema.org/draft-07/schema#",
                 "type": "object",
                 "properties": {
+                  "idPrefix": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 36,
+                    "pattern": "^(?:[\\da-fA-F]{1,8}|[\\da-fA-F]{8}-(?:[\\da-fA-F]{4}-){0,2}[\\da-fA-F]{0,4}|[\\da-fA-F]{8}-(?:[\\da-fA-F]{4}-){3}[\\da-fA-F]{0,12})$",
+                    "description": "Case-insensitive prefix of a sandbox UUID, with hyphens in their canonical positions."
+                  },
                   "harness": {
                     "type": "string",
                     "enum": [

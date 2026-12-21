@@ -21,6 +21,8 @@ An explicit sandbox ID overrides `ARMADA_SANDBOX` and the local
 coordinator scripts that manage several sandboxes from one directory. In JSON,
 read `providerSandboxId` for provider display metadata and `providerSnapshotId`
 for a snapshot's provider image ID. Use the Armada `id` for sandbox commands.
+The CLI resolves a short UUID with one scoped `sandbox/list` request using
+`idPrefix` and `limit: 2`. Use the full UUID when the prefix is ambiguous.
 
 ## 1. Establish identity and scope
 

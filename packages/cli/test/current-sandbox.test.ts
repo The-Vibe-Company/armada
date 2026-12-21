@@ -48,28 +48,48 @@ test("ARMADA_SANDBOX takes precedence over the directory selection", async () =>
   expect(JSON.parse(result.out).id).toBe(first);
 });
 
-test("sandbox prefixes must be unique across visible pages", async () => {
+test("sandbox prefixes resolve in one bounded list request and ambiguous matches refuse control", async () => {
   const paths: string[] = [];
   const cli = fixture(async (input, init) => {
     paths.push(new URL(String(input)).pathname);
-    const { page, org } = JSON.parse(String(init?.body));
-    expect(org).toBe("team");
+    expect(JSON.parse(String(init?.body))).toEqual({ org: "team", idPrefix: "12345678", limit: 2 });
     return Response.json({
-      sandboxes: [{ id: page === 1 ? first : second }],
-      hasMore: page === 1,
-      nextPage: page === 1 ? 2 : null,
+      sandboxes: [{ id: first }, { id: second }],
+      total: 2,
+      hasMore: false,
+      nextPage: null,
     });
   });
   const result = await cli.run(["info", "12345678", "--org", "team", "--json"]);
   expect(result.exit).toBe(2);
   expect(JSON.parse(result.err).error.message).toContain("ambiguous");
-  expect(paths).toEqual(["/api/v1/sandbox/list", "/api/v1/sandbox/list"]);
+  expect(paths).toEqual(["/api/v1/sandbox/list"]);
+});
+
+test("unsafe prefix responses never pick a sandbox for a mutation", async () => {
+  for (const page of [
+    { sandboxes: [{ id: first }], hasMore: true, total: 2, nextPage: 2 },
+    { sandboxes: [{ id: first }], hasMore: false, total: 2, nextPage: null },
+    { sandboxes: [{ id: first }], hasMore: false, total: 1, nextPage: 2 },
+    { sandboxes: [{ id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa" }], hasMore: false, total: 1, nextPage: null },
+    { sandboxes: [{ id: first }] },
+    { sandboxes: [], hasMore: false, total: 0, nextPage: null },
+  ]) {
+    const paths: string[] = [];
+    const cli = fixture(async (input) => {
+      paths.push(new URL(String(input)).pathname);
+      return Response.json(page);
+    });
+    const result = await cli.run(["stop", "12345678", "--json"]);
+    expect(result.exit).not.toBe(0);
+    expect(paths).toEqual(["/api/v1/sandbox/list"]);
+  }
 });
 
 test("a unique prefix from the directory file resolves to the full ID", async () => {
   const cli = fixture(async (input, init) => {
     if (new URL(String(input)).pathname === "/api/v1/sandbox/list")
-      return Response.json({ sandboxes: [{ id: first }], hasMore: false, nextPage: null });
+      return Response.json({ sandboxes: [{ id: first }], total: 1, hasMore: false, nextPage: null });
     return Response.json({
       id: JSON.parse(String(init?.body)).id,
       status: "ready",

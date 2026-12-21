@@ -134,6 +134,7 @@ export interface ServerSandboxStore extends SandboxStore {
   /** Newest first. */
   list(filter: {
     statuses?: readonly SandboxStatus[];
+    idPrefix?: string;
     harness?: Harness;
     goldenId?: string;
     ownerId?: string;
@@ -190,8 +191,17 @@ const SANDBOX_LIST_COLUMNS = `case when ${SANDBOX_LIST_INTERIOR} then ${SANDBOX_
   ${SANDBOX_LIST_INTERIOR} as "canOpen",
   ${SANDBOX_LIST_INTERIOR} as "canManage"`;
 
+function sandboxIdBounds(prefix: string | undefined) {
+  if (!prefix) return [null, null];
+  return [
+    prefix + "00000000-0000-0000-0000-000000000000".slice(prefix.length),
+    prefix + "ffffffff-ffff-ffff-ffff-ffffffffffff".slice(prefix.length),
+  ];
+}
+
 // Interior-only filter: a metadata-only org viewer cannot probe another member's external reference.
 const sandboxListMatch = (externalRef: number) => `${SANDBOX_MEMBER}
+               and ($${externalRef + 1}::uuid is null or s.id between $${externalRef + 1}::uuid and $${externalRef + 2}::uuid)
                and ($${externalRef}::text is null or (s.external_ref = $${externalRef}::text and ${SANDBOX_INTERIOR}))
                and ($9::uuid is null or s.org_id=$9::uuid)
                and (($3::text[] is null and s.status <> 'deleted') or ${publicSandboxStatusSql} = any($3::text[]))
@@ -670,6 +680,7 @@ export function createSqlData(
             ((filter.page ?? 1) - 1) * filter.limit,
             listOrgId ?? null,
             filter.externalRef ?? null,
+            ...sandboxIdBounds(filter.idPrefix),
           ],
         );
         const page = result.rows[0];
@@ -832,6 +843,7 @@ async function namedSandboxPage(
       named.ref.trim().toLowerCase(),
       String.fromCharCode(32, 9, 10, 13, 11, 12),
       filter.externalRef ?? null,
+      ...sandboxIdBounds(filter.idPrefix),
     ],
   );
   const orgs = new Map(

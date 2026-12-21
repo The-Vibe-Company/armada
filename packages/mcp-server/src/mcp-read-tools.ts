@@ -57,6 +57,7 @@ export function registerListTool(context: ToolContext, tool: ToolRegistrar) {
       statuses,
       limit,
       page,
+      ...(args.idPrefix === undefined ? {} : { idPrefix: args.idPrefix }),
       ...(args.harness === undefined ? {} : { harness: args.harness }),
       ...(args.golden === undefined ? {} : { goldenId: args.golden }),
       ...(args.owner === undefined ? {} : { ownerId: args.owner === "me" ? caller.userId : args.owner }),

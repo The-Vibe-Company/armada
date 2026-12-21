@@ -23,6 +23,8 @@ for empty acknowledgements.
 
 ## Command dispatch
 
+A short sandbox ID is resolved with a single filtered list request. The UUID prefix must identify exactly one visible, non-deleted sandbox. A full UUID skips the lookup.
+
 Help and command discovery work before login and organization selection.
 Native Docker host commands do not require an Armada API session. Interactive
 session recovery can retry a command once after sign-in. API passthrough,
