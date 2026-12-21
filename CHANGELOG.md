@@ -1,5 +1,23 @@
 # Changelog
 
+## [14.25.1](https://github.com/The-Vibe-Company/armada/compare/v14.25.0...v14.25.1) (2026-12-21)
+
+
+### Bug Fixes
+
+* **accounts:** enforce managed model limits on OpenCode turns ([#4783](https://github.com/The-Vibe-Company/armada/issues/4783)) ([21975ca](https://github.com/The-Vibe-Company/armada/commit/21975ca8ae40d62283158787a5a528f5ed2d4998))
+* **api:** classify missing log targets and state refusals correctly ([#4781](https://github.com/The-Vibe-Company/armada/issues/4781)) ([77e9d3f](https://github.com/The-Vibe-Company/armada/commit/77e9d3f185f57aa204da8b24206147b1e9fe6c6e))
+* **cli:** diagnose account capacity reads without leaking responses ([#4780](https://github.com/The-Vibe-Company/armada/issues/4780)) ([399a4b0](https://github.com/The-Vibe-Company/armada/commit/399a4b000ae63b14a337369df6643569ea2783f8))
+* **cli:** distinguish interrupted snapshot polling from build failure ([#4775](https://github.com/The-Vibe-Company/armada/issues/4775)) ([eace133](https://github.com/The-Vibe-Company/armada/commit/eace133f69cb2fcf78b19f0d6228a7c668c15e4a))
+* **exec:** preserve runtime command identity across lost responses ([#4782](https://github.com/The-Vibe-Company/armada/issues/4782)) ([c9f6961](https://github.com/The-Vibe-Company/armada/commit/c9f6961e6d055040fda974bbd55f3d4509eacff6))
+* **jobs:** identify failed worker attempts in operator logs ([#4779](https://github.com/The-Vibe-Company/armada/issues/4779)) ([43ba8aa](https://github.com/The-Vibe-Company/armada/commit/43ba8aa23f8cd1d52dd3f098d5821fd2a64d8915))
+* **opencode:** report reasoning-only turns without replaying them ([#4778](https://github.com/The-Vibe-Company/armada/issues/4778)) ([f390938](https://github.com/The-Vibe-Company/armada/commit/f39093867690e734d5f1cc33728e05c46295ddf1))
+* **runtime:** preserve command diagnostic names in release builds ([#4774](https://github.com/The-Vibe-Company/armada/issues/4774)) ([2e2b174](https://github.com/The-Vibe-Company/armada/commit/2e2b1745be05db7530e192f6bb15454378b44fb5))
+* **runtime:** refuse live controls before runtime readiness ([#4771](https://github.com/The-Vibe-Company/armada/issues/4771)) ([c6fbba5](https://github.com/The-Vibe-Company/armada/commit/c6fbba5698659e3cc21fe5e2ff9736e81d46068a))
+* **runtime:** stop reconnecting to policy-disabled relays ([#4772](https://github.com/The-Vibe-Company/armada/issues/4772)) ([6539e84](https://github.com/The-Vibe-Company/armada/commit/6539e84bcdde4afddf271b398cb216f86af4e360))
+* **sandbox:** resolve short IDs with a scoped UUID range ([#4776](https://github.com/The-Vibe-Company/armada/issues/4776)) ([8808e40](https://github.com/The-Vibe-Company/armada/commit/8808e40807a65191a041b0050953781578ed3f7d))
+* **sandbox:** withhold wake guidance for unrecoverable stops ([#4777](https://github.com/The-Vibe-Company/armada/issues/4777)) ([b18e6e7](https://github.com/The-Vibe-Company/armada/commit/b18e6e7de3356e639ecc3c0ddee062514c85ff21))
+
 ## [14.25.0](https://github.com/The-Vibe-Company/armada/compare/v14.24.0...v14.25.0) (2026-12-21)
 
 
