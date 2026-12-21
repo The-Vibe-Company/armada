@@ -9,6 +9,7 @@ import { bearerToken } from "./caller.ts";
 import { authenticatedControlCaller, selectedCaller, Unauthorized } from "./control-caller.ts";
 import { VAULT_STATUS } from "./control-response.ts";
 import { childKey } from "./durable-agents-children.ts";
+import { changeDurableImage } from "./durable-agents-image.ts";
 import { durableSource, requestDurableIdle } from "./durable-agents-jobs.ts";
 import { type Actor, durableStore, unavailable } from "./durable-agents-store.ts";
 import type { Route } from "./http.ts";
@@ -145,11 +146,20 @@ export function durableRoutes({ sql, config, jobs, handlerOptions, control, temp
         request.method === "POST" && action === "accounts"
           ? validate(ops.updateAccounts.input.body, await readBody(request, ops.updateAccounts.input.maxBodyBytes))
           : undefined;
+      const image =
+        request.method === "POST" && action === "image"
+          ? validate(ops.updateImage.input.body, await readBody(request, ops.updateImage.input.maxBodyBytes))
+          : undefined;
       return await store.transaction(async (tx) => {
         const actor = await store.read(tx, { id, orgId }, request.method === "POST");
         if (!actor) throw absent();
         if (request.method === "GET" && !action) return result(metadata(actor));
         if (request.method !== "POST") throw absent();
+        if (image) {
+          if (actor.ownerId !== caller.userId)
+            throw new VaultError("forbidden", "Only the durable agent owner can change its image.");
+          return result(metadata(await changeDurableImage(tx, store, actor, image)));
+        }
         if (actor.ownerId !== caller.userId && role !== "admin")
           throw new VaultError("forbidden", "Durable agent control requires ownership or organization administration.");
         if (event) return result(await store.event(tx, actor, event.idempotencyKey, event.type, event.payload));

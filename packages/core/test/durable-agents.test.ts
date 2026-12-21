@@ -170,3 +170,39 @@ test("self-control accepts alarm, emit, child, and idle requests for the authent
     { method: "POST", path: "/api/v1/actors/self/idle" },
   ]);
 });
+
+describe("durable agent image update", () => {
+  const { updateImage } = durableAgentOperations;
+  const templateId = "abc12345-0000-4000-8000-000000000003";
+  const template = (templateRevision: number) => ({ templateId, templateRevision });
+
+  test("is an owner write at the image route with a generation fence and explicit sources", () => {
+    expect(updateImage).toMatchObject({
+      name: "updateDurableAgentImage",
+      route: { method: "POST", path: "/api/v1/durable-agents/{id}/image" },
+      readOnly: false,
+      destructive: false,
+    });
+    const body = { expectedGeneration: 3, expected: template(1), target: template(2) };
+    expect(updateImage.input.body.parse(body)).toEqual(body);
+    const golden = { expectedGeneration: 0, expected: { goldenId: id }, target: { goldenId: orgId } };
+    expect(updateImage.input.body.parse(golden)).toEqual(golden);
+    expect(updateImage.input.path.id.parse(id)).toBe(id);
+    expect(updateImage.output.parse(agent)).toEqual(agent);
+  });
+
+  test.each([
+    { expected: template(1), target: template(2) },
+    { expectedGeneration: -1, expected: template(1), target: template(2) },
+    { expectedGeneration: 1.5, expected: template(1), target: template(2) },
+    { expectedGeneration: 0, target: template(2) },
+    { expectedGeneration: 0, expected: template(1) },
+    { expectedGeneration: 0, expected: template(1), target: { templateId } },
+    { expectedGeneration: 0, expected: template(1), target: template(0) },
+    { expectedGeneration: 0, expected: template(1), target: { ...template(2), goldenId: id } },
+    { expectedGeneration: 0, expected: { goldenId: "latest" }, target: { goldenId: id } },
+    { expectedGeneration: 0, expected: template(1), target: template(2), stateDir: "/data/other" },
+  ])("rejects malformed image update %#", (body) => {
+    expect(updateImage.input.body.safeParse(body).success).toBe(false);
+  });
+});

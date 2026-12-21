@@ -1,0 +1,408 @@
+import { expect, test } from "bun:test";
+import { MODEL_CATALOG } from "@armada/core";
+import { durableAgentOperations as ops } from "@armada/core/contract";
+import { createSqlVaultStore, createTemplateService, decryptSecret } from "@armada/core/server";
+import { scopeKey } from "@armada/provider-modal";
+import { createSqlData } from "../src/data.ts";
+import { durableRoutes } from "../src/durable-agents-control.ts";
+import { changeDurableImage } from "../src/durable-agents-image.ts";
+import { durableWorkers } from "../src/durable-agents-jobs.ts";
+import { durableStore, hash } from "../src/durable-agents-store.ts";
+import { DURABLE_WAKE } from "../src/jobs/runner.ts";
+import { createJobsStore } from "../src/jobs/store.ts";
+import { rowOnlyDatabase } from "./row-only-database.ts";
+import { bunLikeSql, ENCRYPTION_KEY, fakeBoat, harness, PUBLIC_URL } from "./support.ts";
+
+const seeded = rowOnlyDatabase();
+const key = ENCRYPTION_KEY;
+const binding = { workspace: "workspace", appId: "ap-test", environment: "main" };
+const { defaultModel, defaultReasoningEffort } = MODEL_CATALOG.codex;
+
+async function setup() {
+  const fixture = await seeded();
+  const { db, people, sharedGoldenId } = fixture;
+  const sql = bunLikeSql(db);
+  const { auth, token: serviceToken, admitBoat } = await harness({}, fixture);
+  const jobs = createJobsStore(sql, key);
+  const store = durableStore(sql, key, jobs);
+  const route = durableRoutes({
+    sql,
+    jobs,
+    config: { encryptionKey: key },
+    templates: createTemplateService(sql, key),
+    handlerOptions: { authStore: auth, supabase: { supabaseUrl: "https://example.com", anonKey: "anon" } },
+    control: {
+      store: createSqlVaultStore(sql),
+      encryptionKey: key,
+      providerFor: fakeBoat().providerFor,
+      admitModalLaunch: admitBoat,
+      data: createSqlData(sql),
+    },
+  });
+  const scope = scopeKey({ orgId: people.org, userId: people.owner, binding, visibility: "private" });
+  await db.query(
+    `insert into modal_machines(scope,org_id,owner_id,visibility,id,request_key,record)
+     values($1,$2,$3,'private','builder','builder','{}')`,
+    [scope, people.org, people.owner],
+  );
+  const golden = async (snapshot: string | null, place = binding, removed = false) => {
+    const id: string = crypto.randomUUID();
+    await db.query(
+      `insert into goldens (id,org_id,owner_id,name,visibility,provider,modal_workspace,modal_environment,modal_app_id,
+       provider_snapshot_id,config,removed_at)
+       select $1::uuid,$2,$3,'golden-'||$1::uuid,'private','modal',$4,$5,$6,$7,config,case when $8 then now() end
+       from goldens where id=$9`,
+      [
+        id,
+        people.org,
+        people.owner,
+        place.workspace,
+        place.environment,
+        place.appId,
+        snapshot,
+        removed,
+        sharedGoldenId,
+      ],
+    );
+    if (snapshot)
+      await db.query(`insert into modal_images(scope,name,source_id,record) values($1,$2,'builder',$3::jsonb)`, [
+        scope,
+        snapshot,
+        JSON.stringify({ info: { status: "ready" }, imageId: `im-${snapshot}` }),
+      ]);
+    return id;
+  };
+  const [a1, a2, a3] = [await golden("snap-a1"), await golden("snap-a2"), await golden("snap-a3")];
+  const otherApp = await golden("snap-b", { ...binding, appId: "ap-other" });
+  const otherEnvironment = await golden("snap-c", { ...binding, environment: "staging" });
+  const otherWorkspace = await golden("snap-w", { ...binding, workspace: "other-workspace" });
+  const unbuilt = await golden(null);
+  const removed = await golden("snap-removed", binding, true);
+  const shape = { provider: "modal", harness: "codex", reasoningEffort: defaultReasoningEffort, skills: [] };
+  const definition = (goldenId: string, goldenBinding = binding, model = defaultModel) => ({
+    ...shape,
+    goldenId,
+    goldenBinding,
+    model,
+    connections: [],
+    variables: [],
+  });
+  const template = async (...definitions: unknown[]) => {
+    const id = crypto.randomUUID();
+    await db.query(
+      `insert into launch_templates(id,org_id,owner_id,scope,name,current_revision) values($1,$2,$3,'personal',$5,$4)`,
+      [id, people.org, people.owner, definitions.length, `template-${id}`],
+    );
+    for (const [index, revision] of definitions.entries())
+      await db.query(
+        `insert into launch_template_revisions(template_id,revision,definition,digest,created_by)
+         values($1,$2,$3::jsonb,$4,$5)`,
+        [id, index + 1, JSON.stringify(revision), hash(`${id}-${index}`), people.owner],
+      );
+    return id;
+  };
+  const changedModel = definition(a2, binding, "other-model");
+  const onOtherApp = definition(otherApp, { ...binding, appId: "ap-other" });
+  const revisions = [definition(a1), definition(a2), definition(a3), changedModel, onOtherApp, definition(unbuilt)];
+  const templateId = await template(...revisions);
+  const otherTemplate = await template(definition(a1));
+  const owner = await serviceToken(people.owner);
+  const request = (path: string, credential: string, body?: unknown) =>
+    route(
+      new Request(PUBLIC_URL + path, {
+        headers: { authorization: `Bearer ${credential}` },
+        method: body === undefined ? "GET" : "POST",
+        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+      }),
+    );
+  const create = async (source: object, externalRef: string) => {
+    const response = await request(ops.create.route.path, owner, {
+      ...{ externalRef, provider: "modal", entrypoint: ["/home/user/actor"], ...source },
+      stateDir: "/data/actor",
+      idleTimeoutSeconds: 90,
+      allowedChildTemplates: [otherTemplate],
+      orgSubscriptionAccess: true,
+      modelAccountIds: [fixture.openaiCredentialId],
+    });
+    expect(response?.status).toBe(201);
+    return ops.create.output.parse(await response?.json());
+  };
+  const image = (id: string, credential: string, body: unknown) =>
+    request(`${ops.create.route.path}/${id}/image`, credential, body);
+  const row = async (id: string) =>
+    (await db.query<Record<string, unknown>>("select * from durable_agents where id=$1", [id])).rows[0]!;
+  const sideRows = async () =>
+    (
+      await db.query(
+        `select (select json_agg(e order by id) from durable_agent_events e) as events,
+                (select json_agg(a order by id) from durable_agent_alarms a) as alarms,
+                (select json_agg(j order by id) from jobs j) as jobs`,
+      )
+    ).rows[0];
+  const goldens = { a1, a2, a3, otherApp, otherEnvironment, otherWorkspace, unbuilt, removed };
+  return {
+    ...{ db, sql, people, jobs, store, serviceToken, owner, request, image, create, row, sideRows },
+    ...{ goldens, templateId, otherTemplate },
+  };
+}
+
+const revision = (templateId: string, templateRevision: number) => ({ templateId, templateRevision });
+
+test("owner moves a sleeping template actor N to N+1 and back; the next wake launches the new snapshot on the same volume", async () => {
+  const f = await setup();
+  const actor = await f.create(revision(f.templateId, 1), "template-actor");
+  const path = `${ops.create.route.path}/${actor.id}`;
+  await f.request(`${path}/events`, f.owner, { idempotencyKey: "settled-event-key", type: "done", payload: 1 });
+  await f.db.query("update durable_agent_events set status='acked'");
+  await f.db.query("update jobs set state='done' where kind=$1", [DURABLE_WAKE]);
+  await f.db.query(
+    `insert into durable_agent_alarms(actor_id,org_id,alarm_key,wake_at,payload_enc)
+     values($1,$2,'later','2100-01-01T00:00:00Z','\\x00')`,
+    [actor.id, actor.orgId],
+  );
+  const before = await f.row(actor.id);
+  const sideEffects = await f.sideRows();
+  const move = (from: number, to: number, expectedGeneration = 0) =>
+    f.image(actor.id, f.owner, {
+      expectedGeneration,
+      expected: revision(f.templateId, from),
+      target: revision(f.templateId, to),
+    });
+  const {
+    updatedAt: _,
+    templateRevision: __,
+    ...unchanged
+  } = ops.get.output.parse(await (await f.request(path, f.owner))?.json());
+  const forward = await move(1, 2);
+  expect(forward?.status).toBe(200);
+  const moved = ops.updateImage.output.parse(await forward?.json());
+  expect(moved).toMatchObject({ ...unchanged, templateRevision: 2 });
+  const { updated_at: ___, template_revision: ____, ...stable } = before;
+  expect(await f.row(actor.id)).toMatchObject({ ...stable, template_revision: 2 });
+  expect(await f.sideRows()).toEqual(sideEffects);
+
+  expect((await move(2, 1))?.status).toBe(200);
+  expect((await f.row(actor.id)).template_revision).toBe(1);
+  expect((await move(1, 2))?.status).toBe(200);
+
+  const unexpected = async () => {
+    throw Error("Unexpected provider, runtime or handoff call.");
+  };
+  const config = { encryptionKey: key, publicUrl: PUBLIC_URL };
+  const external = { modal: { modalTokensFor: unexpected }, runtimeCommands: { call: unexpected } };
+  const services = { sql: f.sql, jobs: f.jobs, config, ...external, runtimeMcp: { async bindLaunch() {} } };
+  const workers = durableWorkers(services, () => 0);
+  const worker = crypto.randomUUID();
+  const wake = async (steps: number) => {
+    for (let step = 0; step < steps; step++) {
+      const job = (await f.jobs.claim(DURABLE_WAKE, worker, 30, 1))!;
+      const context = {
+        signal: new AbortController().signal,
+        canDispatch: async (tx?: unknown) => (await f.jobs.inspect(job, worker, tx as never)) === "dispatch",
+        handoffGeneration: unexpected,
+      };
+      expect(await f.jobs.complete(job, worker, await workers[DURABLE_WAKE].run(job, context))).toBe(true);
+    }
+  };
+  const send = async (idempotencyKey: string) =>
+    expect((await f.request(`${path}/events`, f.owner, { idempotencyKey, type: "wake", payload: 2 }))?.status).toBe(
+      200,
+    );
+  const admitted = async (generation: number, snapshot: string, goldenId: string) => {
+    const woken = await f.row(actor.id);
+    expect(woken).toMatchObject({ status: "waking", generation, volume_name: before.volume_name });
+    const launch = (
+      await f.db.query<{ payload_enc: Uint8Array<ArrayBuffer>; golden_id: string }>(
+        `select j.payload_enc,s.golden_id from jobs j join sandboxes s on s.id=j.sandbox_id
+         where j.kind='launch' and s.id=$1`,
+        [woken.active_sandbox_id],
+      )
+    ).rows[0]!;
+    expect(launch.golden_id).toBe(goldenId);
+    expect(JSON.parse(await decryptSecret(launch.payload_enc, key))).toMatchObject({
+      snapshot,
+      allocation: {
+        source: { kind: "snapshot", ref: `im-${snapshot}` },
+        durableVolume: { name: `armada-actor-${actor.id}`, mountPath: "/data/actor" },
+      },
+      durableActor: { actorId: actor.id, stateDir: "/data/actor", entrypoint: ["/home/user/actor"] },
+    });
+    return woken.active_sandbox_id as string;
+  };
+  await send("wake-event-key-0001");
+  await wake(2);
+  const failedStart = await admitted(1, "snap-a2", f.goldens.a2);
+
+  await f.db.query("update jobs set state='failed' where kind='launch' and sandbox_id=$1", [failedStart]);
+  await wake(1);
+  const failed = await f.row(actor.id);
+  expect(failed).toMatchObject({ status: "error", active_sandbox_id: null, generation: 1, template_revision: 2 });
+  expect((await f.db.query("select status from durable_agent_events where status<>'acked'")).rows).toEqual([
+    { status: "failed" },
+  ]);
+  const rollback = await move(2, 1, 1);
+  expect(rollback?.status).toBe(200);
+  expect(ops.updateImage.output.parse(await rollback?.json())).toMatchObject({ status: "error", templateRevision: 1 });
+  const { updated_at: _u, template_revision: _t, ...kept } = failed;
+  expect(await f.row(actor.id)).toMatchObject({ ...kept, template_revision: 1 });
+  expect(await f.db.query("select count(*)::int as n from jobs where state in ('queued','leased')")).toMatchObject({
+    rows: [{ n: 0 }],
+  });
+
+  await send("wake-event-key-0002");
+  await wake(2);
+  expect(await admitted(2, "snap-a1", f.goldens.a1)).not.toBe(failedStart);
+});
+
+test("golden actors move between goldens of one Modal app; replays write nothing and concurrent moves admit one", async () => {
+  const f = await setup();
+  const actor = await f.create({ goldenId: f.goldens.a1 }, "golden-actor");
+  const body = (target: string, expected = f.goldens.a1) => ({
+    expectedGeneration: 0,
+    expected: { goldenId: expected },
+    target: { goldenId: target },
+  });
+  const responses = await Promise.all([
+    f.image(actor.id, f.owner, body(f.goldens.a2)),
+    f.image(actor.id, f.owner, body(f.goldens.a3)),
+  ]);
+  expect(responses.map((response) => response?.status).sort()).toEqual([200, 409]);
+  const winner = (await f.row(actor.id)).golden_id as string;
+  expect([f.goldens.a2, f.goldens.a3]).toContain(winner);
+
+  const settled = await f.row(actor.id);
+  const replay = await f.image(actor.id, f.owner, body(winner.toUpperCase()));
+  expect(replay?.status).toBe(200);
+  expect(ops.updateImage.output.parse(await replay?.json())).toMatchObject({ goldenId: winner, generation: 0 });
+  expect(await f.row(actor.id)).toEqual(settled);
+  const event = { idempotencyKey: "queued-after-move", type: "wake", payload: null };
+  expect((await f.request(`${ops.create.route.path}/${actor.id}/events`, f.owner, event))?.status).toBe(200);
+  const busy = await f.row(actor.id);
+  expect((await f.image(actor.id, f.owner, body(winner)))?.status).toBe(200);
+  expect((await f.image(actor.id, f.owner, body(f.goldens.a1, winner)))?.status).toBe(409);
+  expect((await f.image(actor.id, f.owner, { ...body(winner), expectedGeneration: 1 }))?.status).toBe(409);
+  expect(await f.row(actor.id)).toEqual(busy);
+  await f.db.query("update durable_agent_events set status='acked'");
+  expect((await f.image(actor.id, f.owner, body(f.goldens.a1, winner)))?.status).toBe(200);
+  expect((await f.row(actor.id)).golden_id).toBe(f.goldens.a1);
+});
+
+test("image changes refuse non-owners, busy or changed actors, and incompatible targets without writing", async () => {
+  const f = await setup();
+  const { goldens, people } = f;
+  const templated = await f.create(revision(f.templateId, 1), "template-actor");
+  const golden = await f.create({ goldenId: goldens.a1 }, "golden-actor");
+  const move = (target: object, overrides: object = {}) => ({
+    expectedGeneration: 0,
+    expected: revision(f.templateId, 1),
+    target,
+    ...overrides,
+  });
+  const goldenMove = (goldenId: string) => ({
+    expectedGeneration: 0,
+    expected: { goldenId: goldens.a1 },
+    target: { goldenId },
+  });
+  const refusals: [string, string, unknown, number, string][] = [
+    ["member", templated.id, move(revision(f.templateId, 2)), 403, "forbidden"],
+    ["admin", templated.id, move(revision(f.templateId, 2)), 403, "forbidden"],
+    ["other org", templated.id, move(revision(f.templateId, 2)), 404, "not_found"],
+    ["owner", templated.id, move(revision(f.templateId, 2), { expectedGeneration: 1 }), 409, "conflict"],
+    ["owner", templated.id, move(revision(f.templateId, 2), { expected: revision(f.templateId, 3) }), 409, "conflict"],
+    ["owner", templated.id, move(revision(f.otherTemplate, 1)), 400, "invalid"],
+    ["owner", templated.id, move({ goldenId: goldens.a2 }), 400, "invalid"],
+    ["owner", golden.id, { ...goldenMove(goldens.a2), expected: revision(f.templateId, 1) }, 409, "conflict"],
+    ["owner", golden.id, { ...goldenMove(goldens.a2), target: revision(f.templateId, 2) }, 400, "invalid"],
+    ["owner", templated.id, move(revision(f.templateId, 4)), 400, "invalid"],
+    ["owner", templated.id, move(revision(f.templateId, 5)), 400, "invalid"],
+    ["owner", templated.id, move(revision(f.templateId, 6)), 400, "invalid"],
+    ["owner", templated.id, move(revision(f.templateId, 9)), 404, "not_found"],
+    ["owner", golden.id, goldenMove(goldens.otherApp), 400, "invalid"],
+    ["owner", golden.id, goldenMove(goldens.otherEnvironment), 400, "invalid"],
+    ["owner", golden.id, goldenMove(goldens.otherWorkspace), 400, "invalid"],
+    ["owner", golden.id, goldenMove(goldens.unbuilt), 400, "invalid"],
+    ["owner", golden.id, goldenMove(goldens.removed), 404, "not_found"],
+    ["owner", golden.id, goldenMove(crypto.randomUUID()), 404, "not_found"],
+    ["owner", golden.id, { ...goldenMove(goldens.a2), stateDir: "/data/other" }, 400, "invalid"],
+  ];
+  const credentials: Record<string, string> = {
+    owner: f.owner,
+    member: await f.serviceToken(people.member),
+    admin: await f.serviceToken(people.admin),
+    "other org": await f.serviceToken(people.member, people.otherOrg),
+  };
+  const before = [await f.row(templated.id), await f.row(golden.id), await f.sideRows()];
+  const unchanged = async () =>
+    expect([await f.row(templated.id), await f.row(golden.id), await f.sideRows()]).toEqual(before);
+  for (const [who, id, body, status, code] of refusals) {
+    const response = (await f.image(id, credentials[who]!, body))!;
+    const { error } = (await response.json()) as { error?: { code: string } };
+    expect([who, body, response.status, error?.code]).toEqual([who, body, status, code]);
+  }
+  await unchanged();
+
+  const asleep = "Durable agent must be asleep or failed, detached and idle.";
+  const refuse = async (message: string) => {
+    const response = await f.image(templated.id, f.owner, move(revision(f.templateId, 2)));
+    expect([response?.status, await response?.json()]).toEqual([409, { error: { code: "conflict", message } }]);
+  };
+  const setActor = (fields: string, ...values: unknown[]) =>
+    f.db.query(`update durable_agents set ${fields} where id=$1`, [templated.id, ...values]);
+  for (const status of ["waking", "running", "draining", "archived"]) {
+    await setActor("status=$2", status);
+    await refuse(asleep);
+  }
+  const sandbox = crypto.randomUUID();
+  await f.db.query(
+    `insert into sandboxes(id,provider,provider_sandbox_id,golden_id,org_id,owner_id,harness,status,runtime_transport)
+     values($1,'modal','machine',$2,$3,$4,'codex','ready','dialout')`,
+    [sandbox, goldens.a1, people.org, people.owner],
+  );
+  for (const status of ["sleeping", "error"]) {
+    await setActor("status=$2,active_sandbox_id=$3", status, sandbox);
+    await refuse(asleep);
+    await setActor("active_sandbox_id=null");
+    const jobId = await f.jobs.enqueue("stop", sandbox, 1, `in-flight-${status}`, null, {
+      orgId: people.org,
+      maxAttempts: 1,
+      deadline: new Date("2100-01-01T00:00:00Z"),
+    });
+    await refuse(asleep);
+    await f.db.query("update jobs set state='done' where id=$1", [jobId]);
+    const event = { idempotencyKey: `pending-event-${status}`, type: "wake", payload: null };
+    expect((await f.request(`${ops.create.route.path}/${templated.id}/events`, f.owner, event))?.status).toBe(200);
+    await refuse(asleep);
+    await f.db.query("update durable_agent_events set status='dispatched'");
+    await refuse(asleep);
+    await f.db.query("update durable_agent_events set status='failed'");
+  }
+  await f.db.query("update durable_agents set generation=1 where id=$1", [templated.id]);
+  await refuse("Durable agent changed.");
+});
+
+test("the image write is a generation-fenced compare-and-set that rolls back with its transaction", async () => {
+  const f = await setup();
+  const actor = await f.create(revision(f.templateId, 1), "template-actor");
+  const before = await f.row(actor.id);
+  const input = { expectedGeneration: 0, expected: revision(f.templateId, 1), target: revision(f.templateId, 2) };
+  const failure = Error("injected failure after the image write");
+  await expect(
+    f.store.transaction(async (tx) => {
+      const locked = (await f.store.read(tx, actor, true))!;
+      expect(await changeDurableImage(tx, f.store, locked, input)).toMatchObject({ templateRevision: 2 });
+      throw failure;
+    }),
+  ).rejects.toBe(failure);
+  expect(await f.row(actor.id)).toEqual(before);
+
+  const stale = (await f.store.read(f.sql, actor))!;
+  await f.db.query("update durable_agents set generation=1 where id=$1", [actor.id]);
+  await expect(
+    f.store.transaction((tx) => f.store.updateImage(tx, stale, 0, input.expected, input.target)),
+  ).rejects.toMatchObject({ code: "conflict" });
+  await f.db.query("update durable_agents set generation=0,template_revision=3 where id=$1", [actor.id]);
+  await expect(
+    f.store.transaction((tx) => f.store.updateImage(tx, stale, 0, input.expected, input.target)),
+  ).rejects.toMatchObject({ code: "conflict" });
+  expect((await f.row(actor.id)).template_revision).toBe(3);
+});
