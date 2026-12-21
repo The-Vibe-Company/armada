@@ -1,5 +1,18 @@
 # Changelog
 
+## [14.24.0](https://github.com/The-Vibe-Company/armada/compare/v14.23.2...v14.24.0) (2026-12-21)
+
+
+### Features
+
+* **durable:** add SDK, CLI and docs for durable agent image update ([#4764](https://github.com/The-Vibe-Company/armada/issues/4764)) ([acd9360](https://github.com/The-Vibe-Company/armada/commit/acd936013d099700f1e5927500956fdbed7d8df1))
+* **mcp-server:** change the image of a sleeping or failed durable agent ([#4765](https://github.com/The-Vibe-Company/armada/issues/4765)) ([d40968c](https://github.com/The-Vibe-Company/armada/commit/d40968c62865c6d8295ab40ad930140a7aa2b135))
+
+
+### Bug Fixes
+
+* **mcp-server:** stop a failed durable runtime before detaching the agent ([#4767](https://github.com/The-Vibe-Company/armada/issues/4767)) ([61cb65f](https://github.com/The-Vibe-Company/armada/commit/61cb65f5208002c1b9fefbe7aede3319f82cf78a))
+
 ## [14.23.2](https://github.com/The-Vibe-Company/armada/compare/v14.23.1...v14.23.2) (2026-12-15)
 
 

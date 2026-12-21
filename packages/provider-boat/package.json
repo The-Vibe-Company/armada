@@ -1,6 +1,6 @@
 {
   "name": "@armada/provider-boat",
-  "version": "14.23.2",
+  "version": "14.24.0",
   "private": true,
   "type": "module",
   "exports": {
