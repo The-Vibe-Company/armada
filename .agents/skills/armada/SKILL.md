@@ -16,6 +16,9 @@ Most CLI commands (sandbox, snapshot, template, host, account, org, `whoami`, an
 `logout`) emit JSON automatically when stdout is piped or redirected; pass `--json`
 explicitly in interactive terminals (and on `armada login` or `armada port-forward`). On failure,
 parse the final stderr line for `error.code`, `error.message`, and `error.hint`.
+For sandbox controls, HTTP 404 `not_found` means missing or inaccessible.
+For HTTP 409 `sandbox_not_ready` check status first. For `no_running_turn`,
+steer only after a new turn starts.
 An explicit sandbox ID overrides `ARMADA_SANDBOX` and the local
 `.armada/sandbox` file written by a successful `armada new` in that directory. Prefer explicit IDs in
 coordinator scripts that manage several sandboxes from one directory. In JSON,

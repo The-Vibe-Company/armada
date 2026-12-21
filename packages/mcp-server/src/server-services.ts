@@ -75,7 +75,7 @@ import { createRuntimeEnrolments } from "./runtime-enrolment.ts";
 import { createRuntimeEvents } from "./runtime-events.ts";
 import { createRuntimeFollowup } from "./runtime-followup.ts";
 import { createRuntimeGitHub } from "./runtime-github.ts";
-import { createModalJobReader, createModalLogReader } from "./runtime-history.ts";
+import { createModalJobReader, createModalLogReader, createSandboxLogTarget } from "./runtime-history.ts";
 import { createRuntimeMcp } from "./runtime-mcp.ts";
 import { createRuntimeNativeAuth } from "./runtime-native-auth.ts";
 import { runtimeConfigurationWithVariables } from "./runtime-readable-variables.ts";
@@ -564,16 +564,7 @@ export async function createServerServices(env: Record<string, string | undefine
     goldenAdoption,
     modalJobReader,
     storedProviderFor: modal.storedProviderFor,
-    logs: async (caller, sandboxId) => {
-      const scoped = data(caller);
-      const sandbox = await scoped.sandboxes.get(sandboxId);
-      if (!sandbox) throw new Error("No such sandbox.");
-      return {
-        provider: await logProvider(sandbox, caller),
-        providerSandboxId: sandbox.providerSandboxId,
-        sandbox,
-      };
-    },
+    logs: createSandboxLogTarget(data, logProvider),
   };
   const sandboxAccessContext = {
     sql,

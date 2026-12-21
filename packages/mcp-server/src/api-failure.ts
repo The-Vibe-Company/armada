@@ -48,6 +48,9 @@ export function providerFailureResponse(error: ProviderError) {
   const statuses = new Map<ProviderError["code"], number>([
     ["rate_limited", 429],
     ["payment_required", 402],
+    ["not_found", 404],
+    ["sandbox_not_ready", 409],
+    ["no_running_turn", 409],
     ["conflict", 409],
     ["host_full", 409],
     ["host_draining", 409],

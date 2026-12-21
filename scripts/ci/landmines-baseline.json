@@ -682,7 +682,6 @@
     "packages/mcp-server/test/docker-runtime-lifecycle.test.ts": 7,
     "packages/mcp-server/test/docker-sandbox-controls.test.ts": 8,
     "packages/mcp-server/test/docker-snapshot-failure-reasons.test.ts": 2,
-    "packages/mcp-server/test/error-contract.test.ts": 2,
     "packages/mcp-server/test/exec-selected-org-api.test.ts": 2,
     "packages/mcp-server/test/fixtures/recovery-exec.ts": 1,
     "packages/mcp-server/test/fixtures/serve-database-boot.ts": 2,

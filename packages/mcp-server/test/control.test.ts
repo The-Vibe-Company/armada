@@ -25,6 +25,7 @@ import { type ControlOptions, controlOptionsFromEnv, createSqlData, handleContro
 import { launchCredentials } from "../src/launch-credentials.ts";
 import { withBoatManagementIdentity } from "../src/observed-boat.ts";
 import { createProviderMetadata } from "../src/provider-metadata.ts";
+import { createSandboxLogTarget } from "../src/runtime-history.ts";
 import { callSharedTool } from "../src/tool-api.ts";
 import { enrolledLaunchPolicy } from "./launch-runtime.fixture.ts";
 import { modalAdmissionFixture } from "./modal-admission.fixture.ts";
@@ -634,6 +635,31 @@ describe("armada org and armada account against the control API", () => {
         expect(page.source).toBeUndefined();
         expect(reads).toBe(1);
       }
+    });
+  });
+
+  test("logs hide missing or inaccessible native targets behind the same 404", async () => {
+    await withServer(async ({ options }) => {
+      const response = await handleControlRequest(
+        new Request("https://armada.test/api/v1/logs/read", {
+          method: "POST",
+          headers: {
+            authorization: `Bearer eyJhbGciOiJIUzI1NiJ9.${btoa(JSON.stringify({ sub: STAN })).replace(/=+$/, "")}.sig`,
+          },
+          body: JSON.stringify({ id: "44444444-4444-4444-8444-444444444444" }),
+        }),
+        {
+          ...options,
+          logs: createSandboxLogTarget(options.data!, async () => {
+            throw new Error("Missing targets must not resolve a provider");
+          }),
+        },
+      );
+      expect(response?.status).toBe(404);
+      expect(response?.headers.get("cache-control")).toBe("no-store");
+      expect(publishedFailure().parse(await response?.json())).toEqual({
+        error: { code: "not_found", message: "Sandbox not found." },
+      });
     });
   });
 
