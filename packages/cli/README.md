@@ -46,7 +46,19 @@ original job with the printed `armada snapshot show` command before taking
 further action. A confirmed failure or required recovery returns `build_failed`.
 
 Sandbox `wait` and `exec` requests get the server budget plus 15 seconds of
-transport grace. `send`, `stop`, and `bind-credential` use a 660-second
+transport grace. For `exec`, the server budget includes 30 seconds to collect
+the result after the command timeout. If the full request can take five minutes
+or longer, the CLI reads recorded status and prints a request UUID before
+dispatch when the latest launch shows runtime enrolment.
+
+On runtime sandboxes, pass `--request-id UUID` to choose that ID yourself.
+The CLI sends it in lowercase. Use the same lowercase value across clients.
+After a lost response, use the same ID, sandbox, command, working directory
+and timeout to retrieve the result of an admitted command. If the request
+never arrived, submitting it can start the command. Native sandboxes reject
+explicit request IDs. The CLI never automatically replays commands.
+
+`send`, `stop`, and `bind-credential` use a 660-second
 request deadline. That budget gives `send` time to restore paused compute
 before admitting the turn. A transport timeout does not trigger a write retry.
 

@@ -292,6 +292,8 @@ const effortInput = z.string().min(1).optional().describe("The reasoning effort;
 const id = sandboxIdInput;
 export const DEFAULT_WAIT_SECONDS = 60;
 export const MAX_WAIT_SECONDS = 600;
+export const EXEC_RESULT_GRACE_SECONDS = 30;
+export const execResponseTimeoutMs = (seconds: number) => (seconds + EXEC_RESULT_GRACE_SECONDS + 15) * 1000;
 
 function sandboxOperation<
   Input extends z.ZodRawShape,

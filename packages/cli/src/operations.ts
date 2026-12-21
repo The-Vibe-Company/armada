@@ -5,9 +5,10 @@ import {
   type ListInput,
   type ListResult,
   MAX_WAIT_SECONDS,
+  type SandboxStatus,
   type WaitResult,
 } from "@armada/core/contract";
-import { sandboxListInput } from "@armada/core/contract/sandbox";
+import { execResponseTimeoutMs, sandboxListInput } from "@armada/core/contract/sandbox";
 import { invalidAgentMessage } from "./agent-validation.ts";
 import { ArmadaApiError } from "./api-responses.ts";
 import { acceptedOptions, flag, parseArgs, single, uuid } from "./args.ts";
@@ -52,7 +53,9 @@ export async function operation(
       ? ["--reason", "--pr-number", "--pr-url", "--head-sha"]
       : command === "ls"
         ? ["--status", "--ref", "--harness", "--golden", "--owner", "--page", "--limit"]
-        : [],
+        : command === "exec"
+          ? ["--request-id"]
+          : [],
     command === "ls"
       ? ["--page-info", "--wide", "--active"]
       : command === "rm"
@@ -85,7 +88,7 @@ export async function operation(
       "--page-info",
     ],
     info: ["--live", "--prompt-id", "--setup", "--wait", "--timeout"],
-    exec: ["--cwd", "--timeout"],
+    exec: ["--cwd", "--timeout", "--request-id"],
     stop: ["--turn", "--after", "--timeout"],
     report: ["--prompt-id", ...(rest[0] === "blocked" ? ["--reason"] : ["--pr-number", "--pr-url", "--head-sha"])],
     "bind-credential": ["--credential-id"],
@@ -179,6 +182,11 @@ export async function operation(
     body.outcome = outcome;
   } else if (command === "exec") {
     if (!rest.length) throw new GoldenError("invalid_config", "Provide the command after the id.");
+    const requestId = single(args, "--request-id");
+    if (requestId !== undefined) {
+      uuid(requestId, "--request-id");
+      body.request_id = requestId.toLowerCase();
+    }
     body.command = rest.join(" ");
   } else if ((command === "ls" && id) || rest.length) throw new GoldenError("invalid_config", "Unexpected arguments.");
   if (command !== "ls") {
@@ -218,14 +226,38 @@ export async function operation(
     delete body.timeout_seconds;
     body.only_if_idle = true;
   }
+  if (action === "exec" && !body.request_id && execResponseTimeoutMs(seconds ?? 120) >= 300_000) {
+    const recorded = await (await client()).sandboxes.status<SandboxStatus>({
+      org,
+      id: body.id,
+      recorded: true,
+    });
+    if (recorded.id !== body.id) throw new AuthError("Unexpected sandbox ID. No command was sent.", "unavailable");
+    if (Array.isArray(recorded.launch?.stages) && recorded.launch.stages.some((step) => step?.stage === "enrolled")) {
+      body.request_id = crypto.randomUUID();
+      auth.err(`Runtime exec request ID: ${body.request_id}\n`);
+    }
+  }
   const signal =
     action === "stop" || action === "bind-credential"
       ? AbortSignal.timeout(660_000)
       : seconds === undefined
         ? undefined
-        : AbortSignal.timeout((seconds + 15) * 1_000);
+        : AbortSignal.timeout(action === "exec" ? execResponseTimeoutMs(seconds) : (seconds + 15) * 1_000);
   const request = client().then((client) => client.sandboxes[action](body, signal ? { signal } : undefined));
   const result = await request.catch((error: unknown) => {
+    if (
+      action === "exec" &&
+      body.request_id &&
+      error instanceof AuthError &&
+      error.code === "unavailable" &&
+      (!(error instanceof ArmadaApiError) || error.status >= 500 || error.status < 300)
+    ) {
+      const message = `Exec outcome unknown. To reconcile, run armada exec on the same sandbox with --request-id ${body.request_id} and identical command, cwd and timeout. If never admitted, this can start the command.`;
+      if (error instanceof ArmadaApiError)
+        throw new ArmadaApiError(error.serverCode, error.status, message, error.details, 1);
+      throw new AuthError(message, "unavailable");
+    }
     if (
       action === "stop" &&
       error instanceof ArmadaApiError &&

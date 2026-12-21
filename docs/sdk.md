@@ -49,7 +49,7 @@ All methods accept a final `{ signal, timeoutMs }` request option. A per-call
 `timeoutMs` wins. Otherwise the client timeout applies, with three exceptions.
 
 - `wait` allows at least the requested wait plus 30 seconds.
-- `exec` allows at least five minutes and at least the command timeout plus 30 seconds.
+- `exec` allows at least five minutes and at least the command timeout plus 45 seconds. The runtime has 30 seconds to return the result and the client allows another 15 seconds for transport. The SDK and CLI send exec UUIDs in lowercase. A previously recorded command with different casing blocks a new admission.
 - `work.save` allows at least 30 seconds.
 
 With no timeout configured, these three methods use their minimums. Other

@@ -189,7 +189,9 @@ export function createRuntimeCommands(
       // executed, so no fence below may report it as a definite refusal.
       const previous = (
         await tx.query<{ epoch: string; request_enc: Uint8Array<ArrayBuffer> }>(
-          "select epoch::text,request_enc from public.runtime_commands where sandbox_id=$1 and request_id=$2",
+          request.op === "exec" && UUID.test(request.requestId)
+            ? "select epoch::text,request_enc from public.runtime_commands where sandbox_id=$1 and lower(request_id)=lower($2)"
+            : "select epoch::text,request_enc from public.runtime_commands where sandbox_id=$1 and request_id=$2",
           [scope.sandboxId, request.requestId],
         )
       ).rows[0];

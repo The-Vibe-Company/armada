@@ -4,6 +4,99 @@ import { memorySessionStore } from "../src/session.ts";
 
 const id = "11111111-1111-4111-8111-111111111111";
 const canary = "synthetic-private-provider-detail";
+test.each(["lost", "gateway", "receipt", "native"] as const)(
+  "long exec preserves its runtime request ID after %s without replaying",
+  async (mode) => {
+    const calls: { path: string; body: Record<string, unknown> }[] = [];
+    let err = "";
+    const auth = {
+      env: { ARMADA_URL: "https://armada.test", ARMADA_TOKEN: "fixture-token" },
+      session: memorySessionStore(),
+      now: () => new Date(),
+      open: () => {},
+      out: () => {},
+      err: (s: string) => (err += s),
+      fetch: async (input: string | Request | URL, init?: RequestInit) => {
+        const path = new URL(String(input)).pathname;
+        calls.push({ path, body: JSON.parse(String(init?.body)) });
+        if (path.endsWith("/status"))
+          return Response.json({
+            id,
+            status: "ready",
+            settled: true,
+            prompt: null,
+            launch: { stages: mode === "native" ? [] : [{ stage: "enrolled" }] },
+          });
+        if (mode === "lost") throw new Error(canary);
+        if (mode === "receipt") return Response.json({ id });
+        return new Response(canary, { status: 502 });
+      },
+    };
+    const args = ["exec", id, "--org", "team", "--timeout", "550", "--cwd", "/tmp", "--json"];
+    const payload = ["--", "echo", canary, "--request-id"];
+    expect(await run([...args, ...payload], auth, { auth })).toBe(1);
+    expect(calls.map(({ path }) => path)).toEqual(["/api/v1/sandbox/status", "/api/v1/sandbox/exec"]);
+    expect(calls[0]?.body).toEqual({ org: "team", id, recorded: true });
+    const stored = calls[1]!.body;
+    expect(stored).toMatchObject({ command: `echo ${canary} --request-id`, cwd: "/tmp", timeout_seconds: 550 });
+    expect(err).not.toContain(canary);
+    if (mode === "native") {
+      expect(stored).not.toHaveProperty("request_id");
+      expect(err).not.toContain("--request-id");
+      return;
+    }
+    const key = String(stored.request_id);
+    expect(key).toMatch(/^[a-f0-9-]{36}$/);
+    expect(JSON.parse(err.trim().split("\n").at(-1)!).error.message).toContain(`--request-id ${key}`);
+    expect(await run([...args, "--request-id", key, ...payload], auth, { auth })).toBe(1);
+    expect(calls.slice(2)).toEqual([calls[1]!]);
+  },
+);
+
+test("exec canonicalizes explicit UUIDs before dispatch and recovery", async () => {
+  const requestId = "ABCDEF01-1234-4567-89AB-CDEF01234567";
+  const sent: string[] = [];
+  let err = "";
+  const auth = {
+    env: { ARMADA_TOKEN: "fixture-token" },
+    session: memorySessionStore(),
+    now: () => new Date(),
+    open: () => {},
+    out: () => {},
+    err: (s: string) => (err += s),
+    fetch: async (_input: string | Request | URL, init?: RequestInit) => {
+      sent.push(JSON.parse(String(init?.body)).request_id);
+      throw new Error(canary);
+    },
+  };
+  for (const key of [requestId, requestId.toLowerCase()]) {
+    err = "";
+    expect(await run(["exec", id, "--request-id", key, "--json", "--", "pwd"], auth, { auth })).toBe(1);
+    expect(JSON.parse(err).error.message).toContain(`--request-id ${requestId.toLowerCase()}`);
+  }
+  expect(sent).toEqual([requestId.toLowerCase(), requestId.toLowerCase()]);
+});
+
+test("exec refuses malformed request IDs locally", async () => {
+  let calls = 0;
+  let err = "";
+  const auth = {
+    env: { ARMADA_TOKEN: "fixture-token" },
+    session: memorySessionStore(),
+    now: () => new Date(),
+    open: () => {},
+    out: () => {},
+    err: (s: string) => (err += s),
+    fetch: async () => {
+      calls++;
+      return Response.json({});
+    },
+  };
+  expect(await run(["exec", id, "--request-id", "invalid", "--json", "--", "pwd"], auth, { auth })).toBe(2);
+  expect(calls).toBe(0);
+  expect(err).toContain("UUID");
+});
+
 async function capture(args: string[], status: number, serverCode: unknown, message = canary, stdoutIsTTY?: boolean) {
   let out = "";
   let err = "";

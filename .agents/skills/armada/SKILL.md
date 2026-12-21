@@ -237,7 +237,11 @@ for bounded diagnostics. Piped output is JSON Lines, with one event per line.
   `armada report SANDBOX blocked --prompt-id PROMPT_ID` (with `--reason`);
   see `armada report --help`. Output is always JSON; a new send clears the outcome.
 - **Run a command**: `armada exec SANDBOX -- "git status --short"` runs a
-  non-interactive shell command inside the sandbox.
+  non-interactive shell command inside the sandbox. On a runtime sandbox, pass
+  `--request-id UUID` for operations you may need to reconcile. After a lost
+  reply, keep the same UUID, sandbox, command, working directory and timeout.
+  An admitted command returns its stored result. A request that never reached
+  the server can start the command. Native sandboxes reject request IDs.
 - **Interactive shell**: `armada shell SANDBOX --cwd /home/user` opens an
   interactive PTY shell over the relay (omit `SANDBOX` to use `ARMADA_SANDBOX`
   or `.armada/sandbox`; exits with the remote shell exit code).

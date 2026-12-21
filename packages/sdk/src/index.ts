@@ -54,6 +54,7 @@ import type {
   UpdateDurableAgentImageResponse,
 } from "@armada/core/contract/durable-agents";
 import type { ServerFailureCode } from "@armada/core/contract/failures";
+import { execResponseTimeoutMs } from "@armada/core/contract/sandbox";
 import { streamSandboxEvents } from "@armada/core/contract/sandbox-events";
 import { sandboxOutputOperations } from "@armada/core/contract/sandbox-outputs";
 import { sandboxRestOperations } from "@armada/core/contract/sandbox-rest";
@@ -331,9 +332,9 @@ export class Armada {
   }
   exec(input: ExecInput, options?: RequestOptions) {
     return this.#sandboxes.exec<ExecResult>(
-      input,
+      typeof input.request_id === "string" ? { ...input, request_id: input.request_id.toLowerCase() } : input,
       options,
-      Math.max(300000, ((input.timeout_seconds ?? 120) + 30) * 1000),
+      Math.max(300000, execResponseTimeoutMs(input.timeout_seconds ?? 120)),
     );
   }
   deleteDockerSnapshot(input: DeleteDockerSnapshotInput, options?: RequestOptions) {
