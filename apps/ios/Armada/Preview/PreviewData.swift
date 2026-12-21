@@ -45,7 +45,7 @@ enum PreviewData {
             providerSandboxID: providerID,
             harness: .claude,
             harnessRaw: "claude",
-            model: "claude-opus-5-5",
+            model: "claude-opus-5-6",
             reasoningEffort: "medium",
             status: status,
             createdAt: now.addingTimeInterval(created),

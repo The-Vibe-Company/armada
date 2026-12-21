@@ -14,7 +14,7 @@ import {
 import { GOLDEN_HELPER_SETUP } from "./golden-helper.ts";
 import { GITHUB_TOKEN_PATTERN } from "./golden-scan.ts";
 import { GOLDEN_SKILLPACK_SETUP } from "./golden-skillpack.ts";
-import { MANAGED_CODEX_VERSION } from "./harnesses.ts";
+import { MANAGED_CLAUDE_VERSION, MANAGED_CODEX_VERSION } from "./harnesses.ts";
 import type { HelperReceipt } from "./helper.ts";
 import { MANAGED_BUN, MANAGED_BUN_PROVISION } from "./managed-bun-path.ts";
 import { isNonMutatingProviderRefusal, type Provider, ProviderError } from "./provider.ts";
@@ -632,8 +632,8 @@ function baselineSetup(repos: readonly Pick<PreparedRepo, "dir">[]): string {
     "fi",
     "armada_phase=harness",
     // Exact pin, even for a newer image binary: avoid unvalidated protocol drift.
-    'if [ "$(/usr/local/bin/claude --version 2>/dev/null || true)" != "2.1.322 (Claude Code)" ]; then sudo -n npm install --global --prefix /usr/local @anthropic-ai/claude-code@2.1.322; fi',
-    '[ "$(/usr/local/bin/claude --version)" = "2.1.322 (Claude Code)" ] || { printf "%s\\n" "Claude Code at /usr/local/bin/claude does not match the managed pin." >&2; exit 96; }',
+    `if [ "$(/usr/local/bin/claude --version 2>/dev/null || true)" != "${MANAGED_CLAUDE_VERSION} (Claude Code)" ]; then sudo -n npm install --global --prefix /usr/local @anthropic-ai/claude-code@${MANAGED_CLAUDE_VERSION}; fi`,
+    `[ "$(/usr/local/bin/claude --version)" = "${MANAGED_CLAUDE_VERSION} (Claude Code)" ] || { printf "%s\\n" "Claude Code at /usr/local/bin/claude does not match the managed pin." >&2; exit 96; }`,
     `if [ "$(/usr/local/bin/codex --version 2>/dev/null || true)" != "codex-cli ${MANAGED_CODEX_VERSION}" ]; then sudo -n npm install --global --prefix /usr/local @openai/codex@${MANAGED_CODEX_VERSION}; fi`,
     `[ "$(/usr/local/bin/codex --version)" = "codex-cli ${MANAGED_CODEX_VERSION}" ] || { printf "%s\\n" "Codex at /usr/local/bin/codex does not match the managed pin." >&2; exit 96; }`,
     GOLDEN_SKILLPACK_SETUP,

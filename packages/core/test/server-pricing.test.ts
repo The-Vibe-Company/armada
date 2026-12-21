@@ -34,6 +34,23 @@ test("native buckets are disjoint for Codex; reasoning is not charged twice; dec
   expect(priceTurn(turn, "codex", override({ ...rates, reasoning: "20" }), "30m").usd).toBe("0.00567");
 });
 
+test("Claude 5.6 admission captures both models including the two cache write lifetimes", () => {
+  const { prices } = createUsagePricingContext({
+    harness: "claude",
+    credentialKind: "anthropic",
+    customEndpoint: false,
+  });
+  expect(prices["claude-opus-5-6"]?.rates).toEqual({
+    input: "4",
+    output: "20",
+    cacheRead: "0.2",
+    cacheWrite: "5",
+    cacheWriteOneHour: "8",
+    reasoning: null,
+  });
+  expect(prices["claude-sonnet-5-6"]?.rates).toEqual({ ...rates, cacheWriteOneHour: "4" });
+});
+
 test("custom endpoint never falls back to public rates; explicit zero override wins and snapshots are detached", () => {
   expect(resolvePrice({ provider: "openai", model: "gpt-6.1-sol", customEndpoint: true })).toBeNull();
   expect(resolvePrice({ provider: "openai", model: "gpt-6.1-sol-made-up", customEndpoint: false })).toBeNull();

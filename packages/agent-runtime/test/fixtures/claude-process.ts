@@ -44,6 +44,7 @@ if (process.env.ARMADA_MCP_INSPECTION) {
         config.mcpServers?.remote?.headers?.Authorization === header &&
         config.mcpServers?.local?.env?.PRIVATE_MCP_VALUE === stdio,
       strict: process.argv.includes("--strict-mcp-config"),
+      model: process.argv.find((arg) => arg.startsWith("--model="))?.slice("--model=".length),
       serverNames: Object.keys(config.mcpServers ?? {}),
       headerFingerprint: config.mcpServers?.remote?.headers?.Authorization
         ? createHash("sha256").update(config.mcpServers.remote.headers.Authorization).digest("hex")

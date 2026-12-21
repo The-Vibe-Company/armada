@@ -14,7 +14,7 @@
  * tokens and OpenAI above 272K input tokens cost more, and their figures are then a lower bound. Batch, priority,
  * fast-mode and data-residency rates are not applied.
  */
-export const MODEL_PRICES_AS_OF = "2026-12-14";
+export const MODEL_PRICES_AS_OF = "2026-12-21";
 
 export const MODEL_PRICE_SOURCES = {
   anthropic: "https://platform.claude.com/docs/en/about-claude/pricing",
@@ -56,8 +56,10 @@ export const MODEL_PRICES: Readonly<Record<string, ModelPrice>> = {
   "claude-fable-5-2": anthropic(8, 10, 0.2, 40),
   "claude-fable-5-1": anthropic(10, 12.5, 0.25, 50),
   "claude-fable-5": anthropic(10, 12.5, 1, 50),
+  "claude-opus-5-6": anthropic(4, 5, 0.2, 20),
   "claude-opus-5-5": anthropic(4, 5, 0.2, 20),
   "claude-opus-5": anthropic(5, 6.25, 0.5, 25),
+  "claude-sonnet-5-6": anthropic(2, 2.5, 0.1, 10),
   "claude-sonnet-5-5": anthropic(2, 2.5, 0.1, 10),
   "claude-sonnet-5": anthropic(2, 2.5, 0.2, 10),
   // Prompts up to 100,000 tokens: Claude Code's background calls are short.

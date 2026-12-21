@@ -30,7 +30,7 @@ export type TemplateLaunchTarget = {
   tools: string[];
   /** Why it cannot launch now, or null. */
   blocker: string | null;
-  /** "Claude Code · Opus 5.5 · High". */
+  /** "Claude Code · Opus 5.6 · High". */
   agent: string;
 };
 

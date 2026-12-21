@@ -13,7 +13,7 @@ describe("model choice from the dashboard forms", () => {
         provider: "boat",
         org: ORG,
         harness: "claude",
-        model: "claude-opus-5-5",
+        model: "claude-opus-5-6",
         reasoning_effort: "medium",
       },
     });
@@ -105,9 +105,9 @@ describe("model choice from the dashboard forms", () => {
     expect(sendOverride("codex", { model: "", otherModel: "", reasoningEffort: "ultra" }, "gpt-6-luna")).toMatchObject({
       ok: false,
     });
-    expect(sendOverride("claude", { model: "claude-sonnet-5-5", otherModel: "", reasoningEffort: "" }, null)).toEqual({
+    expect(sendOverride("claude", { model: "claude-sonnet-5-6", otherModel: "", reasoningEffort: "" }, null)).toEqual({
       ok: true,
-      args: { model: "claude-sonnet-5-5" },
+      args: { model: "claude-sonnet-5-6" },
     });
   });
 });

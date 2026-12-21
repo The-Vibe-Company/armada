@@ -113,9 +113,9 @@ test("the vendored model catalog matches the reviewed sources and generated opti
     models: digest(catalog.snapshot.models),
     providers: digest(CONNECTION_MODELS),
   }).toEqual({
-    harnesses: "a925a1568da742d37d389ea8a55926b9ff0f67ac2950b2f859601965188e3c83",
+    harnesses: "ce671ed89cfd9bc89f41131476b3a5a5aa1acdb0e891961cec17a7ce6d0b35e2",
     compatibleProviders: "8d65b0d96776542cad4e82aa89b5d80fa99c974e0fcfa985fdde7b081e717f7f",
-    models: "3c89d772fdd93d7421de6fb192aee1b82a108ebd35a836a46644fd1074f1f30f",
-    providers: "e65f263581aa42799dff79a5a908cf04c14d98de4bcb0a10cd9513911456f785",
+    models: "7716b70f03a28e6d36f166929cdd6d1c1e9ec1368ec85406b68c7173475e2dfd",
+    providers: "e1dc1cf22d0bd9a6c0fb78daa944ccdab93724a65c8017d740537e4914eb05f2",
   });
 });
