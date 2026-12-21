@@ -1,4 +1,6 @@
 import type { Sql } from "@armada/core";
+import { failureDiagnostic } from "@armada/core/server";
+import { recordOperatorDiagnostic } from "../request-observability.ts";
 import type { ServerLifecycleLane } from "../server-workers.ts";
 
 export interface Job {
@@ -214,7 +216,15 @@ export function createJobsRunner(
         };
         lease.signal.addEventListener("abort", () => releaseLease(), { once: true });
         const work = run(job, registration.handler, cancelExpiry, lease, () => releaseLease())
-          .catch(() => log("armada: job execution unavailable; durable lease remains fenced."))
+          .catch((error: unknown) =>
+            recordOperatorDiagnostic(`jobs.${registration.kind}`, failureDiagnostic(error), {
+              code: "job_execution_unavailable",
+              sandboxId: job.sandbox_id ?? undefined,
+              operationId: job.id,
+              operationSequence: job.lease_epoch,
+              log,
+            }),
+          )
           .finally(() => {
             releaseLease();
             registration.active--;
