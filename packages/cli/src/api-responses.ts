@@ -41,6 +41,8 @@ function isSandboxLaunchPath(path: string) {
   return path === "/api/v1/sandbox/launch";
 }
 
+const ACCOUNT_LIST_PATH = "/api/v1/creds/list";
+
 const TEMPLATE_LAUNCH_UNKNOWN =
   "Template launch outcome unknown. Retry with the same template ID, request key and body; never use a new key while the outcome is unknown.";
 
@@ -52,6 +54,13 @@ export function decodeApiResponse(
   preserveServerErrors = false,
 ) {
   if (result.kind === "transport") {
+    if (path === ACCOUNT_LIST_PATH) {
+      const cause = result.timedOut ? "timed out" : "could not reach the server";
+      throw new AuthError(
+        `Account list request (POST ${ACCOUNT_LIST_PATH}) ${cause}. Check connectivity and run armada account ls again.`,
+        "unavailable",
+      );
+    }
     throw new AuthError(
       path === "/api/v1/templates/launch"
         ? TEMPLATE_LAUNCH_UNKNOWN
@@ -73,7 +82,14 @@ export function decodeApiResponse(
   )
     throw new ArmadaApiError("unavailable", response.status, TEMPLATE_LAUNCH_UNKNOWN);
   if (response.ok) {
-    if (!validApiReceipt(path, payload))
+    const valid = validApiReceipt(path, payload);
+    if (!valid && path === ACCOUNT_LIST_PATH)
+      throw new ArmadaApiError(
+        "unavailable",
+        response.status,
+        `POST ${ACCOUNT_LIST_PATH} returned an invalid account list. Run armada account ls again.`,
+      );
+    if (!valid)
       throw new ArmadaApiError(
         "unavailable",
         response.status,
@@ -93,6 +109,22 @@ export function decodeApiResponse(
       response.status,
       `This Armada deployment at ${url.origin} does not serve ${url.pathname}; the dashboard or server may be out of date. Ask an administrator to verify the deployment.`,
     );
+  if (path === ACCOUNT_LIST_PATH && response.status !== 401) {
+    const prefix = `Account list request (POST ${ACCOUNT_LIST_PATH}) returned HTTP ${response.status}.`;
+    if (failureCode && Object.hasOwn(API_FAILURE_HELP, failureCode))
+      throw new ArmadaApiError(
+        failureCode,
+        response.status,
+        `${prefix} ${API_FAILURE_HELP[failureCode as ApiFailureCode]}`,
+      );
+    if (response.status === 403)
+      throw new AuthError(`${prefix} Check organization access before retrying.`, "conflict");
+    const help =
+      response.status === 400 || response.status === 404
+        ? "Check the selected organization before retrying."
+        : "Wait and run armada account ls again.";
+    throw new AuthError(`${prefix} ${help}`, "unavailable");
+  }
   if (path === "/api/v1/templates/launch" && response.status >= 500)
     throw new ArmadaApiError("unavailable", response.status, TEMPLATE_LAUNCH_UNKNOWN);
   if (path.startsWith("/api/v1/templates/")) {

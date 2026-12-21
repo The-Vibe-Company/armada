@@ -1,10 +1,21 @@
-import { PROMPT_STATUSES } from "@armada/core";
+import { CREDENTIAL_KINDS, PROMPT_STATUSES } from "@armada/core";
 
 export function validApiReceipt(path: string, value: unknown): boolean {
   if (!record(value)) return false;
   const text = (key: string) => typeof value[key] === "string" && value[key] !== "";
   const bool = (key: string) => typeof value[key] === "boolean";
   switch (path) {
+    case "/api/v1/creds/list": {
+      const accounts = (rows: unknown) => Array.isArray(rows) && rows.every(validAccount);
+      return (
+        accounts(value.user) &&
+        Array.isArray(value.orgs) &&
+        value.orgs.every(
+          (org) =>
+            record(org) && typeof org.name === "string" && typeof org.role === "string" && accounts(org.credentials),
+        )
+      );
+    }
     case "/api/v1/sandbox/stop":
       return text("id") && typeof value.status === "string" && ["stopping", "stopped", "failed"].includes(value.status);
     case "/api/v1/sandbox/send":
@@ -71,6 +82,46 @@ function record(value: unknown): value is Record<string, unknown> {
 
 function member(value: unknown, choices: readonly string[]): boolean {
   return typeof value === "string" && choices.includes(value);
+}
+
+function validAccount(row: unknown) {
+  if (!record(row) || typeof row.kind !== "string" || !Object.hasOwn(CREDENTIAL_KINDS, row.kind)) return false;
+  const count = (value: unknown) => typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+  if (
+    ["createdAt", "exhaustedUntil", "name", "status", "id"].some(
+      (key) => row[key] != null && typeof row[key] !== "string",
+    )
+  )
+    return false;
+  if (["maxAgents", "runningAgents", "waitingAgents"].some((key) => row[key] != null && !count(row[key]))) return false;
+  if (row.modelLimits != null && (!record(row.modelLimits) || !Object.values(row.modelLimits).every(count)))
+    return false;
+  if (
+    row.modelCounts != null &&
+    (!record(row.modelCounts) ||
+      !Object.values(row.modelCounts).every(
+        (entry) => record(entry) && count(entry.runningAgents) && count(entry.waitingAgents),
+      ))
+  )
+    return false;
+  const spend = row.monthlySpend;
+  if (spend != null && (!record(spend) || typeof spend.usd !== "string" || !count(spend.unpricedTurns))) return false;
+  const quota = row.quota;
+  return (
+    quota == null ||
+    (record(quota) &&
+      Array.isArray(quota.windows) &&
+      quota.windows.every(
+        (window) =>
+          record(window) &&
+          typeof window.id === "string" &&
+          typeof window.kind === "string" &&
+          typeof window.label === "string" &&
+          (window.model == null || typeof window.model === "string") &&
+          (window.usedPercent == null || typeof window.usedPercent === "number") &&
+          (window.resetsAt == null || typeof window.resetsAt === "string"),
+      ))
+  );
 }
 
 function validPrompt(value: unknown): boolean {
