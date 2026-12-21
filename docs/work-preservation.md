@@ -13,9 +13,20 @@ only the sandbox owner or an organization administrator can retrieve them throug
 
 Provider-native TTL termination cannot be intercepted by this version. Armada's
 lifecycle reconciler attempts preservation when it drives expiry while compute is
-still available. Ordinary sandboxes have no idle-stop scheduler. Oversize, unavailable or
-late capture is reported, never allowed to prevent a stop. Automatic restoration,
-rescue-ref pushing and external object storage are deliberately out of scope.
+still available. Ordinary sandboxes have no idle-stop scheduler. Automatic
+restoration, rescue-ref pushing and external object storage are out of scope.
+
+On a Modal stop, a failed Git collection after process quiescence can leave a
+warning instead of an archive. If the warning is durably recorded and the
+pinned runtime checkpoint still matches, the stop job proceeds to save the
+disk image. It must confirm that image before terminating compute. A warning
+is never proof of a clean workspace or a saved Git archive. If the machine is
+retained, resume it to inspect and copy any work that was not archived.
+
+Without a matching checkpoint, a failed collection leaves the stop pending.
+The same applies when the worker cannot confirm quiescence, the warning write
+or its stop claim. Once the dispatch budget is exhausted the job can only
+observe the existing operation. It cannot initiate a new termination.
 
 ## Saving work before a Docker host disappears
 
@@ -94,9 +105,10 @@ No ignored files, external LFS objects or submodule object stores are promised.
 
 Capture requires the Armada runtime Bun (or Bun on PATH) and git in the provider image; Python is not required. The archive limit is
 2 MiB total; collection gets 12 seconds at the provider and a 15-second server
-bound. The whole preservation attempt has a 20-second wait budget. SQL failure
-may prevent recording a receipt, but never prevents stopping compute. In-flight
-storage operations can finish after the wait budget. Child sandbox stops use this work archive too.
+bound. The whole preservation attempt has a 20-second wait budget. In-flight
+storage operations can finish after the wait budget. A successor checks for
+a committed receipt before collecting again. Child sandbox stops use this
+work archive too.
 
 Before a managed stop capture Armada interrupts active turns and waits for acknowledgement under
 its stop lease. Repository fingerprints before/after capture reject concurrent
