@@ -308,3 +308,60 @@ test("account ls uses the selected organization with flags before or after the v
   expect(await h.run(["account", "ls", "--json"])).toBe(0);
   expect(await h.run(["account", "--json", "ls"])).toBe(0);
 });
+
+test.each([
+  ["connection", "could not reach the server", "unavailable"],
+  ["timeout", "timed out", "unavailable"],
+  ["rate", "HTTP 429", "unavailable"],
+  ["gateway", "HTTP 502", "unavailable"],
+  ["dependency", "HTTP 503", "dependency_unavailable"],
+  ["invalid", "invalid account list", "unavailable"],
+] as const)(
+  "account ls reports the read failure without replay or private details (%s)",
+  async (mode, detail, code) => {
+    const calls: string[] = [];
+    const h = harness(async (input, init) => {
+      const request = new Request(String(input), init);
+      calls.push(`${request.method} ${new URL(request.url).pathname}`);
+      if (mode === "connection") throw new Error("private diagnostic");
+      if (mode === "timeout") throw new DOMException("private diagnostic", "TimeoutError");
+      if (mode === "invalid") return Response.json({ user: [], orgs: [{ credentials: "private diagnostic" }] });
+      const status = mode === "rate" ? 429 : mode === "dependency" ? 503 : 502;
+      return Response.json(
+        {
+          error: { code: mode === "dependency" ? "dependency_unavailable" : "private", message: "private diagnostic" },
+        },
+        { status },
+      );
+    });
+    expect(await h.run(["account", "ls", "--org", org, "--json"])).toBe(1);
+    expect(calls).toEqual(["POST /api/v1/creds/list"]);
+    const { out, err } = h.output();
+    expect(out).toBe("");
+    const { error } = JSON.parse(err);
+    expect(error.code).toBe(code);
+    expect(error.message).toContain("POST /api/v1/creds/list");
+    expect(error.message).toContain(detail);
+    expect(err).not.toContain("private");
+    expect(err).not.toContain(org);
+    expect(err).not.toContain("may have been accepted");
+  },
+);
+
+test.each([
+  { kind: "not-an-account-kind" },
+  { kind: "constructor" },
+  { kind: "openai", exhaustedUntil: 100 },
+  { kind: "openai", createdAt: [] },
+  { kind: "openai", modelCounts: { model: null } },
+  { kind: "openai", quota: { windows: [null] } },
+  { kind: "openai", quota: { windows: [{ label: 3, usedPercent: 12 }] } },
+  { kind: "openai", modelLimits: { model: "none" } },
+] as const)("account ls rejects a malformed metadata row before rendering %j", async (row) => {
+  for (const flags of [[], ["--json"]]) {
+    const h = harness(async () => Response.json({ user: [row], orgs: [] }));
+    expect(await h.run(["account", "ls", ...flags])).toBe(1);
+    expect(h.output().out).toBe("");
+    expect(h.output().err).toContain("invalid account list");
+  }
+});
