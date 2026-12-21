@@ -420,7 +420,7 @@ For a snapshot-backed agent, pass `{"goldenId":"<current UUID>"}` in `expected` 
 - **Compatible source**: template agents may only move to another explicit revision of the same template (no floating latest, no switching templates, and the target revision must keep the same definition except `goldenId`/`goldenBinding` snapshot identity). Snapshot agents may only move golden-to-golden. The target snapshot must be active, visible to the owner, ready, and in the same provider, Modal workspace, app and environment as the current snapshot (where the agent's durable volume lives).
 - **State preserved**: the agent's ID, organization, owner, external reference, provider, status, durable volume, state directory, entrypoint, allowed child templates, idle timeout, account access, generation, token hash, events and alarms remain unchanged. No provider call, archive/recreate or volume operation occurs; the next normal wake launches from the new image with the same volume.
 - **Idempotent replay**: if the agent already equals `target` and `generation === expectedGeneration`, the server returns HTTP 200 with the current metadata without writing.
-- **Rollback**: send the same request with `expected` and `target` swapped back to the previous revision or snapshot.
+- **Rollback**: read the actor's current `generation` after any wake (or failed startup), then send the same request with `expected` and `target` swapped back to the previous revision or snapshot using that current `expectedGeneration`.
 - **Errors**:
   - `400 invalid`: mismatched source kind or template ID, unready snapshot, different provider or Modal workspace/app/environment, or a template revision that changes non-snapshot fields.
   - `403 forbidden`: caller is not the agent owner (including non-owner organization admins).
@@ -442,14 +442,14 @@ For a snapshot-backed agent, pass `{"goldenId":"<current UUID>"}` in `expected` 
      --entrypoint-arg 'set -e; f=/var/lib/armada-state/marker.txt; [ -f "$f" ] || echo "marker-from-A" > "$f"; cat "$f"' \
      --idle-timeout-seconds 15 --org "$ORG_ID" --json | jq -r .id)
    ```
-2. **Wake on A to write the marker, then wait for sleep**:
+2. **Wake on A to write the marker, wait for sleep, and read current generation `G1`**:
    ```sh
    armada durable send "$AGENT_ID" --type probe --payload '{"step":"init-A"}' \
      --idempotency-key "synthetic-init-a-$(date +%s)-0001" --org "$ORG_ID" --json
-   # Poll until status=="sleeping" and activeSandboxId==null, then record generation G1:
+   # Poll until status=="sleeping" and activeSandboxId==null, then read current generation G1:
    G1=$(armada durable get "$AGENT_ID" --org "$ORG_ID" --json | jq -r .generation)
    ```
-3. **Verify stale-observation rejection, then repin A → B**:
+3. **Verify stale-observation rejection, then repin A → B using `G1`**:
    ```sh
    # Stale generation must fail with conflict (exit 1) without mutating the actor:
    armada durable image "$AGENT_ID" --template-revision 2 --expected-generation "$((G1 - 1))" --org "$ORG_ID" --json
@@ -457,19 +457,25 @@ For a snapshot-backed agent, pass `{"goldenId":"<current UUID>"}` in `expected` 
    armada durable image "$AGENT_ID" --template-revision 2 --expected-generation "$G1" --org "$ORG_ID" --json
    ```
    Confirm `templateRevision` is `2` (`goldenId` is `$GOLDEN_B`) and `id`, `generation` (`G1`), and `status` are preserved.
-4. **Wake on B and verify the marker file survived**:
+4. **Wake on B, verify the marker file survived, and read current generation `G2` before rolling back**:
    ```sh
    armada durable send "$AGENT_ID" --type probe --payload '{"step":"wake-B"}' \
      --idempotency-key "synthetic-wake-b-$(date +%s)-0002" --org "$ORG_ID" --json
+   # Confirm wake output/logs show image B read "marker-from-A" from /var/lib/armada-state/marker.txt.
+   # Poll until status=="sleeping" (or "error" after a failed startup) and activeSandboxId==null, then read G2:
+   G2=$(armada durable get "$AGENT_ID" --org "$ORG_ID" --json | jq -r .generation)
    ```
-   Verify from the wake output/logs that the actor booted image B and read `marker-from-A` from `/var/lib/armada-state/marker.txt`. Wait for `status: "sleeping"` + `activeSandboxId: null` and record `G2`.
-5. **Roll back B → A, wake on A, and verify the marker file survived**:
+   Every wake increments `generation`, so always read `G2` after the A→B wake before swapping source and target for rollback (reusing `G1` fails with `409 conflict`).
+5. **Roll back B → A using `G2`, wake on A, verify the marker file survived, and read `G3`**:
    ```sh
+   # Swap target back to A using the fresh generation G2 (on REST/SDK, swap expected and target with expectedGeneration: G2):
    armada durable image "$AGENT_ID" --template-revision 1 --expected-generation "$G2" --org "$ORG_ID" --json
    armada durable send "$AGENT_ID" --type probe --payload '{"step":"wake-A"}' \
      --idempotency-key "synthetic-wake-a-$(date +%s)-0003" --org "$ORG_ID" --json
+   # Confirm wake output/logs show image A still reads "marker-from-A" from /var/lib/armada-state/marker.txt.
+   # Poll until status=="sleeping" and activeSandboxId==null, then read G3:
+   G3=$(armada durable get "$AGENT_ID" --org "$ORG_ID" --json | jq -r .generation)
    ```
-   Confirm the actor wakes back on image A with `/var/lib/armada-state/marker.txt` still containing `marker-from-A`.
 6. **Clean up the disposable actor**:
    ```sh
    armada durable archive "$AGENT_ID" --yes --org "$ORG_ID" --json
