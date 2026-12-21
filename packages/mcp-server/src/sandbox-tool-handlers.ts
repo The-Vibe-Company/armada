@@ -52,29 +52,19 @@ export function configureTools(
     return;
   }
 
-  const live = async (sandboxId: string, allowUnbound = false, known?: SandboxView, runtimeControl = false) => {
-    const found = known ?? (await visible(sandboxId));
-    if ((found.boatRuntime || found.modalTransport === "dialout") && !allowUnbound && !runtimeControl)
-      throw new ToolError(
-        "unsupported",
-        "Experimental runtime supports initial launch, reads and compute stop/delete only.",
-      );
-    if (found.status === "deleted") throw new ToolError("conflict", `Sandbox '${sandboxId}' is deleted.`);
-    if (!allowUnbound && requiresCredentialBinding(found.provider) && !found.credentialId)
-      throw new VaultError("credential_binding_required", CREDENTIAL_BINDING_GUIDANCE);
-    return {
-      sandbox: found,
-      provider: await context.provider(found),
-    };
-  };
   const liveControl = async (args: { id: string; request_id?: unknown }) => {
-    const target = await live(args.id, false, undefined, true);
-    const enrolled = Boolean(target.sandbox.boatRuntime || target.sandbox.modalTransport === "dialout");
+    const sandbox = await visible(args.id);
+    if (sandbox.status === "deleted") throw new ToolError("conflict", `Sandbox '${args.id}' is deleted.`);
+    if (requiresCredentialBinding(sandbox.provider) && !sandbox.credentialId)
+      throw new VaultError("credential_binding_required", CREDENTIAL_BINDING_GUIDANCE);
+    const enrolled = Boolean(sandbox.boatRuntime || sandbox.modalTransport === "dialout");
     if (args.request_id !== undefined && !enrolled)
       throw new ToolError("invalid_request", "request_id is supported only for runtime control.");
-    if (enrolled && target.sandbox.ownerId !== caller.userId)
+    if (enrolled && sandbox.ownerId !== caller.userId)
       throw new ToolError("forbidden", "Only the runtime owner may control this sandbox.");
-    return { ...target, enrolled };
+    if (enrolled && (!["ready", "running"].includes(sandbox.status) || sandbox.stopRequestedAt))
+      throw new ToolError("conflict", "Runtime unavailable. Check sandbox status and wait for ready or running.");
+    return { sandbox, provider: await context.provider(sandbox) };
   };
   const measure: NonNullable<ToolContext["measure"]> = context.measure ?? ((_phase, work) => work());
   tool("launch", mcpLaunchContract, (input) => runMcpLaunch(context, input));
