@@ -4,6 +4,29 @@ import { productionAuthIo } from "../src/auth-commands.ts";
 import { control } from "../src/control.ts";
 import { run } from "../src/run.ts";
 
+test("exec allows the runtime result window and transport time after a command timeout", async () => {
+  const id = randomUUID();
+  const auth = productionAuthIo(
+    { out: () => {}, err: () => {} },
+    { ARMADA_URL: "https://armada.example", ARMADA_TOKEN: randomUUID() },
+  );
+  let signal: AbortSignal | undefined;
+  auth.fetch = (async (_input, init) => {
+    signal = init?.signal ?? undefined;
+    return Response.json({ id, exitCode: null, timedOut: true, truncated: false, stdout: "", stderr: "" });
+  }) as typeof fetch;
+  jest.useFakeTimers();
+  try {
+    expect(await run(["exec", id, "--timeout", "12", "--", "pwd"], auth, { auth })).toBe(0);
+    jest.advanceTimersByTime(56_999);
+    expect(signal?.aborted).toBe(false);
+    jest.advanceTimersByTime(1);
+    expect(signal?.aborted).toBe(true);
+  } finally {
+    jest.useRealTimers();
+  }
+});
+
 test("CLI receives the runtime's 15-second outcome rather than timing out at the generic 10-second budget", async () => {
   const out: string[] = [],
     err: string[] = [];

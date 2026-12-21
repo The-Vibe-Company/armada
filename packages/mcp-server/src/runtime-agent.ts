@@ -22,8 +22,10 @@ import {
   type SteerReceipt,
   type SteerRequest,
 } from "@armada/core";
+import { EXEC_RESULT_GRACE_SECONDS } from "@armada/core/contract/sandbox";
 import type { Sql } from "@armada/core/server";
 import { PRIVATE_SKILL_FAILURES, PrivateSkillError } from "../../core/src/private-skill-error.ts";
+import { UUID } from "./control-input.ts";
 import { authorityExtensionRequestId } from "./runtime-authority-extension.ts";
 import { type createRuntimeCommands, RuntimeCommandRefused, readRuntimeCommandSuccess } from "./runtime-commands.ts";
 import { type RuntimeRestore, runtimeHealthMatches } from "./runtime-health.ts";
@@ -524,6 +526,10 @@ export function createRuntimeAgent(
       )
         throw refusal("invalid_request");
       const { signal, ...input } = request;
+      if (UUID.test(requestId)) {
+        requestId = requestId.toLowerCase();
+        if (input.requestId !== undefined) input.requestId = requestId;
+      }
       const result = await invoke<Extract<ExecResult, { detached: false }>>(
         {
           ...identity(requestId),
@@ -538,7 +544,7 @@ export function createRuntimeAgent(
         },
         signal,
         undefined,
-        ((request.timeoutSeconds ?? 120) + 30) * 1000,
+        ((request.timeoutSeconds ?? 120) + EXEC_RESULT_GRACE_SECONDS) * 1000,
         (result) => {
           if (
             result?.detached !== false ||

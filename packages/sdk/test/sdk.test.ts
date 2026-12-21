@@ -682,6 +682,24 @@ test("the SDK browser bundle reaches no Node builtin, server entry point or work
   expect(bundle).not.toMatch(/from\s*["'](node:|@armada\/)|require\(|supabase|postgres/i);
 });
 
+test("exec sends the same UUID across mixed-case recovery attempts", async () => {
+  const sent: string[] = [];
+  const client = new Armada({
+    token: "service_placeholder",
+    fetch: async (_url, init) => {
+      sent.push(JSON.parse(String(init?.body)).request_id);
+      return Response.json({ id: "sandbox_placeholder", exitCode: 0 });
+    },
+  });
+  const upper = "ABCDEF01-1234-4567-89AB-CDEF01234567";
+  for (const request_id of [upper, upper.toLowerCase()]) {
+    const input = { id: "sandbox_placeholder", request_id, command: "pwd" };
+    await client.exec(input);
+    expect(input.request_id).toBe(request_id);
+  }
+  expect(sent).toEqual([upper.toLowerCase(), upper.toLowerCase()]);
+});
+
 test("wait and exec preserve their server budgets when client timeoutMs is shorter, while per-call timeoutMs overrides", async () => {
   let signal: AbortSignal | null | undefined;
   const fetch: import("../src/index.ts").Fetch = async (_url, init) => {
@@ -711,7 +729,7 @@ test("wait and exec preserve their server budgets when client timeoutMs is short
     await shortClient.exec({ id: "sandbox_placeholder", command: "pwd" });
     expectDeadline(300_000);
     await shortClient.exec({ id: "sandbox_placeholder", command: "pwd", timeout_seconds: 400 });
-    expectDeadline(430_000);
+    expectDeadline(445_000);
     await shortClient.exec({ id: "sandbox_placeholder", command: "pwd" }, { timeoutMs: 3_000 });
     expectDeadline(3_000);
     await longClient.wait({ id: "sandbox_placeholder", timeout_seconds: 10 });
