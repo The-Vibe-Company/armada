@@ -11,7 +11,7 @@ import {
 } from "@armada/core";
 import { decryptSecret, modalLaunchSetupKeySql, type Sql, VaultError } from "@armada/core/server";
 import type { Caller } from "./caller.ts";
-import { createSqlData, type SandboxView } from "./data.ts";
+import { createSqlData, type DataSource, type SandboxView } from "./data.ts";
 import { modalSetupFailureReason } from "./jobs/modal-launch-setup.ts";
 import { publicSandboxStatusSql } from "./sandbox-readiness.ts";
 import { SANDBOX_VISIBLE } from "./sandbox-visibility.ts";
@@ -104,6 +104,21 @@ export function createRuntimeHistory(
 export type SandboxLogReader = Pick<Provider, "events" | "get" | "getPrompt"> & {
   followSettled?(fenceEvents?: boolean): Promise<boolean | undefined>;
 };
+
+export function createSandboxLogTarget(
+  data: DataSource,
+  logProvider: (sandbox: SandboxView, caller: Caller) => Promise<SandboxLogReader>,
+) {
+  return async (caller: Caller, sandboxId: string) => {
+    const sandbox = await data(caller).sandboxes.get(sandboxId);
+    if (!sandbox) throw new VaultError("not_found", "Sandbox not found.");
+    return {
+      provider: await logProvider(sandbox, caller),
+      providerSandboxId: sandbox.providerSandboxId,
+      sandbox,
+    };
+  };
+}
 
 export function createModalJobReader(sql: Sql, key: string) {
   const history = createRuntimeHistory(sql, key);

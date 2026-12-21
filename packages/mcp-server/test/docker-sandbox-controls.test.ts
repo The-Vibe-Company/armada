@@ -784,7 +784,7 @@ test("normal API and MCP accept Docker list/status/logs rows and acknowledge cle
     },
   };
   const bearer = `eyJhbGciOiJIUzI1NiJ9.${Buffer.from(JSON.stringify({ sub: f.actor.userId })).toString("base64url")}.sig`;
-  const post = async (path: string, body: Record<string, unknown>) => {
+  const post = async (path: string, body: Record<string, unknown>, expectedStatus = 200) => {
     const reply = await handleControlRequest(
       new Request(`https://armada.example/api/v1/${path}`, {
         method: "POST",
@@ -794,7 +794,7 @@ test("normal API and MCP accept Docker list/status/logs rows and acknowledge cle
       options,
     );
     if (!reply) throw Error("Missing normal API route");
-    expect(reply.status).toBe(200);
+    expect(reply.status).toBe(expectedStatus);
     expect(reply.headers.get("cache-control")).toBe("no-store");
     return reply.json();
   };
@@ -817,6 +817,11 @@ test("normal API and MCP accept Docker list/status/logs rows and acknowledge cle
   expect(JSON.stringify(logs)).not.toContain("private-diagnostic-not-for-clients");
   const mcpLogs = (await callSharedTool(context, "logs", { id: f.sandbox.id })) as { events: AgentEvent[] };
   expect(mcpLogs.events).toEqual(logs.events);
+  for (const id of [randomUUID(), (await fixture()).sandbox.id]) {
+    expect(await post("logs/read", { id }, 404)).toEqual({
+      error: { code: "not_found", message: "Sandbox not found." },
+    });
+  }
   const discovery = (await post("launch/options", {})) as {
     providers: { id: string; capabilities: Record<string, boolean> }[];
   };

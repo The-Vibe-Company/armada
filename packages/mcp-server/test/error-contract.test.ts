@@ -40,21 +40,19 @@ async function sharedFailure(error: Error) {
   throw new Error("Expected shared-tool failure");
 }
 
-// Independent HTTP projections deliberately differ today. Expected values are the public baseline,
-// not values derived from either mapping table.
 test.each([
-  ["not_found", 503, 404],
-  ["sandbox_not_ready", 503, 409],
-  ["no_running_turn", 503, 409],
-  ["payment_required", 402, 402],
-  ["rate_limited", 429, 429],
-  ["unauthorized", 422, 422],
-  ["unavailable", 502, 502],
-  ["unknown", 502, 502],
-] as const)("provider %s direct/shared HTTP contract", async (code, direct, shared) => {
+  ["not_found", 404],
+  ["sandbox_not_ready", 409],
+  ["no_running_turn", 409],
+  ["payment_required", 402],
+  ["rate_limited", 429],
+  ["unauthorized", 422],
+  ["unavailable", 502],
+  ["unknown", 502],
+] as const)("provider %s direct/shared HTTP contract", async (code, status) => {
   const error = new ProviderError({ provider: "modal", code, message: "refused", retryable: false });
   const response = controlFailureResponse(error);
-  expect(response.status).toBe(direct);
+  expect(response.status).toBe(status);
   const body = await response.json();
   const normalized =
     code === "unauthorized"
@@ -64,7 +62,7 @@ test.each([
         : code;
   expect(body).toMatchObject({ error: { code: normalized } });
   const sharedResponse = await sharedFailure(error);
-  expect(sharedResponse.status).toBe(shared);
+  expect(sharedResponse.status).toBe(status);
   expect(await sharedResponse.json()).toMatchObject({ error: { code: normalized } });
 });
 
