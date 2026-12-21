@@ -50,7 +50,8 @@ async function setup() {
     await db.query(
       `insert into goldens (id,org_id,owner_id,name,visibility,provider,modal_workspace,modal_environment,modal_app_id,
        provider_snapshot_id,config,removed_at)
-       select $1,$2,$3,$10,'private','modal',$4,$5,$6,$7,config,case when $8 then now() end from goldens where id=$9`,
+       select $1::uuid,$2,$3,'golden-'||$1::uuid,'private','modal',$4,$5,$6,$7,config,case when $8 then now() end
+       from goldens where id=$9`,
       [
         id,
         people.org,
@@ -61,7 +62,6 @@ async function setup() {
         snapshot,
         removed,
         sharedGoldenId,
-        `golden-${id}`,
       ],
     );
     if (snapshot)
@@ -78,16 +78,14 @@ async function setup() {
   const otherWorkspace = await golden("snap-w", { ...binding, workspace: "other-workspace" });
   const unbuilt = await golden(null);
   const removed = await golden("snap-removed", binding, true);
-  const definition = (goldenId: string, place = binding, model = defaultModel) => ({
-    provider: "modal",
+  const shape = { provider: "modal", harness: "codex", reasoningEffort: defaultReasoningEffort, skills: [] };
+  const definition = (goldenId: string, goldenBinding = binding, model = defaultModel) => ({
+    ...shape,
     goldenId,
-    goldenBinding: place,
-    harness: "codex",
+    goldenBinding,
     model,
-    reasoningEffort: defaultReasoningEffort,
     connections: [],
     variables: [],
-    skills: [],
   });
   const template = async (...definitions: unknown[]) => {
     const id = crypto.randomUUID();
@@ -103,14 +101,10 @@ async function setup() {
       );
     return id;
   };
-  const templateId = await template(
-    definition(a1),
-    definition(a2),
-    definition(a3),
-    definition(a2, binding, "other-model"),
-    definition(otherApp, { ...binding, appId: "ap-other" }),
-    definition(unbuilt),
-  );
+  const changedModel = definition(a2, binding, "other-model");
+  const onOtherApp = definition(otherApp, { ...binding, appId: "ap-other" });
+  const revisions = [definition(a1), definition(a2), definition(a3), changedModel, onOtherApp, definition(unbuilt)];
+  const templateId = await template(...revisions);
   const otherTemplate = await template(definition(a1));
   const owner = await serviceToken(people.owner);
   const request = (path: string, credential: string, body?: unknown) =>
@@ -122,9 +116,8 @@ async function setup() {
       }),
     );
   const create = async (source: object, externalRef: string) => {
-    const body = { externalRef, provider: "modal", entrypoint: ["/home/user/actor"], ...source };
     const response = await request(ops.create.route.path, owner, {
-      ...body,
+      ...{ externalRef, provider: "modal", entrypoint: ["/home/user/actor"], ...source },
       stateDir: "/data/actor",
       idleTimeoutSeconds: 90,
       allowedChildTemplates: [otherTemplate],
@@ -169,9 +162,9 @@ test("owner moves a sleeping template actor N to N+1 and back; the next wake lau
   );
   const before = await f.row(actor.id);
   const sideEffects = await f.sideRows();
-  const move = (from: number, to: number) =>
+  const move = (from: number, to: number, expectedGeneration = 0) =>
     f.image(actor.id, f.owner, {
-      expectedGeneration: 0,
+      expectedGeneration,
       expected: revision(f.templateId, from),
       target: revision(f.templateId, to),
     });
@@ -192,25 +185,13 @@ test("owner moves a sleeping template actor N to N+1 and back; the next wake lau
   expect((await f.row(actor.id)).template_revision).toBe(1);
   expect((await move(1, 2))?.status).toBe(200);
 
-  const workers = durableWorkers(
-    {
-      sql: f.sql,
-      jobs: f.jobs,
-      config: { encryptionKey: key, publicUrl: PUBLIC_URL },
-      modal: {
-        modalTokensFor: async () => {
-          throw Error("Unexpected provider call.");
-        },
-      },
-      runtimeCommands: {
-        call: async () => {
-          throw Error("Unexpected runtime call.");
-        },
-      },
-      runtimeMcp: { async bindLaunch() {} },
-    },
-    () => 0,
-  );
+  const unexpected = async () => {
+    throw Error("Unexpected provider, runtime or handoff call.");
+  };
+  const config = { encryptionKey: key, publicUrl: PUBLIC_URL };
+  const external = { modal: { modalTokensFor: unexpected }, runtimeCommands: { call: unexpected } };
+  const services = { sql: f.sql, jobs: f.jobs, config, ...external, runtimeMcp: { async bindLaunch() {} } };
+  const workers = durableWorkers(services, () => 0);
   const worker = crypto.randomUUID();
   const wake = async (steps: number) => {
     for (let step = 0; step < steps; step++) {
@@ -218,9 +199,7 @@ test("owner moves a sleeping template actor N to N+1 and back; the next wake lau
       const context = {
         signal: new AbortController().signal,
         canDispatch: async (tx?: unknown) => (await f.jobs.inspect(job, worker, tx as never)) === "dispatch",
-        handoffGeneration: async () => {
-          throw Error("Unexpected handoff.");
-        },
+        handoffGeneration: unexpected,
       };
       expect(await f.jobs.complete(job, worker, await workers[DURABLE_WAKE].run(job, context))).toBe(true);
     }
@@ -261,11 +240,7 @@ test("owner moves a sleeping template actor N to N+1 and back; the next wake lau
   expect((await f.db.query("select status from durable_agent_events where status<>'acked'")).rows).toEqual([
     { status: "failed" },
   ]);
-  const rollback = await f.image(actor.id, f.owner, {
-    expectedGeneration: 1,
-    expected: revision(f.templateId, 2),
-    target: revision(f.templateId, 1),
-  });
+  const rollback = await move(2, 1, 1);
   expect(rollback?.status).toBe(200);
   expect(ops.updateImage.output.parse(await rollback?.json())).toMatchObject({ status: "error", templateRevision: 1 });
   const { updated_at: _u, template_revision: _t, ...kept } = failed;
