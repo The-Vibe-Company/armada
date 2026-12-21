@@ -558,7 +558,10 @@ code. Handle 400 `invalid` for request correction, 413 `invalid` for a request
 body over the size limit, 401 `unauthorized` for
 authentication, 403 `forbidden` for permission, and 404 `not_found` for a
 missing or inaccessible sandbox. A 409 `conflict` or `sandbox_not_ready`
-requires checking the current state or request before retrying. A 409
+requires checking the current state or request before retrying. During runtime
+startup or shutdown, `exec`, `steer` and `interrupt` return 409 `conflict`
+before dispatch. Wait for the sandbox to be ready or running before sending
+commands. A 409
 `sandbox_terminal` means the sandbox cannot take that control in its current
 state, and the message says why. An expired, failed or deleted sandbox is
 final. A stopped Boat or Modal sandbox with retained work resumes on a send,

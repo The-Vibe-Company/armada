@@ -4,6 +4,31 @@ import { callSharedTool } from "../src/tool-api.ts";
 import type { ToolContext } from "../src/tools.ts";
 
 for (const operation of ["steer", "interrupt", "exec"] as const) {
+  test.each([
+    { provider: "boat", boatRuntime: true, status: "starting" },
+    { provider: "modal", modalTransport: "dialout", status: "starting" },
+    { provider: "modal", modalTransport: "dialout", status: "ready", stopRequestedAt: "2026-12-21T00:00:00Z" },
+  ])(`${operation} refuses an unavailable $provider runtime before provider resolution ($status)`, async (state) => {
+    const sandbox = { id: "sandbox", ownerId: "owner", credentialId: "account", harness: "claude", ...state };
+    let resolutions = 0;
+    const context = {
+      caller: { userId: "owner" },
+      data: { sandboxes: { get: async () => sandbox } },
+      provider: async () => {
+        resolutions++;
+        throw Error("not enrolled");
+      },
+      now: () => new Date(),
+      logError: () => {},
+    } as unknown as ToolContext;
+    const input = operation === "exec" ? { command: "pwd" } : operation === "steer" ? { text: "Continue" } : {};
+    await expect(callSharedTool(context, operation, { id: sandbox.id, ...input })).rejects.toMatchObject({
+      status: 409,
+      code: "conflict",
+    });
+    expect(resolutions).toBe(0);
+  });
+
   test(`${operation} forwards runtime request identity, rejects native identity and enforces ownership`, async () => {
     const requests: unknown[] = [];
     const sandbox = {
