@@ -36,6 +36,8 @@ function supportsProtocol(version: number) {
 type LiveRuntime = { epoch: string; runtime_protocol_version: number };
 
 export class RuntimeEnrolmentDenied extends Error {
+  override readonly name = "RuntimeEnrolmentDenied";
+
   constructor() {
     super("runtime_enrolment_denied");
   }
