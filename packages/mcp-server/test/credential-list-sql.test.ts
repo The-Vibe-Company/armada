@@ -267,6 +267,35 @@ test("creds/list projects account_quota for matching version and omits when abse
   expect(await quotaFor()).toBeUndefined();
 });
 
+test("OpenCode work and queued turns share the upstream limit in both account lists", async () => {
+  const { db, people, sharedGoldenId } = await database();
+  const {
+    rows: [account],
+  } = await db.query<{ id: string }>(
+    `insert into credentials(scope,owner_id,kind,name,value_enc,max_agents,model_limits)
+     values('user',$1,'zai','Managed',decode('01','hex'),4,'{"glm-5":1}') returning id`,
+    [people.owner],
+  );
+  await db.query(
+    `insert into sandboxes(boat_id,golden_id,org_id,owner_id,harness,status,credential_id,credential_version,model,reasoning_effort,expires_at)
+     select label,$1,$2,$3,'opencode',state::sandbox_status,$4,1,'armada/glm-5','high',now()+interval '1 day'
+     from (values ('busy','starting'),('next','ready')) s(label,state)`,
+    [sharedGoldenId, people.org, people.owner, account!.id],
+  );
+  await db.query(
+    `insert into account_turn_queue(sandbox_id,request_id,account_id,owner_id,org_id,actor_epoch,credential_version,input_hash,input_enc,conversation_id,model,state,queued_generation)
+     select id,gen_random_uuid(),credential_id,owner_id,org_id,0,1,'counts',decode('01','hex'),'counts',model,'queued',lifecycle_generation
+     from sandboxes where boat_id='next'`,
+  );
+  const store = createSqlVaultStore(db);
+  const list = createSqlCredentialList(db, store);
+  const result = await list(people.owner, people.org);
+  expect(result).toEqual(await listCredentials(store, people.owner, people.org));
+  expect(result.user.find((row) => row.id === account!.id)?.modelCounts).toEqual({
+    "glm-5": { runningAgents: 1, waitingAgents: 1 },
+  });
+});
+
 test("grouped counts match the canonical projection across turns, reservations and historical models", async () => {
   const { db, people, sharedGoldenId } = await database();
   const {

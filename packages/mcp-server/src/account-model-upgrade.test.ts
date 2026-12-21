@@ -23,7 +23,7 @@ const sql = {
 beforeAll(async () => {
   connection = new PGlite();
   await database().exec(`create role anon; create role authenticated; create role service_role;
-    create table credentials(id uuid primary key,name text,max_agents integer);
+    create table credentials(id uuid primary key,name text,max_agents integer,kind text default 'codex_auth');
     create table sandboxes(id uuid primary key,org_id uuid,credential_id uuid,model text,status text,
       deleted_at timestamptz,stopped_at timestamptz,activity_lease_id uuid,task_prompt_id text,lifecycle_generation bigint default 1);
     create table runtime_idle_turns(sandbox_id uuid,prompt_id text,settled boolean);

@@ -51,6 +51,11 @@ before allocation; lowering the limit does not stop existing running agents.
 A busy selected account does not silently switch billing to another account.
 Organization accounts use `--org NAME_OR_UUID` and require administrator authority.
 
+On Morph and Z.ai accounts, a model limit on an upstream ID also counts OpenCode
+work under `armada/<id>`. For example, a limit of six on `morph-dsv41flash`
+covers both spellings. If you also set a limit on `armada/morph-dsv41flash`,
+each spelling has its own limit. The account-wide cap still applies across both.
+
 ## Usage and diagnostics
 
 Status retains the model and tokens actually reported by the harness. Morph
