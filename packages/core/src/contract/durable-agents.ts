@@ -66,6 +66,18 @@ export const updateDurableAgentAccountsRequest = z.strictObject({
 });
 export type UpdateDurableAgentAccountsRequest = z.input<typeof updateDurableAgentAccountsRequest>;
 
+export const durableAgentImageSource = z.union([
+  z.strictObject({ templateId: id, templateRevision: z.int32().positive() }),
+  z.strictObject({ goldenId: id }),
+]);
+export type DurableAgentImageSource = z.infer<typeof durableAgentImageSource>;
+export const updateDurableAgentImageRequest = z.strictObject({
+  expectedGeneration: z.int32().nonnegative(),
+  expected: durableAgentImageSource,
+  target: durableAgentImageSource,
+});
+export type UpdateDurableAgentImageRequest = z.input<typeof updateDurableAgentImageRequest>;
+
 const createFields = {
   ...accountFields,
   externalRef,
@@ -181,6 +193,16 @@ export const durableAgentOperations = {
     readOnly: false,
     description: "Update organization model account access for the durable agent's next wake.",
   },
+  updateImage: {
+    ...orgOperation,
+    name: "updateDurableAgentImage",
+    route: { method: "POST", path: "/api/v1/durable-agents/{id}/image" },
+    input: { ...agentInput, body: updateDurableAgentImageRequest, maxBodyBytes: CONTROL_BODY_MAX_BYTES },
+    output: durableAgent,
+    readOnly: false,
+    description:
+      "Owner only: move a sleeping, detached durable agent to another revision of its template or another golden in the same Modal app and environment; the state volume is kept.",
+  },
   enqueueEvent: {
     ...orgOperation,
     name: "enqueueDurableAgentEvent",
@@ -241,6 +263,7 @@ export type CreateDurableAgentRequest = z.input<typeof createDurableAgentRequest
 export type CreateDurableAgentResponse = DurableAgent;
 export type ListDurableAgentsResponse = z.infer<typeof listDurableAgentsResponse>;
 export type GetDurableAgentResponse = DurableAgent;
+export type UpdateDurableAgentImageResponse = DurableAgent;
 export type EnqueueDurableAgentEventRequest = z.input<typeof enqueueDurableAgentEventRequest>;
 export type EnqueueDurableAgentEventResponse = z.infer<typeof enqueueDurableAgentEventResponse>;
 export type ArchiveDurableAgentResponse = z.infer<typeof archiveDurableAgentResponse>;
