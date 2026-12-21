@@ -208,4 +208,22 @@ test("tainted Boat exec refuses retained compute before commands, even when SQL 
     )
   ).rows[0];
   expect(row).toEqual({ status: "ready", stop_requested_at: null });
+  const stopped = crypto.randomUUID();
+  await db.query(
+    `insert into sandboxes(id,boat_id,golden_id,org_id,owner_id,harness,status,status_reason,application_secret_tainted,stopped_at)
+       values($1,'bx_tainted_stop',$2,$3,$4,'codex','stopped','agent_finished',true,now())`,
+    [stopped, golden, people.org, people.owner],
+  );
+  const response = await handleControlRequest(
+    new Request("https://armada.test/api/v1/sandbox/send", {
+      method: "POST",
+      headers: { authorization: `Bearer ${bearer}`, "content-type": "application/json" },
+      body: JSON.stringify({ org: people.org, id: stopped, prompt: "continue" }),
+    }),
+    options,
+  );
+  expect(response?.status).toBe(409);
+  expect(await response?.json()).toMatchObject({
+    error: { code: "sandbox_terminal", message: expect.stringContaining("Resume and recovery are unavailable") },
+  });
 });

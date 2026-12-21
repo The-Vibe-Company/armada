@@ -128,6 +128,7 @@ type Props = {
   initialStatus: SandboxStatus;
   provider?: string;
   preservationNote?: string | null;
+  applicationSecretTainted?: boolean;
   initialIdlePaused?: boolean;
   /** The persisted stop reason of `initialStatus`; ignored once a conversation read reports another status. */
   statusReason?: string | null;
@@ -540,7 +541,16 @@ export function SandboxChat(props: Props) {
     [drainBufferedFrames, isCurrent, orgId, props.configured, read, sandboxId],
   );
 
+  const checkingStop =
+    props.configured && status === "stopped" && initialStatus !== "stopped" && !props.applicationSecretTainted;
+  useEffect(() => {
+    if (checkingStop) router.refresh();
+  }, [checkingStop, router]);
+  const composerUnavailable =
+    props.composerUnavailable ??
+    (checkingStop ? "Checking whether this sandbox can resume. Refresh the page if this persists." : undefined);
   const watchForWake =
+    !checkingStop &&
     props.configured &&
     status === "stopped" &&
     composerAdmission(
@@ -551,6 +561,7 @@ export function SandboxChat(props: Props) {
         renderedStatusReason: props.statusReason ?? null,
         idlePaused,
         preservationNote: props.preservationNote ?? null,
+        applicationSecretTainted: !!props.applicationSecretTainted,
         expiresAt: props.expiresAt ?? null,
       },
       new Date(),
@@ -844,9 +855,9 @@ export function SandboxChat(props: Props) {
 
         <SandboxInspectorPhoneSlot />
         {props.configured &&
-          (props.composerUnavailable ? (
+          (composerUnavailable ? (
             <p className="border-t px-4 py-3 text-sm text-muted-foreground sm:px-6" data-composer-unavailable>
-              {props.composerUnavailable}
+              {composerUnavailable}
             </p>
           ) : (
             <Composer
@@ -1430,6 +1441,7 @@ function ComposerView({
   idlePaused,
   provider,
   preservationNote,
+  applicationSecretTainted,
   expiresAt,
   initialStatus,
   statusReason,
@@ -1480,6 +1492,7 @@ function ComposerView({
       renderedStatusReason: statusReason ?? null,
       idlePaused,
       preservationNote: preservationNote ?? null,
+      applicationSecretTainted: !!applicationSecretTainted,
       expiresAt: expiresAt ?? null,
     },
     new Date(),

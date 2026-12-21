@@ -320,6 +320,7 @@ test("ThreadSandboxState live-updates between Working and Ready as turns start a
     mkPage("stopped", "queued", "4"),
   ];
   let i = 0;
+  let policyRefreshes = 0;
   let refreshes = 0;
   const { windowEvents, documentEvents, fakeDocument } = installDom(async () =>
     Response.json(pages[Math.min(i++, pages.length - 1)]),
@@ -330,7 +331,7 @@ test("ThreadSandboxState live-updates between Working and Ready as turns start a
   let renderer!: ReactTestRenderer;
   await act(async () => {
     renderer = create(
-      <AppRouterContext.Provider value={router}>
+      <AppRouterContext.Provider value={{ ...router, refresh: () => ++policyRefreshes }}>
         <SandboxThreadStateProvider>
           <header>
             <ThreadSandboxState
@@ -345,6 +346,7 @@ test("ThreadSandboxState live-updates between Working and Ready as turns start a
             sandboxId="11111111-1111-4111-8111-111111111111"
             currentConversation="conv-1"
             initialStatus="running"
+            applicationSecretTainted={false}
             live
             harness="codex"
             catalog={MODEL_CATALOG}
@@ -389,6 +391,8 @@ test("ThreadSandboxState live-updates between Working and Ready as turns start a
   expect(pulses()).toBe(1);
   expect(JSON.stringify(renderer.toJSON())).not.toContain('"Interrupt"');
   expect(JSON.stringify(renderer.toJSON())).not.toContain("Steer the running turn");
+  expect(policyRefreshes).toBe(1);
+  expect(renderer.root.findAllByProps({ "data-chat-composer": "" })).toHaveLength(0);
   await act(async () => renderer.unmount());
 });
 

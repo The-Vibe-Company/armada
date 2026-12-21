@@ -129,6 +129,7 @@ export function composerAdmission(
     renderedStatusReason: string | null;
     idlePaused: boolean;
     preservationNote: string | null;
+    applicationSecretTainted?: boolean;
     expiresAt: string | null;
   },
   now: Date,

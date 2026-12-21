@@ -107,6 +107,7 @@ describe("composer admission", () => {
     for (const change of [
       { expiresAt: now.toISOString() },
       { preservationNote: "checkpoint_failed_disk_not_retained" },
+      { applicationSecretTainted: true },
     ]) {
       const admission = composerAdmission({ ...ordinary, ...change }, now);
       expect(admission.refusal).toContain("same branch");

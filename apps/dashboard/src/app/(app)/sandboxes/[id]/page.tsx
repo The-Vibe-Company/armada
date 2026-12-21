@@ -648,6 +648,7 @@ function ThreadConversation({
       initialStatus={sandbox.publicStatus}
       provider={sandbox.provider}
       preservationNote={sandbox.preservation_note}
+      applicationSecretTainted={sandbox.application_secret_tainted}
       pinnedModel={sandboxUsesRuntime(sandbox)}
       initialIdlePaused={sandbox.status_reason === "idle_paused"}
       statusReason={sandbox.status_reason}

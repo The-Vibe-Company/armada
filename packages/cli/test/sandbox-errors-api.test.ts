@@ -149,9 +149,12 @@ test.each([
   expect(failure.message).not.toContain("outcome unknown");
 });
 
-test("terminal send reports the exact shared recovery reason and rejects appended guest text", async () => {
-  const message =
-    "Cannot control docker sandbox: stopped. Its container is removed after finish/stop; start a new sandbox on the same branch.";
+test.each([
+  "Cannot control docker sandbox: stopped. Its container is removed after finish/stop; start a new sandbox on the same branch.",
+  "Cannot control modal sandbox: stopped. Resume and recovery are unavailable after application-secret exposure. Start a new sandbox on the same branch using pushed changes.",
+  "Cannot control modal sandbox: stopped. This operation cannot resume it; start a new sandbox on the same branch. Retained idle pauses wake automatically on send before expiry.",
+  "Cannot control boat sandbox: failed. Use runtime_resume with a synchronized retained checkpoint if available; otherwise start a new sandbox on the same branch.",
+])("terminal send reports the exact shared recovery reason and rejects appended guest text: %s", async (message) => {
   for (const code of ["sandbox_terminal", "invalid_request"])
     for (const suffix of ["", canary]) {
       const result = await capture(["prompt", id, "hello", "--json"], 409, code, message + suffix);
