@@ -261,6 +261,21 @@ test.each([
   },
 );
 
+test("rejects stale expected-generation locally after reading the agent without posting", async () => {
+  const result = await runDurable(
+    ["image", id, "--template-revision", "3", "--expected-generation", "3", "--json"],
+    templateAgent,
+  );
+  expect(result.code).toBe(1);
+  expect(result.out).toBe("");
+  expect(result.requests).toHaveLength(1);
+  expect(result.requests[0]?.method).toBe("GET");
+  const error = JSON.parse(result.err).error;
+  expect(error.code).toBe("conflict");
+  expect(error.message).toContain("4");
+  expect(error.message).toContain("3");
+});
+
 test("surfaces server conflict from durable image update on stderr", async () => {
   const conflict = Response.json({ error: { code: "conflict", message: "Durable agent changed." } }, { status: 409 });
   const result = await runDurable(

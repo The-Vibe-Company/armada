@@ -72,9 +72,18 @@ function imageRequestBody(current: DurableAgent, choice: ReturnType<typeof image
   if (!isTemplate && !isGolden)
     throw new ArmadaApiError("unknown_response", 200, "Armada returned a durable agent with an invalid image source.");
 
+  if (isTemplate && choice.kind !== "template")
+    usageError("This durable agent uses a template; pass --template-revision instead of --golden.");
+  if (isGolden && choice.kind !== "golden")
+    usageError("This durable agent uses a snapshot; pass --golden instead of --template-revision.");
+  if (current.generation !== choice.expectedGeneration)
+    throw new ArmadaApiError(
+      "conflict",
+      409,
+      `Durable agent generation is ${current.generation}, expected ${choice.expectedGeneration}. Inspect the agent before retrying.`,
+    );
+
   if (isTemplate) {
-    if (choice.kind !== "template")
-      usageError("This durable agent uses a template; pass --template-revision instead of --golden.");
     const parsed = updateDurableAgentImageRequest.safeParse({
       expectedGeneration: choice.expectedGeneration,
       expected: { templateId: current.templateId, templateRevision: current.templateRevision },
@@ -84,8 +93,6 @@ function imageRequestBody(current: DurableAgent, choice: ReturnType<typeof image
     return parsed.data;
   }
 
-  if (choice.kind !== "golden")
-    usageError("This durable agent uses a snapshot; pass --golden instead of --template-revision.");
   const parsed = updateDurableAgentImageRequest.safeParse({
     expectedGeneration: choice.expectedGeneration,
     expected: { goldenId: current.goldenId },

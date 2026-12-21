@@ -427,6 +427,54 @@ For a snapshot-backed agent, pass `{"goldenId":"<current UUID>"}` in `expected` 
   - `404 not_found`: agent or target template, revision or snapshot does not exist or is not visible to the owner.
   - `409 conflict`: agent is not sleeping/failed, detached and idle (or has queued/dispatched events or active sandbox jobs), or `expectedGeneration` / `expected` no longer matches current state.
 
+#### Manual verification recipe (disposable synthetic actor only)
+
+> **Never run against production or real customer actors.** Run only on a non-production/staging direct Armada server (`ARMADA_URL`) using a disposable synthetic actor owned by your test user, and archive it afterward.
+>
+> Use exact pinned source configs: two ready Modal snapshots `A` and `B` in the **same Modal workspace, app, and environment**. For template-backed actors, publish two explicit revisions (`1` and `2`) of the **same template** whose pinned definitions are identical except for snapshot identity — **do not use revisions with secrets, variables, harness, or model differences** (those are rejected with `400 invalid`).
+
+1. **Create a disposable synthetic actor pinned to image A** (example uses a template pinned to revision `1`; for golden-backed actors pass `--golden-id GOLDEN_A` instead of `--template-id`/`--template-revision`):
+   ```sh
+   AGENT_ID=$(armada durable create \
+     --external-ref "synthetic-image-check-$(date +%s)" \
+     --provider modal --template-id "$TEMPLATE_ID" --template-revision 1 \
+     --entrypoint /bin/sh --entrypoint-arg -c \
+     --entrypoint-arg 'set -e; f=/var/lib/armada-state/marker.txt; [ -f "$f" ] || echo "marker-from-A" > "$f"; cat "$f"' \
+     --idle-timeout-seconds 15 --org "$ORG_ID" --json | jq -r .id)
+   ```
+2. **Wake on A to write the marker, then wait for sleep**:
+   ```sh
+   armada durable send "$AGENT_ID" --type probe --payload '{"step":"init-A"}' \
+     --idempotency-key "synthetic-init-a-$(date +%s)-0001" --org "$ORG_ID" --json
+   # Poll until status=="sleeping" and activeSandboxId==null, then record generation G1:
+   G1=$(armada durable get "$AGENT_ID" --org "$ORG_ID" --json | jq -r .generation)
+   ```
+3. **Verify stale-observation rejection, then repin A → B**:
+   ```sh
+   # Stale generation must fail with conflict (exit 1) without mutating the actor:
+   armada durable image "$AGENT_ID" --template-revision 2 --expected-generation "$((G1 - 1))" --org "$ORG_ID" --json
+   # Valid CAS repin A -> B (or --golden "$GOLDEN_B" for golden-backed actors):
+   armada durable image "$AGENT_ID" --template-revision 2 --expected-generation "$G1" --org "$ORG_ID" --json
+   ```
+   Confirm `templateRevision` is `2` (`goldenId` is `$GOLDEN_B`) and `id`, `generation` (`G1`), and `status` are preserved.
+4. **Wake on B and verify the marker file survived**:
+   ```sh
+   armada durable send "$AGENT_ID" --type probe --payload '{"step":"wake-B"}' \
+     --idempotency-key "synthetic-wake-b-$(date +%s)-0002" --org "$ORG_ID" --json
+   ```
+   Verify from the wake output/logs that the actor booted image B and read `marker-from-A` from `/var/lib/armada-state/marker.txt`. Wait for `status: "sleeping"` + `activeSandboxId: null` and record `G2`.
+5. **Roll back B → A, wake on A, and verify the marker file survived**:
+   ```sh
+   armada durable image "$AGENT_ID" --template-revision 1 --expected-generation "$G2" --org "$ORG_ID" --json
+   armada durable send "$AGENT_ID" --type probe --payload '{"step":"wake-A"}' \
+     --idempotency-key "synthetic-wake-a-$(date +%s)-0003" --org "$ORG_ID" --json
+   ```
+   Confirm the actor wakes back on image A with `/var/lib/armada-state/marker.txt` still containing `marker-from-A`.
+6. **Clean up the disposable actor**:
+   ```sh
+   armada durable archive "$AGENT_ID" --yes --org "$ORG_ID" --json
+   ```
+
 ## Handle errors
 
 Ordinary control errors use `{"error":{"code":"…","message":"…"}}`. Branch on the
