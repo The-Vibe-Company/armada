@@ -1,5 +1,12 @@
 # Changelog
 
+## [14.25.0](https://github.com/The-Vibe-Company/armada/compare/v14.24.0...v14.25.0) (2026-12-21)
+
+
+### Features
+
+* **claude:** default to Opus 5.6 and offer Sonnet 5.6 ([#4768](https://github.com/The-Vibe-Company/armada/issues/4768)) ([7253ba4](https://github.com/The-Vibe-Company/armada/commit/7253ba4d88bc4773f262796b44c7649ad2445dbc))
+
 ## [14.24.0](https://github.com/The-Vibe-Company/armada/compare/v14.23.2...v14.24.0) (2026-12-21)
 
 
