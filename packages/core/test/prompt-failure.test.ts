@@ -24,6 +24,9 @@ test("prompt failure text is bounded and actionable even without a diagnosis", (
   expect(promptFailureReason("output_limit_exceeded")).toBe(
     "Model output limit reached. The model stopped before it finished this response. Send a message to continue.",
   );
+  expect(promptFailureReason("reasoning_only")).toBe(
+    "The model produced only reasoning. No answer or tool call was recorded. Try a smaller task or a different model.",
+  );
   expect(promptFailureReason("private upstream details")).toBe(
     "Agent failed. Check the agent configuration before retrying.",
   );

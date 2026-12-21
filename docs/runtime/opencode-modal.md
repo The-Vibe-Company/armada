@@ -146,6 +146,11 @@ reasoning into Armada's output subset. The ACP response alone describes only the
 last model step in this pin. Incomplete native steps/counters make the combined
 turn unknown, never an invented partial sum.
 
+A nominally completed turn fails with `reasoning_only` when all measured
+output was reasoning and neither ACP nor the new native messages contain
+a reply or tool call. Armada retains usage and the session without retrying
+the turn. The counters alone do not establish a provider token limit.
+
 ## Staging lifecycle check (coordinator-owned real DeepSeek key)
 
 1. Migrate/deploy the artifact-bearing image, create the account and launch as above

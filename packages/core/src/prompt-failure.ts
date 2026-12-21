@@ -20,6 +20,10 @@ const HELP: Record<string, { title: string; hint: string }> = {
     title: "Model output limit reached",
     hint: "The model stopped before it finished this response. Send a message to continue.",
   },
+  reasoning_only: {
+    title: "The model produced only reasoning",
+    hint: "No answer or tool call was recorded. Try a smaller task or a different model.",
+  },
   harness_failed: { title: "Agent failed", hint: "Check the agent configuration before retrying." },
 
   authentication_failed: {

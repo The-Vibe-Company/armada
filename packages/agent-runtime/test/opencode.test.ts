@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { OPENCODE_ENDPOINT_ENV, parseOpenCodeEndpoint } from "@armada/core";
 import { createRedactor, Journal, OpenCodeDriver } from "../src/index.ts";
 import { configureOpenCodeEndpoint } from "../src/opencode-endpoint.ts";
-import { exportedToolProofs, exportedTurnUsage } from "../src/opencode-export-observations.ts";
+import { exportedReasoningOnly, exportedToolProofs, exportedTurnUsage } from "../src/opencode-export-observations.ts";
 
 // The local stdio/export fixture does not implement OpenCode's separate HTTP event server.
 // Observer wire/auth/filter behavior has its own fake-stream boundary test (no network).
@@ -407,6 +407,35 @@ const morphAssistant = (id: string, tokens: Record<string, unknown>, overrides: 
     ...overrides,
   },
   parts: [],
+});
+
+test("OpenCode detects reasoning-only output from this turn without assuming a model limit", () => {
+  const tokens = { input: 42, output: 0, reasoning: 32_000, cache: { read: 0, write: 0 } };
+  const old = { ...morphAssistant("old", { ...tokens, output: 1 }), parts: [{ type: "tool" }] };
+  const baseline = new Set(["old"]);
+  const assistant = morphAssistant("new", tokens);
+  const check = (...messages: unknown[]) => {
+    const saved = { info: { id: "session-1" }, messages: [old, ...messages] };
+    return exportedReasoningOnly(saved, baseline, exportedTurnUsage(saved, baseline));
+  };
+  expect(check({ ...assistant, parts: [{ type: "reasoning" }, { type: "text", text: " " }] })).toBe(true);
+  expect(check(morphAssistant("short", { ...tokens, reasoning: 1 }))).toBe(true);
+  expect(check()).toBe(false);
+  expect(check(morphAssistant("zero", { ...tokens, reasoning: 0 }))).toBe(false);
+  expect(check(morphAssistant("answer", { ...tokens, output: 1 }))).toBe(false);
+  expect(check(morphAssistant("partial", { ...tokens, output: null }))).toBe(false);
+  expect(check(morphAssistant("other", tokens, { sessionID: "different" }))).toBe(false);
+  expect(check(morphAssistant("action", tokens, { finish: "tool-calls" }))).toBe(false);
+  for (const finish of ["error", "", "content-filter", "unknown"]) {
+    expect(check(assistant, morphAssistant("bad", tokens, { finish }))).toBe(false);
+  }
+  expect(check(assistant, morphAssistant("incomplete", { ...tokens, input: 0, reasoning: 0 }, { finish: null }))).toBe(
+    false,
+  );
+  expect(check(morphAssistant("implicit", tokens, { finish: null }))).toBe(true);
+  for (const part of [{ type: "tool" }, { type: "text", text: "answer" }, { type: "file" }]) {
+    expect(check({ ...morphAssistant("first", tokens), parts: [part] }, assistant)).toBe(false);
+  }
 });
 
 test.each([

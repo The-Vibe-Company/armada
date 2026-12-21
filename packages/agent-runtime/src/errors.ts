@@ -10,6 +10,7 @@ export type HarnessErrorCode =
   | "rate_limited"
   | "context_window_exceeded"
   | "output_limit_exceeded"
+  | "reasoning_only"
   | "harness_failed"
   | "harness_process_lost"
   | "harness_timeout"
