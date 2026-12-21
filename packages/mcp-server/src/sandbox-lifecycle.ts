@@ -334,7 +334,7 @@ export function writePreservationNote(
   stopToken: string | null,
   fence: StopFence,
 ) {
-  return sql.query(`update public.sandboxes set preservation_note=$6 where ${NOTE_FENCE}`, [
+  return sql.query(`update public.sandboxes set preservation_note=$6 where ${NOTE_FENCE} returning id`, [
     id,
     ...fence,
     stopToken,

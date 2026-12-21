@@ -42,6 +42,8 @@ function unknownNote(reason: string): string {
   return `could not check for unpushed work (${reason}). If this sandbox had local work, resume it and push or copy it before stopping again.`;
 }
 
+type PreservationResult = "pending" | "requires_retention" | void;
+
 type StopAuthority = {
   token: string;
   generation: number;
@@ -71,7 +73,7 @@ export async function preserveBeforeStop(
   id: string,
   providerId: string,
   authority: StopAuthority,
-): Promise<"pending" | void> {
+): Promise<PreservationResult> {
   const progress: CaptureProgress = {
     receiptWriter: sql,
     stage: "observe",
@@ -94,6 +96,7 @@ export async function preserveBeforeStop(
   };
   const outcome = await preserveGitWork(sql, provider, id, providerId, progress, authority.signal);
   if (outcome === "pending" || authority.signal.aborted || !(await ownsStop())) return "pending";
+  return outcome;
 }
 
 async function preserveGitWork(
@@ -103,7 +106,7 @@ async function preserveGitWork(
   providerId: string,
   progress: CaptureProgress,
   stopSignal: AbortSignal,
-): Promise<"pending" | void> {
+): Promise<PreservationResult> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   let expired = false;
   const controller = new AbortController();
@@ -111,7 +114,7 @@ async function preserveGitWork(
   try {
     return await Promise.race([
       captureAndStore(sql, provider, id, providerId, () => expired || signal.aborted, progress, signal),
-      new Promise<"pending" | void>((resolve) => {
+      new Promise<PreservationResult>((resolve) => {
         timer = setTimeout(() => {
           expired = true;
           controller.abort();
@@ -155,12 +158,13 @@ async function captureAndStore(
   expired: () => boolean,
   progress: CaptureProgress,
   signal: AbortSignal,
-): Promise<"pending" | void> {
+): Promise<PreservationResult> {
   let reason = "failed";
   let stage = "observe";
   let diagnostic: ReturnType<typeof workPreservationError> | undefined;
   let note: string | null;
   let stopLoaded = false;
+  let collectorFailed = false;
   const observed = (phase: string, state?: string) => {
     try {
       console.info(
@@ -302,6 +306,7 @@ async function captureAndStore(
         ? failureNote(ownerReason(stage, reason, diagnostic))
         : unknownNote(ownerReason(stage, reason, diagnostic));
       reason = closedFailure(stage, reason, diagnostic);
+      collectorFailed = true;
     }
   } catch (error) {
     if (!stopLoaded) {
@@ -339,7 +344,7 @@ async function captureAndStore(
   if (!note?.startsWith("unpushed work preserved"))
     console.warn(
       JSON.stringify({
-        event: "work_preservation_deferred",
+        event: collectorFailed ? "work_preservation_failed" : "work_preservation_deferred",
         sandboxId: id,
         stage,
         reason,
@@ -348,7 +353,8 @@ async function captureAndStore(
       }),
     );
   try {
-    await writePreservationNote(progress.receiptWriter, id, note, progress.stopToken, progress.fence);
+    const warning = await writePreservationNote(progress.receiptWriter, id, note, progress.stopToken, progress.fence);
+    if (collectorFailed && warning.rows.length && !expired()) return "requires_retention";
   } catch (error) {
     if (!expired() && note?.startsWith("unpushed work preserved"))
       console.warn(

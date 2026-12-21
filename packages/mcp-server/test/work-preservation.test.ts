@@ -299,6 +299,8 @@ const runtimeCaptureScenarios = [
   "takeover_during_capture",
   "takeover_on_failure",
   "quiescence_rejected",
+  "warning_not_written",
+  "lost_warning_response",
   "lost_receipt_response",
 ] as const;
 
@@ -329,6 +331,7 @@ test.each([...runtimeCaptureScenarios])(
         generation,
         signal: new AbortController().signal,
       });
+      const uncertainWarning = scenario === "warning_not_written" || scenario === "lost_warning_response";
       let observed = 0;
       let captures = 0;
       const host: RuntimeWorkProvider = {
@@ -357,6 +360,7 @@ test.each([...runtimeCaptureScenarios])(
               if (scenario === "takeover_on_failure") return { status: "failed", reason: "collector_failed" };
             }
             if (scenario === "quiescence_rejected") throw Error("unverified process quiescence");
+            if (uncertainWarning) return { status: "failed", reason: "timeout" };
           }
           return scenario === "clean" ? { status: "clean" } : { status: "preserved", archive };
         },
@@ -369,7 +373,10 @@ test.each([...runtimeCaptureScenarios])(
         const stopSql: typeof sql = {
           ...sql,
           async query<T>(query: string, params?: unknown[]) {
+            const warning = query.includes("set preservation_note=$6");
+            if (warning && scenario === "warning_not_written") return { rows: [] };
             const result = await sql.query<T>(query, params);
+            if (warning && scenario === "lost_warning_response") throw Error("lost warning write response");
             if (
               !lost &&
               scenario === "lost_receipt_response" &&
@@ -383,7 +390,7 @@ test.each([...runtimeCaptureScenarios])(
         };
         const outcome = await preserveBeforeStop(stopSql, runtime, id, physical, lease(first.lease_epoch));
         const takeover = scenario.startsWith("takeover_");
-        const collectorRefused = scenario === "quiescence_rejected";
+        const collectorRefused = scenario === "quiescence_rejected" || uncertainWarning;
         const noFirstDispatch = scenario === "takeover_before_capture";
         const pending = takeover || collectorRefused || scenario === "lost_receipt_response" || noFirstDispatch;
         expect(outcome).toBe(pending ? "pending" : undefined);

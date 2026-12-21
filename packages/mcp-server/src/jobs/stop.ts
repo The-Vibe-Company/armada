@@ -156,14 +156,16 @@ export function createStopJob(
       if (!reconcileOnly && !prior?.modal_physical)
         await write((tx) => mergeStopOutcome(tx, job.id, { modal_checkpoint: checkpoint, modal_physical: physical }));
       if (!reconcileOnly && !stopped && !prior?.modal_capture_complete && !prior?.output) {
-        if (
-          (await preserveBeforeStop(sql, provider, sandboxId, target.provider_sandbox_id, {
-            token: `${job.id}:${job.lease_epoch}`,
-            generation: Number(generation),
-            signal,
-          })) === "pending"
-        )
-          return retry;
+        const preservation = await preserveBeforeStop(sql, provider, sandboxId, target.provider_sandbox_id, {
+          token: `${job.id}:${job.lease_epoch}`,
+          generation: Number(generation),
+          signal,
+        });
+        const currentCheckpoint =
+          checkpoint &&
+          target.checkpoint?.epoch === checkpoint.epoch &&
+          target.checkpoint.watermark === checkpoint.watermark;
+        if (preservation === "pending" || (preservation === "requires_retention" && !currentCheckpoint)) return retry;
         await stageStopOutputs(sql, key, job, context, provider, deadline - 90_000 - now());
         await write((tx) => mergeStopOutcome(tx, job.id, { modal_capture_complete: true }));
       }

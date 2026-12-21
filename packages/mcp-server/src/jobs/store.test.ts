@@ -3174,7 +3174,12 @@ test.each(["deleting", "deleted"] as const)(
   },
 );
 
-test("owner stop retains the original machine after job-owned Modal bootstrap takeover", async () => {
+test("owner stop retains the original machine after job-owned Modal bootstrap takeover", () =>
+  retainedOwnerStop("clean"));
+test("owner stop still retains the machine after a Git collection timeout without claiming an archive", () =>
+  retainedOwnerStop("timeout"));
+
+async function retainedOwnerStop(collection: "clean" | "timeout") {
   const { f, id, jobId, makeRunner, effects, retentionEffects, cleanupEffects, retentionHost } =
     await modalLaunchFixture(await modalAdmissionFixture());
   const first = makeRunner((step) => {
@@ -3203,7 +3208,18 @@ test("owner stop retains the original machine after job-owned Modal bootstrap ta
   const serving = createRuntimeServing(f.sql, launchEncryptionKey);
   const host = retentionHost();
   const stop = (target: Parameters<typeof serving>[1]) =>
-    serving(host.provider, target, caller, host.captureRuntimeWork);
+    serving(
+      host.provider,
+      target,
+      caller,
+      collection === "clean"
+        ? host.captureRuntimeWork
+        : async () => ({
+            status: "failed",
+            reason: "timeout",
+            diagnostic: { stage: "collect_exec", errorClass: "timeout", providerStatus: null },
+          }),
+    );
   const jobReader = createModalJobReader(f.sql, launchEncryptionKey);
   expect(
     await callSharedTool(
@@ -3259,7 +3275,99 @@ test("owner stop retains the original machine after job-owned Modal bootstrap ta
     "select record->>'recoveryImageId' as image from modal_machines where id='physical'",
   );
   expect(rows).toEqual([{ image: "im-retained" }]);
-});
+  if (collection === "timeout") {
+    const receipt = await f.db.query(
+      `select preservation_note, preservation_stop_generation, exists(
+        select from sandbox_work_recovery where sandbox_id=$1
+      ) as archived from sandboxes where id=$1`,
+      [id],
+    );
+    expect(receipt.rows).toEqual([
+      {
+        preservation_note: expect.stringContaining("(collect_exec_timeout)"),
+        preservation_stop_generation: null,
+        archived: false,
+      },
+    ]);
+  }
+}
+
+test.each(["missing", "stale"] as const)(
+  "Modal stop keeps the live machine after Git capture fails with a %s checkpoint",
+  async (checkpoint) => {
+    const f = await fixture();
+    const record = "modal-placement";
+    const id = await unboundModalSandbox(f, record);
+    await f.db.query("update sandboxes set status='stopping',stop_requested_at=now() where id=$1", [id]);
+    const jobId = await f.store.enqueue("stop", id, 2, id, null, {
+      orgId: f.people.org,
+      maxAttempts: 3,
+      deadline: new Date("2099-01-01"),
+    });
+    if (checkpoint === "stale") {
+      await f.db.query("insert into runtime_enrolments(sandbox_id,lifecycle_generation,epoch) values($1,2,1)", [id]);
+      await f.db.query(
+        `insert into runtime_checkpoints (sandbox_id,epoch,request_id,watermark,completed_at) values ($1,1,$2,0,now())`,
+        [id, crypto.randomUUID()],
+      );
+      await f.db.query("update jobs set outcome=$2 where id=$1", [
+        jobId,
+        { modal_checkpoint: { epoch: "1", watermark: 1 } },
+      ]);
+    }
+    let captures = 0;
+    let stops = 0;
+    const provider = {
+      ...fakeBoat().provider,
+      id: "modal" as const,
+      async runtimeStopMachine() {
+        return {
+          physical: { machineId: "physical", generation: 2 },
+          stopped: false,
+          machine: {
+            async stop() {
+              stops++;
+              return null;
+            },
+          },
+        };
+      },
+      async get() {
+        return {
+          id: record,
+          name: record,
+          state: "ready" as const,
+          providerState: "active",
+          physicalGeneration: "2",
+          labels: {},
+        };
+      },
+      async captureRuntimeWork() {
+        captures++;
+        return { status: "failed", reason: "size_limit", workAtRisk: true } as const;
+      },
+    };
+    const runner = createJobsRunner(f.store, {
+      stop: createStopJob(f.sql, launchEncryptionKey, undefined, Date.now, async () => provider),
+    });
+    expect(await runner.reconcileOne(signal)).toBe(true);
+    await runner.drain();
+    expect({ captures, stops }).toEqual({ captures: 1, stops: 0 });
+    const result = await f.db.query(
+      `select s.status,s.preservation_note,j.state,j.outcome->'modal_capture_complete' as staged
+       from sandboxes s join jobs j on j.sandbox_id=s.id where j.id=$1`,
+      [jobId],
+    );
+    expect(result.rows).toEqual([
+      {
+        status: "stopping",
+        preservation_note: expect.stringContaining("(capture_size_limit)"),
+        state: "queued",
+        staged: null,
+      },
+    ]);
+  },
+);
 
 test.each(["dispatch deadline", "lease takeover"] as const)(
   "Modal retained stop handles a pending snapshot receipt across %s",
