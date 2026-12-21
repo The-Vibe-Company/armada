@@ -21,6 +21,8 @@ import {
   type SendInput,
   type StopInput,
   type StopResult,
+  type UpdateDurableAgentImageRequest,
+  type UpdateDurableAgentImageResponse,
   type WaitResult,
 } from "@the-vibe-company/armada-sdk";
 
@@ -143,6 +145,16 @@ const listDurable = () => durable.list({ org: "team" });
 const getDurable = () => durable.get({ id: "agent-id" });
 const configureDurable = () =>
   durable.updateAccounts({ id: "agent-id", orgSubscriptionAccess: true, modelAccountIds: ["account-id"] });
+const updateDurableImage = () =>
+  durable.updateImage({
+    id: "agent-id",
+    expectedGeneration: 1,
+    expected: { templateId: "template-id", templateRevision: 1 },
+    target: { templateId: "template-id", templateRevision: 2 },
+  });
+const updateDurableGolden = (input: UpdateDurableAgentImageRequest) =>
+  durable.updateImage({ id: "agent-id", ...input });
+void updateDurableGolden;
 const sendDurable = () =>
   durable.send({
     id: "agent-id",
@@ -163,6 +175,9 @@ export type DurableListContract = Assert<Equal<Awaited<ReturnType<typeof listDur
 export type DurableGetContract = Assert<Equal<Awaited<ReturnType<typeof getDurable>>, GetDurableAgentResponse>>;
 export type DurableAccountsContract = Assert<
   Equal<Awaited<ReturnType<typeof configureDurable>>, GetDurableAgentResponse>
+>;
+export type DurableUpdateImageContract = Assert<
+  Equal<Awaited<ReturnType<typeof updateDurableImage>>, UpdateDurableAgentImageResponse>
 >;
 export type DurableSendContract = Assert<
   Equal<Awaited<ReturnType<typeof sendDurable>>, EnqueueDurableAgentEventResponse>

@@ -386,6 +386,47 @@ return 404 for outputs. The `sandbox.output.available` event includes file
 metadata, so fetch the bytes separately. See [sandbox outputs](../sandbox-outputs.md)
 for sampling, exclusions and stop-time limits.
 
+## Durable agents
+
+Durable agent routes run on the direct Armada server origin and accept an optional `org` query parameter (for scoped tokens, omit `org` or pass the scoped organization UUID):
+
+| Route | Purpose |
+| --- | --- |
+| `POST /api/v1/durable-agents` | Create a sleeping durable agent from a snapshot (`goldenId`) or launch template (`templateId`, optional `templateRevision`). |
+| `GET /api/v1/durable-agents` | List durable agents in the selected organization. |
+| `GET /api/v1/durable-agents/{id}` | Read durable agent metadata. |
+| `POST /api/v1/durable-agents/{id}/accounts` | Update `orgSubscriptionAccess` or `modelAccountIds` for the next wake (owner or org admin). |
+| `POST /api/v1/durable-agents/{id}/image` | Move a sleeping, detached agent to another template revision or snapshot without losing its volume, identity or state (owner only). |
+| `POST /api/v1/durable-agents/{id}/events` | Queue an idempotent event (`type`, `payload`, `idempotencyKey`). |
+| `POST /api/v1/durable-agents/{id}/archive` | Archive an agent and schedule permanent deletion of its state volume. |
+
+### Change a durable agent's image
+
+Send `POST /api/v1/durable-agents/{id}/image?org=<org>` with `expectedGeneration` (non-negative integer), `expected` (current source), and `target` (desired source of the same kind):
+
+```json
+{
+  "expectedGeneration": 3,
+  "expected": { "templateId": "<template UUID>", "templateRevision": 1 },
+  "target": { "templateId": "<template UUID>", "templateRevision": 2 }
+}
+```
+
+For a snapshot-backed agent, pass `{"goldenId":"<current UUID>"}` in `expected` and `{"goldenId":"<target UUID>"}` in `target`. The response returns the updated `DurableAgent` metadata (the actor token hash and volume name are never returned).
+
+- **Owner only**: only the agent owner (`ownerId`) can change the image. Organization admins who do not own the agent receive HTTP 403 `forbidden`.
+- **Sleeping (or error) and detached**: the agent must have `status: "sleeping"` (or `status: "error"` after a failed start, allowing rollback), `activeSandboxId: null`, and no queued/dispatched event or active sandbox job.
+- **Compare-and-set (CAS)**: `expectedGeneration` must equal the agent's current `generation` and `expected` must equal its current source.
+- **Compatible source**: template agents may only move to another explicit revision of the same template (no floating latest, no switching templates, and the target revision must keep the same definition except `goldenId`/`goldenBinding` snapshot identity). Snapshot agents may only move golden-to-golden. The target snapshot must be active, visible to the owner, ready, and in the same provider, Modal workspace, app and environment as the current snapshot (where the agent's durable volume lives).
+- **State preserved**: the agent's ID, organization, owner, external reference, provider, status, durable volume, state directory, entrypoint, allowed child templates, idle timeout, account access, generation, token hash, events and alarms remain unchanged. No provider call, archive/recreate or volume operation occurs; the next normal wake launches from the new image with the same volume.
+- **Idempotent replay**: if the agent already equals `target` and `generation === expectedGeneration`, the server returns HTTP 200 with the current metadata without writing.
+- **Rollback**: send the same request with `expected` and `target` swapped back to the previous revision or snapshot.
+- **Errors**:
+  - `400 invalid`: mismatched source kind or template ID, unready snapshot, different provider or Modal workspace/app/environment, or a template revision that changes non-snapshot fields.
+  - `403 forbidden`: caller is not the agent owner (including non-owner organization admins).
+  - `404 not_found`: agent or target template, revision or snapshot does not exist or is not visible to the owner.
+  - `409 conflict`: agent is not sleeping/failed, detached and idle (or has queued/dispatched events or active sandbox jobs), or `expectedGeneration` / `expected` no longer matches current state.
+
 ## Handle errors
 
 Ordinary control errors use `{"error":{"code":"…","message":"…"}}`. Branch on the

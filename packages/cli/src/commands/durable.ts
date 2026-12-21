@@ -4,6 +4,7 @@ import {
   type DurableAgent,
   enqueueDurableAgentEventRequest,
   durableAgentOperations as operations,
+  updateDurableAgentImageRequest,
 } from "@armada/core/contract/durable-agents";
 import { ArmadaApiError } from "../api-responses.ts";
 import { type Args, acceptedOptions, flag, parseArgs, single, values } from "../args.ts";
@@ -17,6 +18,7 @@ const usage = {
   create: `armada durable create --external-ref REF --provider modal (--golden-id UUID | --template-id UUID [--template-revision N]) --entrypoint EXECUTABLE [--entrypoint-arg ARG] [--state-dir PATH] [--idle-timeout-seconds N] [--allow-child-template UUID] ${commonUsage}`,
   ls: `armada durable ls ${commonUsage}`,
   get: `armada durable get ID ${commonUsage}`,
+  image: `armada durable image ID (--template-revision N | --golden GOLDEN_ID) --expected-generation G ${commonUsage}`,
   send: `armada durable send ID --type TYPE --payload JSON|- --idempotency-key KEY ${commonUsage}`,
   archive: `armada durable archive ID --yes ${commonUsage}`,
 };
@@ -34,15 +36,63 @@ const createFlags = [
   "--allow-child-template",
 ];
 
+const imageFlags = ["--template-revision", "--golden", "--expected-generation"];
+
 function usageError(message: string): never {
   throw new AuthError(message, "usage");
 }
 
-function integerOption(args: Args, name: string) {
+function integerOption(args: Args, name: string, { allowZero = false } = {}) {
   const value = single(args, name);
   if (value === undefined) return undefined;
-  if (!/^\d+$/.test(value)) usageError(`${name} must be a positive integer.`);
-  return Number(value);
+  if (!/^\d+$/.test(value)) usageError(`${name} must be a ${allowZero ? "non-negative" : "positive"} integer.`);
+  const parsed = Number(value);
+  if (!Number.isSafeInteger(parsed) || parsed > 0x7fffffff || (!allowZero && parsed < 1))
+    usageError(`${name} must be a ${allowZero ? "non-negative" : "positive"} integer.`);
+  return parsed;
+}
+
+function imageInput(args: Args) {
+  const expectedGeneration = integerOption(args, "--expected-generation", { allowZero: true });
+  if (expectedGeneration === undefined) usageError(`--expected-generation is required.\nUsage: ${usage.image}`);
+  const templateRevision = integerOption(args, "--template-revision");
+  const goldenId = single(args, "--golden");
+  if ((templateRevision === undefined) === (goldenId === undefined))
+    usageError(`Choose exactly one of --template-revision or --golden.\nUsage: ${usage.image}`);
+  if (goldenId !== undefined && !operations.get.input.path.id.safeParse(goldenId).success)
+    usageError("--golden must be a snapshot UUID.");
+  return goldenId !== undefined
+    ? ({ kind: "golden", expectedGeneration, goldenId } as const)
+    : ({ kind: "template", expectedGeneration, templateRevision: templateRevision! } as const);
+}
+
+function imageRequestBody(current: DurableAgent, choice: ReturnType<typeof imageInput>) {
+  const isTemplate = current.templateId !== null && current.templateRevision !== null && current.goldenId === null;
+  const isGolden = current.goldenId !== null && current.templateId === null && current.templateRevision === null;
+  if (!isTemplate && !isGolden)
+    throw new ArmadaApiError("unknown_response", 200, "Armada returned a durable agent with an invalid image source.");
+
+  if (isTemplate) {
+    if (choice.kind !== "template")
+      usageError("This durable agent uses a template; pass --template-revision instead of --golden.");
+    const parsed = updateDurableAgentImageRequest.safeParse({
+      expectedGeneration: choice.expectedGeneration,
+      expected: { templateId: current.templateId, templateRevision: current.templateRevision },
+      target: { templateId: current.templateId, templateRevision: choice.templateRevision },
+    });
+    if (!parsed.success) usageError(`Invalid durable agent image update.\nUsage: ${usage.image}`);
+    return parsed.data;
+  }
+
+  if (choice.kind !== "golden")
+    usageError("This durable agent uses a snapshot; pass --golden instead of --template-revision.");
+  const parsed = updateDurableAgentImageRequest.safeParse({
+    expectedGeneration: choice.expectedGeneration,
+    expected: { goldenId: current.goldenId },
+    target: { goldenId: choice.goldenId },
+  });
+  if (!parsed.success) usageError(`Invalid durable agent image update.\nUsage: ${usage.image}`);
+  return parsed.data;
 }
 
 function createInput(args: Args) {
@@ -127,6 +177,7 @@ Manage durable agents on the direct Armada server.
   create   Register an agent from a snapshot or launch template.
   ls       List agents in the selected organization.
   get      Read an agent by UUID.
+  image    Change a sleeping agent's template revision or snapshot.
   send     Queue an event for an agent.
   archive  Archive an agent and remove its state volume.
 
@@ -146,6 +197,12 @@ List agents in the selected organization. JSON output contains an agents array.
     "durable get": `Usage: ${usage.get}
 Read metadata for the given durable agent UUID. Use --json for all fields.
 `,
+    "durable image": `Usage: ${usage.image}
+Move a sleeping or failed, detached durable agent to another revision of its
+template (--template-revision) or another snapshot (--golden) in the same
+Modal workspace, app and environment, preserving its state volume and identity.
+Owner-only. --expected-generation is required for compare-and-set.
+`,
     "durable send": `Usage: ${usage.send}
 Queue an event and return its ID and delivery status. Pass a JSON value in
 --payload or use --payload - to read JSON from stdin. Save the key before
@@ -162,13 +219,25 @@ permanent state deletion.
   requireKnownSubcommand: true,
   useSelectedOrg: true,
   async run([verb, ...argv], { auth, deps, io }) {
-    if (verb !== "create" && verb !== "ls" && verb !== "get" && verb !== "send" && verb !== "archive")
+    if (
+      verb !== "create" &&
+      verb !== "ls" &&
+      verb !== "get" &&
+      verb !== "image" &&
+      verb !== "send" &&
+      verb !== "archive"
+    )
       usageError("Run armada durable --help.");
-    const args = parseArgs(argv, [...createFlags, "--type", "--payload"], ["--yes"]);
+    const args = parseArgs(
+      argv,
+      [...createFlags, "--type", "--payload", "--golden", "--expected-generation"],
+      ["--yes"],
+    );
     acceptedOptions(args, `durable ${verb}`, [
       "--org",
       "--json",
       ...(verb === "create" ? createFlags : []),
+      ...(verb === "image" ? imageFlags : []),
       ...(verb === "send" ? ["--type", "--payload", "--idempotency-key"] : []),
       ...(verb === "archive" ? ["--yes"] : []),
     ]);
@@ -201,6 +270,13 @@ permanent state deletion.
     if (verb === "get") {
       const agent = checked(operations.get.output, await (await client()).get(target));
       write(agent, (value) => agentTable([value]));
+    } else if (verb === "image") {
+      const choice = imageInput(args);
+      const durable = await client();
+      const current = checked(operations.get.output, await durable.get(target));
+      const body = imageRequestBody(current, choice);
+      const updated = checked(operations.updateImage.output, await durable.updateImage({ ...target, ...body }));
+      write(updated, (value) => agentTable([value]));
     } else if (verb === "send") {
       const body = await eventInput(args, deps.readStdin);
       const receipt = checked(operations.enqueueEvent.output, await (await client()).send({ ...target, ...body }));
