@@ -1,5 +1,12 @@
 # Changelog
 
+## [14.25.2](https://github.com/The-Vibe-Company/armada/compare/v14.25.1...v14.25.2) (2026-12-22)
+
+
+### Bug Fixes
+
+* **server:** retain Modal disks after failed Git capture ([#4785](https://github.com/The-Vibe-Company/armada/issues/4785)) ([d7836c5](https://github.com/The-Vibe-Company/armada/commit/d7836c57552170acfd534a196d2621d81ca35af8))
+
 ## [14.25.1](https://github.com/The-Vibe-Company/armada/compare/v14.25.0...v14.25.1) (2026-12-21)
 
 
