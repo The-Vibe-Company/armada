@@ -1,5 +1,12 @@
 # Changelog
 
+## [14.25.3](https://github.com/The-Vibe-Company/armada/compare/v14.25.2...v14.25.3) (2026-12-22)
+
+
+### Bug Fixes
+
+* **server:** finish idle runtime and host polls during shutdown ([#4787](https://github.com/The-Vibe-Company/armada/issues/4787)) ([d625520](https://github.com/The-Vibe-Company/armada/commit/d625520eadfaf0d4d7b129c98ed058cc71fe6851))
+
 ## [14.25.2](https://github.com/The-Vibe-Company/armada/compare/v14.25.1...v14.25.2) (2026-12-22)
 
 
