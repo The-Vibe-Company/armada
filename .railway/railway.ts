@@ -1,22 +1,30 @@
-import { defineRailway, project, service } from "railway/iac";
+import { defineRailway, github, project, service } from "railway/iac";
 
-// Own only the server settings, not other services in the Railway project.
 export const partial = "armada-server";
+
+const targets = new Map([
+  ["staging", { id: "457c425e-40ca-4a0e-b38f-42f6f2a573bf", branch: "main" }],
+  ["production", { id: "44fcca41-792d-44a1-98dc-3baf2fc40575", branch: null }],
+]);
 
 export default defineRailway((ctx) => {
   const name = process.env.ARMADA_RAILWAY_SERVICE_NAME;
-  if (!name || !ctx.projectName) {
-    throw new Error(
-      "Link the target Railway project/environment and set ARMADA_RAILWAY_SERVICE_NAME to the existing server service name.",
-    );
+  const target = targets.get(ctx.environmentName ?? "");
+  if (
+    name !== "armada-mcp" ||
+    ctx.projectName !== "armada" ||
+    ctx.projectId !== "c2f9ded9-2646-402d-9f7d-6048b2dde383" ||
+    !target ||
+    target.id !== ctx.environmentId
+  ) {
+    throw new Error("The linked project, environment and service must match the reviewed Armada deployment.");
   }
   return {
-    // The CLI reads this project-level policy; variables stay owner-managed.
     variables: { managed: false },
     ...project(ctx.projectName, {
       resources: [
         service(name, {
-          // Deliberately omit source: Actions uploads the validated source SHA.
+          source: github("The-Vibe-Company/armada", { branch: target.branch }),
           build: { builder: "DOCKERFILE", dockerfilePath: "Dockerfile" },
           deploy: {
             healthcheckPath: "/healthz",
