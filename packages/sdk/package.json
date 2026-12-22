@@ -1,6 +1,6 @@
 {
   "name": "@armada/sdk",
-  "version": "14.25.3",
+  "version": "14.25.4",
   "private": true,
   "type": "module",
   "exports": {

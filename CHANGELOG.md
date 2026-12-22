@@ -1,5 +1,12 @@
 # Changelog
 
+## [14.25.4](https://github.com/The-Vibe-Company/armada/compare/v14.25.3...v14.25.4) (2026-12-22)
+
+
+### Bug Fixes
+
+* **railway:** preserve GitHub sources during server settings cutover ([#4789](https://github.com/The-Vibe-Company/armada/issues/4789)) ([3a70d48](https://github.com/The-Vibe-Company/armada/commit/3a70d486b5c2158233905e9e77e82c24e2457215))
+
 ## [14.25.3](https://github.com/The-Vibe-Company/armada/compare/v14.25.2...v14.25.3) (2026-12-22)
 
 
