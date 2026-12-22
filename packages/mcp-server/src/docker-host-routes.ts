@@ -171,6 +171,7 @@ export function createDockerHostRoutes(
     publicUrl?: string;
     snapshots?: DockerSnapshots;
     clock?: DockerHostPollClock;
+    pollShutdown?: AbortSignal;
     log?: (line: string) => void;
     configureRequestTimeout?: (request: Request, seconds: number) => void;
   } = {},
@@ -555,18 +556,21 @@ export function createDockerHostRoutes(
           try {
             const result = await poll(true);
             if (!wake || result.job || result.restoreRecovery) return result;
+            const idle = options.pollShutdown
+              ? AbortSignal.any([request.signal, options.pollShutdown])
+              : request.signal;
             // Recheck every second with a read-only probe; the full poll above
             // (host reconciliation, heartbeat and claim writes) runs again only
             // when something may be ready, not once a second per idle host.
-            while (!request.signal.aborted) {
+            while (!idle.aborted) {
               const remaining = holdUntil - clock.now();
               if (remaining <= 0) break;
               // Either dispatch after a positive probe or refresh metadata at
               // timeout. Both paths spend at most one more host transaction.
-              await wake.wait(request.signal, Math.min(1000, remaining), clock.wait.bind(clock));
-              if (request.signal.aborted) break;
+              await wake.wait(idle, Math.min(1000, remaining), clock.wait.bind(clock));
+              if (idle.aborted) break;
               if (
-                await store.mayHaveWork(
+                (await store.mayHaveWork(
                   token,
                   installationId,
                   skipSnapshots,
@@ -575,7 +579,8 @@ export function createDockerHostRoutes(
                   supportsRestore,
                   supportsMachineBootstrap,
                   hasLimits,
-                )
+                )) &&
+                !idle.aborted
               )
                 return poll(false);
             }

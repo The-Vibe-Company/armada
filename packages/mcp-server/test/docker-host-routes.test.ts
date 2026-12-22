@@ -961,6 +961,70 @@ test("a held host poll returns a locally enqueued job with the clock frozen", as
   expect(await response.json()).toMatchObject({ held: true, job: { requestId: jobId, operation: "create" } });
 });
 
+test.each(["wait", "probe"] as const)(
+  "server drain finishes an idle host poll during %s with fresh metadata",
+  async (phase) => {
+    const { store, userId, orgId, authenticate, post } = await fixture();
+    const ticket = await store.issueRegistration({ userId, orgId });
+    const installationId = randomUUID();
+    const host = await store.exchangeRegistration(ticket.registrationToken, installationId);
+    const drain = new AbortController();
+    let probes = 0;
+    let waits = 0;
+    let interrupted = false;
+    let claims = 0;
+    let finishes = 0;
+    const route = createDockerHostRoutes(
+      {
+        ...store,
+        pollHost(...args) {
+          claims++;
+          return store.pollHost(...args);
+        },
+        async mayHaveWork() {
+          probes++;
+          drain.abort();
+          return true;
+        },
+        finishPoll(...args) {
+          finishes++;
+          return store.finishPoll(...args);
+        },
+      },
+      authenticate,
+      {
+        pollShutdown: drain.signal,
+        clock: {
+          now: () => waits * 1000,
+          async wait(_ms, signal) {
+            waits++;
+            if (phase === "wait") {
+              drain.abort();
+              interrupted = signal.aborted;
+            }
+          },
+        },
+      },
+    );
+    const response = await post(
+      "/api/docker-host/poll",
+      host.hostToken,
+      { installationId, version: "2.51.0", waitSeconds: 20 },
+      {},
+      route,
+    );
+    expect(response.status).toBe(200);
+    expect([waits, interrupted, probes, claims, finishes]).toEqual([
+      1,
+      phase === "wait",
+      phase === "wait" ? 0 : 1,
+      1,
+      1,
+    ]);
+    expect(await response.json()).toMatchObject({ held: true, job: null, pendingStarts: [], targetVersion: VERSION });
+  },
+);
+
 test("a held host poll answers as soon as work appears and never beyond its hold", async () => {
   let time = 0;
   let idleDeadline = 10_000;

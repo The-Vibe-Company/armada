@@ -130,6 +130,7 @@ export function createRuntimeCommands(
   authority: ReturnType<typeof createRuntimeEnrolments>,
   key: string,
   time: Clock = clock,
+  pollShutdown?: AbortSignal,
 ) {
   async function enqueueCommand(
     ownerId: string,
@@ -814,6 +815,8 @@ export function createRuntimeCommands(
       if (!record(value) || value.epoch !== epoch || Object.keys(value).some((k) => k !== "epoch"))
         throw new RuntimeCommandConflict();
       const deadline = time.now() + 20000;
+      const idle = pollShutdown ? AbortSignal.any([request.signal, pollShutdown]) : request.signal;
+      const draining = () => pollShutdown?.aborted && !request.signal.aborted;
       while (!request.signal.aborted) {
         let wake: ReturnType<typeof runtimeWakes.watch> | undefined;
         let boundId: string | undefined;
@@ -830,7 +833,8 @@ export function createRuntimeCommands(
           const remaining = deadline - time.now();
           if (response.command) {
             if (expired(response.command.requestId)) {
-              if (remaining <= 0) return Response.json({ epoch: response.epoch, command: null }, { headers });
+              if (remaining <= 0 || draining())
+                return Response.json({ epoch: response.epoch, command: null }, { headers });
               continue;
             }
             logWorkspaceCommand(
@@ -843,11 +847,12 @@ export function createRuntimeCommands(
           }
           if (remaining <= 0) return Response.json(response, { headers });
           const revalidate = Math.min(deadline, time.now() + 5000);
-          while (wake && boundId && !request.signal.aborted) {
+          while (wake && boundId && !idle.aborted) {
             const wait = Math.min(runtimeWakes.isNotifyHealthy() ? 2000 : 1000, revalidate - time.now());
-            if (wait <= 0 || (await wake.wait(request.signal, wait, time.wait.bind(time)))) break;
-            if (request.signal.aborted || time.now() >= revalidate || (await pendingHead(boundId, epoch))) break;
+            if (wait <= 0 || (await wake.wait(idle, wait, time.wait.bind(time)))) break;
+            if (idle.aborted || time.now() >= revalidate || (await pendingHead(boundId, epoch))) break;
           }
+          if (draining()) return Response.json(response, { headers });
         } finally {
           wake?.close();
         }

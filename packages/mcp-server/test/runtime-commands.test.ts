@@ -552,6 +552,36 @@ test("a held runtime poll returns a locally enqueued command with the clock froz
   expect(await response.json()).toEqual({ epoch: active.epoch, command });
 });
 
+test("server drain releases an authenticated idle runtime poll and preserves selected commands", async () => {
+  const f = await fixture();
+  const { runtimeToken, epoch } = await f.enrol();
+  const drain = new AbortController();
+  let waits = 0;
+  let interrupted = false;
+  const commands = createRuntimeCommands(
+    f.authority,
+    ENCRYPTION_KEY,
+    {
+      now: () => waits * 1000,
+      async wait(_ms, signal) {
+        waits++;
+        drain.abort();
+        interrupted = signal.aborted;
+      },
+    },
+    drain.signal,
+  );
+  const poll = (token = runtimeToken) => f.request("poll", token, epoch, { epoch }, commands);
+  const idle = await poll();
+  expect(idle.status).toBe(200);
+  expect(await idle.json()).toEqual({ epoch, command: null });
+  expect([waits, interrupted]).toEqual([1, true]);
+  expect((await poll("invalid")).status).toBe(401);
+  const command = f.command("selected-before-shutdown");
+  await f.bridge().enqueue(f.people.owner, command);
+  expect(await (await poll()).json()).toEqual({ epoch, command });
+});
+
 test("empty polls release the transaction while waiting and private routes/grants reject malformed authority", async () => {
   const f = await fixture();
 
@@ -2161,6 +2191,54 @@ test.each(["resources", "outputs"])(
     expect(await response.json()).toEqual({ epoch, command: null });
   },
 );
+
+test("a client disconnect wins when a selected read expires during server drain", async () => {
+  const f = await fixture();
+  const { epoch, runtimeToken } = await f.enrol();
+  await f.bridge().enqueue(f.people.owner, {
+    version: 1,
+    sandboxId: f.id,
+    requestId: "resources_5000_delayed",
+    op: "resourceObservation",
+  });
+  const client = new AbortController();
+  const drain = new AbortController();
+  let time = 4999;
+  const authority = createRuntimeEnrolments(
+    {
+      query: f.sql.query,
+      transaction: (work) =>
+        f.sql.transaction!(async (tx) => {
+          const result = await work(tx);
+          time = 5000;
+          client.abort();
+          drain.abort();
+          return result;
+        }),
+    },
+    ENCRYPTION_KEY,
+  );
+  const bridge = createRuntimeCommands(
+    authority,
+    ENCRYPTION_KEY,
+    {
+      now: () => time,
+      async wait(ms) {
+        time += ms;
+      },
+    },
+    drain.signal,
+  );
+  const response = await bridge.route(
+    new Request("https://armada.example/api/runtime/poll", {
+      method: "POST",
+      headers: { authorization: `Bearer ${runtimeToken}`, "x-armada-runtime-epoch": epoch },
+      body: JSON.stringify({ epoch }),
+      signal: client.signal,
+    }),
+  );
+  expect(response?.status).toBe(499);
+});
 
 test("idle HTTP delivery revalidates the session periodically without locking on every timer", async () => {
   const f = await fixture();

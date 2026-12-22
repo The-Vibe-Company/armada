@@ -102,7 +102,11 @@ export interface ServerOptions {
   logError?: (line: string) => void;
 }
 
-export async function createServerServices(env: Record<string, string | undefined>, options: ServerOptions) {
+export async function createServerServices(
+  env: Record<string, string | undefined>,
+  options: ServerOptions,
+  shutdown: AbortSignal,
+) {
   const {
     config,
     sql,
@@ -123,7 +127,7 @@ export async function createServerServices(env: Record<string, string | undefine
   const jobs = createJobsStore(sql, config.encryptionKey);
   const webhooks = createOutboundWebhooks(sql, config.encryptionKey, config.dashboardUrl);
   const runtimeEnrolments = createRuntimeEnrolments(sql, config.encryptionKey);
-  const runtimeCommands = createRuntimeCommands(runtimeEnrolments, config.encryptionKey);
+  const runtimeCommands = createRuntimeCommands(runtimeEnrolments, config.encryptionKey, undefined, shutdown);
   const runtimeCheckpoint = createRuntimeCheckpoint(sql, config.encryptionKey, runtimeCommands, {
     docker: dockerEnabled,
   });
@@ -487,6 +491,8 @@ export async function createServerServices(env: Record<string, string | undefine
     sandboxLogProviders[sandbox.provider](sandbox, caller);
   const deviceLogin = deviceLoginFromConfig(sql, config.dashboardUrl, env);
   const control: ConfiguredControlOptions = {
+    eventStreamShutdown: shutdown,
+    stopAdmissionShutdown: shutdown,
     ...(MODEL_CREDENTIAL_KINDS.some((kind: string) => kind === "antigravity")
       ? {
           antigravityLogin: createAntigravityLogin((signal) =>
@@ -665,6 +671,7 @@ export async function createServerServices(env: Record<string, string | undefine
   return {
     env,
     options,
+    shutdown,
     config,
     sql,
     handlerOptions,
