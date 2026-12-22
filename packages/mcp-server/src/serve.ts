@@ -18,11 +18,9 @@ export { bunSql } from "./sql.ts";
 type ServerSocketData = ({ kind: "channel" } & RuntimeSocketData) | RelaySocketData | PreviewWsSocketData;
 
 export async function startServer(env: Record<string, string | undefined>, options: ServerOptions = {}) {
-  const services = await createServerServices(env, options);
+  const shutdown = new AbortController();
+  const services = await createServerServices(env, options, shutdown.signal);
   const { config, control, runtimeSockets, relayHub, relayPreview } = services;
-  const eventStreamShutdown = new AbortController();
-  control.eventStreamShutdown = eventStreamShutdown.signal;
-  control.stopAdmissionShutdown = eventStreamShutdown.signal;
   const assembly = assembleServer(services);
   let configureRequestTimeout: ((request: Request, seconds: number) => void) | undefined;
   const handler = createHandler({
@@ -141,7 +139,7 @@ export async function startServer(env: Record<string, string | undefined>, optio
     closeAntigravityLogin: () => control.antigravityLogin?.shutdown(),
     beginDrain: () => {
       requestDrain.beginDrain();
-      eventStreamShutdown.abort();
+      shutdown.abort();
       workers.stop();
     },
     workersDone: workers.done,

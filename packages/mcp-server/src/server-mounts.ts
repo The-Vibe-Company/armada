@@ -36,6 +36,7 @@ export const dockerMounts: MountFactory = (services, configureRequestTimeout) =>
     ...(env.ARMADA_DOCKER_HOSTS === "1"
       ? [
           createDockerHostRoutes(createDockerHostStore(sql, config.encryptionKey), authenticate(services), {
+            pollShutdown: services.shutdown,
             placement: dockerLaunchEnabled,
             ...(options.log ? { log: options.log } : {}),
             configureRequestTimeout,

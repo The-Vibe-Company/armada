@@ -33,7 +33,10 @@ shutdown implementation, **not a measured routing-propagation guarantee**:
 - t=0 through t<25, measured from the old process receiving SIGTERM: Armada stops
   admission (late requests get 503 + Retry-After if they reach its handler),
   signals workers to stop, and closes runtime WebSockets with code 1012 so
-  runtimes can reconnect. It lets admitted handlers and POST tool-response
+  runtimes can reconnect. Idle runtime and Docker host polls finish early
+  with their normal authenticated responses. Host polls still refresh idle
+  metadata. Already selected commands, jobs and recovery receipts are returned.
+  It lets admitted handlers and POST tool-response
   streams finish, closes MCP/idle GET streams, completes native HTTP shutdown,
   then closes SQL. A turn can still be running when its transport disconnects.
   Overlap and draining do not guarantee uninterrupted event delivery across
