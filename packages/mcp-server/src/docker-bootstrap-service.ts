@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import type { GoldenActor, LaunchCredentialResolver, Sql } from "@armada/core";
 import { HARNESS_KINDS } from "@armada/core";
 import type { MachineIdentity } from "@armada/core/server";
-import { decryptSecret } from "@armada/core/server";
+import { decryptSecret, retainFailureDiagnostic } from "@armada/core/server";
 import { requirePublishedRuntimeArchitecture } from "../../agent-runtime/src/publication.ts";
 import { type BootstrapDescriptor, dockerMachineJobId, parseDockerHostJob } from "../../core/src/docker-host-job.ts";
 import { DockerHostDraining, DockerHostFull, DockerLimitsRefused } from "./docker-capacity.ts";
@@ -228,7 +228,7 @@ export function createDockerBootstrapService(sql: Sql, key: string, options: Opt
         error instanceof DockerLimitsRefused
       )
         throw error;
-      return deny();
+      throw retainFailureDiagnostic(new DockerBootstrapDenied(), error);
     }
   }
   async function prepareResume(actor: Actor, sandboxId: string, launch = false) {

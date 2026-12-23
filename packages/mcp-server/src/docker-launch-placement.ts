@@ -1259,7 +1259,9 @@ export function createDockerLaunchPlacement(sql: Sql, key: string, options: Opti
       `
       select s.docker_installation_id,
         exists(select 1 from public.runtime_enrolments e where e.sandbox_id=s.id
-          and e.lifecycle_generation=s.lifecycle_generation and e.runtime_hash is not null) as enrolled,
+          and e.lifecycle_generation=s.lifecycle_generation and e.runtime_hash is not null)
+        and exists(select 1 from public.docker_host_jobs b where b.bound_sandbox_id=s.id
+          and b.bound_operation='create' and b.outcome='completed') as enrolled,
         exists(select 1 from public.docker_host_jobs b where b.bound_sandbox_id=s.id
           and b.bound_operation='bootstrap') as bootstrap_queued,
         exists(select 1 from public.docker_host_jobs b where b.bound_sandbox_id=s.id
