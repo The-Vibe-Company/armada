@@ -29,6 +29,7 @@ const done = { status: "done" } as const;
 export const pending = `from public.durable_agent_events where actor_id=$1 and org_id=$2 and status in ('queued','dispatched')`;
 export const WAKE_HEALTH_DEADLINE_MS = 5 * 60_000;
 export const MAX_UNHEALTHY_WAKES = 3;
+export const MAX_EVENT_DELIVERIES = 3;
 const UNHEALTHY = "durable_actor_unhealthy";
 type Sandbox = {
   id: string;
@@ -277,22 +278,32 @@ export function durableWorkers(
           });
         }
         const event = await first(
-          sql.query<{ id: string; idempotency_key: string; event_type: string; payload_enc: Uint8Array<ArrayBuffer> }>(
-            `select id,idempotency_key,event_type,payload_enc ${pending}
+          sql.query<{
+            id: string;
+            idempotency_key: string;
+            event_type: string;
+            payload_enc: Uint8Array<ArrayBuffer>;
+            attempts: number;
+          }>(
+            `select id,idempotency_key,event_type,payload_enc,attempts ${pending}
              and exists(select 1 ${pending} and id=$3) order by created_at,id limit 1`,
             [...ids, scope.eventId],
           ),
         );
         if (!event) return done;
+        const settled = event.id === scope.eventId ? done : retry();
         if (actor.status === "sleeping" || actor.status === "error")
           return commit(retry(), (tx, current) => store.set(tx, current, "waking", null, current.generation + 1));
+        if (sandbox?.stopped_at && actor.status === "running" && event.attempts < MAX_EVENT_DELIVERIES)
+          return commit(retry(), (tx, current) => store.set(tx, current, "sleeping", null));
         if (sandbox?.stopped_at && sandbox.unhealthy) {
-          if ((await unhealthyStreak()) < MAX_UNHEALTHY_WAKES)
-            return commit(retry(), (tx, current) => store.set(tx, current, "sleeping", null));
-          return commit(done, async (tx, current) => {
-            const cause = `The agent server did not become healthy on ${MAX_UNHEALTHY_WAKES} machines in a row.`;
-            await store.set(tx, current, "error", null);
+          const streak = await unhealthyStreak();
+          const replace = streak < MAX_UNHEALTHY_WAKES;
+          const cause = `The agent server did not become healthy on ${streak} ${streak === 1 ? "machine" : "machines in a row"}.`;
+          return commit(replace ? retry() : settled, async (tx, current) => {
+            await store.set(tx, current, replace ? "sleeping" : "error", null);
             await tx.query("update public.durable_agents set last_error=$3 where id=$1 and org_id=$2", [...ids, cause]);
+            if (replace) return;
             await tx.query(
               "update public.durable_agent_events set status='failed',last_error=$4 where actor_id=$1 and org_id=$2 and id=$3",
               [...ids, event.id, "actor_unhealthy"],
@@ -300,7 +311,7 @@ export function durableWorkers(
           });
         }
         if ((!sandbox && job.attempts > 3) || sandbox?.stopped_at || (sandbox?.launch_failed && !sandbox.machine))
-          return commit(done, async (tx, current) => {
+          return commit(settled, async (tx, current) => {
             await store.set(tx, current, "error", null);
             await store.eventStatus(tx, actor, event.id, "failed");
           });
@@ -392,7 +403,7 @@ export function durableWorkers(
           },
         });
         if (receipt?.id !== event.id || !["acked", "failed"].includes(String(receipt.status))) return retry();
-        return commit(event.id === scope.eventId ? done : retry(), async (tx) => {
+        return commit(settled, async (tx) => {
           await store.eventStatus(tx, actor, event.id, receipt.status === "acked" ? "acked" : "failed");
           const idleAt = new Date(now() + actor.idleTimeoutSeconds * 1000);
           await store.schedule(

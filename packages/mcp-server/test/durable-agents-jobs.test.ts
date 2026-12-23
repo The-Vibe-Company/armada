@@ -5,6 +5,7 @@ import { NotFoundError } from "modal";
 import {
   durableSource,
   durableWorkers,
+  MAX_EVENT_DELIVERIES,
   requestDurableIdle,
   WAKE_HEALTH_DEADLINE_MS,
 } from "../src/durable-agents-jobs.ts";
@@ -670,16 +671,104 @@ test("a wake that never turns healthy stops the machine and retries, and errors 
   const broken = await unhealthyWakes();
   const { f } = broken;
   const lost = await enqueue(f, f.actor, "lost");
+  const agentError = async () =>
+    (await first(f.db.query<{ last_error: string }>("select last_error from durable_agents where id=$1", [f.actor.id])))
+      ?.last_error;
   expect(await broken.failWake()).toBe("retry");
+  expect(await agentError()).toBe("The agent server did not become healthy on 1 machine.");
   expect(await broken.failWake()).toBe("retry");
   expect((await eventStatus(f, lost.id)).status).toBe("queued");
   expect(await broken.failWake()).toBe("done");
   expect(await f.read()).toMatchObject({ status: "error", activeSandboxId: null });
-  const cause = await first(
-    f.db.query<{ last_error: string }>("select last_error from durable_agents where id=$1", [f.actor.id]),
-  );
-  expect(cause?.last_error).toBe("The agent server did not become healthy on 3 machines in a row.");
+  expect(await agentError()).toBe("The agent server did not become healthy on 3 machines in a row.");
   expect(await eventStatus(f, lost.id)).toEqual({ status: "failed", last_error: "actor_unhealthy" });
   expect(await f.claim(DURABLE_WAKE)).toBeUndefined();
   expect(await machines(f, f.actor)).toHaveLength(3);
+});
+
+async function lose(f: Fixture, sandbox: string) {
+  const row = await first(
+    f.db.query<{ generation: string }>("select lifecycle_generation::text as generation from sandboxes where id=$1", [
+      sandbox,
+    ]),
+  );
+  const lost = await transitionSandbox(f.sql, {
+    sandboxId: sandbox,
+    expectedGeneration: row!.generation,
+    fromStates: ["ready", "running"],
+    toState: "failed",
+    actor: "lifecycle_runner",
+    code: "machine_lost",
+    effects: [],
+  });
+  expect(lost.kind).toBe("applied");
+  await f.db.query("update sandboxes set stopped_at=now() where id=$1", [sandbox]);
+}
+
+const newestFirst = async (f: Fixture, newer: string) =>
+  f.db.query(
+    `update jobs set run_after=case when strpos(idem_key,$2)>0 then '-infinity'::timestamptz else 'epoch' end
+     where kind=$1 and state='queued'`,
+    [DURABLE_WAKE, newer],
+  );
+
+test("an event whose machine stops is delivered on a new machine, at most three times", async () => {
+  const { f, state, step, wake } = await unhealthyWakes();
+  state.healthy = true;
+  await lose(f, await onMachine(f, f.actor, "running"));
+  const replayed = await enqueue(f, f.actor, "replayed");
+  expect(await step()).toBe("retry");
+  expect(await f.read()).toMatchObject({ status: "sleeping", activeSandboxId: null });
+  await wake();
+  expect(await step()).toBe("retry");
+  expect(await step()).toBe("done");
+  expect((await eventStatus(f, replayed.id)).status).toBe("acked");
+
+  await lose(f, (await f.read()).activeSandboxId!);
+  const poison = await enqueue(f, f.actor, "poison");
+  await f.db.query("update durable_agent_events set attempts=$2 where id=$1", [poison.id, MAX_EVENT_DELIVERIES]);
+  await newestFirst(f, poison.id);
+  expect(await step()).toBe("done");
+  expect(await f.read()).toMatchObject({ status: "error", activeSandboxId: null });
+  expect((await eventStatus(f, poison.id)).status).toBe("failed");
+});
+
+test("failing the oldest event leaves the newer one its job", async () => {
+  const stopped = await unhealthyWakes();
+  stopped.state.healthy = true;
+  await lose(stopped.f, await onMachine(stopped.f, stopped.f.actor, "waking"));
+  const older = await enqueue(stopped.f, stopped.f.actor, "older");
+  const newer = await enqueue(stopped.f, stopped.f.actor, "newer");
+  await newestFirst(stopped.f, newer.id);
+  expect(await stopped.step()).toBe("retry");
+  expect((await eventStatus(stopped.f, older.id)).status).toBe("failed");
+  await newestFirst(stopped.f, newer.id);
+  await stopped.wake();
+  expect(await stopped.step()).toBe("retry");
+  expect(await stopped.step()).toBe("done");
+  expect((await eventStatus(stopped.f, newer.id)).status).toBe("acked");
+
+  const { f, failWake } = await unhealthyWakes();
+  const lost = await enqueue(f, f.actor, "lost");
+  const kept = await enqueue(f, f.actor, "kept");
+  await newestFirst(f, kept.id);
+  expect(await failWake()).toBe("retry");
+  expect(await failWake()).toBe("retry");
+  expect(await failWake()).toBe("retry");
+  expect((await eventStatus(f, lost.id)).status).toBe("failed");
+  expect((await eventStatus(f, kept.id)).status).toBe("queued");
+});
+
+test("two expired wakes queued before the agent id existed do not block the queue", async () => {
+  const f = await fixture();
+  const other = await agent(f, "legacy");
+  await enqueue(f, f.actor, "legacy-one");
+  await enqueue(f, other, "legacy-two");
+  await f.db.query(
+    `update jobs set state='leased',lease_owner=$2,lease_epoch=1,lease_until='-infinity',run_after='-infinity',
+       durable_actor_id=null where kind=$1`,
+    [DURABLE_WAKE, crypto.randomUUID()],
+  );
+  expect(await f.jobs.claim(DURABLE_WAKE, f.owner, 30, f.concurrency)).toBeDefined();
+  expect(await f.jobs.claim(DURABLE_WAKE, f.owner, 30, f.concurrency)).toBeUndefined();
 });

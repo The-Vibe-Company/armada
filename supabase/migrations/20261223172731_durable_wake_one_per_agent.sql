@@ -1,7 +1,8 @@
 -- Durable wake jobs run in parallel across agents but one at a time per agent.
 -- The job row carries the agent id so the claim can see it without decrypting
 -- the payload. Rows queued before this column existed have no id: such a row
--- is claimed only when no other wake job is leased, and blocks all others.
+-- is claimed only when no other wake job holds a live lease, and blocks all
+-- others while its own lease is live.
 begin;
 
 set local lock_timeout = '2s';
@@ -101,12 +102,14 @@ begin
       end if;
 
       if v_kind = 'durable_wake' then
-        -- The kind lock above serializes claimers. Expired leases count: only
-        -- the existing leased row can be taken over.
+        -- The kind lock above serializes claimers. For the same agent, expired
+        -- leases count: only the existing leased row can be taken over. Without
+        -- an id only live leases count, or two expired rows would block each other.
         perform 1 from public.jobs
           where kind = 'durable_wake' and id <> candidate.id and state = 'leased'
-            and (candidate.durable_actor_id is null or durable_actor_id is null
-              or durable_actor_id = candidate.durable_actor_id);
+            and (durable_actor_id = candidate.durable_actor_id
+              or ((candidate.durable_actor_id is null or durable_actor_id is null)
+                and lease_until > clock_timestamp()));
         if found then
           continue;
         end if;
