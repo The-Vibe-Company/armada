@@ -269,9 +269,10 @@ test("concurrent events request one stop, yield to the reconciler and settle onc
   expect(await f.liveJobs("stop")).toBe(0);
   await f.db.query("update sandboxes set reconcile_lease_until=null where id=$1", [sandbox]);
 
-  const [first, second] = [await f.claim(DURABLE_WAKE, 2), await f.claim(DURABLE_WAKE, 2)];
-  const results = await Promise.all([f.run(first), f.run(second)]);
-  await Promise.all([f.finish(first, results[0]), f.finish(second, results[1])]);
+  const first = await f.claim(DURABLE_WAKE, 2);
+  expect(await f.claim(DURABLE_WAKE, 2)).toBeUndefined();
+  await f.finish(first);
+  await f.step(DURABLE_WAKE);
   expect(await f.liveJobs("stop")).toBe(1);
   expect(await f.actorRow(actor.id)).toMatchObject({ status: "waking", active_sandbox_id: sandbox });
 
