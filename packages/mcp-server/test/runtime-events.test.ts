@@ -5,9 +5,12 @@ import { join } from "node:path";
 import { createMemoryAuthStore, generateToken, sha256Hex } from "@armada/auth";
 import type { AgentEvent } from "@armada/core";
 import { streamSandboxEvents } from "@armada/core/contract";
+import type { Sql } from "@armada/core/server";
 import * as coreServer from "@armada/core/server";
 import { createUsagePricingContext, decryptSecret, encryptSecret } from "@armada/core/server";
 import { type IngestClient, Journal, Runner } from "../../agent-runtime/src/index.ts";
+import { admitLaunchAccount } from "../src/account-capacity.ts";
+import { UNKNOWN_RESET_RETRY_MS } from "../src/account-exhaustion.ts";
 import { type ControlOptions, handleControlRequest } from "../src/control.ts";
 import { createSqlData } from "../src/data.ts";
 import { createEventFeed } from "../src/event-feed.ts";
@@ -1518,9 +1521,17 @@ test("runtime batches survive a deploy handover exactly once in event_log and th
   }
 });
 
-async function accountEventFixture() {
+async function accountEventFixture(kind?: "claude_oauth" | "codex_auth") {
   const f = await fixture();
   const account = { id: f.openaiCredentialId, version: 1 };
+  if (kind) {
+    const added = await f.db.query<{ id: string }>(
+      `insert into credentials(scope,owner_id,kind,name,value_enc)
+       select 'org',s.org_id,$2::public.credential_kind,'Plan',$3 from sandboxes s where s.id=$1 returning id`,
+      [f.id, kind, await encryptSecret("placeholder", ENCRYPTION_KEY)],
+    );
+    account.id = added.rows[0]!.id;
+  }
   await f.db.query("update sandboxes set credential_id=$2, credential_version=$3 where id=$1", [
     f.id,
     account.id,
@@ -1586,6 +1597,69 @@ test("a mid-turn provider retry leaves the account binding and health intact", a
   expect((await f.db.query("select credential_id,credential_version from sandboxes where id=$1", [f.id])).rows).toEqual(
     [{ credential_id: f.account.id, credential_version: f.account.version }],
   );
+});
+
+test("an API key's usage limit with no known reset refuses its next launch, then lets it try again", async () => {
+  const f = await accountEventFixture();
+  const at = Date.parse("2027-01-01T12:00:00.000Z");
+  const failed = {
+    id: "failed",
+    at: at + 1,
+    kind: "prompt" as const,
+    promptId: "p",
+    text: "",
+    status: "failed" as const,
+  };
+  await expect(
+    f.send([exhaustion(1, at, { code: "usage_limit_exceeded" }), { sequence: 2, event: failed }]),
+  ).resolves.toEqual({ acknowledgedSequence: 2 });
+  const retryAt = new Date(at + UNKNOWN_RESET_RETRY_MS).toISOString();
+  const binding = { credentialId: f.account.id, credentialVersion: f.account.version };
+  const admit = (now: number) =>
+    f.db.transaction((tx) =>
+      admitLaunchAccount({ query: (q, v) => tx.query(q, v) } as Sql, binding, f.id, undefined, () => now),
+    );
+  await expect(admit(at + 2)).rejects.toMatchObject({
+    code: "conflict",
+    message: expect.stringMatching(new RegExp(`^Account .+ is exhausted until ${retryAt}\\.$`)),
+  });
+  await expect(admit(at + UNKNOWN_RESET_RETRY_MS)).resolves.toBeUndefined();
+});
+
+test.each(["claude_oauth", "codex_auth"] as const)(
+  "an undated limit of a %s account does not refuse its next launch",
+  async (kind) => {
+    const f = await accountEventFixture(kind);
+    const at = Date.parse("2027-01-01T12:00:00.000Z");
+    await expect(f.send([exhaustion(1, at, { code: "usage_limit_exceeded" })])).resolves.toEqual({
+      acknowledgedSequence: 1,
+    });
+    await expect(
+      f.db.transaction((tx) =>
+        admitLaunchAccount(
+          { query: (q, v) => tx.query(q, v) } as Sql,
+          { credentialId: f.account.id, credentialVersion: f.account.version },
+          f.id,
+          undefined,
+          () => at + 60_000,
+        ),
+      ),
+    ).resolves.toBeUndefined();
+  },
+);
+
+test("a successful turn records no account exhaustion", async () => {
+  const f = await accountEventFixture();
+  const finished = {
+    id: "done",
+    at: 100,
+    kind: "prompt" as const,
+    promptId: "p",
+    text: "",
+    status: "finished" as const,
+  };
+  await expect(f.send([{ sequence: 1, event: finished }])).resolves.toEqual({ acknowledgedSequence: 1 });
+  expect((await f.db.query("select * from account_exhaustion")).rows).toEqual([]);
 });
 
 test("a provider reset outside PostgreSQL's ISO calendar still acknowledges the journal", async () => {

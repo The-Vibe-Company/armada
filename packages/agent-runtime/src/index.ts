@@ -3,7 +3,7 @@ export { AntigravityDriver } from "./antigravity.ts";
 export { ClaudeDriver } from "./claude.ts";
 export { CodexDriver } from "./codex.ts";
 export * from "./durable-actor-driver.ts";
-export { HarnessError, type HarnessErrorCode } from "./errors.ts";
+export { HARNESS_ERROR_CODES, HarnessError, type HarnessErrorCode } from "./errors.ts";
 export { validateExecEnvironment } from "./exec-env.ts";
 export { Journal } from "./journal.ts";
 export { validateMcpConfiguration } from "./mcp.ts";

@@ -1,4 +1,5 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
+import { HARNESS_ERROR_CODES, type HarnessErrorCode } from "@armada/agent-runtime";
 import type { Sql } from "@armada/core/server";
 import { type Actor, durableStore, first, hash } from "./durable-agents-store.ts";
 import { scopedRuntimeSql } from "./runtime-enrolment.ts";
@@ -16,7 +17,18 @@ export function childKey(key: string, parent: Parent, request: string) {
   return `actor:${parent.id}:${digest}:${childSignature(key, parent, digest)}`;
 }
 
-export async function durableChildCompleted(tx: Sql, key: string, sandboxId: string, status: string) {
+export function childFailureReason(reason: string | undefined) {
+  const code = reason?.split(":")[0];
+  return HARNESS_ERROR_CODES.find((known) => known === code) ?? ("harness_failed" satisfies HarnessErrorCode);
+}
+
+export async function durableChildCompleted(
+  tx: Sql,
+  key: string,
+  sandboxId: string,
+  status: string,
+  failureReason?: string,
+) {
   const child = await first(
     tx.query<{ org_id: string; actor_id: string; client_key: string; template_id: string }>(
       `select s.org_id,r.actor_id,r.client_key,r.template_id from public.sandboxes s
@@ -38,5 +50,9 @@ export async function durableChildCompleted(tx: Sql, key: string, sandboxId: str
     actor.status !== "archived" &&
     actor.allowedChildTemplates.includes(child.template_id)
   )
-    await store.event(tx, actor, hash(`child:${sandboxId}`), "child.completed", { sandboxId, status });
+    await store.event(tx, actor, hash(`child:${sandboxId}`), "child.completed", {
+      sandboxId,
+      status,
+      ...(status === "failed" ? { reason: childFailureReason(failureReason) } : {}),
+    });
 }

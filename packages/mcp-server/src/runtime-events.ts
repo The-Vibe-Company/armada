@@ -291,7 +291,7 @@ export function createRuntimeEvents(
             item.promptId,
             item.status,
           ]);
-          await durableChildCompleted(tx, key, scope.sandboxId, item.status);
+          await durableChildCompleted(tx, key, scope.sandboxId, item.status, item.reason);
         }
       }
       await recordAccountExhaustion(tx, scope.sandboxId, fresh);

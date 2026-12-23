@@ -7,10 +7,21 @@ import type { HarnessErrorCode } from "./errors.ts";
  */
 const OUTPUT_LIMIT_MESSAGE = "Incomplete response returned, reason: max_output_tokens";
 
+export const CODEX_USAGE_LIMIT_CODES: readonly string[] = [
+  "usageLimitExceeded",
+  "apiKeySpendLimitExceeded",
+  "projectSpendLimitExceeded",
+  "organizationSpendLimitExceeded",
+];
+
+export function codexUsageLimit(code: string | undefined) {
+  return code !== undefined && CODEX_USAGE_LIMIT_CODES.includes(code);
+}
+
 /** Map a Codex terminal error to the closed Armada reason without exposing native text. */
 export function codexTurnFailureCode(code: string | undefined, message: string | undefined): HarnessErrorCode {
   if (code === "unauthorized") return "authentication_failed";
-  if (code === "usageLimitExceeded" || code === "sessionBudgetExceeded") return "usage_limit_exceeded";
+  if (codexUsageLimit(code) || code === "sessionBudgetExceeded") return "usage_limit_exceeded";
   if (code === "rateLimitExceeded") return "rate_limited";
   if (code === "contextWindowExceeded") return "context_window_exceeded";
   if (code === "other" && message === OUTPUT_LIMIT_MESSAGE) return "output_limit_exceeded";

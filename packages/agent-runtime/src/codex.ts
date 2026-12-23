@@ -14,7 +14,7 @@ import type { ThreadStartResponse } from "./codex-schema/v2/ThreadStartResponse.
 import type { TurnCompletedNotification } from "./codex-schema/v2/TurnCompletedNotification.ts";
 import type { TurnStartParams } from "./codex-schema/v2/TurnStartParams.ts";
 import type { TurnStartResponse } from "./codex-schema/v2/TurnStartResponse.ts";
-import { codexEncryptedHistoryRejected, codexTurnFailureCode } from "./codex-turn-error.ts";
+import { codexEncryptedHistoryRejected, codexTurnFailureCode, codexUsageLimit } from "./codex-turn-error.ts";
 import { codexTurnUsage, settleCodexTurnUsage } from "./codex-turn-usage.ts";
 import { validateHarnessCwd } from "./cwd.ts";
 import { bounded } from "./deadline.ts";
@@ -350,7 +350,7 @@ export class CodexDriver implements Driver {
           const info = terminal.turn?.error?.codexErrorInfo;
           const code =
             typeof info === "string" ? info : info && typeof info === "object" ? Object.keys(info)[0] : undefined;
-          if ((code === "usageLimitExceeded" || code === "rateLimitExceeded") && terminal.turn.error) {
+          if (code && (codexUsageLimit(code) || code === "rateLimitExceeded") && terminal.turn.error) {
             const limit = codexPlanLimit(
               rateLimits,
               code === "rateLimitExceeded" ? "rate_limited" : "usage_limit_exceeded",
@@ -737,7 +737,7 @@ export class CodexDriver implements Driver {
             recovering = false;
             continue;
           }
-          if (code === "usageLimitExceeded" || code === "rateLimitExceeded")
+          if (codexUsageLimit(code) || code === "rateLimitExceeded")
             c.emit({
               kind: "other",
               type: "usage_limit",

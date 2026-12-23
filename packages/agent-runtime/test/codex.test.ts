@@ -169,6 +169,40 @@ nativeTest.each([
   }
 });
 
+nativeTest.each(["apiKeySpendLimitExceeded", "projectSpendLimitExceeded", "organizationSpendLimitExceeded"])(
+  "Codex terminal %s is a usage limit that exhausts the account",
+  async (text) => {
+    const driver = new CodexDriver({
+      executable: `${import.meta.dir}/fixtures/app-server.ts`,
+      cwd: import.meta.dir,
+      env: {
+        PATH: process.env.PATH ?? "/usr/bin:/bin",
+        OPENAI_API_KEY: "synthetic-not-a-real-key",
+        ARMADA_LIMITS: JSON.stringify({ limitId: "codex" }),
+        ARMADA_LIMIT_SOURCE: "updated",
+      },
+    });
+    const events: DriverEvent[] = [];
+    try {
+      const turn = driver.start({
+        request: { sandboxId: "s", harness: "codex", text },
+        signal: new AbortController().signal,
+        session: () => {},
+        emit: (e) => {
+          events.push(e);
+        },
+      });
+      await expect(turn.done).rejects.toMatchObject({ code: "usage_limit_exceeded" });
+      expect(events.filter((e) => e.kind === "other" && e.type === "usage_limit")).toEqual([
+        { kind: "other", type: "usage_limit", data: { code: "usage_limit_exceeded" } },
+      ]);
+      expect(JSON.stringify(events)).not.toContain("private-vendor-error-body");
+    } finally {
+      await driver.close();
+    }
+  },
+);
+
 nativeTest("Codex reports malformed JSON buffered after a terminal notification", async () => {
   const driver = new CodexDriver({
     executable: `${import.meta.dir}/fixtures/app-server.ts`,
