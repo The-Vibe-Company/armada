@@ -296,6 +296,9 @@ test("retirement preserves the exact source snapshot of a registered ordinary la
 
   await runRetirementJob(f.sql, f.retirement, f.now);
   expect(f.deleted).toEqual([]);
+  expect(
+    (await db.query<{ after: Date }>("select run_after as after from jobs where kind='snapshot_retirement'")).rows,
+  ).toEqual([{ after: new Date(f.now() + 3_600_000) }]);
 
   await db.query("update sandboxes set status='deleted',deleted_at=now() where id=$1", [sandboxId]);
   await f.due();
@@ -593,6 +596,24 @@ test("a deleted snapshot whose artifact awaits collection is retried by the work
   expect(await row()).toMatchObject({ state: "retired", reason: "already_absent" });
   expect(f.deleted).toEqual([f.old]);
   expect(f.vmActions()).toBe(0);
+});
+
+test("an operation that starts while a deleted snapshot awaits collection keeps the short retry", async () => {
+  const db = database();
+  const f = await fixture(db, "modal");
+  await f.publish();
+  f.artifactPending(true);
+  await runRetirementJob(f.sql, f.retirement, f.now);
+  await beginGoldenOperation(db, f.golden.id, { snapshotId: f.next, sandboxId: null });
+  await f.due();
+  await runRetirementJob(f.sql, f.retirement, f.now);
+  expect(
+    (
+      await db.query<{ reason: string; after: Date }>(
+        "select r.reason,j.run_after as after from golden_snapshot_retirements r join jobs j using (id)",
+      )
+    ).rows,
+  ).toEqual([{ reason: "operation_unresolved", after: new Date(f.now() + 30_000) }]);
 });
 
 test("a tombstoned snapshot is collected even after a transient failure overwrote the row's diagnostic", async () => {

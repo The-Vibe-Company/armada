@@ -85,6 +85,12 @@ tracked through shutdown; cancellation forbids subsequent provider actions. SQL
 claim IDs serialize replicas. Claim expiry only permits readback, **not** replay
 of a possibly allocated provider deletion.
 
+A retirement that the database alone defers before the snapshot is first cleared
+for deletion, because the snapshot is still referenced, a build or an operation
+is unresolved, or its provenance is incomplete, is checked again after an hour.
+Every other deferral keeps its shorter retry, including the collection of an
+already deleted snapshot.
+
 The durable `delete_started` marker is set before requesting deletion. A confirmed
 success or same-authority absence readback acknowledges retirement. A definite
 non-mutating refusal may retry after credentials/provider recovery. Unknown/lost
