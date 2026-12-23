@@ -2051,6 +2051,34 @@ test.each([
   },
 );
 
+test("a runtime that enrols before its host reports the allocation keeps its launch", async () => {
+  const f = await fixture();
+  const launch = f.service(sql, true, 10000, officialImage, true);
+  await launch.launch(f.caller, f.body);
+  f.setDrive(false);
+  await launch.runClaim();
+  const route = createDockerHostRoutes(hosts, async () => ({ ok: false }));
+  const api = httpApi((async (url, init) => (await route(new Request(String(url), init)))!) as typeof fetch);
+  const { hostId, installationId, hostToken } = f;
+  const state: State = { hostId, installationId, hostToken, server: "https://armada.example", receipts: [] };
+  const { job, allocationBootstrap } = await api.poll(state);
+  if (job?.operation !== "create" || !allocationBootstrap) throw Error("Missing fused create");
+  await authority.enrol(allocationBootstrap.bootstrap.enrolmentToken);
+  const facts = async () =>
+    (
+      await sql.query(
+        "select s.status,j.state from sandboxes s join jobs j on j.sandbox_id=s.id and j.kind='launch' where s.id=$1",
+        [f.body.requestId],
+      )
+    ).rows;
+  await sql.query("update public.jobs set run_after=now() where sandbox_id=$1 and kind='launch'", [f.body.requestId]);
+  await launch.runClaim();
+  expect(await facts()).toEqual([{ status: "starting", state: "queued" }]);
+
+  await api.result(state, { ...job, outcome: "completed", machineId: "a".repeat(64), bootstrapOutcome: "completed" });
+  expect(await facts()).toEqual([{ status: "ready", state: "queued" }]);
+});
+
 test("revoking the admitted actor rejects a previously delivered bootstrap ticket", async () => {
   const f = await fixture();
   const launch = f.service(sql, true, 10000, officialImage, true);

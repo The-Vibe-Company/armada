@@ -1,6 +1,6 @@
 import type { Sql } from "@armada/core";
 import { HARNESS_KINDS, isRecord as object } from "@armada/core";
-import { decryptSecret } from "@armada/core/server";
+import { decryptSecret, retainFailureDiagnostic } from "@armada/core/server";
 import { admitAccountCapacity } from "./account-capacity.ts";
 import { createSqlData } from "./data.ts";
 import { createDockerSandboxService } from "./docker-sandbox-service.ts";
@@ -87,7 +87,7 @@ export function createDockerRuntimeLifecycle(sql: Sql, key: string) {
       return await sql.transaction(work);
     } catch (error) {
       if (isTransientDatabaseError(error)) throw error;
-      return deny();
+      throw retainFailureDiagnostic(new DockerRuntimeDenied(), error);
     }
   }
   async function admitted<T>(

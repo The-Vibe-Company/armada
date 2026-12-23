@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { createMemoryAuthStore } from "@armada/auth";
 import type { Sql } from "@armada/core";
-import { createSqlMcpRegistry, createSqlVaultStore, encryptSecret } from "@armada/core/server";
+import { createSqlMcpRegistry, createSqlVaultStore, encryptSecret, failureDiagnostic } from "@armada/core/server";
 import { createQueuedSandboxDispatch } from "../src/control.ts";
 import { createSqlData } from "../src/data.ts";
 import { createDockerBootstrapService } from "../src/docker-bootstrap-service.ts";
@@ -44,9 +44,9 @@ const hosts = createDockerHostStore(sql, key);
 const reservations = createDockerSandboxService(sql);
 const authority = createRuntimeEnrolments(sql, key);
 const commands = createRuntimeCommands(authority, key);
-const bootstrap = createDockerBootstrapService(sql, key, {
+const bootstrapOptions = {
   serverUrl: "https://armada.example",
-  architecture: "x64",
+  architecture: "x64" as const,
   manifest: {
     protocol: 1,
     platform: "linux",
@@ -56,7 +56,8 @@ const bootstrap = createDockerBootstrapService(sql, key, {
     harnesses: { codex: { files: [{ path: "bin/codex" }] } },
   },
   credentials: launchCredentials(createSqlVaultStore(sql), key),
-});
+};
+const bootstrap = createDockerBootstrapService(sql, key, bootstrapOptions);
 async function fixture() {
   const db = database();
   const orgId = randomUUID(),
@@ -768,3 +769,33 @@ test.each(["expires_at", "running", "prompt"] as const)(
     ).toEqual([]);
   },
 );
+
+test("Docker startup refusals keep their hidden cause for operators only", async () => {
+  const failing: Sql = {
+    query: async () => {
+      throw Object.assign(new Error("private_value"), { name: "PostgresError", errno: "57014" });
+    },
+    transaction: (work) => work(failing),
+  };
+  const actor = { userId: randomUUID(), orgId: randomUUID() };
+  const target = { sandboxId: randomUUID(), generation: 1, machineId: fixtureMachineId };
+  const context = {
+    signal: new AbortController().signal,
+    canDispatch: async () => true,
+    handoffGeneration: async () => {
+      throw Error("Unexpected generation handoff.");
+    },
+  };
+  const refusals = await Promise.all(
+    [
+      createDockerRuntimeLifecycle(failing, key).ready(actor, target.sandboxId, randomUUID()),
+      createDockerBootstrapService(failing, key, bootstrapOptions).bootstrapMachine(actor, target, context),
+    ].map((work) => (work as Promise<unknown>).catch((error: Error) => error)),
+  );
+  expect(refusals.map((error) => (error as Error).message)).toEqual([
+    "Docker runtime denied",
+    "Docker bootstrap denied",
+  ]);
+  for (const refusal of refusals)
+    expect(failureDiagnostic(refusal)).toMatchObject({ errorClass: "PostgresError", message: "SQLSTATE 57014" });
+});
