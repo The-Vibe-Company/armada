@@ -181,7 +181,6 @@ export function launchCredentials(
                 if (!repositoryGithub || github || rechecked || !connected || response?.status !== 401) return response;
                 rechecked = true;
                 const previous = connected;
-                // GitHub rejected the token: ask again instead of trusting a remembered identity.
                 const latest = await resolveAccess(true);
                 if (
                   latest.status !== "connected" ||

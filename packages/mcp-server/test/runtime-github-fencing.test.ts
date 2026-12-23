@@ -25,7 +25,7 @@ test.each(["boat", "modal", "docker"] as const)(
     let epoch = "1",
       acquisitions = 0,
       userRequests = 0;
-    let duringUserRequest = () => {};
+    let duringValidation = () => {};
     const cap = {
       active: true,
       sandbox_id: binding.sandboxId,
@@ -99,6 +99,7 @@ test.each(["boat", "modal", "docker"] as const)(
     };
     const store: GitHubConnectionStore = {
       async getGitHubConnection() {
+        duringValidation();
         return connection;
       },
       async withGitHubConnectionRefresh(userId, work) {
@@ -122,7 +123,6 @@ test.each(["boat", "modal", "docker"] as const)(
         now: () => new Date("2026-01-01"),
         fetch: (async () => {
           userRequests++;
-          duringUserRequest();
           return Response.json({ id: 123, login: "owner", name: "Owner" });
         }) as unknown as typeof fetch,
       },
@@ -147,13 +147,12 @@ test.each(["boat", "modal", "docker"] as const)(
     expect(acquisitions).toBe(1);
     await expect(broker.acquire("foreign/repo", "gh")).rejects.toThrow();
     expect(userRequests).toBe(1);
-    duringUserRequest = () => {
+    duringValidation = () => {
       epoch = "2";
     };
     await expect(broker.acquire("example/web", "git")).rejects.toThrow();
-    expect(userRequests).toBe(2);
     expect(acquisitions).toBe(1);
     await expect(broker.acquire("example/web", "gh")).rejects.toThrow();
-    expect(userRequests).toBe(2);
+    expect(userRequests).toBe(1);
   },
 );

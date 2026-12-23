@@ -269,7 +269,6 @@ describe("GitHub access at launch", () => {
     world.github.refreshes.push({ access_token: ACCESS_2, refresh_token: REFRESH_3, expires_in: 28_800 });
 
     auditEvents.length = 0;
-    // GitHub rejected the token elsewhere, so the remembered identity must not answer.
     const deps = { ...world.deps, caller: "launch" as const, revalidate: true };
     const results = await Promise.all([resolveGitHubAccess(deps, USER), resolveGitHubAccess(deps, USER)]);
     expect(auditEvents).toEqual([

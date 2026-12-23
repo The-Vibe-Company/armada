@@ -238,7 +238,6 @@ export function createRuntimeGitHub(options: {
       `insert into public.github_runtime_issued(sandbox_id,owner_id,physical_generation,hash,token_enc) values($1,$2,$3,$4,$5) on conflict do nothing`,
       [binding.sandboxId, binding.ownerId, `runtime:${binding.epoch}`, hash(value), await encryptSecret(value, key)],
     );
-  // Access is already proven by the connected token; a spent REST quota cannot add evidence, so it never blocks.
   const quotaSpent = (response: Response, check: string) => {
     if (!isGitHubRateLimited(response)) return false;
     try {

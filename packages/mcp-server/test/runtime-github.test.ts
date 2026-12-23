@@ -305,8 +305,7 @@ test("GitHub preflight returns the verified repository and connection identity",
 
 test("GitHub preflight passes a spent REST quota on proven access, but not a plain refusal", async () => {
   let quota = true;
-  const warn = spyOn(console, "warn").mockImplementation(() => {});
-  const error = spyOn(console, "error").mockImplementation(() => {});
+  const warn = spyOn(console, "warn");
   const { f, service } = await fixture("modal", {
     githubFetch: (async (url: string | URL | Request) =>
       String(url).includes("/repos/")
@@ -330,7 +329,6 @@ test("GitHub preflight passes a spent REST quota on proven access, but not a pla
     await expect(service.preflight(f.caller, input)).rejects.toThrow();
   } finally {
     warn.mockRestore();
-    error.mockRestore();
     await f.close();
   }
 });

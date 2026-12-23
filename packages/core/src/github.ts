@@ -64,8 +64,7 @@ export class GitHubAuthError extends Error {
   }
 }
 
-/** True when a GitHub API answer means the REST quota is spent, not that access was refused. */
-export function isGitHubRateLimited(response: Response): boolean {
+export function isGitHubRateLimited(response: Response) {
   return (
     response.status === 429 ||
     (response.status === 403 &&
@@ -73,7 +72,6 @@ export function isGitHubRateLimited(response: Response): boolean {
   );
 }
 
-/** Internal distinction: a spent quota says nothing about the token. */
 class GitHubRateLimited extends GitHubAuthError {
   readonly status: number;
   constructor(status: number) {
@@ -356,11 +354,9 @@ export interface GitHubResolveDeps {
   app: GitHubApp | null;
   fetch?: typeof fetch;
   now?: () => Date;
-  /** Ask GitHub who the token belongs to even when a recent answer is remembered, e.g. after GitHub rejected it elsewhere. */
   revalidate?: boolean;
 }
 
-/** How long a `GET /user` answer is trusted, bounded by the token's own expiry. */
 export const GITHUB_IDENTITY_TTL_MS = 10 * 60 * 1000;
 
 interface RememberedIdentity {
@@ -372,19 +368,14 @@ interface RememberedIdentity {
   until: number;
 }
 
-/**
- * Recent `GET /user` answers, per process, keyed by a SHA-256 of the access token (never the token).
- * An entry only applies to the same owner, linked account, connection epoch and refresh ciphertext,
- * so a reconnect, revocation or rotation never reuses it. A 401 removes it.
- */
 const rememberedIdentities = new Map<string, RememberedIdentity>();
 
-async function tokenKey(accessToken: string): Promise<string> {
+async function tokenKey(accessToken: string) {
   const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(accessToken)));
   return Array.from(digest, (byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
-function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
+function sameBytes(a: Uint8Array, b: Uint8Array) {
   return a.length === b.length && a.every((byte, index) => byte === b[index]);
 }
 
@@ -608,7 +599,6 @@ async function connectedFromToken(
     } catch (error) {
       if (!(error instanceof GitHubAuthError)) throw error;
       if (error instanceof GitHubRateLimited && expiresAt && expiresAt.getTime() > now) {
-        // The linked identity was verified when the account was connected; a spent quota is not a refusal.
         console.error(
           JSON.stringify({
             event: "github_connection_identity_rate_limited",
