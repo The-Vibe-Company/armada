@@ -452,7 +452,7 @@ const machines = async (f: Fixture, scope: Scope) =>
     )
   ).rows.map((row) => row.sandbox_id);
 
-async function agent(f: Fixture, ref: string): Promise<Scope> {
+async function agent(f: Fixture, ref: string) {
   const scope = { ...f.actor, id: crypto.randomUUID() };
   await f.db.query(
     `insert into durable_agents(id,org_id,owner_id,golden_id,external_ref,provider,entrypoint,volume_name,actor_token_hash)
@@ -462,9 +462,7 @@ async function agent(f: Fixture, ref: string): Promise<Scope> {
   return scope;
 }
 
-/** What the launch job and runtime enrolment do once the machine is up. */
 async function boot(f: Fixture, sandbox: string) {
-  // The launch publishes the machine id under its lease; the guard trigger checks that path elsewhere.
   await f.db.transaction(async (tx) => {
     await tx.query("set local session_replication_role=replica");
     await tx.query("update sandboxes set provider_sandbox_id='sb-'||id where id=$1 and provider_sandbox_id is null", [
@@ -515,7 +513,6 @@ async function onMachine(f: Fixture, scope: Scope, status: "running" | "waking")
   return sandbox;
 }
 
-/** Claims wake jobs up to the handler's concurrency, as the jobs runner does, until `finished`. */
 async function serve(f: Fixture, finished: () => Promise<boolean>, tick = async () => {}) {
   const running = new Set<Promise<unknown>>();
   const active = new Map<string, number>();
@@ -589,7 +586,6 @@ test("two events for one agent at once wake one machine and are delivered one at
     },
   });
   const [older, newer] = await Promise.all([enqueue(f, f.actor, "older"), enqueue(f, f.actor, "newer")]);
-  // The newer event's job is due first: the oldest event still goes first.
   await f.db.query("update jobs set run_after='-infinity' where kind=$1 and strpos(idem_key,$2)>0", [
     DURABLE_WAKE,
     newer!.id,

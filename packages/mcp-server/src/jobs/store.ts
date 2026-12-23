@@ -454,7 +454,6 @@ interface EnqueueOptions {
   deadline?: Date;
   runAfter?: Date;
   request?: { ownerId: string; digest: string };
-  /** Durable wake jobs only: `claim_next_job` leases at most one per agent. */
   durableActorId?: string;
 }
 

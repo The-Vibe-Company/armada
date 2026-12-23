@@ -27,9 +27,7 @@ type Source = Pick<Actor, "provider"> & {
 };
 const done = { status: "done" } as const;
 export const pending = `from public.durable_agent_events where actor_id=$1 and org_id=$2 and status in ('queued','dispatched')`;
-/** A ready machine whose agent server is still unhealthy after this long is stopped and replaced. */
 export const WAKE_HEALTH_DEADLINE_MS = 5 * 60_000;
-/** After this many replaced machines in a row, the agent is put in `error`. */
 export const MAX_UNHEALTHY_WAKES = 3;
 const UNHEALTHY = "durable_actor_unhealthy";
 type Sandbox = {
@@ -161,7 +159,6 @@ export function durableWorkers(
       await client.close();
     }
   }
-  // Jobs of different agents run in parallel; `claim_next_job` leases one per agent.
   const wake: JobKind = {
     concurrency: 8,
     async run(job, context) {
@@ -214,7 +211,6 @@ export function durableWorkers(
           { orgId: actor.orgId, maxAttempts: 30, deadline: new Date(now() + 900_000) },
           tx,
         );
-      // How many of the agent's latest machines failed as unhealthy. All of them means a streak.
       const unhealthyStreak = async () =>
         (await first(
           sql.query<{ streak: number }>(
@@ -280,7 +276,6 @@ export function durableWorkers(
             if (!(await hasPending(tx))) await store.set(tx, current, "draining");
           });
         }
-        // The oldest pending event of the agent goes first, whichever job carries it.
         const event = await first(
           sql.query<{ id: string; idempotency_key: string; event_type: string; payload_enc: Uint8Array<ArrayBuffer> }>(
             `select id,idempotency_key,event_type,payload_enc ${pending}
@@ -371,7 +366,6 @@ export function durableWorkers(
           if (health?.ready === true && (health.durableActor as { actorId?: string } | undefined)?.actorId === actor.id)
             return commit(retry(), (tx, current) => store.set(tx, current, "running"));
           if (!sandbox.ready_at || sandbox.ready_at.getTime() + WAKE_HEALTH_DEADLINE_MS > now()) return retry();
-          // The event stays queued. The next attempts stop the failed machine, then wake a new one.
           return commit(retry(), async (tx) => {
             await transitionSandbox(tx, {
               sandboxId: sandbox.id,

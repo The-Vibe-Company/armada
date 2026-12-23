@@ -2165,6 +2165,7 @@ export type Database = {
           payload_enc: string | null;
           outcome: Json | null;
           created_at: string;
+          durable_actor_id: string | null;
         };
         Insert: {
           id?: string;
@@ -2186,6 +2187,7 @@ export type Database = {
           payload_enc?: string | null;
           outcome?: Json | null;
           created_at?: string;
+          durable_actor_id?: string | null;
         };
         Update: {
           id?: string;
@@ -2207,6 +2209,7 @@ export type Database = {
           payload_enc?: string | null;
           outcome?: Json | null;
           created_at?: string;
+          durable_actor_id?: string | null;
         };
         Relationships: [];
       };
