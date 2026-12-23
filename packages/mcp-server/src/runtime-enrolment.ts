@@ -445,18 +445,26 @@ export function createRuntimeEnrolments(
       return work(tx, { sandboxId: sandbox.id, epoch: String(BigInt(row.epoch) + 1n) }, sandbox.lifecycle_generation);
     });
   }
-  async function checkSession(runtimeToken: string, epoch: string, head = "null", params: unknown[] = []) {
+  async function checkSession(
+    runtimeToken: string,
+    epoch: string,
+    signal?: AbortSignal,
+    head = "null",
+    params: unknown[] = [],
+  ) {
     if (!valid(runtimeToken, "runtime") || !/^[1-9][0-9]{0,18}$/.test(epoch)) throw new RuntimeEnrolmentDenied();
     const hash = await sha256Hex(runtimeToken);
     const {
       rows: [row],
-    } = await slot(() =>
-      sql.query<{ sandbox_id: string; epoch: string; head: string | null }>(
-        `select r.sandbox_id,r.epoch::text,(${head}) as head from public.runtime_enrolments r
+    } = await slot(
+      () =>
+        sql.query<{ sandbox_id: string; epoch: string; head: string | null }>(
+          `select r.sandbox_id,r.epoch::text,(${head}) as head from public.runtime_enrolments r
          join public.sandboxes s on s.id=r.sandbox_id
          where r.runtime_hash=$1 and r.epoch::text=$2 and ${liveRuntime("r", "s")}`,
-        [hash, epoch, ...params],
-      ),
+          [hash, epoch, ...params],
+        ),
+      signal,
     );
     if (!row) throw new RuntimeEnrolmentDenied();
     return { scope: { sandboxId: row.sandbox_id, epoch: row.epoch } satisfies RuntimeSessionScope, head: row.head };
@@ -467,10 +475,12 @@ export function createRuntimeEnrolments(
     epoch: string,
     work: (tx: Sql, scope: RuntimeSessionScope, generation: string) => Promise<T>,
     source?: Source,
+    lockTimeoutMs?: number,
   ) {
     if (!valid(runtimeToken, "runtime") || !/^[1-9][0-9]{0,18}$/.test(epoch)) throw new RuntimeEnrolmentDenied();
     const hash = await sha256Hex(runtimeToken);
     return transaction(async (tx) => {
+      if (lockTimeoutMs) await tx.query(`set local lock_timeout=${Math.trunc(lockTimeoutMs)}`);
       const target = source
         ? (
             await tx.query<{ sandbox_id: string }>(
@@ -568,7 +578,7 @@ export function createRuntimeEnrolments(
       const result =
         path === ENROL_PATH
           ? await enrol(bearer, request.headers.get("x-armada-runtime-protocol"))
-          : (await checkSession(bearer, request.headers.get("x-armada-runtime-epoch") ?? "")).scope;
+          : (await checkSession(bearer, request.headers.get("x-armada-runtime-epoch") ?? "", request.signal)).scope;
       return Response.json(result, { headers });
     } catch (error) {
       if (error instanceof RuntimeProtocolUnsupported) {

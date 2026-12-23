@@ -679,8 +679,10 @@ test.each(["maximum-frame"] as const)(
         socket() {
           throw Error("upgrade rejected");
         },
-        after() {
-          throw Error("unexpected retry/idle wait");
+        random: () => 0,
+        after(ms) {
+          if (ms !== 2500) throw Error("unexpected retry/idle wait");
+          return () => {};
         },
         every() {
           return () => {};
@@ -2238,6 +2240,41 @@ test("a client disconnect wins when a selected read expires during server drain"
     }),
   );
   expect(response?.status).toBe(499);
+});
+
+test("a poll delivery that times out on a row lock frees the lane and the command is delivered next poll", async () => {
+  const f = await fixture();
+  const active = await f.enrol();
+  let locked = true;
+  const firsts: string[] = [];
+  const authority = createRuntimeEnrolments(
+    {
+      query: (q, v) => f.sql.query(q, v),
+      transaction: (work) =>
+        f.sql.transaction!(async (tx) => {
+          let first = true;
+          return work({
+            query: (q, v) => {
+              if (first) firsts.push(q);
+              first = false;
+              if (locked && q.startsWith("select m.user_id")) {
+                locked = false;
+                throw Object.assign(Error("canceling statement due to lock timeout"), { code: "55P03" });
+              }
+              return tx.query(q, v);
+            },
+          });
+        }),
+    },
+    ENCRYPTION_KEY,
+  );
+  const command = f.command("locked-delivery");
+  await f.bridge().enqueue(f.people.owner, command, active.epoch);
+  const bridge = createRuntimeCommands(authority, ENCRYPTION_KEY);
+  const poll = () => f.request("poll", active.runtimeToken, active.epoch, { epoch: active.epoch }, bridge);
+  expect((await poll()).status).toBe(503);
+  expect(await (await poll()).json()).toMatchObject({ epoch: active.epoch, command: { requestId: command.requestId } });
+  expect(firsts).toEqual(["set local lock_timeout=2000", "set local lock_timeout=2000"]);
 });
 
 test("an idle HTTP poll checks the session in one statement per turn and opens no transaction", async () => {

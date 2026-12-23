@@ -470,3 +470,137 @@ test("HTTPS idle poll sleeps 1000ms only on fast returns (<500ms) and skips back
   expect(polls).toBe(3);
   expect(time.timers.size).toBe(0);
 });
+
+async function until(condition: () => boolean) {
+  for (let turn = 0; turn < 1000 && !condition(); turn++) await new Promise((resolve) => setImmediate(resolve));
+  expect(condition()).toBe(true);
+}
+
+test("a lost WebSocket polls only until a jittered, growing redial, and a pong resets the delay", async () => {
+  const time = clock(),
+    stop = new AbortController();
+  const sockets: Socket[] = [];
+  const delays: number[] = [];
+  let polls = 0;
+  const channel = new RuntimeDialout("https://armada.example", session, {
+    ...time,
+    after(ms, callback) {
+      if (ms !== 1000 && ms !== 8000) delays.push(ms);
+      return time.after(ms, callback);
+    },
+    now: () => 0,
+    random: () => 0.5,
+    socket() {
+      sockets.push(new Socket());
+      return sockets.at(-1) as Socket;
+    },
+    async fetch(url) {
+      expect(url.pathname).toBe("/api/runtime/poll");
+      polls++;
+      return Response.json({ epoch: "1", command: null });
+    },
+  });
+  const work = channel.run(async () => {
+    throw Error("no command expected");
+  }, stop.signal);
+  const lose = async (index: number, delay: number) => {
+    await until(() => sockets.length === index + 1);
+    sockets[index]?.dispatchEvent(new CloseEvent("close", { code: 1012 }));
+    await until(() => delays.length > 0 && delays.at(-1) === delay && polls > 0);
+    const before = polls;
+    expect(sockets).toHaveLength(index + 1);
+    time.fire(delay);
+    time.fire(1000);
+    await until(() => sockets.length === index + 2);
+    expect(polls).toBe(before);
+    expect([...time.timers].some(({ ms }) => ms === 20000)).toBe(false);
+  };
+  await lose(0, 3750);
+  await lose(1, 7500);
+  sockets[2]?.open();
+  sockets[2]?.message({ type: "pong", epoch: "1" });
+  await lose(2, 3750);
+  expect(sockets[0]?.terminated && sockets[1]?.terminated && sockets[2]?.terminated).toBe(true);
+  stop.abort();
+  await work;
+  expect(delays).toEqual([3750, 7500, 3750]);
+  expect(time.timers.size).toBe(0);
+});
+
+test("the redial waits for the last HTTPS result to be acknowledged, so no command runs twice", async () => {
+  const time = clock(),
+    stop = new AbortController();
+  const sockets: Socket[] = [];
+  const request: RunnerRequest = { version: 1, sandboxId: "logical", requestId: "switching", op: "health" };
+  let handled = 0,
+    results = 0,
+    polls = 0;
+  const channel = new RuntimeDialout("https://armada.example", session, {
+    ...time,
+    now: () => 0,
+    random: () => 0,
+    socket() {
+      sockets.push(new Socket());
+      return sockets.at(-1) as Socket;
+    },
+    async fetch(url) {
+      if (url.pathname.endsWith("/results")) {
+        results++;
+        if (results === 1) return new Response(null, { status: 503 });
+        return Response.json({ epoch: "1", requestId: request.requestId });
+      }
+      expect(url.pathname).toBe("/api/runtime/poll");
+      polls++;
+      return Response.json({ epoch: "1", command: polls === 1 ? request : null });
+    },
+  });
+  const work = channel.run(async () => {
+    handled++;
+    return Response.json({ ok: true });
+  }, stop.signal);
+  sockets[0]?.dispatchEvent(new Event("error"));
+  await until(() => results === 1);
+  time.fire(2500);
+  expect(sockets).toHaveLength(1);
+  time.fire(1000);
+  await until(() => sockets.length === 2);
+  expect(results).toBe(2);
+  expect(handled).toBe(1);
+  expect(polls).toBe(1);
+  stop.abort();
+  await work;
+  expect(time.timers.size).toBe(0);
+});
+
+test("a long poll in flight is cut at the redial, so the WebSocket is not held back by a 20s idle wait", async () => {
+  const time = clock(),
+    stop = new AbortController();
+  const sockets: Socket[] = [];
+  let polls = 0;
+  const channel = new RuntimeDialout("https://armada.example", session, {
+    ...time,
+    random: () => 0,
+    socket() {
+      sockets.push(new Socket());
+      return sockets.at(-1) as Socket;
+    },
+    fetch(url, options) {
+      expect(url.pathname).toBe("/api/runtime/poll");
+      polls++;
+      return new Promise((_resolve, reject) =>
+        options.signal?.addEventListener("abort", () => reject(options.signal?.reason), { once: true }),
+      );
+    },
+  });
+  const work = channel.run(async () => {
+    throw Error("no command expected");
+  }, stop.signal);
+  sockets[0]?.dispatchEvent(new Event("error"));
+  await until(() => polls === 1);
+  time.fire(2500);
+  await until(() => sockets.length === 2);
+  expect(polls).toBe(1);
+  stop.abort();
+  await work;
+  expect(time.timers.size).toBe(0);
+});

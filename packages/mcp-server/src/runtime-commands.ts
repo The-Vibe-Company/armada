@@ -36,6 +36,7 @@ import {
 
 const MAX_COMMAND = 1048576;
 const MAX_REPLY = MAX_COMMAND * 2;
+const DELIVERY_LOCK_TIMEOUT_MS = 2000;
 
 export class RuntimeCommandConflict extends Error {
   override readonly name: string = "RuntimeCommandConflict";
@@ -306,11 +307,15 @@ export function createRuntimeCommands(
     token: string,
     epoch: string,
     use: (value: { epoch: string; command: RunnerRequest | null }) => Promise<T>,
+    lockTimeoutMs?: number,
   ) {
-    return authority.withSession(token, epoch, async (tx, scope, generation) => {
-      const rows = (
-        await tx.query<{ request_id: string; request_enc: Uint8Array<ArrayBuffer> }>(
-          `select request_id,request_enc from public.runtime_commands c where sandbox_id=$1 and epoch=$2 and result_enc is null
+    return authority.withSession(
+      token,
+      epoch,
+      async (tx, scope, generation) => {
+        const rows = (
+          await tx.query<{ request_id: string; request_enc: Uint8Array<ArrayBuffer> }>(
+            `select request_id,request_enc from public.runtime_commands c where sandbox_id=$1 and epoch=$2 and result_enc is null
            and not ${expiredRuntimeRead("request_id", "$3")}
            and not (starts_with(request_id,'outputs_') and exists(select 1 from public.sandboxes s
              where s.id=c.sandbox_id and s.application_secret_tainted))
@@ -319,47 +324,51 @@ export function createRuntimeCommands(
              and later.result_enc is not null))
            and ${dispatchableRuntimeCommand("c.sandbox_id", "c.epoch", "c.request_id")}
            order by sequence limit 2`,
-          [scope.sandboxId, scope.epoch, String(time.now())],
-        )
-      ).rows;
-      // At most one row can match the pending job. A predecessor's command
-      // yields to the successor's fresh health probe until re-admitted.
-      for (const row of rows) {
-        const encoded = JSON.parse(await decryptSecret(row.request_enc, key));
-        if (expired(row.request_id)) continue;
-        if (encoded.op === "prompt" && row.request_id.startsWith("docker_prompt_")) {
-          const receiptOnly = await tx.query(
-            `select 1 from public.jobs j where j.sandbox_id=$1 and j.generation=$2 and j.kind='launch'
+            [scope.sandboxId, scope.epoch, String(time.now())],
+          )
+        ).rows;
+        // At most one row can match the pending job. A predecessor's command
+        // yields to the successor's fresh health probe until re-admitted.
+        for (const row of rows) {
+          const encoded = JSON.parse(await decryptSecret(row.request_enc, key));
+          if (expired(row.request_id)) continue;
+          if (encoded.op === "prompt" && row.request_id.startsWith("docker_prompt_")) {
+            const receiptOnly = await tx.query(
+              `select 1 from public.jobs j where j.sandbox_id=$1 and j.generation=$2 and j.kind='launch'
               and j.outcome ? 'docker_actor_epoch' and j.outcome->>'docker_receipt' is null
               and (j.deadline_at<=clock_timestamp() or j.attempts>j.max_attempts or j.state in ('failed','done')
                 or ${dockerStopPending("j.sandbox_id", "j.generation")}
                 or not exists(select 1 from public.mcp_actor_epochs e
                   where e.org_id=j.org_id and e.user_id=j.request_owner_id
                     and e.epoch::text=j.outcome->>'docker_actor_epoch'))`,
-            [scope.sandboxId, generation],
-          );
-          if (receiptOnly.rows.length) {
-            return use({
-              epoch: scope.epoch,
-              command: {
-                version: 1,
-                sandboxId: scope.sandboxId,
-                requestId: row.request_id,
-                op: "getPrompt",
-                promptId: row.request_id,
-              },
-            });
+              [scope.sandboxId, generation],
+            );
+            if (receiptOnly.rows.length) {
+              return use({
+                epoch: scope.epoch,
+                command: {
+                  version: 1,
+                  sandboxId: scope.sandboxId,
+                  requestId: row.request_id,
+                  op: "getPrompt",
+                  promptId: row.request_id,
+                },
+              });
+            }
           }
+          if (!row.request_id.startsWith(authorityExtensionPrefix))
+            return use({ epoch: scope.epoch, command: encoded });
+          const current = await tx.query(
+            `select 1 where ${liveAuthorityExtension("$1::uuid", "$2::bigint", "$3::text", "$4::bigint")}`,
+            [scope.sandboxId, scope.epoch, row.request_id, encoded.extensionLeaseEpoch],
+          );
+          if (current.rows.length) return use({ epoch: scope.epoch, command: JSON.parse(encoded.command) });
         }
-        if (!row.request_id.startsWith(authorityExtensionPrefix)) return use({ epoch: scope.epoch, command: encoded });
-        const current = await tx.query(
-          `select 1 where ${liveAuthorityExtension("$1::uuid", "$2::bigint", "$3::text", "$4::bigint")}`,
-          [scope.sandboxId, scope.epoch, row.request_id, encoded.extensionLeaseEpoch],
-        );
-        if (current.rows.length) return use({ epoch: scope.epoch, command: JSON.parse(encoded.command) });
-      }
-      return use({ epoch: scope.epoch, command: null });
-    });
+        return use({ epoch: scope.epoch, command: null });
+      },
+      undefined,
+      lockTimeoutMs,
+    );
   }
   function headSql(id: string, epoch: string, at: string) {
     return `select c.request_id from public.runtime_commands c
@@ -788,15 +797,22 @@ export function createRuntimeCommands(
       let wake: ReturnType<typeof runtimeWakes.watch> | undefined;
       try {
         while (!request.signal.aborted) {
-          const live = await authority.checkSession(token, epoch, headSql("r.sandbox_id", "r.epoch", "$3"), [
-            String(time.now()),
-          ]);
+          const live = await authority.checkSession(
+            token,
+            epoch,
+            request.signal,
+            headSql("r.sandbox_id", "r.epoch", "$3"),
+            [String(time.now())],
+          );
           if (!wake) {
             wake = runtimeWakes.watch(`poll:${live.scope.sandboxId}`);
             if (!live.head) continue;
           }
           if (live.head) {
-            const response = await authority.slot(() => withNext(token, epoch, async (value) => value));
+            const response = await authority.slot(
+              () => withNext(token, epoch, async (value) => value, DELIVERY_LOCK_TIMEOUT_MS),
+              request.signal,
+            );
             if (response.command && !expired(response.command.requestId)) {
               logWorkspaceCommand(
                 { sandboxId: response.command.sandboxId, epoch: response.epoch },

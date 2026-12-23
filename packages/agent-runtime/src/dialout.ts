@@ -27,6 +27,7 @@ export interface DialoutIo {
   after(ms: number, callback: () => void): () => void;
   every(ms: number, callback: () => void): () => void;
   now?: () => number;
+  random?: () => number;
 }
 const nativeIo: DialoutIo = {
   fetch: (url, options) => fetch(url, options),
@@ -258,7 +259,11 @@ export class RuntimeDialout implements IngestClient {
       signal.addEventListener("abort", done, { once: true });
     });
   }
-  private async websocket(handle: (request: RunnerRequest) => Promise<Response>, signal: AbortSignal) {
+  private async websocket(
+    handle: (request: RunnerRequest) => Promise<Response>,
+    signal: AbortSignal,
+    healthy: () => void,
+  ) {
     const url = new URL("/api/runtime/channel", this.server);
     url.protocol = "wss:";
     const socket = this.io.socket(url, this.headers());
@@ -308,6 +313,7 @@ export class RuntimeDialout implements IngestClient {
         this.epoch(frame.epoch);
         if (frame.type === "pong") {
           awaitingPong = false;
+          healthy();
           return;
         }
         if (frame.type !== "command" || queued >= 16) throw Error("invalid_runtime_frame");
@@ -377,57 +383,70 @@ export class RuntimeDialout implements IngestClient {
     };
     signal.addEventListener("abort", onAbort, { once: true });
     if (signal.aborted) onAbort();
-    let stopLease = () => {};
     try {
-      if (!signal.aborted) {
-        try {
-          await this.websocket(handle, signal);
-        } catch {
-          /* Switch permanently to HTTPS for this process/epoch. */
-        }
-      }
-      if (!signal.aborted) {
-        let checking = false;
-        stopLease = this.io.every(20000, () => {
-          if (checking || signal.aborted) return;
-          checking = true;
-          // Polling pauses while a native RPC is in flight; keep the epoch check
-          // independent so revocation can abort/close that RPC's driver promptly.
-          void this.post("session", {}, signal, 8000)
-            .then((body) => {
-              if (!object(body) || body.sandboxId !== this.session.sandboxId) this.revoke();
-              this.epoch(body.epoch);
-            })
-            .catch(() => {
-              /* Transient connectivity errors retry on the next heartbeat. */
-            })
-            .finally(() => {
-              checking = false;
-            });
-        });
-      }
-      let backoff = 1000;
-      const now = () => (this.io.now ? this.io.now() : performance.now());
+      let failures = 0;
       while (!signal.aborted) {
         try {
-          await this.acknowledge(signal);
-          const startedAt = now();
-          const body = await this.post("poll", { epoch: this.session.epoch }, signal);
-          if (!object(body)) throw Error("invalid_runtime_poll");
-          this.epoch(body.epoch);
-          if (body.command !== null) await this.execute(this.command(body.command), handle, signal);
-          else if (now() - startedAt < 500) await this.wait(1000, signal); // Also bound a server that returns idle polls immediately.
-          backoff = 1000;
+          await this.websocket(handle, signal, () => {
+            failures = 0;
+          });
         } catch {
-          if (!signal.aborted) await this.wait(backoff, signal);
-          backoff = Math.min(backoff * 2, 10000);
+          /* Poll over HTTPS, then dial again. */
         }
+        if (signal.aborted) break;
+        const ceiling = Math.min(300000, 5000 * 2 ** failures++);
+        await this.poll(handle, signal, Math.round((ceiling * (1 + (this.io.random ?? Math.random)())) / 2));
       }
       if (this.fenced.signal.aborted) throw new RuntimeChannelRevoked();
     } finally {
-      stopLease();
       signal.removeEventListener("abort", onAbort);
       await closing;
+    }
+  }
+  private async poll(handle: (request: RunnerRequest) => Promise<Response>, signal: AbortSignal, redialMs: number) {
+    const redial = new AbortController();
+    const polling = AbortSignal.any([signal, redial.signal]);
+    const stopRedial = this.io.after(redialMs, () => redial.abort());
+    let checking = false;
+    const stopLease = this.io.every(20000, () => {
+      if (checking || signal.aborted) return;
+      checking = true;
+      // Polling pauses while a native RPC is in flight; keep the epoch check
+      // independent so revocation can abort/close that RPC's driver promptly.
+      void this.post("session", {}, signal, 8000)
+        .then((body) => {
+          if (!object(body) || body.sandboxId !== this.session.sandboxId) this.revoke();
+          this.epoch(body.epoch);
+        })
+        .catch(() => {
+          /* Transient connectivity errors retry on the next heartbeat. */
+        })
+        .finally(() => {
+          checking = false;
+        });
+    });
+    let backoff = 1000;
+    const now = () => (this.io.now ? this.io.now() : performance.now());
+    try {
+      while (!signal.aborted) {
+        try {
+          await this.acknowledge(signal);
+          if (redial.signal.aborted) return;
+          const startedAt = now();
+          const body = await this.post("poll", { epoch: this.session.epoch }, polling);
+          if (!object(body)) throw Error("invalid_runtime_poll");
+          this.epoch(body.epoch);
+          if (body.command !== null) await this.execute(this.command(body.command), handle, signal);
+          else if (now() - startedAt < 500) await this.wait(1000, polling); // Also bound a server that returns idle polls immediately.
+          backoff = 1000;
+        } catch {
+          if (!signal.aborted) await this.wait(backoff, this.pending ? signal : polling);
+          backoff = Math.min(backoff * 2, 10000);
+        }
+      }
+    } finally {
+      stopRedial();
+      stopLease();
     }
   }
 }

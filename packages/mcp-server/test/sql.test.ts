@@ -123,3 +123,27 @@ test("connection slots run at most their limit at once and admit waiters in orde
   gates.get("third")?.();
   expect(await third).toBe("third");
 });
+
+test("a connection slot waiter whose request is abandoned leaves the queue without running", async () => {
+  const slot = connectionSlots(1);
+  const gate = Promise.withResolvers<void>();
+  const ran: string[] = [];
+  const first = slot(async () => {
+    ran.push("first");
+    await gate.promise;
+  });
+  const abandoned = new AbortController();
+  const gone = slot(async () => {
+    ran.push("gone");
+  }, abandoned.signal);
+  const next = slot(async () => {
+    ran.push("next");
+  });
+  abandoned.abort(Error("client_gone"));
+  await expect(gone).rejects.toThrow("client_gone");
+  gate.resolve();
+  await first;
+  await next;
+  expect(ran).toEqual(["first", "next"]);
+  await expect(slot(async () => ran.push("late"), abandoned.signal)).rejects.toThrow("client_gone");
+});

@@ -10,14 +10,27 @@ export interface SqlDriver {
   begin?<T>(work: (driver: SqlDriver) => Promise<T>): Promise<T>;
 }
 
-export type ConnectionSlot = <T>(work: () => Promise<T>) => Promise<T>;
+export type ConnectionSlot = <T>(work: () => Promise<T>, signal?: AbortSignal) => Promise<T>;
 
 export function connectionSlots(limit: number) {
   let free = limit;
   const waiting: (() => void)[] = [];
-  const slot: ConnectionSlot = async (work) => {
+  const slot: ConnectionSlot = async (work, signal) => {
+    signal?.throwIfAborted();
     if (free > 0) free--;
-    else await new Promise<void>((resolve) => waiting.push(resolve));
+    else
+      await new Promise<void>((resolve, reject) => {
+        const leave = () => {
+          waiting.splice(waiting.indexOf(admit), 1);
+          reject(signal?.reason);
+        };
+        const admit = () => {
+          signal?.removeEventListener("abort", leave);
+          resolve();
+        };
+        waiting.push(admit);
+        signal?.addEventListener("abort", leave, { once: true });
+      });
     try {
       return await work();
     } finally {
