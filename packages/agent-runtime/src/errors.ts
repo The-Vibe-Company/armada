@@ -1,3 +1,5 @@
+import { CODEX_USAGE_LIMIT_CODES } from "./codex-turn-error.ts";
+
 export type HarnessErrorCode =
   | "model_unavailable"
   | "session_restore_failed"
@@ -64,7 +66,7 @@ export function nativeHarnessError(error: unknown, method: string, protocol?: "a
         ? "model_unavailable"
         : has("rateLimitExceeded", "rate_limit", "overloaded", 429)
           ? "rate_limited"
-          : has("usageLimitExceeded", "sessionBudgetExceeded")
+          : has(...CODEX_USAGE_LIMIT_CODES, "sessionBudgetExceeded")
             ? "usage_limit_exceeded"
             : has("contextWindowExceeded")
               ? "context_window_exceeded"

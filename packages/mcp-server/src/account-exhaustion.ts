@@ -5,6 +5,13 @@ const ACCOUNT_EXHAUSTION_UPSERT = `on conflict(account_id) do update set account
   where (account_exhaustion.account_version,account_exhaustion.event_at)
   <= (excluded.account_version,excluded.event_at)`;
 
+/**
+ * A usage limit without a known reset (an API key, project or organization spend limit) still
+ * stops the account. Refuse new launches for this long, then let the next launch try it again:
+ * if the limit still holds, that turn records a fresh window.
+ */
+export const UNKNOWN_RESET_RETRY_MS = 60 * 60 * 1000;
+
 export async function recordAccountExhaustion(tx: Sql, sandboxId: string, events: readonly AgentEvent[]) {
   let latest: { at: number; limit: PlanLimit } | undefined;
   for (const event of events) {
@@ -16,7 +23,13 @@ export async function recordAccountExhaustion(tx: Sql, sandboxId: string, events
   }
   if (!latest) return;
   const reset = latest.limit.resetsAt;
-  const databaseReset = reset?.startsWith("0000-") ? null : (reset ?? null);
+  const databaseReset = reset
+    ? reset.startsWith("0000-")
+      ? null
+      : reset
+    : latest.limit.code === "usage_limit_exceeded"
+      ? new Date(latest.at + UNKNOWN_RESET_RETRY_MS).toISOString()
+      : null;
   await tx.query(
     `insert into public.account_exhaustion(account_id,account_version,code,resets_at,event_at)
      select c.id,c.version,$2,$3,$4 from public.sandboxes s

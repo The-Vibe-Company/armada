@@ -349,7 +349,15 @@ createInterface({ input: process.stdin }).on("line", (line) => {
     }
     if (
       params.input[0]?.type === "text" &&
-      ["recorded-failure", "unauthorized", "usageLimitExceeded", "rateLimitExceeded"].includes(params.input[0].text)
+      [
+        "recorded-failure",
+        "unauthorized",
+        "usageLimitExceeded",
+        "apiKeySpendLimitExceeded",
+        "projectSpendLimitExceeded",
+        "organizationSpendLimitExceeded",
+        "rateLimitExceeded",
+      ].includes(params.input[0].text)
     ) {
       send({
         ...recordedTerminal,
