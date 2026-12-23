@@ -3,6 +3,23 @@ import { callSharedTool } from "../src/tool-api.ts";
 import type { ToolContext } from "../src/tools.ts";
 import { fakeBoat } from "./support.ts";
 
+const recordedRow = {
+  id: "sandbox",
+  provider: "boat",
+  providerSandboxId: "machine",
+  harness: "codex",
+  golden: "golden",
+  visibility: "private",
+  model: null,
+  reasoningEffort: null,
+  status: "ready",
+  statusReason: null,
+  stoppedAt: null,
+  taskPromptId: null,
+  conversationIds: [],
+  expiresAt: null,
+};
+
 test.each([
   { expires: "state", prompt: null, settled: false, late: true },
   { expires: "history", prompt: { state: "finished" }, settled: true, late: false },
@@ -24,22 +41,7 @@ test.each([
       return native.events(request);
     },
   };
-  const row = {
-    id: "sandbox",
-    provider: "boat",
-    providerSandboxId: machine.id,
-    harness: "codex",
-    golden: "golden",
-    visibility: "private",
-    model: null,
-    reasoningEffort: null,
-    status: "ready",
-    statusReason: null,
-    stoppedAt: null,
-    taskPromptId: turn.promptId,
-    conversationIds: [],
-    expiresAt: null,
-  };
+  const row = { ...recordedRow, providerSandboxId: machine.id, taskPromptId: turn.promptId };
   const context = {
     caller: { userId: "owner", orgs: [], via: "service" },
     data: { sandboxes: { get: async () => row, update: async () => {} } },
@@ -53,5 +55,19 @@ test.each([
     prompt,
     settled,
     statusMessage: late ? "Live details did not answer within 2 seconds; showing recorded state." : null,
+  });
+});
+
+test("a deleted sandbox is settled even when the budget is already spent", async () => {
+  const context = {
+    caller: { userId: "owner", orgs: [], via: "service" },
+    data: { sandboxes: { get: async () => ({ ...recordedRow, status: "deleted" }) } },
+    now: () => new Date(2000),
+    liveStatusBudget: () => AbortSignal.abort(),
+  } as unknown as ToolContext;
+
+  expect(await callSharedTool(context, "status", { id: recordedRow.id })).toMatchObject({
+    status: "deleted",
+    settled: true,
   });
 });

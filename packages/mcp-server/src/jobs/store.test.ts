@@ -4163,9 +4163,12 @@ test("a Modal status read costs the same few statements however long the turn is
   expect(running).toMatchObject({ statements: 5, pages: 1 });
 
   await append([prompt("finished")]);
+  const finished = { prompt: { promptId, state: "finished" }, settled: true };
+  expect((await status()).report).toMatchObject({ ...finished, status: "ready" });
+  expect(await status()).toMatchObject({ report: { ...finished, status: "ready" }, pages: 0 });
+
   await stop("agent_finished");
-  const settled = { status: "stopped", prompt: { promptId, state: "finished" }, settled: true };
-  expect((await status()).report).toMatchObject(settled);
+  const settled = { ...finished, status: "stopped" };
   const repeated = await status();
   expect(repeated.report).toMatchObject(settled);
   expect(repeated).toMatchObject({ statements: 3, pages: 0 });

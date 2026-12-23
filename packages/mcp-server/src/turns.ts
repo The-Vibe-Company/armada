@@ -259,7 +259,7 @@ export async function readStatus(
           complete,
         });
         const verified = evidence.modelSelectionReason !== "model_selection_unverified";
-        const final = provider.journal ? verified || hasConfirmedStop(sandbox) : verified && !stored;
+        const final = Boolean(provider.journal) || (verified && !stored);
         cacheOutcome = !!recorded && complete && final;
       }
     }

@@ -216,7 +216,7 @@ export function registerStatusTools(
         ...stopEvidence(result.status),
       };
     };
-    if (!budget) return live();
+    if (!budget || fenced) return live();
     const fallback = (statusMessage: string) => {
       const journal = jobReader?.journal;
       const open = journal?.promptId && journal.unfinished && (!promptId || promptId === journal.promptId);
