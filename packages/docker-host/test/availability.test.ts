@@ -1,7 +1,12 @@
 import { expect, test } from "bun:test";
 import { createDockerEngineClient } from "../../core/src/docker-engine-client.ts";
 import { dockerResourcePolicy } from "../../core/src/docker-resources.ts";
-import { availableForArmada, createAvailabilitySampler, smoothHeadroom } from "../src/availability.ts";
+import {
+  availableForArmada,
+  createAvailabilitySampler,
+  createLinuxObserver,
+  smoothHeadroom,
+} from "../src/availability.ts";
 import type { State } from "../src/daemon.ts";
 
 const GIB = 1024 ** 3;
@@ -26,6 +31,31 @@ test("availability drops immediately and recovers gradually without permanently 
   expect(value).toEqual({ availableCpus: 3.5, availableMemoryBytes: 14 * GIB });
   for (let i = 0; i < 40; i++) value = smoothHeadroom(value, high);
   expect(value).toEqual(high);
+});
+
+test("blocked tasks that inflate the load average do not hide idle CPUs", async () => {
+  let times = "100 0 100 800 0 0 0 0 0 0";
+  let load = 40;
+  let cores = "cpu0 1\ncpu1 1\ncpu2 1\ncpu3 1\n";
+  const observe = createLinuxObserver(
+    async (path) => (path === "/proc/meminfo" ? "MemAvailable: 1024 kB\n" : `cpu  ${times}\n${cores}`),
+    () => load,
+  );
+  const next = async (value: string) => {
+    times = value;
+    return (await observe()).load;
+  };
+  expect(await observe()).toEqual({ memAvailable: 1024 ** 2, load: 40 });
+  expect(await next("150 0 150 1000 100 0 0 0 0 0")).toBe(1);
+  expect(await next("150 0 150 1000 100 0 0 0 0 0")).toBe(40);
+  expect(await next("150 0 150 1100 100 0 0 100 50 0")).toBe(2);
+  expect(await next("500 0 150 1100 100 20 20 110 50 0")).toBe(40);
+  expect(await next("400 0 150 1400 100 20 20 110 50 0")).toBe(40);
+  load = 0.5;
+  expect(await next("500 0 150 1500 100 20 20 110 50 0")).toBe(0.5);
+  load = 40;
+  cores = "";
+  expect(await next("600 0 150 1600 100 20 20 110 50 0")).toBe(40);
 });
 
 test("one-shot stats credit CPU deltas and working set and tolerate a disappearing container", async () => {
