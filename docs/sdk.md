@@ -165,14 +165,17 @@ access is off. The first active account per kind supplies that kind's credential
 and organization admins can change either field with `updateAccounts({ id, orgSubscriptionAccess, modelAccountIds })`.
 Omitted fields keep their saved values. Changes take effect on the next wake.
 
-`updateImage({ id, org, expectedGeneration, expected, target })` moves a sleeping (or failed)
+`updateImage({ id, org, expectedGeneration, expected, target, allowDefinitionChange })` moves a sleeping (or failed)
 detached, idle agent to another explicit revision of the same template
 (`{ templateId, templateRevision }`) or another snapshot (`{ goldenId }`) for golden-backed
 agents, returning the updated `UpdateDurableAgentImageResponse`. It is **owner-only**
 (non-owner organization admins receive 403 `forbidden`) and uses compare-and-set on both
 `expectedGeneration` and `expected`. The target snapshot must be active, visible to the owner,
 ready, and in the same provider, Modal workspace, app and environment as the current snapshot;
-template updates must also keep all non-snapshot revision fields unchanged. Status, volume,
+template updates must also keep all non-snapshot revision fields unchanged unless
+`allowDefinitionChange: true`, which accepts a revision whose `secrets`, `variables`, `model` or
+`reasoningEffort` differ (the owner must be able to use the target's secrets and variables; other
+changed fields are refused by name, see the API reference). Status, volume,
 identity, generation, accounts, events and alarms are preserved with no provider call, and the
 next wake boots the new image with the same state volume. Replaying when the agent already
 matches `target` at `expectedGeneration` returns 200 idempotently; rollback swaps `expected`

@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from "node:util";
 import type { TemplateDefinition } from "@armada/core";
 import type { DurableAgentImageSource, updateDurableAgentImageRequest } from "@armada/core/contract";
-import { type Sql, VaultError } from "@armada/core/server";
+import { assertLaunchSecretBindings, resolveLaunchVariables, type Sql, VaultError } from "@armada/core/server";
 import type { output } from "zod";
 import { durableSource, pending } from "./durable-agents-jobs.ts";
 import { type Actor, type durableStore, first } from "./durable-agents-store.ts";
@@ -24,6 +24,17 @@ function sourceOf({ goldenId, templateId, templateRevision }: Actor) {
 function launchShapeWithoutGolden(definition: TemplateDefinition) {
   const { goldenId: _, goldenBinding: __, ...shape } = definition;
   return shape;
+}
+const wakeApplied = new Set(["goldenId", "goldenBinding", "secrets", "variables", "model", "reasoningEffort"]);
+function definitionChanged(from: TemplateDefinition, to: TemplateDefinition | null, allowed: boolean) {
+  if (to && isDeepStrictEqual(launchShapeWithoutGolden(from), launchShapeWithoutGolden(to))) return false;
+  if (!to || !allowed) throw invalid("The target revision may differ from the current revision only in its golden.");
+  const fields = (Object.keys({ ...from, ...to }) as (keyof TemplateDefinition)[])
+    .filter((field) => !wakeApplied.has(field) && !isDeepStrictEqual(from[field], to[field]))
+    .sort();
+  if (fields.length)
+    throw invalid(`The target revision cannot change ${fields.join(", ")}: a durable agent keeps these fields.`);
+  return true;
 }
 
 const settled = ["sleeping", "error"] as const;
@@ -63,11 +74,10 @@ export async function changeDurableImage(
   };
   if (!isDeepStrictEqual(volumeBinding(to), volumeBinding(from)))
     throw invalid("The target golden must use the agent's provider, Modal workspace, app and environment.");
-  if (
-    from.definition &&
-    (!to.definition ||
-      !isDeepStrictEqual(launchShapeWithoutGolden(from.definition), launchShapeWithoutGolden(to.definition)))
-  )
-    throw invalid("The target revision may differ from the current revision only in its golden.");
+  if (from.definition && definitionChanged(from.definition, to.definition, input.allowDefinitionChange === true)) {
+    const owner = { orgId: actor.orgId, userId: actor.ownerId };
+    await assertLaunchSecretBindings(tx, owner, to.definition!.secrets ?? []);
+    await resolveLaunchVariables(tx, owner, to.definition!.variables);
+  }
   return store.updateImage(tx, actor, input.expectedGeneration, source, target);
 }

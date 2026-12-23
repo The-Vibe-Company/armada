@@ -18,7 +18,7 @@ const usage = {
   create: `armada durable create --external-ref REF --provider modal (--golden-id UUID | --template-id UUID [--template-revision N]) --entrypoint EXECUTABLE [--entrypoint-arg ARG] [--state-dir PATH] [--idle-timeout-seconds N] [--allow-child-template UUID] ${commonUsage}`,
   ls: `armada durable ls ${commonUsage}`,
   get: `armada durable get ID ${commonUsage}`,
-  image: `armada durable image ID (--template-revision N | --golden GOLDEN_ID) --expected-generation G ${commonUsage}`,
+  image: `armada durable image ID (--template-revision N [--allow-definition-change] | --golden GOLDEN_ID) --expected-generation G ${commonUsage}`,
   send: `armada durable send ID --type TYPE --payload JSON|- --idempotency-key KEY ${commonUsage}`,
   archive: `armada durable archive ID --yes ${commonUsage}`,
 };
@@ -36,7 +36,7 @@ const createFlags = [
   "--allow-child-template",
 ];
 
-const imageFlags = ["--template-revision", "--golden", "--expected-generation"];
+const imageFlags = ["--template-revision", "--golden", "--expected-generation", "--allow-definition-change"];
 
 function usageError(message: string): never {
   throw new AuthError(message, "usage");
@@ -61,9 +61,12 @@ function imageInput(args: Args) {
     usageError(`Choose exactly one of --template-revision or --golden.\nUsage: ${usage.image}`);
   if (goldenId !== undefined && !operations.get.input.path.id.safeParse(goldenId).success)
     usageError("--golden must be a snapshot UUID.");
+  const allowDefinitionChange = flag(args, "--allow-definition-change");
+  if (allowDefinitionChange && goldenId !== undefined)
+    usageError(`--allow-definition-change requires --template-revision.\nUsage: ${usage.image}`);
   return goldenId !== undefined
     ? ({ kind: "golden", expectedGeneration, goldenId } as const)
-    : ({ kind: "template", expectedGeneration, templateRevision: templateRevision! } as const);
+    : ({ kind: "template", expectedGeneration, templateRevision: templateRevision!, allowDefinitionChange } as const);
 }
 
 function imageRequestBody(current: DurableAgent, choice: ReturnType<typeof imageInput>) {
@@ -88,6 +91,7 @@ function imageRequestBody(current: DurableAgent, choice: ReturnType<typeof image
       expectedGeneration: choice.expectedGeneration,
       expected: { templateId: current.templateId, templateRevision: current.templateRevision },
       target: { templateId: current.templateId, templateRevision: choice.templateRevision },
+      ...(choice.allowDefinitionChange && { allowDefinitionChange: true }),
     });
     if (!parsed.success) usageError(`Invalid durable agent image update.\nUsage: ${usage.image}`);
     return parsed.data;
@@ -210,6 +214,10 @@ startup to enable rollback) to another revision of its template
 (--template-revision) or another snapshot (--golden) in the same Modal
 workspace, app and environment, preserving its status, state volume and
 identity. Owner-only. --expected-generation is required for compare-and-set.
+Pass --allow-definition-change to accept a template revision whose secrets,
+variables, model or reasoning effort differ; the next wake applies them. The
+owner must be able to use the target's secrets and variables. Roll back with
+the previous revision and the same flag.
 `,
     "durable send": `Usage: ${usage.send}
 Queue an event and return its ID and delivery status. Pass a JSON value in
@@ -239,7 +247,7 @@ permanent state deletion.
     const args = parseArgs(
       argv,
       [...createFlags, "--type", "--payload", "--golden", "--expected-generation"],
-      ["--yes"],
+      ["--yes", "--allow-definition-change"],
     );
     acceptedOptions(args, `durable ${verb}`, [
       "--org",

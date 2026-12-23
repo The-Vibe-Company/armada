@@ -214,6 +214,29 @@ test("updates a template durable agent's revision after reading its current sour
   ]);
 });
 
+test("sends allowDefinitionChange for a template revision only when the flag is given", async () => {
+  const updated = { ...templateAgent, templateRevision: 3 };
+  const result = await runDurable(
+    ["image", id, "--template-revision", "3", "--allow-definition-change", "--expected-generation", "4", "--json"],
+    (_req, index) => (index === 0 ? templateAgent : updated),
+  );
+  expect(result.code).toBe(0);
+  expect(result.requests[1]?.body).toEqual({
+    expectedGeneration: 4,
+    expected: { templateId: source, templateRevision: 2 },
+    target: { templateId: source, templateRevision: 3 },
+    allowDefinitionChange: true,
+  });
+
+  const golden = await runDurable(
+    ["image", id, "--golden", nextSource, "--allow-definition-change", "--expected-generation", "0", "--json"],
+    agent,
+  );
+  expect(golden.code).toBe(2);
+  expect(golden.requests).toEqual([]);
+  expect(JSON.parse(golden.err).error.message).toContain("--allow-definition-change requires --template-revision.");
+});
+
 test("updates a golden durable agent's snapshot with generation 0 and prints table output", async () => {
   const updated = { ...agent, goldenId: nextSource };
   const result = await runDurable(["image", id, "--golden", nextSource, "--expected-generation", "0"], (_req, index) =>

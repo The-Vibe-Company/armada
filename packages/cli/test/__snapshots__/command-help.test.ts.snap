@@ -56,7 +56,7 @@ Sandboxes:
   armada durable create --external-ref REF --provider modal (--golden-id UUID | --template-id UUID [--template-revision N]) --entrypoint EXECUTABLE [--entrypoint-arg ARG] [--state-dir PATH] [--idle-timeout-seconds N] [--allow-child-template UUID] [--org NAME|UUID] [--json]
   armada durable ls [--org NAME|UUID] [--json]
   armada durable get ID [--org NAME|UUID] [--json]
-  armada durable image ID (--template-revision N | --golden GOLDEN_ID) --expected-generation G [--org NAME|UUID] [--json]
+  armada durable image ID (--template-revision N [--allow-definition-change] | --golden GOLDEN_ID) --expected-generation G [--org NAME|UUID] [--json]
   armada durable send ID --type TYPE --payload JSON|- --idempotency-key KEY [--org NAME|UUID] [--json]
   armada durable archive ID --yes [--org NAME|UUID] [--json]
   armada bind-credential <sandbox-id> --credential-id UUID [--org ORG] [--json]

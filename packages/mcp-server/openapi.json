@@ -17057,7 +17057,7 @@
     "/api/v1/durable-agents/{id}/image": {
       "post": {
         "operationId": "durable_agents_{id}_image",
-        "description": "Owner only: move a detached, idle durable agent that is sleeping, or in error after a failed start, to another revision of its template or another golden in the same Modal workspace, app and environment. Status, state volume, identity and settings are kept; the next event wakes it from the new image. Swap expected and target to roll back.",
+        "description": "Owner only: move a detached, idle durable agent that is sleeping, or in error after a failed start, to another revision of its template or another golden in the same Modal workspace, app and environment. Status, state volume, identity and settings are kept; the next event wakes it from the new image. Set allowDefinitionChange to accept a revision whose secrets, variables, model or reasoning effort differ; the owner must be able to use the target's secrets and variables. Swap expected and target to roll back.",
         "security": [
           {
             "serviceToken": []
@@ -17189,6 +17189,10 @@
                         "additionalProperties": false
                       }
                     ]
+                  },
+                  "allowDefinitionChange": {
+                    "description": "Accept a target template revision whose secrets, variables, model or reasoning effort differ from the current revision.",
+                    "type": "boolean"
                   }
                 },
                 "required": [

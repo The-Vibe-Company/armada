@@ -152,6 +152,7 @@ const updateDurableImage = () =>
     expectedGeneration: 1,
     expected: { templateId: "template-id", templateRevision: 1 },
     target: { templateId: "template-id", templateRevision: 2 },
+    allowDefinitionChange: true,
   });
 const updateDurableGolden = (input: UpdateDurableAgentImageRequest) =>
   durable.updateImage({ id: "agent-id", ...input });

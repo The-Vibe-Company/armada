@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { MODEL_CATALOG } from "@armada/core";
 import { durableAgentOperations as ops } from "@armada/core/contract";
-import { createSqlVaultStore, createTemplateService, decryptSecret } from "@armada/core/server";
+import { createSqlVaultStore, createTemplateService, decryptSecret, encryptSecret } from "@armada/core/server";
 import { scopeKey } from "@armada/provider-modal";
 import { createSqlData } from "../src/data.ts";
 import { durableRoutes } from "../src/durable-agents-control.ts";
@@ -142,8 +142,46 @@ async function setup() {
   const goldens = { a1, a2, a3, otherApp, otherEnvironment, otherWorkspace, unbuilt, removed };
   return {
     ...{ db, sql, people, jobs, store, serviceToken, owner, request, image, create, row, sideRows },
-    ...{ goldens, templateId, otherTemplate },
+    ...{ goldens, templateId, otherTemplate, template, definition },
   };
+}
+
+async function launchAfterWake(f: Awaited<ReturnType<typeof setup>>, actorId: string, idempotencyKey: string) {
+  const unexpected = async () => {
+    throw Error("Unexpected provider, runtime or handoff call.");
+  };
+  const services = {
+    ...{ sql: f.sql, jobs: f.jobs, config: { encryptionKey: key, publicUrl: PUBLIC_URL } },
+    ...{ modal: { modalTokensFor: unexpected }, runtimeCommands: { call: unexpected } },
+    runtimeMcp: { async bindLaunch() {} },
+  };
+  const workers = durableWorkers(services, () => 0);
+  const event = { idempotencyKey, type: "wake", payload: null };
+  expect((await f.request(`${ops.create.route.path}/${actorId}/events`, f.owner, event))?.status).toBe(200);
+  const worker = crypto.randomUUID();
+  for (let step = 0; step < 2; step++) {
+    const job = (await f.jobs.claim(DURABLE_WAKE, worker, 30, 1))!;
+    const context = {
+      signal: new AbortController().signal,
+      canDispatch: async (tx?: unknown) => (await f.jobs.inspect(job, worker, tx as never)) === "dispatch",
+      handoffGeneration: unexpected,
+    };
+    expect(await f.jobs.complete(job, worker, await workers[DURABLE_WAKE].run(job, context))).toBe(true);
+  }
+  const { rows } = await f.db.query<{ payload_enc: Uint8Array<ArrayBuffer> }>(
+    `select j.payload_enc from jobs j join durable_agents d on d.active_sandbox_id=j.sandbox_id
+     where j.kind='launch' and d.id=$1`,
+    [actorId],
+  );
+  return JSON.parse(await decryptSecret(rows[0]!.payload_enc, key));
+}
+
+async function ownedSecret(f: Awaited<ReturnType<typeof setup>>, name: string, ownerId = f.people.owner) {
+  const { rows } = await f.db.query<{ id: string }>(
+    `insert into application_secrets(org_id,owner_id,scope,name,value_enc) values($1,$2,'personal',$3,$4) returning id`,
+    [f.people.org, ownerId, name, await encryptSecret("placeholder", key)],
+  );
+  return { key: name, secretId: rows[0]!.id, version: 1 };
 }
 
 const revision = (templateId: string, templateRevision: number) => ({ templateId, templateRevision });
@@ -316,7 +354,7 @@ test("image changes refuse non-owners, busy or changed actors, and incompatible 
     ["owner", templated.id, move(revision(f.templateId, 4)), 400, "invalid"],
     ["owner", templated.id, move(revision(f.templateId, 5)), 400, "invalid"],
     ["owner", templated.id, move(revision(f.templateId, 6)), 400, "invalid"],
-    ["owner", templated.id, move(revision(f.templateId, 9)), 404, "not_found"],
+    ["owner", templated.id, move(revision(f.templateId, 99)), 404, "not_found"],
     ["owner", golden.id, goldenMove(goldens.otherApp), 400, "invalid"],
     ["owner", golden.id, goldenMove(goldens.otherEnvironment), 400, "invalid"],
     ["owner", golden.id, goldenMove(goldens.otherWorkspace), 400, "invalid"],
@@ -405,4 +443,115 @@ test("the image write is a generation-fenced compare-and-set that rolls back wit
     f.store.transaction((tx) => f.store.updateImage(tx, stale, 0, input.expected, input.target)),
   ).rejects.toMatchObject({ code: "conflict" });
   expect((await f.row(actor.id)).template_revision).toBe(3);
+});
+
+test("with allowDefinitionChange a template actor moves to a revision with added secrets, keeps its volume and rolls back", async () => {
+  const f = await setup();
+  const secrets = [await ownedSecret(f, "FIRST_TOKEN"), await ownedSecret(f, "SECOND_TOKEN")];
+  const templateId = await f.template(f.definition(f.goldens.a1), { ...f.definition(f.goldens.a2), secrets });
+  const actor = await f.create(revision(templateId, 1), "secret-actor");
+  const before = await f.row(actor.id);
+  const sideEffects = await f.sideRows();
+  const move = (from: number, to: number, change: object = { allowDefinitionChange: true }) =>
+    f.image(actor.id, f.owner, {
+      expectedGeneration: 0,
+      expected: revision(templateId, from),
+      target: revision(templateId, to),
+      ...change,
+    });
+  const onlyGolden = {
+    error: { code: "invalid", message: "The target revision may differ from the current revision only in its golden." },
+  };
+  for (const change of [{}, { allowDefinitionChange: false }]) {
+    const refused = await move(1, 2, change);
+    expect([refused?.status, await refused?.json()]).toEqual([400, onlyGolden]);
+  }
+  expect(await f.row(actor.id)).toEqual(before);
+
+  const { updated_at: _, template_revision: __, ...stable } = before;
+  const forward = await move(1, 2);
+  expect(forward?.status).toBe(200);
+  expect(ops.updateImage.output.parse(await forward?.json())).toMatchObject({ id: actor.id, templateRevision: 2 });
+  expect(await f.row(actor.id)).toMatchObject({ ...stable, template_revision: 2 });
+  expect((await move(2, 1, {}))?.status).toBe(400);
+  expect((await move(2, 1))?.status).toBe(200);
+  expect(await f.row(actor.id)).toMatchObject({ ...stable, template_revision: 1 });
+  expect((await move(1, 2))?.status).toBe(200);
+  expect(await f.sideRows()).toEqual(sideEffects);
+
+  expect(await launchAfterWake(f, actor.id, "secret-wake-key-0001")).toMatchObject({
+    snapshot: "snap-a2",
+    durableActorSecretBindings: secrets,
+    allocation: { durableVolume: { name: before.volume_name, mountPath: "/data/actor" } },
+    durableActor: { actorId: actor.id, stateDir: "/data/actor", entrypoint: ["/home/user/actor"] },
+  });
+});
+
+test("allowDefinitionChange keeps every other guard and refuses unusable references or kept fields without writing", async () => {
+  const f = await setup();
+  const { people, goldens } = f;
+  const added = await ownedSecret(f, "ADDED_TOKEN");
+  const foreign = await ownedSecret(f, "FOREIGN_TOKEN", people.member);
+  const missingVariable = { key: "REGION", variableId: crypto.randomUUID(), version: 1 };
+  const base = f.definition(goldens.a1);
+  const templateId = await f.template(
+    base,
+    { ...f.definition(goldens.a2), secrets: [added] },
+    { ...f.definition(goldens.a2), secrets: [foreign] },
+    { ...f.definition(goldens.a2), variables: [missingVariable] },
+    { ...f.definition(goldens.a2), harness: "claude", skills: ["review"] },
+    { ...f.definition(goldens.otherApp, { ...binding, appId: "ap-other" }), secrets: [added] },
+  );
+  const otherTemplate = await f.template({ ...base, secrets: [added] });
+  const actor = await f.create(revision(templateId, 1), "guarded-actor");
+  const move = (target: object, overrides: object = {}) => ({
+    expectedGeneration: 0,
+    expected: revision(templateId, 1),
+    target,
+    allowDefinitionChange: true,
+    ...overrides,
+  });
+  const credentials: Record<string, string> = {
+    owner: f.owner,
+    member: await f.serviceToken(people.member),
+    admin: await f.serviceToken(people.admin),
+  };
+  const refusals: [string, unknown, number, string, string?][] = [
+    ["member", move(revision(templateId, 2)), 403, "forbidden"],
+    ["admin", move(revision(templateId, 2)), 403, "forbidden"],
+    ["owner", move(revision(templateId, 2), { expectedGeneration: 1 }), 409, "conflict", "Durable agent changed."],
+    ["owner", move(revision(otherTemplate, 1)), 400, "invalid"],
+    ["owner", move(revision(templateId, 6)), 400, "invalid"],
+    ["owner", move(revision(templateId, 3)), 409, "conflict", "Template launch refused: secret_unavailable."],
+    ["owner", move(revision(templateId, 4)), 409, "conflict", "Template launch refused: variable_unavailable."],
+    [
+      "owner",
+      move(revision(templateId, 5)),
+      400,
+      "invalid",
+      "The target revision cannot change harness, skills: a durable agent keeps these fields.",
+    ],
+  ];
+  const before = [await f.row(actor.id), await f.sideRows()];
+  for (const [who, body, status, code, message] of refusals) {
+    const response = (await f.image(actor.id, credentials[who]!, body))!;
+    const { error } = (await response.json()) as { error: { code: string; message: string } };
+    expect([who, body, response.status, error.code, message && error.message]).toEqual([
+      who,
+      body,
+      status,
+      code,
+      message,
+    ]);
+  }
+  expect([await f.row(actor.id), await f.sideRows()]).toEqual(before);
+
+  const event = { idempotencyKey: "busy-guarded-event", type: "wake", payload: null };
+  expect((await f.request(`${ops.create.route.path}/${actor.id}/events`, f.owner, event))?.status).toBe(200);
+  const busy = await f.image(actor.id, f.owner, move(revision(templateId, 2)));
+  expect([busy?.status, await busy?.json()]).toEqual([
+    409,
+    { error: { code: "conflict", message: "Durable agent must be asleep or failed, detached and idle." } },
+  ]);
+  expect((await f.row(actor.id)).template_revision).toBe(1);
 });

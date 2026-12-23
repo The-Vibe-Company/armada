@@ -158,12 +158,15 @@ Use the ID from create or list. If creation is uncertain, check the list for the
 external reference before creating another agent. To change a sleeping (or failed),
 detached, idle agent's image without losing its volume, identity or state, the
 agent owner can run
-`armada durable image AGENT_UUID (--template-revision N | --golden GOLDEN_UUID) --expected-generation G`
+`armada durable image AGENT_UUID (--template-revision N [--allow-definition-change] | --golden GOLDEN_UUID) --expected-generation G`
 (or `POST /api/v1/durable-agents/{id}/image`). `--expected-generation` is
 required for compare-and-set; the CLI reads the agent first to populate its
 current `expected` source and refuses the wrong flag for the actor's kind
 locally. Template agents only move to an explicit revision of the same template
-with identical non-snapshot fields, and golden agents only move golden-to-golden;
+with identical non-snapshot fields (add `--allow-definition-change`, API
+`allowDefinitionChange: true`, to accept a revision whose secrets, variables,
+model or reasoning effort changed; the owner must be able to use the target's
+secrets and variables, and other changed fields are refused by name), and golden agents only move golden-to-golden;
 the target snapshot must be ready, visible to the owner and in the same provider,
 Modal workspace, app and environment. No provider call or volume operation
 happens — status and state stay intact, and the next wake boots the new image
