@@ -303,6 +303,36 @@ test("GitHub preflight returns the verified repository and connection identity",
   }
 });
 
+test("GitHub preflight passes a spent REST quota on proven access, but not a plain refusal", async () => {
+  let quota = true;
+  const warn = spyOn(console, "warn");
+  const { f, service } = await fixture("modal", {
+    githubFetch: (async (url: string | URL | Request) =>
+      String(url).includes("/repos/")
+        ? Response.json(
+            { message: "API rate limit exceeded" },
+            { status: 403, headers: quota ? { "x-ratelimit-remaining": "0" } : {} },
+          )
+        : Response.json({ id: 123, login: "owner", name: "Owner" })) as unknown as typeof fetch,
+  });
+  try {
+    const golden = (await f.db.query<{ name: string }>("select name from goldens where id=$1", [f.row.goldenId]))
+      .rows[0]!;
+    const input = { org: f.people.org, golden: golden.name, repository: "example/web" };
+    expect(await service.preflight(f.caller, input)).toMatchObject({ githubReady: true, login: "owner" });
+    await service.preflightRepositories(f.caller, f.people.org, [{ url: "https://github.com/example/web.git" }]);
+    expect(warn.mock.calls.map(([line]) => JSON.parse(String(line)).event)).toEqual([
+      "runtime_github_repository_check_rate_limited",
+      "runtime_github_repository_check_rate_limited",
+    ]);
+    quota = false;
+    await expect(service.preflight(f.caller, input)).rejects.toThrow();
+  } finally {
+    warn.mockRestore();
+    await f.close();
+  }
+});
+
 test("GitHub preflight rejects a cross-provider ambiguous golden name before requesting GitHub credentials", async () => {
   const x = await fixture("modal"),
     { f, service } = x;

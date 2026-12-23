@@ -6,6 +6,7 @@ import {
   encryptSecret,
   type GitHubResolveDeps,
   gitIdentity,
+  isGitHubRateLimited,
   resolveGitHubAccess,
   type SandboxProviderId,
   type Sql,
@@ -237,6 +238,23 @@ export function createRuntimeGitHub(options: {
       `insert into public.github_runtime_issued(sandbox_id,owner_id,physical_generation,hash,token_enc) values($1,$2,$3,$4,$5) on conflict do nothing`,
       [binding.sandboxId, binding.ownerId, `runtime:${binding.epoch}`, hash(value), await encryptSecret(value, key)],
     );
+  const quotaSpent = (response: Response, check: string) => {
+    if (!isGitHubRateLimited(response)) return false;
+    try {
+      const event = "runtime_github_repository_check_rate_limited";
+      console.warn(
+        JSON.stringify({
+          level: "warn",
+          message: event,
+          event,
+          requestId: currentRequestId(),
+          check,
+          status: response.status,
+        }),
+      );
+    } catch {}
+    return true;
+  };
   async function preflightRepositories(caller: Caller, org: string, repositories: { url: string }[]) {
     if (!caller.orgs.some((m) => m.orgId === org) || !options.github.app) return denied();
     const access = await resolveGitHubAccess({ ...options.github, caller: "managed_runtime" }, caller.userId);
@@ -250,6 +268,7 @@ export function createRuntimeGitHub(options: {
         headers: { authorization: `Bearer ${access.token}`, accept: "application/vnd.github+json" },
         signal: AbortSignal.timeout(15000),
       }).catch(() => denied());
+      if (quotaSpent(response, "repositories")) continue;
       const repository = (await response.json().catch(() => null)) as { full_name?: unknown } | null;
       if (
         !response.ok ||
@@ -285,12 +304,13 @@ export function createRuntimeGitHub(options: {
     }).catch(() => denied());
     const repository: unknown = await response.json().catch(() => null);
     if (
-      !response.ok ||
-      !repository ||
-      typeof repository !== "object" ||
-      !("full_name" in repository) ||
-      typeof repository.full_name !== "string" ||
-      repository.full_name.toLowerCase() !== input.repository.toLowerCase()
+      !quotaSpent(response, "preflight") &&
+      (!response.ok ||
+        !repository ||
+        typeof repository !== "object" ||
+        !("full_name" in repository) ||
+        typeof repository.full_name !== "string" ||
+        repository.full_name.toLowerCase() !== input.repository.toLowerCase())
     )
       return denied();
     return {

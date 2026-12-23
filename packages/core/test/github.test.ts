@@ -269,7 +269,7 @@ describe("GitHub access at launch", () => {
     world.github.refreshes.push({ access_token: ACCESS_2, refresh_token: REFRESH_3, expires_in: 28_800 });
 
     auditEvents.length = 0;
-    const deps = { ...world.deps, caller: "launch" as const };
+    const deps = { ...world.deps, caller: "launch" as const, revalidate: true };
     const results = await Promise.all([resolveGitHubAccess(deps, USER), resolveGitHubAccess(deps, USER)]);
     expect(auditEvents).toEqual([
       {
@@ -525,6 +525,98 @@ describe("GitHub access at launch", () => {
   });
 });
 
+describe("GitHub identity checks under a shared API quota", () => {
+  const connected = async (world: Awaited<ReturnType<typeof setup>>) => {
+    world.github.refreshes.push({ access_token: ACCESS_1, refresh_token: REFRESH_2, expires_in: 28_800 });
+    expect(await resolveGitHubAccess(world.deps, USER)).toMatchObject({ status: "connected", token: ACCESS_1 });
+    world.github.userAuthorizations.length = 0;
+  };
+  const at = (world: Awaited<ReturnType<typeof setup>>, minutes: number) => {
+    world.deps.now = () => new Date(NOW.getTime() + minutes * 60_000);
+  };
+
+  test("handoffs within ten minutes ask GitHub once, then verify again", async () => {
+    const world = await setup({ refresh: REFRESH_1 });
+    await connected(world);
+    at(world, 9);
+    expect(await resolveGitHubAccess(world.deps, USER)).toMatchObject({ status: "connected", token: ACCESS_1 });
+    expect(world.github.userAuthorizations).toEqual([]);
+    at(world, 10);
+    expect(await resolveGitHubAccess(world.deps, USER)).toMatchObject({ status: "connected", token: ACCESS_1 });
+    expect(await resolveGitHubAccess(world.deps, USER)).toMatchObject({ status: "connected", token: ACCESS_1 });
+    expect(world.github.userAuthorizations).toEqual([`Bearer ${ACCESS_1}`]);
+    expect(world.github.refreshTokensSent).toEqual([REFRESH_1]);
+  });
+
+  test("a rotated or reconnected connection is verified again, and a revoked one is refused", async () => {
+    const world = await setup({ refresh: REFRESH_1 });
+    await connected(world);
+    const row = world.rows.get(USER);
+    if (!row) throw Error("Expected connection");
+    world.rows.set(USER, { ...row, refreshTokenEnc: await encryptSecret(REFRESH_3, KEY) });
+    expect(await resolveGitHubAccess(world.deps, USER)).toMatchObject({ status: "connected", token: ACCESS_1 });
+    expect(world.github.userAuthorizations).toEqual([`Bearer ${ACCESS_1}`]);
+    world.rows.set(USER, { ...(world.rows.get(USER) as StoredGitHubConnection), revokedAt: NOW });
+    expect(await resolveGitHubAccess(world.deps, USER)).toMatchObject({ status: "revoked" });
+    expect(world.github.userAuthorizations).toEqual([`Bearer ${ACCESS_1}`]);
+  });
+
+  test("a different linked account is refused despite a remembered identity", async () => {
+    const world = await setup({ refresh: REFRESH_1 });
+    await connected(world);
+    world.rows.set(USER, { ...(world.rows.get(USER) as StoredGitHubConnection), githubId: 12345 });
+    expect(await resolveGitHubAccess(world.deps, USER)).toMatchObject({ status: "unavailable" });
+    expect(world.github.userAuthorizations).toEqual([`Bearer ${ACCESS_1}`]);
+  });
+
+  test("a spent quota keeps the stored identity connected and logs it, without remembering it", async () => {
+    for (const [status, headers] of [
+      [403, { "x-ratelimit-remaining": "0" }],
+      [403, { "retry-after": "60" }],
+      [429, {}],
+    ] as const) {
+      const world = await setup({ refresh: REFRESH_1 });
+      await connected(world);
+      world.rows.set(USER, { ...(world.rows.get(USER) as StoredGitHubConnection), login: "stored-login", name: null });
+      at(world, 11);
+      world.github.userStatus = status;
+      world.github.userHeaders = headers;
+      auditEvents.length = 0;
+      const deps = { ...world.deps, caller: "managed_runtime" as const };
+      expect(await resolveGitHubAccess(deps, USER)).toEqual({
+        status: "connected",
+        token: ACCESS_1,
+        expiresAt: new Date(NOW.getTime() + 28_800_000),
+        identity: gitIdentity({ id: 583231, login: "stored-login", name: null }),
+      });
+      expect(auditEvents).toEqual([
+        { event: "github_connection_identity_rate_limited", caller: "managed_runtime", ownerId: USER, status },
+      ]);
+      expect(JSON.stringify(auditEvents)).not.toContain(ACCESS_1);
+      await resolveGitHubAccess(deps, USER);
+      expect(world.github.userAuthorizations).toHaveLength(2);
+      expect(world.github.refreshTokensSent).toEqual([REFRESH_1]);
+    }
+  });
+
+  test("a 403 without quota signs and a 401 keep refusing", async () => {
+    const forbidden = await setup({ refresh: REFRESH_1 });
+    await connected(forbidden);
+    at(forbidden, 11);
+    forbidden.github.userStatus = 403;
+    expect(await resolveGitHubAccess(forbidden.deps, USER)).toMatchObject({ status: "unavailable" });
+    expect(forbidden.github.refreshTokensSent).toEqual([REFRESH_1]);
+
+    const rejected = await setup({ refresh: REFRESH_1 });
+    await connected(rejected);
+    at(rejected, 11);
+    rejected.github.invalidAccess.add(ACCESS_1);
+    rejected.github.refreshes.push({ access_token: ACCESS_2, refresh_token: REFRESH_3, expires_in: 28_800 });
+    expect(await resolveGitHubAccess(rejected.deps, USER)).toMatchObject({ status: "connected", token: ACCESS_2 });
+    expect(rejected.github.refreshTokensSent).toEqual([REFRESH_1, REFRESH_2]);
+  });
+});
+
 describe("installations visible to a user token", () => {
   const installation = (id: number, slug: string) => ({
     id,
@@ -653,6 +745,7 @@ async function setup(options: { refresh?: string; login?: string; githubId?: num
     refreshTokensSent: [] as string[],
     userAuthorizations: [] as string[],
     userStatus: 200,
+    userHeaders: {} as Record<string, string>,
     invalidAccess: new Set<string>(),
     fetch: (async (input: string | URL | Request, init?: RequestInit) => {
       const url = new URL(input instanceof Request ? input.url : String(input));
@@ -672,7 +765,10 @@ async function setup(options: { refresh?: string; login?: string; githubId?: num
           (new Headers(init?.headers).get("authorization") ?? "").replace(/^Bearer /, ""),
         );
         if (github.userStatus !== 200 || rejected)
-          return Response.json({ message: "Bad credentials" }, { status: rejected ? 401 : github.userStatus });
+          return Response.json(
+            { message: "Bad credentials" },
+            { status: rejected ? 401 : github.userStatus, headers: rejected ? {} : github.userHeaders },
+          );
         return Response.json({ id: 583231, login: "octocat", name: "The Octocat" });
       }
       throw new Error(`unexpected request to ${url.href}`);
