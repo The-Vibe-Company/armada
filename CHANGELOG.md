@@ -1,5 +1,20 @@
 # Changelog
 
+## [14.26.0](https://github.com/The-Vibe-Company/armada/compare/v14.25.5...v14.26.0) (2026-12-23)
+
+
+### Features
+
+* **mcp-server:** let a durable actor launch children that stop when idle ([#4805](https://github.com/The-Vibe-Company/armada/issues/4805)) ([404eaa8](https://github.com/The-Vibe-Company/armada/commit/404eaa84bf8db838a945c5537c19b90067445bac))
+
+
+### Bug Fixes
+
+* **mcp-server:** check runtime polls and sessions in one statement inside a bounded lane ([#4804](https://github.com/The-Vibe-Company/armada/issues/4804)) ([604fa96](https://github.com/The-Vibe-Company/armada/commit/604fa9659cc67081c6bd50cdcef668978d188430))
+* **mcp-server:** keep a confirmed exit when a failed sandbox is stopped again ([#4808](https://github.com/The-Vibe-Company/armada/issues/4808)) ([7108806](https://github.com/The-Vibe-Company/armada/commit/7108806c661c2492c065a3c5f8fd9d6948b7d611))
+* **mcp-server:** report a definite child launch refusal instead of unavailable ([#4796](https://github.com/The-Vibe-Company/armada/issues/4796)) ([57c319f](https://github.com/The-Vibe-Company/armada/commit/57c319ffe930b6f12572d29e025f5bff81a3b32a))
+* **runtime:** return to the WebSocket after a loss with a jittered, growing redial ([#4806](https://github.com/The-Vibe-Company/armada/issues/4806)) ([905aa39](https://github.com/The-Vibe-Company/armada/commit/905aa392a8d0bc39361e3c2bb2a45d25d2d26b23))
+
 ## [14.25.5](https://github.com/The-Vibe-Company/armada/compare/v14.25.4...v14.25.5) (2026-12-23)
 
 
