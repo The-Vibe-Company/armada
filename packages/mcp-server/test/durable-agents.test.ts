@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { durableAgentOperations as ops } from "@armada/core/contract";
 import { createSqlVaultStore, createTemplateService, encryptSecret } from "@armada/core/server";
 import { createSqlData } from "../src/data.ts";
-import { childKey } from "../src/durable-agents-children.ts";
+import { childFailureReason, childKey } from "../src/durable-agents-children.ts";
 import { durableRoutes } from "../src/durable-agents-control.ts";
 import { durableStore, first, hash, token } from "../src/durable-agents-store.ts";
 import { DURABLE_ALARM, DURABLE_WAKE } from "../src/jobs/runner.ts";
@@ -265,7 +265,14 @@ test("durable actor handlers scope membership, queue idempotently, and reuse sig
   ).toHaveLength(1);
 });
 
-test.each(["self-finish", "Boat stop", "Modal stop", "terminal turn then stop"] as const)(
+test("a failed child's completion reason is a closed code, never native text", () => {
+  expect(childFailureReason("usage_limit_exceeded")).toBe("usage_limit_exceeded");
+  expect(childFailureReason("turn_start_failed:turn_start")).toBe("turn_start_failed");
+  expect(childFailureReason("Plan limit reached for sk-private on project secret")).toBe("harness_failed");
+  expect(childFailureReason(undefined)).toBe("harness_failed");
+});
+
+test.each(["self-finish", "Boat stop", "Modal stop", "terminal turn then stop", "failed turn then stop"] as const)(
   "a child %s atomically enqueues one signed-parent completion and wake",
   async (trigger) => {
     const { db, people, sharedGoldenId } = await seeded();
@@ -308,7 +315,8 @@ test.each(["self-finish", "Boat stop", "Modal stop", "terminal turn then stop"] 
       [people.org, people.owner, hash(child), requestKey, child, templateId],
     );
     expect(await store.read(sql, actor)).toMatchObject({ status: "sleeping" });
-    if (trigger === "terminal turn then stop") {
+    const turnFailed = trigger === "failed turn then stop";
+    if (trigger === "terminal turn then stop" || turnFailed) {
       const enrolments = createRuntimeEnrolments(sql, key);
       const ticket = await enrolments.issue({ sandboxId: child, ownerId: people.owner, configuration: {} });
       const session = await enrolments.enrol(ticket.enrolmentToken);
@@ -317,8 +325,9 @@ test.each(["self-finish", "Boat stop", "Modal stop", "terminal turn then stop"] 
         promptId: crypto.randomUUID(),
         at: 1,
         kind: "prompt",
-        status: "finished",
+        status: turnFailed ? "failed" : "finished",
         text: "done",
+        ...(turnFailed ? { reason: "usage_limit_exceeded" } : {}),
       };
       expect(
         await createRuntimeEvents(enrolments, key).append(session.runtimeToken, session.epoch, {
@@ -374,7 +383,8 @@ test.each(["self-finish", "Boat stop", "Modal stop", "terminal turn then stop"] 
     ]);
     expect(await store.unseal(events[0]!.payload_enc)).toEqual({
       sandboxId: child,
-      status: trigger === "terminal turn then stop" ? "finished" : status,
+      status: trigger === "terminal turn then stop" ? "finished" : turnFailed ? "failed" : status,
+      ...(turnFailed ? { reason: "usage_limit_exceeded" } : {}),
     });
     expect(await jobs.claim(DURABLE_WAKE, crypto.randomUUID(), 30, 8)).toMatchObject({
       payload: { id: actor.id, orgId: actor.orgId, eventId: events[0]!.id },

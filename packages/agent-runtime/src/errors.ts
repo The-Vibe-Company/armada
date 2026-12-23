@@ -1,22 +1,24 @@
 import { CODEX_USAGE_LIMIT_CODES } from "./codex-turn-error.ts";
 
-export type HarnessErrorCode =
-  | "model_unavailable"
-  | "session_restore_failed"
-  | "model_selection_failed"
-  | "session_start_failed"
-  | "turn_start_failed"
-  | "harness_initialization_failed"
-  | "authentication_failed"
-  | "usage_limit_exceeded"
-  | "rate_limited"
-  | "context_window_exceeded"
-  | "output_limit_exceeded"
-  | "reasoning_only"
-  | "harness_failed"
-  | "harness_process_lost"
-  | "harness_timeout"
-  | "invalid_harness_protocol";
+export const HARNESS_ERROR_CODES = [
+  "model_unavailable",
+  "session_restore_failed",
+  "model_selection_failed",
+  "session_start_failed",
+  "turn_start_failed",
+  "harness_initialization_failed",
+  "authentication_failed",
+  "usage_limit_exceeded",
+  "rate_limited",
+  "context_window_exceeded",
+  "output_limit_exceeded",
+  "reasoning_only",
+  "harness_failed",
+  "harness_process_lost",
+  "harness_timeout",
+  "invalid_harness_protocol",
+] as const;
+export type HarnessErrorCode = (typeof HARNESS_ERROR_CODES)[number];
 export type NativePhase =
   | "authentication"
   | "session_restore"

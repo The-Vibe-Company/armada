@@ -400,6 +400,12 @@ Durable agent routes run on the direct Armada server origin and accept an option
 | `POST /api/v1/durable-agents/{id}/events` | Queue an idempotent event (`type`, `payload`, `idempotencyKey`). |
 | `POST /api/v1/durable-agents/{id}/archive` | Archive an agent and schedule permanent deletion of its state volume. |
 
+### Child completion event
+
+When a child launched with `POST /api/v1/actors/self/children` ends its first turn or stops, Armada queues one `child.completed` event for the parent and wakes it. The payload is `{ "sandboxId", "status" }`. `status` is the turn's status (`finished`, `failed`, `interrupted`), or the sandbox state (`stopping` or `stopped`) when the child stops before a turn ends.
+
+When the turn failed, the payload also carries `reason`: a closed cause code, never the provider's text. Examples are `usage_limit_exceeded` (a plan window or a spend limit on the API key, project or organization), `rate_limited`, `authentication_failed`, `context_window_exceeded` and `harness_failed` (any other failure). The field is optional and additive, so a parent that ignores it keeps working. After `usage_limit_exceeded`, Armada refuses new launches on that account until the limit resets. When the provider gives no reset time, the refusal lasts one hour and the account is then tried again. Choose another account instead of retrying on the same one.
+
 ### Change a durable agent's image
 
 Send `POST /api/v1/durable-agents/{id}/image?org=<org>` with `expectedGeneration` (non-negative integer), `expected` (current source), and `target` (desired source of the same kind):

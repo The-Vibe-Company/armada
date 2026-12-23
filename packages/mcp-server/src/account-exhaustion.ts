@@ -5,11 +5,6 @@ const ACCOUNT_EXHAUSTION_UPSERT = `on conflict(account_id) do update set account
   where (account_exhaustion.account_version,account_exhaustion.event_at)
   <= (excluded.account_version,excluded.event_at)`;
 
-/**
- * A usage limit without a known reset (an API key, project or organization spend limit) still
- * stops the account. Refuse new launches for this long, then let the next launch try it again:
- * if the limit still holds, that turn records a fresh window.
- */
 export const UNKNOWN_RESET_RETRY_MS = 60 * 60 * 1000;
 
 export async function recordAccountExhaustion(tx: Sql, sandboxId: string, events: readonly AgentEvent[]) {

@@ -350,7 +350,7 @@ export class CodexDriver implements Driver {
           const info = terminal.turn?.error?.codexErrorInfo;
           const code =
             typeof info === "string" ? info : info && typeof info === "object" ? Object.keys(info)[0] : undefined;
-          if ((codexUsageLimit(code) || code === "rateLimitExceeded") && terminal.turn.error) {
+          if (code && (codexUsageLimit(code) || code === "rateLimitExceeded") && terminal.turn.error) {
             const limit = codexPlanLimit(
               rateLimits,
               code === "rateLimitExceeded" ? "rate_limited" : "usage_limit_exceeded",

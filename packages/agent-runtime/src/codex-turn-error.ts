@@ -7,10 +7,6 @@ import type { HarnessErrorCode } from "./errors.ts";
  */
 const OUTPUT_LIMIT_MESSAGE = "Incomplete response returned, reason: max_output_tokens";
 
-/**
- * Codex terminal codes that mean the account can no longer pay for turns: a plan window, or an
- * API key, project or organization spend limit. This is the only list; every consumer reads it.
- */
 export const CODEX_USAGE_LIMIT_CODES: readonly string[] = [
   "usageLimitExceeded",
   "apiKeySpendLimitExceeded",
@@ -18,8 +14,8 @@ export const CODEX_USAGE_LIMIT_CODES: readonly string[] = [
   "organizationSpendLimitExceeded",
 ];
 
-export function codexUsageLimit(code: unknown): boolean {
-  return typeof code === "string" && CODEX_USAGE_LIMIT_CODES.includes(code);
+export function codexUsageLimit(code: string | undefined) {
+  return code !== undefined && CODEX_USAGE_LIMIT_CODES.includes(code);
 }
 
 /** Map a Codex terminal error to the closed Armada reason without exposing native text. */

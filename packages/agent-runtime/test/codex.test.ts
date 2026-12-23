@@ -169,8 +169,6 @@ nativeTest.each([
   }
 });
 
-// A spend limit on the API key, project or organization stops the account like a plan window:
-// the turn names usage_limit_exceeded and publishes the usage_limit fact, never the native text.
 nativeTest.each(["apiKeySpendLimitExceeded", "projectSpendLimitExceeded", "organizationSpendLimitExceeded"])(
   "Codex terminal %s is a usage limit that exhausts the account",
   async (text) => {

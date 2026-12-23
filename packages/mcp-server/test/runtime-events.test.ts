@@ -5,18 +5,18 @@ import { join } from "node:path";
 import { createMemoryAuthStore, generateToken, sha256Hex } from "@armada/auth";
 import type { AgentEvent } from "@armada/core";
 import { streamSandboxEvents } from "@armada/core/contract";
-import * as coreServer from "@armada/core/server";
 import type { Sql } from "@armada/core/server";
+import * as coreServer from "@armada/core/server";
 import { createUsagePricingContext, decryptSecret, encryptSecret } from "@armada/core/server";
 import { type IngestClient, Journal, Runner } from "../../agent-runtime/src/index.ts";
+import { admitLaunchAccount } from "../src/account-capacity.ts";
+import { UNKNOWN_RESET_RETRY_MS } from "../src/account-exhaustion.ts";
 import { type ControlOptions, handleControlRequest } from "../src/control.ts";
 import { createSqlData } from "../src/data.ts";
 import { createEventFeed } from "../src/event-feed.ts";
 import { createJobsStore } from "../src/jobs/store.ts";
 import { createOutboundWebhooks } from "../src/outbound-webhooks.ts";
 import { createRuntimeEnrolments } from "../src/runtime-enrolment.ts";
-import { UNKNOWN_RESET_RETRY_MS } from "../src/account-exhaustion.ts";
-import { admitLaunchAccount } from "../src/account-capacity.ts";
 import { createRuntimeEvents } from "../src/runtime-events.ts";
 import { createRuntimeIdle } from "../src/runtime-idle.ts";
 import { createServerRequestDrain } from "../src/server-request-drain.ts";
@@ -1594,7 +1594,14 @@ test("a mid-turn provider retry leaves the account binding and health intact", a
 test("a usage limit with no known reset refuses the account's next launch, then lets it try again", async () => {
   const f = await accountEventFixture();
   const at = Date.parse("2027-01-01T12:00:00.000Z");
-  const failed = { id: "failed", at: at + 1, kind: "prompt" as const, promptId: "p", text: "", status: "failed" as const };
+  const failed = {
+    id: "failed",
+    at: at + 1,
+    kind: "prompt" as const,
+    promptId: "p",
+    text: "",
+    status: "failed" as const,
+  };
   await expect(
     f.send([exhaustion(1, at, { code: "usage_limit_exceeded" }), { sequence: 2, event: failed }]),
   ).resolves.toEqual({ acknowledgedSequence: 2 });
@@ -1613,7 +1620,14 @@ test("a usage limit with no known reset refuses the account's next launch, then 
 
 test("a successful turn records no account exhaustion", async () => {
   const f = await accountEventFixture();
-  const finished = { id: "done", at: 100, kind: "prompt" as const, promptId: "p", text: "", status: "finished" as const };
+  const finished = {
+    id: "done",
+    at: 100,
+    kind: "prompt" as const,
+    promptId: "p",
+    text: "",
+    status: "finished" as const,
+  };
   await expect(f.send([{ sequence: 1, event: finished }])).resolves.toEqual({ acknowledgedSequence: 1 });
   expect((await f.db.query("select * from account_exhaustion")).rows).toEqual([]);
 });
