@@ -1,5 +1,12 @@
 # Changelog
 
+## [14.25.5](https://github.com/The-Vibe-Company/armada/compare/v14.25.4...v14.25.5) (2026-12-23)
+
+
+### Bug Fixes
+
+* **core:** reuse recent GitHub identity checks and survive a spent API quota ([#4795](https://github.com/The-Vibe-Company/armada/issues/4795)) ([cefbf3e](https://github.com/The-Vibe-Company/armada/commit/cefbf3ece40094681b73a7af18e079a86914ede8))
+
 ## [14.25.4](https://github.com/The-Vibe-Company/armada/compare/v14.25.3...v14.25.4) (2026-12-22)
 
 
