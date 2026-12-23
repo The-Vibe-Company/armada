@@ -75,6 +75,12 @@ export const updateDurableAgentImageRequest = z.strictObject({
   expectedGeneration: z.int32().nonnegative(),
   expected: durableAgentImageSource,
   target: durableAgentImageSource,
+  allowDefinitionChange: z
+    .boolean()
+    .optional()
+    .describe(
+      "Accept a target template revision whose secrets, variables, model or reasoning effort differ from the current revision.",
+    ),
 });
 export type UpdateDurableAgentImageRequest = z.input<typeof updateDurableAgentImageRequest>;
 
@@ -208,7 +214,7 @@ export const durableAgentOperations = {
     output: durableAgent,
     readOnly: false,
     description:
-      "Owner only: move a detached, idle durable agent that is sleeping, or in error after a failed start, to another revision of its template or another golden in the same Modal workspace, app and environment. Status, state volume, identity and settings are kept; the next event wakes it from the new image. Swap expected and target to roll back.",
+      "Owner only: move a detached, idle durable agent that is sleeping, or in error after a failed start, to another revision of its template or another golden in the same Modal workspace, app and environment. Status, state volume, identity and settings are kept; the next event wakes it from the new image. Set allowDefinitionChange to accept a revision whose secrets, variables, model or reasoning effort differ; the owner must be able to use the target's secrets and variables. Swap expected and target to roll back.",
   },
   enqueueEvent: {
     ...orgOperation,
