@@ -497,7 +497,9 @@ export function createTurnDispatchJob(
       );
       if (!receipt || receipt.state === "admitted" || receipt.state === "failed") return { status: "done" };
       if (!admitted) return { status: "retry", after: new Date(now() + 1_000), unattempted: true };
-      return { status: "retry", after: new Date(now() + Math.min(1_000 * 2 ** (job.attempts - 1), 30_000)) };
+      // WARNING: A receipt back in the queue holds later prompts of a capped account, so it never waits longer.
+      const wait = receipt.state === "queued" ? 1_000 : Math.min(1_000 * 2 ** (job.attempts - 1), 30_000);
+      return { status: "retry", after: new Date(now() + wait) };
     },
   } satisfies JobKind;
 }
