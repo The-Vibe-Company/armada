@@ -27,6 +27,10 @@ type Source = Pick<Actor, "provider"> & {
 };
 const done = { status: "done" } as const;
 export const pending = `from public.durable_agent_events where actor_id=$1 and org_id=$2 and status in ('queued','dispatched')`;
+export const WAKE_HEALTH_DEADLINE_MS = 5 * 60_000;
+export const MAX_UNHEALTHY_WAKES = 3;
+export const MAX_EVENT_DELIVERIES = 3;
+const UNHEALTHY = "durable_actor_unhealthy";
 type Sandbox = {
   id: string;
   status: string;
@@ -36,17 +40,23 @@ type Sandbox = {
   epoch: string | null;
   allocation: string | null;
   launch_failed: boolean;
+  ready_at: Date | null;
+  unhealthy: boolean;
 };
 async function sandboxRow(tx: Sql, actor: Actor) {
   if (!actor.activeSandboxId) return;
   const { rows } = await tx.query<Sandbox>(
     `select s.id,s.status,s.provider_sandbox_id as machine,s.lifecycle_generation::text as generation,s.stopped_at,
-      r.epoch::text,case when j.state='done' then j.id end as allocation,j.state='failed' as launch_failed
+      case when s.status in ('starting','ready','running') and s.stop_requested_at is null and s.deleted_at is null
+        and s.expires_at>now() then r.epoch::text end as epoch,case when j.state='done' then j.id end as allocation,j.state='failed' as launch_failed,
+      case when s.status in ('ready','running') then (select max(t.at) from public.sandbox_transitions t
+        where t.sandbox_id=s.id and t.to_status='ready' and t.generation=s.lifecycle_generation) end as ready_at,
+      exists(select 1 from public.sandbox_transitions t where t.sandbox_id=s.id and t.code=$4) as unhealthy
      from public.sandboxes s left join public.jobs j on j.org_id=s.org_id and j.sandbox_id=s.id and j.kind='launch'
      left join public.runtime_enrolments r on r.sandbox_id=s.id
        and r.lifecycle_generation=s.lifecycle_generation and r.runtime_hash is not null
      where s.id=$1 and s.org_id=$2 and s.owner_id=$3`,
-    [actor.activeSandboxId, actor.orgId, actor.ownerId],
+    [actor.activeSandboxId, actor.orgId, actor.ownerId, UNHEALTHY],
   );
   return rows[0];
 }
@@ -152,7 +162,7 @@ export function durableWorkers(
     }
   }
   const wake: JobKind = {
-    concurrency: 1,
+    concurrency: 8,
     async run(job, context) {
       const scope = job.payload as Wake;
       const actor = await store.read(sql, scope);
@@ -203,6 +213,16 @@ export function durableWorkers(
           { orgId: actor.orgId, maxAttempts: 30, deadline: new Date(now() + 900_000) },
           tx,
         );
+      const unhealthyStreak = async () =>
+        (await first(
+          sql.query<{ streak: number }>(
+            `select count(*)::int as streak from (
+               select d.sandbox_id from public.durable_agent_sandboxes d
+               where d.actor_id=$1 and d.org_id=$2 order by d.generation desc,d.created_at desc limit $3
+             ) d where exists(select 1 from public.sandbox_transitions t where t.sandbox_id=d.sandbox_id and t.code=$4)`,
+            [...ids, MAX_UNHEALTHY_WAKES, UNHEALTHY],
+          ),
+        ))!.streak;
       const stopFailed = ({ id, generation }: Sandbox, allocation: string) =>
         commit(retry(), async (tx) => {
           const current = requireGenerationHeadroom(generation, 0);
@@ -259,16 +279,40 @@ export function durableWorkers(
           });
         }
         const event = await first(
-          sql.query<{ id: string; idempotency_key: string; event_type: string; payload_enc: Uint8Array<ArrayBuffer> }>(
-            `select id,idempotency_key,event_type,payload_enc ${pending} and id=$3`,
+          sql.query<{
+            id: string;
+            idempotency_key: string;
+            event_type: string;
+            payload_enc: Uint8Array<ArrayBuffer>;
+            attempts: number;
+          }>(
+            `select id,idempotency_key,event_type,payload_enc,attempts ${pending}
+             and exists(select 1 ${pending} and id=$3) order by created_at,id limit 1`,
             [...ids, scope.eventId],
           ),
         );
         if (!event) return done;
+        const settled = event.id === scope.eventId ? done : retry();
         if (actor.status === "sleeping" || actor.status === "error")
           return commit(retry(), (tx, current) => store.set(tx, current, "waking", null, current.generation + 1));
+        if (sandbox?.stopped_at && actor.status === "running" && event.attempts < MAX_EVENT_DELIVERIES)
+          return commit(retry(), (tx, current) => store.set(tx, current, "sleeping", null));
+        if (sandbox?.stopped_at && sandbox.unhealthy) {
+          const streak = await unhealthyStreak();
+          const replace = streak < MAX_UNHEALTHY_WAKES;
+          const cause = `The agent server did not become healthy on ${streak} ${streak === 1 ? "machine" : "machines in a row"}.`;
+          return commit(replace ? retry() : settled, async (tx, current) => {
+            await store.set(tx, current, replace ? "sleeping" : "error", null);
+            await tx.query("update public.durable_agents set last_error=$3 where id=$1 and org_id=$2", [...ids, cause]);
+            if (replace) return;
+            await tx.query(
+              "update public.durable_agent_events set status='failed',last_error=$4 where actor_id=$1 and org_id=$2 and id=$3",
+              [...ids, event.id, "actor_unhealthy"],
+            );
+          });
+        }
         if ((!sandbox && job.attempts > 3) || sandbox?.stopped_at || (sandbox?.launch_failed && !sandbox.machine))
-          return commit(done, async (tx, current) => {
+          return commit(settled, async (tx, current) => {
             await store.set(tx, current, "error", null);
             await store.eventStatus(tx, actor, event.id, "failed");
           });
@@ -327,11 +371,26 @@ export function durableWorkers(
         if (!sandbox.allocation) return retry();
         if (sandbox.status === "failed") return stopFailed(sandbox, sandbox.allocation);
         if (actor.status === "waking") {
-          const health = await call(`actor-health-${job.lease_epoch}`, { op: "health" });
-          if (health?.ready !== true || (health.durableActor as { actorId?: string } | undefined)?.actorId !== actor.id)
-            return retry();
-          return commit(retry(), (tx, current) => store.set(tx, current, "running"));
+          const health = await call(`actor-health-${job.lease_epoch}`, { op: "health" }).catch(() => {
+            context.signal.throwIfAborted();
+            return undefined;
+          });
+          if (health?.ready === true && (health.durableActor as { actorId?: string } | undefined)?.actorId === actor.id)
+            return commit(retry(), (tx, current) => store.set(tx, current, "running"));
+          if (!sandbox.ready_at || sandbox.ready_at.getTime() + WAKE_HEALTH_DEADLINE_MS > now()) return retry();
+          return commit(retry(), async (tx) => {
+            await transitionSandbox(tx, {
+              sandboxId: sandbox.id,
+              expectedGeneration: sandbox.generation,
+              fromStates: ["ready", "running"],
+              toState: "failed",
+              actor: "lifecycle_runner",
+              code: UNHEALTHY,
+              effects: [],
+            });
+          });
         }
+        if (!sandbox.epoch) return retry();
         await store.transaction(async (tx) => {
           if (!(await context.canDispatch(tx)) || !isCurrent(await store.read(tx, actor, true))) throw unavailable();
           await store.eventStatus(tx, actor, event.id, "dispatched");
@@ -346,7 +405,7 @@ export function durableWorkers(
           },
         });
         if (receipt?.id !== event.id || !["acked", "failed"].includes(String(receipt.status))) return retry();
-        return commit(done, async (tx) => {
+        return commit(settled, async (tx) => {
           await store.eventStatus(tx, actor, event.id, receipt.status === "acked" ? "acked" : "failed");
           const idleAt = new Date(now() + actor.idleTimeoutSeconds * 1000);
           await store.schedule(

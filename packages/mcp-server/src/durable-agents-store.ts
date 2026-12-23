@@ -48,15 +48,20 @@ export function durableStore(sql: Sql, key: string, jobs = createJobsStore(sql, 
   ) => {
     const digest = hash(token(key, actor, generation));
     const { rows } = await tx.query(
-      `update public.durable_agents set status=$4,active_sandbox_id=$5,
-      generation=$6,actor_token_hash=$7,updated_at=now() where id=$1 and org_id=$2 and generation=$3 and status=$8 returning id`,
+      `update public.durable_agents set status=$4,active_sandbox_id=$5,generation=$6,actor_token_hash=$7,
+      last_error=case when $4='running' then null else last_error end,updated_at=now() where id=$1 and org_id=$2 and generation=$3 and status=$8 returning id`,
       [actor.id, actor.orgId, actor.generation, status, sandbox, generation, digest, actor.status],
     );
     if (!rows.length) throw new VaultError("conflict", "Durable agent state changed.");
   };
   type Kind = typeof DURABLE_WAKE | typeof DURABLE_ALARM;
   function schedule(tx: Sql, kind: Kind, scope: Scope, receipt: string, fields = {}, runAfter?: Date) {
-    const options = { orgId: scope.orgId, maxAttempts: 2147483647, ...(runAfter && { runAfter }) };
+    const options = {
+      orgId: scope.orgId,
+      maxAttempts: 2147483647,
+      ...(runAfter && { runAfter }),
+      ...(kind === DURABLE_WAKE && { durableActorId: scope.id }),
+    };
     return jobs.enqueue(kind, null, null, receipt, { id: scope.id, orgId: scope.orgId, ...fields }, options, tx);
   }
   async function event(tx: Sql, actor: Actor, idempotencyKey: string, type: string, payload: unknown) {
