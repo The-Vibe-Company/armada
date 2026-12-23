@@ -69,10 +69,31 @@ type Stats = {
   memory_stats: { usage?: number; stats?: Record<string, number> };
 };
 
-async function hostLoad() {
-  const memory = /\bMemAvailable:\s+(\d+) kB/.exec(await readFile("/proc/meminfo", "utf8"));
-  if (!memory) throw Error("Memory observation unavailable");
-  return { memAvailable: Number(memory[1]) * 1024, load: loadavg()[0] ?? 0 };
+/**
+ * CPUs in use on a Linux host. The load average also counts uninterruptible tasks, so blocked
+ * processes can report a full machine whose CPUs are idle; CPU time measured between two samples
+ * bounds it. The first sample has no interval to measure and keeps the load average.
+ */
+export function createLinuxObserver(
+  read = (path: string) => readFile(path, "utf8"),
+  loadAverage = () => loadavg()[0] ?? 0,
+) {
+  let prior: { busy: number; total: number } | undefined;
+  return async () => {
+    const [meminfo, stat] = await Promise.all([read("/proc/meminfo"), read("/proc/stat")]);
+    const memory = /\bMemAvailable:\s+(\d+) kB/.exec(meminfo);
+    if (!memory) throw Error("Memory observation unavailable");
+    const times = /^cpu +(.+)$/m.exec(stat)?.[1]?.split(" ").map(Number) ?? [];
+    const [user, nice, system, idle, iowait, irq, softirq, steal] = times;
+    const busy = user! + nice! + system! + irq! + softirq! + steal!;
+    const current = { busy, total: busy + idle! + iowait! };
+    if (!Number.isFinite(current.total)) throw Error("CPU observation unavailable");
+    const elapsed = prior ? current.total - prior.total : 0;
+    const cores = stat.match(/^cpu\d+ /gm)?.length ?? 0;
+    const used = prior && elapsed > 0 ? (Math.max(0, current.busy - prior.busy) / elapsed) * cores : Infinity;
+    prior = current;
+    return { memAvailable: Number(memory[1]) * 1024, load: Math.min(loadAverage(), used) };
+  };
 }
 
 async function dockerVmResources(engine: DockerEngineClient, host: DockerHostResources) {
@@ -96,7 +117,7 @@ export function createAvailabilitySampler(
   failed?: (error: unknown) => void,
   {
     platform = process.platform,
-    observeLinux = hostLoad,
+    observeLinux = createLinuxObserver(),
     darwinOs = { freemem, loadavg },
     resources = dockerHostResources,
   } = {},

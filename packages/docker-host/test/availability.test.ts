@@ -1,7 +1,12 @@
 import { expect, test } from "bun:test";
 import { createDockerEngineClient } from "../../core/src/docker-engine-client.ts";
 import { dockerResourcePolicy } from "../../core/src/docker-resources.ts";
-import { availableForArmada, createAvailabilitySampler, smoothHeadroom } from "../src/availability.ts";
+import {
+  availableForArmada,
+  createAvailabilitySampler,
+  createLinuxObserver,
+  smoothHeadroom,
+} from "../src/availability.ts";
 import type { State } from "../src/daemon.ts";
 
 const GIB = 1024 ** 3;
@@ -26,6 +31,26 @@ test("availability drops immediately and recovers gradually without permanently 
   expect(value).toEqual({ availableCpus: 3.5, availableMemoryBytes: 14 * GIB });
   for (let i = 0; i < 40; i++) value = smoothHeadroom(value, high);
   expect(value).toEqual(high);
+});
+
+test("blocked tasks that inflate the load average do not hide idle CPUs", async () => {
+  // user nice system idle iowait irq softirq steal guest guest_nice, in ticks over four CPUs.
+  let cpu = "100 0 100 800 0 0 0 0 0 0";
+  let load = 40;
+  const observe = createLinuxObserver(
+    async (path) =>
+      path === "/proc/meminfo" ? "MemAvailable: 1024 kB\n" : `cpu  ${cpu}\ncpu0 1\ncpu1 1\ncpu2 1\ncpu3 1\n`,
+    () => load,
+  );
+  expect(await observe()).toEqual({ memAvailable: 1024 ** 2, load: 40 });
+  cpu = "150 0 150 1000 100 0 0 0 0 0"; // 100 busy ticks out of 400: one CPU of four.
+  expect((await observe()).load).toBe(1);
+  expect((await observe()).load).toBe(40); // No elapsed time: nothing was measured.
+  cpu = "500 0 150 1000 100 20 20 10 0 0"; // Every tick busy: a saturated host stays full.
+  expect((await observe()).load).toBe(4);
+  load = 0.5;
+  cpu = "600 0 150 1000 100 20 20 10 0 0"; // A one-sample burst cannot exceed the load average.
+  expect((await observe()).load).toBe(0.5);
 });
 
 test("one-shot stats credit CPU deltas and working set and tolerate a disappearing container", async () => {

@@ -1113,13 +1113,17 @@ logical capacity cannot repair unavailable storage.
 
 Apply `20261114160000_docker_available_resources.sql` through the authorized
 release path before deploying the server, then upgrade the host daemon.
-Polls use a background sample of Linux MemAvailable and one-minute load, plus the current
+Polls use a background sample of Linux MemAvailable and CPUs in use, plus the current
 registration's labelled running sandbox containers using
 [Docker stats](https://docs.docker.com/reference/cli/docker/container/stats/).
 The CLI's memory metric excludes inactive file cache. Linux MemAvailable includes
 reclaimable memory. Armada credits back its working-set memory and CPU use to
 avoid charging its running agents twice. Unrelated containers and host processes
 consume the remaining headroom.
+CPUs in use are the smaller of the one-minute load and the CPU time measured
+from `/proc/stat` since the previous sample. The load alone counts blocked
+(uninterruptible) tasks, which use no CPU but would hold a slot back for as long
+as they stay blocked. The first sample has no interval and uses the load.
 Snapshot builders are conservatively treated as other work during their build.
 Linux shares a completed scan for one second across bursts of polls. Up to 32
 container stats requests run concurrently. A slow request occupies only one slot.
