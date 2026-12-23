@@ -3,9 +3,10 @@
 Start with `armada info SANDBOX --live --json`, `armada info SANDBOX --json` and
 `armada events SANDBOX --tail 100 --json`. Save safe error codes, prompt ID and
 provider identity, not secret-bearing output. Command exit success alone does
-not establish a successful agent outcome. When live details take more than 2
-seconds, `--live` returns the recorded state with a null prompt and
-`statusMessage` says so; read it again instead of treating the sandbox as idle.
+not establish a successful agent outcome. When the provider or
+the runtime journal does not answer within 2 seconds, `--live` returns the
+recorded state and `statusMessage` says so; read it again instead of treating
+the sandbox as idle.
 
 - Authentication: confirm server and account. Ask for login renewal; do not
   repeatedly launch to test credentials. Missing org membership needs an admin.

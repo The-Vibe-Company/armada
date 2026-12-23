@@ -9,13 +9,16 @@ import {
   ProviderError,
   type SandboxProviderId,
   type SandboxStatus,
+  type SandboxUsage,
+  withUsageTotals,
 } from "@armada/core";
 import { decryptSecret, modalLaunchSetupKeySql, type Sql, VaultError } from "@armada/core/server";
 import type { Caller } from "./caller.ts";
-import { createSqlData, type DataSource, type SandboxView } from "./data.ts";
+import { createSqlData, type DataSource, SANDBOX_USAGE, type SandboxView } from "./data.ts";
 import { modalSetupFailureReason } from "./jobs/modal-launch-setup.ts";
 import { publicSandboxStatusSql } from "./sandbox-readiness.ts";
 import { SANDBOX_VISIBLE } from "./sandbox-visibility.ts";
+import { withServerCost } from "./turn-pricing.ts";
 
 /** Durable journal reads, never live host/native-agent observations. */
 export function createRuntimeHistory(
@@ -134,6 +137,7 @@ interface JobEvidence {
   projected: boolean;
   latest_prompt_enc: Uint8Array<ArrayBuffer> | null;
   turn_model: { requestedModel: string | null; evidence: unknown } | null;
+  usage: SandboxUsage | null;
 }
 
 export function createModalJobReader(sql: Sql, key: string) {
@@ -169,6 +173,7 @@ export function createModalJobReader(sql: Sql, key: string) {
           end as settled,
           (s.status in ('stopped','failed') and s.stop_requested_at is null and s.stopped_at is not null) as confirmed_stop,
           nullif(s.task_prompt_id,'') as task_prompt, coalesce(turn.settled,false) as turn_finished,
+          ${SANDBOX_USAGE} as usage,
           coalesce(idle.prompt_projection_sequence,0)>=(select coalesce(max(e.sequence),0) from public.runtime_events e
             where e.sandbox_id=s.id) as projected, idle.latest_prompt_enc,
           (select jsonb_build_object('requestedModel',m.requested_model,'evidence',m.evidence)
@@ -217,7 +222,14 @@ export function createModalJobReader(sql: Sql, key: string) {
         return observed.settled;
       },
       stopConfirmed: (status: SandboxStatus) => observed.confirmed_stop && observed.status === status,
-      journal: { promptId: observed.task_prompt, turnModel: observed.turn_model },
+      journal: {
+        promptId: observed.task_prompt,
+        unfinished: !observed.turn_finished,
+        turnModel: observed.turn_model,
+        get usage() {
+          return withServerCost(withUsageTotals(observed.usage), sandbox.harness);
+        },
+      },
       async getPrompt({ promptId, signal }: Parameters<Provider["getPrompt"]>[0]) {
         const { latest_prompt_enc, projected } = observed;
         const unfinished = observed.task_prompt === promptId && !observed.turn_finished;

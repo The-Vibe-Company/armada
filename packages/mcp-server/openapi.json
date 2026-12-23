@@ -6033,7 +6033,7 @@
     "/api/v1/sandbox/status": {
       "post": {
         "operationId": "sandbox_status",
-        "description": "Where a sandbox and its latest turn are. Modal uses authorized stored observations; physical state is refreshed by the lifecycle worker. Boat is read live. prompt.state is queued (accepted by a starting Docker sandbox, not yet admitted by its runtime), running, finished, interrupted or failed; failed includes a usage limit or an expired login, with the reason. settled is true when the agent is not working. Live details that take more than 2 seconds are dropped: the recorded state is returned with a null prompt, statusMessage says so, and settled stays false unless the turn is known to have ended.",
+        "description": "Where a sandbox and its latest turn are. Modal uses authorized stored observations; physical state is refreshed by the lifecycle worker. Boat is read live. prompt.state is queued (accepted by a starting Docker sandbox, not yet admitted by its runtime), running, finished, interrupted or failed; failed includes a usage limit or an expired login, with the reason. settled is true when the agent is not working. When the provider or the runtime journal does not answer within 2 seconds, the recorded state is returned and statusMessage says so; prompt is then null unless the turn is known to be open, and settled is true only for a confirmed stop.",
         "security": [
           {
             "serviceToken": []

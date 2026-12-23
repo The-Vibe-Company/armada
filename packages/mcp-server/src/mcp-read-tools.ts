@@ -25,6 +25,7 @@ import {
   readStatus,
   recordedStatus,
   type StatusReport,
+  unfinishedTurnOutcome,
   waitSettled,
 } from "./turns.ts";
 
@@ -34,15 +35,16 @@ type VisibleSandbox = (sandboxId: string) => Promise<SandboxView>;
 
 const LIVE_STATUS_BUDGET_MS = 2000;
 
-async function withinBudget<T>(signal: AbortSignal, work: () => Promise<T>) {
+async function withinBudget<T>(signal: AbortSignal, work: (lift: () => void) => Promise<T>) {
   if (signal.aborted) return undefined;
   const spent = Promise.withResolvers<undefined>();
   const expire = () => spent.resolve(undefined);
+  const lift = () => signal.removeEventListener("abort", expire);
   signal.addEventListener("abort", expire, { once: true });
   try {
-    return await Promise.race([spent.promise, work()]);
+    return await Promise.race([spent.promise, work(lift)]);
   } finally {
-    signal.removeEventListener("abort", expire);
+    lift();
   }
 }
 
@@ -177,15 +179,6 @@ export function registerStatusTools(
       };
     const stopEvidence = (status: SandboxStatus) =>
       jobReader?.stopConfirmed(status) ? { providerState: "stopped" } : {};
-    const recordedReport = (statusMessage: string) => {
-      const report = publicReport(recordedStatus(found));
-      return {
-        ...report,
-        settled: report.settled && (jobReader?.settled ?? true),
-        ...logicalExpiry(found.expiresAt, context.now()),
-        statusMessage,
-      };
-    };
     if (waiting)
       return {
         ...recordedStatus(found),
@@ -193,11 +186,16 @@ export function registerStatusTools(
         ...queuePatch,
         ...stopEvidence(found.status),
       };
-    if (recorded)
-      return recordedReport(
-        `Recorded state only; use armada info ${sandboxId} --live for provider and prompt details.`,
-      );
-    const live = async () => {
+    if (recorded) {
+      const report = publicReport(recordedStatus(found));
+      return {
+        ...report,
+        settled: report.settled && (jobReader?.settled ?? true),
+        ...logicalExpiry(found.expiresAt, context.now()),
+        statusMessage: `Recorded state only; use armada info ${sandboxId} --live for provider and prompt details.`,
+      };
+    }
+    const live = async (lift?: () => void) => {
       const storedProvider = stored ? context.storedProviders?.[found.provider] : undefined;
       const provider = fenced
         ? null
@@ -206,6 +204,7 @@ export function registerStatusTools(
         readStatus(provider, data.sandboxes, found, {
           stored: storedProvider !== undefined,
           ...(promptId ? { promptId } : {}),
+          ...(lift && !jobReader ? { onState: lift } : {}),
           now: context.now(),
         }),
       );
@@ -219,8 +218,25 @@ export function registerStatusTools(
     };
     if (!budget) return live();
     const fallback = (statusMessage: string) => {
-      const report = recordedReport(statusMessage);
-      return jobReader || confirmedStop ? report : { ...report, settled: false };
+      const journal = jobReader?.journal;
+      const open = journal?.promptId && journal.unfinished && (!promptId || promptId === journal.promptId);
+      const outcome = open ? unfinishedTurnOutcome(found) : undefined;
+      const prompt =
+        journal?.promptId && outcome
+          ? {
+              promptId: journal.promptId,
+              conversationId: null,
+              state: outcome.state,
+              reason: "reason" in outcome ? (outcome.reason ?? null) : null,
+            }
+          : null;
+      return {
+        ...publicReport({ ...recordedStatus(found), prompt }),
+        settled: confirmedStop,
+        ...logicalExpiry(found.expiresAt, context.now()),
+        statusMessage,
+        ...stopEvidence(found.status),
+      };
     };
     try {
       return (

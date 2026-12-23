@@ -4149,7 +4149,8 @@ async function journaledTurnFixture() {
       pages: statements.filter((text) => text.includes("select sequence::text,event_enc")).length,
     };
   };
-  return { append, context, output, prompt, promptId, status, stop };
+  const leave = () => f.db.query("delete from members where user_id=$1", [f.people.owner]);
+  return { append, context, leave, output, prompt, promptId, status, stop };
 }
 
 test("a Modal status read costs the same few statements however long the turn is", async () => {
@@ -4187,15 +4188,19 @@ test.each([
   });
 });
 
-test("a status read past its budget returns the recorded state and says so", async () => {
+test.each([
+  { last: "running", state: { state: "running" } },
+  { last: "finished", state: null },
+] as const)("a status read past its budget reports what is recorded of a $last turn", async ({ last, state }) => {
   const { append, context, prompt, status } = await journaledTurnFixture();
   await append([prompt("running")]);
+  if (last === "finished") await append([prompt(last)]);
   const budget = new AbortController();
   const { report } = await status({
     liveStatusBudget: () => budget.signal,
     modalJobReader: async (sandbox) => ({
       ...(await context.modalJobReader(sandbox))!,
-      settled: false,
+      settled: true,
       getPrompt: () => {
         budget.abort();
         return Promise.withResolvers<never>().promise;
@@ -4205,10 +4210,56 @@ test("a status read past its budget returns the recorded state and says so", asy
 
   expect(report).toMatchObject({
     status: "ready",
-    prompt: null,
+    prompt: state,
     settled: false,
     statusMessage: "Live details did not answer within 2 seconds; showing recorded state.",
   });
+});
+
+test("a Modal turn that ends after the sandbox row was read still reports its usage", async () => {
+  const { append, context, prompt, promptId, status } = await journaledTurnFixture();
+  await append([prompt("running")]);
+  const data = { model: "gpt", inputTokens: 42, outputTokens: 7, cachedTokens: 8 };
+  const { report } = await status({
+    modalJobReader: async (sandbox) => {
+      await append([{ kind: "other", type: "armada/turnUsage", data: { promptId, ...data } }, prompt("finished")]);
+      return context.modalJobReader(sandbox);
+    },
+  });
+
+  expect(report).toMatchObject({ settled: true, usage: { turns: [{ promptId, inputTokens: 42 }] } });
+});
+
+test("a Modal turn that ends without counters is reported as unmeasured", async () => {
+  const { append, prompt, promptId, status } = await journaledTurnFixture();
+  await append([prompt("running"), prompt("finished")]);
+
+  expect((await status()).report).toMatchObject({
+    settled: true,
+    usage: { turns: [{ promptId, model: null, inputTokens: null }] },
+  });
+});
+
+test("a Modal status read is refused when access ends before its history page", async () => {
+  const { append, context, leave, prompt, status } = await journaledTurnFixture();
+  await append([prompt("running")]);
+
+  await expect(
+    status({
+      modalJobReader: async (sandbox) => {
+        const reader = (await context.modalJobReader(sandbox))!;
+        await reader.events({ sandboxId: sandbox.providerSandboxId, limit: 1 });
+        return {
+          ...reader,
+          async getPrompt(request) {
+            const state = await reader.getPrompt(request);
+            await leave();
+            return state;
+          },
+        };
+      },
+    }),
+  ).rejects.toMatchObject({ code: "not_found" });
 });
 
 test("Modal read ownership survives a generation advance before the launch receipt settles", async () => {
