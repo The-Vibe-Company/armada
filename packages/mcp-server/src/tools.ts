@@ -30,6 +30,7 @@ export interface ToolContext {
   runtimeStopCheckpoint?: ReturnType<typeof import("./runtime-checkpoint.ts").createRuntimeStopCheckpoint>;
   measure?: import("./request-timing.ts").RequestTiming["measure"];
   logProvider?(target: SandboxView): Promise<SandboxLogReader>;
+  liveStatusBudget?: () => AbortSignal;
   modalJobReader?: (target: SandboxView) => ReturnType<ReturnType<typeof createModalJobReader>>;
   storedProviders?: Partial<Record<SandboxProviderId, ToolContext["provider"]>>;
   skillDefaults?: SkillDefaultsService;

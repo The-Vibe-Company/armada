@@ -222,7 +222,7 @@ viewer messages well below 128 KiB.
 | Route | Required | Optional | Result |
 | --- | --- | --- | --- |
 | `sandbox/list` | None, send `{}` | `org`, `idPrefix` (case-insensitive UUID prefix with canonical hyphens), `externalRef`, `harness`, `golden` (snapshot UUID), `owner` (UUID or `me`), `status` (nonempty array), `page`, `limit` | `sandboxes`, `total`, `page`, `limit`, `hasMore`, `nextPage`. Page starts at 1 and is capped at 1,000,000. Default limit 25, maximum 200. Deleted rows are excluded by default. |
-| `sandbox/status` | `id` | `prompt_id`, `recorded` (boolean) | Sandbox status and turn details. Omit `prompt_id` for the latest turn. With `recorded: true` use stored state. |
+| `sandbox/status` | `id` | `prompt_id`, `recorded` (boolean) | Sandbox status and turn details. Omit `prompt_id` for the latest turn. With `recorded: true` use stored state. When the provider or the runtime journal does not answer within 2 seconds, the answer is the recorded state and `statusMessage` says so: `prompt` is then null unless the turn is known to be open, and `settled` is true only for a confirmed stop. On Modal, an unfinished turn on a stopped machine is `finished` when the machine stopped because the agent was done, else `interrupted`. |
 | `sandbox/wait` | `id` | `prompt_id`, `timeout_seconds` (integer 0–600, default 60) | Status with `timedOut`. Call again to keep waiting. |
 | `sandbox/send` | `id`, `prompt` | `request_id` (UUID), `model` and `reasoning_effort`, subject to the rules below | Includes `promptId`, `conversationId` and the send status, which can be `queued`. A queued answer also includes `requestId`. |
 | `sandbox/stop` | `id` | `request_id` (UUID), `only_if_idle` (boolean) | `id`, `status` and an optional `preservationNote`. |

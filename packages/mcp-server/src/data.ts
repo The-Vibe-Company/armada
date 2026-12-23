@@ -166,7 +166,7 @@ const GOLDEN_COLUMNS = `g.id, g.org_id, g.name, g.visibility::text as visibility
   g.provider::text as provider, g.provider_sandbox_id, g.provider_snapshot_id, g.modal_workspace,
   g.modal_environment, g.modal_app_id, g.config, g.size_policy, g.build_warnings, g.helper_receipt, g.baseline_version, g.created_at`;
 // Include admitted prompts even before their native usage is collected; never show a stale subtotal as complete.
-const SANDBOX_USAGE = `(public.sandbox_usage(s) || jsonb_build_object('turnCount',
+export const SANDBOX_USAGE = `(public.sandbox_usage(s) || jsonb_build_object('turnCount',
   greatest((s.usage_turns->>'turnCount')::int, (select nullif(count(distinct prompt_id),0)::int from (
     select prompt_id from public.sandbox_turn_models where sandbox_id=s.id
     union select value->>'promptId' from jsonb_array_elements(coalesce(s.usage_turns->'turns','[]'::jsonb))
@@ -297,6 +297,7 @@ export function createSqlData(
 
     const sandboxes: ServerSandboxStore = {
       async launchTiming(id) {
+        if (!UUID.test(id)) return null;
         const rows = await sql.query<{ activation: string; stage: string; at: string }>(
           `select st.activation::text as activation,st.stage,to_json(st.at)#>>'{}' as at from public.sandbox_launch_stages st
            join public.sandboxes s on s.id=st.sandbox_id

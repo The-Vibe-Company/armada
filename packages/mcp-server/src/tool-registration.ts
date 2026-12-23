@@ -109,6 +109,12 @@ export function createToolRegistration(
           ? undefined
           : await context.dockerControls?.invoke(caller, name, args);
         const raw = routed?.handled ? routed.result : await run(args);
+        const sandboxId = (args as Record<string, unknown>).id;
+        const billing =
+          (name === "status" || name === "wait") && context.sandboxBillingAccount && typeof sandboxId === "string"
+            ? context.sandboxBillingAccount(sandboxId)
+            : undefined;
+        billing?.catch(() => {});
         if (["logs", "status", "wait", "list"].includes(name) && context.accountTurns?.publicPromptIds) {
           type PublicReport = {
             id?: string;
@@ -150,14 +156,7 @@ export function createToolRegistration(
                 providerExpiresAt: null,
               }
             : raw;
-        const sandboxId = (args as Record<string, unknown>).id;
-        const result =
-          (name === "status" || name === "wait") && context.sandboxBillingAccount && typeof sandboxId === "string"
-            ? {
-                ...(value as Record<string, unknown>),
-                billingAccount: await context.sandboxBillingAccount(sandboxId),
-              }
-            : value;
+        const result = billing ? { ...(value as Record<string, unknown>), billingAccount: await billing } : value;
         return {
           structuredContent: result as Record<string, unknown>,
           content: [{ type: "text", text: JSON.stringify(result) }],
