@@ -4076,6 +4076,141 @@ test("enrolled Modal launch jobs report and settle turns from the runtime journa
   ).rejects.toMatchObject({ code: "conflict" });
 });
 
+async function journaledTurnFixture() {
+  const { f, id, makeRunner, activeRuntime } = await modalLaunchFixture(await modalAdmissionFixture());
+  const runner = makeRunner();
+  expect(await runner.reconcileOne(signal)).toBe(true);
+  await runner.drain();
+  const queue = createAccountTurnQueue(f.sql, launchEncryptionKey);
+  const setup = await modalFirstTurnLane(f, queue);
+  expect(await setup.reconcileOne(signal)).toBe(true);
+  await setup.drain();
+  await f.db.query("delete from account_turn_queue where sandbox_id=$1", [id]);
+  const promptId = crypto.randomUUID();
+  await f.db.query("update sandboxes set task_prompt_id=$2 where id=$1", [id, promptId]);
+  await f.db.query("insert into sandbox_turn_models(sandbox_id,prompt_id,requested_model) values($1,$2,null)", [
+    id,
+    promptId,
+  ]);
+
+  const { runtimeToken, epoch } = activeRuntime();
+  const journal = createRuntimeEvents(createRuntimeEnrolments(f.sql, launchEncryptionKey), launchEncryptionKey);
+  let sequence = 0;
+  const append = (events: Record<string, unknown>[]) =>
+    journal.append(runtimeToken, epoch, {
+      sandboxId: id,
+      generation: epoch,
+      events: events.map((event) => {
+        sequence++;
+        return { sequence, event: { id: `event-${sequence}`, at: sequence, promptId, ...event } };
+      }),
+    });
+  const prompt = (status: "running" | "finished") => ({ kind: "prompt", text: "work", status });
+  const output = (count: number) =>
+    Array.from({ length: count }, () => ({ kind: "message", text: "step", partial: false, tools: [] }));
+  const stop = (reason: string) =>
+    f.db.query("update sandboxes set status='stopped',status_reason=$2,stopped_at=now() where id=$1", [id, reason]);
+
+  const statements: string[] = [];
+  const counted: Sql = {
+    query: (text, params) => {
+      statements.push(text);
+      return f.sql.query(text, params);
+    },
+  };
+  const caller = {
+    via: "service" as const,
+    userId: f.people.owner,
+    orgs: [{ orgId: f.people.org, role: "member" as const }],
+  };
+  const unavailable = async () => {
+    throw new Error("A journaled sandbox must not reach its provider.");
+  };
+  const context = {
+    caller,
+    data: createSqlData(counted)(caller),
+    launchCredentials: launchCredentials(createSqlVaultStore(f.sql), launchEncryptionKey),
+    exposedSecrets: async () => [],
+    provider: unavailable,
+    storedProviders: { modal: unavailable },
+    modalJobReader: (sandbox) => createModalJobReader(counted, launchEncryptionKey)(sandbox, caller),
+    liveStatusBudget: () => new AbortController().signal,
+    now: () => new Date("2026-11-21T00:00:00Z"),
+    sleep: async () => {
+      throw new Error("Status must not wait.");
+    },
+  } satisfies Parameters<typeof callSharedTool>[0];
+  const status = async (overrides: Partial<Parameters<typeof callSharedTool>[0]> = {}) => {
+    statements.length = 0;
+    const report = await callSharedTool({ ...context, ...overrides }, "status", { id });
+    return {
+      report,
+      statements: statements.length,
+      pages: statements.filter((text) => text.includes("select sequence::text,event_enc")).length,
+    };
+  };
+  return { append, context, output, prompt, promptId, status, stop };
+}
+
+test("a Modal status read costs the same few statements however long the turn is", async () => {
+  const { append, output, prompt, promptId, status, stop } = await journaledTurnFixture();
+  await append([prompt("running"), ...output(900)]);
+  await append(output(900));
+
+  const running = await status();
+  expect(running.report).toMatchObject({ prompt: { promptId, state: "running" }, settled: false });
+  expect(running).toMatchObject({ statements: 5, pages: 1 });
+
+  await append([prompt("finished")]);
+  await stop("agent_finished");
+  const settled = { status: "stopped", prompt: { promptId, state: "finished" }, settled: true };
+  expect((await status()).report).toMatchObject(settled);
+  const repeated = await status();
+  expect(repeated.report).toMatchObject(settled);
+  expect(repeated).toMatchObject({ statements: 3, pages: 0 });
+});
+
+test.each([
+  { reason: "agent_finished", state: "finished" },
+  { reason: "expired", state: "interrupted" },
+])("a Modal machine stopped as $reason reports its unfinished turn as $state", async ({ reason, state }) => {
+  const { append, prompt, promptId, status, stop } = await journaledTurnFixture();
+  await append([prompt("running")]);
+  await stop(reason);
+
+  expect((await status()).report).toMatchObject({
+    status: "stopped",
+    statusReason: reason,
+    providerState: "stopped",
+    prompt: { promptId, state },
+    settled: true,
+  });
+});
+
+test("a status read past its budget returns the recorded state and says so", async () => {
+  const { append, context, prompt, status } = await journaledTurnFixture();
+  await append([prompt("running")]);
+  const budget = new AbortController();
+  const { report } = await status({
+    liveStatusBudget: () => budget.signal,
+    modalJobReader: async (sandbox) => ({
+      ...(await context.modalJobReader(sandbox))!,
+      settled: false,
+      getPrompt: () => {
+        budget.abort();
+        return Promise.withResolvers<never>().promise;
+      },
+    }),
+  });
+
+  expect(report).toMatchObject({
+    status: "ready",
+    prompt: null,
+    settled: false,
+    statusMessage: "Live details did not answer within 2 seconds; showing recorded state.",
+  });
+});
+
 test("Modal read ownership survives a generation advance before the launch receipt settles", async () => {
   const { f, id, jobId, makeRunner } = await modalLaunchFixture(await modalAdmissionFixture());
   const runner = makeRunner(async (step) => {
@@ -4094,7 +4229,7 @@ test("Modal read ownership survives a generation advance before the launch recei
   const sandbox = (await createSqlData(f.sql)(caller).sandboxes.get(id))!;
   expect(sandbox.status).toBe("ready");
   const reader = await createModalJobReader(f.sql, launchEncryptionKey)(sandbox, caller);
-  expect(await reader?.followSettled()).toBe(true);
+  expect(reader?.settled).toBe(true);
 });
 
 async function failedModalLaunchFixture() {

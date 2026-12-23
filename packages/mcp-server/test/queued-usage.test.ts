@@ -13,9 +13,7 @@ test("queued status usage uses the public receipt without relabelling other turn
     },
     data: {
       sandboxes: {
-        get: async () => {
-          throw Error("Docker routes before native data");
-        },
+        get: async () => ({ id: input.id, provider: "docker" }),
       },
     },
     dockerControls: {

@@ -12,10 +12,13 @@ import * as z from "zod";
 import type { SandboxView } from "./data.ts";
 import { readEventPages } from "./event-pagination.ts";
 import { publicLogEvents } from "./model-usage.ts";
+import { usesHostLaunch } from "./provider-runtime-admission.ts";
 import { ToolError } from "./tool-error.ts";
 import type { ToolRegistrar } from "./tool-registration.ts";
 import type { ToolContext } from "./tools.ts";
 import {
+  downTurnState,
+  hasConfirmedStop,
   isStatusReadFenced,
   latestPromptEvent,
   type PromptReport,
@@ -29,12 +32,18 @@ export { DEFAULT_WAIT_SECONDS, MAX_WAIT_SECONDS } from "@armada/core/contract";
 
 type VisibleSandbox = (sandboxId: string) => Promise<SandboxView>;
 
-function hasConfirmedStop(sandbox: SandboxView) {
-  return (
-    (sandbox.status === "stopped" || sandbox.status === "failed") &&
-    !sandbox.stopRequestedAt &&
-    Boolean(sandbox.stoppedAt)
-  );
+const LIVE_STATUS_BUDGET_MS = 2000;
+
+async function withinBudget<T>(signal: AbortSignal, work: () => Promise<T>) {
+  if (signal.aborted) return undefined;
+  const spent = Promise.withResolvers<undefined>();
+  const expire = () => spent.resolve(undefined);
+  signal.addEventListener("abort", expire, { once: true });
+  try {
+    return await Promise.race([spent.promise, work()]);
+  } finally {
+    signal.removeEventListener("abort", expire);
+  }
 }
 
 export function logicalExpiry(expiresAt: string | null | undefined, now: Date) {
@@ -94,7 +103,14 @@ export function registerStatusTools(
     recorded = false,
   ) => {
     const currentTurn = promptId === undefined;
-    const queued = await context.accountTurns?.status(caller, sandboxId, promptId);
+    const budget =
+      allowRecordedFallback && !recorded
+        ? (context.liveStatusBudget?.() ?? AbortSignal.timeout(LIVE_STATUS_BUDGET_MS))
+        : undefined;
+    const [queued, row] = await Promise.all([
+      context.accountTurns?.status(caller, sandboxId, promptId),
+      measure("sandbox_read", () => data.sandboxes.get(sandboxId)),
+    ]);
     const publicPromptId = queued && "nativePromptId" in queued ? (promptId ?? queued.publicPromptId) : undefined;
     const publicReport = (report: StatusReport) =>
       publicPromptId
@@ -115,11 +131,14 @@ export function registerStatusTools(
         : report;
     if (queued && "nativePromptId" in queued) promptId = queued.nativePromptId;
     const waiting = queued && !("nativePromptId" in queued) ? queued : undefined;
-    const routed = await context.dockerControls?.invoke(caller, "status", {
-      id: sandboxId,
-      ...(promptId && !waiting ? { prompt_id: promptId } : {}),
-      ...(recorded ? { recorded: true } : {}),
-    });
+    const routed =
+      !row || usesHostLaunch(row.provider)
+        ? await context.dockerControls?.invoke(caller, "status", {
+            id: sandboxId,
+            ...(promptId && !waiting ? { prompt_id: promptId } : {}),
+            ...(recorded ? { recorded: true } : {}),
+          })
+        : undefined;
     const queuePatch = waiting
       ? {
           statusMessage: waiting.message,
@@ -136,7 +155,7 @@ export function registerStatusTools(
       const report = publicReport(routed.result as StatusReport);
       return { ...report, ...logicalExpiry(report.expiresAt, context.now()), providerExpiresAt: null, ...queuePatch };
     }
-    const found = await measure("sandbox_read", () => visible(sandboxId));
+    const found = row ?? (await visible(sandboxId));
     const confirmedStop = hasConfirmedStop(found);
     const fenced = found.status === "deleted" || isStatusReadFenced(found);
     const enrolled = found.status === "ready" || found.status === "running";
@@ -156,24 +175,29 @@ export function registerStatusTools(
         statusMessage: setupPending ? "Modal launch setup is still in progress." : "Modal launch setup failed.",
         ...(currentTurn ? {} : queuePatch),
       };
-    const stopEvidence = async (status: SandboxStatus) => {
-      const latest = await jobReader?.verify();
-      return latest && latest.status === status && hasConfirmedStop(latest) ? { providerState: "stopped" } : {};
+    const stopEvidence = (status: SandboxStatus) =>
+      jobReader?.stopConfirmed(status) ? { providerState: "stopped" } : {};
+    const recordedReport = (statusMessage: string) => {
+      const report = publicReport(recordedStatus(found));
+      return {
+        ...report,
+        settled: report.settled && (jobReader?.settled ?? true),
+        ...logicalExpiry(found.expiresAt, context.now()),
+        statusMessage,
+      };
     };
     if (waiting)
       return {
         ...recordedStatus(found),
         ...logicalExpiry(found.expiresAt, context.now()),
         ...queuePatch,
-        ...(await stopEvidence(found.status)),
+        ...stopEvidence(found.status),
       };
     if (recorded)
-      return {
-        ...publicReport(recordedStatus(found)),
-        ...logicalExpiry(found.expiresAt, context.now()),
-        statusMessage: `Recorded state only; use armada info ${sandboxId} --live for provider and prompt details.`,
-      };
-    try {
+      return recordedReport(
+        `Recorded state only; use armada info ${sandboxId} --live for provider and prompt details.`,
+      );
+    const live = async () => {
       const storedProvider = stored ? context.storedProviders?.[found.provider] : undefined;
       const provider = fenced
         ? null
@@ -185,21 +209,27 @@ export function registerStatusTools(
           now: context.now(),
         }),
       );
-      const settled = result.settled && (!jobReader || !currentTurn || (await jobReader.followSettled()));
       return {
         ...publicReport(result),
-        settled,
+        settled: result.settled && (!jobReader || !currentTurn || jobReader.settled),
         ...logicalExpiry(result.expiresAt, context.now()),
         statusMessage: idlePauseMessage(result, context.now()),
-        ...(await stopEvidence(result.status)),
+        ...stopEvidence(result.status),
       };
+    };
+    if (!budget) return live();
+    const fallback = (statusMessage: string) => {
+      const report = recordedReport(statusMessage);
+      return jobReader || confirmedStop ? report : { ...report, settled: false };
+    };
+    try {
+      return (
+        (await withinBudget(budget, live)) ??
+        fallback(`Live details did not answer within ${LIVE_STATUS_BUDGET_MS / 1000} seconds; showing recorded state.`)
+      );
     } catch (error) {
-      if (jobReader || !allowRecordedFallback || !(error instanceof ProviderError)) throw error;
-      return {
-        ...publicReport(recordedStatus(found)),
-        ...logicalExpiry(found.expiresAt, context.now()),
-        statusMessage: "Provider observation unavailable; showing recorded state.",
-      };
+      if (jobReader || !(error instanceof ProviderError)) throw error;
+      return fallback("Provider observation unavailable; showing recorded state.");
     }
   };
 
@@ -207,8 +237,10 @@ export function registerStatusTools(
     "status",
     sandboxOperations.sandboxStatus.tool,
     async (args) => {
-      const report = await statusOf(args.id, args.prompt_id, args.recorded === undefined, true, args.recorded === true);
-      const launch = data.sandboxes.launchTiming ? await data.sandboxes.launchTiming(report.id) : undefined;
+      const [report, launch] = await Promise.all([
+        statusOf(args.id, args.prompt_id, args.recorded === undefined, true, args.recorded === true),
+        data.sandboxes.launchTiming?.(args.id),
+      ]);
       return launch === undefined ? report : { ...report, launch };
     },
     true,
@@ -299,11 +331,7 @@ export function buildLogsThreadStatus(
   const latest = latestPromptEvent(events);
   const terminal = sandbox.status === "stopped" || sandbox.status === "failed" || sandbox.status === "deleted";
   const terminalState =
-    sandbox.status === "failed"
-      ? ("failed" as const)
-      : sandbox.status === "stopped" && (sandbox.statusReason === "idle_paused" || durableSettled === true)
-        ? ("finished" as const)
-        : ("interrupted" as const);
+    sandbox.status === "stopped" && durableSettled === true ? ("finished" as const) : downTurnState(sandbox);
   let prompt: PromptReport | null = null;
   if (
     latest?.kind === "prompt" &&

@@ -342,7 +342,8 @@ const stopDescription =
 const statusDescription =
   "Where a sandbox and its latest turn are. Modal uses authorized stored observations; physical state is refreshed by the lifecycle worker. Boat is read live. prompt.state is " +
   "queued (accepted by a starting Docker sandbox, not yet admitted by its runtime), running, finished, interrupted or failed; failed includes a usage limit or an expired login, with " +
-  "the reason. settled is true when the agent is not working.";
+  "the reason. settled is true when the agent is not working. Live details that take more than 2 seconds are dropped: " +
+  "the recorded state is returned with a null prompt, statusMessage says so, and settled stays false unless the turn is known to have ended.";
 
 export const sandboxOperations = {
   reportSandbox: sandboxOperation("reportSandbox", "/api/v1/sandbox/report", "report", "agent", {

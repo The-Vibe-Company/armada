@@ -111,7 +111,32 @@ const hasReportedCounters = (row: TurnTokenUsage) =>
     (value) => typeof value === "number" && Number.isSafeInteger(value) && value >= 0,
   );
 
-type StatusReader = Pick<Provider, "id" | "getPrompt" | "events"> & Partial<Pick<Provider, "get">>;
+type StatusReader = Pick<Provider, "id" | "getPrompt" | "events"> &
+  Partial<Pick<Provider, "get">> & {
+    journal?: { promptId: string | null; turnModel: { requestedModel: string | null; evidence: unknown } | null };
+  };
+
+export function hasConfirmedStop(sandbox: Pick<SandboxView, "status" | "stopRequestedAt" | "stoppedAt">) {
+  return (
+    (sandbox.status === "stopped" || sandbox.status === "failed") &&
+    !sandbox.stopRequestedAt &&
+    Boolean(sandbox.stoppedAt)
+  );
+}
+
+export function downTurnState(sandbox: Pick<SandboxView, "status" | "statusReason">) {
+  if (sandbox.status === "failed") return "failed" as const;
+  return ["agent_finished", "idle_paused", "work_merged"].includes(sandbox.statusReason ?? "")
+    ? ("finished" as const)
+    : ("interrupted" as const);
+}
+
+function downTurnOutcome(sandbox: SandboxView, machineFailed: boolean) {
+  const state = machineFailed ? "failed" : downTurnState(sandbox);
+  const outcome: PromptOutcome =
+    state === "failed" ? { state, reason: sandbox.statusReason ?? "The machine failed." } : { state };
+  return outcome;
+}
 
 /**
  * Reads where a sandbox is and records it. The prompt's status comes from `getPrompt` (events are
@@ -143,7 +168,10 @@ export async function readStatus(
   if (target) {
     let recorded: { requestedModel: string | null; evidence: unknown } | null = null;
     try {
-      recorded = (await store.readTurnModel?.(sandbox.id, target.promptId)) ?? null;
+      recorded =
+        provider.journal?.promptId === target.promptId
+          ? provider.journal.turnModel
+          : ((await store.readTurnModel?.(sandbox.id, target.promptId)) ?? null);
     } catch {
       /* Telemetry unavailable: neutral unknown. */
     }
@@ -153,40 +181,40 @@ export async function readStatus(
           rateLimit?: ModelRateLimit | null;
         })
       | null;
-    const retained =
-      recorded?.requestedModel && cached && cached.modelSelectionReason !== "model_selection_unverified"
-        ? cached
-        : null;
     const request = {
       sandboxId: sandbox.providerSandboxId,
       promptId: target.promptId,
       ...(target.conversationId ? { conversationId: target.conversationId } : {}),
     };
+    const machineState = info ? info.state : sandbox.status;
+    const down = !sandbox.stopRequestedAt && (machineState === "stopped" || machineState === "failed");
     let rateLimit: ModelRateLimit | null = null;
     let outcome: PromptOutcome;
     let evidence: TurnModelEvidence;
     let cacheOutcome = false;
     // Terminal observations survive provider history retention. Never substitute the sandbox default.
-    if (retained?.terminalOutcome) {
-      outcome = retained.terminalOutcome;
-      rateLimit = retained.rateLimit ?? null;
+    if (cached?.terminalOutcome) {
+      outcome = cached.terminalOutcome;
+      rateLimit = cached.rateLimit ?? null;
       evidence = {
-        requestedModel: retained.requestedModel,
-        observedModel: retained.observedModel,
-        modelSelectionReason: retained.modelSelectionReason,
-        modelSelectionMessage: retained.modelSelectionMessage,
+        requestedModel: cached.requestedModel,
+        observedModel: cached.observedModel,
+        modelSelectionReason: cached.modelSelectionReason,
+        modelSelectionMessage: cached.modelSelectionMessage,
       };
     } else {
       const state = await provider.getPrompt(request);
       if (state.status === "running" || state.status === "queued") {
-        outcome = { state: "running" };
+        outcome = down ? downTurnOutcome(sandbox, info?.state === "failed") : { state: "running" };
         let events: AgentEvent[] = [];
         try {
-          events = (await readPromptEvents(provider, request)).events;
+          events = provider.journal
+            ? (await provider.events({ ...request, direction: "backward", limit: EVENT_PAGE_LIMIT })).events
+            : (await readPromptEvents(provider, request)).events;
         } catch {
           /* Status remains available when history is unavailable. */
         }
-        rateLimit = modelRateLimit(events, target.promptId, options.now.getTime());
+        rateLimit = modelRateLimit(events, target.promptId, options.now.getTime(), !down);
         evidence = turnModelEvidence(events, {
           promptId: target.promptId,
           requestedModel: recorded?.requestedModel ?? null,
@@ -199,11 +227,12 @@ export async function readStatus(
         let events: AgentEvent[] = [];
         let complete = false;
         try {
-          const read = await readPromptEvents(provider, {
-            sandboxId: sandbox.providerSandboxId,
-            promptId: target.promptId,
-            ...(target.conversationId ? { conversationId: target.conversationId } : {}),
-          });
+          const read = await readPromptEvents(
+            provider.journal
+              ? { ...provider, events: (page) => provider.events({ ...page, limit: 1000, maxBytes: 1_048_576 }) }
+              : provider,
+            request,
+          );
           events = read.events;
           complete = read.complete;
         } catch {
@@ -216,8 +245,9 @@ export async function readStatus(
           requestedModel: recorded?.requestedModel ?? null,
           complete,
         });
-        cacheOutcome =
-          !stored && !!recorded && complete && evidence.modelSelectionReason !== "model_selection_unverified";
+        const verified = evidence.modelSelectionReason !== "model_selection_unverified";
+        const final = provider.journal ? verified || hasConfirmedStop(sandbox) : verified && !stored;
+        cacheOutcome = !!recorded && complete && final;
       }
     }
     try {
@@ -263,7 +293,7 @@ export async function readStatus(
   }
 
   // Stored Modal history already contains native counters; project it without waking compute.
-  if (store.recordUsage && (prompt ? prompt.state !== "running" : sandbox.status !== "running")) {
+  if (!provider.journal && store.recordUsage && (prompt ? prompt.state !== "running" : sandbox.status !== "running")) {
     await collectSandboxUsage(provider, store, sandbox, prompt?.promptId);
     const refreshed = await store.get(sandbox.id);
     if (refreshed?.usage) sandbox = { ...sandbox, usage: refreshed.usage };

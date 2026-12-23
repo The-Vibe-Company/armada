@@ -297,6 +297,7 @@ export function createSqlData(
 
     const sandboxes: ServerSandboxStore = {
       async launchTiming(id) {
+        if (!UUID.test(id)) return null;
         const rows = await sql.query<{ activation: string; stage: string; at: string }>(
           `select st.activation::text as activation,st.stage,to_json(st.at)#>>'{}' as at from public.sandbox_launch_stages st
            join public.sandboxes s on s.id=st.sandbox_id
