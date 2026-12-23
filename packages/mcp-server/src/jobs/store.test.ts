@@ -4987,6 +4987,43 @@ test("shared turn admission defers without spending an attempt during model repa
   expect(sent).toEqual([id]);
 });
 
+test("a first turn outlives two minutes of refusals before its command is stored", async () => {
+  const f = await turnFixture();
+  const id = await sandbox(f, true);
+  const request = await f.accept(id);
+  const waits: number[] = [];
+  const runner = f.runnerFor(async () => {
+    await f.db.query("update sandboxes set activity_lease_id=$2 where id=$1", [id, request]);
+    throw Object.assign(new Error("MCP connection is locked"), { code: "55P03" });
+  });
+  const outcome = async () =>
+    (
+      await f.db.query<{ job: string; receipt: string; wait: number }>(
+        `select j.state as job, q.state as receipt,
+           case when j.state='queued' then extract(epoch from j.run_after-$2::timestamptz)::int + 1 end as wait
+         from jobs j join account_turn_queue q using (sandbox_id) where j.sandbox_id=$1`,
+        [id, f.retryAt],
+      )
+    ).rows[0]!;
+  for (;;) {
+    expect(await runner.reconcileOne(signal)).toBe(true);
+    await runner.drain();
+    const { job, receipt, wait } = await outcome();
+    if (job !== "queued") {
+      expect({ job, receipt }).toEqual({ job: "failed", receipt: "failed" });
+      break;
+    }
+    waits.push(wait);
+    await f.makeDue(id);
+  }
+
+  expect(waits).toEqual([1, 2, 4, 8, 16, 30, 30, 30]);
+  expect(await f.queue.status(f.caller, id)).toMatchObject({
+    failed: true,
+    message: "Dispatch outcome uncertain; inspect sandbox history before resending.",
+  });
+});
+
 test("an exhausted dispatch job leaves a live receipt available to its sender", async () => {
   const f = await turnFixture();
   const id = await sandbox(f, true);

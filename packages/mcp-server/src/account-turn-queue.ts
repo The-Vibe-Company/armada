@@ -78,7 +78,7 @@ export function createAccountTurnQueue(sql: Sql, key: string) {
       Number(entry.queued_generation),
       entry.request_id,
       { requestId: entry.request_id },
-      { orgId: entry.org_id, maxAttempts: 3 },
+      { orgId: entry.org_id, maxAttempts: 8 },
       tx,
     );
   }

@@ -496,8 +496,8 @@ export function createTurnDispatchJob(
         [sandboxId, requestId],
       );
       if (!receipt || receipt.state === "admitted" || receipt.state === "failed") return { status: "done" };
-      const after = new Date(now() + 1_000);
-      return admitted ? { status: "retry", after } : { status: "retry", after, unattempted: true };
+      if (!admitted) return { status: "retry", after: new Date(now() + 1_000), unattempted: true };
+      return { status: "retry", after: new Date(now() + Math.min(1_000 * 2 ** (job.attempts - 1), 30_000)) };
     },
   } satisfies JobKind;
 }
