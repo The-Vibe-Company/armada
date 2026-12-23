@@ -155,6 +155,11 @@ test("self-control accepts alarm, emit, child, and idle requests for the authent
   expect(selfEmit.input.body.parse(emit)).toEqual(emit);
   expect(selfEmit.output.parse({ accepted: true })).toEqual({ accepted: true });
   expect(selfSpawnChild.input.body.parse(child)).toEqual(child);
+  expect(selfSpawnChild.input.body.parse({ ...child, stopOnIdleSeconds: 60 })).toEqual({
+    ...child,
+    stopOnIdleSeconds: 60,
+  });
+  expect(selfSpawnChild.input.body.safeParse({ ...child, stopOnIdleSeconds: 86401 }).success).toBe(false);
   expect(selfSpawnChild.output.parse({ sandboxId: id })).toEqual({ sandboxId: id });
   expect(selfIdle.input.body.parse(undefined)).toEqual({});
   expect(selfIdle.output.parse({ status: "draining" })).toEqual({ status: "draining" });

@@ -18112,6 +18112,12 @@
                   "prompt": {
                     "type": "string",
                     "pattern": "\\S"
+                  },
+                  "stopOnIdleSeconds": {
+                    "description": "Stop the child after it has been idle for this many seconds, secret-tainted children included.",
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 86400
                   }
                 },
                 "required": [

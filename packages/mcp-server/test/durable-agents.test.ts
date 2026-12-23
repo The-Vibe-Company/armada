@@ -150,7 +150,12 @@ test("durable actor handlers scope membership, queue idempotently, and reuse sig
     (await request(ops.selfSpawnChild.route.path, bearer, { templateId: golden, idempotencyKey: event.idempotencyKey }))
       ?.status,
   ).toBe(403);
-  const childRequest = { templateId, idempotencyKey: "child-replay-key", prompt: "Report completion" };
+  const childRequest = {
+    templateId,
+    idempotencyKey: "child-replay-key",
+    prompt: "Report completion",
+    stopOnIdleSeconds: 60,
+  };
   const child = ops.selfSpawnChild.output.parse(
     await (await request(ops.selfSpawnChild.route.path, bearer, childRequest))?.json(),
   );
@@ -158,10 +163,24 @@ test("durable actor handlers scope membership, queue idempotently, and reuse sig
   expect(await first(db.query<{ sandbox_id: string }>("select sandbox_id from template_launch_requests"))).toEqual({
     sandbox_id: child.sandboxId,
   });
+  expect((await db.query("select idle_stop_seconds from sandboxes where id=$1", [child.sandboxId])).rows).toEqual([
+    { idle_stop_seconds: 60 },
+  ]);
+  expect(
+    (await request(ops.selfSpawnChild.route.path, bearer, { ...childRequest, stopOnIdleSeconds: 61 }))?.status,
+  ).toBe(409);
 
   const quotaRequest = async (idempotencyKey: string, receipt: Record<string, string>) => {
     const requestKey = childKey(key, actor, idempotencyKey);
-    const digest = hash(JSON.stringify({ id: templateId, org: actor.orgId, prompt: childRequest.prompt, requestKey }));
+    const digest = hash(
+      JSON.stringify({
+        id: templateId,
+        org: actor.orgId,
+        prompt: childRequest.prompt,
+        requestKey,
+        stopOnIdleSeconds: 60,
+      }),
+    );
     await db.query(
       `insert into template_launch_requests(org_id,actor_id,client_key,digest,template_id,revision_id,manifest,sandbox_id,state,result)
        select org_id,actor_id,$1,$2,template_id,revision_id,manifest,gen_random_uuid(),$3,$4::jsonb
