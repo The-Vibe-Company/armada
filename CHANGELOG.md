@@ -1,5 +1,14 @@
 # Changelog
 
+## [14.27.1](https://github.com/The-Vibe-Company/armada/compare/v14.27.0...v14.27.1) (2026-12-23)
+
+
+### Bug Fixes
+
+* **core:** check a protected snapshot retirement hourly ([#4820](https://github.com/The-Vibe-Company/armada/issues/4820)) ([e62d56f](https://github.com/The-Vibe-Company/armada/commit/e62d56f33bf7b2d636e1af64516fb39472d5f12b))
+* **server:** bound the sandbox status read ([#4819](https://github.com/The-Vibe-Company/armada/issues/4819)) ([21049de](https://github.com/The-Vibe-Company/armada/commit/21049de97cc524aac0acf6a48951e0e27898a3ac))
+* **server:** keep retrying a first prompt through a short contention ([#4821](https://github.com/The-Vibe-Company/armada/issues/4821)) ([8845e8c](https://github.com/The-Vibe-Company/armada/commit/8845e8ca0ac9d9524f1958e5e3e988bbcc20ca4e))
+
 ## [14.27.0](https://github.com/The-Vibe-Company/armada/compare/v14.26.0...v14.27.0) (2026-12-23)
 
 
