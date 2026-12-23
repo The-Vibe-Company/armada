@@ -45,6 +45,7 @@ import {
 import { OpenCodeDriver } from "./opencode.ts";
 import { configureOpenCodeEndpoint } from "./opencode-endpoint.ts";
 import { prepareOpenCode } from "./opencode-install.ts";
+import { reapOrphans } from "./orphans.ts";
 import type { ExecEnvironment } from "./protocol.ts";
 import { createRuntimeRelay } from "./relay-client.ts";
 import { createRedactor, HarnessState } from "./state.ts";
@@ -55,6 +56,7 @@ let closeGitHubBroker: (() => Promise<void>) | undefined;
 let closeDurableActor: (() => Promise<void>) | undefined;
 
 async function main(dialout = false) {
+  reapOrphans();
   // Bootstrap is delivered through a private stdin pipe, never argv or a golden file.
   const input = JSON.parse(await Bun.stdin.text());
   const enrolled = dialout ? await enrolRuntime(input) : undefined;
