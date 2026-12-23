@@ -715,8 +715,15 @@ const newestFirst = async (f: Fixture, newer: string) =>
 test("an event whose machine stops is delivered on a new machine, at most three times", async () => {
   const { f, state, step, wake } = await unhealthyWakes();
   state.healthy = true;
-  await lose(f, await onMachine(f, f.actor, "running"));
+  const ending = await onMachine(f, f.actor, "running");
+  await f.db.query("update sandboxes set expires_at=now()-interval '1 second' where id=$1", [ending]);
   const replayed = await enqueue(f, f.actor, "replayed");
+  for (let turn = 0; turn < MAX_EVENT_DELIVERIES + 2; turn++) expect(await step()).toBe("retry");
+  const waiting = await first(
+    f.db.query<{ attempts: number }>("select attempts from durable_agent_events where id=$1", [replayed.id]),
+  );
+  expect(waiting?.attempts).toBe(0);
+  await lose(f, ending);
   expect(await step()).toBe("retry");
   expect(await f.read()).toMatchObject({ status: "sleeping", activeSandboxId: null });
   await wake();

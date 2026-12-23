@@ -406,6 +406,10 @@ When a child launched with `POST /api/v1/actors/self/children` ends its first tu
 
 When the turn failed, the payload also carries `reason`: a closed cause code, never the provider's text. Examples are `usage_limit_exceeded` (a plan window or a spend limit on the API key, project or organization), `rate_limited`, `authentication_failed`, `context_window_exceeded` and `harness_failed` (any other failure). The field is optional and additive, so a parent that ignores it keeps working. After `usage_limit_exceeded`, Armada refuses new launches on that account until the limit resets. When an `openai` API key gives no reset time, as with a spend limit, the refusal lasts one hour and the key is then tried again. Other accounts without a reset time are not refused. Choose another account instead of retrying on the same one.
 
+An event reaches the agent at least once, oldest first. When its machine stops before the agent's answer is recorded, the event is
+delivered again on a new machine with the same `id` and `idempotencyKey`, at most three deliveries, then it is `failed`. The agent
+must ignore a key it has already handled.
+
 ### Change a durable agent's image
 
 Send `POST /api/v1/durable-agents/{id}/image?org=<org>` with `expectedGeneration` (non-negative integer), `expected` (current source), and `target` (desired source of the same kind):

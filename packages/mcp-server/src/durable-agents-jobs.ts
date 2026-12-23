@@ -47,7 +47,8 @@ async function sandboxRow(tx: Sql, actor: Actor) {
   if (!actor.activeSandboxId) return;
   const { rows } = await tx.query<Sandbox>(
     `select s.id,s.status,s.provider_sandbox_id as machine,s.lifecycle_generation::text as generation,s.stopped_at,
-      r.epoch::text,case when j.state='done' then j.id end as allocation,j.state='failed' as launch_failed,
+      case when s.status in ('starting','ready','running') and s.stop_requested_at is null and s.deleted_at is null
+        and s.expires_at>now() then r.epoch::text end as epoch,case when j.state='done' then j.id end as allocation,j.state='failed' as launch_failed,
       case when s.status in ('ready','running') then (select max(t.at) from public.sandbox_transitions t
         where t.sandbox_id=s.id and t.to_status='ready' and t.generation=s.lifecycle_generation) end as ready_at,
       exists(select 1 from public.sandbox_transitions t where t.sandbox_id=s.id and t.code=$4) as unhealthy
@@ -389,6 +390,7 @@ export function durableWorkers(
             });
           });
         }
+        if (!sandbox.epoch) return retry();
         await store.transaction(async (tx) => {
           if (!(await context.canDispatch(tx)) || !isCurrent(await store.read(tx, actor, true))) throw unavailable();
           await store.eventStatus(tx, actor, event.id, "dispatched");
