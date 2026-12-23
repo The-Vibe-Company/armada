@@ -64,6 +64,24 @@ export class GitHubAuthError extends Error {
   }
 }
 
+/** True when a GitHub API answer means the REST quota is spent, not that access was refused. */
+export function isGitHubRateLimited(response: Response): boolean {
+  return (
+    response.status === 429 ||
+    (response.status === 403 &&
+      (response.headers.get("x-ratelimit-remaining") === "0" || response.headers.has("retry-after")))
+  );
+}
+
+/** Internal distinction: a spent quota says nothing about the token. */
+class GitHubRateLimited extends GitHubAuthError {
+  readonly status: number;
+  constructor(status: number) {
+    super("unavailable", `GitHub's API quota is spent (${status}).`);
+    this.status = status;
+  }
+}
+
 /** Internal distinction: rejecting an access token does not revoke its refresh grant. */
 class GitHubAccessRejected extends GitHubAuthError {
   constructor() {
@@ -246,6 +264,7 @@ export async function fetchGitHubUser(
   const body: unknown = await response.json().catch(() => null);
   if (!response.ok || !isRecord(body)) {
     if (response.status === 401) throw new GitHubAccessRejected();
+    if (isGitHubRateLimited(response)) throw new GitHubRateLimited(response.status);
     throw new GitHubAuthError("unavailable", `GitHub did not say who the token belongs to (${response.status}).`);
   }
   const { id, login, name } = body;
@@ -337,6 +356,36 @@ export interface GitHubResolveDeps {
   app: GitHubApp | null;
   fetch?: typeof fetch;
   now?: () => Date;
+  /** Ask GitHub who the token belongs to even when a recent answer is remembered, e.g. after GitHub rejected it elsewhere. */
+  revalidate?: boolean;
+}
+
+/** How long a `GET /user` answer is trusted, bounded by the token's own expiry. */
+export const GITHUB_IDENTITY_TTL_MS = 10 * 60 * 1000;
+
+interface RememberedIdentity {
+  userId: string;
+  githubId: number;
+  connectionEpoch: string | undefined;
+  refreshTokenEnc: Uint8Array;
+  user: GitHubUser;
+  until: number;
+}
+
+/**
+ * Recent `GET /user` answers, per process, keyed by a SHA-256 of the access token (never the token).
+ * An entry only applies to the same owner, linked account, connection epoch and refresh ciphertext,
+ * so a reconnect, revocation or rotation never reuses it. A 401 removes it.
+ */
+const rememberedIdentities = new Map<string, RememberedIdentity>();
+
+async function tokenKey(accessToken: string): Promise<string> {
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(accessToken)));
+  return Array.from(digest, (byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
+  return a.length === b.length && a.every((byte, index) => byte === b[index]);
 }
 
 /**
@@ -351,6 +400,7 @@ export interface GitHubResolveDeps {
 export async function resolveGitHubAccess(deps: GitHubResolveDeps, userId: string): Promise<GitHubAccess> {
   const minimumLifetimeMs = Math.max(0, deps.minimumLifetimeMs ?? ACCESS_TOKEN_EXPIRY_MARGIN_MS);
   const request = { ...(deps.fetch ? { fetch: deps.fetch } : {}), ...(deps.now ? { now: deps.now } : {}) };
+  const validation = { caller: deps.caller ?? "unspecified", revalidate: deps.revalidate === true };
   return deps.store.withGitHubConnectionRefresh(userId, async (store, connection) => {
     // A queued caller may observe a token that expired while it waited.
     const now = (deps.now ?? (() => new Date()))();
@@ -385,6 +435,7 @@ export async function resolveGitHubAccess(deps: GitHubResolveDeps, userId: strin
           request,
           store,
           userId,
+          validation,
           true,
           connection.accessExpiresAt,
         );
@@ -437,6 +488,7 @@ export async function resolveGitHubAccess(deps: GitHubResolveDeps, userId: strin
             request,
             store,
             userId,
+            validation,
             false,
             current.accessExpiresAt,
           );
@@ -518,6 +570,7 @@ export async function resolveGitHubAccess(deps: GitHubResolveDeps, userId: strin
       request,
       store,
       userId,
+      validation,
       false,
       tokens.accessExpiresAt,
     );
@@ -530,16 +583,46 @@ async function connectedFromToken(
   request: TokenRequestOptions,
   store: GitHubConnectionStore,
   userId: string,
+  validation: { caller: string; revalidate: boolean },
   rejectCachedAccess = false,
   expiresAt?: Date,
 ): Promise<GitHubAccess> {
+  const now = (request.now ?? (() => new Date()))().getTime();
+  const key = await tokenKey(accessToken);
+  const remembered = rememberedIdentities.get(key);
+  const bound =
+    remembered &&
+    remembered.until > now &&
+    remembered.userId === userId &&
+    remembered.githubId === connection.githubId &&
+    remembered.connectionEpoch === connection.connectionEpoch &&
+    sameBytes(remembered.refreshTokenEnc, connection.refreshTokenEnc);
   let user: GitHubUser;
-  try {
-    user = await fetchGitHubUser(accessToken, request);
-  } catch (error) {
-    if (!(error instanceof GitHubAuthError)) throw error;
-    if (rejectCachedAccess && error instanceof GitHubAccessRejected) throw error;
-    return { status: "unavailable", message: `${error.message} GitHub was not set up in this sandbox.` };
+  let verified = false;
+  if (bound && !validation.revalidate) user = remembered.user;
+  else {
+    rememberedIdentities.delete(key);
+    try {
+      user = await fetchGitHubUser(accessToken, request);
+      verified = true;
+    } catch (error) {
+      if (!(error instanceof GitHubAuthError)) throw error;
+      if (error instanceof GitHubRateLimited && expiresAt && expiresAt.getTime() > now) {
+        // The linked identity was verified when the account was connected; a spent quota is not a refusal.
+        console.error(
+          JSON.stringify({
+            event: "github_connection_identity_rate_limited",
+            caller: validation.caller,
+            ownerId: userId,
+            status: error.status,
+          }),
+        );
+        user = { id: connection.githubId, login: connection.login, name: connection.name };
+      } else {
+        if (rejectCachedAccess && error instanceof GitHubAccessRejected) throw error;
+        return { status: "unavailable", message: `${error.message} GitHub was not set up in this sandbox.` };
+      }
+    }
   }
   if (user.id !== connection.githubId)
     return {
@@ -548,18 +631,26 @@ async function connectedFromToken(
         "The GitHub connection no longer matches its linked account. Reconnect GitHub in the dashboard under Settings.",
     };
   const current = await store.getGitHubConnection(userId);
-  if (
-    !current ||
-    current.revokedAt ||
-    current.refreshTokenEnc.length !== connection.refreshTokenEnc.length ||
-    !current.refreshTokenEnc.every((byte, index) => byte === connection.refreshTokenEnc[index])
-  )
+  if (!current || current.revokedAt || !sameBytes(current.refreshTokenEnc, connection.refreshTokenEnc)) {
+    rememberedIdentities.delete(key);
     return {
       status: "unavailable",
       message: "The GitHub connection changed during validation. Retry with the current connection.",
     };
+  }
   if (user.login !== connection.login || user.name !== connection.name)
     await store.updateGitHubProfile(userId, user).catch(() => {});
+  if (verified && expiresAt) {
+    for (const [entry, value] of rememberedIdentities) if (value.until <= now) rememberedIdentities.delete(entry);
+    rememberedIdentities.set(key, {
+      userId,
+      githubId: connection.githubId,
+      connectionEpoch: current.connectionEpoch,
+      refreshTokenEnc: new Uint8Array(current.refreshTokenEnc),
+      user,
+      until: Math.min(now + GITHUB_IDENTITY_TTL_MS, expiresAt.getTime()),
+    });
+  }
   return {
     status: "connected",
     token: accessToken,

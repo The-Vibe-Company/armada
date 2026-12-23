@@ -169,6 +169,7 @@ export {
   githubInstallationAppFromEnv,
   gitIdentity,
   gitSetupCommand,
+  isGitHubRateLimited,
   refreshGitHubToken,
   resolveGitHubAccess,
   type StoredGitHubConnection,

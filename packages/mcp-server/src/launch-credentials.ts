@@ -115,9 +115,9 @@ export function launchCredentials(
     ...(repositoryAccess
       ? ({
           async authorizeRepositories(actor, credentials, repositories) {
-            const resolveAccess = () =>
+            const resolveAccess = (revalidate = false) =>
               resolveGitHubAccess(
-                { ...repositoryAccess, encryptionKey, caller: "launch", minimumLifetimeMs: 3_600_000 },
+                { ...repositoryAccess, encryptionKey, caller: "launch", minimumLifetimeMs: 3_600_000, revalidate },
                 actor.userId,
               );
             const access = credentials.github ?? (await resolveAccess());
@@ -181,7 +181,8 @@ export function launchCredentials(
                 if (!repositoryGithub || github || rechecked || !connected || response?.status !== 401) return response;
                 rechecked = true;
                 const previous = connected;
-                const latest = await resolveAccess();
+                // GitHub rejected the token: ask again instead of trusting a remembered identity.
+                const latest = await resolveAccess(true);
                 if (
                   latest.status !== "connected" ||
                   latest.identity.id !== previous.identity.id ||
