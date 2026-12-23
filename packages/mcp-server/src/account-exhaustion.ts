@@ -5,10 +5,6 @@ const ACCOUNT_EXHAUSTION_UPSERT = `on conflict(account_id) do update set account
   where (account_exhaustion.account_version,account_exhaustion.event_at)
   <= (excluded.account_version,excluded.event_at)`;
 
-/**
- * An API key at its spend limit gives no reset time. Refuse it for one hour, then let it try again. A subscription
- * account is not refused: Claude reports the same undated rejection for a passing 429, even when the turn then succeeds.
- */
 export const UNKNOWN_RESET_RETRY_MS = 60 * 60 * 1000;
 
 export async function recordAccountExhaustion(tx: Sql, sandboxId: string, events: readonly AgentEvent[]) {
