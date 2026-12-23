@@ -10,6 +10,25 @@ export interface SqlDriver {
   begin?<T>(work: (driver: SqlDriver) => Promise<T>): Promise<T>;
 }
 
+export type ConnectionSlot = <T>(work: () => Promise<T>) => Promise<T>;
+
+export function connectionSlots(limit: number) {
+  let free = limit;
+  const waiting: (() => void)[] = [];
+  const slot: ConnectionSlot = async (work) => {
+    if (free > 0) free--;
+    else await new Promise<void>((resolve) => waiting.push(resolve));
+    try {
+      return await work();
+    } finally {
+      const next = waiting.shift();
+      if (next) next();
+      else free++;
+    }
+  };
+  return slot;
+}
+
 /**
  * A Postgres array literal for a JS array: `{"a","b"}`, `NULL` for null, nested arrays for nesting.
  * Bun sends a JS array parameter in a form Postgres refuses for `$1::uuid[]` or `$1::text[]`

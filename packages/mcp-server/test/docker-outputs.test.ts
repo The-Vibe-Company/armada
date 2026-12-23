@@ -343,6 +343,32 @@ test("the owner API validates a Docker save and serves the same archive with no 
   }
 });
 
+test.each([
+  ["host revocation", "update docker_hosts set revoked_at=now() where id=$1"],
+  ["host reinstallation", "update docker_hosts set installation_id=gen_random_uuid() where id=$1"],
+  [
+    "issuer epoch",
+    "update mcp_actor_epochs set epoch=epoch+1 where user_id=(select owner_id from docker_hosts where id=$1)",
+  ],
+] as const)(
+  "the one-statement Docker session check denies after %s, like the locked session",
+  async (_name, change) => {
+    const f = await fixture();
+    try {
+      const authority = createRuntimeEnrolments(f.sql, ENCRYPTION_KEY);
+      const { runtimeToken, epoch } = f.session;
+      expect((await authority.checkSession(runtimeToken, epoch)).scope).toEqual({ sandboxId: f.id, epoch });
+      await f.db.query(change, [f.host]);
+      await expect(authority.checkSession(runtimeToken, epoch)).rejects.toThrow("runtime_enrolment_denied");
+      await expect(authority.withSession(runtimeToken, epoch, async () => null)).rejects.toThrow(
+        "runtime_enrolment_denied",
+      );
+    } finally {
+      f.cleanup();
+    }
+  },
+);
+
 test("a private save stays out of an occupied command queue", async () => {
   const f = await gitFixture();
   try {

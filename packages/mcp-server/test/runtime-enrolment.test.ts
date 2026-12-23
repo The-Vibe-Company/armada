@@ -349,3 +349,39 @@ test("launch-shaped publication cannot carry runtime authority to another genera
       .rows[0],
   ).toEqual({ enrolment_hash: null, configuration_enc: null });
 });
+
+test("a session check waits for the runtime slot before it takes a connection", async () => {
+  const f = await fixture();
+  const session = await f.service().enrol((await f.issue()).enrolmentToken);
+  const entered = Promise.withResolvers<void>();
+  const gate = Promise.withResolvers<void>();
+  const queries: string[] = [];
+  const gated = createRuntimeEnrolments(
+    {
+      query: (q, v) => {
+        queries.push(q);
+        return f.sql.query(q, v);
+      },
+      transaction: () => Promise.reject(Error("a session check opens no transaction")),
+    },
+    ENCRYPTION_KEY,
+    {
+      slot: async (work) => {
+        entered.resolve();
+        await gate.promise;
+        return work();
+      },
+    },
+  );
+  const response = gated.route(
+    new Request("https://armada.example/api/runtime/session", {
+      method: "POST",
+      headers: { authorization: `Bearer ${session.runtimeToken}`, "x-armada-runtime-epoch": session.epoch },
+    }),
+  );
+  await entered.promise;
+  expect(queries).toEqual([]);
+  gate.resolve();
+  expect((await response)?.status).toBe(200);
+  expect(queries).toHaveLength(1);
+});
