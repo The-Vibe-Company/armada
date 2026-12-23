@@ -7,6 +7,8 @@ import { isNonMutatingProviderRefusal, type Provider, ProviderError } from "./pr
 import { goldenRowProviderTarget } from "./provider-golden-target.ts";
 import { HOST_CAPABILITIES, PROVIDER_LIMITS, type ProviderTarget, type SandboxProviderId } from "./sandbox-provider.ts";
 
+const PROTECTED_RETRY_MS = 3_600_000;
+
 interface Target extends ProviderTarget {
   ownerId: string;
 }
@@ -602,7 +604,7 @@ export class GoldenSnapshotRetirements {
     });
     if (!prepared) return { status: "done" as const };
     if (prepared === "handoff_pending") return { status: "retry" as const, after: new Date(now() + 30_000) };
-    if (typeof prepared === "string") return finish("deferred", prepared);
+    if (typeof prepared === "string") return finish("deferred", prepared, false, PROTECTED_RETRY_MS);
     const { row, proof } = prepared;
 
     let deleting = false;

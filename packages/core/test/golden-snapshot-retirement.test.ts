@@ -296,6 +296,9 @@ test("retirement preserves the exact source snapshot of a registered ordinary la
 
   await runRetirementJob(f.sql, f.retirement, f.now);
   expect(f.deleted).toEqual([]);
+  expect(
+    (await db.query<{ after: Date }>("select run_after as after from jobs where kind='snapshot_retirement'")).rows,
+  ).toEqual([{ after: new Date(f.now() + 3_600_000) }]);
 
   await db.query("update sandboxes set status='deleted',deleted_at=now() where id=$1", [sandboxId]);
   await f.due();
