@@ -5176,6 +5176,45 @@ test("shared turn admission defers without spending an attempt during model repa
   expect(sent).toEqual([id]);
 });
 
+test.each([
+  { refusals: 5, leased: true, waits: [1, 2, 4, 8, 16], receipt: "admitted" },
+  { refusals: 8, leased: true, waits: [1, 2, 4, 8, 16, 30, 30, 30], receipt: "failed" },
+  { refusals: 8, leased: false, waits: [1, 1, 1, 1, 1, 1, 1, 1], receipt: "failed" },
+])(
+  "a first prompt refused $refusals times (activity lease claimed: $leased) ends $receipt",
+  async ({ refusals, leased, waits, receipt }) => {
+    const f = await turnFixture();
+    const id = await sandbox(f, true);
+    const request = await f.accept(id);
+    let attempts = 0;
+    const runner = f.runnerFor(async () => {
+      if (++attempts > refusals) return { promptId: "delivered" };
+      if (leased) await f.db.query("update sandboxes set activity_lease_id=$2 where id=$1", [id, request]);
+      throw Object.assign(new Error("A template row is locked"), { code: "55P03" });
+    });
+    const observed: number[] = [];
+    for (;;) {
+      expect(await runner.reconcileOne(signal)).toBe(true);
+      await runner.drain();
+      const {
+        rows: [job],
+      } = await f.db.query<{ wait: number }>(
+        `select extract(epoch from run_after-$2::timestamptz)::int + 1 as wait
+         from jobs where sandbox_id=$1 and state='queued'`,
+        [id, f.retryAt],
+      );
+      if (!job) break;
+      observed.push(job.wait);
+      await f.makeDue(id);
+    }
+
+    expect(observed).toEqual([...waits]);
+    expect((await f.db.query("select state from account_turn_queue where sandbox_id=$1", [id])).rows).toEqual([
+      { state: receipt },
+    ]);
+  },
+);
+
 test("an exhausted dispatch job leaves a live receipt available to its sender", async () => {
   const f = await turnFixture();
   const id = await sandbox(f, true);
