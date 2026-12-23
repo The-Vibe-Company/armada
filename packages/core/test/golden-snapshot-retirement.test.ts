@@ -598,6 +598,24 @@ test("a deleted snapshot whose artifact awaits collection is retried by the work
   expect(f.vmActions()).toBe(0);
 });
 
+test("an operation that starts while a deleted snapshot awaits collection keeps the short retry", async () => {
+  const db = database();
+  const f = await fixture(db, "modal");
+  await f.publish();
+  f.artifactPending(true);
+  await runRetirementJob(f.sql, f.retirement, f.now);
+  await beginGoldenOperation(db, f.golden.id, { snapshotId: f.next, sandboxId: null });
+  await f.due();
+  await runRetirementJob(f.sql, f.retirement, f.now);
+  expect(
+    (
+      await db.query<{ reason: string; after: Date }>(
+        "select r.reason,j.run_after as after from golden_snapshot_retirements r join jobs j using (id)",
+      )
+    ).rows,
+  ).toEqual([{ reason: "operation_unresolved", after: new Date(f.now() + 30_000) }]);
+});
+
 test("a tombstoned snapshot is collected even after a transient failure overwrote the row's diagnostic", async () => {
   const db = database();
   const f = await fixture(db, "modal");
