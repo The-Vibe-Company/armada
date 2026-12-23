@@ -2,18 +2,32 @@ import { expect, test } from "bun:test";
 import { decryptSecret, encryptSecret } from "@armada/core/server";
 import { scopeKey } from "@armada/provider-modal";
 import { NotFoundError } from "modal";
-import { durableSource, durableWorkers, requestDurableIdle } from "../src/durable-agents-jobs.ts";
+import {
+  durableSource,
+  durableWorkers,
+  requestDurableIdle,
+  WAKE_HEALTH_DEADLINE_MS,
+} from "../src/durable-agents-jobs.ts";
 import { durableStore, first, hash } from "../src/durable-agents-store.ts";
 import { DURABLE_ALARM, DURABLE_WAKE } from "../src/jobs/runner.ts";
 import { createJobsStore } from "../src/jobs/store.ts";
 import { prepareDurableActorRuntime } from "../src/runtime-launch-environment.ts";
+import { transitionSandbox } from "../src/sandbox-lifecycle.ts";
 import { rowOnlyDatabase } from "./row-only-database.ts";
 import { bunLikeSql, ENCRYPTION_KEY, PUBLIC_URL } from "./support.ts";
 
 const seeded = rowOnlyDatabase();
 type Connect = NonNullable<Parameters<typeof durableWorkers>[2]>;
 type RuntimeCall = Parameters<typeof durableWorkers>[0]["runtimeCommands"]["call"];
-async function fixture({ connect, call }: { connect?: Connect; call?: RuntimeCall } = {}) {
+async function fixture({
+  connect,
+  call,
+  now = () => 0,
+}: {
+  connect?: Connect;
+  call?: RuntimeCall;
+  now?: () => number;
+} = {}) {
   const { db, people, sharedGoldenId } = await seeded();
   const sql = bunLikeSql(db);
   const config = { encryptionKey: ENCRYPTION_KEY, publicUrl: PUBLIC_URL };
@@ -49,7 +63,7 @@ async function fixture({ connect, call }: { connect?: Connect; call?: RuntimeCal
   };
   const runtimeCommands = { call: call ?? unexpected };
   const runtimeMcp = { async bindLaunch() {} };
-  const workers = durableWorkers({ sql, jobs, config, modal, runtimeCommands, runtimeMcp }, () => 0, connect);
+  const workers = durableWorkers({ sql, jobs, config, modal, runtimeCommands, runtimeMcp }, now, connect);
   const owner = crypto.randomUUID();
   const claim = (kind: string) => jobs.claim(kind, owner, 30, 1);
   const run = (job: NonNullable<Awaited<ReturnType<typeof claim>>>) =>
@@ -58,7 +72,20 @@ async function fixture({ connect, call }: { connect?: Connect; call?: RuntimeCal
       canDispatch: async (tx) => (await jobs.inspect(job, owner, tx)) === "dispatch",
       handoffGeneration: unexpected,
     });
-  return { db, sql, people, actor, jobs, store, claim, run, owner, read: async () => (await store.read(sql, actor))! };
+  const read = async () => (await store.read(sql, actor))!;
+  return {
+    db,
+    sql,
+    people,
+    actor,
+    jobs,
+    store,
+    claim,
+    run,
+    owner,
+    read,
+    concurrency: workers[DURABLE_WAKE].concurrency,
+  };
 }
 
 async function recover(f: Awaited<ReturnType<typeof fixture>>) {
@@ -397,4 +424,266 @@ test("a lost event ACK settlement reuses the admitted runtime command", async ()
     f.db.query<{ status: string }>("select status from durable_agent_events where id=$1", [queued.id]),
   );
   expect(event?.status).toBe("acked");
+});
+
+type Fixture = Awaited<ReturnType<typeof fixture>>;
+type Scope = Fixture["actor"];
+const yieldTurn = () => new Promise<void>((resolve) => setImmediate(resolve));
+const reply = (requestId: string, options: Parameters<RuntimeCall>[2], result: unknown) => ({
+  epoch: options?.expectedEpoch ?? "",
+  requestId,
+  status: 200,
+  body: { version: 1, requestId, result },
+});
+const enqueue = (f: Fixture, scope: Scope, key: string) =>
+  f.store.transaction(async (tx) => f.store.event(tx, (await f.store.read(tx, scope, true))!, key, "test", null));
+const eventStatus = async (f: Fixture, id: string) =>
+  (await first(
+    f.db.query<{ status: string; last_error: string | null }>(
+      "select status,last_error from durable_agent_events where id=$1",
+      [id],
+    ),
+  ))!;
+const machines = async (f: Fixture, scope: Scope) =>
+  (
+    await f.db.query<{ sandbox_id: string }>(
+      "select sandbox_id from durable_agent_sandboxes where actor_id=$1 order by generation",
+      [scope.id],
+    )
+  ).rows.map((row) => row.sandbox_id);
+
+async function agent(f: Fixture, ref: string): Promise<Scope> {
+  const scope = { ...f.actor, id: crypto.randomUUID() };
+  await f.db.query(
+    `insert into durable_agents(id,org_id,owner_id,golden_id,external_ref,provider,entrypoint,volume_name,actor_token_hash)
+     select $1,org_id,owner_id,golden_id,$3,provider,entrypoint,$3,actor_token_hash from durable_agents where id=$2`,
+    [scope.id, f.actor.id, ref],
+  );
+  return scope;
+}
+
+/** What the launch job and runtime enrolment do once the machine is up. */
+async function boot(f: Fixture, sandbox: string) {
+  // The launch publishes the machine id under its lease; the guard trigger checks that path elsewhere.
+  await f.db.transaction(async (tx) => {
+    await tx.query("set local session_replication_role=replica");
+    await tx.query("update sandboxes set provider_sandbox_id='sb-'||id where id=$1 and provider_sandbox_id is null", [
+      sandbox,
+    ]);
+  });
+  await f.db.query("update jobs set state='done' where kind='launch' and sandbox_id=$1", [sandbox]);
+  await f.db.query(
+    `insert into runtime_enrolments(sandbox_id,lifecycle_generation,epoch,runtime_hash)
+     select id,lifecycle_generation,1,$2 from sandboxes where id=$1
+     on conflict(sandbox_id) do update set lifecycle_generation=excluded.lifecycle_generation,epoch=1,
+       runtime_hash=excluded.runtime_hash,enrolment_hash=null,enrolment_expires_at=null,configuration_enc=null`,
+    [sandbox, hash(sandbox)],
+  );
+  const row = await first(
+    f.db.query<{ generation: string }>("select lifecycle_generation::text as generation from sandboxes where id=$1", [
+      sandbox,
+    ]),
+  );
+  const ready = await transitionSandbox(f.sql, {
+    sandboxId: sandbox,
+    expectedGeneration: row!.generation,
+    fromStates: ["starting"],
+    toState: "ready",
+    actor: "runtime_enrolment",
+    code: "runtime_enrolled",
+    effects: [],
+  });
+  expect(ready.kind).toBe("applied");
+}
+
+async function onMachine(f: Fixture, scope: Scope, status: "running" | "waking") {
+  const actor = (await f.store.read(f.sql, scope))!;
+  const sandbox = crypto.randomUUID();
+  await f.db.query(
+    `insert into sandboxes(id,golden_id,org_id,owner_id,harness,provider,status,runtime_transport,provider_sandbox_id)
+     values($1,$2,$3,$4,'codex','modal','starting','dialout',$5)`,
+    [sandbox, actor.goldenId, actor.orgId, actor.ownerId, `sb-${sandbox}`],
+  );
+  await f.jobs.enqueue("launch", sandbox, 1, sandbox, null, {
+    orgId: actor.orgId,
+    maxAttempts: 1,
+    deadline: new Date("2100-01-01"),
+    request: { ownerId: actor.ownerId, digest: hash(sandbox) },
+  });
+  await boot(f, sandbox);
+  await f.store.set(f.sql, actor, status, sandbox, 1);
+  return sandbox;
+}
+
+/** Claims wake jobs up to the handler's concurrency, as the jobs runner does, until `finished`. */
+async function serve(f: Fixture, finished: () => Promise<boolean>, tick = async () => {}) {
+  const running = new Set<Promise<unknown>>();
+  const active = new Map<string, number>();
+  let perAgent = 0;
+  for (let turn = 0; turn < 100 && !(await finished()); turn++) {
+    await tick();
+    const job = await f.jobs.claim(DURABLE_WAKE, f.owner, 30, f.concurrency);
+    if (!job) {
+      await Promise.race([yieldTurn(), ...running]);
+      continue;
+    }
+    const id = (job.payload as Scope).id;
+    active.set(id, (active.get(id) ?? 0) + 1);
+    perAgent = Math.max(perAgent, active.get(id)!);
+    const work = f
+      .run(job)
+      .then((result) => f.jobs.complete(job, f.owner, result))
+      .finally(() => {
+        active.set(id, active.get(id)! - 1);
+        running.delete(work);
+      });
+    running.add(work);
+  }
+  return { running, perAgent };
+}
+
+test("an agent whose server never answers its health check does not delay the other agents", async () => {
+  const hung = new AbortController();
+  let stuck = "";
+  const f = await fixture({
+    call: async (_owner, request, options) => {
+      if (request.sandboxId === stuck)
+        return new Promise((_, reject) => hung.signal.addEventListener("abort", () => reject(Error("No reply."))));
+      if (request.op !== "deliverDurableEvent") throw Error("Unexpected runtime request.");
+      return reply(request.requestId, options, { id: request.event.id, status: "acked" });
+    },
+  });
+  stuck = await onMachine(f, f.actor, "waking");
+  const waiting = await enqueue(f, f.actor, "stuck-event");
+  await f.db.query("update jobs set run_after='-infinity' where kind=$1", [DURABLE_WAKE]);
+  const events: string[] = [];
+  for (let index = 0; index < 9; index++) {
+    const other = await agent(f, `healthy-${index}`);
+    await onMachine(f, other, "running");
+    events.push((await enqueue(f, other, `event-${index}`)).id);
+  }
+  const acked = async () =>
+    (await Promise.all(events.map((id) => eventStatus(f, id)))).every(({ status }) => status === "acked");
+  const { running, perAgent } = await serve(f, acked);
+  hung.abort();
+  await Promise.all(running);
+  expect(await acked()).toBe(true);
+  expect(perAgent).toBe(1);
+  expect((await eventStatus(f, waiting.id)).status).toBe("queued");
+});
+
+test("two events for one agent at once wake one machine and are delivered one at a time, oldest first", async () => {
+  let delivering = 0;
+  let overlap = 0;
+  const delivered: string[] = [];
+  const f: Fixture = await fixture({
+    call: async (_owner, request, options) => {
+      if (request.op === "health")
+        return reply(request.requestId, options, { ready: true, durableActor: { actorId: f.actor.id } });
+      if (request.op !== "deliverDurableEvent") throw Error("Unexpected runtime request.");
+      overlap = Math.max(overlap, ++delivering);
+      await yieldTurn();
+      delivering--;
+      delivered.push(request.event.id);
+      return reply(request.requestId, options, { id: request.event.id, status: "acked" });
+    },
+  });
+  const [older, newer] = await Promise.all([enqueue(f, f.actor, "older"), enqueue(f, f.actor, "newer")]);
+  // The newer event's job is due first: the oldest event still goes first.
+  await f.db.query("update jobs set run_after='-infinity' where kind=$1 and strpos(idem_key,$2)>0", [
+    DURABLE_WAKE,
+    newer!.id,
+  ]);
+  const booted = new Set<string>();
+  const { running, perAgent } = await serve(
+    f,
+    async () =>
+      (await eventStatus(f, older!.id)).status === "acked" && (await eventStatus(f, newer!.id)).status === "acked",
+    async () => {
+      const sandbox = (await f.read()).activeSandboxId;
+      if (sandbox && !booted.has(sandbox)) {
+        booted.add(sandbox);
+        await boot(f, sandbox);
+      }
+    },
+  );
+  await Promise.all(running);
+  expect(delivered).toEqual([older!.id, newer!.id]);
+  expect(overlap).toBe(1);
+  expect(perAgent).toBe(1);
+  expect(await machines(f, f.actor)).toHaveLength(1);
+});
+
+async function unhealthyWakes() {
+  const state = { healthy: false, clock: Date.now() };
+  const f: Fixture = await fixture({
+    now: () => state.clock,
+    call: async (_owner, request, options) => {
+      if (request.op === "health")
+        return reply(request.requestId, options, { ready: state.healthy, durableActor: { actorId: f.actor.id } });
+      if (request.op !== "deliverDurableEvent") throw Error("Unexpected runtime request.");
+      return reply(request.requestId, options, { id: request.event.id, status: "acked" });
+    },
+  });
+  const step = async () => {
+    const job = (await f.claim(DURABLE_WAKE))!;
+    const result = await f.run(job);
+    expect(await f.jobs.complete(job, f.owner, result)).toBe(true);
+    await f.db.query("update jobs set run_after='-infinity' where id=$1 and state='queued'", [job.id]);
+    return result.status;
+  };
+  const wake = async () => {
+    expect(await step()).toBe("retry");
+    expect(await step()).toBe("retry");
+    const sandbox = (await f.read()).activeSandboxId!;
+    await boot(f, sandbox);
+    state.clock = Date.now();
+    return sandbox;
+  };
+  const failWake = async () => {
+    const sandbox = await wake();
+    expect(await step()).toBe("retry");
+    expect(await f.read()).toMatchObject({ status: "waking", activeSandboxId: sandbox });
+    state.clock += WAKE_HEALTH_DEADLINE_MS + 1000;
+    expect(await step()).toBe("retry");
+    const failed = await first(f.db.query<{ status: string }>("select status from sandboxes where id=$1", [sandbox]));
+    expect(failed?.status).toBe("failed");
+    expect(await step()).toBe("retry");
+    const stop = await f.db.query("select 1 from jobs where kind='stop' and sandbox_id=$1", [sandbox]);
+    expect(stop.rows).toHaveLength(1);
+    await f.db.query("update sandboxes set stopped_at=now() where id=$1", [sandbox]);
+    return step();
+  };
+  return { f, state, step, wake, failWake };
+}
+
+test("a wake that never turns healthy stops the machine and retries, and errors after three machines", async () => {
+  const replaced = await unhealthyWakes();
+  const woken = await enqueue(replaced.f, replaced.f.actor, "woken");
+  expect(await replaced.failWake()).toBe("retry");
+  expect(await replaced.f.read()).toMatchObject({ status: "sleeping", activeSandboxId: null });
+  expect((await eventStatus(replaced.f, woken.id)).status).toBe("queued");
+  replaced.state.healthy = true;
+  await replaced.wake();
+  expect(await replaced.step()).toBe("retry");
+  expect((await replaced.f.read()).status).toBe("running");
+  expect(await replaced.step()).toBe("done");
+  expect((await eventStatus(replaced.f, woken.id)).status).toBe("acked");
+  expect(await machines(replaced.f, replaced.f.actor)).toHaveLength(2);
+
+  const broken = await unhealthyWakes();
+  const { f } = broken;
+  const lost = await enqueue(f, f.actor, "lost");
+  expect(await broken.failWake()).toBe("retry");
+  expect(await broken.failWake()).toBe("retry");
+  expect((await eventStatus(f, lost.id)).status).toBe("queued");
+  expect(await broken.failWake()).toBe("done");
+  expect(await f.read()).toMatchObject({ status: "error", activeSandboxId: null });
+  const cause = await first(
+    f.db.query<{ last_error: string }>("select last_error from durable_agents where id=$1", [f.actor.id]),
+  );
+  expect(cause?.last_error).toBe("The agent server did not become healthy on 3 machines in a row.");
+  expect(await eventStatus(f, lost.id)).toEqual({ status: "failed", last_error: "actor_unhealthy" });
+  expect(await f.claim(DURABLE_WAKE)).toBeUndefined();
+  expect(await machines(f, f.actor)).toHaveLength(3);
 });

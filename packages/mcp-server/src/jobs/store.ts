@@ -454,6 +454,8 @@ interface EnqueueOptions {
   deadline?: Date;
   runAfter?: Date;
   request?: { ownerId: string; digest: string };
+  /** Durable wake jobs only: `claim_next_job` leases at most one per agent. */
+  durableActorId?: string;
 }
 
 export function createJobsStore(sql: Sql, encryptionKey?: string) {
@@ -754,7 +756,7 @@ export function createJobsStore(sql: Sql, encryptionKey?: string) {
     tx?: Sql,
   ) {
     const db = tx ?? sql;
-    const { orgId, request, deadline, runAfter, maxAttempts } = options;
+    const { orgId, request, deadline, runAfter, maxAttempts, durableActorId } = options;
     const key = request
       ? jobRequestKey(orgId, kind, request.ownerId, idemKey)
       : JSON.stringify(["internal", orgId, kind, sandboxId, generation, idemKey]);
@@ -764,8 +766,8 @@ export function createJobsStore(sql: Sql, encryptionKey?: string) {
     const { rows: insertedRows } = await db.query<{ id: string }>(
       `insert into public.jobs
            (kind, sandbox_id, generation, idem_key, payload_enc, org_id, max_attempts, deadline_at,
-            request_owner_id, request_digest, run_after)
-         values ($1,$2,$3,$4,$5::text::bytea,$6,$7,$8,$9,$10,coalesce($11,now()))
+            request_owner_id, request_digest, run_after, durable_actor_id)
+         values ($1,$2,$3,$4,$5::text::bytea,$6,$7,$8,$9,$10,coalesce($11,now()),$12)
          on conflict (idem_key) do nothing returning id`,
       [
         kind,
@@ -779,6 +781,7 @@ export function createJobsStore(sql: Sql, encryptionKey?: string) {
         request?.ownerId ?? null,
         request?.digest ?? null,
         runAfter ?? null,
+        durableActorId ?? null,
       ],
     );
     if (insertedRows[0]) {
