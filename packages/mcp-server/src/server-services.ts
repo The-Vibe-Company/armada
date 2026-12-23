@@ -93,6 +93,7 @@ import { createSandboxListTurns } from "./sandbox-list-turns.ts";
 import { createSandboxOutputs } from "./sandbox-outputs.ts";
 import { createGitWorkSaver } from "./save-git-work.ts";
 import sourceIdentity from "./source-identity.json";
+import { connectionSlots } from "./sql.ts";
 import { readStartupConfiguration } from "./startup-configuration.ts";
 
 export interface ServerOptions {
@@ -126,7 +127,10 @@ export async function createServerServices(
   const launch: LaunchOptions = { extensionHeadroomSeconds: config.sandboxExtensionHeadroomSeconds };
   const jobs = createJobsStore(sql, config.encryptionKey);
   const webhooks = createOutboundWebhooks(sql, config.encryptionKey, config.dashboardUrl);
-  const runtimeEnrolments = createRuntimeEnrolments(sql, config.encryptionKey);
+  // Runtime poll and session checks keep two pool connections free for wakes, launches and /healthz.
+  const runtimeEnrolments = createRuntimeEnrolments(sql, config.encryptionKey, {
+    slot: connectionSlots(Math.max(1, config.databasePoolMax - 2)),
+  });
   const runtimeCommands = createRuntimeCommands(runtimeEnrolments, config.encryptionKey, undefined, shutdown);
   const runtimeCheckpoint = createRuntimeCheckpoint(sql, config.encryptionKey, runtimeCommands, {
     docker: dockerEnabled,

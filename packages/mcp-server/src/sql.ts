@@ -10,6 +10,26 @@ export interface SqlDriver {
   begin?<T>(work: (driver: SqlDriver) => Promise<T>): Promise<T>;
 }
 
+/** Runs `work`, which holds at most one pool connection at a time, inside a bounded lane. */
+export type ConnectionSlot = <T>(work: () => Promise<T>) => Promise<T>;
+
+/** At most `limit` works run at once; the others wait in memory, first in first out, holding no connection. */
+export function connectionSlots(limit: number): ConnectionSlot {
+  let free = limit;
+  const waiting: (() => void)[] = [];
+  return async (work) => {
+    if (free > 0) free--;
+    else await new Promise<void>((resolve) => waiting.push(resolve));
+    try {
+      return await work();
+    } finally {
+      const next = waiting.shift();
+      if (next) next();
+      else free++;
+    }
+  };
+}
+
 /**
  * A Postgres array literal for a JS array: `{"a","b"}`, `NULL` for null, nested arrays for nesting.
  * Bun sends a JS array parameter in a form Postgres refuses for `$1::uuid[]` or `$1::text[]`

@@ -20,6 +20,7 @@ import { usesHostLaunch } from "./provider-runtime-admission.ts";
 import { runtimeHealthMatches } from "./runtime-health.ts";
 import { runtimeHttpFailure } from "./runtime-http-failure.ts";
 import { publishRuntimeReadiness } from "./sandbox-lifecycle.ts";
+import type { ConnectionSlot } from "./sql.ts";
 import { runtimeWakes } from "./wake-bus.ts";
 
 const ENROL_PATH = "/api/runtime/enrol";
@@ -69,13 +70,37 @@ export const runtimeTransaction = (tx: Sql): Sql => ({
 /** Query-only reentry: preserve synchronous forwarding and pass the original owner-held transaction. */
 export const scopedRuntimeSql = (tx: Sql): Sql => ({ query: tx.query.bind(tx), transaction: (work) => work(tx) });
 
+/**
+ * The member, Docker host, protocol and generation fences `withSession` locks, as one predicate over
+ * an enrolment `r` and its sandbox `s`. A single statement reads them as of its own snapshot.
+ */
+export const liveRuntime = (r: string, s: string) => `(${r}.runtime_hash is not null
+  and ${r}.lifecycle_generation=${s}.lifecycle_generation
+  and ${r}.runtime_protocol_version>0 and ${r}.runtime_protocol_version in (${PROTOCOL_VERSION},${PROTOCOL_VERSION - 1})
+  and (${s}.provider in ('boat','docker') or (${s}.provider='modal' and ${s}.runtime_transport='dialout'))
+  and ${s}.status in ('starting','ready','running')
+  and ${s}.stop_requested_at is null and ${s}.deleted_at is null and ${s}.expires_at>now()
+  and exists(select 1 from public.members m where m.org_id=${s}.org_id and m.user_id=${s}.owner_id)
+  and ((${s}.provider<>'docker' and ${r}.docker_issuer_fence is null)
+    or (${s}.provider='docker' and exists(select 1 from public.docker_hosts h
+      join public.members hm on hm.org_id=h.org_id and hm.user_id=h.owner_id
+      join public.mcp_actor_epochs e on e.org_id=h.org_id and e.user_id=h.owner_id
+      where h.id=${s}.docker_host_id and h.org_id=${s}.org_id and h.installation_id=${s}.docker_installation_id
+        and h.hash is not null and h.registration_hash is null and h.revoked_at is null
+        and ${r}.docker_issuer_fence is not distinct from (h.owner_id::text||':'||e.epoch::text)))))`;
+
 export type RuntimeTicketGuard = {
   lockPrerequisites(tx: Sql): Promise<void>;
   check(tx: Sql): Promise<void>;
 };
 
 /** Internal launcher authority, never a user-facing configuration/credential API. */
-export function createRuntimeEnrolments(sql: Sql, encryptionKey: string, options: { allowDockerIssue?: boolean } = {}) {
+export function createRuntimeEnrolments(
+  sql: Sql,
+  encryptionKey: string,
+  options: { allowDockerIssue?: boolean; slot?: ConnectionSlot } = {},
+) {
+  const slot = options.slot ?? ((work) => work());
   const token = (kind: "enrol" | "runtime") => `armada_${kind}_${randomBytes(32).toString("hex")}`;
   const valid = (value: string, kind: "enrol" | "runtime") => new RegExp(`^armada_${kind}_[a-f0-9]{64}$`).test(value);
   async function transaction<T>(work: (tx: Sql) => Promise<T>): Promise<T> {
@@ -424,6 +449,26 @@ export function createRuntimeEnrolments(sql: Sql, encryptionKey: string, options
       return work(tx, { sandboxId: sandbox.id, epoch: String(BigInt(row.epoch) + 1n) }, sandbox.lifecycle_generation);
     });
   }
+  /**
+   * One short statement, no transaction or lock: the live session, plus `head` read on the same row
+   * (`r` and `s`, extra parameters from `$3`). Anything this decides to deliver goes through `withSession`.
+   */
+  async function checkSession(runtimeToken: string, epoch: string, head = "null", params: unknown[] = []) {
+    if (!valid(runtimeToken, "runtime") || !/^[1-9][0-9]{0,18}$/.test(epoch)) throw new RuntimeEnrolmentDenied();
+    const hash = await sha256Hex(runtimeToken);
+    const {
+      rows: [row],
+    } = await slot(() =>
+      sql.query<{ sandbox_id: string; epoch: string; head: string | null }>(
+        `select r.sandbox_id,r.epoch::text,(${head}) as head from public.runtime_enrolments r
+         join public.sandboxes s on s.id=r.sandbox_id
+         where r.runtime_hash=$1 and r.epoch::text=$2 and ${liveRuntime("r", "s")}`,
+        [hash, epoch, ...params],
+      ),
+    );
+    if (!row) throw new RuntimeEnrolmentDenied();
+    return { scope: { sandboxId: row.sandbox_id, epoch: row.epoch } satisfies RuntimeSessionScope, head: row.head };
+  }
   /** Keep the epoch lock through journal/command mutations, not merely an earlier auth lookup. */
   async function withSession<T>(
     runtimeToken: string,
@@ -531,7 +576,7 @@ export function createRuntimeEnrolments(sql: Sql, encryptionKey: string, options
       const result =
         path === ENROL_PATH
           ? await enrol(bearer, request.headers.get("x-armada-runtime-protocol"))
-          : await withSession(bearer, request.headers.get("x-armada-runtime-epoch") ?? "", async (_tx, scope) => scope);
+          : (await checkSession(bearer, request.headers.get("x-armada-runtime-epoch") ?? "")).scope;
       return Response.json(result, { headers });
     } catch (error) {
       if (error instanceof RuntimeProtocolUnsupported) {
@@ -551,6 +596,8 @@ export function createRuntimeEnrolments(sql: Sql, encryptionKey: string, options
     refreshModalBootstrapManifest,
     enrol,
     withBootstrap,
+    checkSession,
+    slot,
     withSession,
     withOwner,
     confirmDockerRestore,

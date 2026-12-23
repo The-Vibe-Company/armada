@@ -2240,12 +2240,12 @@ test("a client disconnect wins when a selected read expires during server drain"
   expect(response?.status).toBe(499);
 });
 
-test("idle HTTP delivery revalidates the session periodically without locking on every timer", async () => {
+test("an idle HTTP poll checks the session in one statement per turn and opens no transaction", async () => {
   const f = await fixture();
   const active = await f.enrol();
   let time = 0;
   let checks = 0;
-  let heads = 0;
+  let sessions = 0;
   const old = runtimeWakes.isNotifyHealthy();
   runtimeWakes.setNotifyHealthy(true);
   try {
@@ -2253,12 +2253,12 @@ test("idle HTTP delivery revalidates the session periodically without locking on
       {
         ...f.authority,
         withSession(...args) {
-          checks++;
+          sessions++;
           return f.authority.withSession(...args);
         },
-        query(q, values) {
-          heads++;
-          return f.authority.query(q, values);
+        checkSession(...args) {
+          checks++;
+          return f.authority.checkSession(...args);
         },
       },
       ENCRYPTION_KEY,
@@ -2272,8 +2272,9 @@ test("idle HTTP delivery revalidates the session periodically without locking on
     const response = await f.request("poll", active.runtimeToken, active.epoch, { epoch: active.epoch }, bridge);
     expect(await response.json()).toEqual({ epoch: active.epoch, command: null });
     expect(time).toBe(20000);
-    expect(checks).toBe(5);
-    expect(heads).toBe(8);
+    // A read before subscribing, one after, then one per two-second turn.
+    expect(checks).toBe(12);
+    expect(sessions).toBe(0);
   } finally {
     runtimeWakes.setNotifyHealthy(old);
   }

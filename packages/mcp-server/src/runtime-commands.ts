@@ -1,4 +1,4 @@
-import { PROTOCOL_VERSION, type RunnerRequest } from "@armada/agent-runtime";
+import type { RunnerRequest } from "@armada/agent-runtime";
 import { PROMPT_STATUSES, type Sql } from "@armada/core";
 import { decryptSecret, encryptSecret } from "@armada/core/server";
 import { UUID } from "./control-input.ts";
@@ -15,7 +15,12 @@ import {
   dispatchableRuntimeCommand,
   liveAuthorityExtension,
 } from "./runtime-authority-extension.ts";
-import { type createRuntimeEnrolments, RuntimeEnrolmentDenied, type RuntimeOwnerScope } from "./runtime-enrolment.ts";
+import {
+  type createRuntimeEnrolments,
+  liveRuntime,
+  RuntimeEnrolmentDenied,
+  type RuntimeOwnerScope,
+} from "./runtime-enrolment.ts";
 import { runtimeHttpFailure } from "./runtime-http-failure.ts";
 import { expiredRuntimeRead, runtimeRead, runtimeReadDeadline, runtimeReadQueueBusy } from "./runtime-reads.ts";
 import { logWorkspaceCommand } from "./runtime-workspace-diagnostics.ts";
@@ -301,10 +306,8 @@ export function createRuntimeCommands(
     token: string,
     epoch: string,
     use: (value: { epoch: string; command: RunnerRequest | null }) => Promise<T>,
-    onScope?: (sandboxId: string) => void,
   ) {
     return authority.withSession(token, epoch, async (tx, scope, generation) => {
-      onScope?.(scope.sandboxId);
       const rows = (
         await tx.query<{ request_id: string; request_enc: Uint8Array<ArrayBuffer> }>(
           `select request_id,request_enc from public.runtime_commands c where sandbox_id=$1 and epoch=$2 and result_enc is null
@@ -404,38 +407,13 @@ export function createRuntimeCommands(
         `select c.epoch::text as command_epoch,
                 c.result_enc is not null as has_result,
                 r.epoch::text as current_epoch,
-                (r.runtime_hash is not null
-                 and r.runtime_protocol_version > 0
-                 and r.runtime_protocol_version in ($4, $5)
-                 and s.owner_id = $3::uuid
-                 and (s.provider in ('boat','docker') or (s.provider='modal' and s.runtime_transport='dialout'))
-                 and s.status in ('starting','ready','running')
-                 and s.stop_requested_at is null
-                 and s.deleted_at is null
-                 and s.expires_at > now()
-                 and exists(select 1 from public.members m where m.org_id=s.org_id and m.user_id=s.owner_id)
-                 and (
-                   (s.provider <> 'docker' and r.docker_issuer_fence is null)
-                   or (s.provider = 'docker' and exists(
-                     select 1
-                     from public.docker_hosts h
-                     join public.members hm on hm.org_id=h.org_id and hm.user_id=h.owner_id
-                     join public.mcp_actor_epochs e on e.org_id=h.org_id and e.user_id=h.owner_id
-                     where h.id=s.docker_host_id
-                       and h.org_id=s.org_id
-                       and h.installation_id=s.docker_installation_id
-                       and h.hash is not null
-                       and h.registration_hash is null
-                       and h.revoked_at is null
-                       and r.docker_issuer_fence is not distinct from (h.owner_id::text || ':' || e.epoch::text)
-                   ))
-                 )) as live
+                (s.owner_id = $3::uuid and ${liveRuntime("r", "s")}) as live
          from public.runtime_commands c
          join public.sandboxes s on s.id = c.sandbox_id
          left join public.runtime_enrolments r on r.sandbox_id = c.sandbox_id
            and r.lifecycle_generation = s.lifecycle_generation
          where c.sandbox_id = $1 and c.request_id = $2`,
-        [sandboxId, id, ownerId, PROTOCOL_VERSION, PROTOCOL_VERSION - 1],
+        [sandboxId, id, ownerId],
       )
     ).rows[0];
     return Boolean(
@@ -817,45 +795,42 @@ export function createRuntimeCommands(
       const deadline = time.now() + 20000;
       const idle = pollShutdown ? AbortSignal.any([request.signal, pollShutdown]) : request.signal;
       const draining = () => pollShutdown?.aborted && !request.signal.aborted;
-      while (!request.signal.aborted) {
-        let wake: ReturnType<typeof runtimeWakes.watch> | undefined;
-        let boundId: string | undefined;
-        try {
-          const response = await withNext(
-            token,
-            epoch,
-            async (value) => value,
-            (sandboxId) => {
-              boundId = sandboxId;
-              wake = runtimeWakes.watch(`poll:${sandboxId}`);
-            },
-          );
-          const remaining = deadline - time.now();
-          if (response.command) {
-            if (expired(response.command.requestId)) {
-              if (remaining <= 0 || draining())
-                return Response.json({ epoch: response.epoch, command: null }, { headers });
-              continue;
+      let wake: ReturnType<typeof runtimeWakes.watch> | undefined;
+      try {
+        while (!request.signal.aborted) {
+          // An idle turn is one statement; only a queued command opens the locked delivery transaction.
+          const live = await authority.checkSession(token, epoch, headSql("r.sandbox_id", "r.epoch", "$3"), [
+            String(time.now()),
+          ]);
+          if (!wake) {
+            // Subscribe, then read again, so a command committed during the first read is retained.
+            wake = runtimeWakes.watch(`poll:${live.scope.sandboxId}`);
+            if (!live.head) continue;
+          }
+          if (live.head) {
+            const response = await authority.slot(() => withNext(token, epoch, async (value) => value));
+            if (response.command && !expired(response.command.requestId)) {
+              logWorkspaceCommand(
+                { sandboxId: response.command.sandboxId, epoch: response.epoch },
+                response.command.requestId,
+                "sent_poll",
+                time.now(),
+              );
+              return Response.json(response, { headers });
             }
-            logWorkspaceCommand(
-              { sandboxId: response.command.sandboxId, epoch: response.epoch },
-              response.command.requestId,
-              "sent_poll",
-              time.now(),
-            );
-            return Response.json(response, { headers });
+            if (response.command && deadline > time.now() && !draining()) continue;
           }
-          if (remaining <= 0) return Response.json(response, { headers });
-          const revalidate = Math.min(deadline, time.now() + 5000);
-          while (wake && boundId && !idle.aborted) {
-            const wait = Math.min(runtimeWakes.isNotifyHealthy() ? 2000 : 1000, revalidate - time.now());
-            if (wait <= 0 || (await wake.wait(idle, wait, time.wait.bind(time)))) break;
-            if (idle.aborted || time.now() >= revalidate || (await pendingHead(boundId, epoch))) break;
-          }
-          if (draining()) return Response.json(response, { headers });
-        } finally {
-          wake?.close();
+          const remaining = deadline - time.now();
+          if (remaining <= 0 || draining())
+            return Response.json({ epoch: live.scope.epoch, command: null }, { headers });
+          await wake.wait(
+            idle,
+            Math.min(runtimeWakes.isNotifyHealthy() ? 2000 : 1000, remaining),
+            time.wait.bind(time),
+          );
         }
+      } finally {
+        wake?.close();
       }
       return new Response(null, { status: 499, headers });
     } catch (error) {
