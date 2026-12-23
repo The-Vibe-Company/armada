@@ -187,6 +187,17 @@ test("durable actor handlers scope membership, queue idempotently, and reuse sig
   expect(ops.selfSpawnChild.errors).toContain("account_low_quota");
   const pending = await quotaRequest("child-pending-receipt", { ...failed, state: "claimed" });
   expect((await pending())?.status).toBe(503);
+  const denied = { state: "failed", failureCode: "no_credentials", id: crypto.randomUUID() };
+  const definite = await quotaRequest("child-denied-receipt", denied);
+  for (const replay of [definite, definite]) {
+    const response = await replay();
+    expect([response?.status, await response?.json()]).toMatchObject([422, { error: { code: "start_failed" } }]);
+  }
+  expect(ops.selfSpawnChild.errors).toContain("start_failed");
+  const started = await quotaRequest("child-started-receipt", { ...denied, id: child.sandboxId });
+  expect((await started())?.status).toBe(503);
+  const undecided = await quotaRequest("child-denied-pending", { ...denied, state: "claimed" });
+  expect((await undecided())?.status).toBe(503);
 
   const secret = "fixture";
   await db.query(
