@@ -825,7 +825,7 @@ export function createRuntimeCommands(
             return Response.json({ epoch: live.scope.epoch, command: null }, { headers });
           await wake.wait(
             idle,
-            Math.min(runtimeWakes.isNotifyHealthy() ? 2000 : 1000, remaining),
+            Math.min(runtimeWakes.isNotifyHealthy() ? 5000 : 1000, remaining),
             time.wait.bind(time),
           );
         }

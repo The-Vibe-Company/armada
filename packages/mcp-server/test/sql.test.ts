@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { bunSql, createPgNotifyClient, pgArray, sqlOver } from "../src/sql.ts";
+import { bunSql, connectionSlots, createPgNotifyClient, pgArray, sqlOver } from "../src/sql.ts";
 
 describe("transaction wiring", () => {
   test("sqlOver exposes .transaction only when the driver can begin one", async () => {
@@ -96,4 +96,30 @@ test("standalone queries count attempts, measure acquisition and release the sam
     expect(calls).toEqual(failure === "acquire" ? ["acquire"] : ["acquire", "query", "release"]);
     expect(timing.header()).toMatch(/^db_acquire;dur=\d+\.\d{2}, sql;dur=\d+\.\d{2};desc="1", sql_1;dur=\d+\.\d{2}$/);
   }
+});
+
+test("connection slots run at most their limit at once and admit waiters in order, after failures too", async () => {
+  const slot = connectionSlots(1);
+  const started: string[] = [];
+  const gates = new Map<string, () => void>();
+  const run = (name: string, fail = false) =>
+    slot(async () => {
+      started.push(name);
+      await new Promise<void>((resolve) => gates.set(name, resolve));
+      if (fail) throw Error(name);
+      return name;
+    });
+  const first = run("first", true);
+  const second = run("second");
+  const third = run("third");
+  await Promise.resolve();
+  expect(started).toEqual(["first"]);
+  gates.get("first")?.();
+  await expect(first).rejects.toThrow("first");
+  expect(started).toEqual(["first", "second"]);
+  gates.get("second")?.();
+  expect(await second).toBe("second");
+  expect(started).toEqual(["first", "second", "third"]);
+  gates.get("third")?.();
+  expect(await third).toBe("third");
 });
