@@ -1,5 +1,19 @@
 # Changelog
 
+## [14.27.0](https://github.com/The-Vibe-Company/armada/compare/v14.26.0...v14.27.0) (2026-12-23)
+
+
+### Features
+
+* **durable:** let the owner move a durable agent to a revision with a changed definition ([#4816](https://github.com/The-Vibe-Company/armada/issues/4816)) ([62279fd](https://github.com/The-Vibe-Company/armada/commit/62279fd5f4d075957ec9bec98186a7c867358489))
+
+
+### Bug Fixes
+
+* **agent-runtime:** recognize an API key that reached its spend limit ([#4813](https://github.com/The-Vibe-Company/armada/issues/4813)) ([e158a0b](https://github.com/The-Vibe-Company/armada/commit/e158a0bd470d069ee5195b9ea7061bc218e4a4ea))
+* **docker:** measure CPUs in use instead of trusting the load average ([#4810](https://github.com/The-Vibe-Company/armada/issues/4810)) ([098332d](https://github.com/The-Vibe-Company/armada/commit/098332d695fc2e4964f983b1e3d9205fb732525c))
+* **durable-agents:** serve agents in parallel and replace a machine that never turns healthy ([#4815](https://github.com/The-Vibe-Company/armada/issues/4815)) ([48a9003](https://github.com/The-Vibe-Company/armada/commit/48a9003b761ecbe4ccfc46b20598e3a023610243))
+
 ## [14.26.0](https://github.com/The-Vibe-Company/armada/compare/v14.25.5...v14.26.0) (2026-12-23)
 
 
