@@ -135,6 +135,13 @@ export const selfSpawnChildRequest = z.strictObject({
   templateId: id,
   idempotencyKey,
   prompt: z.string().regex(/\S/).optional(),
+  stopOnIdleSeconds: z
+    .number()
+    .int()
+    .min(0)
+    .max(86400)
+    .optional()
+    .describe("Stop the child after it has been idle for this many seconds, secret-tainted children included."),
 });
 export const selfSpawnChildResponse = z.strictObject({ sandboxId: id });
 export const selfIdleRequest = z.strictObject({}).default({});

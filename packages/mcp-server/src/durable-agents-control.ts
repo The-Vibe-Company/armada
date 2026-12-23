@@ -75,7 +75,7 @@ export function durableRoutes({ sql, config, jobs, handlerOptions, control, temp
           "maxBodyBytes" in operation.input ? operation.input.maxBodyBytes : 1024,
         );
         if (operation === ops.selfSpawnChild) {
-          const { templateId, idempotencyKey, prompt } = validate(ops.selfSpawnChild.input.body, input);
+          const { templateId, idempotencyKey, ...options } = validate(ops.selfSpawnChild.input.body, input);
           const authorizeChild = async (tx: Sql) => {
             const actor = await authenticate(tx);
             if (!actor.allowedChildTemplates.includes(templateId.toLowerCase()))
@@ -94,7 +94,7 @@ export function durableRoutes({ sql, config, jobs, handlerOptions, control, temp
             org: orgId,
             id: template,
             requestKey: childKey(key, actor, idempotencyKey),
-            prompt,
+            ...options,
           };
           const child = await templates.command(caller, "launch", launch, { ...runtime, fenceAdmission });
           if (child.state === "failed" && child.failureCode === "account_low_quota") {
