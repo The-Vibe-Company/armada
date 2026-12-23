@@ -230,7 +230,8 @@ export function configureTools(
         const startingStop = await data.sandboxes.requestStartingModalStop?.(found);
         if (startingStop) return startingStop;
       }
-      if (found.stopRequestedAt || ["stopping", "stopped"].includes(found.status))
+      const exitConfirmed = found.status === "failed" && found.stoppedAt !== null;
+      if (exitConfirmed || found.stopRequestedAt || ["stopping", "stopped"].includes(found.status))
         return { id: found.id, status: found.status };
       if (found.status === "deleted") throw new ToolError("conflict", `Sandbox '${found.id}' is deleted.`);
       signal?.throwIfAborted();

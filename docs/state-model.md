@@ -27,8 +27,8 @@ still requires separate evidence. Docker status and inventory report `starting`
 until the asynchronous launch receipt is committed.
 
 The reconciler retries unavailable observations without inventing deletion.
-A failed row with `stopped_at` is already terminal for reconciliation; a failed
-row without it can still own compute. `deleted` is terminal. Stop may leave
+A failed row with `stopped_at` is already terminal for reconciliation and stop; a
+failed row without it can still own compute. `deleted` is terminal. Stop may leave
 `stopping` until retry/observation succeeds. Loss of membership or provider
 credentials can prevent that retry from resolving; this is not proof of exit.
 Ordinary retention is separate from stop. Legacy managed rows remain excluded

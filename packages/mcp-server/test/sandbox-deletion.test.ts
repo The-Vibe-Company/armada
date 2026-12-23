@@ -738,6 +738,39 @@ test("a Modal sandbox stopped over HTTP is deleted by the next request, and fail
       "terminate:physical-third",
     ]);
 
+    const unretained = await launch("unretained");
+    await db.query("update sandboxes set status='failed' where id=$1", [unretained.id]);
+    const requestStop = async () => {
+      const receipt = await control("sandbox/stop", "POST", { id: unretained.id });
+      expect(receipt.status).toBe(200);
+      expect(await receipt.json()).toMatchObject({ id: unretained.id, status: "failed" });
+    };
+    const exit = async () =>
+      (
+        await db.query<{ generation: string; confirmed: boolean; stops: number }>(
+          `select s.lifecycle_generation::text as generation,s.stopped_at is not null as confirmed,
+             (select count(*)::int from jobs j where j.sandbox_id=s.id and j.kind='stop') as stops
+           from sandboxes s where s.id=$1`,
+          [unretained.id],
+        )
+      ).rows[0]!;
+    await requestStop();
+    const unconfirmed = await control(`sandboxes/${unretained.id}`, "DELETE");
+    expect(unconfirmed.status).toBe(409);
+    expect(await unconfirmed.json()).toMatchObject({
+      error: { code: "conflict", message: "Sandbox exit is unconfirmed." },
+    });
+    await runClaimedStop(db, async () =>
+      Object.assign(modalProvider().provider, { captureRuntimeWork: async () => ({ status: "clean" as const }) }),
+    );
+    const confirmed = await exit();
+    expect(confirmed).toMatchObject({ confirmed: true, stops: 1 });
+    await requestStop();
+    expect(await exit()).toEqual(confirmed);
+    expect((await control(`sandboxes/${unretained.id}`, "DELETE")).status).toBe(200);
+    expect(await phase(unretained.machine)).toBe("deleted");
+    expect(sdk.filter((x) => x === "terminate:physical-unretained")).toHaveLength(1);
+
     // Name reconciliation of a lost create looks the App up again. A missing App there says
     // nothing about the machine: both records stay recoverable and nothing is published.
     const lost = await launch("lost", true);
