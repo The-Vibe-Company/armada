@@ -1123,7 +1123,9 @@ consume the remaining headroom.
 CPUs in use are the smaller of the one-minute load and the CPU time measured
 from `/proc/stat` since the previous sample. The load alone counts blocked
 (uninterruptible) tasks, which use no CPU but would hold a slot back for as long
-as they stay blocked. The first sample has no interval and uses the load.
+as they stay blocked. The load is kept as is on the first sample, which has no
+interval, when `/proc/stat` cannot be compared, and when at least 95% of the CPU
+time was used: a saturated host also needs its queue counted.
 Snapshot builders are conservatively treated as other work during their build.
 Linux shares a completed scan for one second across bursts of polls. Up to 32
 container stats requests run concurrently. A slow request occupies only one slot.

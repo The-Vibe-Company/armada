@@ -69,11 +69,6 @@ type Stats = {
   memory_stats: { usage?: number; stats?: Record<string, number> };
 };
 
-/**
- * CPUs in use on a Linux host. The load average also counts uninterruptible tasks, so blocked
- * processes can report a full machine whose CPUs are idle; CPU time measured between two samples
- * bounds it. The first sample has no interval to measure and keeps the load average.
- */
 export function createLinuxObserver(
   read = (path: string) => readFile(path, "utf8"),
   loadAverage = () => loadavg()[0] ?? 0,
@@ -88,11 +83,12 @@ export function createLinuxObserver(
     const busy = user! + nice! + system! + irq! + softirq! + steal!;
     const current = { busy, total: busy + idle! + iowait! };
     if (!Number.isFinite(current.total)) throw Error("CPU observation unavailable");
-    const elapsed = prior ? current.total - prior.total : 0;
     const cores = stat.match(/^cpu\d+ /gm)?.length ?? 0;
-    const used = prior && elapsed > 0 ? (Math.max(0, current.busy - prior.busy) / elapsed) * cores : Infinity;
+    const share = prior ? (current.busy - prior.busy) / (current.total - prior.total) : Number.NaN;
+    const measured = cores > 0 && share >= 0 && share < 0.95;
     prior = current;
-    return { memAvailable: Number(memory[1]) * 1024, load: Math.min(loadAverage(), used) };
+    const load = loadAverage();
+    return { memAvailable: Number(memory[1]) * 1024, load: measured ? Math.min(load, share * cores) : load };
   };
 }
 
