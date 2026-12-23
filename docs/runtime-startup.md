@@ -139,8 +139,11 @@ credential/host/sandbox/epoch work; no network call belongs inside those fences.
   deadlines, the shared heartbeat checks pending IDs every two seconds in
   groups of up to 256 connections. It reauthorizes each delivery against the
   durable mailbox, including the enrollment epoch and read expiry. Invalid/overfull
-  frames or disconnect switch that process permanently to HTTPS, keeping its
-  epoch and IDs. Revocation closes 4401/4403 and tears down native work;
+  frames or disconnect move that process to HTTPS, keeping its epoch and IDs.
+  It polls until a redial after 5 s × 2^n (capped at 5 min, half of it random;
+  a pong resets n), then dials again. One transport at a time: the socket is
+  drained before polling, and polling stops between requests only after the
+  last result is acknowledged; an idle long poll is cut at the redial. Revocation closes 4401/4403 and tears down native work;
   transient drain uses 1012, not a new enrolment.
 - `/api/runtime/poll`: `{epoch}` returns `{epoch,command}`. Empty polls hold up
   to 20 seconds without holding SQL locks; the client deadline is 25 seconds.

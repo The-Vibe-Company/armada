@@ -10,6 +10,8 @@ const { values } = parseArgs({
     runtimes: { type: "string", default: "150" },
     pool: { type: "string", default: "3" },
     notify: { type: "string", default: "healthy" },
+    dialout: { type: "boolean", default: false },
+    down: { type: "string", default: "10" },
   },
 });
 const root = resolve(values.root);
@@ -160,8 +162,58 @@ async function enqueue() {
       .catch(() => {});
   }
 }
-const loops = [...sessions.map(runtime), probe(), wake(), enqueue()];
+const startedAt = performance.now();
+const downMs = Number(values.down) * 1000;
+const onSocket = new Map<string, number>();
+const httpAt: number[] = [];
+class FakeSocket extends EventTarget {
+  constructor(readonly id: string) {
+    super();
+    setTimeout(() => {
+      if (performance.now() - startedAt < downMs) this.dispatchEvent(new Event("error"));
+      else {
+        this.dispatchEvent(new Event("open"));
+        onSocket.set(id, performance.now() - startedAt - downMs);
+      }
+    }, 0);
+  }
+  send(data: string) {
+    const frame = JSON.parse(data);
+    if (frame.type === "ping")
+      queueMicrotask(() =>
+        this.dispatchEvent(new MessageEvent("message", { data: JSON.stringify({ type: "pong", epoch: frame.epoch }) })),
+      );
+  }
+  terminate() {
+    onSocket.delete(this.id);
+  }
+}
+async function dialout(session: (typeof sessions)[number]) {
+  const { RuntimeDialout } = await import(`${root}/packages/agent-runtime/src/dialout.ts`);
+  const identity = { sandboxId: session.id, epoch: session.epoch, runtimeToken: session.runtimeToken };
+  const channel = new RuntimeDialout("https://armada.example", identity, {
+    fetch: (url: URL, options: RequestInit) => {
+      const path = url.pathname.split("/").at(-1) as string;
+      if (path === "poll" || path === "session") httpAt.push(performance.now() - startedAt);
+      return post(path, session, JSON.parse(String(options.body)), options.signal as AbortSignal);
+    },
+    socket: () => new FakeSocket(session.id),
+    after(ms: number, callback: () => void) {
+      const timer = setTimeout(callback, ms);
+      return () => clearTimeout(timer);
+    },
+    every(ms: number, callback: () => void) {
+      const timer = setInterval(callback, ms);
+      return () => clearInterval(timer);
+    },
+  });
+  await channel.run(async () => Response.json({}), stop.signal).catch(() => {});
+}
+const loops = values.dialout
+  ? [...sessions.map(dialout), probe(), wake()]
+  : [...sessions.map(runtime), probe(), wake(), enqueue()];
 await sleep(seconds * 1000);
+const connected = [...onSocket.values()];
 stop.abort();
 await Promise.allSettled(loops);
 
@@ -178,6 +230,10 @@ console.log(
 );
 line("/healthz", health, ` over 2s=${unhealthy}`);
 line("durable wake", wakes);
-line("command delivery", deliveries, ` undelivered=${delivered.size - deliveries.length}`);
+if (values.dialout) {
+  const half = (seconds * 1000) / 2;
+  line("back on WebSocket", connected, ` connected=${connected.length}/${runtimes} after the server is back`);
+  console.log(`poll+session requests in the second half: ${httpAt.filter((at) => at >= half).length}`);
+} else line("command delivery", deliveries, ` undelivered=${delivered.size - deliveries.length}`);
 await db.close();
 process.exit(0);

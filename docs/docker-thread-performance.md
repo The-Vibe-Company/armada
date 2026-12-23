@@ -61,7 +61,8 @@ end-to-end measurements require the coordinator; no production was accessed.
 
 The authenticated outbound runtime channel already relays commands behind NAT:
 WSS `/api/runtime/channel`, epoch-bound session, serial acknowledged commands;
-on disconnect it permanently falls back to HTTPS long polling for that process.
+on disconnect it long-polls over HTTPS until a jittered, growing redial (see
+docs/runtime-startup.md), then returns to the WebSocket.
 Empty polls hold up to 20 seconds; the client waits one second after an empty
 reply. Events use authenticated HTTPS ingest and durable encrypted journal ACKs,
 independently of command polling. No new host port or credential is needed.
