@@ -373,18 +373,8 @@ export function createRuntimeCommands(
            and ${dispatchableRuntimeCommand("c.sandbox_id", "c.epoch", "c.request_id")}
          order by c.sequence limit 1`;
   }
-  async function pendingHead(sandboxId: string, epoch: string) {
-    const { rows } = await authority.query<{ request_id: string }>(headSql("$1", "$2", "$3"), [
-      sandboxId,
-      epoch,
-      String(time.now()),
-    ]);
-    return rows[0]?.request_id ?? null;
-  }
   async function pendingHeads(scopes: { sandboxId: string; epoch: string }[]) {
-    const first = scopes[0];
-    if (!first) return [];
-    if (scopes.length === 1) return [await pendingHead(first.sandboxId, first.epoch)];
+    if (!scopes.length) return [];
     const { rows } = await authority.query<{ request_id: string | null }>(
       `select (${headSql("scope.id", "scope.epoch", "$2")}) as request_id
        from jsonb_to_recordset($1::jsonb) as scope(id uuid,epoch bigint,position integer)
@@ -839,7 +829,6 @@ export function createRuntimeCommands(
   };
   return {
     enqueue,
-    pendingHead,
     pendingHeads,
     next,
     withNext,

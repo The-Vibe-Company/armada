@@ -2099,7 +2099,7 @@ test("resource reads expire without blocking later work and keep late ACKs until
     { busy: false },
   ]);
   time = 10;
-  expect(await bridge.pendingHead(f.id, epoch)).toBeNull();
+  expect(await bridge.pendingHeads([{ sandboxId: f.id, epoch }])).toEqual([null]);
   const missed = sample(20);
   await bridge.enqueue(owner, missed);
   await complete(first.requestId);
@@ -2112,7 +2112,7 @@ test("resource reads expire without blocking later work and keep late ACKs until
   expect((await bridge.next(runtimeToken, epoch)).command?.requestId).toBe("later");
   await complete("later");
   time = 15;
-  expect(await bridge.pendingHead(f.id, epoch)).toBeNull();
+  expect(await bridge.pendingHeads([{ sandboxId: f.id, epoch }])).toEqual([null]);
   expect((await bridge.next(runtimeToken, epoch)).command).toBeNull();
   time = 25;
   await bridge.enqueue(owner, sample(35));
