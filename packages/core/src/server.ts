@@ -39,6 +39,7 @@ export {
   GITHUB_SLUG_PATTERN,
   type GitHubInstallationRepositoriesResult,
   type GitHubInstallationRepository,
+  isGitHubRateLimited,
   isGitHubSlug,
   type StoredGitHubInstallation,
   serializeGitHubInstallations,
