@@ -100,6 +100,15 @@ export function durableRoutes({ sql, config, jobs, handlerOptions, control, temp
           if (child.state === "failed" && child.failureCode === "account_low_quota") {
             throw new VaultError("account_low_quota", "Child launch refused.");
           }
+          if (child.state === "failed" && typeof child.id === "string") {
+            const { rows } = await sql.query("select 1 from public.sandboxes where id=$1", [child.id]);
+            if (!rows.length)
+              return failure(
+                "start_failed",
+                422,
+                "Child launch refused before a sandbox was created. Retry with a new idempotency key.",
+              );
+          }
           if (child.state !== "succeeded") throw unavailable();
           return result(ops.selfSpawnChild.output.parse({ sandboxId: child.id }));
         }
