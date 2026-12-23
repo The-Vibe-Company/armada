@@ -48,14 +48,18 @@ messages. Exhaustion closes the pools and exits for platform restart.
 ## Runtime HTTPS fallback (#4803)
 
 A runtime that lost its websocket polls `/api/runtime/poll` and checks `/api/runtime/session`
-every 20 seconds. Both routes share one in-memory lane of **max(1, N - 2)** main-pool
+every 20 seconds until its jittered redial (5 s doubling to 5 min), so a restart does not leave
+the fleet on HTTPS nor bring every runtime back in the same second. Both routes share one in-memory lane of **max(1, N - 2)** main-pool
 connections (1 at the default N = 3), so durable wakes, launches and `/healthz` keep at least
 two. Past the lane, requests wait in memory, never in the pool queue. An idle poll turn and a
 session check are one read-only statement over the same member, Docker host, epoch, protocol
-and generation fences; only a queued command opens the locked delivery transaction. An idle
+and generation fences; only a queued command opens the locked delivery transaction, which gives up on a row lock
+after 2 seconds (the runtime retries) instead of holding the lane; a request abandoned while
+waiting for the lane leaves it without running. An idle
 poll re-reads every 5 seconds (1 second while LISTEN is unhealthy), the former revalidation
 period. `bun packages/mcp-server/test/runtime-fallback-load.ts` models 150 runtimes falling back at once on a
-pool of three; pass `--root` to compare another checkout.
+pool of three; pass `--root` to compare another checkout and `--dialout` to run the runtime's
+own transport, which reports how many runtimes are back on the WebSocket.
 
 ## Railway rollout prerequisites (operator, no changes applied here)
 
