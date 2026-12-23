@@ -1,26 +1,10 @@
-/**
- * Load model for #4803: a server restart moves every live runtime to HTTPS polling.
- *
- * 150 enrolled runtimes run the deployed runtime's fallback loop (back-to-back `/api/runtime/poll`,
- * `/api/runtime/session` every 20 s) against the real routes and migrated SQL (PGlite). The shared pool
- * is modelled as 3 connections, each statement holding its connection for one network round trip
- * (`BEGIN` and `COMMIT` count as statements). Meanwhile the script measures a `/healthz` probe
- * (`select 1`, 2 s deadline), a durable wake (a 4-statement transaction on the same pool) and the
- * delivery of a command to a polling runtime.
- *
- *   bun scripts/perf/runtime-fallback.ts [--root <armada checkout>] [--seconds 45] [--rtt 10] [--notify down]
- *
- * `--notify down` models a lost LISTEN connection (shorter server-side poll turns).
- * `--root` runs another checkout's server modules (for example `origin/main` in a worktree) under the
- * same model, for before/after numbers. Local only: no network, no real database, no provider.
- */
 import { resolve } from "node:path";
 import { parseArgs } from "node:util";
 import type { Sql } from "@armada/core/server";
 
 const { values } = parseArgs({
   options: {
-    root: { type: "string", default: resolve(import.meta.dir, "../..") },
+    root: { type: "string", default: resolve(import.meta.dir, "../../..") },
     seconds: { type: "string", default: "45" },
     rtt: { type: "string", default: "10" },
     runtimes: { type: "string", default: "150" },
@@ -39,7 +23,6 @@ const { createRuntimeEnrolments } = await import(`${root}/packages/mcp-server/sr
 const { createRuntimeCommands } = await import(`${root}/packages/mcp-server/src/runtime-commands.ts`);
 const sqlModule = await import(`${root}/packages/mcp-server/src/sql.ts`);
 const { runtimeWakes } = await import(`${root}/packages/mcp-server/src/wake-bus.ts`);
-// A healthy LISTEN connection is the production steady state; `--notify down` models its loss.
 runtimeWakes.setNotifyHealthy(values.notify === "healthy");
 const key: string = support.ENCRYPTION_KEY;
 
@@ -49,8 +32,6 @@ const direct: Sql = {
   query: (q, v) => db.query(q, v),
   transaction: (work) => db.transaction((tx: Sql) => work({ query: (q, v) => tx.query(q, v) })),
 };
-
-// The pool: `poolMax` connections; a caller past them waits for one, like Bun.SQL's pool queue.
 let free = poolMax;
 const queue: (() => void)[] = [];
 async function connection<T>(work: () => Promise<T>) {
@@ -64,7 +45,6 @@ async function connection<T>(work: () => Promise<T>) {
     else free++;
   }
 }
-// PGlite runs one statement at a time and fast; the round trips are paid while holding the modelled connection.
 const pooled: Sql = {
   query: (q, v) =>
     connection(async () => {
@@ -120,7 +100,6 @@ const post = (path: string, session: (typeof sessions)[number], body: unknown, s
 const delivered = new Map<string, number>();
 const deliveries: number[] = [];
 async function runtime(session: (typeof sessions)[number]) {
-  // The deployed fallback: one session check every 20 s, polls back to back, results posted at once.
   const lease = setInterval(() => {
     void post("session", session, {}, AbortSignal.any([stop.signal, AbortSignal.timeout(8000)])).catch(() => {});
   }, 20000);
@@ -176,14 +155,11 @@ async function enqueue() {
     const session = sessions[index++ % sessions.length]!;
     const requestId = crypto.randomUUID();
     delivered.set(requestId, performance.now());
-    // Owner-side admission, as a launch or follow-up does; it shares the pool but not the runtime lane.
     await commands
       .enqueue(people.owner, { version: 1, sandboxId: session.id, requestId, op: "health" }, session.epoch)
       .catch(() => {});
   }
 }
-
-// The restart: every runtime falls back at the same instant.
 const loops = [...sessions.map(runtime), probe(), wake(), enqueue()];
 await sleep(seconds * 1000);
 stop.abort();

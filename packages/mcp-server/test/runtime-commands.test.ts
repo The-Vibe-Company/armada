@@ -2272,7 +2272,6 @@ test("an idle HTTP poll checks the session in one statement per turn and opens n
     const response = await f.request("poll", active.runtimeToken, active.epoch, { epoch: active.epoch }, bridge);
     expect(await response.json()).toEqual({ epoch: active.epoch, command: null });
     expect(time).toBe(20000);
-    // A read before subscribing, one after, then one per five-second turn: the old revalidation period.
     expect(checks).toBe(6);
     expect(sessions).toBe(0);
   } finally {

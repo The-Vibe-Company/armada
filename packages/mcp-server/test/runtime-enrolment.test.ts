@@ -383,6 +383,5 @@ test("a session check waits for the runtime slot before it takes a connection", 
   expect(queries).toEqual([]);
   gate.resolve();
   expect((await response)?.status).toBe(200);
-  // One statement, no transaction.
   expect(queries).toHaveLength(1);
 });

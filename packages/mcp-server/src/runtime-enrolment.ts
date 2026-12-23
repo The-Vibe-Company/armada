@@ -70,10 +70,6 @@ export const runtimeTransaction = (tx: Sql): Sql => ({
 /** Query-only reentry: preserve synchronous forwarding and pass the original owner-held transaction. */
 export const scopedRuntimeSql = (tx: Sql): Sql => ({ query: tx.query.bind(tx), transaction: (work) => work(tx) });
 
-/**
- * The member, Docker host, protocol and generation fences `withSession` locks, as one predicate over
- * an enrolment `r` and its sandbox `s`. A single statement reads them as of its own snapshot.
- */
 export const liveRuntime = (r: string, s: string) => `(${r}.runtime_hash is not null
   and ${r}.lifecycle_generation=${s}.lifecycle_generation
   and ${r}.runtime_protocol_version>0 and ${r}.runtime_protocol_version in (${PROTOCOL_VERSION},${PROTOCOL_VERSION - 1})
@@ -449,10 +445,6 @@ export function createRuntimeEnrolments(
       return work(tx, { sandboxId: sandbox.id, epoch: String(BigInt(row.epoch) + 1n) }, sandbox.lifecycle_generation);
     });
   }
-  /**
-   * One short statement, no transaction or lock: the live session, plus `head` read on the same row
-   * (`r` and `s`, extra parameters from `$3`). Anything this decides to deliver goes through `withSession`.
-   */
   async function checkSession(runtimeToken: string, epoch: string, head = "null", params: unknown[] = []) {
     if (!valid(runtimeToken, "runtime") || !/^[1-9][0-9]{0,18}$/.test(epoch)) throw new RuntimeEnrolmentDenied();
     const hash = await sha256Hex(runtimeToken);

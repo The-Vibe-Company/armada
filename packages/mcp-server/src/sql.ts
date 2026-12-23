@@ -10,14 +10,12 @@ export interface SqlDriver {
   begin?<T>(work: (driver: SqlDriver) => Promise<T>): Promise<T>;
 }
 
-/** Runs `work`, which holds at most one pool connection at a time, inside a bounded lane. */
 export type ConnectionSlot = <T>(work: () => Promise<T>) => Promise<T>;
 
-/** At most `limit` works run at once; the others wait in memory, first in first out, holding no connection. */
-export function connectionSlots(limit: number): ConnectionSlot {
+export function connectionSlots(limit: number) {
   let free = limit;
   const waiting: (() => void)[] = [];
-  return async (work) => {
+  const slot: ConnectionSlot = async (work) => {
     if (free > 0) free--;
     else await new Promise<void>((resolve) => waiting.push(resolve));
     try {
@@ -28,6 +26,7 @@ export function connectionSlots(limit: number): ConnectionSlot {
       else free++;
     }
   };
+  return slot;
 }
 
 /**

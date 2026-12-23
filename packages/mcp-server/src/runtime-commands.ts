@@ -798,12 +798,10 @@ export function createRuntimeCommands(
       let wake: ReturnType<typeof runtimeWakes.watch> | undefined;
       try {
         while (!request.signal.aborted) {
-          // An idle turn is one statement; only a queued command opens the locked delivery transaction.
           const live = await authority.checkSession(token, epoch, headSql("r.sandbox_id", "r.epoch", "$3"), [
             String(time.now()),
           ]);
           if (!wake) {
-            // Subscribe, then read again, so a command committed during the first read is retained.
             wake = runtimeWakes.watch(`poll:${live.scope.sandboxId}`);
             if (!live.head) continue;
           }
