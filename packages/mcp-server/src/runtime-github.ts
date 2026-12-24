@@ -575,8 +575,11 @@ export function createRuntimeGitHub(options: {
         return response;
       }
       return response;
-    } catch {
-      const response = new Response(null, { status: 403, headers });
+    } catch (error) {
+      const denial = reason as AcquisitionDenial;
+      const refused =
+        error instanceof VaultError && error.code === "forbidden" && denial !== "github_connection_unavailable";
+      const response = new Response(null, { status: refused ? 403 : 503, headers });
       try {
         const event = "runtime_github_credentials_denied";
         console.warn(

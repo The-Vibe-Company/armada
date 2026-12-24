@@ -143,7 +143,10 @@ async function run(
         result.stderr,
       )
     ) {
-      if (repository.accessUnavailable || result.stderr.includes("Managed GitHub credentials unavailable ("))
+      if (
+        repository.accessUnavailable ||
+        /Managed GitHub credentials unavailable \((?!github_credentials_http_denied\b)/.test(result.stderr)
+      )
         throw new LaunchError(
           "init_failed",
           `GitHub access for repository ${repository.dir} could not be checked because credentials are temporarily unavailable. Launch again shortly.`,

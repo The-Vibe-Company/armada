@@ -84,7 +84,9 @@ fast-forward-only merge (with the existing tag-following behavior preserved):
 - A fetch GitHub answers with a rate-limit message (primary or secondary, even with a
   403) is transient, not a refusal: it keeps the snapshot fallback and its warning.
 - Credentials that could not be delivered (helper or broker outage) are not a refusal
-  either: setup fails with init_failed and asks to launch again, and nothing is stopped.
+  either: setup fails with init_failed and nothing is stopped.
+  Armada itself refusing the credential, because the connection or its binding changed,
+  is an access refusal and ends the sandbox.
 - The refresh fetches the requested repository only, not its submodules, so a submodule
   the caller cannot read does not decide the outcome.
 - A **completed fetch** with a recognized transient Git transport/HTTP failure can

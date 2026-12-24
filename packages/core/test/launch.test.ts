@@ -232,6 +232,11 @@ test.each([
     false,
   ],
   [
+    "credential refusal",
+    "Managed GitHub credentials unavailable (github_credentials_http_denied).\nfatal: could not read Username for 'https://github.com': terminal prompts disabled",
+    false,
+  ],
+  [
     "credential setup outage",
     "fatal: could not read Username for 'https://github.com': terminal prompts disabled",
     true,
@@ -268,7 +273,10 @@ test.each([
   );
   if (mode === "quota" || mode === "secondary limit")
     expect(await refresh).toEqual([expect.stringContaining("snapshot checkout")]);
-  else await expect(refresh).rejects.toMatchObject({ code: "init_failed" });
+  else
+    await expect(refresh).rejects.toMatchObject({
+      code: mode === "credential refusal" ? "no_credentials" : "init_failed",
+    });
   expect(commands[0]).toContain("git fetch origin --no-recurse-submodules");
 });
 
