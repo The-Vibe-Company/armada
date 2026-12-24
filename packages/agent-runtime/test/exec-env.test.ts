@@ -230,17 +230,20 @@ test.skipIf(process.platform !== "linux")("a process orphaned by a command does 
   try {
     const sweep = orphanSweep(adoptOrphans());
     const response = await call(runner, "exec", {
-      input: { sandboxId: "s", cwd: tmpdir(), command: "true & printf %s $!" },
+      input: { sandboxId: "s", cwd: tmpdir(), command: "sleep 60 >/dev/null 2>&1 & printf %s $!" },
     });
     const { result } = (await response.json()) as { result: { stdout: string; exitCode: number } };
     expect(result.exitCode).toBe(0);
     const orphan = Number(result.stdout);
     expect(processStart(orphan)).toBeDefined();
-    for (let sweeps = 0; sweeps < 10_000 && processStart(orphan); sweeps++) {
-      sweep();
-      await new Promise<void>((resolve) => setImmediate(resolve));
-    }
-    expect(processStart(orphan)).toBeUndefined();
+    await new Promise<void>((resolve) => {
+      const timer = setInterval(() => {
+        sweep();
+        if (processStart(orphan)) return;
+        clearInterval(timer);
+        resolve();
+      }, 1);
+    });
   } finally {
     await runner.close();
     journal.close();

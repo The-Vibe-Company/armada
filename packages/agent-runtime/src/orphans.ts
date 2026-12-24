@@ -2,7 +2,7 @@ import { dlopen, FFIType, ptr } from "bun:ffi";
 import { readFileSync } from "node:fs";
 import { processStart } from "./processes.ts";
 
-const SWEEP_INTERVAL_MS = 2_000;
+const SWEEP_INTERVAL_MS = 500;
 const PR_SET_CHILD_SUBREAPER = 36;
 const P_PID = 1;
 const WNOHANG = 1;
@@ -24,7 +24,7 @@ export function orphanSweep(table: ChildTable) {
     for (const pid of table.children()) {
       const start = table.uncollectedExitStart(pid);
       if (start === undefined) continue;
-      // WARNING: Collecting a child Bun spawned fails it with ECHILD. Bun collects its own before the next sweep.
+      // WARNING: Taking the exit of a child Bun spawned fails it with ECHILD. Bun must poll between two sweeps.
       if (waiting.get(pid) === start) table.collect(pid);
       else seen.set(pid, start);
     }
