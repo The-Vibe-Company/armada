@@ -12,6 +12,8 @@ import {
   validateExecEnvironment,
 } from "../src/index.ts";
 import { readNativeCodexAuth } from "../src/native-auth.ts";
+import { adoptOrphans, orphanSweep } from "../src/orphans.ts";
+import { processStart } from "../src/processes.ts";
 
 const gitCredential = "runtime-git-fixture-private-material";
 const grant = {
@@ -221,3 +223,29 @@ printf '%65535s%s' '' 'tπz' >&2`,
     }
   },
 );
+
+test.skipIf(process.platform !== "linux")("a process orphaned by a command does not stay a zombie", async () => {
+  const journal = new Journal(":memory:", (text) => text);
+  const runner = new Runner(journal, grant, { claude: unused, codex: unused });
+  try {
+    const sweep = orphanSweep(adoptOrphans());
+    const response = await call(runner, "exec", {
+      input: { sandboxId: "s", cwd: tmpdir(), command: "sleep 60 >/dev/null 2>&1 & printf %s $!" },
+    });
+    const { result } = (await response.json()) as { result: { stdout: string; exitCode: number } };
+    expect(result.exitCode).toBe(0);
+    const orphan = Number(result.stdout);
+    expect(processStart(orphan)).toBeDefined();
+    await new Promise<void>((resolve) => {
+      const timer = setInterval(() => {
+        sweep();
+        if (processStart(orphan)) return;
+        clearInterval(timer);
+        resolve();
+      }, 1);
+    });
+  } finally {
+    await runner.close();
+    journal.close();
+  }
+});

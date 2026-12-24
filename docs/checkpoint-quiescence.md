@@ -17,6 +17,14 @@ adopted by `PR_SET_CHILD_SUBREAPER` cannot gain trust through a new parent. Once
 admitted, a baseline can never be recaptured; legacy health without a PID grants
 no extra control trust. Unknown post-admission root processes still refuse.
 
+On Linux the runtime is itself such a subreaper, because Modal's PID 1 never
+collects exited orphans and each one counts against the user's process limit.
+The runtime only collects exits. It stays a user process outside the baseline, so
+quiescence freezes and kills it with the processes it adopted, and those then
+return to PID 1. The scrub starts from the provider exec, outside the runtime's
+descendants, so its ancestry never crosses the runtime. A root orphan the runtime
+adopted stays an unknown post-admission root process.
+
 Survivor logs include closed `processUidClass`, `processIsAncestor`, `processIsPid1`,
 `processCommClass`, `processExeClass`, `processRole`, `processStateClass`,
 `processManagedState` and `processSurvivorCount` alongside existing category,

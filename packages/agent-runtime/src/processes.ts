@@ -22,6 +22,9 @@ const procfs = {
   names: () => readdirSync("/proc"),
   stat,
 };
+export function processStart(pid: number) {
+  return stat(pid)?.start;
+}
 export function processIdentity(pid: number): ProcessIdentity | undefined {
   const value = stat(pid);
   if (!value) return undefined;
