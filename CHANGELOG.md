@@ -1,5 +1,12 @@
 # Changelog
 
+## [14.28.0](https://github.com/The-Vibe-Company/armada/compare/v14.27.4...v14.28.0) (2026-12-24)
+
+
+### Features
+
+* **durable-agents:** read and stop an actor's own child ([#4836](https://github.com/The-Vibe-Company/armada/issues/4836)) ([94fea7c](https://github.com/The-Vibe-Company/armada/commit/94fea7c5bd39aa2809fe3f28b934ed430117d319))
+
 ## [14.27.4](https://github.com/The-Vibe-Company/armada/compare/v14.27.3...v14.27.4) (2026-12-24)
 
 
