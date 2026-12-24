@@ -75,9 +75,11 @@ export function checkReaperEvidence(jsonl: string, now: number) {
   )
     problems.add("modal_discovery_incomplete");
   for (const provider of providers) {
-    if (latest[provider].size === 0) problems.add(`missing_reaper_evidence:${provider}`);
+    if (provider === "modal" && latest[provider].size === 0) problems.add(`missing_reaper_evidence:${provider}`);
     for (const [source, { timestamp, healthy }] of latest[provider]) {
-      if (timestamp < now - freshMs || !healthy) problems.add(`incomplete_reaper_evidence:${provider}:${source}`);
+      const stale = timestamp < now - freshMs;
+      if (provider === "docker" && stale) continue;
+      if (stale || !healthy) problems.add(`incomplete_reaper_evidence:${provider}:${source}`);
     }
   }
   const pass = canWait && problems.size === 0;

@@ -59,10 +59,21 @@ test("fails when a newer incomplete observation supersedes a successful one", ()
   expect(result.problems).toContain("incomplete_reaper_evidence:modal:app");
 });
 
-test("requires fresh evidence for both providers and every observed source", () => {
+test("requires fresh evidence for every observed Modal source", () => {
   const result = evidence(modal, metric("modal", "second-app", 6 * minute));
   expect(result.pass).toBe(false);
-  expect(result.problems).toEqual(["incomplete_reaper_evidence:modal:second-app", "missing_reaper_evidence:docker"]);
+  expect(result.problems).toEqual(["incomplete_reaper_evidence:modal:second-app"]);
+});
+
+test("passes while the Docker host is off or has just gone off", () => {
+  expect(evidence(modal).pass).toBe(true);
+  expect(evidence(modal, metric("docker", "host", 6 * minute, false)).pass).toBe(true);
+});
+
+test("still fails on a connected Docker host whose sweep is incomplete", () => {
+  const result = evidence(modal, metric("docker", "host", 0, false));
+  expect(result.pass).toBe(false);
+  expect(result.problems).toEqual(["incomplete_reaper_evidence:docker:host"]);
 });
 
 test("fails when Modal discovery fails after the last successful observation", () => {
@@ -89,5 +100,5 @@ test("waits for the candidate sweep when the previous deployment ended without e
 test("fails on genuine silence even if an earlier deployment reported a healthy sweep", () => {
   const result = evidence({ ...modal, previousDeployment: true }, { ...docker, previousDeployment: true });
   expect(result.pass).toBe(false);
-  expect(result.problems).toEqual(["missing_reaper_evidence:docker", "missing_reaper_evidence:modal"]);
+  expect(result.problems).toEqual(["missing_reaper_evidence:modal"]);
 });
