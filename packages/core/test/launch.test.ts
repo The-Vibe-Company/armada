@@ -219,6 +219,59 @@ test.each(["boat", "modal", "docker"])(
   },
 );
 
+test.each([
+  ["quota", "remote: API rate limit exceeded\nfatal: unable to access: The requested URL returned error: 403", false],
+  [
+    "secondary limit",
+    "remote: You have exceeded a secondary rate limit.\nfatal: unable to access: The requested URL returned error: 403",
+    false,
+  ],
+  [
+    "credential helper outage",
+    "Managed GitHub credentials unavailable (github_credentials_fetch_timeout).\nfatal: could not read Username for 'https://github.com': terminal prompts disabled",
+    false,
+  ],
+  [
+    "credential setup outage",
+    "fatal: could not read Username for 'https://github.com': terminal prompts disabled",
+    true,
+  ],
+] as const)("a refused fetch is not proof of denied access during a %s", async (mode, stderr, accessUnavailable) => {
+  const g = golden("org");
+  g.config.repos = g.config.repos.slice(0, 1);
+  g.config.init = [];
+  const commands: string[] = [];
+  const refresh = prepareLaunchWorkspace(
+    {
+      id: "modal",
+      exec: async (request) => {
+        commands.push(request.command);
+        return {
+          detached: false,
+          exitCode: 75,
+          stdout: "",
+          stderr: `${stderr}\nARMADA_REPOSITORY_FETCH_FAILED\n`,
+          timedOut: false,
+          truncated: false,
+        };
+      },
+    },
+    "physical",
+    "logical",
+    g,
+    [],
+    () => {},
+    undefined,
+    undefined,
+    false,
+    accessUnavailable,
+  );
+  if (mode === "quota" || mode === "secondary limit")
+    expect(await refresh).toEqual([expect.stringContaining("snapshot checkout")]);
+  else await expect(refresh).rejects.toMatchObject({ code: "init_failed" });
+  expect(commands[0]).toContain("git fetch origin --no-recurse-submodules");
+});
+
 test.each(["auth", "merge-network", "timeout", "init"])(
   "refresh policy blocks %s failure without exposing credential diagnostics",
   async (mode) => {

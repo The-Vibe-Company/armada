@@ -34,6 +34,7 @@ import { launchCredentials } from "./launch-credentials.ts";
 import { readLaunchOptions } from "./launch-options.ts";
 import { controlLaunchReceiptPayload, freshBoatAdmission } from "./ordinary-launch-receipts.ts";
 import { usesHostLaunch } from "./provider-runtime-admission.ts";
+import { storedRepositoryAccessMessage } from "./repository-access-refusal.ts";
 import { type GoldenLaunchTiming, observeGoldenLaunch } from "./request-timing.ts";
 import { type ControlRouteContext, defineRoutes } from "./routes.ts";
 import { selectTemplateAccount } from "./template-account-selection.ts";
@@ -299,6 +300,8 @@ export async function launchDockerSandbox(
   const { idempotencyKey, ...request } = launch;
   const requestId = dockerLaunchRequestId(encryptionKey, caller.userId, organization.id, idempotencyKey);
   const { sandbox } = await admitHostLaunch(selected, { ...request, org: organization.id, requestId });
+  const refusal = sandbox.status === "failed" ? storedRepositoryAccessMessage(sandbox.statusReason) : undefined;
+  if (refusal) throw new LaunchError("no_credentials", refusal);
   return { sandbox: { id: sandbox.id, status: sandbox.status } };
 }
 

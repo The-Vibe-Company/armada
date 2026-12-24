@@ -3033,7 +3033,7 @@ test.each(["environment", "workspace", "mcp", "first_prompt"] as const)(
   },
 );
 
-test.each(["refused", "transient"] as const)(
+test.each(["refused", "transient", "quota", "credential_outage"] as const)(
   "the Modal first-turn worker terminates a sandbox whose snapshot refresh is %s by GitHub only on proven refusal",
   async (outcome) => {
     const admission = await modalAdmissionFixture();
@@ -3046,10 +3046,16 @@ test.each(["refused", "transient"] as const)(
       async call(owner, request, options) {
         const reply = await fixtureWorkspaceCommands.call(owner, request, options);
         if (request.op !== "workspaceExec" || !request.requestId.includes("_repository_")) return reply;
-        const stderr =
-          outcome === "refused"
-            ? "remote: Repository not found.\nfatal: Authentication failed for 'https://github.com/example/workspace/'"
-            : "fatal: unable to access 'https://github.com/example/workspace/': Could not resolve host: github.com";
+        const stderr = {
+          refused:
+            "remote: Repository not found.\nfatal: Authentication failed for 'https://github.com/example/workspace/'",
+          transient:
+            "fatal: unable to access 'https://github.com/example/workspace/': Could not resolve host: github.com",
+          quota:
+            "remote: API rate limit exceeded\nfatal: unable to access 'https://github.com/example/workspace/': The requested URL returned error: 403",
+          credential_outage:
+            "Managed GitHub credentials unavailable (broker_timeout).\nfatal: could not read Username for 'https://github.com': terminal prompts disabled",
+        }[outcome];
         return {
           ...reply,
           body: {
@@ -3072,7 +3078,13 @@ test.each(["refused", "transient"] as const)(
       [id],
     );
     const stops = await f.db.query("select state from jobs where sandbox_id=$1 and kind='stop'", [id]);
-    if (outcome === "transient") {
+    if (outcome === "credential_outage") {
+      expect(setup.rows).toEqual([{ state: "failed", reason: "modal_initial_turn_workspace_refused" }]);
+      expect(sandboxRow.rows).toMatchObject([{ status: "ready", stopping: false }]);
+      expect(stops.rows).toEqual([]);
+      return;
+    }
+    if (outcome !== "refused") {
       expect(setup.rows).toEqual([{ state: "done", reason: null }]);
       expect(sandboxRow.rows).toMatchObject([{ status: "ready", stopping: false }]);
       expect(stops.rows).toEqual([]);

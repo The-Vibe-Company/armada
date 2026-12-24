@@ -81,6 +81,12 @@ fast-forward-only merge (with the existing tag-following behavior preserved):
   normal stop in the same transaction; Docker records the same failure and queues the
   host stop. Controls such as exec are refused once it is failed, and replaying the
   launch returns no_credentials.
+- A fetch GitHub answers with a rate-limit message (primary or secondary, even with a
+  403) is transient, not a refusal: it keeps the snapshot fallback and its warning.
+- Credentials that could not be delivered (helper or broker outage) are not a refusal
+  either: setup fails with init_failed and asks to launch again, and nothing is stopped.
+- The refresh fetches the requested repository only, not its submodules, so a submodule
+  the caller cannot read does not decide the outcome.
 - A **completed fetch** with a recognized transient Git transport/HTTP failure can
   continue on the existing snapshot checkout. Fetch cannot modify that checkout;
   the merge is not executed. A visible warning names the repository in launch's

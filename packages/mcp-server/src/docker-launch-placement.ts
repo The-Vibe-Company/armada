@@ -1025,6 +1025,7 @@ export function createDockerLaunchPlacement(sql: Sql, key: string, options: Opti
               return agent.workspaceExec(command, step, receipt.epoch, worker.context.signal, assertClaim);
             },
             receipt.github?.status === "connected",
+            receipt.github?.status === "unavailable",
           );
           if (warnings.length)
             receipt.github = {
