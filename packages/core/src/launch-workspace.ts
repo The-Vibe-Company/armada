@@ -26,6 +26,7 @@ export async function prepareLaunchWorkspace(
     step: { phase: "repository" | "init"; index: number; attempt: number },
   ) => ReturnType<Provider["exec"]>,
   trackPushes = false,
+  accessUnavailable = false,
 ): Promise<string[]> {
   const runner = (phase: "repository" | "init", index: number) => {
     let attempt = 0;
@@ -49,6 +50,7 @@ export async function prepareLaunchWorkspace(
         dir: repo.dir,
         sandboxId: armadaSandboxId,
         sleep,
+        accessUnavailable,
       },
     );
     if (warning) warnings.push(warning);
@@ -74,7 +76,7 @@ async function run(
   spec: ShellCommand,
   label: string,
   secrets: readonly string[],
-  repository?: { dir: string; sandboxId: string; sleep: (ms: number) => Promise<void> },
+  repository?: { dir: string; sandboxId: string; sleep: (ms: number) => Promise<void>; accessUnavailable: boolean },
 ): Promise<string | void> {
   const request = {
     sandboxId,
@@ -133,23 +135,34 @@ async function run(
     );
   }
   if (result.exitCode !== 0 && repository !== undefined) {
+    const staleWarning = `Warning: repository ${repository.dir} could not refresh because the Git transfer failed; launching with its snapshot checkout. Retry refresh when the network is healthy.`;
+    if (isFetchFailure(result) && /rate limit/i.test(result.stderr)) return staleWarning;
     // Match only fixed Git diagnostic classes. Never publish arbitrary stderr or credentials.
     if (
       /Authentication failed|could not read (?:Username|Password)|terminal prompts disabled|Repository not found|repository .* not found|returned error: (?:401|403)/i.test(
         result.stderr,
       )
-    )
+    ) {
+      if (
+        repository.accessUnavailable ||
+        /Managed GitHub credentials unavailable \((?!github_credentials_http_denied\b)/.test(result.stderr)
+      )
+        throw new LaunchError(
+          "init_failed",
+          `GitHub access for repository ${repository.dir} could not be checked because credentials are temporarily unavailable. Launch again shortly.`,
+        );
       throw new LaunchError(
         "no_credentials",
         `Repository ${repository.dir} needs a GitHub connection with read access. Run armada account login github, grant your account and the Armada GitHub App access, then launch again.`,
       );
+    }
     if (
       isFetchFailure(result) &&
       /Could not resolve host|Failed to connect|Could not resolve proxy|Connection (?:timed out|reset)|RPC failed|early EOF|index-pack failed|returned error: (?:408|429|500|502|503|504)/i.test(
         result.stderr,
       )
     )
-      return `Warning: repository ${repository.dir} could not refresh because the Git transfer failed; launching with its snapshot checkout. Retry refresh when the network is healthy.`;
+      return staleWarning;
   }
   if (result.exitCode !== 0) {
     const failure = new LaunchError(

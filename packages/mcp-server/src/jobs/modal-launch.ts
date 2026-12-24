@@ -55,6 +55,7 @@ import {
   ordinaryLaunchFingerprint,
   replayOrdinaryLaunchFailure,
 } from "../ordinary-launch-receipts.ts";
+import { isRepositoryAccessRefusal, storedRepositoryAccessMessage } from "../repository-access-refusal.ts";
 import { recordOperatorDiagnostic, recordOperatorFailure } from "../request-observability.ts";
 import { recordModalLaunchAdmission } from "../request-timing.ts";
 import { runtimeAgentFor, workspaceCommandId } from "../runtime-agent.ts";
@@ -87,6 +88,7 @@ import {
 import {
   bindModalLaunchMachine,
   clearStartingModalStop,
+  failRepositoryAccessLaunch,
   insertStartingModalSandbox,
   type ModalLaunchSandbox,
   recordFailedModalLaunchExit,
@@ -163,6 +165,7 @@ type ArchivedLaunchReceipt =
 type LaunchReceiptRow = {
   sandbox_id: string;
   status: SandboxStatus | null;
+  status_reason: string | null;
   golden_id: string | null;
   outcome: ArchivedLaunchReceipt | null;
 };
@@ -180,6 +183,8 @@ function replayLaunchReceipt(receipt: LaunchReceiptRow, goldenId: string) {
       "outcome_unknown",
       `Launch outcome unknown; receipt ${receipt.sandbox_id}. Do not use a new key.`,
     );
+  const refused = receipt.status === "failed" ? storedRepositoryAccessMessage(receipt.status_reason) : undefined;
+  if (refused) throw new LaunchError("no_credentials", refused);
   return { sandbox: { id: receipt.sandbox_id, status: receipt.status ?? "deleted" } } satisfies ModalLaunchReceipt;
 }
 
@@ -194,7 +199,7 @@ export async function replayModalLaunch(
   const {
     rows: [receipt],
   } = await sql.query<LaunchReceiptRow & { request_digest: string }>(
-    `select j.sandbox_id,${publicSandboxStatusSql} as status,s.golden_id,j.outcome,j.request_digest
+    `select j.sandbox_id,${publicSandboxStatusSql} as status,s.status_reason,s.golden_id,j.outcome,j.request_digest
      from public.jobs j
      join public.members m on m.org_id=j.org_id and m.user_id=j.request_owner_id
      join public.goldens g on g.id=$4 and g.org_id=j.org_id and g.provider::text=$5 and g.removed_at is null
@@ -437,7 +442,7 @@ export async function admitModalLaunch(
         const {
           rows: [receipt],
         } = await tx.query<LaunchReceiptRow>(
-          `select j.sandbox_id, ${publicSandboxStatusSql} as status, s.golden_id, j.outcome from public.jobs j
+          `select j.sandbox_id, ${publicSandboxStatusSql} as status, s.status_reason, s.golden_id, j.outcome from public.jobs j
          left join public.sandboxes s on s.id=j.sandbox_id and s.org_id=j.org_id and s.owner_id=j.request_owner_id
          where j.id=$1 and j.kind='launch' and j.org_id=$2 and j.request_owner_id=$3`,
           [jobId, orgId, ownerId],
@@ -843,6 +848,14 @@ export function createModalInitialTurnJob(
       } catch (error) {
         const retry = retryLockContended("workspace", error);
         if (retry) return retry;
+        if (isRepositoryAccessRefusal(error))
+          return {
+            status: "fail",
+            reason: "modal_initial_turn_workspace_refused",
+            commit: async (tx) => {
+              await failRepositoryAccessLaunch(tx, sandboxId, generation, error.message);
+            },
+          };
         if (
           error instanceof LaunchError ||
           error instanceof GoldenError ||

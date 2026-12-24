@@ -65,6 +65,7 @@ import { createResumeJob } from "../src/jobs/resume.ts";
 import { createJobsRunner } from "../src/jobs/runner.ts";
 import { createJobsStore, JOBS_WAKE, recordResumeAuthority } from "../src/jobs/store.ts";
 import { readLaunchAccountDefault } from "../src/launch-account-pool.ts";
+import { launchDockerSandbox } from "../src/launch-control.ts";
 import { launchCredentials } from "../src/launch-credentials.ts";
 import { continueRequest, observeRequest } from "../src/request-observability.ts";
 import { createRuntimeCommands } from "../src/runtime-commands.ts";
@@ -3857,8 +3858,26 @@ test.each(["auth", "auth-deferred", "network"] as const)(
         status: "failed",
         statusReason: expect.stringContaining("Repository project needs a GitHub connection"),
       });
+      await expect(
+        launchDockerSandbox(
+          {
+            admitHostLaunch: async () => service.launch(f.caller, request),
+            encryptionKey: Buffer.alloc(32, 7).toString("base64"),
+            store: {
+              memberships: async () => [{ id: f.actor.orgId, name: "org", role: "member" }],
+            } as never,
+          },
+          f.caller,
+          { ...request, provider: "docker", idempotencyKey: randomUUID() } as never,
+        ),
+      ).rejects.toMatchObject({
+        code: "no_credentials",
+        message: expect.stringContaining("Repository project needs a GitHub connection"),
+      });
       expect((f.native as { op: string }[]).some((command) => command.op === "prompt")).toBe(false);
     }
+    const stops = await db.query("select state from jobs where sandbox_id=$1 and kind='stop'", [f.body.requestId]);
+    expect(stops.rows).toEqual(mode === "network" ? [] : [{ state: "queued" }]);
     const refresh = (f.native as { op: string; input?: { command: string } }[]).find(
       (command) => command.op === "workspaceExec",
     );

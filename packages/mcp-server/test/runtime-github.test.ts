@@ -10,6 +10,7 @@ import { continueRequest } from "../src/request-observability.ts";
 import { createRuntimeCheckpoint } from "../src/runtime-checkpoint.ts";
 import { createRuntimeEnrolments } from "../src/runtime-enrolment.ts";
 import { createRuntimeGitHub } from "../src/runtime-github.ts";
+import { runtimeWorkspace } from "../src/runtime-workspace.ts";
 import { rowOnlyDatabase } from "./row-only-database.ts";
 import { configureRuntimeFixture, runtimeFixture, scopedRuntimeFixture } from "./runtime.fixture.ts";
 import { ENCRYPTION_KEY } from "./support.ts";
@@ -222,6 +223,60 @@ test("an expired GitHub capability is refused and logged against its sandbox", a
     await x.close();
   }
 });
+
+test.each(["disconnect", "reconnect", "database outage"] as const)(
+  "a launch refresh after %s classifies the credential refusal",
+  async (event) => {
+    const x = await fixture("modal");
+    const { f, service } = x;
+    try {
+      const outcome = runtimeWorkspace(
+        {
+          actor: { userId: f.people.owner, orgId: f.row.orgId, role: "member" },
+          host: { id: "modal" },
+          sandbox: { id: f.row.id, providerSandboxId: "physical" },
+          credentials: { secrets: [] },
+          signal: new AbortController().signal,
+        },
+        {
+          workspaceHealth: async () => {},
+          workspaceExec: async () => {
+            if (event === "disconnect")
+              await f.db.query("delete from github_connections where user_id=$1", [f.people.owner]);
+            if (event === "reconnect")
+              await f.db.query("update github_connections set connection_epoch=gen_random_uuid() where user_id=$1", [
+                f.people.owner,
+              ]);
+            if (event === "database outage") await f.db.query("alter table runtime_github_capabilities rename to gone");
+            const code = await x.broker.acquire("example/web", "git").then(
+              () => "acquired",
+              (error: Error) => error.message,
+            );
+            if (event === "database outage") await f.db.query("alter table gone rename to runtime_github_capabilities");
+            return {
+              detached: false as const,
+              exitCode: 75,
+              stdout: "",
+              stderr: `Managed GitHub credentials unavailable (${code}).\nfatal: could not read Username for 'https://github.com': terminal prompts disabled\nARMADA_REPOSITORY_FETCH_FAILED\n`,
+              timedOut: false,
+              truncated: false,
+            };
+          },
+        } as never,
+        "1",
+        service,
+      ).prepareWorkspace(
+        { config: { repos: [{ url: "https://github.com/example/web", branch: "main", dir: "web" }], init: [] } },
+        () => {},
+      );
+      await expect(outcome).rejects.toMatchObject({
+        code: event === "database outage" ? "init_failed" : "no_credentials",
+      });
+    } finally {
+      await x.close();
+    }
+  },
+);
 
 test("Modal runtime GitHub credentials still work beyond the original deadline after extension", async () => {
   let clock = Date.now();

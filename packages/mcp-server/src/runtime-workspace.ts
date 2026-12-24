@@ -72,6 +72,7 @@ export function runtimeWorkspace(
             agent.workspaceExec(request, step, epoch, signal),
           ),
         options?.trackPushes ?? access.status === "connected",
+        access.status === "unavailable",
       );
       return warnings.length ? { ...access, message: [access.message, ...warnings].filter(Boolean).join(" ") } : access;
     },

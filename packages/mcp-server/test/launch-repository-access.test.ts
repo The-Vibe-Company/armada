@@ -534,3 +534,27 @@ test("deduplicates concurrent verifications while isolating 401 tokens, internal
     for (const waiter of results.slice(1)) expect(waiter).toMatchObject({ status: "rejected", reason: noCreds });
   }
 });
+
+test.each([
+  ["connected", "metadata"],
+  ["connected", "ref"],
+  ["anonymous", "metadata"],
+] as const)("an empty GitHub API quota is not proof of access (%s, %s)", async (caller, phase) => {
+  const quotaEmpty = () => Response.json({}, { status: 403, headers: { "x-ratelimit-remaining": "0" } });
+  const resolver = launchCredentials({} as CredentialReader, undefined, {
+    store: {} as GitHubConnectionStore,
+    app: null,
+    fetch: (async (input: string | URL | Request) => {
+      const isRef = String(input).includes("/git/ref/");
+      if ((phase === "ref") === isRef) return quotaEmpty();
+      return Response.json({ private: true });
+    }) as typeof fetch,
+  });
+  const result = resolver.authorizeRepositories!(actor, caller === "connected" ? connected : anonymous, [repository]);
+  if (caller === "connected") await result;
+  else
+    await expect(result).rejects.toMatchObject({
+      code: "no_credentials",
+      message: expect.stringContaining("could not be verified as public"),
+    });
+});

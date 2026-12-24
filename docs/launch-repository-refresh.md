@@ -46,7 +46,15 @@ compute or sandbox row is allocated. Missing connection with unknown public
 visibility also blocks conservatively; do not infer that an inaccessible repo is
 public because GitHub is unavailable. Authenticated preflight transport/rate-limit
 outages are not proof of denial: the actual refresh classifies its own outcome
-when caller credential setup can still complete. Required broker/enrollment or
+when caller credential setup can still complete.
+
+An empty GitHub API quota (or a timeout or 5xx) proves nothing either way. A connected
+caller passes preflight in that case; blocking would stop every legitimate launch while
+the API quota is spent. The proof of access is then the refresh itself: Git fetches with
+the caller's credential, and a refusal there ends the sandbox as described below. If that
+fetch also fails transiently, the launch keeps the snapshot fallback with its visible
+warning; the visible snapshot remains the authorization boundary. An anonymous caller
+is still blocked, because public visibility cannot be inferred. Required broker/enrollment or
 unknown credential-delivery failures remain blocking; they are not safe Git-fetch
 fallbacks. Legacy integrations without the port can only diagnose authorization at refresh.
 
@@ -65,9 +73,22 @@ helper is prepared; it neither re-clones baked repositories nor replays init
 commands already baked into the image. Each repository performs a fetch, then a
 fast-forward-only merge (with the existing tag-following behavior preserved):
 
-- Authorization refusal blocks launch with no_credentials and a repository-specific
-  reconnect/access remedy, not unavailable. HTTP/MCP preserve the code; CLI keeps
-  the code and message in JSON output.
+- Authorization refusal (Git reports 401, 403 or 404) blocks launch with no_credentials
+  and a repository-specific reconnect/access remedy, not unavailable. HTTP/MCP preserve
+  the code; CLI keeps the code and message in JSON output. The refusal also ends the
+  sandbox, because its snapshot checkout is already on disk: Modal and Boat launch setup
+  moves it from ready to failed with the remedy as its status reason and queues the
+  normal stop in the same transaction; Docker records the same failure and queues the
+  host stop. Controls such as exec are refused once it is failed, and replaying the
+  launch returns no_credentials.
+- A fetch GitHub answers with a rate-limit message (primary or secondary, even with a
+  403) is transient, not a refusal: it keeps the snapshot fallback and its warning.
+- Credentials that could not be delivered (helper or broker outage) are not a refusal
+  either: setup fails with init_failed and nothing is stopped.
+  Armada itself refusing the credential, because the connection or its binding changed,
+  is an access refusal and ends the sandbox.
+- The refresh fetches the requested repository only, not its submodules, so a submodule
+  the caller cannot read does not decide the outcome.
 - A **completed fetch** with a recognized transient Git transport/HTTP failure can
   continue on the existing snapshot checkout. Fetch cannot modify that checkout;
   the merge is not executed. A visible warning names the repository in launch's

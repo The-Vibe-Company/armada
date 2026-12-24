@@ -1293,6 +1293,27 @@ export async function requestBoatLaunchFailure(tx: Sql, sandboxId: string, gener
   return rows.length > 0;
 }
 
+export async function failRepositoryAccessLaunch(tx: Sql, sandboxId: string, generation: string, message: string) {
+  const result = await transitionSandbox(tx, {
+    sandboxId,
+    expectedGeneration: generation,
+    fromStates: ["ready", "running"],
+    toState: "failed",
+    actor: "lifecycle_runner",
+    code: "repository_access_refused",
+    effects: [],
+  });
+  if (result.kind !== "applied") return result;
+  await tx.query(
+    `update public.sandboxes set status_reason=$3,stop_requested_at=coalesce(stop_requested_at,clock_timestamp())
+     where id=$1 and lifecycle_generation=$2`,
+    [sandboxId, result.generation, message],
+  );
+  if (!(await enqueueModalStop(tx, sandboxId, result.generation)))
+    await enqueueBoatStop(tx, sandboxId, result.generation);
+  return result;
+}
+
 export async function recordRuntimeStartupFailure(
   tx: Sql,
   sandboxId: string,
