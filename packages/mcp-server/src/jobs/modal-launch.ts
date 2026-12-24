@@ -852,7 +852,6 @@ export function createModalInitialTurnJob(
           return {
             status: "fail",
             reason: "modal_initial_turn_workspace_refused",
-            // Runs only if this claim completes the job; the transition is fenced on generation and ready/running.
             commit: async (tx) => {
               await failRepositoryAccessLaunch(tx, sandboxId, generation, error.message);
             },

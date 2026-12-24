@@ -3121,7 +3121,6 @@ test("a repository access refusal stops an enrolled Boat sandbox without retenti
   expect(
     (await f.db.query("select idem_key,state from jobs where sandbox_id=$1 and kind='stop'", [id])).rows,
   ).toMatchObject([{ idem_key: expect.stringContaining("boat"), state: "queued" }]);
-  // A sandbox that already left ready is not touched again.
   expect(await f.sql.transaction!((tx) => failRepositoryAccessLaunch(tx, id, "2", remedy))).toEqual({
     kind: "conflict",
   });

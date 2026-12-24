@@ -330,8 +330,6 @@ export function createDockerLaunchPlacement(sql: Sql, key: string, options: Opti
     try {
       await createDockerHostStore(sql, key).enqueueStop(actor, sandboxId, undefined);
     } catch (error) {
-      // The sandbox is already failed and refuses controls; a host that refuses this stop (draining,
-      // revoked) keeps the container until the owner's stop or delete, as for any failed Docker launch.
       recordOperatorDiagnostic("docker.launch.repository_access_stop", failureDiagnostic(error), { sandboxId });
     }
   }
@@ -1220,8 +1218,6 @@ export function createDockerLaunchPlacement(sql: Sql, key: string, options: Opti
             );
             return rows.length > 0;
           });
-          // A proven repository refusal must not leave the snapshot checkout running. A crash before
-          // this idempotent stop is finished by the next reconcile of this launch, which re-enters here.
           if (refused) await stopRefusedDockerLaunch(actor, request.requestId);
         }
         throw error;

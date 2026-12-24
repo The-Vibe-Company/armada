@@ -1293,10 +1293,6 @@ export async function requestBoatLaunchFailure(tx: Sql, sandboxId: string, gener
   return rows.length > 0;
 }
 
-/**
- * A proven repository access refusal during Modal or Boat launch setup: the snapshot checkout must not stay
- * reachable. Fails the sandbox with the public remedy and stops its machine in the same transaction.
- */
 export async function failRepositoryAccessLaunch(tx: Sql, sandboxId: string, generation: string, message: string) {
   const result = await transitionSandbox(tx, {
     sandboxId,

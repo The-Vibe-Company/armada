@@ -3859,7 +3859,6 @@ test.each(["auth", "auth-deferred", "network"] as const)(
       });
       expect((f.native as { op: string }[]).some((command) => command.op === "prompt")).toBe(false);
     }
-    // A proven refusal stops the container holding the snapshot checkout; a transient failure does not.
     const stops = await db.query("select state from jobs where sandbox_id=$1 and kind='stop'", [f.body.requestId]);
     expect(stops.rows).toEqual(mode === "network" ? [] : [{ state: "queued" }]);
     const refresh = (f.native as { op: string; input?: { command: string } }[]).find(

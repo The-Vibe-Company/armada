@@ -540,8 +540,6 @@ test.each([
   ["connected", "ref"],
   ["anonymous", "metadata"],
 ] as const)("an empty GitHub API quota is not proof of access (%s, %s)", async (caller, phase) => {
-  // Blocking connected callers here would stop every launch while GitHub's API quota is spent.
-  // Their caller-credential Git fetch is the access proof, and a refusal there terminates the sandbox.
   const quotaEmpty = () => Response.json({}, { status: 403, headers: { "x-ratelimit-remaining": "0" } });
   const resolver = launchCredentials({} as CredentialReader, undefined, {
     store: {} as GitHubConnectionStore,
