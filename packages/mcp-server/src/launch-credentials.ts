@@ -51,7 +51,7 @@ type RepositoryCheckOutcome =
   | { ok: false; kind: "unknown" };
 
 interface RepositoryAccessCache {
-  entries: Map<string, { visibility: "public" | "private"; until: number }>;
+  entries: Map<string, number>;
   inFlight: Map<string, Promise<RepositoryCheckOutcome>>;
 }
 
@@ -92,22 +92,17 @@ function isRateLimitedResponse(response: Response) {
   );
 }
 
-function freshRepositoryVisibility(cache: RepositoryAccessCache, key: string, now: number) {
-  const entry = cache.entries.get(key);
-  if (!entry) return undefined;
-  if (entry.until > now) return entry.visibility;
+function hasFreshPrivateRepository(cache: RepositoryAccessCache, key: string, now: number) {
+  const until = cache.entries.get(key);
+  if (until === undefined) return false;
+  if (until > now) return true;
   cache.entries.delete(key);
-  return undefined;
+  return false;
 }
 
-function rememberRepositoryVisibility(
-  cache: RepositoryAccessCache,
-  key: string,
-  visibility: "public" | "private",
-  now: number,
-) {
-  // WARNING: Snapshots hold the checkout, so a private repository still proves the caller's access on every launch.
-  for (const [entry, { until }] of cache.entries) {
+function rememberPrivateRepository(cache: RepositoryAccessCache, key: string, now: number) {
+  // WARNING: Snapshots hold the checkout, so a private repository still proves the caller's access via git/ref.
+  for (const [entry, until] of cache.entries) {
     if (until <= now) cache.entries.delete(entry);
   }
   cache.entries.delete(key);
@@ -116,7 +111,7 @@ function rememberRepositoryVisibility(
     if (oldest === undefined) break;
     cache.entries.delete(oldest);
   }
-  cache.entries.set(key, { visibility, until: now + REPOSITORY_ACCESS_TTL_MS });
+  cache.entries.set(key, now + REPOSITORY_ACCESS_TTL_MS);
 }
 
 /**
@@ -222,8 +217,6 @@ export function launchCredentials(
                 continue;
               } // Legacy non-GitHub sources retain their existing refresh path.
               const key = repositoryAccessKey(actor.userId, connected, identity, repository.branch);
-              const known = freshRepositoryVisibility(cache, key, nowMs());
-              if (known === "public") continue;
               const denied = (reason: RepositoryDenial) => {
                 reportDenial(reason);
                 return new LaunchError(
@@ -272,8 +265,8 @@ export function launchCredentials(
                 const retried = await fetchRepository(suffix);
                 return retried?.ok ? retried : response;
               };
-              const verify = async (knownVisibility: "public" | "private" | undefined) => {
-                if (knownVisibility !== "private") {
+              const verify = async (knownPrivate: boolean) => {
+                if (!knownPrivate) {
                   const response = await request();
                   if (!response || response.status >= 500 || isRateLimitedResponse(response)) {
                     if (!connected) return { ok: false as const, kind: "unknown" as const };
@@ -338,10 +331,10 @@ export function launchCredentials(
                 return { ok: true as const, visibility: "private" as const };
               };
               const run = async () => {
-                const knownAtCheck = freshRepositoryVisibility(cache, key, nowMs());
-                const checked = await verify(knownAtCheck);
-                if (checked.ok && checked.visibility && checked.visibility !== knownAtCheck)
-                  rememberRepositoryVisibility(cache, key, checked.visibility, nowMs());
+                const knownPrivate = hasFreshPrivateRepository(cache, key, nowMs());
+                const checked = await verify(knownPrivate);
+                if (checked.ok && checked.visibility === "private" && !knownPrivate)
+                  rememberPrivateRepository(cache, key, nowMs());
                 else if (!checked.ok && checked.kind === "denied") cache.entries.delete(key);
                 return checked;
               };
@@ -350,7 +343,11 @@ export function launchCredentials(
               if (pending) {
                 try {
                   const shared = await pending;
-                  if (shared.ok || shared.kind !== "denied" || shared.reason !== "repository_access_token_rejected") {
+                  if (
+                    shared.ok
+                      ? Boolean(shared.visibility)
+                      : shared.kind === "denied" && shared.reason !== "repository_access_token_rejected"
+                  ) {
                     outcome = shared;
                   }
                 } catch {}

@@ -27,15 +27,18 @@ Private metadata is followed by a read of the requested Git ref, so metadata-onl
 permission does not masquerade as contents access. Credentials are headers to
 GitHub's fixed API origin; redirects are refused.
 
-Positive repository visibility (`public` or `private` from `GET /repos/{owner}/{repo}`)
-is cached in process memory for ten minutes per user, GitHub identity, connection epoch,
-repository, and branch (bounded to 500 entries, FIFO eviction, with no tokens stored).
-Proven public repositories reuse that cached visibility (including anonymous launches).
-Because snapshots already hold the repository checkout, private repositories still verify
-the requested Git ref on every launch to prove current caller access; a 401, 403, or 404
-ref refusal immediately blocks the launch and clears the cached visibility. Denials,
-error responses, spent-quota headers, transport failures, and incomplete or unreadable
-responses are never cached.
+Confirmed private visibility (`private: true` from `GET /repos/{owner}/{repo}` followed
+by a matching `refs/heads/<branch>` response) is cached in process memory for ten minutes
+per user, GitHub identity, connection epoch, repository, and branch (bounded to 500
+entries, FIFO eviction, with no tokens stored). Public visibility is never cached, so a
+repository that becomes private is caught on the next launch. Because snapshots already
+hold the repository checkout, private repositories still verify the requested Git ref to
+prove current caller access; a 401, 403, or 404 ref refusal immediately blocks the launch
+and clears the cached private visibility. Concurrent launches for the same key share an
+in-flight verification only when it ends in a proven result (verified public or private
+access, or a non-401 denial); non-probative outcomes (timeouts, 5xx, 429, empty quota,
+unreadable or incomplete responses), 401 token rejections, and internal errors are never
+cached or shared, so each waiting launch runs its own verification.
 
 A known 401/403/404 access refusal blocks with code no_credentials and the
 repository directory with instructions to run `armada account login github` and grant repository access. No

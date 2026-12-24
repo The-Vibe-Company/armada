@@ -148,6 +148,11 @@ test("runtime repository admission recovers when a concurrent rotation invalidat
 });
 
 const baseNow = new Date("2026-12-24T12:00:00.000Z");
+const noCreds = { code: "no_credentials" };
+const json = (body: unknown, status = 200, headers?: Record<string, string>) =>
+  Response.json(body, headers ? { status, headers } : { status });
+const refOk = () => Response.json({ ref: "refs/heads/feature/work" });
+const epoch1 = () => connectedCredentials({ connectionEpoch: "epoch-1" });
 
 function connectedCredentials(overrides?: { id?: number; connectionEpoch?: string; token?: string }) {
   return {
@@ -175,21 +180,19 @@ function resolverFor(
   });
 }
 
-test("caches visibility for ten minutes across shared store while re-checking private refs on every launch", async () => {
+test("caches private visibility for ten minutes across shared store while re-checking refs and never caching public visibility", async () => {
   let now = baseNow;
   const store = {} as GitHubConnectionStore;
   const requests: string[] = [];
   const fetchImpl = async (input: string | URL | Request) => {
     const url = String(input);
     requests.push(url);
-    if (url.endsWith("/repos/acme/public") || url.endsWith("/repos/acme/anon-public"))
-      return Response.json({ private: false });
-    if (url.includes("/git/ref/")) return Response.json({ ref: "refs/heads/feature/work" });
-    return Response.json({ private: true });
+    if (url.endsWith("/repos/acme/public") || url.endsWith("/repos/acme/anon-public")) return json({ private: false });
+    return url.includes("/git/ref/") ? refOk() : json({ private: true });
   };
   const first = resolverFor(fetchImpl, { store, now: () => now });
   const second = resolverFor(fetchImpl, { store, now: () => now });
-  const creds = connectedCredentials({ connectionEpoch: "epoch-1" });
+  const creds = epoch1();
 
   await first.authorizeRepositories!(actor, creds, [repository]);
   expect(requests).toEqual([
@@ -199,25 +202,35 @@ test("caches visibility for ten minutes across shared store while re-checking pr
 
   now = new Date(now.getTime() + 10 * 60 * 1000 - 1);
   await second.authorizeRepositories!(actor, creds, [{ ...repository, url: "https://github.com/Acme/Private" }]);
-  expect(requests).toEqual([
-    "https://api.github.com/repos/acme/private",
-    "https://api.github.com/repos/acme/private/git/ref/heads/feature%2Fwork",
-    "https://api.github.com/repos/Acme/Private/git/ref/heads/feature%2Fwork",
-  ]);
+  expect(requests.slice(2)).toEqual(["https://api.github.com/repos/Acme/Private/git/ref/heads/feature%2Fwork"]);
 
   now = new Date(now.getTime() + 1);
   await second.authorizeRepositories!(actor, creds, [repository]);
   expect(requests).toHaveLength(5);
 
   const publicRepo = { url: "https://github.com/acme/public.git", branch: "main", dir: "public" };
+  const anonRepo = { url: "https://github.com/acme/anon-public.git", branch: "main", dir: "anon-public" };
   await first.authorizeRepositories!(actor, creds, [publicRepo]);
   await second.authorizeRepositories!(actor, creds, [publicRepo]);
-  expect(requests).toHaveLength(6);
-
-  const anonRepo = { url: "https://github.com/acme/anon-public.git", branch: "main", dir: "anon-public" };
   await first.authorizeRepositories!(actor, anonymous, [anonRepo]);
   await second.authorizeRepositories!(actor, anonymous, [anonRepo]);
-  expect(requests).toHaveLength(7);
+  expect(requests).toHaveLength(9);
+});
+
+test.each([
+  ["anonymous", anonymous],
+  ["connected without access", epoch1()],
+] as const)("refuses a public repository that turned private on the very next launch (%s)", async (_label, creds) => {
+  let turnedPrivate = false;
+  let calls = 0;
+  const resolver = resolverFor(async () => {
+    calls++;
+    return turnedPrivate ? json({}, 404) : json({ private: false });
+  });
+  await resolver.authorizeRepositories!(actor, creds, [repository]);
+  turnedPrivate = true;
+  await expect(resolver.authorizeRepositories!(actor, creds, [repository])).rejects.toMatchObject(noCreds);
+  expect(calls).toBe(2);
 });
 
 test.each([401, 403, 404])(
@@ -228,17 +241,14 @@ test.each([401, 403, 404])(
     const resolver = resolverFor(async (input) => {
       const url = String(input);
       requests.push(url);
-      if (url.includes("/git/ref/"))
-        return phase === "revoke" ? Response.json({}, { status }) : Response.json({ ref: "refs/heads/feature/work" });
-      return Response.json({ private: true });
+      if (url.includes("/git/ref/")) return phase === "revoke" ? json({}, status) : refOk();
+      return json({ private: true });
     });
-    const creds = connectedCredentials({ connectionEpoch: "epoch-1" });
+    const creds = epoch1();
 
     await resolver.authorizeRepositories!(actor, creds, [repository]);
     phase = "revoke";
-    await expect(resolver.authorizeRepositories!(actor, creds, [repository])).rejects.toMatchObject({
-      code: "no_credentials",
-    });
+    await expect(resolver.authorizeRepositories!(actor, creds, [repository])).rejects.toMatchObject(noCreds);
     expect(requests).toHaveLength(3);
     expect(requests[2]).toContain("/git/ref/");
 
@@ -250,49 +260,34 @@ test.each([401, 403, 404])(
 );
 
 const nonCacheableCases: [string, "metadata" | "ref", () => Response | Promise<Response>, boolean][] = [
-  ["metadata-401", "metadata", () => Response.json({}, { status: 401 }), true],
-  ["metadata-403", "metadata", () => Response.json({}, { status: 403 }), true],
-  ["metadata-404", "metadata", () => Response.json({}, { status: 404 }), true],
-  ["metadata-429", "metadata", () => Response.json({}, { status: 429 }), false],
-  ["metadata-500", "metadata", () => Response.json({}, { status: 500 }), false],
-  ["metadata-503", "metadata", () => Response.json({}, { status: 503 }), false],
-  [
-    "metadata-quota-empty",
-    "metadata",
-    () => Response.json({}, { status: 403, headers: { "x-ratelimit-remaining": "0" } }),
-    false,
-  ],
-  [
-    "metadata-retry-after",
-    "metadata",
-    () => Response.json({ private: false }, { status: 200, headers: { "retry-after": "30" } }),
-    false,
-  ],
+  ["metadata-401", "metadata", () => json({}, 401), true],
+  ["metadata-403", "metadata", () => json({}, 403), true],
+  ["metadata-404", "metadata", () => json({}, 404), true],
+  ["metadata-429", "metadata", () => json({}, 429), false],
+  ["metadata-500", "metadata", () => json({}, 500), false],
+  ["metadata-503", "metadata", () => json({}, 503), false],
+  ["metadata-quota-empty", "metadata", () => json({}, 403, { "x-ratelimit-remaining": "0" }), false],
+  ["metadata-retry-after", "metadata", () => json({ private: false }, 200, { "retry-after": "30" }), false],
   ["metadata-network-error", "metadata", () => Promise.reject(Error("Synthetic transport failure")), false],
   ["metadata-unreadable-json", "metadata", () => new Response("<html>gateway</html>", { status: 200 }), false],
-  ["metadata-missing-private-flag", "metadata", () => Response.json({ private: "yes" }), false],
-  ["ref-401", "ref", () => Response.json({}, { status: 401 }), true],
-  ["ref-403", "ref", () => Response.json({}, { status: 403 }), true],
-  ["ref-404", "ref", () => Response.json({}, { status: 404 }), true],
-  ["ref-429", "ref", () => Response.json({}, { status: 429 }), false],
-  ["ref-502", "ref", () => Response.json({}, { status: 502 }), false],
-  [
-    "ref-quota-empty-403",
-    "ref",
-    () => Response.json({}, { status: 403, headers: { "x-ratelimit-remaining": "0" } }),
-    false,
-  ],
+  ["metadata-missing-private-flag", "metadata", () => json({ private: "yes" }), false],
+  ["ref-401", "ref", () => json({}, 401), true],
+  ["ref-403", "ref", () => json({}, 403), true],
+  ["ref-404", "ref", () => json({}, 404), true],
+  ["ref-429", "ref", () => json({}, 429), false],
+  ["ref-502", "ref", () => json({}, 502), false],
+  ["ref-quota-empty-403", "ref", () => json({}, 403, { "x-ratelimit-remaining": "0" }), false],
   [
     "ref-quota-empty-200",
     "ref",
-    () => Response.json({ ref: "refs/heads/feature/work" }, { status: 200, headers: { "x-ratelimit-remaining": "0" } }),
+    () => json({ ref: "refs/heads/feature/work" }, 200, { "x-ratelimit-remaining": "0" }),
     false,
   ],
   ["ref-network-error", "ref", () => Promise.reject(Error("Synthetic transport failure")), false],
   ["ref-unreadable-body", "ref", () => new Response("not json", { status: 200 }), false],
-  ["ref-array-body", "ref", () => Response.json([], { status: 200 }), false],
-  ["ref-missing-ref-field", "ref", () => Response.json({}, { status: 200 }), false],
-  ["ref-mismatched-ref", "ref", () => Response.json({ ref: "refs/heads/other" }, { status: 200 }), false],
+  ["ref-array-body", "ref", () => json([]), false],
+  ["ref-missing-ref-field", "ref", () => json({}), false],
+  ["ref-mismatched-ref", "ref", () => json({ ref: "refs/heads/other" }), false],
 ];
 
 test.each(nonCacheableCases)(
@@ -304,13 +299,13 @@ test.each(nonCacheableCases)(
       calls++;
       const isRef = String(input).includes("/git/ref/");
       if (attempt === 1 && ((phase === "metadata" && !isRef) || (phase === "ref" && isRef))) return reply();
-      return isRef ? Response.json({ ref: "refs/heads/feature/work" }) : Response.json({ private: true });
+      return isRef ? refOk() : json({ private: true });
     });
-    const creds = connectedCredentials({ connectionEpoch: "epoch-1" });
+    const creds = epoch1();
 
     attempt = 1;
     const first = resolver.authorizeRepositories!(actor, creds, [repository]);
-    if (rejects) await expect(first).rejects.toMatchObject({ code: "no_credentials" });
+    if (rejects) await expect(first).rejects.toMatchObject(noCreds);
     else await first;
     const afterFirst = calls;
 
@@ -326,14 +321,8 @@ test.each(nonCacheableCases)(
 
 test("never caches anonymous refusal on private repository", async () => {
   let calls = 0;
-  const resolver = resolverFor(async () => {
-    calls++;
-    return Response.json({ private: calls === 1 });
-  });
-
-  await expect(resolver.authorizeRepositories!(actor, anonymous, [repository])).rejects.toMatchObject({
-    code: "no_credentials",
-  });
+  const resolver = resolverFor(async () => json({ private: ++calls === 1 }));
+  await expect(resolver.authorizeRepositories!(actor, anonymous, [repository])).rejects.toMatchObject(noCreds);
   await resolver.authorizeRepositories!(actor, anonymous, [repository]);
   expect(calls).toBe(2);
 });
@@ -343,9 +332,7 @@ test("isolates cached visibility by user, GitHub identity, connectionEpoch, owne
   const resolver = resolverFor(async (input) => {
     calls++;
     const branch = String(input).split("/git/ref/heads/")[1];
-    return branch
-      ? Response.json({ ref: `refs/heads/${decodeURIComponent(branch)}` })
-      : Response.json({ private: true });
+    return branch ? json({ ref: `refs/heads/${decodeURIComponent(branch)}` }) : json({ private: true });
   });
   const baseCreds = connectedCredentials({ id: 7, connectionEpoch: "epoch-1", token: "token-a" });
   await resolver.authorizeRepositories!(actor, baseCreds, [repository]);
@@ -364,35 +351,30 @@ test("isolates cached visibility by user, GitHub identity, connectionEpoch, owne
     await resolver.authorizeRepositories!(who, creds, [repo]);
     expect(calls).toBe(expectedCalls);
   }
-  await expect(resolver.authorizeRepositories!(actor, anonymous, [repository])).rejects.toMatchObject({
-    code: "no_credentials",
-  });
+  await expect(resolver.authorizeRepositories!(actor, anonymous, [repository])).rejects.toMatchObject(noCreds);
   expect(calls).toBe(16);
 });
 
 test("evicts the oldest entry when the 500-entry cache bound is exceeded", async () => {
-  let calls = 0;
-  const resolver = resolverFor(async () => {
-    calls++;
-    return Response.json({ private: false });
+  let metadataCalls = 0;
+  const resolver = resolverFor(async (input) => {
+    if (String(input).includes("/git/ref/")) return json({ ref: "refs/heads/main" });
+    metadataCalls++;
+    return json({ private: true });
   });
-  const creds = connectedCredentials({ connectionEpoch: "epoch-1" });
-  const repoFor = (index: number) => ({
-    url: `https://github.com/acme/repo-${index}.git`,
-    branch: "main",
-    dir: `repo-${index}`,
-  });
+  const creds = epoch1();
+  const repoFor = (i: number) => ({ url: `https://github.com/acme/repo-${i}.git`, branch: "main", dir: `repo-${i}` });
 
-  for (let index = 0; index < 501; index++) await resolver.authorizeRepositories!(actor, creds, [repoFor(index)]);
-  expect(calls).toBe(501);
+  for (let i = 0; i < 501; i++) await resolver.authorizeRepositories!(actor, creds, [repoFor(i)]);
+  expect(metadataCalls).toBe(501);
   await resolver.authorizeRepositories!(actor, creds, [repoFor(1), repoFor(500)]);
-  expect(calls).toBe(501);
+  expect(metadataCalls).toBe(501);
   await resolver.authorizeRepositories!(actor, creds, [repoFor(0)]);
-  expect(calls).toBe(502);
+  expect(metadataCalls).toBe(502);
 });
 
-test("deduplicates concurrent verifications while isolating 401 tokens, internal errors, and per-caller dirs", async () => {
-  const creds = connectedCredentials({ connectionEpoch: "epoch-1" });
+test("deduplicates concurrent verifications while isolating 401 tokens, internal errors, non-probative replies, and per-caller dirs", async () => {
+  const creds = epoch1();
   const deferred = () => {
     let release!: () => void;
     const gate = new Promise<void>((resolve) => {
@@ -405,9 +387,9 @@ test("deduplicates concurrent verifications while isolating 401 tokens, internal
   let successCalls = 0;
   const successResolver = resolverFor(async (input) => {
     successCalls++;
-    if (String(input).includes("/git/ref/")) return Response.json({ ref: "refs/heads/feature/work" });
+    if (String(input).includes("/git/ref/")) return refOk();
     await successGate.gate;
-    return Response.json({ private: true });
+    return json({ private: true });
   });
   const okBoth = Promise.all([
     successResolver.authorizeRepositories!(actor, creds, [{ ...repository, dir: "dir-a" }]),
@@ -422,7 +404,7 @@ test("deduplicates concurrent verifications while isolating 401 tokens, internal
   const deniedResolver = resolverFor(async () => {
     deniedCalls++;
     await deniedGate.gate;
-    return Response.json({}, { status: 403 });
+    return json({}, 403);
   });
   const deniedSettled = Promise.allSettled([
     deniedResolver.authorizeRepositories!(actor, creds, [{ ...repository, dir: "first-dir" }]),
@@ -432,11 +414,11 @@ test("deduplicates concurrent verifications while isolating 401 tokens, internal
   const [deniedA, deniedB] = await deniedSettled;
   expect(deniedA).toMatchObject({
     status: "rejected",
-    reason: { code: "no_credentials", message: expect.stringContaining("Repository first-dir") },
+    reason: { ...noCreds, message: expect.stringContaining("Repository first-dir") },
   });
   expect(deniedB).toMatchObject({
     status: "rejected",
-    reason: { code: "no_credentials", message: expect.stringContaining("Repository second-dir") },
+    reason: { ...noCreds, message: expect.stringContaining("Repository second-dir") },
   });
   expect(deniedCalls).toBe(1);
 
@@ -444,11 +426,9 @@ test("deduplicates concurrent verifications while isolating 401 tokens, internal
   const tokenResolver = resolverFor(async (input, init) => {
     if (new Headers(init?.headers).get("authorization") === "Bearer stale-token") {
       await tokenGate.gate;
-      return Response.json({}, { status: 401 });
+      return json({}, 401);
     }
-    return String(input).includes("/git/ref/")
-      ? Response.json({ ref: "refs/heads/feature/work" })
-      : Response.json({ private: true });
+    return String(input).includes("/git/ref/") ? refOk() : json({ private: true });
   });
   const tokenSettled = Promise.allSettled([
     tokenResolver.authorizeRepositories!(
@@ -464,7 +444,7 @@ test("deduplicates concurrent verifications while isolating 401 tokens, internal
   ]);
   tokenGate.release();
   const [staleResult, freshResult] = await tokenSettled;
-  expect(staleResult).toMatchObject({ status: "rejected", reason: { code: "no_credentials" } });
+  expect(staleResult).toMatchObject({ status: "rejected", reason: noCreds });
   expect(freshResult).toMatchObject({ status: "fulfilled" });
 
   const key = Buffer.alloc(32, 21).toString("base64");
@@ -485,8 +465,7 @@ test("deduplicates concurrent verifications while isolating 401 tokens, internal
   const errSecondResolved = deferred();
   const errStore = {
     withGitHubConnectionRefresh: async (_id: string, work: any) => {
-      refreshCalls++;
-      if (refreshCalls === 3) throw Error("Synthetic store failure");
+      if (++refreshCalls === 3) throw Error("Synthetic store failure");
       return work(errStore, connection);
     },
     getGitHubConnection: async () => {
@@ -504,14 +483,14 @@ test("deduplicates concurrent verifications while isolating 401 tokens, internal
     now: () => baseNow,
     fetch: (async (input: string | URL | Request) => {
       const url = String(input);
-      if (url === "https://api.github.com/user") return Response.json({ id: 7, login: "caller", name: null });
-      if (url.includes("/git/ref/")) return Response.json({ ref: "refs/heads/feature/work" });
+      if (url === "https://api.github.com/user") return json({ id: 7, login: "caller", name: null });
+      if (url.includes("/git/ref/")) return refOk();
       if (++repoAttempts === 1) {
         errFirstEntered.release();
         await errGate.gate;
-        return Response.json({}, { status: 401 });
+        return json({}, 401);
       }
-      return Response.json({ private: true });
+      return json({ private: true });
     }) as typeof fetch,
   });
   const errFirst = errResolver.authorizeRepositories!(actor, {}, [repository]);
@@ -527,4 +506,31 @@ test("deduplicates concurrent verifications while isolating 401 tokens, internal
   expect(errResultA).toMatchObject({ status: "rejected", reason: { message: "Synthetic store failure" } });
   expect(errResultB).toMatchObject({ status: "fulfilled" });
   expect(repoAttempts).toBe(2);
+
+  for (const firstReply of [
+    () => json({}, 503),
+    () => json({}, 429),
+    () => json({}, 403, { "x-ratelimit-remaining": "0" }),
+    () => Promise.reject(Error("Synthetic timeout")),
+  ]) {
+    const gate = deferred();
+    let calls = 0;
+    const resolver = resolverFor(async () => {
+      if (++calls === 1) {
+        await gate.gate;
+        return firstReply();
+      }
+      return json({}, 403);
+    });
+    const five = Promise.allSettled(
+      Array.from({ length: 5 }, (_, i) =>
+        resolver.authorizeRepositories!(actor, creds, [{ ...repository, dir: `d-${i}` }]),
+      ),
+    );
+    gate.release();
+    const results = await five;
+    expect(calls).toBe(5);
+    expect(results[0]).toMatchObject({ status: "fulfilled" });
+    for (const waiter of results.slice(1)) expect(waiter).toMatchObject({ status: "rejected", reason: noCreds });
+  }
 });
