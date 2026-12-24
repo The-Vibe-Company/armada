@@ -1,6 +1,6 @@
 {
   "name": "@armada/mcp-gateway",
-  "version": "14.27.3",
+  "version": "14.27.4",
   "private": true,
   "type": "module",
   "exports": {
