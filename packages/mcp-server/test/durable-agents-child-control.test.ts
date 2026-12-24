@@ -152,7 +152,7 @@ test("stopping a live child twice succeeds twice with one stop", async () => {
   const child = await sandbox(actor, "ready");
   const first = await call(actor.bearer, child.id, true);
   expect(first).toEqual({ status: 200, body: { sandboxId: child.id, status: "stopping" } });
-  expect(ops.selfStopChild.output.parse(first.body)).toEqual(first.body);
+  expect(ops.selfStopChild.output.parse(first.body)).toEqual({ sandboxId: child.id, status: "stopping" });
   expect(await call(actor.bearer, child.id, true)).toEqual(first);
   expect(await stopJobs(child.id)).toBe(1);
   expect(checkpoints()).toBe(1);
