@@ -1,5 +1,15 @@
 # Changelog
 
+## [14.27.2](https://github.com/The-Vibe-Company/armada/compare/v14.27.1...v14.27.2) (2026-12-24)
+
+
+### Bug Fixes
+
+* **docker:** keep a launch whose runtime enrols before its host reports ([#4824](https://github.com/The-Vibe-Company/armada/issues/4824)) ([04b6717](https://github.com/The-Vibe-Company/armada/commit/04b6717fd260d0ed60cce2c17bef0b52d92f1200))
+* **runtime:** collect orphaned processes in the sandbox ([#4827](https://github.com/The-Vibe-Company/armada/issues/4827)) ([e6e723f](https://github.com/The-Vibe-Company/armada/commit/e6e723f3ef5559ddcf998aedcf7df9cbd68e4a1a))
+* **smoke:** let staging pass while the Docker host is off ([#4831](https://github.com/The-Vibe-Company/armada/issues/4831)) ([7740f70](https://github.com/The-Vibe-Company/armada/commit/7740f70bf7e3e703fc96d929fd0be7abd8fe606d))
+* **smoke:** stop the automatic smoke launching on Docker hosts ([#4829](https://github.com/The-Vibe-Company/armada/issues/4829)) ([a9feccf](https://github.com/The-Vibe-Company/armada/commit/a9feccf28d32afe395f745fba23550aeb7c1fb37))
+
 ## [14.27.1](https://github.com/The-Vibe-Company/armada/compare/v14.27.0...v14.27.1) (2026-12-23)
 
 
