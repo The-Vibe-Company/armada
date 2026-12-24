@@ -45,6 +45,75 @@ type RepositoryDenial =
   | "branch_denied"
   | "repository_access_token_rejected";
 
+type RepositoryCheckOutcome =
+  | { ok: true; cacheable: boolean }
+  | { ok: false; kind: "denied"; reason: RepositoryDenial }
+  | { ok: false; kind: "unknown" };
+
+interface RepositoryAccessCache {
+  entries: Map<string, number>;
+  inFlight: Map<string, Promise<RepositoryCheckOutcome>>;
+}
+
+const REPOSITORY_ACCESS_TTL_MS = 10 * 60 * 1000;
+const REPOSITORY_ACCESS_MAX_ENTRIES = 500;
+const repositoryAccessCaches = new WeakMap<GitHubConnectionStore, RepositoryAccessCache>();
+
+function repositoryAccessCacheFor(store: GitHubConnectionStore) {
+  let cache = repositoryAccessCaches.get(store);
+  if (!cache) {
+    cache = { entries: new Map(), inFlight: new Map() };
+    repositoryAccessCaches.set(store, cache);
+  }
+  return cache;
+}
+
+function repositoryAccessKey(
+  userId: string,
+  connected: { identity: { id: number }; connectionEpoch?: string } | undefined,
+  identity: { owner: string; repo: string },
+  branch: string,
+) {
+  return JSON.stringify([
+    userId,
+    connected ? connected.identity.id : null,
+    connected?.connectionEpoch ?? null,
+    identity.owner.toLowerCase(),
+    identity.repo.toLowerCase(),
+    branch,
+  ]);
+}
+
+function isRateLimitedResponse(response: Response) {
+  return (
+    response.status === 429 ||
+    response.headers.get("x-ratelimit-remaining") === "0" ||
+    response.headers.has("retry-after")
+  );
+}
+
+function hasFreshRepositoryAccess(cache: RepositoryAccessCache, key: string, now: number) {
+  const expiresAt = cache.entries.get(key);
+  if (expiresAt === undefined) return false;
+  if (expiresAt > now) return true;
+  cache.entries.delete(key);
+  return false;
+}
+
+function rememberRepositoryAccess(cache: RepositoryAccessCache, key: string, now: number) {
+  // WARNING: Access revoked within 10 minutes passes preflight and fails on clone with the token itself.
+  for (const [entry, expiresAt] of cache.entries) {
+    if (expiresAt <= now) cache.entries.delete(entry);
+  }
+  cache.entries.delete(key);
+  while (cache.entries.size >= REPOSITORY_ACCESS_MAX_ENTRIES) {
+    const oldest = cache.entries.keys().next().value;
+    if (oldest === undefined) break;
+    cache.entries.delete(oldest);
+  }
+  cache.entries.set(key, now + REPOSITORY_ACCESS_TTL_MS);
+}
+
 /**
  * What a launch hands to the sandbox, resolved in this process with the same rules as `armada launch`:
  * the caller's own credential for the harness, else the org's of the golden. The org is the actor's.
@@ -115,6 +184,8 @@ export function launchCredentials(
     ...(repositoryAccess
       ? ({
           async authorizeRepositories(actor, credentials, repositories) {
+            const cache = repositoryAccessCacheFor(repositoryAccess.store);
+            const nowMs = () => (repositoryAccess.now ?? (() => new Date()))().getTime();
             const resolveAccess = (revalidate = false) =>
               resolveGitHubAccess(
                 { ...repositoryAccess, encryptionKey, caller: "launch", minimumLifetimeMs: 3_600_000, revalidate },
@@ -145,6 +216,8 @@ export function launchCredentials(
               } catch {
                 continue;
               } // Legacy non-GitHub sources retain their existing refresh path.
+              const key = repositoryAccessKey(actor.userId, connected, identity, repository.branch);
+              if (hasFreshRepositoryAccess(cache, key, nowMs())) continue;
               const denied = (reason: RepositoryDenial) => {
                 reportDenial(reason);
                 return new LaunchError(
@@ -193,43 +266,85 @@ export function launchCredentials(
                 const retried = await fetchRepository(suffix);
                 return retried?.ok ? retried : response;
               };
-              const response = await request();
-              if (
-                !response ||
-                response.status >= 500 ||
-                response.status === 429 ||
-                response.headers.get("x-ratelimit-remaining") === "0" ||
-                response.headers.has("retry-after")
-              ) {
-                if (!connected) throw unknown();
-                continue;
+              const verify = async () => {
+                const response = await request();
+                if (!response || response.status >= 500 || isRateLimitedResponse(response)) {
+                  if (!connected) return { ok: false as const, kind: "unknown" as const };
+                  return { ok: true as const, cacheable: false };
+                }
+                if (response.status === 401)
+                  return {
+                    ok: false as const,
+                    kind: "denied" as const,
+                    reason: "repository_access_token_rejected" as const,
+                  };
+                if ([403, 404].includes(response.status))
+                  return { ok: false as const, kind: "denied" as const, reason: "metadata_denied" as const };
+                if (!response.ok) {
+                  if (!connected) return { ok: false as const, kind: "unknown" as const };
+                  return { ok: true as const, cacheable: false };
+                }
+                const metadata: unknown = await response.json().catch(() => null);
+                if (
+                  !metadata ||
+                  typeof metadata !== "object" ||
+                  !("private" in metadata) ||
+                  typeof metadata.private !== "boolean"
+                ) {
+                  if (!connected) return { ok: false as const, kind: "unknown" as const };
+                  return { ok: true as const, cacheable: false };
+                }
+                if (!metadata.private) return { ok: true as const, cacheable: true };
+                if (!connected)
+                  return {
+                    ok: false as const,
+                    kind: "denied" as const,
+                    reason: "private_without_connection" as const,
+                  };
+                const contents = await request(`/git/ref/heads/${encodeURIComponent(repository.branch)}`);
+                if (
+                  contents &&
+                  [401, 403, 404].includes(contents.status) &&
+                  contents.headers.get("x-ratelimit-remaining") !== "0" &&
+                  !contents.headers.has("retry-after")
+                ) {
+                  return {
+                    ok: false as const,
+                    kind: "denied" as const,
+                    reason:
+                      contents.status === 401
+                        ? ("repository_access_token_rejected" as const)
+                        : ("branch_denied" as const),
+                  };
+                }
+                if (!contents || !contents.ok || isRateLimitedResponse(contents))
+                  return { ok: true as const, cacheable: false };
+                const refBody: unknown = await contents.json().catch(() => null);
+                if (!refBody || typeof refBody !== "object" || Array.isArray(refBody))
+                  return { ok: true as const, cacheable: false };
+                return { ok: true as const, cacheable: true };
+              };
+              const run = async () => {
+                const checked = await verify();
+                if (checked.ok && checked.cacheable) rememberRepositoryAccess(cache, key, nowMs());
+                return checked;
+              };
+              let outcome: RepositoryCheckOutcome | undefined;
+              const pending = cache.inFlight.get(key);
+              if (pending) {
+                const shared = await pending;
+                if (shared.ok || shared.kind !== "denied" || shared.reason !== "repository_access_token_rejected") {
+                  outcome = shared;
+                }
               }
-              if (response.status === 401) throw denied("repository_access_token_rejected");
-              if ([403, 404].includes(response.status)) throw denied("metadata_denied");
-              if (!response.ok) {
-                if (!connected) throw unknown();
-                continue;
+              if (!outcome) {
+                const flight = run().finally(() => {
+                  if (cache.inFlight.get(key) === flight) cache.inFlight.delete(key);
+                });
+                cache.inFlight.set(key, flight);
+                outcome = await flight;
               }
-              const metadata: unknown = await response.json().catch(() => null);
-              if (
-                !metadata ||
-                typeof metadata !== "object" ||
-                !("private" in metadata) ||
-                typeof metadata.private !== "boolean"
-              ) {
-                if (!connected) throw unknown();
-                continue;
-              }
-              if (!metadata.private) continue;
-              if (!connected) throw denied("private_without_connection");
-              const contents = await request(`/git/ref/heads/${encodeURIComponent(repository.branch)}`);
-              if (
-                contents &&
-                [401, 403, 404].includes(contents.status) &&
-                contents.headers.get("x-ratelimit-remaining") !== "0" &&
-                !contents.headers.has("retry-after")
-              )
-                throw denied(contents.status === 401 ? "repository_access_token_rejected" : "branch_denied");
+              if (!outcome.ok) throw outcome.kind === "denied" ? denied(outcome.reason) : unknown();
             }
           },
         } satisfies Pick<LaunchCredentialResolver, "authorizeRepositories">)

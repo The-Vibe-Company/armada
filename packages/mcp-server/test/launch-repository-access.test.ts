@@ -146,3 +146,353 @@ test("runtime repository admission recovers when a concurrent rotation invalidat
   await resolver.authorizeRepositories!(actor, {}, [repository]);
   expect(refAttempts).toEqual([`Bearer ${firstToken}`, `Bearer ${nextToken}`]);
 });
+
+function connectedCredentials(overrides?: { id?: number; connectionEpoch?: string; token?: string }) {
+  return {
+    env: {},
+    secrets: [],
+    codexAuthJson: false,
+    github: {
+      status: "connected" as const,
+      token: overrides?.token ?? "caller_fixture_only",
+      identity: {
+        id: overrides?.id ?? 7,
+        login: "caller",
+        name: "Caller",
+        email: "caller@example.com",
+      },
+      ...(overrides?.connectionEpoch !== undefined ? { connectionEpoch: overrides.connectionEpoch } : {}),
+    },
+  } satisfies HarnessCredentials;
+}
+
+test("caches positive repository authorization for ten minutes across shared store and re-verifies on expiry", async () => {
+  let now = new Date("2026-12-24T12:00:00.000Z");
+  const store = {} as GitHubConnectionStore;
+  const requests: string[] = [];
+  const fetchImpl = (async (input: string | URL | Request) => {
+    const url = String(input);
+    requests.push(url);
+    if (url.endsWith("/repos/acme/public")) return Response.json({ private: false });
+    if (url.includes("/git/ref/")) return Response.json({ ref: "refs/heads/feature/work" });
+    return Response.json({ private: true });
+  }) as typeof fetch;
+  const first = launchCredentials({} as CredentialReader, undefined, {
+    store,
+    app: null,
+    fetch: fetchImpl,
+    now: () => now,
+  });
+  const second = launchCredentials({} as CredentialReader, undefined, {
+    store,
+    app: null,
+    fetch: fetchImpl,
+    now: () => now,
+  });
+  const creds = connectedCredentials({ connectionEpoch: "epoch-1" });
+
+  await first.authorizeRepositories!(actor, creds, [repository]);
+  expect(requests).toEqual([
+    "https://api.github.com/repos/acme/private",
+    "https://api.github.com/repos/acme/private/git/ref/heads/feature%2Fwork",
+  ]);
+
+  now = new Date(now.getTime() + 10 * 60 * 1000 - 1);
+  await second.authorizeRepositories!(actor, creds, [{ ...repository, url: "https://github.com/Acme/Private" }]);
+  expect(requests).toHaveLength(2);
+
+  now = new Date(now.getTime() + 1);
+  await second.authorizeRepositories!(actor, creds, [repository]);
+  expect(requests).toHaveLength(4);
+
+  const publicRepo = { url: "https://github.com/acme/public.git", branch: "main", dir: "public" };
+  await first.authorizeRepositories!(actor, creds, [publicRepo]);
+  expect(requests).toHaveLength(5);
+  await second.authorizeRepositories!(actor, creds, [publicRepo]);
+  expect(requests).toHaveLength(5);
+});
+
+test.each([
+  { name: "metadata-401", phase: "metadata", reply: () => Response.json({}, { status: 401 }), rejects: true },
+  { name: "metadata-403", phase: "metadata", reply: () => Response.json({}, { status: 403 }), rejects: true },
+  { name: "metadata-404", phase: "metadata", reply: () => Response.json({}, { status: 404 }), rejects: true },
+  { name: "metadata-429", phase: "metadata", reply: () => Response.json({}, { status: 429 }), rejects: false },
+  { name: "metadata-500", phase: "metadata", reply: () => Response.json({}, { status: 500 }), rejects: false },
+  { name: "metadata-503", phase: "metadata", reply: () => Response.json({}, { status: 503 }), rejects: false },
+  {
+    name: "metadata-quota-empty",
+    phase: "metadata",
+    reply: () => Response.json({}, { status: 403, headers: { "x-ratelimit-remaining": "0" } }),
+    rejects: false,
+  },
+  {
+    name: "metadata-retry-after",
+    phase: "metadata",
+    reply: () => Response.json({ private: false }, { status: 200, headers: { "retry-after": "30" } }),
+    rejects: false,
+  },
+  {
+    name: "metadata-network-error",
+    phase: "metadata",
+    reply: () => Promise.reject(Error("Synthetic transport failure")),
+    rejects: false,
+  },
+  {
+    name: "metadata-unreadable-json",
+    phase: "metadata",
+    reply: () => new Response("<html>gateway</html>", { status: 200 }),
+    rejects: false,
+  },
+  {
+    name: "metadata-missing-private-flag",
+    phase: "metadata",
+    reply: () => Response.json({ private: "yes" }),
+    rejects: false,
+  },
+  { name: "ref-401", phase: "ref", reply: () => Response.json({}, { status: 401 }), rejects: true },
+  { name: "ref-403", phase: "ref", reply: () => Response.json({}, { status: 403 }), rejects: true },
+  { name: "ref-404", phase: "ref", reply: () => Response.json({}, { status: 404 }), rejects: true },
+  { name: "ref-429", phase: "ref", reply: () => Response.json({}, { status: 429 }), rejects: false },
+  { name: "ref-502", phase: "ref", reply: () => Response.json({}, { status: 502 }), rejects: false },
+  {
+    name: "ref-quota-empty-403",
+    phase: "ref",
+    reply: () => Response.json({}, { status: 403, headers: { "x-ratelimit-remaining": "0" } }),
+    rejects: false,
+  },
+  {
+    name: "ref-quota-empty-200",
+    phase: "ref",
+    reply: () => Response.json({}, { status: 200, headers: { "x-ratelimit-remaining": "0" } }),
+    rejects: false,
+  },
+  {
+    name: "ref-network-error",
+    phase: "ref",
+    reply: () => Promise.reject(Error("Synthetic transport failure")),
+    rejects: false,
+  },
+  {
+    name: "ref-unreadable-body",
+    phase: "ref",
+    reply: () => new Response("not json", { status: 200 }),
+    rejects: false,
+  },
+  {
+    name: "ref-array-body",
+    phase: "ref",
+    reply: () => Response.json([], { status: 200 }),
+    rejects: false,
+  },
+])("never caches non-positive or incomplete response: $name", async ({ phase, reply, rejects }) => {
+  const now = new Date("2026-12-24T12:00:00.000Z");
+  const store = {} as GitHubConnectionStore;
+  let attempt = 0;
+  let calls = 0;
+  const fetchImpl = (async (input: string | URL | Request) => {
+    calls++;
+    const url = String(input);
+    const isRef = url.includes("/git/ref/");
+    if (attempt === 1) {
+      if (phase === "metadata" && !isRef) return reply();
+      if (phase === "ref" && isRef) return reply();
+    }
+    return isRef ? Response.json({ ref: "refs/heads/feature/work" }) : Response.json({ private: true });
+  }) as typeof fetch;
+  const resolver = launchCredentials({} as CredentialReader, undefined, {
+    store,
+    app: null,
+    fetch: fetchImpl,
+    now: () => now,
+  });
+  const creds = connectedCredentials({ connectionEpoch: "epoch-1" });
+
+  attempt = 1;
+  const first = resolver.authorizeRepositories!(actor, creds, [repository]);
+  if (rejects) await expect(first).rejects.toMatchObject({ code: "no_credentials" });
+  else await first;
+  const afterFirst = calls;
+
+  attempt = 2;
+  await resolver.authorizeRepositories!(actor, creds, [repository]);
+  expect(calls).toBe(afterFirst + 2);
+
+  attempt = 3;
+  await resolver.authorizeRepositories!(actor, creds, [repository]);
+  expect(calls).toBe(afterFirst + 2);
+});
+
+test("never caches anonymous refusal on private repository", async () => {
+  const now = new Date("2026-12-24T12:00:00.000Z");
+  const store = {} as GitHubConnectionStore;
+  let calls = 0;
+  const fetchImpl = (async () => {
+    calls++;
+    return Response.json({ private: calls === 1 });
+  }) as unknown as typeof fetch;
+  const resolver = launchCredentials({} as CredentialReader, undefined, {
+    store,
+    app: null,
+    fetch: fetchImpl,
+    now: () => now,
+  });
+
+  await expect(resolver.authorizeRepositories!(actor, anonymous, [repository])).rejects.toMatchObject({
+    code: "no_credentials",
+  });
+  await resolver.authorizeRepositories!(actor, anonymous, [repository]);
+  expect(calls).toBe(2);
+});
+
+test("isolates cached authorization by user, GitHub identity, connectionEpoch, repository, and branch", async () => {
+  const now = new Date("2026-12-24T12:00:00.000Z");
+  const store = {} as GitHubConnectionStore;
+  let calls = 0;
+  const fetchImpl = (async (input: string | URL | Request) => {
+    calls++;
+    if (String(input).includes("/git/ref/")) return Response.json({});
+    return Response.json({ private: true });
+  }) as typeof fetch;
+  const resolver = launchCredentials({} as CredentialReader, undefined, {
+    store,
+    app: null,
+    fetch: fetchImpl,
+    now: () => now,
+  });
+
+  const baseCreds = connectedCredentials({ id: 7, connectionEpoch: "epoch-1", token: "token-a" });
+  await resolver.authorizeRepositories!(actor, baseCreds, [repository]);
+  expect(calls).toBe(2);
+
+  await resolver.authorizeRepositories!(
+    actor,
+    connectedCredentials({ id: 7, connectionEpoch: "epoch-1", token: "token-b" }),
+    [repository],
+  );
+  expect(calls).toBe(2);
+
+  await resolver.authorizeRepositories!({ ...actor, userId: "other-user" }, baseCreds, [repository]);
+  expect(calls).toBe(4);
+
+  await resolver.authorizeRepositories!(actor, connectedCredentials({ id: 8, connectionEpoch: "epoch-1" }), [
+    repository,
+  ]);
+  expect(calls).toBe(6);
+
+  await resolver.authorizeRepositories!(actor, connectedCredentials({ id: 7, connectionEpoch: "epoch-2" }), [
+    repository,
+  ]);
+  expect(calls).toBe(8);
+
+  await resolver.authorizeRepositories!(actor, baseCreds, [{ ...repository, branch: "other-branch" }]);
+  expect(calls).toBe(10);
+
+  await resolver.authorizeRepositories!(actor, baseCreds, [
+    { ...repository, url: "https://github.com/acme/other.git" },
+  ]);
+  expect(calls).toBe(12);
+
+  await expect(resolver.authorizeRepositories!(actor, anonymous, [repository])).rejects.toMatchObject({
+    code: "no_credentials",
+  });
+  expect(calls).toBe(13);
+});
+
+test("evicts the oldest entry when the 500-entry cache bound is exceeded", async () => {
+  const now = new Date("2026-12-24T12:00:00.000Z");
+  const store = {} as GitHubConnectionStore;
+  let calls = 0;
+  const fetchImpl = (async () => {
+    calls++;
+    return Response.json({ private: false });
+  }) as unknown as typeof fetch;
+  const resolver = launchCredentials({} as CredentialReader, undefined, {
+    store,
+    app: null,
+    fetch: fetchImpl,
+    now: () => now,
+  });
+  const creds = connectedCredentials({ connectionEpoch: "epoch-1" });
+  const repoFor = (index: number) => ({
+    url: `https://github.com/acme/repo-${index}.git`,
+    branch: "main",
+    dir: `repo-${index}`,
+  });
+
+  for (let index = 0; index < 501; index++) {
+    await resolver.authorizeRepositories!(actor, creds, [repoFor(index)]);
+  }
+  expect(calls).toBe(501);
+
+  await resolver.authorizeRepositories!(actor, creds, [repoFor(1), repoFor(500)]);
+  expect(calls).toBe(501);
+
+  await resolver.authorizeRepositories!(actor, creds, [repoFor(0)]);
+  expect(calls).toBe(502);
+});
+
+test("deduplicates concurrent verifications for the same repository while keeping per-caller errors", async () => {
+  const now = new Date("2026-12-24T12:00:00.000Z");
+  const store = {} as GitHubConnectionStore;
+  let releaseSuccess!: () => void;
+  const gateSuccess = new Promise<void>((resolve) => {
+    releaseSuccess = resolve;
+  });
+  let started = 0;
+  let calls = 0;
+  const fetchImpl = (async (input: string | URL | Request) => {
+    calls++;
+    const url = String(input);
+    if (url.includes("/repos/acme/private") && !url.includes("/git/ref/")) {
+      started++;
+      await gateSuccess;
+      return Response.json({ private: true });
+    }
+    if (url.includes("/git/ref/")) return Response.json({});
+    return Response.json({}, { status: 404 });
+  }) as typeof fetch;
+  const resolver = launchCredentials({} as CredentialReader, undefined, {
+    store,
+    app: null,
+    fetch: fetchImpl,
+    now: () => now,
+  });
+  const creds = connectedCredentials({ connectionEpoch: "epoch-1" });
+
+  const first = resolver.authorizeRepositories!(actor, creds, [{ ...repository, dir: "dir-a" }]);
+  const second = resolver.authorizeRepositories!(actor, creds, [{ ...repository, dir: "dir-b" }]);
+  expect(started).toBe(1);
+  releaseSuccess();
+  await Promise.all([first, second]);
+  expect(calls).toBe(2);
+
+  let releaseDenied!: () => void;
+  const gateDenied = new Promise<void>((resolve) => {
+    releaseDenied = resolve;
+  });
+  let deniedCalls = 0;
+  const deniedResolver = launchCredentials({} as CredentialReader, undefined, {
+    store: {} as GitHubConnectionStore,
+    app: null,
+    now: () => now,
+    fetch: (async () => {
+      deniedCalls++;
+      await gateDenied;
+      return Response.json({}, { status: 403 });
+    }) as unknown as typeof fetch,
+  });
+  const deniedA = deniedResolver.authorizeRepositories!(actor, creds, [{ ...repository, dir: "first-dir" }]);
+  const deniedB = deniedResolver.authorizeRepositories!(actor, creds, [{ ...repository, dir: "second-dir" }]);
+  const settled = Promise.allSettled([deniedA, deniedB]);
+  releaseDenied();
+  const [resultA, resultB] = await settled;
+  expect(resultA).toMatchObject({
+    status: "rejected",
+    reason: { code: "no_credentials", message: expect.stringContaining("Repository first-dir") },
+  });
+  expect(resultB).toMatchObject({
+    status: "rejected",
+    reason: { code: "no_credentials", message: expect.stringContaining("Repository second-dir") },
+  });
+  expect(deniedCalls).toBe(1);
+});
