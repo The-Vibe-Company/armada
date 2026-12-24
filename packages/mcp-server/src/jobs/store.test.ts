@@ -49,7 +49,12 @@ import { runtimeConfigurationWithVariables } from "../runtime-readable-variables
 import { createRuntimeServing } from "../runtime-serving.ts";
 import { createSandboxArmadaAccess } from "../sandbox-armada-access.ts";
 import { extendSandbox } from "../sandbox-extend.ts";
-import { createSandboxLifecycle, enqueueBoatStop, requestBoatLaunchFailure } from "../sandbox-lifecycle.ts";
+import {
+  createSandboxLifecycle,
+  enqueueBoatStop,
+  failRepositoryAccessLaunch,
+  requestBoatLaunchFailure,
+} from "../sandbox-lifecycle.ts";
 import { createSandboxOutputs } from "../sandbox-outputs.ts";
 import { deleteSandboxWithActivity } from "../sandbox-rest-controls.ts";
 import type { LaneFactory } from "../server-worker-modules.ts";
@@ -3027,6 +3032,100 @@ test.each(["environment", "workspace", "mcp", "first_prompt"] as const)(
     );
   },
 );
+
+test.each(["refused", "transient"] as const)(
+  "the Modal first-turn worker terminates a sandbox whose snapshot refresh is %s by GitHub only on proven refusal",
+  async (outcome) => {
+    const admission = await modalAdmissionFixture();
+    const { f, id, makeRunner } = await modalLaunchFixture(admission);
+    const launch = makeRunner();
+    expect(await launch.reconcileOne(signal)).toBe(true);
+    await launch.drain();
+    await f.db.query("update sandboxes set application_secret_tainted=true where id=$1", [id]);
+    const commands: Pick<ReturnType<typeof createRuntimeCommands>, "call"> = {
+      async call(owner, request, options) {
+        const reply = await fixtureWorkspaceCommands.call(owner, request, options);
+        if (request.op !== "workspaceExec" || !request.requestId.includes("_repository_")) return reply;
+        const stderr =
+          outcome === "refused"
+            ? "remote: Repository not found.\nfatal: Authentication failed for 'https://github.com/example/workspace/'"
+            : "fatal: unable to access 'https://github.com/example/workspace/': Could not resolve host: github.com";
+        return {
+          ...reply,
+          body: {
+            ...reply.body,
+            result: { detached: false, exitCode: 75, stdout: "", stderr: `${stderr}\nARMADA_REPOSITORY_FETCH_FAILED` },
+          },
+        };
+      },
+    };
+    const lane = await modalFirstTurnLane(f, createAccountTurnQueue(f.sql, launchEncryptionKey), commands);
+    expect(await lane.reconcileOne(signal)).toBe(true);
+    await lane.drain();
+
+    const setup = await f.db.query(
+      "select state,outcome->>'reason' as reason from jobs where sandbox_id=$1 and kind=$2",
+      [id, MODAL_INITIAL_TURN],
+    );
+    const sandboxRow = await f.db.query(
+      "select status::text,status_reason,stop_requested_at is not null as stopping from sandboxes where id=$1",
+      [id],
+    );
+    const stops = await f.db.query("select state from jobs where sandbox_id=$1 and kind='stop'", [id]);
+    if (outcome === "transient") {
+      expect(setup.rows).toEqual([{ state: "done", reason: null }]);
+      expect(sandboxRow.rows).toMatchObject([{ status: "ready", stopping: false }]);
+      expect(stops.rows).toEqual([]);
+      return;
+    }
+    const remedy =
+      "Repository workspace needs a GitHub connection with read access. Run armada account login github, grant your account and the Armada GitHub App access, then launch again.";
+    expect(setup.rows).toEqual([{ state: "failed", reason: "modal_initial_turn_workspace_refused" }]);
+    expect(sandboxRow.rows).toEqual([{ status: "failed", status_reason: remedy, stopping: true }]);
+    expect(stops.rows).toEqual([{ state: "queued" }]);
+    expect(
+      (
+        await f.db.query(
+          "select from_status::text,code from sandbox_transitions where sandbox_id=$1 and to_status='failed'",
+          [id],
+        )
+      ).rows,
+    ).toEqual([{ from_status: "ready", code: "repository_access_refused" }]);
+    const { input } = admission;
+    const actor = { orgId: input.orgId, userId: input.ownerId, role: "member" as const };
+    await expect(replayModalLaunch(f.sql, actor, input.sandbox.goldenId, input.request!)).rejects.toMatchObject({
+      code: "no_credentials",
+      message: remedy,
+    });
+  },
+);
+
+test("a repository access refusal stops an enrolled Boat sandbox without retention", async () => {
+  const f = await fixture();
+  const id = await sandbox(f, true);
+  await f.db.query("update sandboxes set provider='boat',provider_sandbox_id=$1 where id=$1", [id]);
+  const remedy =
+    "Repository project needs a GitHub connection with read access. Run armada account login github, grant your account and the Armada GitHub App access, then launch again.";
+  expect(await f.sql.transaction!((tx) => failRepositoryAccessLaunch(tx, id, "2", remedy))).toEqual({
+    kind: "applied",
+    generation: 2,
+  });
+  expect(
+    (
+      await f.db.query(
+        "select status::text,status_reason,stop_requested_at is not null as stopping from sandboxes where id=$1",
+        [id],
+      )
+    ).rows,
+  ).toEqual([{ status: "failed", status_reason: remedy, stopping: true }]);
+  expect(
+    (await f.db.query("select idem_key,state from jobs where sandbox_id=$1 and kind='stop'", [id])).rows,
+  ).toMatchObject([{ idem_key: expect.stringContaining("boat"), state: "queued" }]);
+  // A sandbox that already left ready is not touched again.
+  expect(await f.sql.transaction!((tx) => failRepositoryAccessLaunch(tx, id, "2", remedy))).toEqual({
+    kind: "conflict",
+  });
+});
 
 test.each(["without current enrolment", "after stop"] as const)(
   "the registered Modal first-turn job declines a completed launch %s",

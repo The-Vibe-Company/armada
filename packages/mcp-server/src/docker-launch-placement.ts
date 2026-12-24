@@ -69,6 +69,7 @@ import { admitAccount, preparePoolCandidates, readOrgFailoverPool } from "./laun
 import type { launchCredentials } from "./launch-credentials.ts";
 import { recordLaunchStageQuietly } from "./launch-stage-record.ts";
 import { usesHostLaunch } from "./provider-runtime-admission.ts";
+import { isRepositoryAccessRefusal, storedRepositoryAccessMessage } from "./repository-access-refusal.ts";
 import {
   continueRequest,
   currentRequestId,
@@ -304,19 +305,6 @@ function normalize(body: DockerAdmissionInput, org: string, hostId: string, imag
       : { connections: [...new Set(body.connections.map((id) => id.toLowerCase()))].sort() }),
   } satisfies Request;
 }
-const repositoryAccessMessage = (message: string | null | undefined): message is string =>
-  typeof message === "string" &&
-  (/^Repository [A-Za-z0-9][A-Za-z0-9_.-]{0,80} needs a GitHub connection with read access\. Run armada account login github, grant your account and the Armada GitHub App access, then launch again\.$/.test(
-    message,
-  ) ||
-    /^Repository [A-Za-z0-9][A-Za-z0-9_.-]{0,80} could not be verified as public before launch\. Run armada account login github or retry when GitHub is available\.$/.test(
-      message,
-    ));
-function storedRepositoryAccessMessage(reason: string | null) {
-  const message = reason?.replace("Run armada github connect", "Run armada account login github");
-  return repositoryAccessMessage(message) ? message : undefined;
-}
-
 const notReady = (row: Pick<Row, "status" | "status_reason">) => {
   const message = row.status === "failed" ? storedRepositoryAccessMessage(row.status_reason) : undefined;
   return message
@@ -338,6 +326,15 @@ export function createDockerLaunchPlacement(sql: Sql, key: string, options: Opti
       signal ? waitForTimeout(ms, signal) : new Promise<void>((resolve) => setTimeout(resolve, ms)),
   };
   const runtime = createDockerRuntimeLifecycle(sql, key);
+  async function stopRefusedDockerLaunch(actor: { userId: string; orgId: string }, sandboxId: string) {
+    try {
+      await createDockerHostStore(sql, key).enqueueStop(actor, sandboxId, undefined);
+    } catch (error) {
+      // The sandbox is already failed and refuses controls; a host that refuses this stop (draining,
+      // revoked) keeps the container until the owner's stop or delete, as for any failed Docker launch.
+      recordOperatorDiagnostic("docker.launch.repository_access_stop", failureDiagnostic(error), { sandboxId });
+    }
+  }
   const templates = createTemplateService(sql, key);
   async function transaction<T>(work: (tx: Sql) => Promise<T>) {
     if (!sql.transaction) throw failure("unavailable");
@@ -1199,14 +1196,9 @@ export function createDockerLaunchPlacement(sql: Sql, key: string, options: Opti
         if (templateLockContended) throw new DockerMachinePending("pending");
         if (error instanceof RuntimeGitHubConnectionError) phase = DOCKER_LAUNCH_FAILURE_MESSAGES.githubNotConnected;
         else if (error instanceof RuntimeGitHubDeliveryError) phase = DOCKER_LAUNCH_FAILURE_MESSAGES.githubDelivery;
-        else if (
-          error instanceof LaunchError &&
-          error.code === "no_credentials" &&
-          repositoryAccessMessage(error.message)
-        )
-          phase = error.message;
+        else if (isRepositoryAccessRefusal(error)) phase = error.message;
         if (!(error instanceof DockerMachinePending) && !worker.context.signal.aborted) {
-          await withJobLease(sql, worker.job, async (tx) => {
+          const refused = await withJobLease(sql, worker.job, async (tx) => {
             if (!(await worker.context.canDispatch(tx))) return;
             const prior = await tx.query(
               "select 1 from public.runtime_commands where sandbox_id=$1 and request_id=$2",
@@ -1220,7 +1212,17 @@ export function createDockerLaunchPlacement(sql: Sql, key: string, options: Opti
                 "docker_launch_failed",
                 phase,
               );
+            if (!isRepositoryAccessRefusal(error)) return false;
+            const { rows } = await tx.query(
+              `select 1 from public.sandboxes where id=$1 and lifecycle_generation=$2 and status='failed'
+               and status_reason=$3 and stopped_at is null and deleted_at is null`,
+              [request.requestId, String(state.row.lifecycle_generation), error.message],
+            );
+            return rows.length > 0;
           });
+          // A proven repository refusal must not leave the snapshot checkout running. A crash before
+          // this idempotent stop is finished by the next reconcile of this launch, which re-enters here.
+          if (refused) await stopRefusedDockerLaunch(actor, request.requestId);
         }
         throw error;
       } finally {
