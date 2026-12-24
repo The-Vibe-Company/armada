@@ -1994,9 +1994,11 @@ coverage comes from the candidate's exact Railway deployment ID.
 
 The reaper starts eligible and schedules its next sweep 60 seconds after the
 previous sweep completes. The gate gives the candidate up to three minutes to
-report a complete observation within the last five minutes for both Modal and
-Docker and every observed candidate source. Missing or incomplete coverage at
-the deadline blocks smoke before any probe launches. Truncated logs or overdue
+report a complete observation within the last five minutes for Modal and every
+observed Modal source. Missing or incomplete coverage at the deadline blocks
+smoke before any probe launches. Docker hosts are owners' own machines and can
+be off, so the gate does not require one. A host seen in the last five minutes
+must still report a complete sweep, and overdue Docker machines always block. Truncated logs or overdue
 machines block smoke immediately.
 
 Each check looks back 15 minutes across the two deployments it queries and

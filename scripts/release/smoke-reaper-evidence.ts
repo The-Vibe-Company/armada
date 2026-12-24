@@ -4,6 +4,7 @@ const freshMs = 5 * 60_000;
 
 type Provider = "modal" | "docker";
 const providers: readonly Provider[] = ["modal", "docker"];
+const mustReport: Readonly<Record<Provider, boolean>> = { modal: true, docker: false };
 
 export function checkReaperEvidence(jsonl: string, now: number) {
   const lines = jsonl.split("\n").filter((line) => line.trim());
@@ -75,9 +76,11 @@ export function checkReaperEvidence(jsonl: string, now: number) {
   )
     problems.add("modal_discovery_incomplete");
   for (const provider of providers) {
-    if (latest[provider].size === 0) problems.add(`missing_reaper_evidence:${provider}`);
+    if (mustReport[provider] && latest[provider].size === 0) problems.add(`missing_reaper_evidence:${provider}`);
     for (const [source, { timestamp, healthy }] of latest[provider]) {
-      if (timestamp < now - freshMs || !healthy) problems.add(`incomplete_reaper_evidence:${provider}:${source}`);
+      const stale = timestamp < now - freshMs;
+      if (stale && !mustReport[provider]) continue;
+      if (stale || !healthy) problems.add(`incomplete_reaper_evidence:${provider}:${source}`);
     }
   }
   const pass = canWait && problems.size === 0;
