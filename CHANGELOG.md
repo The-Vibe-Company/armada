@@ -1,5 +1,12 @@
 # Changelog
 
+## [14.27.3](https://github.com/The-Vibe-Company/armada/compare/v14.27.2...v14.27.3) (2026-12-24)
+
+
+### Bug Fixes
+
+* **server:** cache private GitHub repository visibility for 10 minutes ([#4832](https://github.com/The-Vibe-Company/armada/issues/4832)) ([1426190](https://github.com/The-Vibe-Company/armada/commit/142619074f3a819a89e1967d574d1f989cabf45b))
+
 ## [14.27.2](https://github.com/The-Vibe-Company/armada/compare/v14.27.1...v14.27.2) (2026-12-24)
 
 
