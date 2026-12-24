@@ -107,7 +107,7 @@ function fixture(handler?: (call: Call) => Response | undefined | Promise<Respon
     // Protocol assertions below ignore additive per-step telemetry; timing and lanes have their own contract tests.
     receipts: () =>
       lines
-        .filter((line) => line !== boatNotice)
+        .filter((line) => line.startsWith("{"))
         .map((line) => {
           const receipt = JSON.parse(line);
           if (!receipt.step.endsWith("_summary") && receipt.step !== "time_to_ready") {
@@ -2688,26 +2688,22 @@ test("lanes sharing a one-slot model account take turns, and the expiry wait sti
   }
 });
 
-test("the idle expiry wait overlaps both real-model checks on a shared account and still collects failures", async () => {
+test("the idle expiry wait overlaps the real-model check on a shared account and still collects failures", async () => {
   const modal = { ...selected, org: lifecycleId(100), modelAccountId: lifecycleId(101) };
-  const docker = { ...modal, provider: "docker", hostId: lifecycleId(102) };
   const expiry = expiryApi(() => fake.io.now());
   const fake = lifecycleFixture("none", (call) => {
-    if (call.path === "docker/hosts/list") return json({ hosts: [{ id: docker.hostId, state: "online" }] });
     if (call.path === "sandbox/launch" && call.body.visibility === "private" && call.body.ttlSeconds === 1800)
       return json({ error: { code: "credential_refused" } }, 409);
     return expiry(call);
   });
-  expect(await fake.run([modal, docker], ["--expiry", "--real-model"])).toBe(false);
+  expect(await fake.run([modal], ["--expiry", "--real-model"])).toBe(false);
   const rows = fake.lines.filter((line) => line.startsWith("{")).map((line) => JSON.parse(line));
   const ready = rows.findIndex((row) => row.step === "expiry_ready" && row.pass);
   const expired = rows.findIndex((row) => row.step === "expiry_as_stop" && row.pass);
   expect(ready).toBeGreaterThan(-1);
-  for (const provider of ["modal", "docker"]) {
-    const launch = rows.findIndex((row) => row.step === "real_model_launch" && row.provider === provider && !row.pass);
-    expect(launch).toBeGreaterThan(ready);
-    expect(launch).toBeLessThan(expired);
-  }
+  const launch = rows.findIndex((row) => row.step === "real_model_launch" && !row.pass);
+  expect(launch).toBeGreaterThan(ready);
+  expect(launch).toBeLessThan(expired);
   for (const step of ["expiry_cleanup_summary", "lifecycle_cleanup_summary"])
     expect(rows).toContainEqual(expect.objectContaining({ step, pass: true }));
 });

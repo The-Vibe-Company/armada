@@ -1,11 +1,4 @@
 {
-  "docker/real-model": {
-    "real_model_launch": 10000,
-    "real_model_ready": 60336,
-    "real_model_send": 10000,
-    "real_model_stop": 47973,
-    "real_model_wait": 44574
-  },
   "modal/default-skills": {
     "default_skills_golden": 10000,
     "default_skills_org": 10000,

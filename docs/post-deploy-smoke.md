@@ -6,7 +6,8 @@ release-gate entry points ignore Boat cases before validating their unused
 credentials, model and snapshot fields. They print exactly once per invocation:
 `boat: not part of the release gate`. This supersedes Boat
 acceptance procedures below for automated staging/release use, not Boat product
-support. Modal full smoke and existing owner Docker-host parity probes remain.
+support. Modal full smoke remains.
+Docker-host parity probes run on demand only.
 Boat verification belongs to the coordinator on demand against production,
 with the explicit production-only parity opt-in below. Workers
 and CI must never perform production verification.
@@ -2018,35 +2019,22 @@ use their own observations as functional evidence.
 
 Pinned staging runs `--real-model` alongside the existing smoke. The flag can
 also run by itself against the pinned staging origin. It requires exactly one
-Modal Codex case and one Docker Codex case in `ARMADA_SMOKE_CASES`. Keep the
-existing Modal Codex case and add a Docker entry with `provider: "docker"`,
-`harness: "codex"`, the staging organization UUID in `org`, the registered
-staging host UUID in `hostId`, and an authorized real Codex
-`modelAccountId` and `model`. The host must have a working default runtime
-image. Use the named scripted account only in `scriptedModelAccountId` on
-the Modal case.
+Modal Codex case in `ARMADA_SMOKE_CASES`. Use the named scripted account only in
+`scriptedModelAccountId` on that case. The lane passes only after completing the
+real turn and stopping the sandbox.
 
-The Docker real-model lane reads `docker/hosts/list` for the configured
-organization before dispatch. It checks the exact `hostId` and never substitutes
-another registration. The following failures occur before a launch request.
-
-| Smoke code | Operator action |
-| --- | --- |
-| `docker_host_unlisted` | Check the staging organization and host ID. An expired unused registration can disappear from the list. |
-| `docker_host_pending` | Finish registration on the designated staging machine and confirm its heartbeat. |
-| `docker_host_revoked` | Confirm the owner-approved replacement installation and update only the Docker case's `hostId` in the staging `ARMADA_SMOKE_CASES` secret. |
-
-Keep the configured organization and model account paired with the intended
-machine. Never paste the case configuration or the host inventory into logs.
-An offline heartbeat alone does not establish a lost installation. The server
-still decides admission and checks for concurrent draining or revocation.
-After a launch request, the usual receipt observation and cleanup rules apply.
-The lane passes only after completing the real turn and stopping the sandbox.
+**No automatic run launches on a Docker host.** The registered hosts are
+owners' own machines, shared with their other work. A Docker entry in
+`ARMADA_SMOKE_CASES` is skipped with the line `docker: not run by the automatic
+smoke; use --parity --only docker on demand`. This is not-run evidence, never a
+pass: the image's own build check and the unit tests are the only automatic
+Docker coverage. Before a release that changes the Docker path or the sandbox
+image, the coordinator agrees a time with the host's owner and runs
+`--parity --only docker`.
 
 | Lane | Model | Coverage |
 | --- | --- | --- |
 | Modal Codex authentication | real | Launch, one plain prompt, completed turn with non-empty completed assistant message, stop |
-| Docker Codex authentication | real | Same check on the registered host |
 | Modal scoped child, enabled and no-option control | scripted | Scoped gateway and child receipts |
 | Modal baseline lifecycle and preservation, including default-skill and GitHub refresh checks | real | Existing usage, resume and retained-work evidence |
 | Public/private template-skill probes when enabled | real | A turn using the installed skill |
