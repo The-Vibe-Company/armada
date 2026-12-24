@@ -244,9 +244,12 @@ async function forwardRequest(
     (method === "POST" && relative === "webhooks") ||
     (method === "DELETE" && path.length === 2 && path[0] === "webhooks" && UUID.test(path[1] ?? ""));
   const durableAgentId = path[0] === "durable-agents" && UUID.test(path[1] ?? "");
+  const actorChild = relative.startsWith("actors/self/children/") && UUID.test(path[3] ?? "");
   const durableAgent =
     ((method === "GET" || method === "POST") && relative === "durable-agents") ||
     (method === "GET" && durableAgentId && path.length === 2) ||
+    (method === "GET" && actorChild && path.length === 4) ||
+    (method === "POST" && actorChild && path.length === 5 && path[4] === "stop") ||
     (method === "POST" &&
       ((durableAgentId && path.length === 3 && ["events", "archive", "accounts", "image"].includes(path[2]!)) ||
         /^actors\/self\/(alarms|emit|children|idle)$/.test(relative)));

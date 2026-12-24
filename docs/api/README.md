@@ -406,6 +406,17 @@ When a child launched with `POST /api/v1/actors/self/children` ends its first tu
 
 When the turn failed, the payload also carries `reason`: a closed cause code, never the provider's text. Examples are `usage_limit_exceeded` (a plan window or a spend limit on the API key, project or organization), `rate_limited`, `authentication_failed`, `context_window_exceeded` and `harness_failed` (any other failure). The field is optional and additive, so a parent that ignores it keeps working. After `usage_limit_exceeded`, Armada refuses new launches on that account until the limit resets. When an `openai` API key gives no reset time, as with a spend limit, the refusal lasts one hour and the key is then tried again. Other accounts without a reset time are not refused. Choose another account instead of retrying on the same one.
 
+### Read or stop a child
+
+With its actor token, a durable agent can read and stop the children it launched:
+
+| Route | Purpose |
+| --- | --- |
+| `GET /api/v1/actors/self/children/{id}` | Returns `{ "sandboxId", "status", "rateLimit" }`. `rateLimit` is the current turn's model provider retry evidence (`retryCount`, `delayMs`, `totalWaitMs`, `retryAt` in epoch milliseconds, `waiting`, `message`). `null` means no known wait, including when the evidence could not be read. No message, event or prompt content is returned. |
+| `POST /api/v1/actors/self/children/{id}/stop` | Stops the child through the normal sandbox stop and returns `{ "sandboxId", "status" }`, where `status` is `stopped`, or `stopping` while the machine shuts down. Repeating the call is safe and stops nothing twice. A stop sent while the child is starting is recorded on its launch; such a child may never send `child.completed`, so read it, or call stop again, until it is `stopped`. |
+
+Another actor's child, an ordinary sandbox and an unknown ID all return HTTP 404 with code `not_found`. A deleted child returns HTTP 410 with code `absent`. An archived agent or a token from an older generation gets HTTP 401, as for a launch.
+
 An event reaches the agent at least once, oldest first. When its machine stops before the agent's answer is recorded, the event is
 delivered again on a new machine with the same `id` and `idempotencyKey`, at most three deliveries, then it is `failed`. The agent
 must ignore a key it has already handled.
