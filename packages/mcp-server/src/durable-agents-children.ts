@@ -17,6 +17,16 @@ export function childKey(key: string, parent: Parent, request: string) {
   return `actor:${parent.id}:${digest}:${childSignature(key, parent, digest)}`;
 }
 
+/** The parent that signed a child launch request key, or null when the key is not an intact actor child key. */
+export function signedChildParent(key: string, clientKey: string, orgId: string, ownerId: string): Parent | null {
+  const [prefix, id, digest, signature, extra] = clientKey.split(":");
+  if (prefix !== "actor" || extra !== undefined || !id || !digest || !signature || !/^[a-f0-9]{64}$/.test(signature))
+    return null;
+  const parent = { id, orgId, ownerId };
+  const expected = childSignature(key, parent, digest);
+  return timingSafeEqual(Buffer.from(signature, "hex"), Buffer.from(expected, "hex")) ? parent : null;
+}
+
 export function childFailureReason(reason: string | undefined) {
   const code = reason?.split(":")[0];
   return HARNESS_ERROR_CODES.find((known) => known === code) ?? ("harness_failed" satisfies HarnessErrorCode);
@@ -38,11 +48,8 @@ export async function durableChildCompleted(
     ),
   );
   if (!child) return;
-  const [, id, digest, signature] = child.client_key.split(":");
-  if (!id || !digest || !signature || !/^[a-f0-9]{64}$/.test(signature)) return;
-  const parent = { id, orgId: child.org_id, ownerId: child.actor_id };
-  const expected = childSignature(key, parent, digest);
-  if (!timingSafeEqual(Buffer.from(signature, "hex"), Buffer.from(expected, "hex"))) return;
+  const parent = signedChildParent(key, child.client_key, child.org_id, child.actor_id);
+  if (!parent) return;
   const store = durableStore(scopedRuntimeSql(tx), key);
   const actor = await store.read(tx, parent, true);
   if (

@@ -138,18 +138,18 @@ export const sandboxListMetadata = z.object({
   canManage: z.boolean(),
 });
 
+/** `ModelRateLimit` (`packages/core/src/model-rate-limit.ts`): model provider retry evidence of one turn. */
+export const modelRateLimitOutput = z.object({
+  retryCount: z.number(),
+  delayMs: z.number(),
+  totalWaitMs: z.number(),
+  retryAt: z.number(),
+  waiting: z.boolean(),
+  message: z.string(),
+});
+
 const prompt = z.object({
-  rateLimit: z
-    .object({
-      retryCount: z.number(),
-      delayMs: z.number(),
-      totalWaitMs: z.number(),
-      retryAt: z.number(),
-      waiting: z.boolean(),
-      message: z.string(),
-    })
-    .nullable()
-    .optional(),
+  rateLimit: modelRateLimitOutput.nullable().optional(),
   promptId: z.string(),
   conversationId: z.string().nullable(),
   state: z.enum(["queued", "running", "finished", "interrupted", "failed"]),

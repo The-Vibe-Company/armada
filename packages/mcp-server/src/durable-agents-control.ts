@@ -7,7 +7,9 @@ import { apiFailureCode } from "./api-failure.ts";
 import type { Caller } from "./caller.ts";
 import { bearerToken } from "./caller.ts";
 import { authenticatedControlCaller, selectedCaller, Unauthorized } from "./control-caller.ts";
+import type { ControlOptions } from "./control-options.ts";
 import { VAULT_STATUS } from "./control-response.ts";
+import { childControl, childRoute } from "./durable-agents-child-control.ts";
 import { childKey } from "./durable-agents-children.ts";
 import { changeDurableImage } from "./durable-agents-image.ts";
 import { durableSource, requestDurableIdle } from "./durable-agents-jobs.ts";
@@ -40,7 +42,7 @@ type Services = Pick<ServerServices, "jobs" | "templates"> & {
   sql: Sql;
   config: Pick<ServerServices["config"], "encryptionKey">;
   handlerOptions: Parameters<typeof authenticatedControlCaller>[1];
-  control: Parameters<typeof templateRuntime>[0];
+  control: Parameters<typeof templateRuntime>[0] & Omit<ControlOptions, "authStore" | "supabase">;
 };
 export function durableRoutes({ sql, config, jobs, handlerOptions, control, templates }: Services) {
   const key = config.encryptionKey;
@@ -55,7 +57,8 @@ export function durableRoutes({ sql, config, jobs, handlerOptions, control, temp
     const failure = (code: string, status: number, message: string) => result({ error: { code, message } }, status);
     try {
       if (url.pathname.startsWith(self)) {
-        if (request.method !== "POST") throw absent();
+        const child = childRoute(url.pathname, request.method);
+        if (request.method !== "POST" && !child) throw absent();
         const bearer = bearerToken(request.headers.get("authorization")) ?? "";
         const [orgId, id, signature] = bearer.split(".");
         if (!orgId || !id || !uuid.test(orgId) || !uuid.test(id) || !signature || bearer.length !== 138)
@@ -66,6 +69,10 @@ export function durableRoutes({ sql, config, jobs, handlerOptions, control, temp
           if (!actor) throw new Unauthorized("Actor token refused.");
           return actor;
         };
+        if (child) {
+          const actor = await store.transaction(authenticate);
+          return await childControl({ key, sql, options: { ...control, ...handlerOptions } }, actor, child);
+        }
         const operation = [ops.selfAlarm, ops.selfEmit, ops.selfSpawnChild, ops.selfIdle].find(
           (o) => o.route.path === url.pathname,
         );

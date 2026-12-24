@@ -3,8 +3,11 @@ import { DEFAULT_DURABLE_IDLE_TIMEOUT_SECONDS, DEFAULT_DURABLE_STATE_DIR } from 
 import { assertDurableVolumeSupported, capabilities } from "../machine-capabilities.ts";
 import { CONTROL_BODY_MAX_BYTES } from "../public-control-routes.ts";
 import { SANDBOX_PLACEMENT_PROVIDERS } from "../sandbox-provider.ts";
+import { SANDBOX_STATUSES } from "../sandbox-statuses.ts";
+import { sandboxStatusErrors, stopSandboxErrors } from "./failures.ts";
 import type { Operation } from "./index.ts";
 import { launchExternalRef } from "./launch.ts";
+import { modelRateLimitOutput } from "./sandbox.ts";
 
 export * from "../durable-agents.ts";
 export { assertDurableVolumeSupported };
@@ -150,6 +153,14 @@ export const selfSpawnChildRequest = z.strictObject({
     .describe("Stop the child after it has been idle for this many seconds, secret-tainted children included."),
 });
 export const selfSpawnChildResponse = z.strictObject({ sandboxId: id });
+export const selfReadChildResponse = z.strictObject({
+  sandboxId: id,
+  status: z.enum(SANDBOX_STATUSES),
+  rateLimit: modelRateLimitOutput
+    .nullable()
+    .describe("Model provider retry evidence of the current turn, or null when there is none."),
+});
+export const selfStopChildResponse = z.strictObject({ sandboxId: id, status: z.enum(["stopped", "stopping"]) });
 export const selfIdleRequest = z.strictObject({}).default({});
 export const selfIdleResponse = z.strictObject({ status: z.literal("draining") });
 
@@ -260,6 +271,28 @@ export const durableAgentOperations = {
     output: selfSpawnChildResponse,
     description: "Launch a child sandbox from a template allowed for the authenticated actor.",
   },
+  selfReadChild: {
+    ...selfOperation,
+    name: "selfReadChild",
+    errors: [...errors, "absent", "dependency_unavailable", ...sandboxStatusErrors],
+    route: { method: "GET", path: "/api/v1/actors/self/children/{id}" },
+    input: { path: { id }, body: z.undefined() },
+    output: selfReadChildResponse,
+    readOnly: true,
+    description:
+      "Read the status and model provider retry evidence of a child launched by the authenticated actor. Another actor's child, an ordinary sandbox and an unknown ID all return not_found; a deleted child returns absent (HTTP 410).",
+  },
+  selfStopChild: {
+    ...selfOperation,
+    name: "selfStopChild",
+    errors: [...errors, "absent", "dependency_unavailable", ...stopSandboxErrors],
+    route: { method: "POST", path: "/api/v1/actors/self/children/{id}/stop" },
+    input: { path: { id }, body: z.undefined(), bodyRequired: false },
+    output: selfStopChildResponse,
+    destructive: true,
+    description:
+      "Stop a child launched by the authenticated actor through the normal sandbox stop. Idempotent: an already stopped child returns stopped; stopping means the machine is still shutting down. Another actor's child, an ordinary sandbox and an unknown ID all return not_found; a deleted child returns absent (HTTP 410).",
+  },
   selfIdle: {
     ...selfOperation,
     name: "selfIdle",
@@ -286,5 +319,7 @@ export type SelfEmitRequest = z.input<typeof selfEmitRequest>;
 export type SelfEmitResponse = z.infer<typeof selfEmitResponse>;
 export type SelfSpawnChildRequest = z.input<typeof selfSpawnChildRequest>;
 export type SelfSpawnChildResponse = z.infer<typeof selfSpawnChildResponse>;
+export type SelfReadChildResponse = z.infer<typeof selfReadChildResponse>;
+export type SelfStopChildResponse = z.infer<typeof selfStopChildResponse>;
 export type SelfIdleRequest = z.input<typeof selfIdleRequest>;
 export type SelfIdleResponse = z.infer<typeof selfIdleResponse>;
