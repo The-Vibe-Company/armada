@@ -46,12 +46,12 @@ type RepositoryDenial =
   | "repository_access_token_rejected";
 
 type RepositoryCheckOutcome =
-  | { ok: true; cacheable: boolean }
+  | { ok: true; visibility?: "public" | "private" }
   | { ok: false; kind: "denied"; reason: RepositoryDenial }
   | { ok: false; kind: "unknown" };
 
 interface RepositoryAccessCache {
-  entries: Map<string, number>;
+  entries: Map<string, { visibility: "public" | "private"; until: number }>;
   inFlight: Map<string, Promise<RepositoryCheckOutcome>>;
 }
 
@@ -92,18 +92,23 @@ function isRateLimitedResponse(response: Response) {
   );
 }
 
-function hasFreshRepositoryAccess(cache: RepositoryAccessCache, key: string, now: number) {
-  const expiresAt = cache.entries.get(key);
-  if (expiresAt === undefined) return false;
-  if (expiresAt > now) return true;
+function freshRepositoryVisibility(cache: RepositoryAccessCache, key: string, now: number) {
+  const entry = cache.entries.get(key);
+  if (!entry) return undefined;
+  if (entry.until > now) return entry.visibility;
   cache.entries.delete(key);
-  return false;
+  return undefined;
 }
 
-function rememberRepositoryAccess(cache: RepositoryAccessCache, key: string, now: number) {
-  // WARNING: Access revoked within 10 minutes passes preflight and fails on clone with the token itself.
-  for (const [entry, expiresAt] of cache.entries) {
-    if (expiresAt <= now) cache.entries.delete(entry);
+function rememberRepositoryVisibility(
+  cache: RepositoryAccessCache,
+  key: string,
+  visibility: "public" | "private",
+  now: number,
+) {
+  // WARNING: Snapshots hold the checkout, so a private repository still proves the caller's access on every launch.
+  for (const [entry, { until }] of cache.entries) {
+    if (until <= now) cache.entries.delete(entry);
   }
   cache.entries.delete(key);
   while (cache.entries.size >= REPOSITORY_ACCESS_MAX_ENTRIES) {
@@ -111,7 +116,7 @@ function rememberRepositoryAccess(cache: RepositoryAccessCache, key: string, now
     if (oldest === undefined) break;
     cache.entries.delete(oldest);
   }
-  cache.entries.set(key, now + REPOSITORY_ACCESS_TTL_MS);
+  cache.entries.set(key, { visibility, until: now + REPOSITORY_ACCESS_TTL_MS });
 }
 
 /**
@@ -217,7 +222,8 @@ export function launchCredentials(
                 continue;
               } // Legacy non-GitHub sources retain their existing refresh path.
               const key = repositoryAccessKey(actor.userId, connected, identity, repository.branch);
-              if (hasFreshRepositoryAccess(cache, key, nowMs())) continue;
+              const known = freshRepositoryVisibility(cache, key, nowMs());
+              if (known === "public") continue;
               const denied = (reason: RepositoryDenial) => {
                 reportDenial(reason);
                 return new LaunchError(
@@ -266,41 +272,43 @@ export function launchCredentials(
                 const retried = await fetchRepository(suffix);
                 return retried?.ok ? retried : response;
               };
-              const verify = async () => {
-                const response = await request();
-                if (!response || response.status >= 500 || isRateLimitedResponse(response)) {
-                  if (!connected) return { ok: false as const, kind: "unknown" as const };
-                  return { ok: true as const, cacheable: false };
+              const verify = async (knownVisibility: "public" | "private" | undefined) => {
+                if (knownVisibility !== "private") {
+                  const response = await request();
+                  if (!response || response.status >= 500 || isRateLimitedResponse(response)) {
+                    if (!connected) return { ok: false as const, kind: "unknown" as const };
+                    return { ok: true as const };
+                  }
+                  if (response.status === 401)
+                    return {
+                      ok: false as const,
+                      kind: "denied" as const,
+                      reason: "repository_access_token_rejected" as const,
+                    };
+                  if ([403, 404].includes(response.status))
+                    return { ok: false as const, kind: "denied" as const, reason: "metadata_denied" as const };
+                  if (!response.ok) {
+                    if (!connected) return { ok: false as const, kind: "unknown" as const };
+                    return { ok: true as const };
+                  }
+                  const metadata: unknown = await response.json().catch(() => null);
+                  if (
+                    !metadata ||
+                    typeof metadata !== "object" ||
+                    !("private" in metadata) ||
+                    typeof metadata.private !== "boolean"
+                  ) {
+                    if (!connected) return { ok: false as const, kind: "unknown" as const };
+                    return { ok: true as const };
+                  }
+                  if (!metadata.private) return { ok: true as const, visibility: "public" as const };
+                  if (!connected)
+                    return {
+                      ok: false as const,
+                      kind: "denied" as const,
+                      reason: "private_without_connection" as const,
+                    };
                 }
-                if (response.status === 401)
-                  return {
-                    ok: false as const,
-                    kind: "denied" as const,
-                    reason: "repository_access_token_rejected" as const,
-                  };
-                if ([403, 404].includes(response.status))
-                  return { ok: false as const, kind: "denied" as const, reason: "metadata_denied" as const };
-                if (!response.ok) {
-                  if (!connected) return { ok: false as const, kind: "unknown" as const };
-                  return { ok: true as const, cacheable: false };
-                }
-                const metadata: unknown = await response.json().catch(() => null);
-                if (
-                  !metadata ||
-                  typeof metadata !== "object" ||
-                  !("private" in metadata) ||
-                  typeof metadata.private !== "boolean"
-                ) {
-                  if (!connected) return { ok: false as const, kind: "unknown" as const };
-                  return { ok: true as const, cacheable: false };
-                }
-                if (!metadata.private) return { ok: true as const, cacheable: true };
-                if (!connected)
-                  return {
-                    ok: false as const,
-                    kind: "denied" as const,
-                    reason: "private_without_connection" as const,
-                  };
                 const contents = await request(`/git/ref/heads/${encodeURIComponent(repository.branch)}`);
                 if (
                   contents &&
@@ -317,25 +325,35 @@ export function launchCredentials(
                         : ("branch_denied" as const),
                   };
                 }
-                if (!contents || !contents.ok || isRateLimitedResponse(contents))
-                  return { ok: true as const, cacheable: false };
+                if (!contents || !contents.ok || isRateLimitedResponse(contents)) return { ok: true as const };
                 const refBody: unknown = await contents.json().catch(() => null);
-                if (!refBody || typeof refBody !== "object" || Array.isArray(refBody))
-                  return { ok: true as const, cacheable: false };
-                return { ok: true as const, cacheable: true };
+                if (
+                  !refBody ||
+                  typeof refBody !== "object" ||
+                  Array.isArray(refBody) ||
+                  !("ref" in refBody) ||
+                  refBody.ref !== `refs/heads/${repository.branch}`
+                )
+                  return { ok: true as const };
+                return { ok: true as const, visibility: "private" as const };
               };
               const run = async () => {
-                const checked = await verify();
-                if (checked.ok && checked.cacheable) rememberRepositoryAccess(cache, key, nowMs());
+                const knownAtCheck = freshRepositoryVisibility(cache, key, nowMs());
+                const checked = await verify(knownAtCheck);
+                if (checked.ok && checked.visibility && checked.visibility !== knownAtCheck)
+                  rememberRepositoryVisibility(cache, key, checked.visibility, nowMs());
+                else if (!checked.ok && checked.kind === "denied") cache.entries.delete(key);
                 return checked;
               };
               let outcome: RepositoryCheckOutcome | undefined;
               const pending = cache.inFlight.get(key);
               if (pending) {
-                const shared = await pending;
-                if (shared.ok || shared.kind !== "denied" || shared.reason !== "repository_access_token_rejected") {
-                  outcome = shared;
-                }
+                try {
+                  const shared = await pending;
+                  if (shared.ok || shared.kind !== "denied" || shared.reason !== "repository_access_token_rejected") {
+                    outcome = shared;
+                  }
+                } catch {}
               }
               if (!outcome) {
                 const flight = run().finally(() => {

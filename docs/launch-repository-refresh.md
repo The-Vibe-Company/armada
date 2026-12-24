@@ -27,6 +27,16 @@ Private metadata is followed by a read of the requested Git ref, so metadata-onl
 permission does not masquerade as contents access. Credentials are headers to
 GitHub's fixed API origin; redirects are refused.
 
+Positive repository visibility (`public` or `private` from `GET /repos/{owner}/{repo}`)
+is cached in process memory for ten minutes per user, GitHub identity, connection epoch,
+repository, and branch (bounded to 500 entries, FIFO eviction, with no tokens stored).
+Proven public repositories reuse that cached visibility (including anonymous launches).
+Because snapshots already hold the repository checkout, private repositories still verify
+the requested Git ref on every launch to prove current caller access; a 401, 403, or 404
+ref refusal immediately blocks the launch and clears the cached visibility. Denials,
+error responses, spent-quota headers, transport failures, and incomplete or unreadable
+responses are never cached.
+
 A known 401/403/404 access refusal blocks with code no_credentials and the
 repository directory with instructions to run `armada account login github` and grant repository access. No
 compute or sandbox row is allocated. Missing connection with unknown public
