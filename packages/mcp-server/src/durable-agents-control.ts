@@ -71,6 +71,7 @@ export function durableRoutes({ sql, config, jobs, handlerOptions, control, temp
         };
         if (child) {
           const actor = await store.transaction(authenticate);
+          if (child.operation === ops.selfStopChild) control.configureStopRequest?.(request);
           return await childControl({ key, sql, options: { ...control, ...handlerOptions } }, actor, child);
         }
         const operation = [ops.selfAlarm, ops.selfEmit, ops.selfSpawnChild, ops.selfIdle].find(

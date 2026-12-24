@@ -16,7 +16,7 @@ const seeded = rowOnlyDatabase();
 const NOW = new Date("2026-12-01T12:00:00.000Z");
 const FOUR_HOURS = 4 * 3600 * 1000;
 
-async function children() {
+async function children(hold?: Promise<void>) {
   const fixture = await seeded();
   const { db, people, sharedGoldenId } = fixture;
   let queries = 0;
@@ -29,8 +29,10 @@ async function children() {
   const jobs = createJobsStore(sql, key);
   const providers: ProviderRegistry = { resolve: async () => boat.provider };
   let checkpoints = 0;
+  const unboundedStops: Request[] = [];
   const runtimeStopCheckpoint = (async () => {
     checkpoints++;
+    await hold;
     throw new RuntimeCheckpointRejected();
   }) as unknown as NonNullable<ToolContext["runtimeStopCheckpoint"]>;
   const route = durableRoutes({
@@ -45,6 +47,7 @@ async function children() {
       data: createSqlData(sql),
       providers,
       runtimeStopCheckpoint,
+      configureStopRequest: (request) => unboundedStops.push(request),
       now: () => NOW,
     },
   });
@@ -81,13 +84,13 @@ async function children() {
       );
     return { id, native: native.id };
   };
-  const call = (bearer: string, id: string, stop = false) =>
-    route(
-      new Request(`${PUBLIC_URL}/api/v1/actors/self/children/${id}${stop ? "/stop" : ""}`, {
-        method: stop ? "POST" : "GET",
-        headers: { authorization: `Bearer ${bearer}` },
-      }),
-    ).then(async (response) => ({ status: response!.status, body: await response!.json() }));
+  const request = (bearer: string, id: string, stop = false) =>
+    new Request(`${PUBLIC_URL}/api/v1/actors/self/children/${id}${stop ? "/stop" : ""}`, {
+      method: stop ? "POST" : "GET",
+      headers: { authorization: `Bearer ${bearer}` },
+    });
+  const call = (bearer: string, id: string, stop = false, sent = request(bearer, id, stop)) =>
+    route(sent).then(async (response) => ({ status: response!.status, body: await response!.json() }));
   const stopJobs = async (id: string) =>
     (await db.query("select id from jobs where sandbox_id=$1 and kind like '%stop%'", [id])).rows.length;
   const row = async (id: string) =>
@@ -103,9 +106,11 @@ async function children() {
     boat,
     parent,
     sandbox,
+    request,
     call,
     stopJobs,
     row,
+    unboundedStops,
     queries: () => queries,
     checkpoints: () => checkpoints,
   };
@@ -235,4 +240,33 @@ test("a stop during the child's start is recorded on the launch, leaving no orph
     body: { sandboxId: child.id, status: "stopping" },
   });
   expect(await row(child.id)).toEqual({ status: "starting", stop_requested: true });
+});
+
+test("a slow child stop lifts the response idle timeout before it waits, as the sandbox stop does", async () => {
+  let release!: () => void;
+  const { parent, sandbox, request, call, unboundedStops, checkpoints } = await children(
+    new Promise((resolve) => {
+      release = resolve;
+    }),
+  );
+  const actor = await parent();
+  const child = await sandbox(actor, "ready");
+  const sent = request(actor.bearer, child.id, true);
+  const pending = call(actor.bearer, child.id, true, sent);
+  while (!checkpoints()) await Promise.resolve();
+  expect(unboundedStops).toEqual([sent]);
+  release();
+  expect(await pending).toEqual({ status: 200, body: { sandboxId: child.id, status: "stopping" } });
+  await call(actor.bearer, child.id);
+  expect(unboundedStops).toEqual([sent]);
+});
+
+test("concurrent stops of one child all succeed with one stop", async () => {
+  const { parent, sandbox, call, stopJobs } = await children();
+  const actor = await parent();
+  const child = await sandbox(actor, "ready");
+  const responses = await Promise.all([1, 2, 3].map(() => call(actor.bearer, child.id, true)));
+  for (const response of responses)
+    expect(response).toEqual({ status: 200, body: { sandboxId: child.id, status: "stopping" } });
+  expect(await stopJobs(child.id)).toBe(1);
 });

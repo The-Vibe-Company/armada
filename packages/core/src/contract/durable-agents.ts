@@ -158,7 +158,9 @@ export const selfReadChildResponse = z.strictObject({
   status: z.enum(SANDBOX_STATUSES),
   rateLimit: modelRateLimitOutput
     .nullable()
-    .describe("Model provider retry evidence of the current turn, or null when there is none."),
+    .describe(
+      "Model provider retry evidence of the current turn. null means no known wait, including when the evidence could not be read.",
+    ),
 });
 export const selfStopChildResponse = z.strictObject({ sandboxId: id, status: z.enum(["stopped", "stopping"]) });
 export const selfIdleRequest = z.strictObject({}).default({});
@@ -291,7 +293,7 @@ export const durableAgentOperations = {
     output: selfStopChildResponse,
     destructive: true,
     description:
-      "Stop a child launched by the authenticated actor through the normal sandbox stop. Idempotent: an already stopped child returns stopped; stopping means the machine is still shutting down. Another actor's child, an ordinary sandbox and an unknown ID all return not_found; a deleted child returns absent (HTTP 410).",
+      "Stop a child launched by the authenticated actor through the normal sandbox stop. Idempotent: an already stopped child returns stopped; stopping means the machine is still shutting down. A child stopped while starting may never emit child.completed: read the child, or call stop again, until it is stopped. Another actor's child, an ordinary sandbox and an unknown ID all return not_found; a deleted child returns absent (HTTP 410).",
   },
   selfIdle: {
     ...selfOperation,

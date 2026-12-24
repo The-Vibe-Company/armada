@@ -7,6 +7,7 @@ import { fail } from "./control-response.ts";
 import { sandboxToolRoutes } from "./control-tool-routes.ts";
 import { signedChildParent } from "./durable-agents-children.ts";
 import type { Actor } from "./durable-agents-store.ts";
+import { ToolApiError } from "./tool-api.ts";
 
 const childPath = /^\/api\/v1\/actors\/self\/children\/([^/]+)(\/stop)?$/;
 const notFound = () => new VaultError("not_found", "Child not found.");
@@ -55,9 +56,13 @@ export async function childControl(
       });
       return Response.json(body, { headers });
     }
-    const stopped = await shared("sandbox/stop");
+    const stopped = await shared("sandbox/stop").catch(async (error) => {
+      if (!(error instanceof ToolApiError && error.code === "sandbox_not_ready")) throw error;
+      if (!(await stopState(sql, sandboxId)).requested) throw error;
+      return { status: "failed" };
+    });
     const confirmed =
-      stopped.status === "stopped" || (stopped.status === "failed" && (await stoppedAt(sql, sandboxId)));
+      stopped.status === "stopped" || (stopped.status === "failed" && (await stopState(sql, sandboxId)).stopped);
     return Response.json(ops.selfStopChild.output.parse({ sandboxId, status: confirmed ? "stopped" : "stopping" }), {
       headers,
     });
@@ -66,10 +71,10 @@ export async function childControl(
   }
 }
 
-async function stoppedAt(sql: Sql, sandboxId: string) {
-  const { rows } = await sql.query<{ stopped: boolean }>(
-    "select stopped_at is not null as stopped from public.sandboxes where id=$1",
+async function stopState(sql: Sql, sandboxId: string) {
+  const { rows } = await sql.query<{ stopped: boolean; requested: boolean }>(
+    "select stopped_at is not null as stopped, stop_requested_at is not null as requested from public.sandboxes where id=$1",
     [sandboxId],
   );
-  return rows[0]?.stopped === true;
+  return rows[0] ?? { stopped: false, requested: false };
 }

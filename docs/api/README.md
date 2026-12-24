@@ -412,8 +412,8 @@ With its actor token, a durable agent can read and stop the children it launched
 
 | Route | Purpose |
 | --- | --- |
-| `GET /api/v1/actors/self/children/{id}` | Returns `{ "sandboxId", "status", "rateLimit" }`. `rateLimit` is the current turn's model provider retry evidence (`retryCount`, `delayMs`, `totalWaitMs`, `retryAt` in epoch milliseconds, `waiting`, `message`), or `null`. No message, event or prompt content is returned. |
-| `POST /api/v1/actors/self/children/{id}/stop` | Stops the child through the normal sandbox stop and returns `{ "sandboxId", "status" }`, where `status` is `stopped`, or `stopping` while the machine shuts down. Repeating the call is safe and stops nothing twice. A stop sent while the child is starting is recorded on its launch. |
+| `GET /api/v1/actors/self/children/{id}` | Returns `{ "sandboxId", "status", "rateLimit" }`. `rateLimit` is the current turn's model provider retry evidence (`retryCount`, `delayMs`, `totalWaitMs`, `retryAt` in epoch milliseconds, `waiting`, `message`). `null` means no known wait, including when the evidence could not be read. No message, event or prompt content is returned. |
+| `POST /api/v1/actors/self/children/{id}/stop` | Stops the child through the normal sandbox stop and returns `{ "sandboxId", "status" }`, where `status` is `stopped`, or `stopping` while the machine shuts down. Repeating the call is safe and stops nothing twice. A stop sent while the child is starting is recorded on its launch; such a child may never send `child.completed`, so read it, or call stop again, until it is `stopped`. |
 
 Another actor's child, an ordinary sandbox and an unknown ID all return HTTP 404 with code `not_found`. A deleted child returns HTTP 410 with code `absent`. An archived agent or a token from an older generation gets HTTP 401, as for a launch.
 

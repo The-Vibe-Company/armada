@@ -18291,7 +18291,7 @@
                           "type": "null"
                         }
                       ],
-                      "description": "Model provider retry evidence of the current turn, or null when there is none."
+                      "description": "Model provider retry evidence of the current turn. null means no known wait, including when the evidence could not be read."
                     }
                   },
                   "required": [
@@ -18346,7 +18346,7 @@
     "/api/v1/actors/self/children/{id}/stop": {
       "post": {
         "operationId": "actors_self_children_{id}_stop",
-        "description": "Stop a child launched by the authenticated actor through the normal sandbox stop. Idempotent: an already stopped child returns stopped; stopping means the machine is still shutting down. Another actor's child, an ordinary sandbox and an unknown ID all return not_found; a deleted child returns absent (HTTP 410).",
+        "description": "Stop a child launched by the authenticated actor through the normal sandbox stop. Idempotent: an already stopped child returns stopped; stopping means the machine is still shutting down. A child stopped while starting may never emit child.completed: read the child, or call stop again, until it is stopped. Another actor's child, an ordinary sandbox and an unknown ID all return not_found; a deleted child returns absent (HTTP 410).",
         "security": [
           {
             "actorToken": []
