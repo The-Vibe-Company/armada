@@ -1,6 +1,7 @@
 import { isSandboxPlacementProvider, type SandboxPlacementProviderId } from "../packages/core/src/sandbox-provider.ts";
 
 export const BOAT_STAGING_NOTICE = "boat: not part of the release gate";
+export const DOCKER_STAGING_NOTICE = "docker: not run by the automatic smoke; use --parity --only docker on demand";
 
 const stagingProviders: ReadonlySet<unknown> = new Set(["modal", "docker"]);
 const coordinatorOnlyProviders: ReadonlySet<unknown> = new Set(["boat"]);

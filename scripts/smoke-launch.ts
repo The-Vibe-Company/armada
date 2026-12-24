@@ -1,30 +1,3 @@
-import { isRecord } from "../packages/core/src/record.ts";
-
-export function smokeHostRefusal(inventory: unknown, hostId: string) {
-  if (!isRecord(inventory) || !Array.isArray(inventory.hosts)) return "invalid_response";
-  let state: string | undefined;
-  for (const host of inventory.hosts) {
-    if (!isRecord(host) || typeof host.id !== "string" || typeof host.state !== "string") return "invalid_response";
-    if (host.id.toLowerCase() !== hostId.toLowerCase()) continue;
-    if (state !== undefined) return "invalid_response";
-    state = host.state;
-  }
-  switch (state) {
-    case undefined:
-      return "docker_host_unlisted";
-    case "pending":
-      return "docker_host_pending";
-    case "revoked":
-      return "docker_host_revoked";
-    case "online":
-    case "offline":
-    case "draining":
-      return;
-    default:
-      return "invalid_response";
-  }
-}
-
 export function modalSmokeSetupFailed(status: { settled?: boolean; statusMessage?: string | null }) {
   return status.settled === true && status.statusMessage === "Modal launch setup failed.";
 }

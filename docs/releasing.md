@@ -97,12 +97,10 @@ candidate=$(bun scripts/release/readiness.ts candidate "$run_id") &&
 ```
 
 Fetch main first and use a clean checkout with dependencies installed.
-During the pinned deployment, the coordinator can prefetch the official image
-on the designated staging Docker host. This overlaps a cold download with
-deployment. The read-only lookup checks the release metadata, the successful
-image build and the exact staging SHA and digest. Run the pull only on that
-host, using its local Docker context. Record the download time and cache state
-with the smoke result. Never use a mutable tag or skip the readiness checks.
+A release never pulls or launches the image on a Docker host. Before an on-demand
+Docker check agreed with the host's owner, the owner can prefetch the smoked
+image. The read-only lookup checks the release metadata, the successful image
+build and the exact staging SHA and digest. Never use a mutable tag.
 
 ```bash
 image=$(bun scripts/release/readiness.ts image "$run_id") &&
@@ -267,8 +265,8 @@ For deliberate owner-authorized account configuration, use
 in [model accounts](named-model-credentials.md).
 
 These are existing product constraints, not new release inputs or a requirement
-to add Morph/Boat cases. Retain the owner-enabled Modal/Docker release probes;
-Boat remains outside the release gate.
+to add Morph/Boat cases. Retain the owner-enabled Modal release probes;
+Docker hosts and Boat are outside the release gate and are checked on demand.
 
 ## Deployment policy (#1547)
 

@@ -1,4 +1,3 @@
-import { DOCKER_IMAGE_UNAVAILABLE_MESSAGE, DOCKER_LAUNCH_FAILURE_MESSAGES } from "../packages/core/src/docker-api.ts";
 import { type Harness, isHarness } from "../packages/core/src/harnesses.ts";
 import { capabilities } from "../packages/core/src/machine-capabilities.ts";
 import { describePromptFailure, promptFailureReason } from "../packages/core/src/prompt-failure.ts";
@@ -17,6 +16,7 @@ import {
 import { timedSmokeStep } from "./smoke-step.ts";
 import {
   BOAT_STAGING_NOTICE,
+  DOCKER_STAGING_NOTICE,
   isCoordinatorSmokeProvider,
   isStagingSmokeProvider,
   reconcilesTemplateByExternalRef,
@@ -43,15 +43,12 @@ import { helperProbe, skillpackProbe } from "./golden-runtime-smoke.ts";
 import { createScopedProbe, ScopedAccessSmokeFailure } from "./scoped-access-smoke.ts";
 import deadlineTable from "./smoke-deadlines.json";
 import { deadlinesFor, SMOKE_POLL_INTERVAL_MS, USAGE_STATUS_MIN_REQUEST_MS } from "./smoke-deadlines.ts";
-import { modalSmokeSetupFailed, modalSmokeSetupReason, observeSmokeLaunch, smokeHostRefusal } from "./smoke-launch.ts";
+import { modalSmokeSetupFailed, modalSmokeSetupReason, observeSmokeLaunch } from "./smoke-launch.ts";
 import { runTemplateSkillCase, TemplateSkillSmokeFailure, verifyReceipts } from "./template-skill-smoke.ts";
 import { runVaultCase, VaultSmokeFailure } from "./vault-smoke.ts";
 
 type Code =
   | ApiFailureCode
-  | "docker_host_pending"
-  | "docker_host_revoked"
-  | "docker_host_unlisted"
   | "sandbox_not_ready"
   | "modal_launch_setup_failed"
   | "invalid_configuration"
@@ -125,10 +122,6 @@ function jsonShape(value: unknown): string {
   if (Array.isArray(value)) return "array";
   return typeof value;
 }
-const dockerSmokeFailureMessages = {
-  ...DOCKER_LAUNCH_FAILURE_MESSAGES,
-  image_unavailable: DOCKER_IMAGE_UNAVAILABLE_MESSAGE,
-};
 function fail(code: Code): never {
   throw new SmokeFailure(code);
 }
@@ -147,22 +140,6 @@ interface SmokeCase {
   publicSkill?: string;
   privateSkill?: string;
 }
-type DockerModelCase = Pick<SmokeCase, "org" | "model" | "modelAccountId"> & {
-  provider: "docker";
-  harness: "codex";
-  hostId: string;
-};
-type RealModelCase = SmokeCase | DockerModelCase;
-type RealModelLaunchSource = { golden: string; connections: [] } | { hostId: string };
-const smokeLaunch = {
-  modal: { ready: ["ready"], waitForRecoveredSetup: true, failureReason: modalSmokeSetupReason },
-  docker: {
-    ready: ["ready", "running"],
-    waitForRecoveredSetup: false,
-    failureReason: (reason: unknown) =>
-      Object.entries(dockerSmokeFailureMessages).find(([, message]) => message === reason)?.[0],
-  },
-};
 interface SmokeIo {
   fetch: (url: string, init: RequestInit, receipt?: "admission") => Promise<Response>;
   sleep: (ms: number) => Promise<void>;
@@ -371,7 +348,7 @@ async function runPostDeploySmoke(env: NodeJS.ProcessEnv, args: readonly string[
     error?: unknown,
     elapsedMs?: number,
     lane?: Lane,
-    provider?: RealModelCase["provider"],
+    provider?: SmokeCase["provider"],
   ) {
     io.out(
       JSON.stringify({
@@ -415,7 +392,7 @@ async function runPostDeploySmoke(env: NodeJS.ProcessEnv, args: readonly string[
   const githubRefresh = args.includes("--github-refresh");
   const expiry = args.includes("--expiry");
   const realModel = args.includes("--real-model");
-  let realModelCases: { item: RealModelCase; source: RealModelLaunchSource }[] = [];
+  let realModelCases: SmokeCase[] = [];
   try {
     if (env.ARMADA_SMOKE !== "create_real_compute") fail("compute_opt_in_required");
     if (
@@ -473,38 +450,25 @@ async function runPostDeploySmoke(env: NodeJS.ProcessEnv, args: readonly string[
     const parsed: unknown = JSON.parse(env.ARMADA_SMOKE_CASES);
     if (!Array.isArray(parsed) || parsed.length === 0 || parsed.length > 8) fail("invalid_configuration");
     const modalCases = [];
-    const dockerCases = [];
+    let skippedHostCases = false;
     for (const item of parsed) {
       if (isSandboxPlacementProvider(item?.provider) && capabilities(item.provider).launchSource === "host")
-        dockerCases.push(item);
+        skippedHostCases = true;
       else modalCases.push(item);
     }
+    if (skippedHostCases) io.out(DOCKER_STAGING_NOTICE);
     if (!modalCases.length) fail("invalid_configuration");
     if (realModel) {
       const modal = modalCases.filter((item) => item?.harness === "codex");
-      const host = dockerCases[0];
       if (
         modal.length !== 1 ||
-        dockerCases.length !== 1 ||
-        host.harness !== "codex" ||
-        [host.org, host.hostId, host.modelAccountId].some(
-          (value) => typeof value !== "string" || !SANDBOX_ID.test(value),
-        ) ||
-        typeof host.model !== "string" ||
-        !host.model.trim() ||
         [modal[0].org, modal[0].modelAccountId].some((value) => typeof value !== "string" || !SANDBOX_ID.test(value)) ||
-        [modal[0].modelAccountId, host.modelAccountId].some(
-          (account) => account.toLowerCase() === modal[0].scriptedModelAccountId?.toLowerCase(),
-        ) ||
-        [host.model, modal[0].model].some(
-          (model) => typeof model !== "string" || model.trim().toLowerCase() === "scripted",
-        )
+        modal[0].modelAccountId.toLowerCase() === modal[0].scriptedModelAccountId?.toLowerCase() ||
+        typeof modal[0].model !== "string" ||
+        modal[0].model.trim().toLowerCase() === "scripted"
       )
         fail("invalid_configuration");
-      realModelCases = [
-        { item: modal[0], source: { golden: modal[0].golden, connections: [] } },
-        { item: host, source: { hostId: host.hostId } },
-      ];
+      realModelCases = [modal[0]];
     }
     for (const item of modalCases) {
       if (
@@ -600,7 +564,7 @@ async function runPostDeploySmoke(env: NodeJS.ProcessEnv, args: readonly string[
     );
   }
   /** Each concurrent unit owns its cleanup flag; one unit's cleanup never moves another unit's deadline. */
-  function createLane(provider: RealModelCase["provider"], lane: Lane) {
+  function createLane(provider: SmokeCase["provider"], lane: Lane) {
     const budgets = deadlinesFor(deadlineTable, provider, lane);
     let cleaning = false;
     let stepUntil: number | undefined;
@@ -879,7 +843,7 @@ async function runPostDeploySmoke(env: NodeJS.ProcessEnv, args: readonly string[
     if (args.every((arg) => arg === "--vault")) return vaultPassed;
   }
   /** One concurrent sandbox unit; every receipt carries its case and lane so interleaved output stays attributable. */
-  function unit(index: number, provider: RealModelCase["provider"], lane: Lane) {
+  function unit(index: number, provider: SmokeCase["provider"], lane: Lane) {
     const out = (line: string) => io.out(JSON.stringify({ ...JSON.parse(line), case: index, lane }));
     return {
       ...createLane(provider, lane),
@@ -942,7 +906,7 @@ async function runPostDeploySmoke(env: NodeJS.ProcessEnv, args: readonly string[
     );
   }
   function launchWithObservation<T>(
-    item: RealModelCase,
+    item: SmokeCase,
     body: object,
     timeoutMs: number,
     request: ReturnType<typeof createLane>["request"],
@@ -955,7 +919,6 @@ async function runPostDeploySmoke(env: NodeJS.ProcessEnv, args: readonly string[
     const path = "sandbox/launch";
     const recover = options?.recover;
     const requestKey = `post-deploy-smoke:${crypto.randomUUID()}`;
-    const launch = smokeLaunch[item.provider];
     return launches.track(path, async (record) => {
       const launchBody = {
         ...body,
@@ -1011,11 +974,7 @@ async function runPostDeploySmoke(env: NodeJS.ProcessEnv, args: readonly string[
                 record({ sandbox: row });
                 await io.recordSandbox?.(launchBody.org, row.id, requestKey, item.provider);
               }
-              if (
-                row.id !== observedId ||
-                (!launch.ready.includes(row.status) && !(recover && row.status === "failed"))
-              )
-                return;
+              if (row.id !== observedId || (row.status !== "ready" && !(recover && row.status === "failed"))) return;
               if (!recover) return { sandbox: row } as T;
               return recover(row.id, requestKey, until).catch((readError: unknown) => {
                 if (readError instanceof SmokeFailure && readError.code === "modal_launch_setup_failed")
@@ -1069,8 +1028,8 @@ async function runPostDeploySmoke(env: NodeJS.ProcessEnv, args: readonly string[
     : [];
   const expiryUnits = expiry ? cases.map((item, index) => expiryUnit(index, item)) : [];
   if (expiry && args.length === 1) return settled(expiryUnits);
-  const modelUnits = realModelCases.map(({ item, source }, index) =>
-    accountSlot(item.modelAccountId.toLowerCase(), () => realModelUnit(index, item, source)),
+  const modelUnits = realModelCases.map((item, index) =>
+    accountSlot(item.modelAccountId.toLowerCase(), () => realModelUnit(index, item)),
   );
   if (realModel && args.length === 1) return settled(modelUnits);
   // This mode is independently runnable; combined staging runs keep the existing
@@ -1118,7 +1077,7 @@ async function runPostDeploySmoke(env: NodeJS.ProcessEnv, args: readonly string[
   return (
     (await settled([...modelUnits, ...templateUnits, ...expiryUnits, ...scopedUnits, ...lifecycleUnits])) && vaultPassed
   );
-  async function realModelUnit(index: number, item: RealModelCase, source: RealModelLaunchSource) {
+  async function realModelUnit(index: number, item: SmokeCase) {
     const { request, withCleanup, withStepDeadline, step, out, budgets, poll } = unit(
       index,
       item.provider,
@@ -1142,11 +1101,6 @@ async function runPostDeploySmoke(env: NodeJS.ProcessEnv, args: readonly string[
     out(JSON.stringify({ step: "real_model", model: "real", provider: item.provider }));
     try {
       await step("real_model_launch", async () => {
-        if ("hostId" in source) {
-          const inventory = await request("docker/hosts/list", { org: item.org.toLowerCase() }, undefined, 5_000);
-          const refusal = smokeHostRefusal(inventory, source.hostId);
-          if (refusal) fail(refusal);
-        }
         const { result } = await launchWithObservation<{ sandbox: { id: string } }>(
           item,
           {
@@ -1156,7 +1110,8 @@ async function runPostDeploySmoke(env: NodeJS.ProcessEnv, args: readonly string[
             credentialId: item.modelAccountId,
             visibility: "private",
             ttlSeconds: 1800,
-            ...source,
+            golden: item.golden,
+            connections: [],
           },
           budgets.real_model_launch ?? TEMPLATE_LAUNCH_TIMEOUT_MS,
           request,
@@ -1181,7 +1136,7 @@ async function runPostDeploySmoke(env: NodeJS.ProcessEnv, args: readonly string[
                 terminal = result;
                 fail("sandbox_not_ready");
               }
-              return smokeLaunch[item.provider].ready.includes(result.status);
+              return result.status === "ready";
             },
             { step: readinessStep },
           );
@@ -1193,7 +1148,7 @@ async function runPostDeploySmoke(env: NodeJS.ProcessEnv, args: readonly string[
               const runtimeReason = Object.entries(RUNTIME_STARTUP_FAILURES).find(
                 ([, message]) => message === statusReason,
               )?.[0];
-              const providerReason = smokeLaunch[item.provider].failureReason(statusReason);
+              const providerReason = modalSmokeSetupReason(statusReason);
               statusResponse = {
                 status,
                 providerState:
@@ -1563,11 +1518,7 @@ async function runPostDeploySmoke(env: NodeJS.ProcessEnv, args: readonly string[
         if (typeof parent?.id === "string" && parent.id) sandboxId = parent.id;
         if (!sandboxId || result.promptId) fail("invalid_response");
         hasAdmissionReceipt = acceptsAdmission && !!parseLaunchAdmissionReceipt(item.provider, result);
-        if (
-          !scoped &&
-          !defaultSkills &&
-          (hasAdmissionReceipt || (recovered && smokeLaunch[item.provider].waitForRecoveredSetup))
-        )
+        if (!scoped && !defaultSkills && (hasAdmissionReceipt || recovered))
           launchSetupUntil = recoveryUntil ?? Math.min(deadline, io.now() + launchBudget);
         if (!recovered && parent?.provider !== item.provider && !hasAdmissionReceipt) fail("invalid_response");
         if (requiresLaunchReceipt && !hasAdmissionReceipt && result.golden?.id !== item.goldenId)

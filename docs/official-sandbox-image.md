@@ -59,8 +59,8 @@ the coordinator must verify on the owner's host:
    confirm a new snapshot uses the deployed version while the old one still
    launches. Nothing should rebuild automatically on upgrade.
 
-Staging acceptance covers owner-enabled Modal and Docker probes only; Boat is
-not part of the release gate. Any Boat production verification is coordinator-only
+Automatic staging acceptance covers Modal only. Docker probes run on demand, at a
+time agreed with the host's owner; Boat is not part of the release gate. Any Boat production verification is coordinator-only
 and separate from this Docker image acceptance. Workers do not publish, deploy,
 apply migrations or operate the owner's host.
 
