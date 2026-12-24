@@ -17,12 +17,11 @@ export function childKey(key: string, parent: Parent, request: string) {
   return `actor:${parent.id}:${digest}:${childSignature(key, parent, digest)}`;
 }
 
-/** The parent that signed a child launch request key, or null when the key is not an intact actor child key. */
-export function signedChildParent(key: string, clientKey: string, orgId: string, ownerId: string): Parent | null {
+export function signedChildParent(key: string, clientKey: string, orgId: string, ownerId: string) {
   const [prefix, id, digest, signature, extra] = clientKey.split(":");
   if (prefix !== "actor" || extra !== undefined || !id || !digest || !signature || !/^[a-f0-9]{64}$/.test(signature))
     return null;
-  const parent = { id, orgId, ownerId };
+  const parent: Parent = { id, orgId, ownerId };
   const expected = childSignature(key, parent, digest);
   return timingSafeEqual(Buffer.from(signature, "hex"), Buffer.from(expected, "hex")) ? parent : null;
 }

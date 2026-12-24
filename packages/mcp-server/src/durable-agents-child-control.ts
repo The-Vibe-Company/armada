@@ -11,7 +11,6 @@ import type { Actor } from "./durable-agents-store.ts";
 const childPath = /^\/api\/v1\/actors\/self\/children\/([^/]+)(\/stop)?$/;
 const notFound = () => new VaultError("not_found", "Child not found.");
 
-/** The child operation a path names, or null when it names none. */
 export function childRoute(pathname: string, method: string) {
   const match = childPath.exec(pathname);
   if (!match) return null;
@@ -20,16 +19,11 @@ export function childRoute(pathname: string, method: string) {
   return { operation, id: match[1]! };
 }
 
-/**
- * Reads or stops one child of the authenticated actor. Only a sandbox launched through an intact,
- * actor-signed launch request of this actor, organization and owner is a child; anything else is
- * the same `not_found`. The work runs through the shared sandbox status and stop tools as the owner.
- */
 export async function childControl(
   { key, sql, options }: { key: string; sql: Sql; options: ControlOptions },
   actor: Actor,
   { operation, id }: NonNullable<ReturnType<typeof childRoute>>,
-): Promise<Response> {
+) {
   const headers = { "Cache-Control": "no-store" };
   try {
     if (!ops.selfReadChild.input.path.id.safeParse(id).success) throw notFound();

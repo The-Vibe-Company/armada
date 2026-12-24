@@ -39,6 +39,8 @@ test("Durable Agent and actor self routes preserve authenticated requests throug
       ["POST", "actors/self/emit", ""],
       ["POST", "actors/self/children", ""],
       ["POST", "actors/self/idle", ""],
+      ["GET", `actors/self/children/${id}`, ""],
+      ["POST", `actors/self/children/${id}/stop`, ""],
     ] as const) {
       const request = `${method} ${route}`;
       expect((await send(method, route, search)).status, request).toBe(204);
@@ -63,6 +65,10 @@ test("Durable Agent and actor self routes preserve authenticated requests throug
       ["GET", "actors/self/idle"],
       ["POST", "actors/other/emit"],
       ["POST", "actors/self/unknown"],
+      ["GET", "actors/self/children/not-a-uuid"],
+      ["POST", `actors/self/children/${id}`],
+      ["GET", `actors/self/children/${id}/stop`],
+      ["POST", `actors/self/children/${id}/stop/extra`],
     ] as const) {
       expect((await send(method, route)).status, `${method} ${route}`).toBe(404);
     }

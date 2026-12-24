@@ -138,7 +138,6 @@ export const sandboxListMetadata = z.object({
   canManage: z.boolean(),
 });
 
-/** `ModelRateLimit` (`packages/core/src/model-rate-limit.ts`): model provider retry evidence of one turn. */
 export const modelRateLimitOutput = z.object({
   retryCount: z.number(),
   delayMs: z.number(),

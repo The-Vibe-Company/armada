@@ -65,7 +65,6 @@ async function children() {
     );
     return { ...actor, bearer: token(key, actor, 0) };
   };
-  /** A Boat runtime sandbox; a child of `owner` when one is given, else an ordinary sandbox. */
   const sandbox = async (owner?: { id: string; orgId: string; ownerId: string }, status = "running") => {
     const native = await boat.provider.fork({ from: "snapshot" } as never);
     const id = crypto.randomUUID();
