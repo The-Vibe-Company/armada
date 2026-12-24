@@ -1,5 +1,12 @@
 # Changelog
 
+## [14.27.4](https://github.com/The-Vibe-Company/armada/compare/v14.27.3...v14.27.4) (2026-12-24)
+
+
+### Bug Fixes
+
+* **server:** terminate a snapshot sandbox whose repository refresh is refused ([#4834](https://github.com/The-Vibe-Company/armada/issues/4834)) ([2a2ee05](https://github.com/The-Vibe-Company/armada/commit/2a2ee054347c26c9fbf839dbb3c39e844faaa800))
+
 ## [14.27.3](https://github.com/The-Vibe-Company/armada/compare/v14.27.2...v14.27.3) (2026-12-24)
 
 
