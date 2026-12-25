@@ -2528,6 +2528,108 @@ test("a replacement Modal setup claimant replays workspace commands before admit
   expect(await turns()).toHaveLength(1);
 });
 
+test.each(["credential_outage", "refused"] as const)(
+  "a resumed Modal setup keeps the original GitHub credential state of a replayed repository refresh (%s)",
+  async (outcome) => {
+    const { f, id, makeRunner, activeRuntime } = await modalLaunchFixture(await modalAdmissionFixture());
+    const launch = makeRunner();
+    expect(await launch.reconcileOne(signal)).toBe(true);
+    await launch.drain();
+
+    const { runtimeToken, epoch } = activeRuntime();
+    const authority = createRuntimeEnrolments(f.sql, launchEncryptionKey);
+    const queue = createAccountTurnQueue(f.sql, launchEncryptionKey);
+    await f.db.query(
+      `insert into github_connections(user_id,github_id,login,name,refresh_token_enc,access_token_enc,access_expires_at)
+       values($1,123,'owner','Owner',$2,$2,'2100-01-01')`,
+      [f.people.owner, await encryptSecret("fixture", launchEncryptionKey)],
+    );
+    const commandsSeen: string[] = [];
+    const runSetup = async (interrupt: boolean) => {
+      const bridge = createRuntimeCommands(authority, launchEncryptionKey, {
+        now: () => 0,
+        async wait() {
+          const { command } = await bridge.next(runtimeToken, epoch);
+          if (!command) throw new Error("Expected a runtime command.");
+          commandsSeen.push(command.op === "workspaceExec" ? command.input.phase : command.op);
+          if (interrupt && command.op === "workspaceExec") throw Error("Worker lost while the refresh was pending.");
+          const result =
+            command.op === "health"
+              ? { ready: true, generation: epoch, workspaceVersion: 1 }
+              : command.op === "configureGitHub"
+                ? { acknowledged: true }
+                : {
+                    detached: false,
+                    exitCode: 75,
+                    stdout: "",
+                    stderr:
+                      "fatal: could not read Username for 'https://github.com': terminal prompts disabled\nARMADA_REPOSITORY_FETCH_FAILED",
+                  };
+          await bridge.complete(runtimeToken, epoch, {
+            epoch,
+            requestId: command.requestId,
+            status: 200,
+            body: { version: 1, requestId: command.requestId, result },
+          });
+        },
+      });
+      // The original attempt sees a GitHub outage only in the outage case; the resumed one always reaches GitHub.
+      const reachable = !interrupt || outcome === "refused";
+      const github = createRuntimeGitHub({
+        sql: f.sql,
+        key: launchEncryptionKey,
+        origin: "https://armada.test",
+        commands: bridge,
+        github: {
+          store: createSqlVaultStore(f.sql),
+          encryptionKey: launchEncryptionKey,
+          app: { clientId: "app", clientSecret: "fixture" },
+          fetch: Object.assign(
+            async () => {
+              if (!reachable) throw Error("GitHub is unreachable.");
+              return Response.json({ id: 123, login: "owner", name: "Owner" });
+            },
+            { preconnect: () => {} },
+          ),
+        },
+      });
+      const lane = await modalFirstTurnLane(f, queue, bridge, github);
+      expect(await lane.reconcileOne(signal)).toBe(true);
+      await lane.drain();
+    };
+
+    await runSetup(true);
+    expect(commandsSeen).toEqual(
+      outcome === "refused" ? ["health", "configureGitHub", "repository"] : ["health", "repository"],
+    );
+    await f.db.query("update jobs set lease_until='-infinity' where sandbox_id=$1 and kind=$2", [
+      id,
+      MODAL_INITIAL_TURN,
+    ]);
+    await runSetup(false);
+    expect(commandsSeen.at(-1)).toBe("repository");
+    expect(commandsSeen).not.toContain("init");
+
+    const setup = await f.db.query(
+      "select state,outcome->>'reason' as reason from jobs where sandbox_id=$1 and kind=$2",
+      [id, MODAL_INITIAL_TURN],
+    );
+    expect(setup.rows).toEqual([{ state: "failed", reason: "modal_initial_turn_workspace_refused" }]);
+    const sandboxRow = await f.db.query(
+      "select status::text,stop_requested_at is not null as stopping from sandboxes where id=$1",
+      [id],
+    );
+    const stops = await f.db.query("select state from jobs where sandbox_id=$1 and kind='stop'", [id]);
+    if (outcome === "credential_outage") {
+      expect(sandboxRow.rows).toEqual([{ status: "ready", stopping: false }]);
+      expect(stops.rows).toEqual([]);
+    } else {
+      expect(sandboxRow.rows).toEqual([{ status: "failed", stopping: true }]);
+      expect(stops.rows).toEqual([{ state: "queued" }]);
+    }
+  },
+);
+
 test("Modal setup recovers private skill installation after credential rotation", async () => {
   const admission = await modalAdmissionFixture();
   const reference = "tool@1.0.0";

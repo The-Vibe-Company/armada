@@ -96,7 +96,13 @@ async function fixture() {
     undefined,
     {
       execEnv: { HOME: home, PATH: "/usr/bin:/bin" },
-      readableVariables: { APP_REGION: "eu-west" },
+      readableVariables: {
+        APP_REGION: "eu-west",
+        GIT_CONFIG_COUNT: "1",
+        GIT_CONFIG_KEY_0: "http.proxy",
+        GIT_CONFIG_VALUE_0: "http://proxy.invalid",
+        GIT_SSH_COMMAND: "false",
+      },
       workspaceHost: processes.host,
     },
   );
@@ -146,7 +152,7 @@ test("private workspace command replay runs once without starting inference", as
     expect(first).toMatchObject({ result: { exitCode: 0, detached: false, timedOut: false } });
     expect(await (await f.step("init", command, f.home)).json()).toEqual(first);
     expect(f.processes.launches()).toBe(1);
-    expect(f.processes.environment()?.APP_REGION).toBe("eu-west");
+    expect(f.processes.environment()).toMatchObject({ APP_REGION: "eu-west", GIT_CONFIG_COUNT: "1" });
     expect(f.starts()).toBe(0);
     expect(
       f.journal
@@ -158,6 +164,22 @@ test("private workspace command replay runs once without starting inference", as
             (e.event.data as { status: string }).status !== "running",
         ),
     ).toHaveLength(1);
+  } finally {
+    await f.close();
+  }
+});
+test("repository refresh runs with the controlled exec environment, without model readables", async () => {
+  const f = await fixture();
+  try {
+    const pending = f.step("repository", "git fetch", f.home, "repository");
+    await f.processes.started;
+    f.processes.close();
+    expect(await (await pending).json()).toMatchObject({ result: { exitCode: 0 } });
+    const env = f.processes.environment() ?? {};
+    expect(env).toMatchObject({ HOME: f.home, GIT_TERMINAL_PROMPT: "0" });
+    expect(Object.keys(env).filter((key) => key === "APP_REGION" || key.startsWith("GIT_"))).toEqual([
+      "GIT_TERMINAL_PROMPT",
+    ]);
   } finally {
     await f.close();
   }
