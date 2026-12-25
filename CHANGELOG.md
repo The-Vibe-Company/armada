@@ -1,5 +1,12 @@
 # Changelog
 
+## [14.28.1](https://github.com/The-Vibe-Company/armada/compare/v14.28.0...v14.28.1) (2026-12-25)
+
+
+### Bug Fixes
+
+* **runtime:** isolate repository refresh from model Git variables and keep credential state on setup resume ([#4838](https://github.com/The-Vibe-Company/armada/issues/4838)) ([56df47a](https://github.com/The-Vibe-Company/armada/commit/56df47a8e54d92bfd0096ea180bb653946a72ae4))
+
 ## [14.28.0](https://github.com/The-Vibe-Company/armada/compare/v14.27.4...v14.28.0) (2026-12-24)
 
 
