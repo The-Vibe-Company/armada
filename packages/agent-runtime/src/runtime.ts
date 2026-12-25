@@ -643,8 +643,6 @@ export class Runner {
       workspaceEvent("running");
       const work = (async () => {
         await this.execution.prepareWorkspace?.();
-        // Repository refresh runs Armada's own Git commands: model readables (proxy, URL rewrite, Git config)
-        // must not change their transport or turn an access refusal into a network failure.
         const env = input.phase === "repository" ? this.execEnvironment : this.workspaceEnvironment;
         return executeWorkspace(input, this.journal, env, signal, this.execution.workspaceHost);
       })();

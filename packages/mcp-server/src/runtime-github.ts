@@ -629,9 +629,6 @@ export function createRuntimeGitHub(options: {
       ...(access.expiresAt ? { tokenExpiresAt: access.expiresAt.toISOString() } : {}),
     };
   }
-  /** A resumed launch replays its recorded repository refresh and must not prepare GitHub again. A capability
-   * delivered for this epoch proves the refresh ran with managed credentials. Otherwise only a definite
-   * missing or revoked connection counts; any other state stays unavailable, never a proven refusal. */
   async function launchAccess(caller: Caller, id: string, assertClaim?: (tx: Sql) => Promise<void>) {
     const s = await owner(caller, id);
     const delivered = await authority.withOwner(id, s.ownerId, async (tx, scope) => {

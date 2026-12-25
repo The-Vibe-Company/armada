@@ -2573,7 +2573,6 @@ test.each(["credential_outage", "refused"] as const)(
           });
         },
       });
-      // The original attempt sees a GitHub outage only in the outage case; the resumed one always reaches GitHub.
       const reachable = !interrupt || outcome === "refused";
       const github = createRuntimeGitHub({
         sql: f.sql,
