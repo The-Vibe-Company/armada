@@ -629,5 +629,28 @@ export function createRuntimeGitHub(options: {
       ...(access.expiresAt ? { tokenExpiresAt: access.expiresAt.toISOString() } : {}),
     };
   }
-  return { prepare, prepareTurn, prepareLaunch, status, preflight, preflightRepositories, route };
+  async function launchAccess(caller: Caller, id: string, assertClaim?: (tx: Sql) => Promise<void>) {
+    const s = await owner(caller, id);
+    const delivered = await authority.withOwner(id, s.ownerId, async (tx, scope) => {
+      await assertClaim?.(tx);
+      const { rows } = await tx.query(
+        "select 1 from runtime_github_capabilities where sandbox_id=$1 and epoch=$2 and delivered_at is not null",
+        [id, scope.epoch],
+      );
+      return rows.length > 0;
+    });
+    if (delivered)
+      return {
+        status: "connected" as const,
+        login: (await options.github.store.getGitHubConnection(s.ownerId))?.login ?? "",
+      };
+    const access = await resolveGitHubAccess({ ...options.github, caller: "managed_runtime" }, s.ownerId);
+    if (access.status === "not_connected") return { status: access.status, message: GITHUB_CALLER_NOT_CONNECTED };
+    if (access.status === "revoked") return { status: access.status, message: access.message };
+    return {
+      status: "unavailable" as const,
+      message: "GitHub access for this launch could not be confirmed. Launch again shortly.",
+    };
+  }
+  return { prepare, prepareTurn, prepareLaunch, launchAccess, status, preflight, preflightRepositories, route };
 }

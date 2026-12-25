@@ -633,7 +633,7 @@ export function createModalInitialTurnJob(
   environment: Pick<ReturnType<typeof createGoldenRuntimeEnvironment>, "deliver">,
   commands: Parameters<typeof runtimeAgentFor>[0],
   prepareMcp: RuntimeMcp["prepare"],
-  github?: Pick<RuntimeGitHub, "prepareLaunch">,
+  github?: Pick<RuntimeGitHub, "prepareLaunch" | "launchAccess">,
   restoreScopedAccess?: RestoreScopedRuntimeAccess,
 ) {
   const runtime = createRuntimeEnrolments(sql, encryptionKey);
@@ -836,7 +836,7 @@ export function createModalInitialTurnJob(
           },
           agent,
           epoch,
-          workspaceStarted ? undefined : github,
+          github && workspaceStarted ? { prepareLaunch: github.launchAccess } : github,
           {
             trackPushes: true,
             healthRequestId: `workspace_health_${job.id}_${epoch}`,

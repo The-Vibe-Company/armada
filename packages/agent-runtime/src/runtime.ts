@@ -643,7 +643,8 @@ export class Runner {
       workspaceEvent("running");
       const work = (async () => {
         await this.execution.prepareWorkspace?.();
-        return executeWorkspace(input, this.journal, this.workspaceEnvironment, signal, this.execution.workspaceHost);
+        const env = input.phase === "repository" ? this.execEnvironment : this.workspaceEnvironment;
+        return executeWorkspace(input, this.journal, env, signal, this.execution.workspaceHost);
       })();
       this.commands.add(work);
       try {
