@@ -73,6 +73,7 @@ export function launchctl(
     if (await loaded()) await run("bootout", target());
   };
   return {
+    active: loaded,
     async install() {
       await run("enable", target());
       await run("bootstrap", domain(), plist);

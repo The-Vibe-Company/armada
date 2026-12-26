@@ -2398,6 +2398,23 @@ test.each([
   },
 );
 
+test("unregister gives fixed guidance for pinned actors and preserves other host refusals", async () => {
+  const state = fixture().state();
+  const denied = (status: number, body?: unknown) =>
+    httpApi((async (_url, _init) =>
+      body === undefined ? new Response(null, { status }) : Response.json(body, { status })) as typeof fetch);
+  const refusal = denied(409, { error: { message: "private diagnostic" } });
+  for (const api of [refusal, denied(409)])
+    await expect(api.unregister(state)).rejects.toThrow(
+      /^Archive any actors pinned to this host, wait for cleanup, then retry uninstall\.$/,
+    );
+  await expect(refusal.poll(state)).rejects.toThrow(/^Host request denied$/);
+  await expect(denied(401, {}).unregister(state)).rejects.toThrow(/^Host request denied$/);
+  await expect(denied(409, { error: { code: "docker_host_upgrade_required" } }).unregister(state)).rejects.toThrow(
+    /^Host request denied$/,
+  );
+});
+
 test("unregister distinguishes a pending drain from confirmed revocation and rejects unknown responses", async () => {
   const state = fixture().state();
   for (const result of [false, true]) {

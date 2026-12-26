@@ -9,6 +9,8 @@ import {
   createManagedUpdater,
   installService,
   instanceName,
+  inventory,
+  removeDrainedInstallation,
   removeInstallation,
   type ServicePreflightIo,
   servicePreflight,
@@ -17,6 +19,73 @@ import {
   upgradeService,
   validateInstallation,
 } from "../src/service.ts";
+
+const registration = {
+  installationId: "11111111-1111-1111-1111-111111111111",
+  hostId: "22222222-2222-2222-2222-222222222222",
+};
+
+test.each(["machine", "durable"])(
+  "managed inventory detects only %s volumes on the exact host and installation",
+  async (kind) => {
+    const labels = [
+      `label=dev.armada.${kind}.installation=${registration.installationId}`,
+      `label=dev.armada.${kind}.host=${registration.hostId}`,
+    ];
+    const cli = {
+      async run(args: readonly string[]) {
+        if (args[1] !== "ls") throw new Error("Unexpected Docker mutation");
+        const filters = args.filter((_, i) => args[i - 1] === "--filter");
+        const matches = args[0] === "volume" && filters.every((filter) => labels.includes(filter));
+        return { exitCode: 0, stdout: matches ? "detached-volume\n" : "" };
+      },
+    };
+    expect(await inventory(registration, cli)).toEqual({ running: 0, empty: false });
+    for (const key of ["hostId", "installationId"]) {
+      const other = { ...registration, [key]: "33333333-3333-3333-3333-333333333333" };
+      expect(await inventory(other, cli)).toEqual({ running: 0, empty: true });
+    }
+  },
+);
+
+test("managed status counts only running containers and any observed container blocks removal", async () => {
+  const filters = [
+    "--filter",
+    `label=dev.armada.machine.installation=${registration.installationId}`,
+    "--filter",
+    `label=dev.armada.machine.host=${registration.hostId}`,
+  ];
+  for (const [running, all, count] of [
+    ["a\nb\n", "a\nb\nc\n", 2],
+    ["", "c\n", 0],
+    ["a\n", "", 1],
+  ] as const) {
+    const calls: string[][] = [];
+    const local = await inventory(registration, {
+      async run(args) {
+        if (args[0] !== "container") return { exitCode: 0, stdout: "" };
+        calls.push([...args]);
+        return { exitCode: 0, stdout: args.includes("--all") ? all : running };
+      },
+    });
+    expect(local).toEqual({ running: count, empty: false });
+    expect(calls).toEqual([
+      ["container", "ls", ...filters, "--format", "{{.ID}}"],
+      ["container", "ls", "--all", ...filters, "--format", "{{.ID}}"],
+    ]);
+  }
+});
+
+test("a nonzero exit from any inventory listing makes removal unsafe", async () => {
+  for (const failure of [1, 2, 3, 4]) {
+    let calls = 0;
+    await expect(
+      inventory(registration, {
+        run: async () => ({ exitCode: ++calls === failure ? 1 : 0, stdout: "" }),
+      }),
+    ).rejects.toThrow(/^Docker inventory unavailable; no cleanup performed\.$/);
+  }
+});
 
 test("servicePreflight checks docker, flock, systemctl, and linger in order and succeeds when ready", async () => {
   const home = await mkdtemp(join(tmpdir(), "armada-preflight-"));
@@ -186,7 +255,7 @@ test("managed service persists registration and refuses cleanup of unknown files
   }
 });
 
-async function upgradeFixture(instance?: string) {
+async function upgradeFixture(instance?: string, activeState = "active") {
   const fixtureDirectory =
     process.platform === "linux"
       ? await access("/dev/shm", constants.W_OK | constants.X_OK).then(
@@ -242,6 +311,7 @@ async function upgradeFixture(instance?: string) {
     },
     service: async (args) => {
       events.push(args.join(" "));
+      if (args.includes("--property=ActiveState")) return activeState;
     },
   };
   return {
@@ -263,6 +333,121 @@ async function upgradeFixture(instance?: string) {
     io,
   };
 }
+
+const serviceStateQuery = "systemctl --user show armada-docker-host.service --property=ActiveState --value";
+
+test.each([
+  ["present", 1],
+  ["unknown", 1],
+  ["present", 2],
+  ["unknown", 2],
+] as const)("uninstall preserves the service and files when actor state is %s on scan %i", async (result, scan) => {
+  const f = await upgradeFixture();
+  try {
+    let scans = 0;
+    const cli = {
+      async run(args: readonly string[]) {
+        if (args.includes(`label=dev.armada.durable.host=${f.state.hostId}`) && ++scans === scan) {
+          if (result === "unknown") throw new Error("private diagnostic");
+          return { exitCode: 0, stdout: "sleeping-actor-volume\n" };
+        }
+        return { exitCode: 0, stdout: "" };
+      },
+    };
+    await expect(removeDrainedInstallation(f.store, f.state, undefined, { ...f.io, cli })).rejects.toThrow(
+      result === "present"
+        ? /^Host resources remain after drain/
+        : /^Docker inventory unavailable; no cleanup performed\.$/,
+    );
+    expect(scans).toBe(scan);
+    expect(f.events).toEqual(
+      scan === 1
+        ? []
+        : [
+            serviceStateQuery,
+            "systemctl --user stop armada-docker-host.service",
+            "lock",
+            "unlock",
+            "systemctl --user start armada-docker-host.service",
+          ],
+    );
+    await validateInstallation(await f.store.load(), f.home);
+  } finally {
+    await rm(f.home, { recursive: true, force: true });
+  }
+});
+
+test.each([
+  ["inactive", "Docker inventory unavailable", ["lock", "unlock"]],
+  ["activating", "Cannot confirm Docker host service state", []],
+] as const)("uninstall leaves a service in state %s untouched on uncertainty", async (state, reason, events) => {
+  const f = await upgradeFixture(undefined, state);
+  try {
+    await expect(
+      removeDrainedInstallation(f.store, f.state, undefined, {
+        ...f.io,
+        cli: { run: async () => ({ exitCode: f.events.includes("lock") ? 1 : 0, stdout: "" }) },
+      }),
+    ).rejects.toThrow(reason);
+    expect(f.events).toEqual([serviceStateQuery, ...events]);
+    await validateInstallation(await f.store.load(), f.home);
+  } finally {
+    await rm(f.home, { recursive: true, force: true });
+  }
+});
+
+test("the locked uninstall check cannot remove or start a different host registration", async () => {
+  const f = await upgradeFixture();
+  try {
+    const store = {
+      ...f.store,
+      load: async () => (f.events.includes("lock") ? { ...f.state, hostId: registration.hostId } : f.state),
+    };
+    await expect(
+      removeDrainedInstallation(store, f.state, undefined, {
+        ...f.io,
+        cli: { run: async () => ({ exitCode: 0, stdout: "" }) },
+      }),
+    ).rejects.toThrow("Installation identity changed");
+    expect(f.events).toEqual([serviceStateQuery, "systemctl --user stop armada-docker-host.service", "lock", "unlock"]);
+    await validateInstallation(await f.store.load(), f.home);
+  } finally {
+    await rm(f.home, { recursive: true, force: true });
+  }
+});
+
+test("a drained installation is removed after both inventories confirm cleanup", async () => {
+  const instance = "f".repeat(64);
+  const f = await upgradeFixture(instance);
+  try {
+    await removeDrainedInstallation(f.store, f.state, instance, {
+      ...f.io,
+      cli: {
+        async run(args) {
+          if (args[0] === "volume")
+            f.events.push(args.includes(`label=dev.armada.durable.host=${f.state.hostId}`) ? "actors" : "homes");
+          return { exitCode: 0, stdout: "" };
+        },
+      },
+    });
+    expect(f.events).toEqual([
+      "homes",
+      "actors",
+      `systemctl --user show armada-docker-host@${instance}.service --property=ActiveState --value`,
+      `systemctl --user stop armada-docker-host@${instance}.service`,
+      "lock",
+      "homes",
+      "actors",
+      "unlock",
+      `systemctl --user disable --now armada-docker-host@${instance}.service`,
+      "systemctl --user daemon-reload",
+    ]);
+    for (const path of [f.unitFile, f.directory, f.binary])
+      await expect(lstat(path)).rejects.toMatchObject({ code: "ENOENT" });
+  } finally {
+    await rm(f.home, { recursive: true, force: true });
+  }
+});
 
 test.each(["before swap", "after swap"])(
   "an interrupted upgrade %s accepts the old/pending digest and can finalize a later verified upgrade",

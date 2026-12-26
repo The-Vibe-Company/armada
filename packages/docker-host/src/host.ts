@@ -229,8 +229,11 @@ export async function fileStore(directory: string, platform = process.platform, 
   return store;
 }
 class HostRequestDenied extends Error {
-  constructor(readonly status: number) {
-    super("Host request denied");
+  constructor(
+    readonly status: number,
+    message = "Host request denied",
+  ) {
+    super(message);
   }
 }
 export function hostFailureClass(error: unknown) {
@@ -341,7 +344,14 @@ export function httpApi(
       body: JSON.stringify(body),
     });
     if (!response.ok) {
-      await response.body?.cancel();
+      if (endpoint === "unregister" && response.status === 409) {
+        const refusal = await readHostResponse(response).catch(() => undefined);
+        if (refusal?.error?.code !== "docker_host_upgrade_required")
+          throw new HostRequestDenied(
+            409,
+            "Archive any actors pinned to this host, wait for cleanup, then retry uninstall.",
+          );
+      } else await response.body?.cancel();
       throw new HostRequestDenied(response.status);
     }
     onResponse?.(response);
@@ -349,6 +359,9 @@ export function httpApi(
       await response.body?.cancel();
       return undefined;
     }
+    return readHostResponse(response);
+  }
+  async function readHostResponse(response: Response) {
     if (!response.body) throw new Error("Invalid host response");
     let size = 0;
     const reader = response.body.getReader();

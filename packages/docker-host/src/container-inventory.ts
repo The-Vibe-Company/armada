@@ -18,13 +18,17 @@ type Inspection = {
   Config?: { Labels?: Record<string, unknown> | null };
 };
 
-export function machineLabelFilters(state: Pick<State, "hostId" | "installationId">): string[] {
+export function installationLabelFilters(
+  state: Pick<State, "hostId" | "installationId">,
+  kind: "machine" | "durable",
+): string[] {
   if (!validId(state.hostId) || !validId(state.installationId)) throw new Error("Invalid Docker host registration");
+  const prefix = kind === "machine" ? labelPrefix : "dev.armada.durable.";
   return [
     "--filter",
-    `label=${labelPrefix}installation=${state.installationId}`,
+    `label=${prefix}installation=${state.installationId}`,
     "--filter",
-    `label=${labelPrefix}host=${state.hostId}`,
+    `label=${prefix}host=${state.hostId}`,
   ];
 }
 

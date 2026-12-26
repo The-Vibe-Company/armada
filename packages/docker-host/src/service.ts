@@ -8,9 +8,9 @@ import {
   dockerHostReleasePattern as releasePattern,
 } from "../../core/src/contract/docker-host.ts";
 import { VERSION } from "../../core/src/version.ts";
-import { machineLabelFilters } from "./container-inventory.ts";
-import { type State, type Store, serverOrigin } from "./daemon.ts";
-import { dockerCli } from "./host.ts";
+import { installationLabelFilters } from "./container-inventory.ts";
+import { type State, serverOrigin } from "./daemon.ts";
+import { dockerCli, type fileStore } from "./host.ts";
 import { launchctl, launchdPaths, launchdPlist } from "./launchd.ts";
 
 export function instanceName(instance?: string) {
@@ -94,6 +94,12 @@ function userService(io: ServiceIo, instance?: string) {
     async install() {
       await systemctl("daemon-reload");
       await systemctl("enable", "--now", name);
+    },
+    async active() {
+      const state = await io.service(["systemctl", "--user", "show", name, "--property=ActiveState", "--value"]);
+      if (state === "active") return true;
+      if (state === "inactive" || state === "failed") return false;
+      throw new Error("Cannot confirm Docker host service state. Retry uninstall.");
     },
     start: () => systemctl("start", name),
     stop: () => systemctl("stop", name),
@@ -200,16 +206,23 @@ export async function installService(state: State, instance?: string, io = local
   console.log(p.installed);
 }
 
-export async function inventory(state: State) {
-  const filters = machineLabelFilters(state);
-  const running = await dockerCli.run(["container", "ls", ...filters, "--format", "{{.ID}}"]);
-  const containers = await dockerCli.run(["container", "ls", "--all", ...filters, "--format", "{{.ID}}"]);
-  const volumes = await dockerCli.run(["volume", "ls", ...filters, "--format", "{{.Name}}"]);
-  if ([running, containers, volumes].some((r) => r.exitCode !== 0))
+export async function inventory(state: Pick<State, "installationId" | "hostId">, cli = dockerCli) {
+  const machine = installationLabelFilters(state, "machine");
+  const durable = installationLabelFilters(state, "durable");
+  async function list(args: string[]) {
+    try {
+      const result = await cli.run(args);
+      if (result.exitCode === 0) return result.stdout.trim();
+    } catch {}
     throw new Error("Docker inventory unavailable; no cleanup performed.");
+  }
+  const running = await list(["container", "ls", ...machine, "--format", "{{.ID}}"]);
+  const containers = await list(["container", "ls", "--all", ...machine, "--format", "{{.ID}}"]);
+  const homes = await list(["volume", "ls", ...machine, "--format", "{{.Name}}"]);
+  const actors = await list(["volume", "ls", ...durable, "--format", "{{.Name}}"]);
   return {
-    running: running.stdout.trim() ? running.stdout.trim().split("\n").length : 0,
-    empty: !containers.stdout.trim() && !volumes.stdout.trim(),
+    running: running ? running.split("\n").length : 0,
+    empty: !running && !containers && !homes && !actors,
   };
 }
 
@@ -581,8 +594,10 @@ export async function notifyServiceReady(required = false) {
   else if (required) throw new Error("Updated Docker host must start within its systemd user service.");
 }
 
+type ManagedStore = Pick<Awaited<ReturnType<typeof fileStore>>, "load" | "lock">;
+
 export async function upgradeService(
-  store: Pick<Store, "load"> & { lock(): Promise<() => Promise<void>> },
+  store: ManagedStore,
   server: string,
   io: UpgradeServiceIo = { ...localService(), fetch: globalThis.fetch },
   instance?: string,
@@ -660,14 +675,55 @@ export async function upgradeService(
   await verifyInstalled();
   return true;
 }
-export async function uninstallPreflight(state: State, instance?: string) {
-  await validateInstallation(state, homedir(), instance);
-  if (!(await inventory(state)).empty)
-    throw new Error("Host resources remain after drain; preserve registration files and inspect through Armada.");
+
+export async function removeDrainedInstallation(
+  store: ManagedStore,
+  drained: State,
+  instance?: string,
+  io: ServiceIo & { cli: typeof dockerCli } = { ...localService(), cli: dockerCli },
+) {
+  const service = userService(io, instance);
+  async function verifyRegistration() {
+    const state = await store.load();
+    if (
+      state.server !== drained.server ||
+      state.installationId !== drained.installationId ||
+      state.hostId !== drained.hostId
+    )
+      throw new Error("Installation identity changed; registration preserved.");
+    await validateInstallation(state, io.home, instance, io.platform);
+  }
+  async function preflight() {
+    await verifyRegistration();
+    if (!(await inventory(drained, io.cli)).empty)
+      throw new Error("Host resources remain after drain; preserve registration files and inspect through Armada.");
+  }
+
+  await preflight();
+  const active = await service.active();
+  if (active) await service.stop();
+  try {
+    let lockLost = false;
+    const unlock = await store.lock(() => {
+      lockLost = true;
+    });
+    try {
+      await preflight();
+      if (lockLost) throw new Error("Docker host lock lost. Installation preserved. Retry uninstall.");
+    } finally {
+      await unlock();
+    }
+  } catch (error) {
+    if (active) {
+      await verifyRegistration();
+      await service.start();
+    }
+    throw error;
+  }
+  await service.disable();
+  await removeInstallation(instance, io);
 }
-export async function stopService(instance?: string) {
-  await userService(localService(), instance).disable();
-}
+
 export async function removeInstallation(instance?: string, io = localService()) {
   const p = userService(io, instance);
   const directory = stateDirectory(io.home, instance);

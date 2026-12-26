@@ -41,11 +41,9 @@ import {
   installService,
   inventory,
   notifyServiceReady,
-  removeInstallation,
+  removeDrainedInstallation,
   servicePreflight,
   stateDirectory,
-  stopService,
-  uninstallPreflight,
   upgradeService,
   validateInstallation,
 } from "./service.ts";
@@ -178,15 +176,7 @@ async function main(args: string[]) {
         );
       await Bun.sleep(Math.min(20_000, Math.max(1, deadline - Date.now())));
     }
-    await uninstallPreflight(await store.load(), instance);
-    await stopService(instance);
-    const unlock = await store.lock();
-    try {
-      await uninstallPreflight(await store.load(), instance);
-    } finally {
-      await unlock();
-    }
-    await removeInstallation(instance);
+    await removeDrainedInstallation(store, state, instance);
     console.log("Uninstalled Armada Docker host. Shared images, other workloads and linger settings preserved.");
     return;
   }
