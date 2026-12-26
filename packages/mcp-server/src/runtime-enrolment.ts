@@ -265,9 +265,10 @@ export function createRuntimeEnrolments(
       const row = (
         await tx.query<{ epoch: string }>(
           `insert into public.runtime_enrolments as r(sandbox_id,lifecycle_generation,enrolment_hash,enrolment_expires_at,configuration_enc,docker_issuer_fence,pricing_context,correlation_id,command_grant_epoch,command_grant_expires_at)
-         values($1,$2,$3,case when $9::timestamptz is null then now()+interval '5 minutes'
+         select $1,$2,$3,case when $9::timestamptz is null then now()+interval '5 minutes'
            else least($9,$10::timestamptz,now()+interval '10 minutes') end,
-           $4,$5,$6::jsonb,$7,case when $8::timestamptz is not null then 1 end,$8)
+           $4,$5,$6::jsonb,$7,case when $8::timestamptz is not null then 1 end,$8
+         where ${dockerLaunchDispatchAllowed("$1", "$2", "durable")}
          on conflict(sandbox_id) do update set lifecycle_generation=excluded.lifecycle_generation,
          enrolment_hash=excluded.enrolment_hash,enrolment_expires_at=excluded.enrolment_expires_at,
          configuration_enc=excluded.configuration_enc,docker_issuer_fence=excluded.docker_issuer_fence,
@@ -437,6 +438,7 @@ export function createRuntimeEnrolments(
         await tx.query<{ epoch: string }>(
           `select epoch::text from public.runtime_enrolments where sandbox_id=$1 and enrolment_hash=$2
          and lifecycle_generation=$3 and enrolment_expires_at>now() and configuration_enc is not null
+         and ${dockerLaunchDispatchAllowed("$1", "$3", "durable")}
          and docker_issuer_fence is not distinct from $4::text for update`,
           [sandbox.id, hash, sandbox.lifecycle_generation, sandbox.docker_issuer_fence],
         )

@@ -72,6 +72,7 @@ import type { DockerStopIntent } from "./jobs/stop.ts";
 import {
   createJobsStore,
   dockerStopPending,
+  expireDurableDockerLaunch,
   JOBS_WAKE,
   jobRequestKey,
   recordDockerRestoreEvidence,
@@ -234,9 +235,10 @@ function eligibleMachineLaunch(capability: number) {
           j.bound_operation='create' and ${dockerStopPending("launch.sandbox_id", "launch.generation", true)}
         ))))`;
 }
-function eligibleJob(physical: number, restore: number, bootstrap: number, durable: number) {
+function eligibleJob(physical: number, restore: number, bootstrap: number, durable: number, heldRetry = false) {
+  const volume = heldRetry ? `($${durable}::boolean and h.supports_durable_volume)` : `$${durable}::boolean`;
   return `($${physical}::boolean or j.bound_operation is distinct from 'deletePhysical')
-    and ($${durable}::boolean or (j.bound_operation is distinct from 'deleteDurableVolume'
+    and (${volume} or (j.bound_operation is distinct from 'deleteDurableVolume'
       and not exists(select 1 from public.durable_agent_sandboxes d where d.sandbox_id=j.bound_sandbox_id)))
     and ($${restore}::boolean or j.bound_operation is distinct from 'restore')
     and ($${bootstrap}::boolean or j.bound_operation is distinct from 'bootstrap' or not exists(
@@ -255,6 +257,7 @@ function eligibleJob(physical: number, restore: number, bootstrap: number, durab
 }
 
 export async function cancelDockerLaunchMailbox(tx: Sql, sandboxId: string, generation: string) {
+  await expireDurableDockerLaunch(tx, sandboxId, generation);
   await tx.query(
     `update public.docker_host_jobs j set outcome='failed',completed_at=now(),cancelled_at=now()
      from public.docker_machine_bindings b where b.sandbox_id=$1 and b.machine_generation=$2
@@ -1518,13 +1521,14 @@ export function createDockerHostStore(sql: Sql, key: string) {
       )
         continue;
       if (await supersededLifecycle(tx, startup)) continue;
-      await failDockerStartup(
+      const failed = await failDockerStartup(
         tx,
         startup.bound_sandbox_id,
         startup.lifecycle_generation,
         "docker_host_retired",
         reason.sandbox,
       );
+      if (!failed) await expireDurableDockerLaunch(tx, startup.bound_sandbox_id, String(startup.lifecycle_generation));
     }
     await tx.query(
       `update public.docker_host_jobs set outcome='failed',completed_at=now(),cancelled_at=now()
@@ -1930,7 +1934,7 @@ export function createDockerHostStore(sql: Sql, key: string) {
         const result = await sql.query<{ found: boolean }>(
           `select exists(select 1 from public.docker_host_jobs j join public.docker_hosts h on h.id=j.host_id
              where h.hash=$1 and h.installation_id=$2 and h.revoked_at is null and j.outcome is null
-               and (not $3::boolean or j.snapshot_id is null) and ${notRunning(4)} and ${eligibleJob(5, 6, 7, 9)}
+               and (not $3::boolean or j.snapshot_id is null) and ${notRunning(4)} and ${eligibleJob(5, 6, 7, 9, true)}
                and ($8::boolean or j.bound_operation in ('stop','delete')
                  or (h.sandbox_cpus is null and h.sandbox_memory_bytes is null and h.max_sandboxes is null))) as found`,
           [
@@ -2935,6 +2939,7 @@ export function createDockerHostStore(sql: Sql, key: string) {
         hint: StoredJob | undefined,
         startup: StartupPreparation | undefined,
       ) {
+        const supportsVolume = durable && (!details?.heldRetry || host.supports_durable_volume);
         await tx.query(
           `update public.docker_hosts set last_seen_at=now(),daemon_version=$2,resource_policy_version=$3,available_cpus=$10,available_memory_bytes=$11,disk_free_bytes=$4,stopped_sandbox_bytes=$5,daemon_protocol=coalesce($6::integer,daemon_protocol),
              restore_recovery_supported=coalesce($7::boolean,restore_recovery_supported),
@@ -2994,7 +2999,7 @@ export function createDockerHostStore(sql: Sql, key: string) {
               supportsPhysicalDelete,
               supportsRestore,
               supportsMachineBootstrap,
-              durable && (!details?.heldRetry || host.supports_durable_volume),
+              supportsVolume,
             ],
           )
         ).rows[0];
@@ -3086,7 +3091,15 @@ export function createDockerHostStore(sql: Sql, key: string) {
               await recordLaunchStageForActivation(tx, logical.id, 1, "provider_claimed");
           } catch (error) {
             if (!(error instanceof DockerHostDenied)) throw error;
-            if (verified) await startupFailed(tx, verified, row);
+            if (verified) {
+              const failed = await startupFailed(tx, verified, row);
+              if (
+                !failed &&
+                verified.durable_actor_id &&
+                (row.bound_operation === "create" || row.bound_operation === "bootstrap")
+              )
+                await expireDurableDockerLaunch(tx, verified.id, String(verified.lifecycle_generation));
+            }
             await tx.query(
               `update public.docker_host_jobs set outcome='failed',completed_at=now(),
                cancelled_at=case when $2 or bound_operation in ('stop','deletePhysical','restore') then now() else cancelled_at end
@@ -3097,7 +3110,7 @@ export function createDockerHostStore(sql: Sql, key: string) {
           }
         }
         const { job, durablePickedUp } = await readStoredJob(row);
-        if (job.request.durableVolume && (!durable || !verified)) return null;
+        if (job.request.durableVolume && (!supportsVolume || !verified)) return null;
         if ((job.operation === "deletePhysical" && !supportsPhysicalDelete) || job.operation === "restore") return null;
         if (job.operation === "create" || job.operation === "bootstrap") {
           const eligible = await tx.query(
@@ -3136,7 +3149,7 @@ export function createDockerHostStore(sql: Sql, key: string) {
         const hint = (
           await tx.query<StoredJob>(
             `select j.* from public.docker_host_jobs j join public.docker_hosts h on h.id=j.host_id
-           where h.hash=$1 and h.installation_id=$2 and j.outcome is null and (not $3::boolean or j.snapshot_id is null) and ${notRunning(4)} and ${eligibleJob(5, 6, 7, 8)}
+           where h.hash=$1 and h.installation_id=$2 and j.outcome is null and (not $3::boolean or j.snapshot_id is null) and ${notRunning(4)} and ${eligibleJob(5, 6, 7, 8, details?.heldRetry)}
              and (j.bound_operation in ('stop','delete') or
                (h.revoked_at is null and exists(select 1 from public.members m where m.org_id=h.org_id and m.user_id=h.owner_id)))
            order by ${priority} limit 1`,
