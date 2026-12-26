@@ -130,7 +130,8 @@ export function createDockerDurableLaunch(
         const machine = hosts.machine(scope);
         const pending = async () => {
           await assertClaim(tx);
-          awaitingObservationSql = readOnly;
+          // WARNING: A lost COMMIT reply can hide a new create or bootstrap. Enrolment may race settlement.
+          awaitingObservationSql = true;
           return { ...retry(), unattempted: true as const };
         };
         // WARNING: A pending Machine intent must commit together with its ticket.

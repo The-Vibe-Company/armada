@@ -1146,13 +1146,22 @@ describe("durable Docker launch", () => {
   });
 
   type LaunchFixture = Awaited<ReturnType<typeof launchFixture>>;
-  async function interruptObservation(f: LaunchFixture, job: Job, read: string, occurrence = 1) {
+  async function interruptObservation(
+    f: LaunchFixture,
+    job: Job,
+    read: string,
+    occurrence: number | "after insert" = 1,
+  ) {
     let interrupted = false;
     const interrupt = () => {
       interrupted = true;
       throw new Error("interrupted");
     };
     const database = bunLikeSql(f.db, (query) => {
+      if (occurrence === "after insert") {
+        if (query.includes("insert into public.docker_host_jobs")) occurrence = 1;
+        return;
+      }
       if (read !== "begin" && read !== "commit" && query.includes(read) && --occurrence === 0) interrupt();
     });
     const result = await f.run(job, {
@@ -1207,6 +1216,103 @@ describe("durable Docker launch", () => {
   });
 
   const claimRead = "select case when j.generation is not null";
+
+  async function finalLaunchClaim(operation: "create" | "bootstrap") {
+    const f = await launchFixture(false);
+    if (operation === "create") await f.db.query("update jobs set attempts=max_attempts-1");
+    else {
+      await f.step();
+      const create = (await f.poll())!;
+      await f.step("retry", true);
+      await f.step("retry", true);
+      await f.ack(create);
+    }
+    const job = await f.claim();
+    expect(job.attempts).toBe(job.max_attempts);
+    return { f, job };
+  }
+
+  async function enrolAfterLostCommit() {
+    const { f, job } = await finalLaunchClaim("bootstrap");
+    const result = await interruptObservation(f, job, "commit");
+    const boot = await f.poll();
+    if (boot?.operation !== "bootstrap") throw Error("missing bootstrap");
+    const session = await f.authority.enrol(boot.bootstrap.enrolmentToken);
+    return { f, job, result, session };
+  }
+
+  test("a lost first bootstrap COMMIT reply preserves enrolment before final settlement", async () => {
+    const { f, job, result, session } = await enrolAfterLostCommit();
+    await reconcileObservation(f, job, result);
+    expect((await f.authority.checkSession(session.runtimeToken, session.epoch)).scope.sandboxId).toBe(f.id);
+  });
+
+  test("owner revocation invalidates enrolment after a lost first bootstrap COMMIT reply", async () => {
+    const { f, job, result } = await enrolAfterLostCommit();
+    await f.db.query("update mcp_actor_epochs set epoch=epoch+1 where user_id=$1", [f.actor.ownerId]);
+    expect(result.status).toBe("retry");
+    expect(await f.jobs.complete(job, f.worker, result)).toBe(true);
+    await f.step("fail");
+    expect((await f.db.query("select status from sandboxes")).rows).toEqual([{ status: "failed" }]);
+  });
+
+  test.each(["create", "bootstrap"] as const)(
+    "a lost first %s COMMIT reply without an ACK cannot reopen the final grant",
+    async (operation) => {
+      const { f, job } = await finalLaunchClaim(operation);
+      const grant = () =>
+        f.db.query("select lease_epoch,lease_until,deadline_at,attempts,max_attempts from jobs where id=$1", [job.id]);
+      const before = await grant();
+      const result = await interruptObservation(f, job, "commit");
+      expect((await grant()).rows).toEqual(before.rows);
+      const intent = await f.poll();
+      expect(intent?.operation).toBe(operation);
+      expect(result.status).toBe("retry");
+      expect(await f.jobs.complete(job, f.worker, result)).toBe(true);
+      const queued = await f.db.query("select state,attempts,lease_until from jobs where id=$1", [job.id]);
+      expect(queued.rows).toEqual([{ state: "queued", attempts: job.max_attempts, lease_until: null }]);
+      expect((await f.poll())?.operation).toBeUndefined();
+      if (intent?.operation === "bootstrap")
+        await expect(f.authority.enrol(intent.bootstrap.enrolmentToken).then(() => undefined)).rejects.toThrow(
+          "runtime_enrolment_denied",
+        );
+      const next = await f.claim();
+      expect(await f.jobs.inspect(next, f.worker)).toBe("reconcile");
+      expect(await f.jobs.complete(job, f.worker, result)).toBe(false);
+      const denied = await f.run(next);
+      expect(denied.status).toBe("fail");
+      expect(await f.jobs.complete(next, f.worker, denied)).toBe(true);
+      expect((await f.db.query("select status from sandboxes")).rows).toEqual([{ status: "failed" }]);
+      expect(await f.proof()).toEqual(operation === "create" ? "uncertain" : { machineId: f.machineId });
+    },
+  );
+
+  test.each(["create", "bootstrap"] as const)(
+    "a failed final claim check rolls back the first %s before COMMIT",
+    async (operation) => {
+      const { f, job } = await finalLaunchClaim(operation);
+      const result = await interruptObservation(f, job, claimRead, "after insert");
+      expect(result.status).toBe("fail");
+      const { rows } = await f.db.query(
+        "select 1 from runtime_enrolments union all select 1 from docker_host_jobs where bound_operation=$1",
+        [operation],
+      );
+      expect(rows).toBeEmpty();
+      expect(await f.jobs.complete(job, f.worker, result)).toBe(true);
+    },
+  );
+
+  test("a manual stop supersedes the first create after a lost COMMIT reply", async () => {
+    const { f, job } = await finalLaunchClaim("create");
+    const result = await interruptObservation(f, job, "commit");
+    await f.hosts.enqueueStop({ orgId: f.actor.orgId, userId: f.actor.ownerId }, f.id, crypto.randomUUID());
+    expect(await f.jobs.inspect(job, f.worker)).toBe("stale");
+    expect(await f.jobs.complete(job, f.worker, result)).toBe(false);
+    expect((await f.poll())?.operation).toBeUndefined();
+    const { rows } = await f.db.query("select status,lifecycle_generation from sandboxes");
+    expect(rows).toEqual([{ status: "stopping", lifecycle_generation: 2 }]);
+  });
+
   test.each([
     ["initial claim check", claimRead, 1],
     ["machine lookup", "select daemon_generation from public.docker_machine_bindings", 1],
