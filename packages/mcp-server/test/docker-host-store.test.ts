@@ -6,11 +6,17 @@ import {
   DOCKER_HOST_PROTOCOL_HEADER,
   DOCKER_IMAGE_UNAVAILABLE_MESSAGE,
   DOCKER_LAUNCH_FAILURE_MESSAGES,
+  parseGoldenConfig,
   type Sql,
+  VERSION,
 } from "@armada/core";
 import { decryptSecret, encryptSecret, OutputCollectionError } from "@armada/core/server";
 import { canonicalDockerHostJob, type DockerHostJob, dockerMachineJobId } from "../../core/src/docker-host-job.ts";
-import type { DockerHostPollResponse } from "../../core/src/docker-host-wire.ts";
+import {
+  DOCKER_HOST_PREFER_STARTUP_HEADER,
+  DOCKER_HOST_RESTORE_RECOVERY_HEADER,
+  type DockerHostPollResponse,
+} from "../../core/src/docker-host-wire.ts";
 import { DockerMachineError } from "../../core/src/docker-machine.ts";
 import { type Api, type Executor, type State, type Store, tick } from "../../docker-host/src/daemon.ts";
 import { httpApi } from "../../docker-host/src/host.ts";
@@ -19,7 +25,7 @@ import { createTurnDispatchJob } from "../src/account-turn-dispatch.ts";
 import { createAccountTurnQueue } from "../src/account-turn-queue.ts";
 import { admitDockerDisk, DockerHostDraining } from "../src/docker-capacity.ts";
 import { DURABLE_DOCKER_STOP_ATTEMPTS, requestDurableDockerStop } from "../src/docker-durable-stop.ts";
-import { createDockerHostRoutes } from "../src/docker-host-routes.ts";
+import { createDockerHostRoutes, DOCKER_HOST_MAX_RUNNING } from "../src/docker-host-routes.ts";
 import {
   cancelDockerLaunchMailbox,
   createDockerHostStore,
@@ -4699,7 +4705,12 @@ async function durableMailbox(initialized = false, snapshot = false, prior?: Pri
     [launch, await epoch(owner.userId), issuerFence],
   );
   const create = () => store.submitMachineCreate(owner, a.request);
-  const poll = async (support = "1", wait?: () => Promise<unknown>, mailbox = store) => {
+  const poll = async (
+    support = "1",
+    wait?: () => Promise<unknown>,
+    mailbox = store,
+    options?: { running: string[]; preferStartup: boolean; skipSnapshots?: boolean },
+  ) => {
     let time = 0;
     const route = createDockerHostRoutes(mailbox, async () => ({ ok: false }), {
       clock: {
@@ -4719,8 +4730,16 @@ async function durableMailbox(initialized = false, snapshot = false, prior?: Pri
           "x-armada-docker-host-machine-bootstrap": "1",
           "x-armada-docker-host-delete-physical": "1",
           "x-armada-durable-volume": support,
+          ...(options && { "x-armada-docker-host-restore": "1", [DOCKER_HOST_RESTORE_RECOVERY_HEADER]: "1" }),
+          ...(options?.preferStartup && { [DOCKER_HOST_PREFER_STARTUP_HEADER]: "1" }),
         },
-        body: JSON.stringify({ installationId, version: "4.0.0", ...(wait && { waitSeconds: 1 }) }),
+        body: JSON.stringify({
+          installationId,
+          version: "4.0.0",
+          ...(wait && { waitSeconds: 1 }),
+          running: options?.running,
+          ...(options?.skipSnapshots && { skipSnapshots: true }),
+        }),
       }),
     );
     if (response?.status !== 200) throw new Error(`Poll returned ${response?.status}`);
@@ -5200,6 +5219,68 @@ test.each(["reserved", "queued"] as const)(
     expect(await remove()).toBe(false);
   },
 );
+
+async function excludedArchiveIds(host: Awaited<ReturnType<typeof fixture>>) {
+  const running: string[] = [];
+  const excluded = await encryptSecret("excluded", key);
+  while (running.length < DOCKER_HOST_MAX_RUNNING) {
+    const other = await boundFixture(host);
+    const id = dockerMachineJobId(other.generation, "deleteDurableVolume");
+    await sql.query(
+      `insert into docker_host_jobs(request_id,host_id,input_enc,bound_sandbox_id,bound_actor_id,bound_actor_epoch,bound_operation)
+       values($1,$2,$3,$4,$5,1,'deleteDurableVolume')`,
+      [id, host.hostId, excluded, other.sandboxId, other.owner.userId],
+    );
+    running.push(id);
+  }
+  return running;
+}
+
+async function queueSnapshotBuild({ actor, hostId, installationId }: Awaited<ReturnType<typeof fixture>>) {
+  const { orgId, userId } = actor;
+  const id = randomUUID();
+  const generation = randomUUID();
+  const image = job().request.image;
+  const deadline = new Date(Date.UTC(2099, 0, 1));
+  const config = parseGoldenConfig({ repos: [{ url: "https://github.com/example/project.git" }] });
+  await sql.query(
+    `insert into docker_snapshots(id,org_id,owner_id,host_id,installation_id,name,visibility,config,request_hash,
+       actor_epoch,issuer_epoch,generation,base_image,build_expires_at,built_on_version)
+     values($1,$2,$3,$4,$5,'queued','private',$6,repeat('a',64),1,1,$7,$8,$9,$10)`,
+    [id, orgId, userId, hostId, installationId, JSON.stringify(config), generation, image, deadline, VERSION],
+  );
+  await store.enqueueSnapshot(actor, hostId, {
+    requestId: id,
+    operation: "buildSnapshot",
+    request: { sandboxId: id, generation, image, ttlSeconds: 3600, expiresAt: deadline.getTime() },
+    build: { id, ownerId: userId, visibility: "private", config, token: "fixture", armadaVersion: VERSION },
+  });
+}
+
+test("a full archive exclusion window preserves startup, snapshot and restore order before another archive", async () => {
+  const { a } = await durableStopFixture();
+  const archive = await archiveMailbox(a);
+  await store.cleaned(a.hostToken, a.installationId, { requestId: a.generation, cleanupReason: "disk_pressure" });
+  const running = await excludedArchiveIds(a);
+  expect(await archive.remove()).toBe(false);
+  const poll = ({ preferStartup = true, skipSnapshots = false, support = "1" } = {}) =>
+    a.poll(support, undefined, store, { running, preferStartup, skipSnapshots });
+  expect(await poll({ support: "0" })).toBeNull();
+  expect((await poll())?.requestId).toBe(archive.requestId);
+
+  const restore = await prepareRestore(a);
+  await expect(restore.enqueueRestore()).rejects.toThrow("outcome is pending");
+  await queueSnapshotBuild(a);
+  const build = await poll();
+  const next = await poll({ skipSnapshots: true });
+  expect([build?.operation, next?.operation]).toEqual(["buildSnapshot", "restore"]);
+
+  const startup = await machineCreateFixture(a);
+  await store.submitMachineCreate(startup.owner, startup.request);
+  expect((await poll({ preferStartup: false }))?.requestId).toBe(archive.requestId);
+  expect((await poll())?.requestId).toBe(startup.generation);
+  expect(await archive.remove()).toBe(false);
+});
 
 test("durable archive rechecks a held poll on downgrade and accepts the original receipt after revocation", async () => {
   const a = await sleepingDockerActor();

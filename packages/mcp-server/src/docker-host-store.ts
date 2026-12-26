@@ -3363,8 +3363,10 @@ export function createDockerHostStore(sql: Sql, key: string) {
       },
     ) {
       const durable = details?.supportsDurableVolume === true;
+      // When the daemon fills its exclusion window, more archives may still lack local removal proof.
       const priority = preferStartup
-        ? `case when j.bound_operation in ('create','bootstrap') then 0 else 1 end,${dispatchPriority}`
+        ? `case when j.bound_operation in ('create','bootstrap') then 0
+                when j.bound_operation='deleteDurableVolume' then 2 else 1 end,${dispatchPriority}`
         : dispatchPriority;
       async function pickup(
         tx: Sql,
@@ -3586,10 +3588,9 @@ export function createDockerHostStore(sql: Sql, key: string) {
             )
           ).rows[0] ?? deny();
         details?.onHost?.(identified.id);
-        // Cleanup bypasses queued startup/snapshot work. Work the daemon reports as
-        // still executing stays serial per sandbox (and snapshot builds stay serial):
-        // neither it nor any later job of its sandbox is handed out, while other
-        // sandboxes' jobs are, so one slow launch does not delay the next (#2561).
+        // Stop and delete normally precede queued startup and snapshot work.
+        // Running jobs block their own sandbox and builds block other builds,
+        // leaving unrelated work eligible so a slow launch does not delay the next (#2561).
         // Stop intent fences every later startup, so an absent-resource ACK cannot admit a queued create.
         // Peek before member/host locks: never acquire a late actor lock behind the host.
         const hint = (
