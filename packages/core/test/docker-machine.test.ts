@@ -11,6 +11,7 @@ import {
   createDockerMachineExecutor,
   DOCKER_IMAGE_PULL_TIMEOUT_MS,
   type DockerMachineRequest,
+  DockerMountPreparationInterrupted,
 } from "../src/docker-machine.ts";
 import { dockerResourceArgs } from "../src/docker-resources.ts";
 import { officialSandboxImage } from "../src/official-sandbox-image.ts";
@@ -351,6 +352,23 @@ describe("Docker machine executor", () => {
     for (const input of [actor, replay]) await expect(f.executor.create(input)).rejects.toThrow("ownership_mismatch");
     expect(f.workspaces.get(disk)).toBe("existing");
     expect(f.calls.some(({ argv }) => argv[0] === "cp" || argv[1] === "rm")).toBe(false);
+  });
+
+  test("CLI reports an interrupted attachment read only after probing the pristine mount", async () => {
+    const f = fixture();
+    f.fail("container exec");
+    await expect(f.executor.create(actor)).rejects.toThrow("docker_failed");
+    f.fail("");
+    const run = f.cli.run;
+    let probed = false;
+    f.cli.run = async (...args) => {
+      if (probed && args[0].includes("--filter")) return { exitCode: 1, stdout: "" };
+      const result = await run(...args);
+      if (args[0].at(-2) === "armada-state" && result.stdout === "0:0:755") probed = true;
+      return result;
+    };
+    await expect(f.executor.create(replay)).rejects.toBeInstanceOf(DockerMountPreparationInterrupted);
+    expect(f.copies.size).toBe(0);
   });
 
   test.each(["init", "0:0:700", "0:0:2755", "0:0:777", "0:1000:755", "1000:0:755", "0:0:755\n"])(
