@@ -3,7 +3,7 @@ import type { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { fstatSync } from "node:fs";
-import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, rename, rm, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { State } from "../src/daemon.ts";
@@ -141,6 +141,42 @@ test.each([true, false])("a failed uninstall recheck preserves launchd load stat
         : [],
     );
     await validateInstallation(state, home, undefined, "darwin");
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+test("failed binary retirement restores launchd with its original log directory and plist", async () => {
+  const { home, binary, directory, plistFile, logs, state, io, commands } = await installAgent();
+  try {
+    const log = join(logs, "daemon.log");
+    await writeFile(log, "", { mode: 0o600 });
+    const inode = (await lstat(log)).ino;
+    const { spawnLock } = fakeLockHolder();
+    const store = await fileStore(directory, "darwin", spawnLock);
+    commands.length = 0;
+    await expect(
+      removeDrainedInstallation({ ...store, load: async () => state }, state, undefined, {
+        ...io,
+        files: {
+          rename,
+          async unlink(path) {
+            if (path.startsWith(`${binary}.uninstall-`)) throw new Error("Interrupted unlink");
+            await unlink(path);
+          },
+        },
+        inventory: {
+          run: async () => ({ exitCode: 0, stdout: "" }),
+          readVolumes: async () => ({ Volumes: [], Warnings: null }),
+        },
+      }),
+    ).rejects.toThrow("Installation restored");
+    expect((await lstat(log)).ino).toBe(inode);
+    await validateInstallation(state, home, undefined, "darwin");
+    expect(commands.slice(-2)).toEqual([
+      `launchctl enable gui/501/${label}`,
+      `launchctl bootstrap gui/501 ${plistFile}`,
+    ]);
   } finally {
     await rm(home, { recursive: true, force: true });
   }
