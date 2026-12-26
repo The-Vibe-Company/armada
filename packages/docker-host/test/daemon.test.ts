@@ -535,6 +535,61 @@ test.each([true, false])("a full archive exclusion window yields or idles (start
   expect(f.state().receipts).toHaveLength(startup ? 1 : 0);
 });
 
+test.each(["restore", "buildSnapshot"] as const)(
+  "after 17 blocked archives a fair poll can deliver an unrelated %s in the next window",
+  async (operation) => {
+    const f = actorFixture();
+    const archives = Array.from({ length: 17 }, () => actorFixture().archive);
+    const { job } = fixture();
+    const request = { ...job.request, generation: crypto.randomUUID(), expiresAt: 60_000 };
+    const unrelated: Job =
+      operation === "restore"
+        ? { ...job, operation, request, predecessor: { request: job.request, machineId: "a".repeat(64) } }
+        : {
+            ...job,
+            operation,
+            request,
+            build: {
+              id: request.sandboxId,
+              ownerId: crypto.randomUUID(),
+              visibility: "private",
+              armadaVersion: "2.29.0",
+              token: "fixture",
+              config: {
+                repos: [{ url: "https://github.com/example/project.git", branch: "main", dir: "project" }],
+                init: [],
+              },
+            },
+          };
+    const hints: string[][] = [];
+    let polls = 0;
+    let pauses = 0;
+    let failures = 0;
+    f.api.poll = async (_state, options) => {
+      polls++;
+      const running = options?.running ?? [];
+      if (options?.preferStartup) {
+        hints.push(running);
+        if (pauses) return { job: unrelated, held: true };
+      }
+      return { job: archives.find((entry) => !running.includes(entry.requestId)) ?? null, held: true };
+    };
+    f.executor.restore = async () => ({ machineId: "b".repeat(64) });
+    f.executor.buildSnapshot = async () => ({ imageId: `sha256:${"b".repeat(64)}`, baselineVersion: 1 });
+    await runJobs(f.store, f.api, f.executor, {
+      now: () => 1,
+      stopping: () => f.outcomes.length > 0 || polls > archives.length * 2,
+      sleep: async () => pauses++,
+      failed: () => failures++,
+    });
+    const window = archives.slice(0, 16).map((entry) => entry.requestId);
+    expect(hints).toEqual([window, window]);
+    expect([pauses, failures]).toEqual([1, 0]);
+    expect(f.outcomes).toEqual(["completed"]);
+    expect(f.state().receipts.map((r) => [r.requestId, r.operation])).toEqual([[unrelated.requestId, operation]]);
+  },
+);
+
 test("a delete-only delivery cannot release the actor before verified removal", async () => {
   const f = actorFixture();
   let attempts = 0;
@@ -617,18 +672,58 @@ test.each(["intent", "cleanup fence", "execution", "completion"])(
   },
 );
 
+function legacyDelete(index: 1 | 2) {
+  return {
+    operation: "delete",
+    requestId: `30000000-0000-4000-8000-00000000000${index}`,
+    request: {
+      sandboxId: "10000000-0000-4000-8000-000000000001",
+      generation: `20000000-0000-4000-8000-00000000000${index}`,
+      image: `debian@sha256:${"a".repeat(64)}`,
+      ttlSeconds: 60,
+      expiresAt: 60_000,
+    },
+  } as const;
+}
+
+const retiredBy149425888: NonNullable<State["retired"]>[number] = [
+  "30000000-0000-4000-8000-000000000001",
+  "cdaf97e7f5928bb98405d03ad43797e37e4e8c6a9d90e327c33b54369d1ca448",
+  "ac10260e8b7046e3451ba7a1ea7179edf055e596869a2c17b56a88ad706e7fce",
+  "2ead2f31bd9365c09b3bcb49a9596e534f174df85e4e9d396042683e7b6612d2",
+  "delete",
+  "completed",
+  null,
+  null,
+];
+const retiredBy09d4560be: NonNullable<State["retired"]>[number] = [
+  "30000000-0000-4000-8000-000000000002",
+  "ca6e922cac06797ef56982bb8293dfccc8a20cf284782f92d6f81a16b0b0b1a7",
+  "1842da8be22b7b0d9444616edd963a156b670c70c0f53f13d1cfe4f43033e6a2",
+  "5f5653e832956c2b6bc2e4442bb212563191b930270cf7081a2783e7687d44a1",
+  "delete",
+  "completed",
+  null,
+  null,
+  null,
+  null,
+  null,
+];
+
+test("the ordinary delete compactor still writes the 09d4560be record", () => {
+  const state = fixture().state();
+  state.receipts.push({ ...legacyDelete(2), outcome: "completed" });
+  compactReceipts(state, COMPACTION_BYTES);
+  expect(state.retired).toEqual([retiredBy09d4560be]);
+});
+
 test("mixed legacy and actor journals fence late create and bootstrap after a delete-only restart", async () => {
   const directory = await mkdtemp(join(tmpdir(), "armada-actor-delete-"));
   try {
     const f = actorFixture();
     const store = await fileStore(directory);
-    const ordinary = fixture("delete").job;
-    const state = f.state();
-    state.receipts.push({ ...ordinary, operation: "delete", outcome: "completed" });
-    compactReceipts(state, COMPACTION_BYTES);
-    const legacy = state.retired?.[0] ?? fail();
-    legacy.length = 8;
-    await store.save(state);
+    const legacy = [retiredBy149425888, retiredBy09d4560be];
+    await store.save({ ...f.state(), retired: structuredClone(legacy) });
     const snapshot = { id: crypto.randomUUID(), ownerId: crypto.randomUUID(), visibility: "private" as const };
     const request = { ...f.create.request, image: `sha256:${"f".repeat(64)}`, snapshot, expiresAt: 60_000 };
     const create = { ...f.create, request };
@@ -656,11 +751,18 @@ test("mixed legacy and actor journals fence late create and bootstrap after a de
     const again = await restart();
     await f.run(create, again);
     await f.run(boot, again);
-    await f.run(ordinary, again);
-    expect((await again.load()).activeTtl).toEqual([]);
+    for (const ordinary of [legacyDelete(1), legacyDelete(2)]) {
+      await f.run(ordinary, again);
+      const changed = { ...ordinary, request: { ...ordinary.request, ttlSeconds: 61 } };
+      await expect(f.run(changed, again)).rejects.toThrow("Changed retired host job");
+    }
+    const saved = await again.load();
+    expect(saved.retired?.slice(0, 2)).toEqual(legacy);
+    expect(saved.retired?.slice(2).map((r) => r[4])).toEqual(["delete", "create", "bootstrap"]);
+    expect(saved.activeTtl).toEqual([]);
     expect(effects).toEqual(["delete"]);
     expect(f.initializations).toEqual([]);
-    expect(f.outcomes).toEqual(["completed", "failed", "failed", "failed", "failed", "completed"]);
+    expect(f.outcomes).toEqual(["completed", "failed", "failed", "failed", "failed", "completed", "completed"]);
     await f.run(f.wake(), again);
     expect(f.initializations).toEqual([true]);
   } finally {
