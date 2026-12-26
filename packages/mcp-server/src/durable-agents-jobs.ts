@@ -1,16 +1,9 @@
 import type { RunnerRequest } from "@armada/agent-runtime";
-import {
-  GOLDEN_SELECT,
-  type GoldenRecord,
-  type GoldenRow,
-  mapGoldenRow,
-  resolveModelChoice,
-  type TemplateDefinition,
-} from "@armada/core";
-import { capabilities } from "@armada/core/machine-capabilities";
+import { type GoldenRecord, resolveModelChoice } from "@armada/core";
 import { resolveLaunchVariables, type Sql, VaultError } from "@armada/core/server";
 import { createModalMachine, type ModalMachineJournal, modalDeploymentId } from "@armada/provider-modal";
 import { ModalClient } from "modal";
+import { durableSource } from "./durable-agents-source.ts";
 import { type Actor, durableStore, first, token, unavailable, type Wake } from "./durable-agents-store.ts";
 import { admitModalLaunch, type ModalLaunchAdmission } from "./jobs/modal-launch.ts";
 import { DURABLE_ALARM, DURABLE_WAKE, type JobKind, type JobResult } from "./jobs/runner.ts";
@@ -20,11 +13,6 @@ import { requireGenerationHeadroom } from "./sandbox-activity.ts";
 import { requestFailedModalStop, settleModalStop, transitionSandbox } from "./sandbox-lifecycle.ts";
 import type { ServerServices } from "./server-services.ts";
 
-type Source = Pick<Actor, "provider"> & {
-  goldenId?: string | null;
-  templateId?: string | null;
-  templateRevision?: number | null | undefined;
-};
 const done = { status: "done" } as const;
 export const pending = `from public.durable_agent_events where actor_id=$1 and org_id=$2 and status in ('queued','dispatched')`;
 export const WAKE_HEALTH_DEADLINE_MS = 5 * 60_000;
@@ -59,39 +47,6 @@ async function sandboxRow(tx: Sql, actor: Actor) {
     [actor.activeSandboxId, actor.orgId, actor.ownerId, UNHEALTHY],
   );
   return rows[0];
-}
-
-export async function durableSource(tx: Sql, orgId: string, userId: string, source: Source, archived = false) {
-  if (!capabilities(source.provider).durableVolume)
-    throw new VaultError("invalid", "Provider does not support durable volumes.");
-  const { rows } = await tx.query<GoldenRow & { revision: number | null; definition: TemplateDefinition | null }>(
-    `with template as (
-       select r.revision,r.definition from public.launch_templates t join public.launch_template_revisions r
-       on r.template_id=t.id and r.revision=coalesce($5,t.current_revision)
-       where t.id=$4 and t.org_id=$2 and (t.scope='org' or t.owner_id=$3) and (t.status='active' or $6)
-     ), golden as (
-       select ${GOLDEN_SELECT} from public.goldens
-       where id=coalesce($1::uuid,(select (definition->>'goldenId')::uuid from template))
-         and org_id=$2 and (visibility='org' or owner_id=$3) and (removed_at is null or $6)
-     ) select golden.*,template.revision,template.definition from golden left join template on true`,
-    [source.goldenId ?? null, orgId, userId, source.templateId ?? null, source.templateRevision ?? null, archived],
-  );
-  const row = rows[0];
-  if (!row || (source.templateId && !row.revision))
-    throw new VaultError("not_found", "Durable launch source not found.");
-  const { definition, revision } = row;
-  const golden = mapGoldenRow(row);
-  const binding = definition?.goldenBinding;
-  const sameEnvironment =
-    !definition || (binding?.appId === golden.modal?.appId && binding?.environment === golden.modal?.environment);
-  if (
-    golden.provider !== source.provider ||
-    !golden.modal ||
-    !sameEnvironment ||
-    (!archived && !golden.providerSnapshotId)
-  )
-    throw new VaultError("invalid", "Durable launch requires a compatible provider and snapshot binding.");
-  return { golden, definition, revision };
 }
 
 export async function requestDurableIdle(tx: Sql, store: ReturnType<typeof durableStore>, actor: Actor) {
@@ -253,7 +208,9 @@ export function durableWorkers(
           if (archiving) {
             const mayHaveVolume = actor.generation > 1;
             if (mayHaveVolume) {
-              const { golden } = await durableSource(sql, actor.orgId, actor.ownerId, actor, true);
+              const source = await durableSource(sql, actor.orgId, actor.ownerId, actor, true);
+              if ("host" in source) throw unavailable();
+              const { golden } = source;
               const unusedJournal = { read: async () => undefined, compareAndSet: async () => false };
               await withMachine(golden, actor.ownerId, context.signal, unusedJournal, async (machine) => {
                 if (!(await context.canDispatch())) throw unavailable();
@@ -318,7 +275,9 @@ export function durableWorkers(
           });
         if (!sandbox)
           return commit(retry(), async (tx, current) => {
-            const { golden, definition } = await durableSource(tx, actor.orgId, actor.ownerId, actor);
+            const source = await durableSource(tx, actor.orgId, actor.ownerId, actor);
+            if ("host" in source) throw unavailable();
+            const { golden, definition } = source;
             const ttl = 3600;
             const owner = { orgId: actor.orgId, userId: actor.ownerId };
             const env = await resolveLaunchVariables(tx, owner, definition?.variables ?? []);
@@ -457,7 +416,9 @@ export function durableWorkers(
         const failed = sandbox?.status === "failed";
         if (failed && sandbox.stopped_at) return done;
         if (!sandbox?.machine || (!failed && sandbox.status !== "stopping")) return retry();
-        const { golden } = await durableSource(sql, actor.orgId, actor.ownerId, actor, true);
+        const source = await durableSource(sql, actor.orgId, actor.ownerId, actor, true);
+        if ("host" in source) throw unavailable();
+        const { golden } = source;
         const journal = jobs.modalDurableVolumeJournal(job, payload.allocation);
         const request = {
           sandboxId: sandbox.id,
