@@ -82,7 +82,8 @@ export async function admitDockerDisk(tx: Sql, hostId: string): Promise<void> {
 }
 
 /** Caller must hold the host row FOR UPDATE. Dispatch rechecks exclude only the sandbox
- * whose slot is being handed off. Every other pending or physical reservation still counts. */
+ * whose slot is being handed off. Even an expired final lease reserves capacity because
+ * a renewal or an unattempted retry can still be committing without the host lock. */
 export async function admitDockerCapacity(tx: Sql, hostId: string, candidateSandboxId?: string): Promise<void> {
   const host = (
     await tx.query<DockerPolicyRow & { name: string | null }>(
@@ -112,8 +113,8 @@ const pendingLaunchReservations = `select s.id as sandbox_id
     and h.revoked_at is null and s.stopped_at is null and s.deleted_at is null
     and s.status='starting' and s.stop_requested_at is null and s.expires_at>clock_timestamp()
     and j.outcome->>'docker_actor_epoch'=e.epoch::text and j.state in ('queued','leased')
-    and j.deadline_at>clock_timestamp() and (j.attempts<j.max_attempts or
-      (j.attempts=j.max_attempts and j.state='leased' and j.lease_until>clock_timestamp()))
+    and j.deadline_at>clock_timestamp()
+    and (j.attempts<j.max_attempts or (j.attempts=j.max_attempts and j.state='leased'))
     and ((d.sandbox_id is null and not (j.outcome ? 'docker_issuer_fence'))
       or (a.status='waking' and a.active_sandbox_id=s.id and a.generation=d.generation
         and a.owner_id=s.owner_id and a.docker_host_id=h.id and a.docker_installation_id=h.installation_id

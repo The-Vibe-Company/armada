@@ -8,6 +8,7 @@ import { cancelDockerLaunchMailbox, createDockerHostStore } from "../src/docker-
 import { createDockerSandboxService } from "../src/docker-sandbox-service.ts";
 import { type Actor, durableStore, hash } from "../src/durable-agents-store.ts";
 import { createLaunchJob, enqueueLaunch } from "../src/jobs/launch.ts";
+import { createJobsRunner } from "../src/jobs/runner.ts";
 import {
   createJobsStore,
   dockerLaunchDispatchAllowed,
@@ -139,17 +140,25 @@ async function capacityFixture(capacity = 1) {
     hash(hostToken),
   ]);
   const running = async () => (await hosts.list(issuer)).find((h) => h.id === hostId)!.running;
-  const ordinary = () =>
+  const ordinary = (userId = ownerId) =>
     f.store.transaction(async (tx) => {
-      const { id } = await createDockerSandboxService(scopedRuntimeSql(tx)).reserve(owner, {
-        hostId,
-        image: officialSandboxImage(),
-        requestId: crypto.randomUUID(),
-        credentialId: f.openaiCredentialId,
-        credentialVersion: 1,
-        ttlSeconds: 3600,
-      });
-      const options = { orgId, maxAttempts: 1, deadline: new Date(now()), request: { ownerId, digest: hash(id) } };
+      const { id } = await createDockerSandboxService(scopedRuntimeSql(tx)).reserve(
+        { userId, orgId },
+        {
+          hostId,
+          image: officialSandboxImage(),
+          requestId: crypto.randomUUID(),
+          credentialId: f.openaiCredentialId,
+          credentialVersion: 1,
+          ttlSeconds: 3600,
+        },
+      );
+      const options = {
+        orgId,
+        maxAttempts: 1,
+        deadline: new Date(now()),
+        request: { ownerId: userId, digest: hash(id) },
+      };
       const job = await enqueueLaunch(f.jobs, id, 1, id, {}, options, tx);
       await recordDockerLaunchEvidence(tx, job.id, { docker_actor_epoch: "1" });
       return { id };
@@ -451,16 +460,90 @@ test.each([
   await f.hosts.setLimits(f.issuer, f.host.hostId, { cpus: 1 });
 });
 
-test("the last dispatch attempt reserves a slot only while its lease is live", async () => {
-  const f = await capacityFixture();
-  await f.admit();
-  await f.db.query(
-    "update jobs set state='leased',attempts=max_attempts,lease_owner=gen_random_uuid(),lease_until='infinity'",
-  );
-  await expect(f.recheck()).rejects.toMatchObject({ code: "host_full" });
+async function finalAttempt(kind: "ordinary" | "wake", capacity = 1) {
+  const f = await capacityFixture(capacity);
+  const { id } = kind === "wake" ? await f.admit() : await f.ordinary(f.people.member);
+  await f.db.query("update jobs set attempts=max_attempts-1");
+  const worker = crypto.randomUUID();
+  const job = (await f.jobs.claim("launch", worker, 30, 1))!;
+  expect(job.sandbox_id).toBe(id);
+  expect(job.attempts).toBe(job.max_attempts);
+  expect(await f.running()).toBe(1);
   await f.db.query("update jobs set lease_until='-infinity'");
+  expect(await f.jobs.inspect(job, worker)).toBe("lost");
+  return { ...f, job, worker };
+}
+
+test.each(["ordinary", "wake"] as const)(
+  "an expired final %s lease blocks another owner across renewal and unattempted retry snapshots",
+  async (kind) => {
+    const f = await finalAttempt(kind);
+    const compete = kind === "wake" ? () => f.ordinary(f.people.member) : () => f.admit();
+    await expect(compete()).rejects.toMatchObject({ code: "host_full" });
+    expect(await f.running()).toBe(1);
+    await expect(f.hosts.setLimits(f.issuer, f.host.hostId, { cpus: 1 })).rejects.toMatchObject({ code: "conflict" });
+
+    await f.db.query("update jobs set lease_until='infinity'");
+    expect(await f.jobs.inspect(f.job, f.worker)).toBe("dispatch");
+    expect(await f.running()).toBe(1);
+    const retry = { status: "retry", after: new Date(0) } as const;
+    expect(await f.jobs.complete(f.job, f.worker, { ...retry, unattempted: true })).toBe(true);
+    expect(await f.running()).toBe(1);
+    expect((await f.db.query("select 1 from docker_host_jobs")).rows).toHaveLength(0);
+    const next = (await f.jobs.claim("launch", f.worker, 30, 1))!;
+    expect(next.id).toBe(f.job.id);
+    expect(await f.jobs.inspect(next, f.worker)).toBe("dispatch");
+    expect(await f.jobs.complete(next, f.worker, retry)).toBe(true);
+    expect(await f.running()).toBe(0);
+    await compete();
+    expect((await f.db.query("select distinct owner_id from sandboxes")).rows).toHaveLength(2);
+  },
+);
+
+test("a pending wake with an expired final lease prevents lowering mixed capacity until its deadline", async () => {
+  const f = await finalAttempt("wake", 2);
+  const ordinary = await f.ordinary(f.people.member);
+  await expect(f.hosts.setLimits(f.issuer, f.host.hostId, { maxSandboxes: 1 })).rejects.toMatchObject({
+    code: "conflict",
+  });
+  expect(await f.running()).toBe(2);
+  await f.recheck(ordinary.id);
+  await f.db.query("update jobs set deadline_at='-infinity' where id=$1", [f.job.id]);
+  expect(await f.running()).toBe(1);
+  await f.hosts.setLimits(f.issuer, f.host.hostId, { maxSandboxes: 1 });
+});
+
+test("lost launch authority releases an expired final lease even before the runner reclaims it", async () => {
+  const f = await finalAttempt("wake");
+  await f.db.query("update mcp_actor_epochs set epoch=epoch+1 where user_id=$1", [f.actor.ownerId]);
   expect(await f.running()).toBe(0);
-  await f.recheck();
+  await f.hosts.setLimits(f.issuer, f.host.hostId, { cpus: 1 });
+});
+
+test("the runner reclaims an expired final lease for reconciliation and frees the slot without dispatch", async () => {
+  const f = await finalAttempt("ordinary");
+  expect(await f.running()).toBe(1);
+  let reclaimed: { attempts: number; dispatch: boolean; running: number | undefined } | undefined;
+  const runner = createJobsRunner(
+    f.jobs,
+    {
+      launch: {
+        concurrency: 1,
+        async run(job, context) {
+          reclaimed = { attempts: job.attempts, dispatch: await context.canDispatch(), running: await f.running() };
+          return { status: "fail", reason: "attempts_exhausted" };
+        },
+      },
+    },
+    undefined,
+    () => () => {},
+  );
+  expect(await runner.reconcileOne(new AbortController().signal)).toBe(true);
+  await runner.drain();
+  expect(reclaimed).toEqual({ attempts: f.job.max_attempts + 1, dispatch: false, running: 0 });
+  expect((await f.db.query("select state from jobs")).rows).toEqual([{ state: "failed" }]);
+  expect(await f.running()).toBe(0);
+  await f.admit();
 });
 
 test.each(["detach", "confirmed stop", "authenticated cleanup"])(
