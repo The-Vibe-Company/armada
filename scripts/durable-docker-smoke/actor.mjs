@@ -5,41 +5,44 @@ import { isAbsolute, join } from "node:path";
 import { pathToFileURL } from "node:url";
 
 const digest = (value) => createHash("sha256").update(value).digest("hex");
+const present = (value) => typeof value === "string" && value.length > 0;
 
 export function deliver({ actorId, dir, image }, { type, idempotencyKey, payload }) {
   const { nonce, counter, expectedImage } = payload ?? {};
-  if (
-    type !== "step" ||
-    typeof idempotencyKey !== "string" ||
-    !idempotencyKey ||
-    typeof nonce !== "string" ||
-    !nonce ||
-    !Number.isSafeInteger(counter) ||
-    counter < 1
-  )
-    return 400;
+  if (!["step", "confirm"].includes(type) || !present(idempotencyKey) || !present(nonce)) return 400;
+  if (!Number.isSafeInteger(counter) || counter < 1) return 400;
   if (payload.actorId !== actorId || expectedImage !== image) return 409;
 
   const file = join(dir, "counter.json");
-  const owner = digest(JSON.stringify([actorId, nonce]));
+  const actor = digest(actorId),
+    owner = digest(nonce);
   const key = digest(idempotencyKey);
   const options = { mode: 0o600, flush: true };
-  if (counter === 1) {
+  if (counter === 1 && type === "step") {
     try {
-      writeFileSync(file, JSON.stringify({ owner, keys: [key] }), { ...options, flag: "wx" });
+      writeFileSync(file, JSON.stringify({ actor, owner, keys: [key] }), { ...options, flag: "wx" });
       return 204;
     } catch (error) {
       if (error.code !== "EEXIST") throw error;
     }
   }
   const state = JSON.parse(readFileSync(file, "utf8"));
-  if (state.owner !== owner || !Array.isArray(state.keys) || !state.keys.length) return 409;
+  if (state.actor !== actor || !Array.isArray(state.keys) || !state.keys.length) return 409;
+  function commit(change, status) {
+    writeFileSync(`${file}.tmp`, JSON.stringify({ ...state, ...change }), options);
+    renameSync(`${file}.tmp`, file);
+    return status;
+  }
+  if (state.owner !== owner) return commit({ foreign: key }, 409);
+  if (type === "confirm") {
+    for (const name of ["duplicate", "foreign"]) {
+      if (!present(payload[name]) || state[name] !== digest(payload[name])) return 409;
+    }
+  }
   if (state.keys[counter - 1] === key) return 204;
+  if (counter === 1) return commit({ duplicate: key }, 409);
   if (counter !== state.keys.length + 1 || state.keys.includes(key)) return 409;
-  state.keys.push(key);
-  writeFileSync(`${file}.tmp`, JSON.stringify(state), options);
-  renameSync(`${file}.tmp`, file);
-  return 204;
+  return commit({ keys: [...state.keys, key] }, 204);
 }
 
 export function actorServer(config) {

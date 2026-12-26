@@ -1,56 +1,50 @@
 # Manual durable Docker smoke
 
-Only the coordinator should run this against a disposable, isolated local
-Armada installation after Docker durable volumes are enabled. Provision a real
-database, trusted TLS, a registered daemon with room for two concurrent actors
-and a fresh active template. Keep the template free of secrets.
+Coordinator only. After Docker durable volumes are enabled, provision an isolated
+local Armada server with real PostgreSQL, trusted TLS, a registered daemon with
+two free slots and a fresh template without secrets. Bake [actor.mjs](actor.mjs)
+at `/app/actor.mjs` with Node on PATH. Bake `/app/image-id` outside the state
+mount. Both files must be readable by UID 1000 and immutable to the actor.
+Pin ready snapshots with otherwise identical template definitions.
 
-Bake [actor.mjs](actor.mjs) as `/app/actor.mjs` with Node on PATH. Bake the
-marker as `/app/image-id` outside the state mount. Both files must be readable
-by UID 1000 and immutable to the actor. Pin the following template revisions
-with otherwise identical definitions.
-
-| Revision | Host | Snapshot marker |
+| Revision | Host | Image marker |
 | --- | --- | --- |
 | 1 | Test host | `image-A` |
-| 2 | Same host, different ready snapshot | `image-B` |
-| 3 (optional) | Another registered test host | Never launched |
+| 2 | Same host, different snapshot | `image-B` |
+| 3 (optional) | Another available test host | Never launched |
 
-Supply these variables through the environment. Keep the ephemeral token out
-of command arguments, files and logs. Trust the local CA before starting Bun.
-Leave TLS verification on and `BUN_CONFIG_VERBOSE_FETCH` unset.
+Keep the ephemeral token out of arguments, files and logs. Trust the CA before
+starting Bun. Leave TLS verification on and `BUN_CONFIG_VERBOSE_FETCH` unset.
 
-| Variable | Value |
+| Environment variable | Value |
 | --- | --- |
-| `DURABLE_SMOKE_URL` | Explicit HTTPS origin on localhost, loopback or an RFC 1918 IPv4 address |
+| `DURABLE_SMOKE_URL` | HTTPS origin on localhost, loopback or an RFC 1918 IPv4 address |
 | `DURABLE_SMOKE_TOKEN` | Disposable service token authorized for this test organization |
 | `DURABLE_SMOKE_ORG` | Organization UUID |
 | `DURABLE_SMOKE_TEMPLATE` | Template UUID |
-| `DURABLE_SMOKE_CROSS_HOST` | Set to `1` to require revision 3 and test refusal even with definition changes allowed |
+| `DURABLE_SMOKE_CROSS_HOST` | Set to `1` to test revision 3 with the same definition-change flag as the successful update |
 | `DURABLE_SMOKE_PAUSE` | Set to `1` to pause after both agents first detach |
 
 Run `bun --no-env-file scripts/durable-docker-smoke/run.ts` from the repository
 root. At `PAUSED`, restart the isolated daemon or server, wait for readiness,
-then press Enter or send SIGUSR2 to the Bun process. SIGINT and SIGTERM request
-cleanup. The script runs the source CLI in process, passes events through
-`--payload -`, checks REST replays and waits for timed idle after each wake.
-It attempts to archive every agent it created even on failure. Archive receipts
-confirm acceptance. Verify asynchronous container and volume removal separately.
+then press Enter or send SIGUSR2. SIGINT and SIGTERM request cleanup.
+Only validated HTTP 201 create receipts authorize archive. After ambiguous creation,
+up to three list reads are diagnostic only. An unresolved result fails the run and
+requires isolated lab cleanup. Verify asynchronous container and volume removal separately.
 
 ## Actor protocol
 
-The runtime supplies `ARMADA_ACTOR_ID`, `ARMADA_ACTOR_PORT` and `ARMADA_STATE_DIR`.
-The actor serves `GET /health`, `POST /events` and `POST /drain` on loopback.
-Send event type `step` with fields `actorId`, `nonce` (unique per actor),
-`counter` (start at 1 and increment by one) and `expectedImage` in the payload.
-Keep the nonce across wakes. Each distinct step needs a new idempotency key.
-The first step exclusively creates `counter.json` in the state directory.
-It stores a digest of actor identity and nonce plus one key digest per step.
-Replaying the same step and key succeeds without advancing. A different key
-for that counter, missing prior state, wrong identity, nonce or image fails.
-Only successful checks return HTTP 204. Observe the terminal receipt by
-replaying the same event to the public API.
+The actor uses `ARMADA_ACTOR_ID` and listens on loopback at `ARMADA_ACTOR_PORT`
+for `GET /health`, `POST /events` and `POST /drain`.
+Send `step` with `actorId`, a stable per-actor `nonce`, `counter` starting at 1
+and `expectedImage` via `--payload -`. Use a fresh idempotency key for each step.
+The first step exclusively creates `counter.json` in `ARMADA_STATE_DIR`.
+Key digests count accepted steps. Replaying a step with the same key is safe.
+A new key for step 1 and a foreign nonce each record a rejection key digest.
+Use event type `confirm` for the next step, adding the two rejected keys as
+`duplicate` and `foreign`. Only a matching record for both permits HTTP 204.
+Replay the identical event via REST to observe the terminal receipt.
 
-Run `node scripts/durable-docker-smoke/check.mjs` for offline actor checks
-and `bun --no-env-file scripts/durable-docker-smoke/check-config.ts` to check
-the local-only guard. Neither command opens a socket or starts a child process.
+Offline checks run without sockets or child processes using
+`node scripts/durable-docker-smoke/check.mjs` and
+`bun --no-env-file scripts/durable-docker-smoke/check-config.ts`.

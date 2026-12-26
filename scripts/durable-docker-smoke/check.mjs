@@ -50,6 +50,20 @@ test("an image switch requires both the new marker and the prior state", (t) => 
   assert.equal(deliver({ ...a, image: "image-B" }, next), 204);
 });
 
+test("the next step confirms both specific rejections through persisted evidence", (t) => {
+  const a = actor(t);
+  const duplicate = "duplicate-delivery",
+    foreign = "foreign-delivery";
+  const confirm = { ...step(2, { duplicate, foreign }), type: "confirm" };
+  assert.equal(deliver(a, step(1)), 204);
+  assert.equal(deliver(a, confirm), 409);
+  assert.equal(deliver(a, { ...step(1), idempotencyKey: duplicate }), 409);
+  assert.equal(deliver(a, confirm), 409);
+  assert.equal(deliver(a, { ...step(2, { nonce: "other" }), idempotencyKey: foreign }), 409);
+  assert.equal(deliver(a, { ...step(2, { duplicate: foreign, foreign: duplicate }), type: "confirm" }), 409);
+  assert.equal(deliver(a, confirm), 204);
+});
+
 test("a missing volume cannot be initialized by a later event", (t) => {
   const a = actor(t);
   assert.throws(() => deliver(a, step(2)), { code: "ENOENT" });

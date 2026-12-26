@@ -1,13 +1,15 @@
 import { isIPv4 } from "node:net";
 import { setTimeout as wait } from "node:timers/promises";
 import { isDeepStrictEqual } from "node:util";
-import { run } from "../../packages/cli/src/run.ts";
+import { type AuthIo, productionAuthIo } from "../../packages/cli/src/auth-commands.ts";
+import { type Io, run } from "../../packages/cli/src/run.ts";
 import {
   type ArchiveDurableAgentResponse,
   type DurableAgent,
   durableAgentOperations as ops,
   type EnqueueDurableAgentEventResponse as Receipt,
 } from "../../packages/core/src/contract/durable-agents.ts";
+import type { DockerSnapshotRecord } from "../../packages/core/src/docker-api.ts";
 import { capabilities } from "../../packages/core/src/machine-capabilities.ts";
 import type { LaunchTemplate, TemplateDefinition } from "../../packages/core/src/templates.ts";
 
@@ -19,14 +21,12 @@ function check(value: unknown, detail?: string): asserts value {
 
 const uuid = ops.get.input.path.id;
 export function configuration(env: NodeJS.ProcessEnv) {
-  const {
-    DURABLE_SMOKE_URL: address,
-    DURABLE_SMOKE_TOKEN: token,
-    DURABLE_SMOKE_ORG: org,
-    DURABLE_SMOKE_TEMPLATE: templateId,
-    DURABLE_SMOKE_CROSS_HOST: cross,
-    DURABLE_SMOKE_PAUSE: pause,
-  } = env;
+  const address = env.DURABLE_SMOKE_URL,
+    token = env.DURABLE_SMOKE_TOKEN;
+  const org = uuid.parse(env.DURABLE_SMOKE_ORG).toLowerCase();
+  const templateId = uuid.parse(env.DURABLE_SMOKE_TEMPLATE).toLowerCase();
+  const cross = env.DURABLE_SMOKE_CROSS_HOST,
+    pause = env.DURABLE_SMOKE_PAUSE;
   check(address && token && !/\s/.test(token) && env.NODE_TLS_REJECT_UNAUTHORIZED !== "0");
   check(!env.BUN_CONFIG_VERBOSE_FETCH);
   const { hostname, protocol, origin } = new URL(address);
@@ -34,14 +34,7 @@ export function configuration(env: NodeJS.ProcessEnv) {
   const privateIp = isIPv4(hostname) && /^(127|10|192\.168|172\.(1[6-9]|2\d|3[01]))\./.test(hostname);
   check(hostname === "localhost" || hostname === "[::1]" || privateIp);
   check([cross, pause].every((value) => value === undefined || value === "1"));
-  return {
-    origin,
-    token,
-    org: uuid.parse(org).toLowerCase(),
-    templateId: uuid.parse(templateId).toLowerCase(),
-    cross: cross === "1",
-    pause: pause === "1",
-  };
+  return { origin, token, org, templateId, cross: cross === "1", pause: pause === "1" };
 }
 
 async function checkpoint(signal: AbortSignal) {
@@ -72,6 +65,19 @@ async function both<T>(left: Promise<T>, right: Promise<T>) {
 
 class Conflict extends Error {}
 
+export async function confirmedId(response: Response, body: Record<string, unknown>, org: string) {
+  const { status } = response;
+  if (status >= 400 && status < 500 && status !== 408) return;
+  check(status === ops.create.successStatus);
+  const agent = ops.create.output.parse(await response.clone().json());
+  check(agent.orgId === org && agent.status === "sleeping" && agent.generation === 0 && !agent.activeSandboxId);
+  check(agent.lastEventAt === null && agent.externalRef === body.externalRef);
+  check(agent.templateId === (body.templateId ?? null) && agent.goldenId === (body.goldenId ?? null));
+  check(agent.templateRevision === (body.templateRevision ?? null) && (agent.templateId || agent.goldenId));
+  check(Object.entries(body).every(([k, v]) => isDeepStrictEqual(agent[k as keyof DurableAgent], v)));
+  return agent.id;
+}
+
 export async function smoke(env: NodeJS.ProcessEnv, sleep = wait) {
   const { origin, token, templateId, org, pause, cross } = configuration(env);
   check(capabilities("docker").durableVolume, "Docker durable volumes disabled in this checkout");
@@ -86,33 +92,38 @@ export async function smoke(env: NodeJS.ProcessEnv, sleep = wait) {
     }
   }
 
+  const ids = new Set<string>();
+  const endpoint = (suffix = "") => `${origin}${ops.create.route.path}${suffix}?org=${org}`;
+  let unresolved: string | undefined;
+  const request: AuthIo["fetch"] = async (input, init) => {
+    if (init?.method !== "POST" || String(input) !== endpoint()) return fetch(input, init);
+    const body = JSON.parse(String(init.body));
+    unresolved = body.externalRef;
+    const response = await fetch(input, init);
+    const id = await confirmedId(response, body, org);
+    if (id) ids.add(id);
+    unresolved = undefined;
+    return response;
+  };
+
   async function cli<T = DurableAgent>(args: string[], payload?: unknown) {
     if (args[1] !== "archive" && args[1] !== "ls") stop.signal.throwIfAborted();
-    let output = "";
-    let error = "";
-    const code = await run(
-      [...args, "--org", org, "--json"],
-      {
-        out: (text) => {
-          output += text;
-        },
-        err: (text) => {
-          error += text;
-        },
-      },
-      {
-        env: { ARMADA_URL: origin, ARMADA_TOKEN: token },
-        readStdin: async () => JSON.stringify(payload),
-      },
-    );
-    if (code && JSON.parse(error).error.code === "conflict") throw new Conflict();
+    const output: string[] = [],
+      errors: string[] = [];
+    const io: Io = { out: (s) => output.push(s), err: (s) => errors.push(s) };
+    const auth = productionAuthIo(io, { ARMADA_URL: origin, ARMADA_TOKEN: token });
+    const code = await run([...args, "--org", org, "--json"], io, {
+      auth: { ...auth, fetch: request },
+      readStdin: async () => JSON.stringify(payload),
+    });
+    if (code && JSON.parse(errors.join("")).error.code === "conflict") throw new Conflict();
     check(code === 0, `Source CLI ${args[0]} ${args[1]} exited ${code}`);
-    return JSON.parse(output) as T;
+    return JSON.parse(output.join("")) as T;
   }
 
   async function post(path: string, body: object, expected = 200) {
     stop.signal.throwIfAborted();
-    const response = await fetch(`${origin}${ops.create.route.path}${path}?org=${org}`, {
+    const response = await request(endpoint(path), {
       method: "POST",
       headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
       body: JSON.stringify(body),
@@ -136,58 +147,34 @@ export async function smoke(env: NodeJS.ProcessEnv, sleep = wait) {
     check(item.id === templateId && item.orgId === org && item.status === "active" && revision.revision === n);
     check("hostId" in revision.definition);
     const { hostId, snapshotId, ...settings } = revision.definition;
-    check(
-      !settings.secrets?.length &&
-        uuid.safeParse(hostId).success &&
-        (snapshotId === undefined || uuid.safeParse(snapshotId).success),
-    );
-    return { hostId: hostId.toLowerCase(), snapshotId: snapshotId?.toLowerCase(), settings };
+    check(!settings.secrets?.length && snapshotId && uuid.safeParse(snapshotId).success);
+    const snapshot = await cli<DockerSnapshotRecord>(["snapshot", "show", snapshotId, "--provider=docker"]);
+    const { id, orgId, hostAvailable, status, installationId } = snapshot;
+    check(id === snapshotId.toLowerCase() && orgId === org && snapshot.hostId === hostId.toLowerCase());
+    check(hostAvailable && status === "ready");
+    return { id, hostId: snapshot.hostId, installationId, settings };
   }
 
   const first = await placement(1);
   const second = await placement(2);
-  check(
-    first.hostId === second.hostId && first.snapshotId && second.snapshotId && first.snapshotId !== second.snapshotId,
-  );
+  check(first.hostId === second.hostId && first.installationId === second.installationId && first.id !== second.id);
   check(isDeepStrictEqual(first.settings, second.settings));
-  if (cross) {
-    const other = await placement(3);
-    check(other.hostId !== first.hostId && isDeepStrictEqual(other.settings, first.settings));
-  }
   console.log("PASS Pinned snapshot placements");
 
-  const ids = new Set<string>();
-  const pending = new Set<string>();
-  function freshRef() {
-    const ref = `durable-smoke-${crypto.randomUUID()}`;
-    pending.add(ref);
-    return ref;
-  }
+  const freshRef = () => `durable-smoke-${crypto.randomUUID()}`;
   async function create() {
-    const ref = freshRef();
     const agent = await cli([
       "durable",
       "create",
-      "--external-ref",
-      ref,
-      "--provider",
-      "docker",
-      "--template-id",
-      templateId,
-      "--template-revision",
-      "1",
-      "--entrypoint",
-      "node",
-      "--entrypoint-arg",
-      "/app/actor.mjs",
-      "--idle-timeout-seconds",
-      "15",
+      `--external-ref=${freshRef()}`,
+      "--provider=docker",
+      `--template-id=${templateId}`,
+      "--template-revision=1",
+      "--entrypoint=node",
+      "--entrypoint-arg=/app/actor.mjs",
+      "--idle-timeout-seconds=15",
     ]);
-    check(agent.orgId === org && agent.externalRef === ref);
-    ids.add(agent.id);
-    pending.delete(ref);
-    check(agent.status === "sleeping" && agent.generation === 0 && !agent.activeSandboxId);
-    check(agent.templateId === templateId && agent.templateRevision === 1 && agent.goldenId === null);
+    check(ids.has(agent.id) && agent.goldenId === null);
     return { id: agent.id, nonce: crypto.randomUUID(), generation: 0 };
   }
 
@@ -198,15 +185,19 @@ export async function smoke(env: NodeJS.ProcessEnv, sleep = wait) {
     return agent;
   }
   const eventIds = new Set<string>();
-  async function step(agent: Probe, counter: number, expectedImage: string, expected: "acked" | "failed" = "acked") {
+  type Proof = { duplicate: string; foreign: string };
+  async function step(agent: Probe, counter: number, expectedImage: string, proof?: Proof | "failed") {
+    const expected = proof === "failed" ? "failed" : "acked";
+    const type = typeof proof === "object" ? "confirm" : "step";
     const idempotencyKey = crypto.randomUUID();
-    const payload = { actorId: agent.id, nonce: agent.nonce, counter, expectedImage };
-    const args = ["durable", "send", agent.id, "--type", "step", "--idempotency-key", idempotencyKey, "--payload", "-"];
+    const keys = proof === "failed" ? undefined : proof;
+    const payload = { actorId: agent.id, nonce: agent.nonce, counter, expectedImage, ...keys };
+    const args = ["durable", "send", agent.id, "--type", type, "--idempotency-key", idempotencyKey, "--payload", "-"];
     const initial = await cli<Receipt>(args, payload);
     check(initial.status === "queued" && !eventIds.has(initial.id));
     eventIds.add(initial.id);
     await until(async () => {
-      const body = await post(`/${agent.id}/events`, { idempotencyKey, type: "step", payload });
+      const body = await post(`/${agent.id}/events`, { idempotencyKey, type, payload });
       const receipt = ops.enqueueEvent.output.parse(body);
       check(receipt.id === initial.id, "REST replay changed the event ID");
       if (receipt.status === "queued" || receipt.status === "dispatched") return false;
@@ -218,7 +209,7 @@ export async function smoke(env: NodeJS.ProcessEnv, sleep = wait) {
       check(receipt.id === initial.id && receipt.status === expected, "CLI replay changed the terminal receipt");
     };
     await replay();
-    return replay;
+    return { replay, key: idempotencyKey };
   }
 
   async function waitForSleep(agent: Probe, revision: number) {
@@ -239,16 +230,15 @@ export async function smoke(env: NodeJS.ProcessEnv, sleep = wait) {
       if (delay) await sleep(delay, undefined, { signal: stop.signal });
       const current = await get(agent);
       check(current.generation === agent.generation && current.status === "sleeping" && !current.activeSandboxId);
-      check(current.templateId === templateId && current.templateRevision === 1);
+      check(current.templateRevision === 1);
       try {
         const updated = await cli([
           "durable",
           "image",
           agent.id,
-          "--expected-generation",
-          String(agent.generation),
-          "--template-revision",
-          "2",
+          `--expected-generation=${agent.generation}`,
+          "--template-revision=2",
+          "--allow-definition-change",
         ]);
         check(updated.id === agent.id && updated.generation === agent.generation && updated.templateRevision === 2);
         check(updated.status === "sleeping" && !updated.activeSandboxId && updated.templateId === templateId);
@@ -268,43 +258,43 @@ export async function smoke(env: NodeJS.ProcessEnv, sleep = wait) {
     check(a.id !== b.id);
     console.log("PASS Two sleeping agents created");
 
-    const externalRef = freshRef();
-    await post(
-      "",
-      { externalRef, provider: "docker", goldenId: first.snapshotId, entrypoint: ["node", "/app/actor.mjs"] },
-      400,
-    );
-    pending.delete(externalRef);
+    const wrongSource = { externalRef: freshRef(), provider: "docker", goldenId: first.id };
+    await post("", { ...wrongSource, entrypoint: ["node", "/app/actor.mjs"] }, 400);
     const imagePath = `/${a.id}/image`;
     await post(`/${a.id}/events`, { type: "step", idempotencyKey: "short", payload: null }, 400);
     await post(imagePath, { expectedGeneration: 0, expected: source(2), target: source(2) }, 409);
-    await post(imagePath, { expectedGeneration: 0, expected: source(1), target: { goldenId: second.snapshotId } }, 400);
+    await post(imagePath, { expectedGeneration: 0, expected: source(1), target: { goldenId: second.id } }, 400);
     console.log("PASS Invalid input, wrong source and stale expected revision rejected");
 
-    const [replayA, replayB] = await both(step(a, 1, "image-A"), step(b, 1, "image-A"));
+    const [eventA, eventB] = await both(step(a, 1, "image-A"), step(b, 1, "image-A"));
     const [left, right] = await both(get(a), get(b));
     check(left.status === "running" && right.status === "running");
     check(left.activeSandboxId && right.activeSandboxId && left.activeSandboxId !== right.activeSandboxId);
-    await step(a, 1, "image-A", "failed");
-    await step({ ...a, nonce: b.nonce }, 2, "image-A", "failed");
-    console.log("PASS Concurrent actors, stable ACK replay, duplicate step and foreign nonce rejected");
+    const duplicate = await step(a, 1, "image-A", "failed");
+    const foreign = await step({ ...a, nonce: b.nonce }, 2, "image-A", "failed");
+    console.log("PASS Concurrent actors and stable ACK replay");
     await both(waitForSleep(a, 1), waitForSleep(b, 1));
     console.log("PASS First sleep and detachment");
     if (pause) await checkpoint(stop.signal);
 
-    await both(replayA(), replayB());
+    await both(eventA.replay(), eventB.replay());
     for (const agent of [a, b]) {
       const current = await get(agent);
       check(current.status === "sleeping" && current.generation === agent.generation && !current.activeSandboxId);
     }
     console.log("PASS Duplicate sends after sleep preserved both ACKs without a new wake");
-    await both(step(a, 2, "image-A"), step(b, 2, "image-A"));
+    const proof = { duplicate: duplicate.key, foreign: foreign.key };
+    await both(step(a, 2, "image-A", proof), step(b, 2, "image-A"));
     await both(waitForSleep(a, 1), waitForSleep(b, 1));
-    console.log("PASS Both counters survived wake and a second sleep");
+    console.log("PASS Actor confirmed both rejections and both counters advanced across sleep");
 
     await changeImage(a);
     console.log("PASS Same-host revision change preserved identity and generation");
     if (cross) {
+      const other = await placement(3);
+      check(other.hostId !== first.hostId && other.installationId !== first.installationId);
+      check(other.id !== first.id && other.id !== second.id);
+      check(isDeepStrictEqual(other.settings, first.settings));
       await post(
         imagePath,
         { expectedGeneration: a.generation, expected: source(2), target: source(3), allowDefinitionChange: true },
@@ -319,15 +309,7 @@ export async function smoke(env: NodeJS.ProcessEnv, sleep = wait) {
     await both(waitForSleep(a, 2), waitForSleep(b, 1));
     console.log("PASS Independent image markers and persisted counters on third wake");
   } finally {
-    let clean = true;
-    if (pending.size) {
-      try {
-        const { agents } = await cli<{ agents: DurableAgent[] }>(["durable", "ls"]);
-        for (const agent of agents) if (agent.orgId === org && pending.has(agent.externalRef)) ids.add(agent.id);
-      } catch {
-        clean = false;
-      }
-    }
+    let clean = !unresolved;
     for (const id of ids) {
       try {
         const receipt = await cli<ArchiveDurableAgentResponse>(["durable", "archive", id, "--yes"]);
@@ -336,7 +318,22 @@ export async function smoke(env: NodeJS.ProcessEnv, sleep = wait) {
         clean = false;
       }
     }
-    console.log(clean ? `PASS Received ${ids.size} archive receipts` : "FAIL Archive incomplete");
+    if (unresolved) {
+      console.error("FAIL Unresolved creation. Isolated lab cleanup required.");
+      for (const delay of [0, 1000, 2000]) {
+        try {
+          if (delay) await sleep(delay, undefined, { signal: stop.signal });
+          const { agents } = await cli<{ agents: DurableAgent[] }>(["durable", "ls"]);
+          if (agents.some((agent) => agent.orgId === org && agent.externalRef === unresolved)) {
+            console.error("Unverified matching reference left untouched.");
+            break;
+          }
+        } catch {
+          if (stop.signal.aborted) break;
+        }
+      }
+    }
+    if (ids.size) console.log(clean ? `PASS Received ${ids.size} archive receipts` : "FAIL Archive incomplete");
     process.off("SIGINT", interrupt);
     process.off("SIGTERM", interrupt);
     stop.signal.throwIfAborted();
