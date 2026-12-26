@@ -16,7 +16,12 @@ import { durableSource } from "./durable-agents-source.ts";
 import { type Actor, durableStore, first, token, unavailable, type Wake } from "./durable-agents-store.ts";
 import { admitModalLaunch, type ModalLaunchAdmission } from "./jobs/modal-launch.ts";
 import { DURABLE_ALARM, DURABLE_WAKE, type Job, type JobContext, type JobKind, type JobResult } from "./jobs/runner.ts";
-import { dockerStopPending, durableDockerDispatchBudget, resetLaterWakeAttempts } from "./jobs/store.ts";
+import {
+  dockerStopPending,
+  durableDockerDispatchBudget,
+  durableManualStopAt,
+  resetLaterWakeAttempts,
+} from "./jobs/store.ts";
 import { usesHostLaunch } from "./provider-runtime-admission.ts";
 import { readRuntimeCommandSuccess } from "./runtime-commands.ts";
 import { liveRuntime, scopedRuntimeSql } from "./runtime-enrolment.ts";
@@ -46,7 +51,7 @@ type Sandbox = {
   expired: boolean;
   launching: boolean;
   pending_stop: boolean;
-  manual_at: number | null;
+  manual_at: string | null;
   online: boolean;
   stop_exhausted: boolean;
 };
@@ -94,8 +99,7 @@ async function sandboxRow(tx: Sql, actor: Actor, lock = false) {
         and h.revoked_at is null and h.last_seen_at>now()-interval '90 seconds') as online,
       ${dockerStopPending("s.id", "s.lifecycle_generation")} as pending_stop,
       not ${dockerStopPending("s.id", "s.lifecycle_generation", true)} as stop_exhausted,
-      (select extract(epoch from min(stop.created_at))::float8 from public.jobs stop where stop.sandbox_id=s.id and stop.kind='stop'
-        and (stop.request_owner_id is not null or stop.idem_key::jsonb->>5=concat('durable:',$7::uuid,':',$8::int,':manual'))) as manual_at,`
+      ${durableManualStopAt("s.id", "s.org_id", "$7", "$8")}::text as manual_at,`
     : "";
   if (lock)
     await tx.query("select id from public.docker_hosts where id=$1 and org_id=$2 and installation_id=$3 for update", [
@@ -148,7 +152,7 @@ type HostWake = {
     requestId: string,
     request: { op: "health" | "drainDurableActor" },
   ) => Promise<Record<string, unknown> | undefined>;
-  event: { id: string; attempts: number; queued_at: number } | undefined;
+  event: { id: string; attempts: number; after_stop: boolean } | undefined;
   settled: JobResult;
   unhealthyStreak: () => Promise<number>;
 };
@@ -174,7 +178,7 @@ async function hostAdmissionExhausted(sql: Sql, actor: Actor, job: Job) {
   return rows.length > 0;
 }
 
-async function wakeEvent(sql: Sql, actor: Actor, scope: Wake) {
+async function wakeEvent(sql: Sql, actor: Actor, scope: Wake, manualAt: string | null = null) {
   if (!scope.eventId || actor.status === "archived" || actor.status === "draining") return;
   return first(
     sql.query<{
@@ -183,11 +187,11 @@ async function wakeEvent(sql: Sql, actor: Actor, scope: Wake) {
       event_type: string;
       payload_enc: Uint8Array<ArrayBuffer>;
       attempts: number;
-      queued_at: number;
+      after_stop: boolean;
     }>(
-      `select id,idempotency_key,event_type,payload_enc,attempts,extract(epoch from created_at)::float8 as queued_at ${pending}
+      `select id,idempotency_key,event_type,payload_enc,attempts,(created_at > $4::timestamptz) is true as after_stop ${pending}
        and exists(select 1 ${pending} and id=$3) order by created_at,id limit 1`,
-      [actor.id, actor.orgId, scope.eventId],
+      [actor.id, actor.orgId, scope.eventId, manualAt],
     ),
   );
 }
@@ -289,9 +293,7 @@ export function durableWorkers(
       if (archived) return removed ? archive(generation) : retry();
       const afterStop =
         sandbox?.manual_at &&
-        (event
-          ? event.queued_at > sandbox.manual_at
-          : actor.status === "running" && scope.idleGeneration !== undefined);
+        (event ? event.after_stop : actor.status === "running" && scope.idleGeneration !== undefined);
       if (draining || actor.status === "error" || afterStop) {
         if (!removed) return retry();
         return commit(
@@ -469,7 +471,7 @@ export function durableWorkers(
           if (await requestFailedModalStop(tx, id, generation)) await stopJob(tx, id, current, allocation);
         });
       try {
-        const event = await wakeEvent(sql, actor, scope);
+        const event = await wakeEvent(sql, actor, scope, sandbox?.manual_at);
         const settled = event && event.id !== scope.eventId ? retry() : done;
         if (host) {
           const result = await hostWake({

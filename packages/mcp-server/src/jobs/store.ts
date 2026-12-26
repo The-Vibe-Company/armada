@@ -41,6 +41,23 @@ export function dockerStopPending(sandboxId: string, generation: string, require
       and stop.kind='stop' and stop.state in ('queued','leased') ${budget})`;
 }
 
+export function durableManualStopAt(
+  sandboxId: string,
+  orgId: string,
+  actorId: string,
+  generation: string,
+  admissionClock?: string,
+) {
+  // WARNING: At admission use the pending and completed job indexes. Only stops at or beyond the clock can advance it.
+  const relevant = admissionClock
+    ? `and (stop.state in ('queued','leased') or (stop.state in ('done','failed') and stop.created_at>=${admissionClock}))`
+    : "";
+  return `(select ${admissionClock ? "max" : "min"}(stop.created_at) from public.jobs stop
+    where stop.sandbox_id=${sandboxId} and stop.org_id=${orgId} and stop.kind='stop' ${relevant}
+      and (stop.request_owner_id is not null or
+        stop.idem_key::jsonb->>5=concat('durable:',${actorId}::uuid,':',${generation}::int,':manual')))`;
+}
+
 export function durableDockerDispatchBudget(job: "j" | "launch") {
   return `${job}.state in ('queued','leased') and ${job}.deadline_at>clock_timestamp()
     and (${job}.attempts<${job}.max_attempts or
@@ -533,6 +550,7 @@ interface EnqueueOptions {
   runAfter?: Date;
   request?: { ownerId: string; digest: string };
   durableActorId?: string;
+  manualStopActorId?: string;
 }
 
 export function createJobsStore(sql: Sql, encryptionKey?: string) {
@@ -840,11 +858,16 @@ export function createJobsStore(sql: Sql, encryptionKey?: string) {
     const serialized = JSON.stringify(payload);
     if (serialized === undefined) throw new Error("Job payload must be JSON.");
     const sealed = payload === null ? null : toBytea(await encryptSecret(serialized, encryptionKey));
+    const manualStopActorId = kind === "stop" ? options.manualStopActorId : undefined;
+    const createdAt = manualStopActorId
+      ? `(select greatest(clock_timestamp(),last_event_at) from public.durable_agents
+           where id=$13 and org_id=$6 and active_sandbox_id=$2)`
+      : "default";
     const { rows: insertedRows } = await db.query<{ id: string }>(
       `insert into public.jobs
            (kind, sandbox_id, generation, idem_key, payload_enc, org_id, max_attempts, deadline_at,
-            request_owner_id, request_digest, run_after, durable_actor_id)
-         values ($1,$2,$3,$4,$5::text::bytea,$6,$7,$8,$9,$10,coalesce($11,now()),$12)
+            request_owner_id, request_digest, run_after, durable_actor_id, created_at)
+         values ($1,$2,$3,$4,$5::text::bytea,$6,$7,$8,$9,$10,coalesce($11,now()),$12,${createdAt})
          on conflict (idem_key) do nothing returning id`,
       [
         kind,
@@ -859,6 +882,7 @@ export function createJobsStore(sql: Sql, encryptionKey?: string) {
         request?.digest ?? null,
         runAfter ?? null,
         durableActorId ?? null,
+        ...(manualStopActorId ? [manualStopActorId] : []),
       ],
     );
     if (insertedRows[0]) {

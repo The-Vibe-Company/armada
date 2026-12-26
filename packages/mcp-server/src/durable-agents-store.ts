@@ -11,7 +11,8 @@ import type { output } from "zod";
 import { assertDurableAgentModelAccountIds } from "./durable-agents-accounts.ts";
 import { durableSource } from "./durable-agents-source.ts";
 import { DURABLE_ALARM, DURABLE_WAKE } from "./jobs/runner.ts";
-import { createJobsStore } from "./jobs/store.ts";
+import { createJobsStore, durableManualStopAt } from "./jobs/store.ts";
+import { usesHostLaunch } from "./provider-runtime-admission.ts";
 
 export type Actor = DurableAgent & {
   volumeName: string;
@@ -73,8 +74,7 @@ export function durableStore(sql: Sql, key: string, jobs = createJobsStore(sql, 
     return jobs.enqueue(kind, null, null, receipt, { id: scope.id, orgId: scope.orgId, ...fields }, options, tx);
   }
   async function event(tx: Sql, actor: Actor, idempotencyKey: string, type: string, payload: unknown) {
-    const ids = [actor.id, actor.orgId];
-    const params = [...ids, idempotencyKey];
+    const params = [actor.id, actor.orgId, idempotencyKey];
     const {
       rows: [replay],
     } = await tx.query<{ id: string; status: string }>(
@@ -83,14 +83,25 @@ export function durableStore(sql: Sql, key: string, jobs = createJobsStore(sql, 
     );
     if (replay) return replay;
     if (actor.status === "archived") throw new VaultError("conflict", "Durable agent is archived.");
+    // WARNING: Lock the actor in an earlier statement so this snapshot includes every preceding admission.
+    const admittedAt = usesHostLaunch(actor.provider)
+      ? `(select greatest(t.at, greatest(a.last_event_at,
+           case when a.active_sandbox_id is not null then
+             ${durableManualStopAt("a.active_sandbox_id", "a.org_id", "a.id", "a.generation", "t.at")}
+           end) + interval '1 microsecond')
+         from (select clock_timestamp() as at) t)`
+      : "now()";
     const {
       rows: [saved],
     } = await tx.query<{ id: string; status: string }>(
-      `insert into public.durable_agent_events(actor_id,org_id,idempotency_key,event_type,payload_enc)
-       values($1,$2,$3,$4,$5::text::bytea) returning id,status`,
+      `with admitted as (
+         update public.durable_agents a set last_event_at=${admittedAt}
+         where a.id=$1 and a.org_id=$2 returning id,org_id,last_event_at
+       )
+       insert into public.durable_agent_events(actor_id,org_id,idempotency_key,event_type,payload_enc,created_at)
+       select id,org_id,$3,$4,$5::text::bytea,last_event_at from admitted returning id,status`,
       [...params, type, await seal(payload)],
     );
-    await tx.query("update public.durable_agents set last_event_at=now() where id=$1 and org_id=$2", ids);
     await schedule(tx, DURABLE_WAKE, actor, saved!.id, { eventId: saved!.id });
     return saved!;
   }

@@ -155,7 +155,11 @@ export async function enqueueBackingStop(
     expired: trigger === "expiry",
   };
   const requestId = request?.id ?? `durable:${target.id}:${target.generation}:${trigger}`;
-  const options = { ...durableStopOptions(orgId, now), ...(request && { request }) };
+  const options = {
+    ...durableStopOptions(orgId, now),
+    ...(request && { request }),
+    ...(trigger === "manual" && { manualStopActorId: target.id }),
+  };
   return jobs.enqueue("stop", sandboxId, generation, requestId, payload, options, tx);
 }
 
