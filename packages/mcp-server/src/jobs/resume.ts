@@ -196,6 +196,7 @@ export function createResumeJob(options: {
              select 1 from public.docker_hosts h where h.id=sandboxes.docker_host_id
                and h.installation_id=sandboxes.docker_installation_id and h.revoked_at is null
                and h.hash is not null and h.draining_at is null)
+             and not exists(select 1 from public.durable_agent_sandboxes d where d.sandbox_id=sandboxes.id)
              and not exists(select 1 from public.docker_host_jobs d where d.bound_sandbox_id=sandboxes.id
                and d.bound_operation='delete' and d.outcome is null)
              and exists(

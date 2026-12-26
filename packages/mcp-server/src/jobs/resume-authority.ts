@@ -4,9 +4,10 @@ export function resumeDispatchAuthority(job: string, sandbox: string, pendingTic
   return `(${job}.attempts<=${job}.max_attempts and ${job}.deadline_at>clock_timestamp()
     ${pendingTicket ? `and ${job}.state in ('queued','leased')` : `and ${job}.state='leased' and ${job}.lease_until>clock_timestamp()`}
     and ${sandbox}.status in ('starting','ready') and ${sandbox}.stop_requested_at is null and ${sandbox}.deleted_at is null
-    and not (${sandbox}.provider='docker' and exists(select 1 from public.jobs stop
+    and not (${sandbox}.provider='docker' and (exists(select 1 from public.durable_agent_sandboxes d where d.sandbox_id=${sandbox}.id)
+      or exists(select 1 from public.jobs stop
       where stop.sandbox_id=${sandbox}.id and stop.generation=${sandbox}.lifecycle_generation
-        and stop.kind='stop' and stop.state in ('queued','leased')))
+        and stop.kind='stop' and stop.state in ('queued','leased'))))
     and not ${sandbox}.application_secret_tainted and ${sandbox}.expires_at>clock_timestamp()
     and date_trunc('milliseconds',${sandbox}.expires_at)=(${job}.outcome->>'expiresAt')::timestamptz
     and exists(select 1 from public.mcp_actor_epochs e join public.members m
