@@ -95,7 +95,7 @@ async function hostRevision(tx: Sql, orgId: string, userId: string, source: Sour
     (source.dockerHostId !== hostId || !source.dockerInstallationId || !source.templateRevision)
   )
     throw wrongHost();
-  return { definition, revision, scope, hostId };
+  return { definition: { ...definition, hostId }, revision, scope };
 }
 
 export async function durableImageBase(tx: Sql, actor: Actor) {
@@ -105,7 +105,8 @@ export async function durableImageBase(tx: Sql, actor: Actor) {
 }
 
 async function hostSource(tx: Sql, orgId: string, userId: string, source: Source, archived: boolean) {
-  const { definition, revision, scope, hostId } = await hostRevision(tx, orgId, userId, source, archived);
+  const { definition, revision, scope } = await hostRevision(tx, orgId, userId, source, archived);
+  const { hostId } = definition;
   // WARNING: Lock members in UUID order before the host, which also serializes snapshot retirement.
   const members = await tx.query<{ user_id: string; owner_id: string }>(
     `select m.user_id,h.owner_id from public.docker_hosts h
@@ -116,11 +117,17 @@ async function hostSource(tx: Sql, orgId: string, userId: string, source: Source
   const issuer = members.rows[0]?.owner_id;
   const locked = new Set(members.rows.map((row) => row.user_id));
   if (!issuer || !locked.has(userId) || !locked.has(issuer)) throw absent();
-  const { rows } = await tx.query<{ installation_id: string; draining: boolean; supports_durable_volume: boolean }>(
-    `select h.installation_id,${hostDrainingSql("h")} as draining,h.supports_durable_volume
+  const { rows } = await tx.query<{
+    installation_id: string;
+    draining: boolean;
+    online: boolean;
+    supports_durable_volume: boolean;
+  }>(
+    `select h.installation_id,${hostDrainingSql("h")} as draining,h.supports_durable_volume,
+       (h.last_seen_at>now()-interval '90 seconds') is true as online
      from public.docker_hosts h where h.id=$1 and h.org_id=$2 and h.owner_id=$3
        and h.revoked_at is null and h.hash is not null and h.registration_hash is null
-       and h.installation_id is not null and h.last_seen_at>now()-interval '90 seconds' for update of h`,
+       and h.installation_id is not null for update of h`,
     [hostId, orgId, issuer],
   );
   const row = rows[0];
@@ -128,6 +135,7 @@ async function hostSource(tx: Sql, orgId: string, userId: string, source: Source
   if (source.dockerInstallationId !== undefined && source.dockerInstallationId !== row.installation_id)
     throw wrongHost();
   if (row.draining) throw new VaultError("conflict", "The host is draining.");
+  if (!row.online) throw absent();
   if (!row.supports_durable_volume) throw invalid("The host does not support durable volumes.");
   const installationId = row.installation_id;
   let host: DurableHostSource["host"];

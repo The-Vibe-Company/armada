@@ -190,7 +190,7 @@ const revision = (templateId: string, templateRevision: number) => ({ templateId
 async function hostFixture() {
   const f = await setup();
   const { db, people } = f;
-  const hostId = crypto.randomUUID();
+  const hostId = "abcdef01-0000-4000-8000-000000000001";
   const installationId = crypto.randomUUID();
   const otherHost = crypto.randomUUID();
   await db.query(
@@ -359,15 +359,44 @@ test("a snapshot must be ready, visible to the owner and local to the exact host
   await expect(f.resolve(2)).rejects.toMatchObject({ code: "not_found" });
 });
 
+const hostMove = (templateId: string, from: number, to: number, expectedGeneration = 0) => ({
+  expectedGeneration,
+  expected: revision(templateId, from),
+  target: revision(templateId, to),
+});
+
+test("a snapshot change accepts a different case for the same host UUID", async () => {
+  const f = await hostFixture();
+  const templateId = await f.template(f.base, {
+    ...f.base,
+    hostId: f.hostId.toUpperCase(),
+    snapshotId: f.first.snapshotId,
+  });
+  const actor = await f.createHost(1, templateId);
+  const move = (from: number, to: number) => f.image(actor.id, f.owner, hostMove(templateId, from, to));
+  expect((await move(1, 2))?.status).toBe(200);
+  expect((await move(2, 1))?.status).toBe(200);
+});
+
+test("an offline drain remains a conflict until the host is revoked", async () => {
+  const f = await hostFixture();
+  const actor = await f.createHost(1);
+  const move = () => f.image(actor.id, f.owner, hostMove(f.templateId, 1, 2));
+  await f.db.query("update docker_hosts set draining_at=now(),last_seen_at=now()-interval '10 minutes' where id=$1", [
+    f.hostId,
+  ]);
+  const refused = await move();
+  expect(refused?.status).toBe(409);
+  expect(await refused?.json()).toMatchObject({ error: { code: "conflict" } });
+  await f.db.query("update docker_hosts set revoked_at=now() where id=$1", [f.hostId]);
+  expect((await move())?.status).toBe(404);
+});
+
 test("only the owner can compare and swap a host snapshot, including after the old snapshot is retired", async () => {
   const f = await hostFixture();
   const actor = await f.createHost(2);
   await f.db.query("update durable_agents set docker_volume_initialized=true where id=$1", [actor.id]);
-  const move = (from: number, to: number, expectedGeneration = 0) => ({
-    expectedGeneration,
-    expected: revision(f.templateId, from),
-    target: revision(f.templateId, to),
-  });
+  const move = (from: number, to: number, generation = 0) => hostMove(f.templateId, from, to, generation);
   const apply = (input: object) => f.image(actor.id, f.owner, input);
   const forward = move(2, 3);
   expect((await f.image(actor.id, await f.serviceToken(f.people.admin), forward))?.status).toBe(403);
@@ -378,7 +407,15 @@ test("only the owner can compare and swap a host snapshot, including after the o
   const moved = await response?.json();
   expect(Object.keys(moved as object).sort()).toEqual(Object.keys(ops.updateImage.output.shape).sort());
   expect(moved).toMatchObject({ id: actor.id, templateRevision: 3, generation: 0, status: "sleeping" });
-  expect(await (await apply(forward))?.json()).toEqual(moved);
+  const version = async () => (await f.db.query("select xmin::text from durable_agents where id=$1", [actor.id])).rows;
+  const applied = await version();
+  await f.db.query("update docker_hosts set last_seen_at=null where id=$1", [f.hostId]);
+  expect((await apply(move(3, 2)))?.status).toBe(404);
+  const replay = await apply(forward);
+  expect(replay?.status).toBe(200);
+  expect(await replay?.json()).toEqual(moved);
+  expect(await version()).toEqual(applied);
+  await f.db.query("update docker_hosts set last_seen_at=now() where id=$1", [f.hostId]);
   await f.db.query("update docker_snapshots set status='failed',image_id=null where id=$1", [f.next.snapshotId]);
   expect((await apply(move(3, 2)))?.status).toBe(200);
   expect((await apply(forward))?.status).toBe(404);
@@ -410,9 +447,7 @@ test("definition opt-in cannot move a host actor, change kept fields or accept a
   const actor = await f.createHost(1, templateId);
   const move = (to: number, allowDefinitionChange = true) =>
     f.image(actor.id, f.owner, {
-      expectedGeneration: 0,
-      expected: revision(templateId, 1),
-      target: revision(templateId, to),
+      ...hostMove(templateId, 1, to),
       allowDefinitionChange,
     });
   expect((await move(2, false))?.status).toBe(400);
