@@ -292,8 +292,28 @@ export async function pruneCompletedDockerHostJobs(sql: Sql, cutoff: Date, batch
 }
 
 type MachineCleanupOperation = "stop" | "delete";
+type DurableCleanup = {
+  id: string;
+  lifecycle: string;
+  jobId: string;
+  daemonGeneration: string;
+  dispatch(tx: Sql, operation: MachineCleanupOperation, retry: boolean): Promise<boolean>;
+};
 function isCleanupOperation(operation: string | null): operation is MachineCleanupOperation {
   return operation === "stop" || operation === "delete";
+}
+
+async function cleanupTarget(tx: Sql, sandboxId: string, generation: number | string, actor: Actor, durableId: string) {
+  const backing = (await dockerBacking(tx, sandboxId, generation)) ?? deny();
+  if (
+    backing.id !== durableId ||
+    backing.ownerId !== actor.userId ||
+    backing.orgId !== actor.orgId ||
+    !backing.pending ||
+    !["stopping", "failed", "stopped"].includes(backing.sandboxStatus)
+  )
+    deny();
+  return backing;
 }
 
 function generationFenced(operation: string | null) {
@@ -2230,19 +2250,7 @@ export function createDockerHostStore(sql: Sql, key: string) {
       return transaction((tx) => stopOutcome(tx, sandboxId, generation, intent));
     },
     settleLateStop,
-    machineCleanup(
-      actor: Actor,
-      scope?: MachineHost & {
-        retryAfter?: string;
-        durable?: {
-          id: string;
-          lifecycle: string;
-          jobId: string;
-          daemonGeneration: string;
-          dispatch(tx: Sql, operation: MachineCleanupOperation, retry: boolean): Promise<boolean>;
-        };
-      },
-    ) {
+    machineCleanup(actor: Actor, scope?: MachineHost & { retryAfter?: string; durable?: DurableCleanup }) {
       const unknown = { kind: "unknown" } as const;
       return {
         async observe(request) {
@@ -2312,20 +2320,17 @@ export function createDockerHostStore(sql: Sql, key: string) {
             const { sandboxId, generation, machineId, retain } = request;
             const service = scope?.durable;
             if (service) await tx.query("select id from public.docker_hosts where id=$1 for update", [scope.hostId]);
-            const backing = service ? await dockerBacking(tx, sandboxId, service.lifecycle) : undefined;
+            const backing = service
+              ? await cleanupTarget(tx, sandboxId, service.lifecycle, actor, service.id)
+              : undefined;
             if (
-              service &&
-              (!backing ||
-                retain ||
-                backing.id !== service.id ||
-                backing.pending !== service.jobId ||
+              backing &&
+              (retain ||
+                backing.pending !== service?.jobId ||
                 backing.hostId !== scope?.hostId ||
                 backing.installationId !== scope.installationId ||
                 backing.daemonGeneration !== service.daemonGeneration ||
-                backing.ownerId !== actor.userId ||
-                backing.orgId !== actor.orgId ||
-                backing.machineId !== machineId ||
-                !["stopping", "failed", "stopped"].includes(backing.sandboxStatus))
+                backing.machineId !== machineId)
             )
               deny();
             const hostBinding = backing && {
@@ -2366,15 +2371,15 @@ export function createDockerHostStore(sql: Sql, key: string) {
                 return undefined;
               return { sandboxId, generation, kind: "container" as const, ref: machineId };
             }
-            const operation = stopped?.outcome === "completed" && !stopped.cancelled_at ? "delete" : "stop";
-            const previous = operation === "delete" ? removal : stopped;
-            const retryAfter =
-              previous?.outcome === "failed" &&
-              !previous.cancelled_at &&
-              (backing || (previous.retain && scope?.retryAfter === previous.request_id))
-                ? previous.request_id
+            let retryAfter =
+              stopped?.outcome === "failed" &&
+              !stopped.cancelled_at &&
+              (backing || (stopped.retain && scope?.retryAfter === stopped.request_id))
+                ? stopped.request_id
                 : undefined;
-            if (previous && !retryAfter) return undefined;
+            if (stopped && !retryAfter && (stopped.outcome !== "completed" || stopped.cancelled_at)) return undefined;
+            const operation = stopped && !retryAfter ? "delete" : "stop";
+            if (operation === "delete") retryAfter = removal?.request_id;
             const allocation = await machine(tx, row, operation);
             request.signal?.throwIfAborted();
             if (service && !(await service.dispatch(tx, operation, !!retryAfter))) return undefined;
@@ -2966,27 +2971,13 @@ export function createDockerHostStore(sql: Sql, key: string) {
               deny();
             }
             verified = logical;
+            const actor = { userId: row.bound_actor_id ?? deny(), orgId: host.org_id };
             const delivered = isCleanupOperation(row.bound_operation) ? await readStoredJob(row) : undefined;
-            if (delivered?.durableId) {
-              const backing = await dockerBacking(tx, logical.id, logical.lifecycle_generation);
-              if (
-                !backing ||
-                backing.id !== delivered.durableId ||
-                !backing.pending ||
-                backing.ownerId !== row.bound_actor_id ||
-                backing.actorEpoch !== String(row.bound_actor_epoch) ||
-                !["stopping", "failed", "stopped"].includes(backing.sandboxStatus)
-              )
-                deny();
-            } else {
-              await permission(
-                tx,
-                { userId: row.bound_actor_id ?? deny(), orgId: host.org_id },
-                logical,
-                row.bound_operation ?? deny(),
-                row.bound_actor_epoch,
-              );
-            }
+            const durableId = delivered?.durableId;
+            if (durableId) {
+              const backing = await cleanupTarget(tx, logical.id, logical.lifecycle_generation, actor, durableId);
+              if (backing.actorEpoch !== String(row.bound_actor_epoch)) deny();
+            } else await permission(tx, actor, logical, row.bound_operation ?? deny(), row.bound_actor_epoch);
             if (delivered?.machineCleanup) {
               if (
                 delivered.lifecycleGeneration !== (await currentMachineCleanup(tx, logical)) ||

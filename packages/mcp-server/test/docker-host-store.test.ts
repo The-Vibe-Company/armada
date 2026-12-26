@@ -483,13 +483,11 @@ test("durable Docker drain reclaims the two mailbox intents after crashes and pr
   expect((await sql.query("select active_sandbox_id from durable_agents where id=$1", [actor.id])).rows).toEqual([
     { active_sandbox_id: a.sandboxId },
   ]);
-  expect(
-    (
-      await sql.query("select bound_operation from docker_host_jobs where bound_sandbox_id=$1 order by position", [
-        a.sandboxId,
-      ])
-    ).rows,
-  ).toEqual(["create", "stop", "delete"].map((bound_operation) => ({ bound_operation })));
+  const { rows } = await sql.query<{ bound_operation: string }>(
+    "select bound_operation from docker_host_jobs where bound_sandbox_id=$1 order by position",
+    [a.sandboxId],
+  );
+  expect(rows.map((row) => row.bound_operation)).toEqual(["create", "stop", "delete"]);
   await sql.query(
     "update jobs set outcome=jsonb_build_object('docker_removed',id) where kind='stop' and sandbox_id=$1",
     [a.sandboxId],
@@ -575,16 +573,12 @@ test.each(["manual", "expiry"] as const)(
 
 test("durable Docker consumes an exact prior retained stop and requires its separate delete receipt", async () => {
   const { a, request, run, poll, complete } = await durableStopFixture();
-  const {
-    sandboxId,
-    receipt: { machineId },
-  } = a;
-  const adapter = store.machine({ actor: a.owner, hostId: a.hostId, installationId: a.installationId });
-  await expect(adapter.stop({ sandboxId, generation: 1, machineId, retain: true })).rejects.toThrow(
-    "outcome is unknown",
-  );
+  const { sandboxId, hostId, installationId, receipt } = a;
+  const adapter = store.machine({ actor: a.owner, hostId, installationId });
+  const target = { sandboxId, generation: a.request.generation, machineId: receipt.machineId };
+  await expect(adapter.stop({ ...target, retain: true })).rejects.toThrow("outcome is unknown");
   const stop = (await poll())!;
-  await store.complete(a.hostToken, a.installationId, { requestId: stop.requestId, outcome: "completed", machineId });
+  await store.complete(a.hostToken, installationId, { ...receipt, requestId: stop.requestId });
   await sql.query("update sandboxes set status='stopped',stopped_at=now(),lifecycle_generation=2 where id=$1", [
     sandboxId,
   ]);

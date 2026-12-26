@@ -4,7 +4,8 @@ import type { createJobsStore } from "./jobs/store.ts";
 import { requireGenerationHeadroom } from "./sandbox-activity.ts";
 import { transitionSandbox } from "./sandbox-lifecycle.ts";
 
-type Owner = Pick<Actor, "id" | "orgId" | "ownerId" | "generation" | "status" | "activeSandboxId">;
+const actorFence = ["id", "orgId", "ownerId", "generation", "status"] as const;
+type Owner = Pick<Actor, (typeof actorFence)[number] | "activeSandboxId">;
 type Jobs = Pick<ReturnType<typeof createJobsStore>, "enqueue">;
 
 type Backing = Owner & {
@@ -28,6 +29,10 @@ export type DurableDockerStop = Pick<
   Backing,
   "hostId" | "installationId" | "ownerId" | "orgId" | "machineGeneration" | "daemonGeneration" | "machineId"
 > & { durableDocker: string; expired: boolean; removeOnly?: true };
+
+export function durableStopOptions(orgId: string, now: () => number) {
+  return { orgId, maxAttempts: 30, deadline: new Date(now() + 120_000) };
+}
 
 export async function dockerBacking(tx: Sql, sandboxId: string, generation: number | string, includeRemoved = false) {
   const { rows } = await tx.query<Backing>(
@@ -110,15 +115,9 @@ export async function enqueueBackingStop(
     machineId,
     expired: trigger === "expiry",
   };
-  return jobs.enqueue(
-    "stop",
-    sandboxId,
-    generation,
-    request?.id ?? `durable:${target.id}:${target.generation}:${trigger}`,
-    payload,
-    { orgId: target.orgId, maxAttempts: 30, deadline: new Date(now() + 120_000), ...(request && { request }) },
-    tx,
-  );
+  const requestId = request?.id ?? `durable:${target.id}:${target.generation}:${trigger}`;
+  const options = { ...durableStopOptions(orgId, now), ...(request && { request }) };
+  return jobs.enqueue("stop", sandboxId, generation, requestId, payload, options, tx);
 }
 
 export const requestDurableDockerStop: (
@@ -130,15 +129,7 @@ export const requestDurableDockerStop: (
 ) => Promise<"removed" | "pending" | "unknown"> = async (tx, jobs, actor, sandboxGeneration, now = Date.now) => {
   if (!actor.activeSandboxId) return "unknown";
   const target = await dockerBacking(tx, actor.activeSandboxId, sandboxGeneration);
-  if (
-    !target ||
-    target.id !== actor.id ||
-    target.orgId !== actor.orgId ||
-    target.ownerId !== actor.ownerId ||
-    target.status !== actor.status ||
-    target.generation !== actor.generation
-  )
-    return "unknown";
+  if (!target || actorFence.some((field) => target[field] !== actor[field])) return "unknown";
   if (target.removed) return "removed";
   if (target.pending) return "pending";
   const jobId = await enqueueBackingStop(tx, jobs, target, "wake", now);

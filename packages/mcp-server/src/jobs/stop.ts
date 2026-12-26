@@ -1,7 +1,7 @@
 import { type MachineIdentity, type Provider, ProviderError, type Sql, VaultError } from "@armada/core/server";
 import type { ModalProvider } from "@armada/provider-modal";
 import { carryPausedTurns } from "../account-template-pause.ts";
-import type { DurableDockerStop } from "../docker-durable-stop.ts";
+import { type DurableDockerStop, durableStopOptions } from "../docker-durable-stop.ts";
 import { createDockerHostStore, DockerHostDenied } from "../docker-host-store.ts";
 import { DockerMachinePending } from "../docker-machine-adapter.ts";
 import { createDockerOutputReader } from "../docker-outputs.ts";
@@ -33,6 +33,7 @@ export interface DockerStopIntent {
   captureUntil: number;
 }
 type DockerExpiry = { expired: true; orgId: string };
+type DurableStopHandler = (job: Job, context: JobContext, intent: DurableDockerStop) => Promise<JobResult>;
 export function createStopJob(
   sql: Sql,
   key: string,
@@ -44,37 +45,29 @@ export function createStopJob(
   const boatStop = createBoatStop(sql, key, deploymentId, now);
   const hosts = createDockerHostStore(sql, key);
   const jobs = createJobsStore(sql, key);
-  const runDurable: (job: Job, context: JobContext, intent: DurableDockerStop) => Promise<JobResult> = async (
-    job,
-    context,
-    intent,
-  ) => {
+  const runDurable: DurableStopHandler = async (job, context, intent) => {
     const sandboxId = job.sandbox_id!;
     const generation = job.generation!;
     const { hostId, installationId, orgId, machineId, daemonGeneration } = intent;
-    let dispatched = false;
-    let exhausted = false;
+    const actor = { userId: intent.ownerId, orgId };
+    let dispatched: boolean | undefined;
     let handoff = false;
-    const machine = hosts.machineCleanup(
-      { userId: intent.ownerId, orgId },
-      {
-        hostId,
-        installationId,
-        durable: {
-          id: intent.durableDocker,
-          lifecycle: generation,
-          jobId: job.id,
-          daemonGeneration,
-          async dispatch(tx, operation, retry) {
-            if (intent.removeOnly && operation !== "delete") throw new DockerHostDenied();
-            dispatched = await context.canDispatch(tx);
-            exhausted = !dispatched;
-            handoff = exhausted && operation === "delete" && !retry && !intent.removeOnly;
-            return dispatched;
-          },
+    const machine = hosts.machineCleanup(actor, {
+      hostId,
+      installationId,
+      durable: {
+        id: intent.durableDocker,
+        lifecycle: generation,
+        jobId: job.id,
+        daemonGeneration,
+        async dispatch(tx, operation, retry) {
+          if (intent.removeOnly && operation !== "delete") throw new DockerHostDenied();
+          dispatched = await context.canDispatch(tx);
+          handoff = !dispatched && operation === "delete" && !retry && !intent.removeOnly;
+          return dispatched;
         },
       },
-    );
+    });
     try {
       const target = { sandboxId, generation: Number(intent.machineGeneration), machineId };
       if (await machine.stop({ ...target, retain: false, signal: context.signal }))
@@ -87,18 +80,13 @@ export function createStopJob(
         return {
           status: "done",
           async commit(tx) {
-            await jobs.enqueue(
-              "stop",
-              sandboxId,
-              Number(generation),
-              `remove:${daemonGeneration}`,
-              { ...intent, removeOnly: true },
-              { orgId, maxAttempts: 30, deadline: new Date(now() + 120_000) },
-              tx,
-            );
+            const requestId = `remove:${daemonGeneration}`;
+            const removal: DurableDockerStop = { ...intent, removeOnly: true };
+            const options = durableStopOptions(orgId, now);
+            await jobs.enqueue("stop", sandboxId, Number(generation), requestId, removal, options, tx);
           },
         };
-      if (exhausted) return { status: "fail", reason: "stop_dispatch_deadline" };
+      if (dispatched === false) return { status: "fail", reason: "stop_dispatch_deadline" };
       return {
         status: "retry",
         after: new Date(now() + ((await context.canDispatch()) ? 2_000 : 30_000)),
