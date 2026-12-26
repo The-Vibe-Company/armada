@@ -1,8 +1,9 @@
 import { expect, test } from "bun:test";
 import { PROTOCOL_VERSION } from "@armada/agent-runtime";
 import { officialSandboxImage } from "@armada/core";
+import { decryptSecret } from "@armada/core/server";
 import { dockerMachineJobId } from "../../core/src/docker-host-job.ts";
-import { pruneCompletedDockerHostJobs } from "../src/docker-host-store.ts";
+import { DockerHostDenied, pruneCompletedDockerHostJobs } from "../src/docker-host-store.ts";
 import { createDockerSandboxControls } from "../src/docker-sandbox-controls.ts";
 import { MAX_EVENT_DELIVERIES, MAX_UNHEALTHY_WAKES } from "../src/durable-agents-jobs.ts";
 import { hash } from "../src/durable-agents-store.ts";
@@ -46,11 +47,15 @@ async function fixture() {
     const job = await claim(receipt);
     return f.finish(job, await f.run(job, enabled, runtime));
   };
-  const poll = async (operation: "create" | "delete" | "stop" | "deleteDurableVolume") => {
+  const pickup = async () => {
     const host = [hostToken, installationId, "4.0.0", false, undefined, 1] as const;
     const telemetry = [undefined, undefined, [], undefined] as const;
     const features = [true, false, false, true, undefined] as const;
     const { job } = await hosts.pollHost(...host, ...telemetry, ...features, { supportsDurableVolume: true });
+    return job;
+  };
+  const poll = async (operation: "create" | "delete" | "stop" | "deleteDurableVolume") => {
+    const job = await pickup();
     expect(job?.operation).toBe(operation);
     return job!.requestId;
   };
@@ -105,7 +110,7 @@ async function fixture() {
     await db.query("update launch_templates set status='deleted'");
     return `archive:${actor.id}`;
   };
-  return { ...f, owner, claim, step, poll, ack, attach, create, launch, remove, archive, calls, call };
+  return { ...f, owner, claim, step, pickup, poll, ack, attach, create, launch, remove, archive, calls, call };
 }
 
 test("lost ACK replays the same command, idle drains and a queued event waits for removal", async () => {
@@ -259,6 +264,152 @@ test("a superseded machine binding blocks event delivery", async () => {
     select sandbox_id,2,host_id,installation_id from docker_machine_bindings`);
   expect(await f.step(id)).toBe("retry");
   expect(f.calls).toHaveLength(1);
+});
+
+async function lateMachineCleanup({ identityFirst = false, retryStop = false } = {}) {
+  const f = await fixture();
+  const { id } = await f.enqueue("partial");
+  const sandbox = await f.attach(id);
+  await f.create(sandbox);
+  const createId = await f.poll("create");
+  await f.db.query("update jobs set deadline_at='-infinity' where kind='launch'");
+  expect(await f.step(id)).toBe("retry");
+  const partial = await f.poll("delete");
+  expect(partial).toBe(dockerMachineJobId(createId, "delete"));
+  const fail = (requestId: string) => f.hosts.complete(f.hostToken, f.installationId, { requestId, outcome: "failed" });
+  const machineId = hash(sandbox);
+  const runStop = () => runDockerStop(f.sql, f.config.encryptionKey, sandbox);
+  const identify = async () => {
+    await f.ack(createId, machineId);
+    expect(await f.step(id)).toBe("retry");
+  };
+  if (identityFirst) {
+    await identify();
+    expect(await runStop()).toMatchObject({ status: "retry", unattempted: true });
+    expect(await f.poll("delete")).toBe(partial);
+  }
+  await fail(partial);
+  if (!identityFirst) await identify();
+  expect((await runStop()).status).toBe("retry");
+  let stop = await f.poll("stop");
+  expect(stop).toBe(dockerMachineJobId(createId, "stop"));
+  if (retryStop) {
+    await fail(stop);
+    expect((await runStop()).status).toBe("retry");
+    const next = await f.poll("stop");
+    expect(next).toBe(dockerMachineJobId(stop, "stop"));
+    stop = next;
+  }
+  await f.ack(stop, machineId);
+  expect((await runStop()).status).toBe("retry");
+  const retry = await f.poll("delete");
+  expect(retry).toBe(dockerMachineJobId(partial, "delete"));
+  const clean = () =>
+    f.hosts.cleaned(f.hostToken, f.installationId, { requestId: stop, cleanupReason: "disk_pressure" });
+  return { ...f, id, sandbox, createId, machineId, partial, stop, retry, fail, clean, runStop };
+}
+
+test("a cleaned backing follows a failed compensation through late identity and the stop worker's delete", async () => {
+  const f = await lateMachineCleanup();
+  const receipt = async (requestId: string) => {
+    const { rows } = await f.sql.query<{ input_enc: Uint8Array<ArrayBuffer> }>(
+      "select input_enc from docker_host_jobs where request_id=$1",
+      [requestId],
+    );
+    return JSON.parse(await decryptSecret(rows[0]!.input_enc, f.config.encryptionKey));
+  };
+  expect((await receipt(f.partial)).partialCreateGeneration).toBe(1);
+  const retry = await receipt(f.retry);
+  expect("partialCreateGeneration" in retry).toBe(false);
+  expect(retry.retryAfter).toBe(f.partial);
+  await f.ack(f.retry);
+  await f.clean();
+  expect((await f.db.query("select status,lifecycle_generation::text from sandboxes")).rows).toEqual([
+    { status: "deleted", lifecycle_generation: "3" },
+  ]);
+  expect(await f.step(f.id)).toBe("retry");
+  expect((await f.read()).activeSandboxId).toBeNull();
+  expect(await f.step(f.id)).toBe("done");
+  expect((await f.enqueue("partial")).status).toBe("failed");
+  expect(f.calls).toEqual([]);
+  const archive = await f.archive();
+  expect(await f.step(archive)).toBe("retry");
+  const volume = await f.poll("deleteDurableVolume");
+  expect(volume).toBe(dockerMachineJobId(f.createId, "deleteDurableVolume"));
+  await f.ack(volume);
+  expect(await f.step(archive)).toBe("done");
+});
+
+test("late identity before the failed delete waits for the exact stop retry across retention cleanup", async () => {
+  const f = await lateMachineCleanup({ identityFirst: true, retryStop: true });
+  await f.ack(f.retry);
+  expect((await f.runStop()).status).toBe("done");
+  await f.hosts.cleaned(f.hostToken, f.installationId, { requestId: f.createId, cleanupReason: "retention_elapsed" });
+  await f.step(f.id);
+  expect((await f.read()).activeSandboxId).toBeNull();
+  expect(f.calls).toEqual([]);
+});
+
+test("archive keeps a mixed cleanup attached across a lost delete ACK and another regular retry", async () => {
+  const f = await lateMachineCleanup();
+  await f.fail(f.retry);
+  expect((await f.runStop()).status).toBe("retry");
+  const last = await f.poll("delete");
+  expect(last).toBe(dockerMachineJobId(f.retry, "delete"));
+  await f.clean();
+  const archive = await f.archive();
+  expect(await f.step(archive)).toBe("retry");
+  expect((await f.read()).activeSandboxId).toBe(f.sandbox);
+  await expect(f.ack(f.createId, f.machineId)).rejects.toBeInstanceOf(DockerHostDenied);
+  expect(await f.poll("delete")).toBe(last);
+  await f.ack(last);
+  await f.clean();
+  await f.fail(f.partial);
+  await f.ack(last);
+  await f.ack(f.createId, f.machineId);
+  expect(await f.step(archive)).toBe("retry");
+  const volume = await f.poll("deleteDurableVolume");
+  expect(volume).toBe(dockerMachineJobId(f.createId, "deleteDurableVolume"));
+  await f.ack(volume);
+  expect(await f.step(archive)).toBe("done");
+  expect((await f.read()).activeSandboxId).toBeNull();
+});
+
+test("a superseded actor cannot replay or acknowledge the mixed cleanup after a cleaned report", async () => {
+  const f = await lateMachineCleanup();
+  await f.clean();
+  await f.db.query("update durable_agents set generation=generation+1 where id=$1", [f.actor.id]);
+  expect(await f.pickup()).toBeNull();
+  await expect(f.ack(f.retry)).rejects.toBeInstanceOf(DockerHostDenied);
+  expect((await f.db.query("select outcome from docker_host_jobs where request_id=$1", [f.retry])).rows).toEqual([
+    { outcome: null },
+  ]);
+  expect((await f.read()).activeSandboxId).toBe(f.sandbox);
+});
+
+test.each([
+  ["cancelled stop", "cancelled_at=completed_at", "stop"],
+  ["different machine", "result_machine_id=repeat('a',64)", "stop"],
+  ["stop after delete", "position=nextval('docker_host_jobs_position_seq')", "stop"],
+  ["different stop epoch", "bound_actor_epoch=bound_actor_epoch+1", "stop"],
+  ["different retry owner", "bound_actor_id=(select owner_id from docker_hosts)", "retry"],
+  ["out-of-order compensation", "position=nextval('docker_host_jobs_position_seq')", "partial"],
+  ["unlinked retry", "request_id=gen_random_uuid()", "retry"],
+  ["successful predecessor", "outcome='completed'", "partial"],
+] as const)("mixed cleanup rejects invalid evidence at wake and archive (%s)", async (_, mutation, link) => {
+  const f = await lateMachineCleanup();
+  await f.ack(f.retry);
+  await f.clean();
+  await f.db.query(`update docker_host_jobs set ${mutation} where request_id=$1`, [f[link]]);
+  await expect(f.ack(f.createId, f.machineId)).rejects.toBeInstanceOf(DockerHostDenied);
+  expect(await f.step(f.id)).toBe("retry");
+  expect((await f.read()).activeSandboxId).toBe(f.sandbox);
+  await f.archive();
+  const actor = await f.read();
+  await expect(f.hosts.deleteDurableVolume(actor, async () => true)).rejects.toBeInstanceOf(DockerHostDenied);
+  expect((await f.db.query("select 1 from docker_host_jobs where bound_operation='deleteDurableVolume'")).rows).toEqual(
+    [],
+  );
 });
 
 test("a claim lost during drain cannot fence the sandbox or request a stop", async () => {
