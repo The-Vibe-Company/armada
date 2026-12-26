@@ -6,6 +6,17 @@ if the counter survived on the same host installation.
 Use a CLI, server and host daemon that support Docker durable agents. Your
 [registered host](own-machine-quickstart.md#2-register-the-docker-machine) needs
 free capacity. The daemon and sandbox must reach the server over trusted HTTPS.
+The host's Docker engine must support the [official image](official-sandbox-image.md)
+for `linux/amd64` and allow anonymous pulls from GitHub Container Registry (GHCR).
+
+**Optional prefetch for slow links.** On first wake, the daemon automatically
+pulls a missing image with a five-minute deadline. If the download might take
+longer, the host owner can prefetch it on the same Docker engine before step 1.
+Use the [image lookup](releasing.md#production-approval) for the deployed server's
+release run. For a source build without a release pin, use that build's
+[`SOURCE_SANDBOX_IMAGE`](../packages/core/src/official-sandbox-image.ts).
+Replace `DIGEST` with the 64 hex digits after `sha256:` and run
+`docker image pull --platform linux/amd64 ghcr.io/the-vibe-company/armada-sandbox@sha256:DIGEST`.
 
 Select an authenticated Armada CLI session for that server. Run the blocks in
 one shell with Node 18.20.4 or newer. Stop if a command fails.
@@ -21,7 +32,7 @@ armada host ls --org "$ORG" --json
 ```
 
 Omitting `snapshotId` selects the official image. The template requires a harness
-name, but this actor runs Node without a model account, GitHub or extra packages.
+name, but this actor needs no model account, GitHub account or extra packages.
 
 ```sh
 HOST_ID=HOST_UUID
@@ -103,11 +114,15 @@ send_step() {
 send_step 1
 ```
 
+Check the JSON `status` after every send. `armada durable send` can exit with
+code 0 for a `failed` event. If either step returns `failed`, go directly to
+[Archive the test agent](#archive-the-test-agent).
+
 Repeat `send_step 1` while the receipt says `queued` or `dispatched`. Reusing the
-same key and body returns the same event ID and its current status. Stop on
-`failed`. Once it says `acked`, repeat this lookup until `status` is `sleeping`
-and `activeSandboxId` is `null`. Record `generation`. Draining and removal can
-take longer than the 15-second idle timeout.
+same key and body returns the same event ID and its current status. Once it
+says `acked`, repeat this lookup until `status` is `sleeping` and
+`activeSandboxId` is `null`. Record `generation`. Draining and removal can take
+longer than the 15-second idle timeout.
 
 ```sh
 armada durable get "$AGENT" --org "$ORG" --json
@@ -119,10 +134,11 @@ Only after the first sleep, send the second step.
 send_step 2
 ```
 
-Repeat `send_step 2` until the new event ID shows `acked` or `failed`. Check
-`durable get` again for a higher generation. An ACK confirms the actor read
-step 1 and atomically saved step 2 before replying. Redelivery of either step
-leaves the count unchanged. Missing state on step 2 fails the event.
+Repeat `send_step 2` while the new event is `queued` or `dispatched`. Step 2
+succeeds only when its receipt says `acked` **and** `durable get` shows a
+`generation` higher than the one recorded after step 1. The actor requires
+the saved first step and atomically records the second before replying.
+Redelivery of either step leaves the count unchanged.
 
 ## Archive the test agent
 
