@@ -1,0 +1,363 @@
+import { expect, test } from "bun:test";
+import { PROTOCOL_VERSION } from "@armada/agent-runtime";
+import { officialSandboxImage } from "@armada/core";
+import { MAX_EVENT_DELIVERIES, MAX_UNHEALTHY_WAKES } from "../src/durable-agents-jobs.ts";
+import { hash } from "../src/durable-agents-store.ts";
+import { DURABLE_WAKE } from "../src/jobs/runner.ts";
+import { transitionSandbox } from "../src/sandbox-lifecycle.ts";
+import { runDockerStop } from "./docker-stop.fixture.ts";
+import { dockerWakeFixture } from "./docker-wake.fixture.ts";
+import { rowOnlyDatabase } from "./row-only-database.ts";
+
+const seeded = rowOnlyDatabase();
+
+async function fixture() {
+  const f = await dockerWakeFixture(await seeded());
+  const { db, sql, actor, hosts, hostToken, installationId, jobs, worker, store } = f;
+  const owner = { orgId: actor.orgId, userId: actor.ownerId };
+  const calls: string[] = [];
+  const call: NonNullable<Parameters<typeof f.run>[2]> = async (_, request, options) => {
+    await options?.assertClaim?.(sql);
+    const { requestId } = request;
+    calls.push(requestId);
+    const result =
+      request.op === "health"
+        ? { ready: true, durableActor: { actorId: actor.id } }
+        : request.op === "deliverDurableEvent"
+          ? { id: request.event.id, status: "acked" }
+          : { drained: true };
+    return { epoch: options!.expectedEpoch!, requestId, status: 200, body: { version: 1, requestId, result } };
+  };
+  const claim = async (receipt: string) => {
+    await db.query(
+      `update jobs set run_after=case when idem_key::jsonb->>5=$1 then '-infinity'::timestamptz else 'infinity' end
+       where kind='durable_wake' and state in ('queued','leased')`,
+      [receipt],
+    );
+    const job = await jobs.claim(DURABLE_WAKE, worker, 30, 1);
+    if (!job) throw Error("Missing wake claim.");
+    return job;
+  };
+  const step = async (receipt: string, runtime = call, enabled = true) => {
+    const job = await claim(receipt);
+    return f.finish(job, await f.run(job, enabled, runtime));
+  };
+  const poll = async (operation: "create" | "delete" | "stop" | "deleteDurableVolume") => {
+    const host = [hostToken, installationId, "4.0.0", false, undefined, 1] as const;
+    const telemetry = [undefined, undefined, [], undefined] as const;
+    const features = [true, false, false, true, undefined] as const;
+    const { job } = await hosts.pollHost(...host, ...telemetry, ...features, { supportsDurableVolume: true });
+    expect(job?.operation).toBe(operation);
+    return job!.requestId;
+  };
+  const ack = (requestId: string, machineId?: string) =>
+    hosts.complete(hostToken, installationId, { requestId, outcome: "completed", ...(machineId && { machineId }) });
+  const attach = async (id: string) => {
+    await step(id);
+    await step(id);
+    return (await f.read()).activeSandboxId!;
+  };
+  const create = (sandboxId: string) =>
+    hosts.submitMachineCreate(owner, {
+      sandboxId,
+      generation: 1,
+      size: null,
+      computeTtlSeconds: 3600,
+      source: { kind: "image", ref: officialSandboxImage() },
+    });
+  const launch = async (event: string, state: "ready" | "running") => {
+    const sandboxId = await attach(event);
+    await create(sandboxId);
+    await ack(await poll("create"), hash(sandboxId));
+    await db.query(
+      `insert into runtime_enrolments(sandbox_id,lifecycle_generation,epoch,runtime_hash,runtime_protocol_version,docker_issuer_fence)
+       select sandbox_id,generation,1,$2,$3,outcome->>'docker_issuer_fence' from jobs where kind='launch' and sandbox_id=$1`,
+      [sandboxId, hash(sandboxId), PROTOCOL_VERSION],
+    );
+    await transitionSandbox(sql, {
+      sandboxId,
+      expectedGeneration: "1",
+      fromStates: ["starting"],
+      toState: "ready",
+      actor: "runtime_enrolment",
+      code: "runtime_enrolled",
+      effects: [],
+    });
+    await db.query("update jobs set state='done' where kind='launch' and sandbox_id=$1", [sandboxId]);
+    if (state === "running") await step(event);
+    return sandboxId;
+  };
+  const remove = async (sandbox: string) => {
+    const run = () => runDockerStop(sql, f.config.encryptionKey, sandbox);
+    for (const op of ["stop", "delete"] as const) {
+      expect((await run()).status).toBe("retry");
+      await ack(await poll(op));
+      expect((await f.read()).activeSandboxId).toBe(sandbox);
+    }
+    expect((await run()).status).toBe("done");
+  };
+  const archive = async () => {
+    await store.transaction(async (tx) => store.archive(tx, (await store.read(tx, actor, true))!));
+    await db.query("update launch_templates set status='deleted'");
+    return `archive:${actor.id}`;
+  };
+  return { ...f, owner, claim, step, poll, ack, attach, create, launch, remove, archive, calls, call };
+}
+
+test("lost ACK replays the same command, idle drains and a queued event waits for removal", async () => {
+  const f = await fixture();
+  const { id } = await f.enqueue("first");
+  const sandbox = await f.launch(id, "running");
+  expect((await f.read()).status).toBe("running");
+  const stale = await f.claim(id);
+  const result = await f.run(stale, true, f.call);
+  await f.db.query("update jobs set lease_until='-infinity' where id=$1", [stale.id]);
+  expect(await f.jobs.complete(stale, f.worker, result)).toBe(false);
+  await f.step(id);
+  expect((await f.enqueue("first")).status).toBe("acked");
+  expect(f.calls.slice(1)).toEqual([`actor-event-${id}`, `actor-event-${id}`]);
+  const idle = `idle:${id}`;
+  await f.step(idle);
+  expect((await f.read()).status).toBe("draining");
+  const next = await f.enqueue("next");
+  await f.step(next.id);
+  expect(f.calls.at(-1)).toBe("actor-drain-1");
+  await f.step(idle);
+  expect(await f.enqueue("next")).toEqual(next);
+  await f.remove(sandbox);
+  await f.step(next.id);
+  expect((await f.read()).status).toBe("sleeping");
+  const second = await f.launch(next.id, "running");
+  expect(second).not.toBe(sandbox);
+  await f.step(next.id);
+  expect((await f.enqueue("next")).status).toBe("acked");
+  expect((await f.read()).generation).toBe(2);
+});
+
+test.each(["active", "sleeping"])("archive of a retired %s actor waits for explicit volume deletion", async (state) => {
+  const f = await fixture();
+  const { id } = await f.enqueue();
+  const sandbox = await f.launch(id, "running");
+  await f.step(id);
+  if (state === "sleeping") {
+    const idle = `idle:${id}`;
+    await f.step(idle);
+    await f.step(idle);
+    await f.remove(sandbox);
+    await f.step(idle);
+    expect((await f.read()).activeSandboxId).toBeNull();
+  }
+  const archive = await f.archive();
+  const step = () => f.step(archive, f.call, false);
+  if (state === "active") {
+    await step();
+    expect(f.calls.at(-1)).toBe("actor-drain-2");
+    await f.remove(sandbox);
+  }
+  expect(await step()).toBe("retry");
+  const deletion = await f.poll("deleteDurableVolume");
+  expect(await step()).toBe("retry");
+  expect(await f.poll("deleteDurableVolume")).toBe(deletion);
+  expect((await f.read()).activeSandboxId).toBe(state === "active" ? sandbox : null);
+  await f.ack(deletion);
+  expect(await step()).toBe("done");
+  expect((await f.read()).activeSandboxId).toBeNull();
+});
+
+test.each(["never woken", "before pickup"])("archive with no allocation, %s", async (stage) => {
+  const f = await fixture();
+  if (stage === "before pickup") await f.create(await f.attach((await f.enqueue()).id));
+  const archive = await f.archive();
+  const job = await f.claim(archive);
+  const result = await f.run(job, false);
+  await f.db.query("update jobs set lease_until='-infinity' where id=$1", [job.id]);
+  expect(await f.jobs.complete(job, f.worker, result)).toBe(false);
+  expect(await f.step(archive)).toBe("done");
+  expect((await f.read()).activeSandboxId).toBeNull();
+  expect((await f.db.query("select 1 from docker_host_jobs where cancelled_at is null")).rows).toHaveLength(0);
+});
+
+test.each(["reserved", "no pickup", "picked up", "allocated"])("launch interrupted while %s", async (stage) => {
+  const f = await fixture();
+  const { id } = await f.enqueue("first");
+  const sandbox = await f.attach(id);
+  if (stage !== "reserved") await f.create(sandbox);
+  if (stage === "picked up") await f.poll("create");
+  if (stage === "allocated") await f.ack(await f.poll("create"), hash(sandbox));
+  await f.db.query(
+    stage === "picked up"
+      ? "update docker_hosts set last_seen_at=null"
+      : "update jobs set deadline_at=now() where kind='launch'",
+  );
+  await f.step(id);
+  expect((await f.read()).status).toBe("error");
+  expect((await f.enqueue("first")).status).toBe("failed");
+  if (stage === "picked up" || stage === "allocated") {
+    expect(await f.step(id)).toBe("retry");
+    expect((await f.read()).activeSandboxId).toBe(sandbox);
+    if (stage === "picked up") await f.ack(await f.poll("delete"));
+    else await f.remove(sandbox);
+    await f.step(id);
+  }
+  expect((await f.read()).activeSandboxId).toBeNull();
+  expect(f.calls).toEqual([]);
+});
+
+test("a late create after cancellation cannot deliver or lose a later event", async () => {
+  const f = await fixture();
+  const { id } = await f.enqueue("first");
+  const sandbox = await f.attach(id);
+  await f.create(sandbox);
+  const create = await f.poll("create");
+  await f.db.query("update jobs set state='failed' where kind='launch'");
+  await f.step(id);
+  const next = await f.enqueue("next");
+  await f.ack(create, hash(sandbox));
+  await f.step(next.id);
+  expect((await f.read()).activeSandboxId).toBe(sandbox);
+  expect((await f.enqueue("first")).status).toBe("failed");
+  expect(await f.enqueue("next")).toEqual(next);
+  expect(f.calls).toEqual([]);
+  const run = () => runDockerStop(f.sql, f.config.encryptionKey, sandbox);
+  await run();
+  await f.ack(await f.poll("delete"));
+  await run();
+  await f.step(id);
+  expect((await f.read()).activeSandboxId).toBeNull();
+  expect(await f.attach(next.id)).not.toBe(sandbox);
+});
+
+test("pressure cleanup before the create receipt still requires compensation before archive", async () => {
+  const f = await fixture();
+  const { id } = await f.enqueue("partial");
+  const sandbox = await f.attach(id);
+  await f.create(sandbox);
+  const requestId = await f.poll("create");
+  await f.hosts.cleaned(f.hostToken, f.installationId, { requestId, cleanupReason: "disk_pressure" });
+  expect(await f.step(id)).toBe("retry");
+  expect((await f.enqueue("partial")).status).toBe("failed");
+  const removal = await f.poll("delete");
+  const archive = await f.archive();
+  expect(await f.step(archive)).toBe("retry");
+  expect((await f.read()).activeSandboxId).toBe(sandbox);
+  await f.ack(removal);
+  expect(await f.step(archive)).toBe("retry");
+  await f.ack(await f.poll("deleteDurableVolume"));
+  expect(await f.step(archive)).toBe("done");
+  expect((await f.read()).activeSandboxId).toBeNull();
+});
+
+test("a superseded machine binding blocks event delivery", async () => {
+  const f = await fixture();
+  const { id } = await f.enqueue();
+  await f.launch(id, "running");
+  await f.db.query(`insert into docker_machine_bindings(sandbox_id,machine_generation,host_id,installation_id)
+    select sandbox_id,2,host_id,installation_id from docker_machine_bindings`);
+  expect(await f.step(id)).toBe("retry");
+  expect(f.calls).toHaveLength(1);
+});
+
+test("a claim lost during drain cannot fence the sandbox or request a stop", async () => {
+  const f = await fixture();
+  const { id } = await f.enqueue();
+  await f.launch(id, "running");
+  await f.step(id);
+  const idle = `idle:${id}`;
+  await f.step(idle);
+  const job = await f.claim(idle);
+  const result = await f.run(job, true, async (...args) => {
+    const reply = await f.call(...args);
+    await f.db.query("update jobs set lease_until='-infinity' where id=$1", [job.id]);
+    return reply;
+  });
+  expect(await f.jobs.complete(job, f.worker, result)).toBe(false);
+  expect((await f.db.query("select status from sandboxes")).rows).toEqual([{ status: "ready" }]);
+  expect((await f.db.query("select 1 from jobs where kind='stop'")).rows).toHaveLength(0);
+  expect(await f.step(idle)).toBe("retry");
+  expect((await f.db.query("select 1 from jobs where kind='stop'")).rows).toHaveLength(1);
+});
+
+test("a manual stop fences an in-flight reply and keeps the writer until the stop job proves removal", async () => {
+  const f = await fixture();
+  const { id } = await f.enqueue("cancel");
+  const sandbox = await f.launch(id, "running");
+  await f.step(id, async (...args) => {
+    const reply = await f.call(...args);
+    await f.hosts.enqueueStop(f.owner, sandbox, crypto.randomUUID());
+    return reply;
+  });
+  await f.step(id);
+  expect((await f.enqueue("cancel")).status).toBe("failed");
+  expect((await f.read()).activeSandboxId).toBe(sandbox);
+  await f.remove(sandbox);
+  await f.step(id);
+  expect((await f.read()).activeSandboxId).toBeNull();
+  expect((await f.read()).generation).toBe(1);
+  expect(f.calls).toHaveLength(2);
+});
+
+test("an event submitted after a manual stop waits for the offline host", async () => {
+  const f = await fixture();
+  const { id } = await f.enqueue();
+  const sandbox = await f.launch(id, "running");
+  await f.step(id);
+  await f.hosts.enqueueStop(f.owner, sandbox, crypto.randomUUID());
+  await f.db.query("update docker_hosts set last_seen_at=null");
+  const next = await f.enqueue("next");
+  await f.step(next.id);
+  expect(await f.enqueue("next")).toEqual(next);
+});
+
+test("an expired machine must be removed before its event can wake a new generation", async () => {
+  const f = await fixture();
+  const { id } = await f.enqueue("first");
+  const sandbox = await f.launch(id, "running");
+  await f.db.query("update sandboxes set expires_at=now()");
+  await f.step(id);
+  expect((await f.read()).activeSandboxId).toBe(sandbox);
+  await f.remove(sandbox);
+  await f.step(id);
+  expect((await f.enqueue("first")).status).toBe("queued");
+  expect(await f.attach(id)).not.toBe(sandbox);
+  expect(f.calls).toHaveLength(1);
+});
+
+test("delivery failures stop at the current budget and keep the attachment until removal", async () => {
+  const f = await fixture();
+  const { id } = await f.enqueue("lost");
+  const sandbox = await f.launch(id, "running");
+  for (let attempt = 0; attempt <= MAX_EVENT_DELIVERIES; attempt++)
+    await f.step(id, async (...args) => {
+      await f.call(...args);
+      throw Error("Unavailable");
+    });
+  expect((await f.enqueue("lost")).status).toBe("failed");
+  expect(f.calls).toHaveLength(MAX_EVENT_DELIVERIES + 1);
+  expect((await f.read()).activeSandboxId).toBe(sandbox);
+});
+
+test.each([1, MAX_UNHEALTHY_WAKES])("unhealthy wake %i respects the machine budget", async (attempt) => {
+  const f = await fixture();
+  await f.db.query("update durable_agents set generation=$1", [attempt - 1]);
+  const { id } = await f.enqueue("unhealthy");
+  const sandbox = await f.launch(id, "ready");
+  await f.step(id, async () => {
+    throw Error("Unavailable");
+  });
+  for (let generation = 1; generation < attempt; generation++)
+    await f.db.query(
+      `with prior as (insert into sandboxes(id,org_id,owner_id,provider,provider_sandbox_id,harness,status,docker_host_id,
+         docker_installation_id,docker_generation,docker_image,stopped_at,expires_at,visibility,access_owner_id)
+       select $4,org_id,owner_id,provider,concat('armada-',docker_installation_id,'-',docker_host_id,'-',$4::uuid,'-',$5::uuid),
+         harness,'failed',docker_host_id,docker_installation_id,$5,docker_image,now(),expires_at,visibility,owner_id
+         from sandboxes where id=$1 returning id,org_id),
+     linked as (insert into durable_agent_sandboxes(sandbox_id,actor_id,org_id,generation) select id,$2,org_id,$3 from prior)
+     insert into sandbox_transitions(sandbox_id,from_status,to_status,actor,code,generation)
+       select id,'ready','failed','lifecycle_runner','durable_actor_unhealthy',1 from prior`,
+      [sandbox, f.actor.id, generation, crypto.randomUUID(), crypto.randomUUID()],
+    );
+  await f.step(id);
+  await f.remove(sandbox);
+  await f.step(id);
+  expect((await f.enqueue("unhealthy")).status).toBe(attempt === 1 ? "queued" : "failed");
+});
