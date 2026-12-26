@@ -34,7 +34,7 @@ import { VERSION } from "../../core/src/version.ts";
 import type { CallerResult } from "./caller.ts";
 import { fail, VAULT_STATUS } from "./control-response.ts";
 import { DockerHostDraining, DockerLimitsRefused } from "./docker-capacity.ts";
-import { type createDockerHostStore, DockerHostDenied } from "./docker-host-store.ts";
+import { type createDockerHostStore, DockerHostDenied, DockerHostPinned } from "./docker-host-store.ts";
 import {
   DockerHostUpgradeRequired,
   dockerHostVersionOffer,
@@ -731,6 +731,7 @@ export function createDockerHostRoutes(
           return fail(400, "invalid", "Invalid snapshot request.");
         return fail(503, "unavailable", "Snapshot retirement unavailable. Retry the same snapshot ID.");
       }
+      if (error instanceof DockerHostPinned) return fail(VAULT_STATUS[error.code], error.code, error.message);
       if (error instanceof DockerLimitsRefused)
         return Response.json(
           { error: { code: error.code, message: error.message } },

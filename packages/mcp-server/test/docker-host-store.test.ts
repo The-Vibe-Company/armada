@@ -39,7 +39,13 @@ import { durableStore } from "../src/durable-agents-store.ts";
 import { createResumeJob } from "../src/jobs/resume.ts";
 import type { Job, JobKind } from "../src/jobs/runner.ts";
 import { createStopJob } from "../src/jobs/stop.ts";
-import { createJobsStore, JOBS_WAKE, OUTPUTS_CAPTURE, recordResumeAuthority } from "../src/jobs/store.ts";
+import {
+  createJobsStore,
+  JOBS_WAKE,
+  OUTPUTS_CAPTURE,
+  pruneCompletedJobs,
+  recordResumeAuthority,
+} from "../src/jobs/store.ts";
 import { createRuntimeCommands } from "../src/runtime-commands.ts";
 import { createRuntimeEnrolments, liveRuntime } from "../src/runtime-enrolment.ts";
 import { createSandboxAccessServices } from "../src/sandbox-access-services.ts";
@@ -51,7 +57,7 @@ import { runtimeWakes, SANDBOX_ADMISSION_WAKE } from "../src/wake-bus.ts";
 import { readWorkRecovery } from "../src/work-preservation.ts";
 import { queueMailboxStop, reportDockerExpiry, runDockerStop } from "./docker-stop.fixture.ts";
 import { useMigratedDatabase } from "./migrated-database.ts";
-import { publishedResponse } from "./published-response.ts";
+import { publishedFailure, publishedResponse } from "./published-response.ts";
 
 const database = useMigratedDatabase();
 const sql: Sql = {
@@ -822,9 +828,8 @@ test.each(["manual", "expiry"] as const)(
     await sql.query("update durable_agents set active_sandbox_id=null where active_sandbox_id=$1", [a.sandboxId]);
     expect(await request(2)).toBe("unknown");
     expect(await expire()).toBe(true);
-    expect(await store.unregister(a.hostToken, a.installationId)).toBe(false);
-    expect(await store.unregister(a.hostToken, a.installationId)).toBe(true);
-    expect((await lifecycle(a.sandboxId))?.status).toBe("deleted");
+    await expect(store.unregister(a.hostToken, a.installationId)).rejects.toMatchObject({ code: "conflict" });
+    expect((await lifecycle(a.sandboxId))?.status).toBe("stopped");
   },
 );
 
@@ -4624,7 +4629,11 @@ test("only the exact template checkpoint carries queued Docker messages into the
   await sql.query("delete from jobs where sandbox_id=$1 and kind='turn_dispatch'", [a.sandboxId]);
 });
 
-async function bindDockerActor(a: Awaited<ReturnType<typeof boundFixture>>, initialized = false, attached = true) {
+async function bindDockerActor(
+  a: Pick<Awaited<ReturnType<typeof boundFixture>>, "hostId" | "installationId" | "owner"> & { sandboxId?: string },
+  initialized = false,
+  attached = !!a.sandboxId,
+) {
   const { sandboxId, owner, hostId, installationId } = a;
   const actorId = randomUUID();
   const template = randomUUID();
@@ -5074,6 +5083,174 @@ async function sleepingDockerActor() {
   expect(await poll()).toBeNull();
   return { ...a, creation };
 }
+
+type Installation = Pick<Awaited<ReturnType<typeof fixture>>, "hostId" | "hostToken" | "installationId">;
+
+async function managedUnregister({ hostToken, installationId }: Installation) {
+  const route = createDockerHostRoutes(store, async () => ({ ok: false }));
+  const response = await route(
+    new Request("https://armada.example/api/docker-host/unregister", {
+      method: "POST",
+      headers: { authorization: `Bearer ${hostToken}`, [DOCKER_HOST_PROTOCOL_HEADER]: String(DOCKER_HOST_PROTOCOL) },
+      body: JSON.stringify({ installationId }),
+    }),
+  );
+  if (!response) throw new Error("Missing unregister route");
+  return response;
+}
+
+async function expectPinned(a: Installation, revoked = false) {
+  const response = await managedUnregister(a);
+  expect(response.status).toBe(409);
+  expect(publishedFailure().parse(await response.json())).toEqual({
+    error: {
+      code: "conflict",
+      message: "Archive any actors pinned to this host, wait for cleanup, then retry uninstall.",
+    },
+  });
+  const { rows } = await sql.query(
+    `select draining_at,revoked_at is not null as revoked,hash is not null as registered
+     from docker_hosts where id=$1 and installation_id=$2`,
+    [a.hostId, a.installationId],
+  );
+  expect(rows).toEqual([{ draining_at: null, revoked, registered: true }]);
+}
+
+async function claimArchive(a: PriorDockerActor) {
+  const jobs = createJobsStore(sql, key);
+  const actors = durableStore(sql, key, jobs);
+  const scope = { id: a.actorId, orgId: a.actor.orgId };
+  const generation = await actors.transaction(async (tx) => {
+    const actor = (await actors.read(tx, scope, true))!;
+    await actors.archive(tx, actor);
+    return actor.generation + 1;
+  });
+  const worker = randomUUID();
+  const claim = (await jobs.claim("durable_wake", worker, 30, 1))!;
+  expect(claim.payload).toMatchObject({ ...scope, archiveGeneration: generation });
+  const remove = () =>
+    store.deleteDurableVolume(
+      { ...scope, generation },
+      async (tx) => (await jobs.inspect(claim, worker, tx)) === "dispatch",
+    );
+  return { remove, finish: () => jobs.complete(claim, worker, { status: "done" }) };
+}
+
+test("managed unregister preserves a pre-create reservation and its launch authority", async () => {
+  const a = await partialFixture("reserved");
+  expect((await managedUnregister({ ...a, installationId: randomUUID() })).status).toBe(401);
+  await expectPinned(a);
+  expect((await lifecycle(a.sandboxId))?.status).toBe("starting");
+  expect((await sql.query("select kind,state from jobs where sandbox_id=$1", [a.sandboxId])).rows).toEqual([
+    { kind: "launch", state: "queued" },
+  ]);
+  expect((await sql.query("select 1 from docker_host_jobs where host_id=$1", [a.hostId])).rows).toEqual([]);
+  await a.create();
+  expect((await a.poll())?.operation).toBe("create");
+});
+
+test("managed unregister preserves an unacknowledged pickup and emergency revocation preserves cleanup", async () => {
+  const a = await partialFixture("picked");
+  expect(await a.evidence()).toBe("uncertain");
+  await expectPinned(a);
+  expect((await a.poll())?.requestId).toBe(a.generation);
+  await store.revoke(a.actor, a.hostId);
+  await expectPinned(a, true);
+  await denied(store.poll(a.hostToken, a.installationId));
+  expect(await a.reconcile()).toBe("pending");
+  expect((await a.poll())?.requestId).toBe(a.deletion);
+  expect(await a.report()).toBe(200);
+  expect(await a.reconcile()).toBe("removed");
+  await sql.query("update durable_agents set active_sandbox_id=null,status='error' where id=$1", [a.actorId]);
+  const archive = await claimArchive(a);
+  expect(await archive.remove()).toBe(false);
+  await expectPinned(a, true);
+  const deletion = await a.poll();
+  expect(deletion?.operation).toBe("deleteDurableVolume");
+  expect(await a.reportAllocation({ requestId: deletion!.requestId, outcome: "completed" })).toBe(200);
+  expect(await archive.remove()).toBe(true);
+  expect(await archive.finish()).toBe(true);
+  expect(await store.unregister(a.hostToken, a.installationId)).toBe(true);
+});
+
+test("managed unregister requires the exact successful archive even without a first wake", async () => {
+  const a = await fixture();
+  const id = await bindDockerActor({ ...a, owner: { ...a.actor, userId: a.memberId } });
+  await sql.query("update launch_templates set status='deleted' where org_id=$1", [a.actor.orgId]);
+  const other = await store.issueRegistration(a.actor);
+  const independent = await store.exchangeRegistration(other.registrationToken, a.installationId);
+  expect(await store.unregister(independent.hostToken, a.installationId)).toBe(true);
+  await expectPinned(a);
+  const jobs = createJobsStore(sql, key);
+  const actors = durableStore(sql, key, jobs);
+  const scope = { id, orgId: a.actor.orgId };
+  await actors.transaction(async (tx) => {
+    const actor = (await actors.read(tx, scope, true))!;
+    await actors.schedule(tx, "durable_wake", actor, "idle", { idleGeneration: actor.generation }, new Date(0));
+    await actors.archive(tx, actor);
+  });
+  const worker = randomUUID();
+  const wake = (await jobs.claim("durable_wake", worker, 30, 1))!;
+  expect(wake.payload).toMatchObject({ idleGeneration: 0 });
+  expect(await jobs.complete(wake, worker, { status: "done" })).toBe(true);
+  await expectPinned(a);
+  const archive = (await jobs.claim("durable_wake", worker, 30, 1))!;
+  expect(await jobs.complete(archive, worker, { status: "fail", reason: "interrupted" })).toBe(true);
+  await expectPinned(a);
+  expect((await sql.query("select 1 from sandboxes where docker_host_id=$1", [a.hostId])).rows).toEqual([]);
+});
+
+test("managed unregister drains only ordinary work after archive completion and detachment", async () => {
+  const a = await partialFixture("reserved");
+  await a.fence();
+  expect(await a.reconcile()).toBe("undispatched");
+  const ordinary = await machineCreateFixture(a);
+  await store.submitMachineCreate(ordinary.owner, ordinary.request);
+  await store.complete(a.hostToken, a.installationId, { requestId: ordinary.generation, outcome: "completed" });
+  const archive = await claimArchive(a);
+  expect(await archive.remove()).toBe(true);
+  expect(await archive.finish()).toBe(true);
+  await expectPinned(a);
+  expect((await lifecycle(ordinary.sandboxId))?.status).toBe("starting");
+  await sql.query("update durable_agents set active_sandbox_id=null where id=$1", [a.actorId]);
+  for (const operation of ["stop", "delete"]) {
+    expect(await store.unregister(a.hostToken, a.installationId)).toBe(false);
+    const job = await store.poll(a.hostToken, a.installationId);
+    expect(job).toMatchObject({ operation, request: { sandboxId: ordinary.sandboxId } });
+    await store.complete(a.hostToken, a.installationId, { requestId: job!.requestId, outcome: "completed" });
+  }
+  expect(await store.unregister(a.hostToken, a.installationId)).toBe(true);
+  expect((await lifecycle(ordinary.sandboxId))?.status).toBe("deleted");
+  expect(await lifecycle(a.sandboxId)).toMatchObject({ status: "failed", stopped_at: null });
+  expect((await sql.query("select 1 from docker_host_jobs where bound_sandbox_id=$1", [a.sandboxId])).rows).toEqual([]);
+});
+
+test("managed unregister waits for sleeping volume cleanup and accepts a settled archive after pruning", async () => {
+  const a = await sleepingDockerActor();
+  await expectPinned(a);
+  const archive = await claimArchive(a);
+  expect(await archive.remove()).toBe(false);
+  const deletion = await a.poll();
+  expect(deletion?.operation).toBe("deleteDurableVolume");
+  await expectPinned(a);
+  expect(await a.reportAllocation({ requestId: deletion!.requestId, outcome: "completed" })).toBe(200);
+  expect(await archive.remove()).toBe(true);
+  await expectPinned(a);
+  expect(await archive.finish()).toBe(true);
+  const cutoff = new Date(Date.UTC(1980, 0, 1));
+  await sql.query("update docker_host_jobs set completed_at='1979-01-01' where host_id=$1", [a.hostId]);
+  await sql.query("update jobs set created_at='1979-01-01' where sandbox_id=$1 and kind='stop'", [a.sandboxId]);
+  await pruneCompletedDockerHostJobs(sql, cutoff);
+  await pruneCompletedDockerHostJobs(sql, cutoff);
+  await pruneCompletedJobs(sql, cutoff, new Date(Date.UTC(2100, 0, 1)));
+  expect((await sql.query("select 1 from docker_host_jobs where host_id=$1", [a.hostId])).rows).toEqual([]);
+  expect((await sql.query("select 1 from jobs where sandbox_id=$1 and kind='stop'", [a.sandboxId])).rows).toEqual([]);
+  const retired = await managedUnregister(a);
+  expect(retired.status).toBe(200);
+  expect(await retired.json()).toEqual({ revoked: true });
+  expect(await store.unregister(a.hostToken, a.installationId)).toBe(true);
+  expect((await lifecycle(a.sandboxId))?.status).toBe("stopped");
+});
 
 test("durable archive settles an actor never attached to a backing without granting host work", async () => {
   const a = await boundFixture();
