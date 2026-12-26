@@ -178,6 +178,17 @@ async function hostAdmissionExhausted(sql: Sql, actor: Actor, job: Job) {
   return rows.length > 0;
 }
 
+// WARNING: Host admission time orders events at microsecond precision and can be ahead of the receipt clock.
+async function currentHostIdleReceipt(sql: Sql, actor: Actor, eventId: string | undefined) {
+  if (!eventId) return false;
+  const { rows } = await sql.query(
+    `select 1 from public.durable_agent_events e join public.durable_agents a on a.id=e.actor_id and a.org_id=e.org_id
+     where e.id=$1 and e.actor_id=$2 and e.org_id=$3 and e.status in ('acked','failed') and e.created_at=a.last_event_at`,
+    [eventId, actor.id, actor.orgId],
+  );
+  return rows.length > 0;
+}
+
 async function wakeEvent(sql: Sql, actor: Actor, scope: Wake, manualAt: string | null = null) {
   if (!scope.eventId || actor.status === "archived" || actor.status === "draining") return;
   return first(
@@ -264,7 +275,6 @@ export function durableWorkers(
       if (!removed) return retry();
       return commit(done, (tx, current) => store.set(tx, current, "archived", null), generation);
     };
-    if (scope.idleGeneration !== undefined && scope.idleGeneration !== actor.generation) return done;
     if (actor.activeSandboxId) {
       const active = actor.status === "waking" || actor.status === "running";
       if (!event && active && (await first(sql.query(`select 1 ${pending} limit 1`, [actor.id, actor.orgId]))))
@@ -388,12 +398,20 @@ export function durableWorkers(
       if (archiving && scope.archiveGeneration !== actor.generation) return done;
       const ids = [actor.id, actor.orgId];
       const host = usesHostLaunch(actor.provider);
+      const scheduledIdle = scope.idleGeneration !== undefined;
       if (host) {
-        const claim = await sql.query(
-          "select 1 from public.jobs where id=$1 and kind='durable_wake' and durable_actor_id=$2 and org_id=$3",
-          [job.id, ...ids],
+        if (scheduledIdle && scope.idleGeneration !== actor.generation) return done;
+        const claim = await first(
+          sql.query<{ run_after: Date }>(
+            "select run_after from public.jobs where id=$1 and kind='durable_wake' and durable_actor_id=$2 and org_id=$3",
+            [job.id, ...ids],
+          ),
         );
-        if (!claim.rows.length) return done;
+        if (!claim) return done;
+        if (scheduledIdle && actor.status === "running") {
+          if (!(await currentHostIdleReceipt(sql, actor, scope.idleEventId))) return done;
+          if (claim.run_after > new Date(now())) return { status: "retry", after: claim.run_after, unattempted: true };
+        }
       }
       const sandbox = await sandboxRow(sql, actor);
       const assertBacking = async (tx: Sql, lock = false, generation = sandbox?.generation) => {
@@ -526,18 +544,19 @@ export function durableWorkers(
           }
           return commit(scope.eventId ? retry() : done, (tx, current) => store.set(tx, current, "sleeping", null));
         }
-        if (scope.idleGeneration !== undefined) {
-          const idleSince = new Date(actor.lastEventAt ?? 0).getTime();
+        if (scheduledIdle) {
           if (
             scope.idleGeneration !== actor.generation ||
             actor.status !== "running" ||
-            idleSince + actor.idleTimeoutSeconds * 1000 > now()
+            (!host && new Date(actor.lastEventAt ?? 0).getTime() + actor.idleTimeoutSeconds * 1000 > now())
           )
             return done;
           const hasPending = (tx: Sql) => first(tx.query(`select 1 ${pending} limit 1`, ids));
           if (await hasPending(sql)) return done;
           return commit(retry(), async (tx, current) => {
-            if (!(await hasPending(tx))) await store.set(tx, current, "draining");
+            if (await hasPending(tx)) return;
+            if (host && !(await currentHostIdleReceipt(tx, current, scope.idleEventId))) return;
+            await store.set(tx, current, "draining");
           });
         }
         if (!event) return done;
@@ -666,7 +685,7 @@ export function durableWorkers(
             DURABLE_WAKE,
             actor,
             `idle:${event.id}`,
-            { idleGeneration: actor.generation },
+            { idleGeneration: actor.generation, ...(host && { idleEventId: event.id }) },
             idleAt,
           );
         });

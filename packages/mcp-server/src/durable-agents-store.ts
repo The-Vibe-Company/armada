@@ -22,7 +22,12 @@ export type Actor = DurableAgent & {
   dockerVolumeInitialized: boolean;
 };
 export type Scope = Pick<Actor, "id" | "orgId">;
-export type Wake = Scope & { eventId?: string; idleGeneration?: number; archiveGeneration?: number };
+export type Wake = Scope & {
+  eventId?: string;
+  idleGeneration?: number;
+  idleEventId?: string;
+  archiveGeneration?: number;
+};
 export const actorColumns = `id,org_id as "orgId",owner_id as "ownerId",external_ref as "externalRef",provider,
  docker_host_id as "dockerHostId",docker_installation_id as "dockerInstallationId",docker_volume_initialized as "dockerVolumeInitialized",
  golden_id as "goldenId",template_id as "templateId",template_revision as "templateRevision",entrypoint,

@@ -1,5 +1,5 @@
 import { expect } from "bun:test";
-import { createSqlVaultStore } from "@armada/core/server";
+import { createSqlVaultStore, type Sql } from "@armada/core/server";
 import { createDockerHostStore } from "../src/docker-host-store.ts";
 import { durableWorkers } from "../src/durable-agents-jobs.ts";
 import { durableStore, hash } from "../src/durable-agents-store.ts";
@@ -106,4 +106,22 @@ export async function dockerWakeFixture(
     finish,
     step,
   };
+}
+
+type Fixture = Pick<Awaited<ReturnType<typeof dockerWakeFixture>>, "store" | "actor">;
+
+export async function withClock<T>(f: Fixture, at: string, work: (tx: Sql) => Promise<T>) {
+  return f.store.transaction(async (tx) => {
+    await tx.query("select set_config('test.clock',$1,true)", [at]);
+    await tx.query(`create function public.clock_timestamp() returns timestamptz language sql
+      as $$select current_setting('test.clock')::timestamptz$$`);
+    await tx.query("set local search_path=public,pg_catalog");
+    const result = await work(tx);
+    await tx.query("drop function public.clock_timestamp()");
+    return result;
+  });
+}
+
+export function eventAt(f: Fixture, at: string, key: string) {
+  return withClock(f, at, async (tx) => f.store.event(tx, (await f.store.read(tx, f.actor, true))!, key, "wake", null));
 }

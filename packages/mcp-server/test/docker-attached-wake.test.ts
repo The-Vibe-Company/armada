@@ -12,15 +12,15 @@ import { pruneCompletedJobs } from "../src/jobs/store.ts";
 import { transitionSandbox } from "../src/sandbox-lifecycle.ts";
 import { backingControls } from "./docker-backing-controls.fixture.ts";
 import { runDockerStop } from "./docker-stop.fixture.ts";
-import { dockerWakeFixture } from "./docker-wake.fixture.ts";
+import { dockerWakeFixture, eventAt } from "./docker-wake.fixture.ts";
 import { publishedFailure } from "./published-response.ts";
 import { rowOnlyDatabase } from "./row-only-database.ts";
 
 const seeded = rowOnlyDatabase();
 
-async function fixture(delivery: "acked" | "failed" = "acked") {
+async function fixture(delivery: "acked" | "failed" = "acked", now?: () => number) {
   const seed = await seeded();
-  const f = { ...(await dockerWakeFixture(seed)), people: seed.people, initialize: [] as boolean[] };
+  const f = { ...(await dockerWakeFixture(seed, now)), people: seed.people, initialize: [] as boolean[] };
   const { db, sql, actor, hosts, hostToken, installationId, jobs, worker, store } = f;
   const owner = { orgId: actor.orgId, userId: actor.ownerId };
   const calls: string[] = [];
@@ -149,6 +149,109 @@ test("lost ACK replays the same command, idle drains and a queued event waits fo
   await f.step(next.id);
   expect((await f.enqueue("next")).status).toBe("acked");
   expect((await f.read()).generation).toBe(2);
+  expect(await f.step(idle)).toBe("done");
+  expect(await f.read()).toMatchObject({ status: "running", activeSandboxId: second });
+});
+
+test.each(["acked", "failed"] as const)(
+  "after a clock correction the %s receipt drains at its scheduled deadline on the next generation",
+  async (outcome) => {
+    let now = Date.UTC(2099, 0, 1);
+    const f = await fixture(outcome, () => now);
+    await f.db.query("update durable_agents set idle_timeout_seconds=15 where id=$1", [f.actor.id]);
+    const prior = await eventAt(f, "2000-01-01 12:00:00Z", "prior");
+    const sandbox = await f.launch(prior.id, "running");
+    await f.step(prior.id);
+    const idle = `idle:${prior.id}`;
+    await f.step(idle);
+    await f.step(idle);
+    await f.remove(sandbox);
+    await f.step(idle);
+    expect(await f.read()).toMatchObject({ status: "sleeping", activeSandboxId: null });
+
+    const next = await eventAt(f, "2000-01-01 11:59:30Z", "next");
+    const { rows } = await f.db.query(
+      `select e.created_at='2000-01-01 12:00:00.000001Z' and e.created_at=a.last_event_at as advanced
+       from durable_agent_events e join durable_agents a on a.id=e.actor_id where e.id=$1`,
+      [next.id],
+    );
+    expect(rows).toEqual([{ advanced: true }]);
+    const attached = await f.launch(next.id, "running");
+    now = Date.UTC(2000, 0, 1, 11, 59, 40);
+    await f.step(next.id);
+    expect((await f.enqueue("next")).status).toBe(outcome);
+    now += 15_000;
+    const queued = await f.db.query(
+      "select run_after from jobs where kind='durable_wake' and durable_actor_id=$1 and state='queued'",
+      [f.actor.id],
+    );
+    expect(queued.rows).toEqual([{ run_after: new Date(now) }]);
+    const due = (await f.jobs.claim(DURABLE_WAKE, f.worker, 30, 1))!;
+    expect(await f.finish(due, await f.run(due, true, f.call))).toBe("retry");
+    expect(await f.read()).toMatchObject({ status: "draining", generation: 2, activeSandboxId: attached });
+  },
+);
+
+test("when the database clock is ahead, an early idle claim preserves the receipt deadline and attempt budget", async () => {
+  let now = Date.UTC(2099, 0, 1);
+  const f = await fixture("acked", () => now);
+  const { id } = await eventAt(f, "2000-01-01 11:00:00Z", "first");
+  await f.launch(id, "running");
+  now = Date.UTC(2000, 0, 1, 12);
+  await f.step(id);
+  const deadline = now + f.actor.idleTimeoutSeconds * 1000;
+  const claim = async () => (await f.jobs.claim(DURABLE_WAKE, f.worker, 30, 1))!;
+  now = deadline - 1;
+  const early = await claim();
+  const decision = await f.run(early, true, f.call);
+  expect(decision).toEqual({ status: "retry", after: new Date(deadline), unattempted: true });
+  await f.finish(early, decision);
+  expect((await f.read()).status).toBe("running");
+  now = deadline;
+  const due = await claim();
+  expect(due.id).toBe(early.id);
+  expect(due.attempts).toBe(1);
+  await f.finish(due, await f.run(due, true, f.call));
+  expect((await f.read()).status).toBe("draining");
+});
+
+test("a same-generation admission during idle commit supersedes the older receipt by one microsecond", async () => {
+  const f = await fixture();
+  const at = "2000-01-01 12:00:00Z";
+  const { id } = await eventAt(f, at, "first");
+  const sandbox = await f.launch(id, "running");
+  await f.step(id);
+  const idle = `idle:${id}`;
+  const job = await f.claim(idle);
+  const decision = await f.run(job, true, f.call);
+  expect(decision.status).toBe("retry");
+  const next = await eventAt(f, at, "next");
+  await f.finish(job, decision);
+  expect((await f.read()).status).toBe("running");
+  await f.step(next.id);
+  expect((await f.enqueue("next")).status).toBe("acked");
+  expect(await f.step(idle)).toBe("done");
+  expect(await f.read()).toMatchObject({ status: "running", generation: 1, activeSandboxId: sandbox });
+  await f.step(`idle:${next.id}`);
+  expect((await f.read()).status).toBe("draining");
+});
+
+test("a runtime epoch change rolls back the idle decision and leaves the same job recoverable", async () => {
+  const f = await fixture();
+  const { id } = await f.enqueue();
+  const sandbox = await f.launch(id, "running");
+  await f.step(id);
+  const idle = `idle:${id}`;
+  const job = await f.claim(idle);
+  const decision = await f.run(job, true, f.call);
+  await f.db.query("update runtime_enrolments set epoch=epoch+1 where sandbox_id=$1", [sandbox]);
+  await expect(f.jobs.complete(job, f.worker, decision)).rejects.toMatchObject({ code: "unavailable" });
+  expect(await f.read()).toMatchObject({ status: "running", activeSandboxId: sandbox });
+  await f.db.query("update jobs set lease_until='-infinity' where id=$1", [job.id]);
+  const recovered = await f.claim(idle);
+  expect(recovered.id).toBe(job.id);
+  await f.finish(recovered, await f.run(recovered, true, f.call));
+  expect((await f.read()).status).toBe("draining");
 });
 
 test.each(["active", "sleeping"])("archive of a retired %s actor waits for explicit volume deletion", async (state) => {
