@@ -142,7 +142,10 @@ export function createDockerMachineExecutor(options: {
   if (!uuid.test(options.installationId) || !uuid.test(options.hostId)) fail("invalid_request");
   const { engine, sharedArtifacts: shared } = options;
   if (shared !== undefined && (!shared.dir.startsWith("/") || /[,"=\0\n\r]/.test(shared.dir))) fail("invalid_request");
-  const ensureShared = async () => (shared ? await shared.ensure().catch(() => false) : false);
+  async function ensureShared(expiresAt: number) {
+    requireUnexpired(expiresAt);
+    return shared ? await shared.ensure().catch(() => false) : false;
+  }
 
   async function run(argv: readonly string[], stdin?: string | Uint8Array) {
     try {
@@ -279,7 +282,8 @@ export function createDockerMachineExecutor(options: {
     }
   }
 
-  async function createVolume(name: string, labels: Row) {
+  async function createVolume(name: string, labels: Row, expiresAt: number | undefined) {
+    if (expiresAt !== undefined) requireUnexpired(expiresAt);
     if (engine) await engineCall(engine.post("/volumes/create", { Name: name, Driver: "local", Labels: labels }));
     else await checked(["volume", "create", "--driver", "local", ...labelArgs(labels), name]);
   }
@@ -339,7 +343,8 @@ export function createDockerMachineExecutor(options: {
       fail("ownership_mismatch");
   }
 
-  function probeDirectory(id: string, command: string[]) {
+  function probeDirectory(id: string, command: string[], expiresAt: number) {
+    requireUnexpired(expiresAt);
     return engine
       ? engineCall(engine.exec(id, command, undefined, "/"))
       : checked(["container", "exec", "--user", "1000:1000", "--workdir", "/", id, ...command]);
@@ -355,7 +360,7 @@ export function createDockerMachineExecutor(options: {
       "armada-state",
       mountPath,
     ];
-    const status = await probeDirectory(id, command);
+    const status = await probeDirectory(id, command, expiresAt);
     if (status === "ready") return;
     if (!initialize || status !== "init") fail("ownership_mismatch");
     const archive = pack();
@@ -363,10 +368,10 @@ export function createDockerMachineExecutor(options: {
     archive.entry({ name, type: "directory", mode: 0o700, uid: 1000, gid: 1000, mtime: new Date(0) });
     archive.finalize();
     const bytes = await buffer(archive);
-    if (expiresAt <= now()) fail("expired");
+    requireUnexpired(expiresAt);
     if (engine) await engineCall(engine.archive(id, [bytes], dirname(mountPath)));
     else await checked(["cp", "--archive", "-", `${id}:${dirname(mountPath)}`], bytes);
-    if ((await probeDirectory(id, command)) !== "ready") fail("ownership_mismatch");
+    if ((await probeDirectory(id, command, expiresAt)) !== "ready") fail("ownership_mismatch");
   }
 
   function expiry(raw: unknown, expected: Record<string, string>, request: DockerMachineRequest) {
@@ -453,6 +458,10 @@ export function createDockerMachineExecutor(options: {
     return value;
   }
 
+  function requireUnexpired(expiresAt: number) {
+    if (expiresAt <= now()) fail("expired");
+  }
+
   async function approveLocalImage(image: string, snapshot?: DockerSnapshotBinding) {
     if (!isLocalImage(image)) return;
     const raw = engine ? undefined : await checked(["image", "inspect", image]);
@@ -526,8 +535,7 @@ export function createDockerMachineExecutor(options: {
       await requireAttachment(durable.name);
       if (!(await inspectDurable(durable))) {
         if (!durable.initialize || state.volume) fail("ownership_mismatch");
-        if (frozen && frozen.expiresAt <= now()) fail("expired");
-        await createVolume(durable.name, durable.labels);
+        await createVolume(durable.name, durable.labels, frozen?.expiresAt);
         if (!(await inspectDurable(durable))) fail("docker_failed");
       }
     }
@@ -549,12 +557,12 @@ export function createDockerMachineExecutor(options: {
         [`${prefix}created-at`]: String(created),
         [`${prefix}expires-at`]: String(expiresAt),
       };
-      await createVolume(state.volumeName, labels);
+      await createVolume(state.volumeName, labels, expiresAt);
       state = await target({ container: null });
       if (!state.volume) fail("docker_failed");
     }
     if (state.expiresAt === undefined) fail("ownership_mismatch");
-    if (state.expiresAt <= now()) fail("expired");
+    requireUnexpired(state.expiresAt);
     let createdContainer = false;
     if (!state.container) {
       const verifiedVolume = { volume: state.volume, expiresAt: state.expiresAt };
@@ -567,6 +575,7 @@ export function createDockerMachineExecutor(options: {
           ? (await engineCall(engine.inspect(imagePath(request.image)))) === null
           : (await run(["image", "inspect", "--format", "{{.Id}}", request.image])).exitCode !== 0)
       ) {
+        requireUnexpired(verifiedVolume.expiresAt);
         let pulled = false;
         try {
           const pull = ["image", "pull", "--quiet", request.image];
@@ -582,9 +591,8 @@ export function createDockerMachineExecutor(options: {
         if (!pulled) fail("image_unavailable");
       }
       if (copySource) {
-        if (state.expiresAt <= now()) fail("expired");
-        await copyWorkspace(copySource.id, state.volumeName, copySource.image);
-        if (state.expiresAt <= now()) fail("expired");
+        requireUnexpired(verifiedVolume.expiresAt);
+        await copyWorkspace(copySource.id, state.volumeName, copySource.image, verifiedVolume.expiresAt);
       }
       const createArgs = (mountShared: boolean) => [
         "container",
@@ -613,15 +621,22 @@ export function createDockerMachineExecutor(options: {
         "exec sleep infinity",
       ];
       const create = async (mountShared: boolean) => {
+        let env: string[] | undefined;
+        try {
+          if (engine) env = await options.proxyEnv?.();
+        } catch {
+          fail("docker_failed");
+        }
         if (durable) {
           if (!(await inspectDurable(durable))) fail("ownership_mismatch");
           await requireAttachment(durable.name);
         }
+        requireUnexpired(verifiedVolume.expiresAt);
         if (!engine) return (await measure(timings, "createMs", () => run(createArgs(mountShared)))).exitCode === 0;
         try {
           const body = {
             Image: request.image,
-            Env: await options.proxyEnv?.(),
+            Env: env,
             Labels: object(state.volume?.Labels),
             User: "1000:1000",
             Entrypoint: ["/bin/sh"],
@@ -654,7 +669,7 @@ export function createDockerMachineExecutor(options: {
           return false;
         }
       };
-      const mountShared = await ensureShared();
+      const mountShared = await ensureShared(verifiedVolume.expiresAt);
       let created = await create(mountShared);
       state = await target(verifiedVolume);
       if (!state.container && mountShared && !created) {
@@ -668,20 +683,23 @@ export function createDockerMachineExecutor(options: {
     if (state.expiresAt === undefined || state.expiresAt <= now()) fail("expired");
     const machineId = state.container.Id;
     if (typeof machineId !== "string" || !dockerContainerId.test(machineId)) fail("ownership_mismatch");
-    if (durable) await requireAttachment(durable.name, machineId);
+    if (durable) {
+      await requireAttachment(durable.name, machineId);
+      requireUnexpired(state.expiresAt);
+    }
     // Duplicate create can start an interrupted create, but never resume a stopped machine.
     const status = object(state.container.State);
     if (status.Running !== true) {
       if (status.Status !== "created") fail("ownership_mismatch");
       if (!createdContainer) await changeContainer("update", machineId);
-      await ensureShared();
+      await ensureShared(state.expiresAt);
       if (durable) await requireAttachment(durable.name, machineId);
-      if (state.expiresAt <= now()) fail("expired");
+      requireUnexpired(state.expiresAt);
       await measure(timings, "startMs", () => changeContainer("start", machineId));
     }
     if (durable) {
       await prepareDurableMount(machineId, durable, state.expiresAt);
-      if (state.expiresAt <= now()) fail("expired");
+      requireUnexpired(state.expiresAt);
     }
     return { machineId, containerName: state.containerName, volumeName: state.volumeName, expiresAt: state.expiresAt };
   }
@@ -726,9 +744,10 @@ export function createDockerMachineExecutor(options: {
     }
   }
 
-  async function copyWorkspace(sourceId: string, volumeName: string, image: string) {
+  async function copyWorkspace(sourceId: string, volumeName: string, image: string, expiresAt: number) {
     const name = `${volumeName}-restore`;
     await removeInactiveCopyHelper(volumeName, sourceId);
+    requireUnexpired(expiresAt);
     const result = await options.cli
       .run(
         [
@@ -797,7 +816,8 @@ export function createDockerMachineExecutor(options: {
       if (status.Status !== "exited") fail("ownership_mismatch");
       await changeContainer("update", mutationTarget(state));
       // A retained container with the cache bind cannot start if its source vanished.
-      await ensureShared();
+      await ensureShared(state.expiresAt);
+      requireUnexpired(state.expiresAt);
       await measure(request.timings, "startMs", () => changeContainer("start", mutationTarget(state)));
     }
   }
@@ -850,13 +870,12 @@ export function createDockerMachineExecutor(options: {
     // owned() already verified the source, destination and read-only flag of every bind.
     if (!shared || !(state.container.Mounts as unknown[]).some((mount) => object(mount).Type === "bind")) return false;
     await publish(shared.dir);
-    if (state.expiresAt <= now()) fail("expired");
     const command = [
       "/bin/sh",
       "-c",
       "if [ -O /home/user ] && [ -G /home/user ] && [ -w /home/user ] && [ -x /home/user ]; then printf yes; fi",
     ];
-    const initialized = await probeDirectory(mutationTarget(state), command);
+    const initialized = await probeDirectory(mutationTarget(state), command, state.expiresAt);
     if (initialized !== "yes") await copyRuntimeArchive(state);
     return true;
   }

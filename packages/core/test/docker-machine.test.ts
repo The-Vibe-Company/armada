@@ -252,6 +252,15 @@ function fixture(
   };
 }
 
+function expireAfter(f: ReturnType<typeof fixture>, end: number, matches: (argv: readonly string[]) => boolean) {
+  const run = f.cli.run;
+  f.cli.run = async (...args) => {
+    const result = await run(...args);
+    if (matches(args[0])) f.setTime(end);
+    return result;
+  };
+}
+
 describe("Docker machine executor", () => {
   test("durable mailbox jobs use canonical descriptors and a separate archive identity", () => {
     const requestId = dockerMachineJobId(actor.generation, "deleteDurableVolume");
@@ -313,18 +322,79 @@ describe("Docker machine executor", () => {
     "CLI expiry during the %s prevents actor writes (deadline %i, effective end %i)",
     async (phase, expiresAt, end) => {
       const f = fixture();
-      const run = f.cli.run;
-      f.cli.run = async (...args) => {
-        const result = await run(...args);
-        const [argv] = args;
-        if (phase === "attachment check" ? argv.includes("--filter") : argv.at(-2) === "armada-state") f.setTime(end);
-        return result;
-      };
+      expireAfter(f, end, (argv) =>
+        phase === "attachment check" ? argv.includes("--filter") : argv.at(-2) === "armada-state",
+      );
       await expect(f.executor.create({ ...actor, expiresAt })).rejects.toThrow("expired");
       expect(f.volumes.size).toBe(phase === "attachment check" ? 0 : 2);
       expect(f.calls.some(({ argv }) => argv[0] === "cp")).toBe(false);
     },
   );
+
+  test("CLI expiry while inspecting a warm actor volume leaves no new HOME", async () => {
+    const f = fixture();
+    const first = await f.executor.create(actor);
+    const disk = f.containers.get(first.containerName).Mounts[1].Name;
+    await f.executor.delete(actor);
+    expireAfter(f, 2000, (argv) => argv[1] === "inspect" && argv.at(-1) === disk);
+    await expect(f.executor.create({ ...nextWake, expiresAt: 2000 })).rejects.toMatchObject({ code: "expired" });
+    expect([...f.volumes.keys()]).toEqual([disk]);
+    expect(f.containers.size).toBe(0);
+  });
+
+  test.each([1, 2])("CLI expiry in the final attachment check blocks container create attempt %i", async (attempt) => {
+    const f = fixture(undefined, { dir: "/cache", ensure: async () => true });
+    if (attempt === 2) f.refuseBinds();
+    let checks = 0;
+    expireAfter(f, 2000, (argv) => f.volumes.size === 2 && argv.includes("--filter") && ++checks === attempt);
+    const job = { ...actor, expiresAt: 2000 };
+    await expect(f.executor.create(job)).rejects.toMatchObject({ code: "expired" });
+    expect(f.calls.filter(({ argv }) => argv[0] === "container" && argv[1] === "create")).toHaveLength(attempt - 1);
+    expect(f.containers.size).toBe(0);
+    await f.executor.delete(job);
+    await f.executor.deleteDurableVolume(job);
+    expect(f.volumes.size).toBe(0);
+  });
+
+  test.each(["attachment check", "update"])("CLI expiry during replay %s blocks further mutations", async (phase) => {
+    let preparations = 0;
+    const f = fixture(undefined, {
+      dir: "/cache",
+      ensure: async () => {
+        preparations++;
+        return true;
+      },
+    });
+    const job = { ...actor, expiresAt: 62000 };
+    f.fail("container start");
+    await expect(f.executor.create(job)).rejects.toThrow("docker_failed");
+    f.fail("");
+    f.calls.length = 0;
+    preparations = 0;
+    f.setTime(21000);
+    expireAfter(f, 61000, (argv) => (phase === "update" ? argv[1] === "update" : argv.includes("--filter")));
+    await expect(f.executor.create(job)).rejects.toMatchObject({ code: "expired" });
+    const writes = f.calls.map(({ argv }) => argv[1]).filter((action) => action !== "ls" && action !== "inspect");
+    expect(writes).toEqual(phase === "update" ? ["update"] : []);
+    expect(preparations).toBe(0);
+  });
+
+  test.each(["start", "cp"])("CLI expiry during %s prevents a subsequent mount probe", async (action) => {
+    const f = fixture();
+    expireAfter(f, 2000, (argv) => (action === "cp" ? argv[0] === "cp" : argv[1] === "start"));
+    await expect(f.executor.create({ ...actor, expiresAt: 2000 })).rejects.toMatchObject({ code: "expired" });
+    expect(f.calls.filter(({ argv }) => argv[1] === "exec")).toHaveLength(action === "cp" ? 1 : 0);
+  });
+
+  test("CLI expiry during image inspection prevents a pull", async () => {
+    const f = fixture();
+    f.images.delete(request.image);
+    f.registry.add(request.image);
+    expireAfter(f, 2000, (argv) => argv[0] === "image" && argv[1] === "inspect");
+    await expect(f.executor.create({ ...actor, expiresAt: 2000 })).rejects.toMatchObject({ code: "expired" });
+    expect(f.images.has(request.image)).toBe(false);
+    expect(f.containers.size).toBe(0);
+  });
 
   test("CLI actor state survives expiry and HOME cleanup across isolated wakes, then archives once", async () => {
     const f = fixture(undefined, { dir: "/cache", ensure: async () => true });
@@ -739,6 +809,38 @@ describe("Docker machine executor", () => {
     expect(await f.executor.isAbsent(target)).toBe(true);
     expect(f.containers.size).toBe(0);
     expect(f.volumes.size).toBe(1);
+    expect(await f.executor.isStopped(request)).toBe(true);
+  });
+
+  test("restore does not launch a new copy after helper removal crosses expiry", async () => {
+    const f = fixture();
+    const source = await f.executor.create(request);
+    await f.executor.stop(request);
+    const predecessor = { request, machineId: source.machineId };
+    const target = { ...request, generation: nextWake.generation, expiresAt: 2000 };
+    f.fail("copy helper start");
+    await expect(f.executor.restore(target, predecessor)).rejects.toThrow("docker_failed");
+    f.fail("");
+    f.calls.length = 0;
+    expireAfter(f, 2000, (argv) => argv[0] === "container" && argv[1] === "rm");
+    await expect(f.executor.restore(target, predecessor)).rejects.toMatchObject({ code: "expired" });
+    expect(f.calls.some(({ argv }) => argv[0] === "run")).toBe(false);
+    expect(f.containers.size).toBe(1);
+  });
+
+  test("a retained container cannot restart on expiry during cache preparation", async () => {
+    let prepare = () => {};
+    const f = fixture(undefined, {
+      dir: "/cache",
+      ensure: async () => {
+        prepare();
+        return true;
+      },
+    });
+    const { expiresAt } = await f.executor.create(request);
+    await f.executor.stop(request);
+    prepare = () => f.setTime(expiresAt);
+    await expect(f.executor.resume(request)).rejects.toMatchObject({ code: "expired" });
     expect(await f.executor.isStopped(request)).toBe(true);
   });
 
