@@ -164,16 +164,22 @@ describe("host idle deadlines on the claim clock", () => {
     return f.finish(job, await f.run(job, true, f.call));
   };
 
-  test("a due idle wake yields to another actor when the worker is two minutes behind", async () => {
+  test.each(["idle", "event", "archive"])("%s wakes yield to a ready peer despite clock skew", async (source) => {
     let skew = 0;
     const f = await fixture("acked", () => Date.now() - skew);
     const { id } = await f.enqueue();
-    await f.launch(id, "running");
+    const sandbox = await f.launch(id, "running");
     await f.step(id);
     const deadline = noon + f.actor.idleTimeoutSeconds * 1000;
     setSystemTime(deadline);
-    const idle = (await claim(f))!;
-    setSystemTime(deadline + 1);
+    if (source !== "idle") {
+      await step(f, deadline);
+      await step(f, deadline + 1_000);
+      if (source === "event") await f.enqueue("during-drain");
+      else await f.store.transaction(async (tx) => f.store.archive(tx, (await f.store.read(tx, f.actor, true))!));
+    }
+    const wake = (await claim(f))!;
+    setSystemTime(Date.now() + 1);
     const peerId = crypto.randomUUID();
     await f.store.transaction(async (tx) => {
       const peer = await f.store.create(tx, { id: peerId, orgId: f.actor.orgId }, f.actor.ownerId, {
@@ -185,16 +191,61 @@ describe("host idle deadlines on the claim clock", () => {
       await f.store.event(tx, peer, "other", "wake", null);
     });
     skew = 120_000;
-    expect(await f.finish(idle, await f.run(idle, true, f.call))).toBe("retry");
+    expect(await f.finish(wake, await f.run(wake, true, f.call))).toBe("retry");
     const next = await claim(f);
-    expect(next?.id).not.toBe(idle.id);
+    expect(next?.id).not.toBe(wake.id);
     expect(next?.payload).toMatchObject({ id: peerId });
-    expect((await f.read()).status).toBe("draining");
+    expect(await f.read()).toMatchObject({
+      status: source === "archive" ? "archived" : "draining",
+      activeSandboxId: sandbox,
+    });
+    if (source === "event") expect((await f.enqueue("during-drain")).status).toBe("queued");
     const { rows } = await f.db.query(
       "select attempts,run_after=clock_timestamp()+interval '1 second' as deferred from jobs where id=$1",
-      [idle.id],
+      [wake.id],
     );
     expect(rows).toEqual([{ attempts: 0, deferred: true }]);
+  });
+
+  test("an event starting a new generation waits one database second before admission", async () => {
+    const f = await fixture("acked", () => Date.now() - 120_000);
+    const { id } = await f.enqueue();
+    expect(await step(f, noon)).toBe("retry");
+    expect((await f.read()).status).toBe("waking");
+    expect(await claim(f)).toBeUndefined();
+    setSystemTime(noon + 1_000);
+    expect(await claim(f)).toMatchObject({ attempts: 1, payload: { eventId: id } });
+  });
+
+  test.each(["acked", "failed"] as const)("the %s receipt freezes the owner's timeout at commit", async (outcome) => {
+    const f = await fixture(outcome, Date.now);
+    const { id } = await f.enqueue("first");
+    await f.launch(id, "running");
+    const changeTimeout = (seconds: number) =>
+      f.db.transaction(async (tx) => {
+        await tx.query("select set_config('request.jwt.claim.sub',$1,true)", [f.actor.ownerId]);
+        await tx.exec("set local role authenticated");
+        const { rows } = await tx.query(
+          "update durable_agents set idle_timeout_seconds=$2 where id=$1 returning idle_timeout_seconds",
+          [f.actor.id, seconds],
+        );
+        expect(rows).toEqual([{ idle_timeout_seconds: seconds }]);
+      });
+    await f.step(id, async (...args) => {
+      const reply = await f.call(...args);
+      await changeTimeout(15);
+      return reply;
+    });
+    expect((await f.enqueue("first")).status).toBe(outcome);
+    await changeTimeout(90);
+    const { rows } = await f.db.query("select run_after from jobs where durable_actor_id=$1 and state='queued'", [
+      f.actor.id,
+    ]);
+    expect(rows).toEqual([{ run_after: new Date(noon + 15_000) }]);
+    setSystemTime(noon + 14_999);
+    expect(await claim(f)).toBeUndefined();
+    expect(await step(f, noon + 15_000)).toBe("retry");
+    expect((await f.read()).status).toBe("draining");
   });
 
   test("the next drain observation waits a full second after a slow runtime call", async () => {
