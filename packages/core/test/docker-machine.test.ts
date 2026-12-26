@@ -15,6 +15,8 @@ import {
 import { dockerResourceArgs } from "../src/docker-resources.ts";
 import { officialSandboxImage } from "../src/official-sandbox-image.ts";
 
+const installationId = "11111111-1111-1111-1111-111111111111";
+const hostId = "22222222-2222-2222-2222-222222222222";
 const request: DockerMachineRequest = {
   sandboxId: "33333333-3333-3333-3333-333333333333",
   generation: "44444444-4444-4444-4444-444444444444",
@@ -211,8 +213,8 @@ function fixture(
   };
   const executor = createDockerMachineExecutor({
     ...(beforeRestoreAllocation ? { beforeRestoreAllocation } : {}),
-    installationId: "11111111-1111-1111-1111-111111111111",
-    hostId: "22222222-2222-2222-2222-222222222222",
+    installationId,
+    hostId,
     cli,
     now: () => time,
     readArchive: () => Promise.reject(Error("Unexpected output collection")),
@@ -1133,6 +1135,62 @@ test("resume starts only the retained owned stopped machine without reallocating
   await expect(f.executor.resume(request)).rejects.toThrow("not_found");
 });
 
+test("a snapshot-bound actor requires the frozen binding through replay, bootstrap and cleanup", async () => {
+  const f = fixture();
+  const unbound = { ...actor, image: localImageId, expiresAt: 60000 };
+  const snapshot = { id: nextWake.sandboxId, ownerId: nextWake.generation, visibility: "private" as const };
+  const frozen = { ...unbound, snapshot };
+  f.images.set(localImageId, {
+    Id: localImageId,
+    Config: {
+      Labels: {
+        [DOCKER_LOCAL_IMAGE_LABELS.installation]: installationId,
+        [DOCKER_LOCAL_IMAGE_LABELS.host]: hostId,
+        [DOCKER_LOCAL_IMAGE_LABELS.scope]: snapshot.visibility,
+        [DOCKER_LOCAL_IMAGE_LABELS.owner]: snapshot.ownerId,
+        [DOCKER_LOCAL_IMAGE_LABELS.snapshot]: snapshot.id,
+      },
+    },
+  });
+  const receipt = await f.executor.create(frozen);
+  f.images.delete(localImageId);
+  f.calls.length = 0;
+  const input = { command: ["/opt/armada/runtime"], stdin: "" };
+  const target = { scope: "physical-and-retained" as const, machineId: receipt.machineId };
+  await expect(f.executor.create(unbound)).rejects.toThrow("ownership_mismatch");
+  for (const change of [{ id: request.sandboxId }, { ownerId: request.sandboxId }, { visibility: "org" as const }]) {
+    const changed = { ...frozen, snapshot: { ...snapshot, ...change } };
+    await expect(f.executor.isRunning(changed)).rejects.toThrow("ownership_mismatch");
+  }
+  await expect(f.executor.bootstrap(unbound, input)).rejects.toThrow("ownership_mismatch");
+  await expect(f.executor.stop(unbound, receipt.machineId)).rejects.toThrow("ownership_mismatch");
+  await expect(f.executor.delete(unbound, target)).rejects.toThrow("ownership_mismatch");
+  expect(f.calls.every(({ argv }) => ["ls", "inspect"].includes(argv[1]!))).toBe(true);
+
+  expect(await f.executor.create(frozen)).toEqual(receipt);
+  await f.executor.bootstrap(frozen, input);
+  await f.executor.stop(frozen, receipt.machineId);
+  await f.executor.delete(frozen, target);
+  expect(await f.executor.isAbsent(frozen)).toBe(true);
+  expect(f.volumes.size).toBe(1);
+});
+
+test.each(["container", "HOME"])("an unbound request rejects each stray %s snapshot label", async (resource) => {
+  const f = fixture();
+  const { containerName, volumeName } = await f.executor.create(request);
+  const labels = resource === "HOME" ? f.volumes.get(volumeName).Labels : f.containers.get(containerName).Config.Labels;
+  f.calls.length = 0;
+  for (const suffix of ["snapshot", "snapshot-owner", "snapshot-visibility"]) {
+    const key = `dev.armada.machine.${suffix}`;
+    labels[key] = suffix === "snapshot-visibility" ? "org" : nextWake.sandboxId;
+    await expect(f.executor.delete(request)).rejects.toThrow("ownership_mismatch");
+    delete labels[key];
+  }
+  expect(f.calls.every(({ argv }) => ["ls", "inspect"].includes(argv[1]!))).toBe(true);
+  await f.executor.delete(request);
+  expect(await f.executor.isAbsent(request)).toBe(true);
+});
+
 test.each([
   "approved",
   "foreign-host",
@@ -1147,8 +1205,8 @@ test.each([
   const f = fixture();
   const image = `sha256:${"b".repeat(64)}`;
   const labels: Record<string, string> = {
-    [DOCKER_LOCAL_IMAGE_LABELS.installation]: "11111111-1111-1111-1111-111111111111",
-    [DOCKER_LOCAL_IMAGE_LABELS.host]: "22222222-2222-2222-2222-222222222222",
+    [DOCKER_LOCAL_IMAGE_LABELS.installation]: installationId,
+    [DOCKER_LOCAL_IMAGE_LABELS.host]: hostId,
     [DOCKER_LOCAL_IMAGE_LABELS.scope]: "org",
   };
   if (mode === "foreign-host") labels[DOCKER_LOCAL_IMAGE_LABELS.host] = "55555555-5555-5555-5555-555555555555";

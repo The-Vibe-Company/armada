@@ -84,6 +84,10 @@ const dockerContainerId = /^[a-f0-9]{64}$/;
 const prefix = "dev.armada.machine.";
 const restoredFrom = `${prefix}restored-from`;
 const actorMount = `${prefix}actor-mount`;
+const snapshotId = `${prefix}snapshot`;
+const snapshotOwner = `${prefix}snapshot-owner`;
+const snapshotVisibility = `${prefix}snapshot-visibility`;
+const optionalIdentityLabels = [actorMount, snapshotId, snapshotOwner, snapshotVisibility];
 const workspaceCopySeconds = 240;
 type Row = Record<string, unknown>;
 type DockerRetainedPredecessor = { request: DockerMachineRequest; machineId: string };
@@ -229,9 +233,9 @@ export function createDockerMachineExecutor(options: {
         ...(durable && { [actorMount]: `${durable.actorId}:${durable.mountPath}` }),
         ...(request.snapshot
           ? {
-              [`${prefix}snapshot`]: request.snapshot.id,
-              [`${prefix}snapshot-owner`]: request.snapshot.ownerId,
-              [`${prefix}snapshot-visibility`]: request.snapshot.visibility,
+              [snapshotId]: request.snapshot.id,
+              [snapshotOwner]: request.snapshot.ownerId,
+              [snapshotVisibility]: request.snapshot.visibility,
             }
           : {}),
         ...(request.expiresAt === undefined ? {} : { [`${prefix}absolute-expiry`]: String(request.expiresAt) }),
@@ -366,7 +370,7 @@ export function createDockerMachineExecutor(options: {
 
   function expiry(raw: unknown, expected: Record<string, string>, request: DockerMachineRequest) {
     const labels = object(raw);
-    if (labels[actorMount] !== expected[actorMount]) fail("ownership_mismatch");
+    for (const key of optionalIdentityLabels) if (labels[key] !== expected[key]) fail("ownership_mismatch");
     for (const [key, value] of Object.entries(expected)) if (labels[key] !== value) fail("ownership_mismatch");
     const created = Number(labels[`${prefix}created-at`]);
     const end = Number(labels[`${prefix}expires-at`]);
