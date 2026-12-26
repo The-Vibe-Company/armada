@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { MODEL_CATALOG } from "@armada/core";
+import { MODEL_CATALOG, officialSandboxImage } from "@armada/core";
 import { durableAgentOperations as ops } from "@armada/core/contract";
 import { createSqlVaultStore, createTemplateService, decryptSecret, encryptSecret } from "@armada/core/server";
 import { scopeKey } from "@armada/provider-modal";
@@ -7,6 +7,7 @@ import { createSqlData } from "../src/data.ts";
 import { durableRoutes } from "../src/durable-agents-control.ts";
 import { changeDurableImage } from "../src/durable-agents-image.ts";
 import { durableWorkers } from "../src/durable-agents-jobs.ts";
+import { durableSource } from "../src/durable-agents-source.ts";
 import { durableStore, hash } from "../src/durable-agents-store.ts";
 import { DURABLE_WAKE } from "../src/jobs/runner.ts";
 import { createJobsStore } from "../src/jobs/store.ts";
@@ -185,6 +186,283 @@ async function ownedSecret(f: Awaited<ReturnType<typeof setup>>, name: string, o
 }
 
 const revision = (templateId: string, templateRevision: number) => ({ templateId, templateRevision });
+
+async function hostFixture() {
+  const f = await setup();
+  const { db, people } = f;
+  const hostId = "abcdef01-0000-4000-8000-000000000001";
+  const installationId = crypto.randomUUID();
+  const otherHost = crypto.randomUUID();
+  await db.query(
+    `insert into docker_hosts(id,org_id,owner_id,registration_expires_at,installation_id,hash,last_seen_at,supports_durable_volume)
+      values ($1,$2,$3,now(),$4,$5,now(),true),($6,$2,$3,now(),gen_random_uuid(),$7,now(),true)`,
+    [hostId, people.org, people.admin, installationId, hash(hostId), otherHost, hash(otherHost)],
+  );
+  const snapshot = async (visibility: "private" | "org", ownerId: string, digit: string) => {
+    const snapshotId = crypto.randomUUID();
+    const image = `sha256:${digit.repeat(64)}`;
+    await db.query(
+      `insert into docker_snapshots(id,org_id,owner_id,host_id,installation_id,name,visibility,config,request_hash,
+        actor_epoch,issuer_epoch,generation,base_image,build_expires_at,status,image_id)
+        values($1,$2,$3,$4,$5,'actor',$6,'{}',$7,1,1,gen_random_uuid(),$8,now(),'ready',$9)`,
+      [
+        snapshotId,
+        people.org,
+        ownerId,
+        hostId,
+        installationId,
+        visibility,
+        hash(snapshotId),
+        officialSandboxImage(),
+        image,
+      ],
+    );
+    return { snapshotId, image };
+  };
+  const first = await snapshot("private", people.owner, "a");
+  const next = await snapshot("org", people.admin, "b");
+  const base = {
+    ...f.definition(f.goldens.a1),
+    provider: "docker" as const,
+    goldenId: null,
+    goldenBinding: null,
+    hostId,
+  };
+  const templateId = await f.template(
+    base,
+    { ...base, snapshotId: first.snapshotId },
+    { ...base, snapshotId: next.snapshotId },
+  );
+  const source = { provider: base.provider, templateId };
+  const resolve = (templateRevision?: number) =>
+    f.store.transaction((tx) => durableSource(tx, people.org, people.owner, { ...source, templateRevision }));
+  const createHost = (templateRevision?: number, template = templateId) =>
+    f.store.transaction((tx) =>
+      f.store.create(tx, { id: crypto.randomUUID(), orgId: people.org }, people.owner, {
+        ...source,
+        templateId: template,
+        templateRevision,
+        externalRef: "host-actor",
+        entrypoint: ["/opt/actor"],
+        stateDir: "/data/actor",
+        idleTimeoutSeconds: 45,
+        allowedChildTemplates: [],
+        orgSubscriptionAccess: false,
+        modelAccountIds: [],
+      }),
+    );
+  return { ...f, hostId, installationId, otherHost, first, next, base, templateId, source, resolve, createHost };
+}
+
+test("durable host templates resolve the published or pinned revision and use only its exact local or official image", async () => {
+  const { resolve, hostId, installationId, first, next } = await hostFixture();
+  const host = { hostId, installationId };
+  expect(await resolve()).toMatchObject({ revision: 3, host: { ...host, ...next } });
+  expect(await resolve(2)).toMatchObject({ revision: 2, host: { ...host, ...first } });
+  expect(await resolve(1)).toMatchObject({ revision: 1, host: { ...host, image: officialSandboxImage() } });
+});
+
+test("host creation pins the installation and current revision and publishes only durable agent fields", async () => {
+  const f = await hostFixture();
+  const actor = await f.createHost();
+  const saved = (await f.store.read(f.sql, actor))!;
+  expect([saved.dockerHostId, saved.dockerInstallationId, saved.dockerVolumeInitialized]).toEqual([
+    f.hostId,
+    f.installationId,
+    false,
+  ]);
+  expect([saved.templateRevision, saved.goldenId, saved.generation, saved.status]).toEqual([3, null, 0, "sleeping"]);
+  const base = ops.get.route.path.replace("{id}", actor.id);
+  const read = await (await f.request(base, f.owner))?.json();
+  const list = await (await f.request(ops.list.route.path, f.owner))?.json();
+  expect(Object.keys(read as object).sort()).toEqual(Object.keys(ops.get.output.shape).sort());
+  expect(list).toEqual({ agents: [read] });
+  await f.db.query("update launch_templates set status='deleted' where id=$1", [f.templateId]);
+  const resolve = (archived: boolean) => durableSource(f.sql, actor.orgId, actor.ownerId, saved, archived);
+  await expect(resolve(false)).rejects.toMatchObject({ code: "not_found" });
+  expect(await resolve(true)).toMatchObject({ revision: 3, host: { ...f.next, installationId: f.installationId } });
+});
+
+test("host admission rejects mixed sources and invalid or incompatible template placements", async () => {
+  const f = await hostFixture();
+  const { people, sql, base, goldens } = f;
+  const templateId = await f.template(
+    f.definition(goldens.a1),
+    { ...base, goldenId: goldens.a1 },
+    { ...base, goldenBinding: binding },
+    { ...base, image: officialSandboxImage() },
+    { ...base, hostId: "bad" },
+    { ...base, snapshotId: "" },
+    { ...base, provider: "modal" },
+  );
+  for (const templateRevision of [1, 2, 3, 4, 5, 6, 7])
+    await expect(f.createHost(templateRevision, templateId)).rejects.toMatchObject({ code: "invalid" });
+  for (const source of [{ provider: f.base.provider }, f.source])
+    await expect(
+      durableSource(sql, people.org, people.owner, { ...source, goldenId: goldens.a1 }),
+    ).rejects.toMatchObject({ code: "invalid" });
+  await expect(f.resolve(4)).rejects.toMatchObject({ code: "not_found" });
+  expect((await f.store.list(people.org)).rows).toHaveLength(0);
+});
+
+test("the template and every referenced host must be visible in the selected organization", async () => {
+  const { sql, db, people, source, hostId, resolve } = await hostFixture();
+  for (const orgId of [people.org, people.otherOrg])
+    await expect(durableSource(sql, orgId, people.member, source)).rejects.toMatchObject({ code: "not_found" });
+  await db.query("update launch_templates set scope='org' where id=$1", [source.templateId]);
+  expect(await durableSource(sql, people.org, people.member, source)).toMatchObject({ revision: 3 });
+  await expect(resolve(2)).rejects.toMatchObject({ code: "not_found" });
+  await db.query("update docker_hosts set org_id=$2,owner_id=$3 where id=$1", [hostId, people.otherOrg, people.member]);
+  await expect(resolve(1)).rejects.toMatchObject({ code: "not_found" });
+});
+
+test.each(["owner", "admin"] as const)("host admission rechecks the %s membership for pinned actors", async (who) => {
+  const f = await hostFixture();
+  const actor = await f.createHost(1);
+  await f.db.query("update members set role='admin' where org_id=$1 and user_id=$2", [actor.orgId, f.people.member]);
+  await f.db.query("delete from members where org_id=$1 and user_id=$2", [actor.orgId, f.people[who]]);
+  await expect(durableSource(f.sql, actor.orgId, actor.ownerId, actor)).rejects.toMatchObject({ code: "not_found" });
+});
+
+test.each([
+  ["supports_durable_volume=false", "invalid"],
+  ["revoked_at=now()", "not_found"],
+  ["draining_at=now()", "conflict"],
+  ["last_seen_at=now()-interval '10 minutes'", "not_found"],
+  ["installation_id=null,hash=null", "not_found"],
+] as const)("host creation refuses an unavailable installation with %s", async (fields, code) => {
+  const f = await hostFixture();
+  await f.db.query(`update docker_hosts set ${fields} where id=$1`, [f.hostId]);
+  await expect(f.createHost(1)).rejects.toMatchObject({ code });
+  expect((await f.store.list(f.people.org)).rows).toHaveLength(0);
+});
+
+test("a snapshot must be ready, visible to the owner and local to the exact host installation", async () => {
+  const f = await hostFixture();
+  const { snapshotId } = f.first;
+  const other = await f.template({ ...f.base, hostId: f.otherHost, snapshotId });
+  await expect(f.createHost(1, other)).rejects.toMatchObject({ code: "invalid" });
+  await f.db.query("update docker_hosts set draining_at=now() where id=$1", [f.hostId]);
+  await expect(f.createHost(1, other)).rejects.toMatchObject({ code: "invalid" });
+  await f.db.query("update docker_hosts set draining_at=null where id=$1", [f.hostId]);
+  await f.db.query("update docker_snapshots set owner_id=$2 where id=$1", [snapshotId, f.people.member]);
+  await expect(f.resolve(2)).rejects.toMatchObject({ code: "not_found" });
+  await f.db.query("update docker_snapshots set owner_id=$2,installation_id=gen_random_uuid() where id=$1", [
+    snapshotId,
+    f.people.owner,
+  ]);
+  await expect(f.resolve(2)).rejects.toMatchObject({ code: "not_found" });
+  await f.db.query("update docker_snapshots set installation_id=$2,status='failed',image_id=null where id=$1", [
+    snapshotId,
+    f.installationId,
+  ]);
+  await expect(f.resolve(2)).rejects.toMatchObject({ code: "not_found" });
+});
+
+const hostMove = (templateId: string, from: number, to: number, expectedGeneration = 0) => ({
+  expectedGeneration,
+  expected: revision(templateId, from),
+  target: revision(templateId, to),
+});
+
+test("a snapshot change accepts a different case for the same host UUID", async () => {
+  const f = await hostFixture();
+  const templateId = await f.template(f.base, {
+    ...f.base,
+    hostId: f.hostId.toUpperCase(),
+    snapshotId: f.first.snapshotId,
+  });
+  const actor = await f.createHost(1, templateId);
+  const move = (from: number, to: number) => f.image(actor.id, f.owner, hostMove(templateId, from, to));
+  expect((await move(1, 2))?.status).toBe(200);
+  expect((await move(2, 1))?.status).toBe(200);
+});
+
+test("an offline drain remains a conflict until the host is revoked", async () => {
+  const f = await hostFixture();
+  const actor = await f.createHost(1);
+  const move = () => f.image(actor.id, f.owner, hostMove(f.templateId, 1, 2));
+  await f.db.query("update docker_hosts set draining_at=now(),last_seen_at=now()-interval '10 minutes' where id=$1", [
+    f.hostId,
+  ]);
+  const refused = await move();
+  expect(refused?.status).toBe(409);
+  expect(await refused?.json()).toMatchObject({ error: { code: "conflict" } });
+  await f.db.query("update docker_hosts set revoked_at=now() where id=$1", [f.hostId]);
+  expect((await move())?.status).toBe(404);
+});
+
+test("only the owner can compare and swap a host snapshot, including after the old snapshot is retired", async () => {
+  const f = await hostFixture();
+  const actor = await f.createHost(2);
+  await f.db.query("update durable_agents set docker_volume_initialized=true where id=$1", [actor.id]);
+  const move = (from: number, to: number, generation = 0) => hostMove(f.templateId, from, to, generation);
+  const apply = (input: object) => f.image(actor.id, f.owner, input);
+  const forward = move(2, 3);
+  expect((await f.image(actor.id, await f.serviceToken(f.people.admin), forward))?.status).toBe(403);
+  expect((await apply(move(1, 3)))?.status).toBe(409);
+  expect((await apply(move(2, 3, 1)))?.status).toBe(409);
+  const response = await apply(forward);
+  expect(response?.status).toBe(200);
+  const moved = await response?.json();
+  expect(Object.keys(moved as object).sort()).toEqual(Object.keys(ops.updateImage.output.shape).sort());
+  expect(moved).toMatchObject({ id: actor.id, templateRevision: 3, generation: 0, status: "sleeping" });
+  const version = async () => (await f.db.query("select xmin::text from durable_agents where id=$1", [actor.id])).rows;
+  const applied = await version();
+  await f.db.query("update docker_hosts set last_seen_at=null where id=$1", [f.hostId]);
+  expect((await apply(move(3, 2)))?.status).toBe(404);
+  const replay = await apply(forward);
+  expect(replay?.status).toBe(200);
+  expect(await replay?.json()).toEqual(moved);
+  expect(await version()).toEqual(applied);
+  await f.db.query("update docker_hosts set last_seen_at=now() where id=$1", [f.hostId]);
+  await f.db.query("update docker_snapshots set status='failed',image_id=null where id=$1", [f.next.snapshotId]);
+  expect((await apply(move(3, 2)))?.status).toBe(200);
+  expect((await apply(forward))?.status).toBe(404);
+  expect((await apply(move(2, 1)))?.status).toBe(200);
+  const saved = (await f.store.read(f.sql, actor))!;
+  expect([saved.volumeName, saved.dockerVolumeInitialized, saved.dockerHostId, saved.dockerInstallationId]).toEqual([
+    actor.volumeName,
+    true,
+    f.hostId,
+    f.installationId,
+  ]);
+  expect(await durableSource(f.sql, actor.orgId, actor.ownerId, saved)).toMatchObject({
+    revision: 1,
+    host: { image: officialSandboxImage() },
+  });
+});
+
+test("definition opt-in cannot move a host actor, change kept fields or accept a replaced installation", async () => {
+  const f = await hostFixture();
+  const withSnapshot = { ...f.base, snapshotId: f.first.snapshotId };
+  const templateId = await f.template(
+    f.base,
+    { ...withSnapshot, model: "other-model" },
+    { ...withSnapshot, skills: ["review"] },
+    { ...f.base, hostId: f.otherHost },
+    { ...withSnapshot, variables: [{ key: "REGION", variableId: crypto.randomUUID(), version: 1 }] },
+    withSnapshot,
+  );
+  const actor = await f.createHost(1, templateId);
+  const move = (to: number, allowDefinitionChange = true) =>
+    f.image(actor.id, f.owner, {
+      ...hostMove(templateId, 1, to),
+      allowDefinitionChange,
+    });
+  expect((await move(2, false))?.status).toBe(400);
+  expect((await move(3))?.status).toBe(400);
+  const crossHost = await move(4);
+  expect(crossHost?.status).toBe(400);
+  expect(await crossHost?.json()).toMatchObject({ error: { code: "invalid" } });
+  expect((await move(5))?.status).toBe(409);
+  await f.db.query("update docker_hosts set installation_id=gen_random_uuid() where id=$1", [f.hostId]);
+  await expect(durableSource(f.sql, actor.orgId, actor.ownerId, actor)).rejects.toMatchObject({ code: "invalid" });
+  expect((await move(6))?.status).toBe(400);
+  expect((await f.store.read(f.sql, actor))?.templateRevision).toBe(1);
+  await f.db.query("update docker_hosts set installation_id=$2 where id=$1", [f.hostId, f.installationId]);
+  expect((await move(2))?.status).toBe(200);
+});
 
 test("owner moves a sleeping template actor N to N+1 and back; the next wake launches the new snapshot on the same volume", async () => {
   const f = await setup();
