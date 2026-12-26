@@ -80,6 +80,7 @@ import type { DockerStopIntent } from "./jobs/stop.ts";
 import {
   ConflictingJobRequest,
   createJobsStore,
+  dockerLaunchBudgetSpent,
   dockerStopPending,
   expireDurableDockerLaunch,
   JOBS_WAKE,
@@ -204,6 +205,8 @@ export class DockerHostDenied extends Error {
     this.name = "DockerHostDenied";
   }
 }
+class DockerLaunchExhausted extends DockerHostDenied {}
+
 export class DockerHostUnavailable extends Error {
   constructor(cause: unknown) {
     super("Docker host unavailable", { cause });
@@ -247,8 +250,7 @@ function eligibleMachineLaunch(capability: number) {
     join public.docker_machine_bindings b on b.sandbox_id=launch.sandbox_id and b.machine_generation=launch.generation
     where launch.kind='launch' and launch.outcome ? 'docker_actor_epoch'
       and b.sandbox_id=j.bound_sandbox_id and b.host_id=j.host_id and ${machineStartupMailbox}
-      and (not $${capability}::boolean or launch.deadline_at<=clock_timestamp()
-        or launch.attempts>launch.max_attempts
+      and (not $${capability}::boolean or ${dockerLaunchBudgetSpent("launch")}
         or (launch.state in ('failed','done') and not (
           j.bound_operation='create' and ${dockerStopPending("launch.sandbox_id", "launch.generation", true)}
         ))))`;
@@ -936,6 +938,7 @@ export function createDockerHostStore(sql: Sql, key: string) {
       row.durable_actor_id && (operation === "create" || operation === "bootstrap")
         ? ((await durableDockerVolume(tx, row.id)) ?? deny())
         : undefined;
+    if (durableVolume === "exhausted") throw new DockerLaunchExhausted();
     const original = (
       await tx.query<StoredJob & { actor_id: string | null }>(
         `select j.*,d.actor_id from public.docker_host_jobs j
@@ -3790,6 +3793,8 @@ export function createDockerHostStore(sql: Sql, key: string) {
             if (row.bound_operation === "create" && !logical.durable_actor_id)
               await recordLaunchStageForActivation(tx, logical.id, 1, "provider_claimed");
           } catch (error) {
+            // WARNING: Cancelling on expiry would erase an enrolment that the launch worker can still verify.
+            if (error instanceof DockerLaunchExhausted) return null;
             if (!(error instanceof DockerHostDenied)) throw error;
             if (verified) {
               const failed = await startupFailed(tx, verified, row);

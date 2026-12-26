@@ -40,6 +40,7 @@ export function createDockerDurableLaunch(
       if (!(await canDispatch(tx))) throw unavailable();
       signal.throwIfAborted();
     };
+    let awaitingObservationSql = false;
     try {
       const payload = job.payload as DockerDurableLaunchPayload;
       const { orgId, ownerId, host, durableActor: program } = payload;
@@ -62,11 +63,9 @@ export function createDockerDurableLaunch(
       // WARNING: Repeat this read-only check inside settlement. Never dispatch from a reconciliation claim.
       const inspect = async (tx: Sql) => {
         const target = await lockDockerDurableLaunch(tx, job, payload);
-        const local = scopedRuntimeSql(tx);
-        const hosts = createDockerHostStore(local, key);
-        if (target.status === "starting") return { state: "starting", target, local, hosts } as const;
+        if (target.status === "starting") return { state: "starting", target } as const;
         if (target.allocation !== "allocated") throw unavailable();
-        const observed = await observe(tx, hosts);
+        const observed = await observe(tx, createDockerHostStore(scopedRuntimeSql(tx), key));
         if (observed?.phase !== "running" || observed.receipt?.operation !== "bootstrap") throw unavailable();
         const runtime = await first(
           tx.query<{ epoch: string; runtime_hash: string; receipt: string }>(
@@ -92,9 +91,22 @@ export function createDockerDurableLaunch(
         if (runtime.receipt !== expected) throw unavailable();
         return { state: "enrolled" } as const;
       };
+      awaitingObservationSql = true;
       return await sql.transaction<JobResult>(async (tx) => {
-        const current = await inspect(tx);
-        if (current.state === "enrolled")
+        awaitingObservationSql = false;
+        const current = await inspect({
+          async query<T>(statement: string, params?: unknown[]) {
+            try {
+              return await tx.query<T>(statement, params);
+            } catch (error) {
+              // WARNING: Machine.observe can translate a database outage to an unknown machine.
+              awaitingObservationSql = true;
+              throw error;
+            }
+          },
+        });
+        if (current.state === "enrolled") {
+          awaitingObservationSql = true;
           return {
             status: "done",
             async confirmLaunch(tx) {
@@ -106,9 +118,12 @@ export function createDockerDurableLaunch(
               }
             },
           };
+        }
         if (!manifest) throw unavailable();
         await assertClaim(tx);
-        const { target, local, hosts } = current;
+        const { target } = current;
+        const local = scopedRuntimeSql(tx);
+        const hosts = createDockerHostStore(local, key);
         const machine = hosts.machine(scope);
         const pending = async () => {
           await assertClaim(tx);
@@ -169,6 +184,8 @@ export function createDockerDurableLaunch(
       });
     } catch (error) {
       signal.throwIfAborted();
+      // WARNING: Refunding the last attempt here would reopen dispatch while waiting for evidence.
+      if (awaitingObservationSql) return retry();
       if (
         error instanceof VaultError ||
         error instanceof DockerHostDenied ||

@@ -88,7 +88,7 @@ async function sandboxRow(tx: Sql, actor: Actor, lock = false) {
     : [];
   const observation = host
     ? `s.expires_at<=clock_timestamp() as expired,
-      (${durableDockerDispatchBudget} or (j.state in ('queued','leased') and r.epoch is not null
+      (${durableDockerDispatchBudget("j")} or (j.state in ('queued','leased') and r.epoch is not null
         and j.outcome ? 'docker_enrolment')) as launching,
       exists(select 1 from public.docker_hosts h where h.id=$5 and h.installation_id=$6 and h.org_id=s.org_id
         and h.revoked_at is null and h.last_seen_at>now()-interval '90 seconds') as online,

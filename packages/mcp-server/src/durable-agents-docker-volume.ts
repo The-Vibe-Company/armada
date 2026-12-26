@@ -18,15 +18,16 @@ async function lockBacking(tx: Sql, sandboxId: string, launchId?: string, observ
   const authority = observation
     ? `s.status in ('ready','running') and j.outcome ? 'docker_enrolment'
        and j.state='leased' and j.lease_owner=$3 and j.lease_epoch=$4 and j.lease_until>clock_timestamp()`
-    : durableDockerDispatchBudget;
+    : durableDockerDispatchBudget("j");
   const {
     rows: [grant],
   } = await tx.query<{
     actor_id: string;
     state_dir: string;
     docker_volume_initialized: boolean;
+    authorized: boolean;
   }>(
-    `select a.id as actor_id,a.state_dir,a.docker_volume_initialized
+    `select a.id as actor_id,a.state_dir,a.docker_volume_initialized,(${authority}) as authorized
      from public.sandboxes s
      join public.durable_agent_sandboxes d on d.sandbox_id=s.id and d.org_id=s.org_id
      join public.durable_agents a on a.id=d.actor_id and a.org_id=d.org_id and a.owner_id=s.owner_id
@@ -44,7 +45,7 @@ async function lockBacking(tx: Sql, sandboxId: string, launchId?: string, observ
        and s.visibility='private' and s.access_owner_id=a.owner_id and s.application_secret_tainted
        and s.stop_requested_at is null and s.deleted_at is null and s.expires_at>clock_timestamp()
        and h.supports_durable_volume and h.draining_at is null and h.revoked_at is null and h.last_seen_at>now()-interval '90 seconds'
-       and ($2::uuid is null or j.id=$2) and ${authority}
+       and ($2::uuid is null or j.id=$2)
        and not ${dockerStopPending("s.id", "s.lifecycle_generation")} for share of j,issuer,owner`,
     [sandboxId, launchId ?? null, ...(observation ? [observation.lease_owner ?? null, observation.lease_epoch] : [])],
   );
@@ -52,12 +53,14 @@ async function lockBacking(tx: Sql, sandboxId: string, launchId?: string, observ
 }
 
 export async function currentDockerBacking(tx: Sql, sandboxId: string, launchId: string, observation?: Observation) {
-  return (await lockBacking(tx, sandboxId, launchId, observation))?.actor_id;
+  const grant = await lockBacking(tx, sandboxId, launchId, observation);
+  return grant?.authorized ? grant.actor_id : undefined;
 }
 
 export async function durableDockerVolume(tx: Sql, sandboxId: string) {
   const grant = await lockBacking(tx, sandboxId);
   if (!grant) return;
+  if (!grant.authorized) return "exhausted" as const;
   return { actorId: grant.actor_id, mountPath: grant.state_dir, initialize: !grant.docker_volume_initialized };
 }
 
