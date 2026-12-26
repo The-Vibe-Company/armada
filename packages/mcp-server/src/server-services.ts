@@ -36,6 +36,7 @@ import { createDatabaseReadiness } from "./database-readiness.ts";
 import { requireDatabaseSchema } from "./database-schema.ts";
 import { deviceLoginFromConfig } from "./device-login-control.ts";
 import { createDockerBootstrapService } from "./docker-bootstrap-service.ts";
+import { createDockerDurableLaunch } from "./docker-durable-launch.ts";
 import { createDockerLaunchPlacement } from "./docker-launch-placement.ts";
 import { createDockerOutputReader } from "./docker-outputs.ts";
 import { createDockerSandboxControls } from "./docker-sandbox-controls.ts";
@@ -707,6 +708,7 @@ export async function createServerServices(
       modal: modalJob,
       ...(boatJobs ? { boat: boatJobs.launch } : {}),
       ...(dockerPlacement ? { docker: dockerPlacement.run } : {}),
+      dockerDurable: createDockerDurableLaunch(sql, config, dockerManifest),
     }),
     resumeJob: resume.handler,
     launchCleanupJob,
