@@ -1,4 +1,9 @@
+import { basename, dirname } from "node:path/posix";
+import { buffer } from "node:stream/consumers";
+import { isDeepStrictEqual } from "node:util";
+import { pack } from "tar-stream";
 import { DOCKER_DEFAULT_IMAGE } from "./docker-api.ts";
+import { parseDockerDurableVolume } from "./docker-durable-volume.ts";
 import { type DockerEngineClient, DockerEngineError, dockerContainerPath } from "./docker-engine-client.ts";
 import type { DockerHostJob } from "./docker-host-job.ts";
 import { type DockerHostTimings, MAX_DOCKER_EXIT_CODE, MAX_DOCKER_HOST_PHASE_MS } from "./docker-host-wire.ts";
@@ -44,6 +49,7 @@ export interface DockerMachineRequest {
   /** Frozen absolute UTC deadline; omitted requests retain relative TTL behavior. */
   expiresAt?: number;
   snapshot?: DockerSnapshotBinding;
+  durableVolume?: { actorId: string; mountPath: string; initialize: boolean };
 }
 
 export interface DockerMachineState {
@@ -77,6 +83,7 @@ const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const dockerContainerId = /^[a-f0-9]{64}$/;
 const prefix = "dev.armada.machine.";
 const restoredFrom = `${prefix}restored-from`;
+const actorMount = `${prefix}actor-mount`;
 const workspaceCopySeconds = 240;
 type Row = Record<string, unknown>;
 type DockerRetainedPredecessor = { request: DockerMachineRequest; machineId: string };
@@ -169,6 +176,24 @@ export function createDockerMachineExecutor(options: {
     }
   }
 
+  function durableContext(input: unknown) {
+    const descriptor = parseDockerDurableVolume(input) ?? fail("invalid_request");
+    const { actorId, mountPath } = descriptor;
+    const name = `armada-${options.installationId}-${options.hostId}-actor-${actorId}`;
+    return {
+      ...descriptor,
+      name,
+      spec: { Type: "volume", Source: name, Target: mountPath, ReadOnly: false, VolumeOptions: { NoCopy: true } },
+      labels: {
+        "dev.armada.durable.installation": options.installationId,
+        "dev.armada.durable.host": options.hostId,
+        "dev.armada.durable.actor": actorId,
+        "dev.armada.durable.mount": mountPath,
+      },
+    };
+  }
+  type Durable = ReturnType<typeof durableContext>;
+
   function context(request: DockerMachineRequest) {
     if (
       !uuid.test(request.sandboxId) ||
@@ -187,8 +212,11 @@ export function createDockerMachineExecutor(options: {
       parseDockerSnapshotBinding(request.snapshot);
       if (request.image.includes("@")) fail("invalid_request");
     }
+    if ("durableVolume" in request && !Object.hasOwn(request, "durableVolume")) fail("invalid_request");
+    const durable = "durableVolume" in request ? durableContext(request.durableVolume) : undefined;
     const name = `armada-${options.installationId}-${options.hostId}-${request.sandboxId}-${request.generation}`;
     return {
+      durable,
       containerName: name,
       volumeName: `${name}-home`,
       labels: {
@@ -198,6 +226,7 @@ export function createDockerMachineExecutor(options: {
         [`${prefix}generation`]: request.generation,
         [`${prefix}image`]: request.image,
         [`${prefix}ttl-seconds`]: String(request.ttlSeconds),
+        ...(durable && { [actorMount]: `${durable.actorId}:${durable.mountPath}` }),
         ...(request.snapshot
           ? {
               [`${prefix}snapshot`]: request.snapshot.id,
@@ -246,8 +275,98 @@ export function createDockerMachineExecutor(options: {
     }
   }
 
+  async function createVolume(name: string, labels: Row) {
+    if (engine) await engineCall(engine.post("/volumes/create", { Name: name, Driver: "local", Labels: labels }));
+    else await checked(["volume", "create", "--driver", "local", ...labelArgs(labels), name]);
+  }
+
+  async function removeVolume(name: string) {
+    if (engine) await engineCall(engine.remove(`/volumes/${encodeURIComponent(name)}`));
+    else await checked(["volume", "rm", name]);
+  }
+
+  async function inspectDurable({ name, labels }: Durable) {
+    const volume = await inspect("volume", name);
+    if (!volume) return null;
+    if (
+      volume.Name !== name ||
+      volume.Driver !== "local" ||
+      volume.Scope !== "local" ||
+      typeof volume.Mountpoint !== "string" ||
+      !volume.Mountpoint.startsWith("/") ||
+      (volume.Options !== null && !isDeepStrictEqual(volume.Options, {})) ||
+      !isDeepStrictEqual(volume.Labels, labels)
+    )
+      fail("ownership_mismatch");
+    return volume;
+  }
+
+  async function requireAttachment(name: string, expected?: string) {
+    if (engine) {
+      const filters = encodeURIComponent(JSON.stringify({ volume: [name] }));
+      const rows = await engineCall(engine.json(`/containers/json?all=true&filters=${filters}`));
+      if (!Array.isArray(rows) || rows.length !== (expected ? 1 : 0) || (expected && object(rows[0]).Id !== expected))
+        fail("ownership_mismatch");
+    } else {
+      const ids = await checked(["container", "ls", "--all", "--no-trunc", "--quiet", "--filter", `volume=${name}`]);
+      if (ids.trim() !== (expected ?? "")) fail("ownership_mismatch");
+    }
+  }
+
+  async function verifyDurableMount(durable: Durable, mounts: unknown[], host: Row) {
+    const mount = object(mounts.find((entry) => object(entry).Destination === durable.mountPath));
+    const volume = await inspectDurable(durable);
+    if (
+      !volume ||
+      mount.Type !== "volume" ||
+      mount.Name !== durable.name ||
+      mount.Source !== volume.Mountpoint ||
+      mount.Driver !== "local" ||
+      mount.RW !== true ||
+      !isDeepStrictEqual(host.CapDrop, ["ALL"]) ||
+      !isDeepStrictEqual(host.CapAdd ?? [], []) ||
+      !isDeepStrictEqual(host.SecurityOpt, ["no-new-privileges"]) ||
+      !Array.isArray(host.Mounts) ||
+      host.Mounts.length !== mounts.length
+    )
+      fail("ownership_mismatch");
+    const targets = host.Mounts.filter((entry) => object(entry).Target === durable.mountPath);
+    if (targets.length !== 1 || !isDeepStrictEqual({ ReadOnly: false, ...object(targets[0]) }, durable.spec))
+      fail("ownership_mismatch");
+  }
+
+  function probeDirectory(id: string, command: string[]) {
+    return engine
+      ? engineCall(engine.exec(id, command, undefined, "/"))
+      : checked(["container", "exec", "--user", "1000:1000", "--workdir", "/", id, ...command]);
+  }
+
+  async function prepareDurableMount(id: string, { mountPath, initialize }: Durable) {
+    const command = [
+      "/bin/sh",
+      "-c",
+      'while read -r id parent device root target rest; do [ "$target" = "$1" ] || continue; ' +
+        'if [ -O "$1" ] && [ -G "$1" ] && [ -w "$1" ] && [ -x "$1" ]; then printf ready; else printf init; fi; ' +
+        "exit; done < /proc/self/mountinfo; exit 1",
+      "armada-state",
+      mountPath,
+    ];
+    const status = await probeDirectory(id, command);
+    if (status === "ready") return;
+    if (!initialize || status !== "init") fail("ownership_mismatch");
+    const archive = pack();
+    const name = basename(mountPath);
+    archive.entry({ name, type: "directory", mode: 0o700, uid: 1000, gid: 1000, mtime: new Date(0) });
+    archive.finalize();
+    const bytes = await buffer(archive);
+    if (engine) await engineCall(engine.archive(id, [bytes], dirname(mountPath)));
+    else await checked(["cp", "--archive", "-", `${id}:${dirname(mountPath)}`], bytes);
+    if ((await probeDirectory(id, command)) !== "ready") fail("ownership_mismatch");
+  }
+
   function expiry(raw: unknown, expected: Record<string, string>, request: DockerMachineRequest) {
     const labels = object(raw);
+    if (labels[actorMount] !== expected[actorMount]) fail("ownership_mismatch");
     for (const [key, value] of Object.entries(expected)) if (labels[key] !== value) fail("ownership_mismatch");
     const created = Number(labels[`${prefix}created-at`]);
     const end = Number(labels[`${prefix}expires-at`]);
@@ -292,15 +411,18 @@ export function createDockerMachineExecutor(options: {
         config.Image !== request.image ||
         config.User !== "1000:1000" ||
         host.Privileged !== false ||
-        !Array.isArray(mounts) ||
-        mounts.length < 1 ||
-        mounts.length > (shared === undefined ? 1 : 2)
+        !Array.isArray(mounts)
       )
         fail("ownership_mismatch");
-      const home = mounts.filter((entry) => object(entry).Type !== "bind");
+      const home = mounts.filter((entry) => object(entry).Destination === "/home/user");
       const binds = mounts.filter((entry) => object(entry).Type === "bind");
-      if (home.length !== 1) fail("ownership_mismatch");
-      // The only accepted extra mount is this host's own read-only shared artifact cache.
+      if (
+        home.length !== 1 ||
+        binds.length > (shared ? 1 : 0) ||
+        mounts.length !== 1 + binds.length + Number(!!ctx.durable)
+      )
+        fail("ownership_mismatch");
+      // The only accepted bind is this host's own read-only shared artifact cache.
       for (const entry of binds) {
         const bind = object(entry);
         if (bind.Source !== shared?.dir || bind.Destination !== SHARED_ARTIFACT_CACHE_PATH || bind.RW !== false)
@@ -315,6 +437,7 @@ export function createDockerMachineExecutor(options: {
       )
         fail("ownership_mismatch");
       if (!volume || expiresAt !== expiry(config.Labels, ctx.labels, request)) fail("ownership_mismatch");
+      if (ctx.durable) await verifyDurableMount(ctx.durable, mounts, host);
     }
     return { ...ctx, container, volume, expiresAt };
   }
@@ -392,6 +515,15 @@ export function createDockerMachineExecutor(options: {
     // An immutable local ID alone is not authorization to consume another host's cache.
     // Approval is checked before any new allocation, never required for retained cleanup/resume.
     if (!state.container) await approveLocalImage(request.image, request.snapshot);
+    const { durable } = state;
+    if (durable && !state.container) {
+      await requireAttachment(durable.name);
+      if (!(await inspectDurable(durable))) {
+        if (!durable.initialize || state.volume) fail("ownership_mismatch");
+        await createVolume(durable.name, durable.labels);
+        if (!(await inspectDurable(durable))) fail("docker_failed");
+      }
+    }
     let copySource: { id: string; image: string } | undefined;
     if (predecessor && !state.container) {
       const source = await owned(predecessor.request);
@@ -412,9 +544,7 @@ export function createDockerMachineExecutor(options: {
           Math.min(request.expiresAt ?? Number.POSITIVE_INFINITY, created + request.ttlSeconds * 1000),
         ),
       };
-      if (engine)
-        await engineCall(engine.post("/volumes/create", { Name: state.volumeName, Driver: "local", Labels: labels }));
-      else await checked(["volume", "create", "--driver", "local", ...labelArgs(labels), state.volumeName]);
+      await createVolume(state.volumeName, labels);
       state = await target({ container: null });
       if (!state.volume) fail("docker_failed");
     }
@@ -466,6 +596,7 @@ export function createDockerMachineExecutor(options: {
         "no-new-privileges",
         "--mount",
         `type=volume,src=${state.volumeName},dst=/home/user${predecessor ? ",volume-nocopy" : ""}`,
+        ...(durable ? ["--mount", `type=volume,src=${durable.name},dst=${durable.mountPath},volume-nocopy`] : []),
         ...(mountShared && shared
           ? ["--mount", `type=bind,src=${shared.dir},dst=${SHARED_ARTIFACT_CACHE_PATH},readonly`]
           : []),
@@ -477,6 +608,10 @@ export function createDockerMachineExecutor(options: {
         "exec sleep infinity",
       ];
       const create = async (mountShared: boolean) => {
+        if (durable) {
+          if (!(await inspectDurable(durable))) fail("ownership_mismatch");
+          await requireAttachment(durable.name);
+        }
         if (!engine) return (await measure(timings, "createMs", () => run(createArgs(mountShared)))).exitCode === 0;
         try {
           const body = {
@@ -498,6 +633,7 @@ export function createDockerMachineExecutor(options: {
                   Target: "/home/user",
                   VolumeOptions: { NoCopy: !!predecessor },
                 },
+                ...(durable ? [durable.spec] : []),
                 ...(mountShared && shared
                   ? [{ Type: "bind", Source: shared.dir, Target: SHARED_ARTIFACT_CACHE_PATH, ReadOnly: true }]
                   : []),
@@ -527,14 +663,20 @@ export function createDockerMachineExecutor(options: {
     if (state.expiresAt === undefined || state.expiresAt <= now()) fail("expired");
     const machineId = state.container.Id;
     if (typeof machineId !== "string" || !dockerContainerId.test(machineId)) fail("ownership_mismatch");
+    if (durable) await requireAttachment(durable.name, machineId);
     // Duplicate create can start an interrupted create, but never resume a stopped machine.
     const status = object(state.container.State);
     if (status.Running !== true) {
       if (status.Status !== "created") fail("ownership_mismatch");
       if (!createdContainer) await changeContainer("update", machineId);
       await ensureShared();
+      if (durable) await requireAttachment(durable.name, machineId);
       if (state.expiresAt <= now()) fail("expired");
       await measure(timings, "startMs", () => changeContainer("start", machineId));
+    }
+    if (durable) {
+      await prepareDurableMount(machineId, durable);
+      if (state.expiresAt <= now()) fail("expired");
     }
     return { machineId, containerName: state.containerName, volumeName: state.volumeName, expiresAt: state.expiresAt };
   }
@@ -640,6 +782,7 @@ export function createDockerMachineExecutor(options: {
   }
 
   async function resume(request: DockerMachineExecutionRequest): Promise<void> {
+    if ("durableVolume" in request) fail("invalid_request");
     const state = await owned(request);
     if (!state.container || !state.volume) fail("not_found");
     if (state.expiresAt === undefined || state.expiresAt <= now()) fail("expired");
@@ -664,14 +807,12 @@ export function createDockerMachineExecutor(options: {
       input.command.some((arg) => arg.includes("\0"))
     )
       fail("invalid_request");
-    const state = await owned(request);
-    if (!state.container || object(state.container.State).Running !== true) fail("not_found");
-    if (state.expiresAt === undefined || state.expiresAt <= now()) fail("expired");
+    const state = await runtimeTarget(request);
     // Trusted fixed host command/arguments only, never forwarded remote exec flags or secrets.
     if (engine) await engineCall(engine.exec(mutationTarget(state), input.command, input.stdin));
     else
       await checked(
-        ["container", "exec", "--interactive", "--user", "1000:1000", state.containerName, ...input.command],
+        ["container", "exec", "--interactive", "--user", "1000:1000", mutationTarget(state), ...input.command],
         input.stdin,
       );
   }
@@ -679,6 +820,7 @@ export function createDockerMachineExecutor(options: {
   async function runtimeTarget(request: DockerMachineRequest) {
     const state = await owned(request);
     if (!state.container || object(state.container.State).Running !== true) fail("not_found");
+    if (state.durable) await requireAttachment(state.durable.name, mutationTarget(state));
     if (state.expiresAt === undefined || state.expiresAt <= now()) fail("expired");
     return { ...state, container: state.container, expiresAt: state.expiresAt };
   }
@@ -689,7 +831,7 @@ export function createDockerMachineExecutor(options: {
     const archive = runtimeArchive(executable);
     if (state.expiresAt <= now()) fail("expired");
     if (engine) await engineCall(engine.archive(mutationTarget(state), archive));
-    else await checked(["cp", "--archive", "-", `${state.containerName}:/home`], Buffer.concat([...archive]));
+    else await checked(["cp", "--archive", "-", `${mutationTarget(state)}:/home`], Buffer.concat([...archive]));
   }
 
   async function installRuntime(request: DockerMachineRequest, executable: Uint8Array): Promise<void> {
@@ -709,15 +851,13 @@ export function createDockerMachineExecutor(options: {
       "-c",
       "if [ -O /home/user ] && [ -G /home/user ] && [ -w /home/user ] && [ -x /home/user ]; then printf yes; fi",
     ];
-    const initialized = engine
-      ? await engineCall(engine.exec(mutationTarget(state), command, undefined, "/"))
-      : await checked(["container", "exec", "--user", "1000:1000", "--workdir", "/", state.containerName, ...command]);
+    const initialized = await probeDirectory(mutationTarget(state), command);
     if (initialized !== "yes") await copyRuntimeArchive(state);
     return true;
   }
 
-  function mutationTarget(state: { container: Row | null; containerName: string }) {
-    if (!engine) return state.containerName;
+  function mutationTarget(state: Awaited<ReturnType<typeof owned>>) {
+    if (!engine && !state.durable) return state.containerName;
     const id = state.container?.Id;
     if (typeof id !== "string" || !dockerContainerId.test(id)) fail("ownership_mismatch");
     return id;
@@ -784,8 +924,7 @@ export function createDockerMachineExecutor(options: {
           fail("ownership_mismatch");
         await removeInactiveCopyHelper(state.volumeName, sourceId);
       }
-      if (engine) await engineCall(engine.remove(`/volumes/${encodeURIComponent(state.volumeName)}`));
-      else await checked(["volume", "rm", state.volumeName]);
+      await removeVolume(state.volumeName);
     }
   }
 
@@ -805,6 +944,8 @@ export function createDockerMachineExecutor(options: {
     },
     async restore(request: DockerMachineExecutionRequest, predecessor: DockerRetainedPredecessor) {
       if (
+        "durableVolume" in request ||
+        "durableVolume" in predecessor.request ||
         !dockerContainerId.test(predecessor.machineId) ||
         request.sandboxId !== predecessor.request.sandboxId ||
         request.generation === predecessor.request.generation
@@ -814,6 +955,7 @@ export function createDockerMachineExecutor(options: {
       return allocate(request, predecessor);
     },
     async reconcileRestore(request: DockerMachineRequest, predecessor: DockerRetainedPredecessor) {
+      if ("durableVolume" in request || "durableVolume" in predecessor.request) fail("invalid_request");
       const state = await owned(request);
       const source = `${predecessor.request.generation}/${predecessor.machineId}`;
       if (state.volume && object(state.volume.Labels)[restoredFrom] !== source) fail("ownership_mismatch");
@@ -836,9 +978,18 @@ export function createDockerMachineExecutor(options: {
     prepareSharedRuntime,
     stop,
     delete: remove,
+    async deleteDurableVolume(request: DockerMachineRequest) {
+      const { durable } = context(request);
+      if (!durable) fail("invalid_request");
+      await requireAttachment(durable.name);
+      if (!(await inspectDurable(durable))) return;
+      await removeVolume(durable.name);
+      if (await inspectDurable(durable)) fail("docker_failed");
+    },
     stopIfExpired,
     async readExpiredOutputs(request: DockerMachineRequest) {
       const state = await owned(request);
+      if (state.durable) return null;
       if (!state.container && !state.volume) return null;
       if (state.expiresAt === undefined || state.expiresAt > now()) fail("expired");
       if (!state.container || object(state.container.State).Running !== false || !options.readArchive)
@@ -934,7 +1085,8 @@ export function createDockerMachineExecutor(options: {
       return Number.isFinite(finished) && finished > 0 ? finished : null;
     },
     async isRetainedStop(request: DockerMachineRequest) {
-      const { container } = await owned(request);
+      const { container, durable } = await owned(request);
+      if (durable) return false;
       if (!container || typeof container.Id !== "string" || !dockerContainerId.test(container.Id)) return false;
       const state = object(container.State);
       return state.Status === "exited" && state.Running === false;
@@ -948,6 +1100,7 @@ export function createDockerMachineExecutor(options: {
       recoverOnly = false,
       report?: ReportSnapshotBuildProgress,
     ) {
+      if ("durableVolume" in job.request) fail("invalid_request");
       context(job.request);
       await approveLocalImage(job.request.image);
       return buildDockerSnapshot(options, job, recoverOnly, report);
