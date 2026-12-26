@@ -81,11 +81,9 @@ export async function admitDockerDisk(tx: Sql, hostId: string): Promise<void> {
     throw new DockerLimitsRefused("conflict", DOCKER_DISK_FLOOR_MESSAGE);
 }
 
-/** Caller must hold the host row FOR UPDATE. Pending starts reserve capacity too:
- * releasing only after a physical stop/delete ACK prevents concurrent over-admission.
- * Failed/expired logical state alone is not proof the container stopped.
- */
-export async function admitDockerCapacity(tx: Sql, hostId: string, durableSandboxId?: string): Promise<void> {
+/** Caller must hold the host row FOR UPDATE. Dispatch rechecks exclude only the sandbox
+ * whose slot is being handed off. Every other pending or physical reservation still counts. */
+export async function admitDockerCapacity(tx: Sql, hostId: string, candidateSandboxId?: string): Promise<void> {
   const host = (
     await tx.query<DockerPolicyRow & { name: string | null }>(
       "select name,machine_cpus,machine_memory_bytes,sandbox_cpus,sandbox_memory_bytes,max_sandboxes,available_cpus,available_memory_bytes from public.docker_hosts where id=$1",
@@ -94,16 +92,16 @@ export async function admitDockerCapacity(tx: Sql, hostId: string, durableSandbo
   ).rows[0];
   if (!host || host.machine_cpus == null || host.machine_memory_bytes == null) return;
   const { rows } = await tx.query<{ running: string | number }>(
-    `select (${DOCKER_CAPACITY_USAGE_SQL} and start.bound_sandbox_id is distinct from $2::uuid)
-          + (${pendingLaunchReservations}) as running from public.docker_hosts h where h.id=$1`,
-    [hostId, durableSandboxId ?? null],
+    `select (${DOCKER_CAPACITY_USAGE_SQL} where reserved.sandbox_id is distinct from $2::uuid) as running
+     from public.docker_hosts h where h.id=$1`,
+    [hostId, candidateSandboxId ?? null],
   );
   const running = Number(rows[0]?.running ?? 0);
   const capacity = hostResourcePolicy(host, running)!.capacity;
   if (running >= capacity) throw new DockerHostFull(host.name ?? hostId, running, capacity);
 }
 
-const pendingLaunchReservations = `select count(distinct s.id)
+const pendingLaunchReservations = `select s.id as sandbox_id
   from public.sandboxes s join public.jobs j on j.sandbox_id=s.id and j.org_id=s.org_id
     and j.kind='launch' and j.generation=s.lifecycle_generation and j.request_owner_id=s.owner_id
   join public.mcp_actor_epochs e on e.org_id=s.org_id and e.user_id=s.owner_id
@@ -111,28 +109,37 @@ const pendingLaunchReservations = `select count(distinct s.id)
   left join public.durable_agent_sandboxes d on d.sandbox_id=s.id and d.org_id=s.org_id
   left join public.durable_agents a on a.id=d.actor_id and a.org_id=d.org_id
   where s.org_id=h.org_id and s.docker_host_id=h.id and s.docker_installation_id=h.installation_id
-    and h.revoked_at is null and s.id is distinct from $2::uuid
+    and h.revoked_at is null and s.stopped_at is null and s.deleted_at is null
     and s.status='starting' and s.stop_requested_at is null and s.expires_at>clock_timestamp()
     and j.outcome->>'docker_actor_epoch'=e.epoch::text and j.state in ('queued','leased')
     and j.deadline_at>clock_timestamp() and (j.attempts<j.max_attempts or
       (j.attempts=j.max_attempts and j.state='leased' and j.lease_until>clock_timestamp()))
-    and (($2::uuid is not null and d.sandbox_id is null)
+    and ((d.sandbox_id is null and not (j.outcome ? 'docker_issuer_fence'))
       or (a.status='waking' and a.active_sandbox_id=s.id and a.generation=d.generation
+        and a.owner_id=s.owner_id and a.docker_host_id=h.id and a.docker_installation_id=h.installation_id
         and j.outcome->>'docker_issuer_fence'=h.owner_id::text||':'||i.epoch::text))
     and not exists(select 1 from public.docker_host_jobs c where c.host_id=h.id
       and c.bound_sandbox_id=s.id and c.bound_operation='create')`;
 
-/** Physical reservations, shared by admission and its displayed usage. Correlated with host alias h.
- * Only the newest create/resume/restore per sandbox reserves a slot, so cancelling a queued
- * resume releases capacity even though the earlier completed create still exists. */
-export const DOCKER_CAPACITY_USAGE_SQL = `select count(distinct start.bound_sandbox_id) as running from public.docker_host_jobs start
+/** Only the newest start can reserve a slot. A cancelled durable create may have reached
+ * the daemon. Even after failure or archive, the actor remains attached until physical
+ * exit is confirmed or the mailbox proves that the daemon never picked up the create. */
+const physicalReservations = `select start.bound_sandbox_id as sandbox_id from public.docker_host_jobs start
      join public.sandboxes s on s.id=start.bound_sandbox_id
      where s.stopped_at is null and s.deleted_at is null and start.host_id=h.id and start.bound_sandbox_id is not null
-       and start.bound_operation in ('create','resume','restore') and start.cancelled_at is null
+       and start.bound_operation in ('create','resume','restore')
+       and (start.cancelled_at is null or (start.bound_operation='create' and exists(
+         select 1 from public.durable_agent_sandboxes d
+         join public.durable_agents a on a.id=d.actor_id and a.org_id=d.org_id
+         where d.sandbox_id=s.id and d.org_id=s.org_id and a.active_sandbox_id=s.id
+           and a.docker_host_id=h.id and a.docker_installation_id=s.docker_installation_id)))
        and not exists (select 1 from public.docker_host_jobs newer
          where newer.host_id=start.host_id and newer.bound_sandbox_id=start.bound_sandbox_id
            and newer.bound_operation in ('create','resume','restore') and newer.position>start.position)
        and not exists (select 1 from public.docker_host_jobs stop
          where stop.host_id=start.host_id and stop.bound_sandbox_id=start.bound_sandbox_id
            and stop.position>start.position and stop.bound_operation in ('stop','delete')
-           and stop.outcome='completed')`;
+           and stop.outcome='completed' and stop.cancelled_at is null)`;
+
+export const DOCKER_CAPACITY_USAGE_SQL = `select count(distinct reserved.sandbox_id) as running
+  from (${physicalReservations} union all ${pendingLaunchReservations}) reserved`;

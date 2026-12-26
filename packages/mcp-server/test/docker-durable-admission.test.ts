@@ -1,8 +1,10 @@
 import { expect, test } from "bun:test";
-import { MODEL_CATALOG, officialSandboxImage, type Sql } from "@armada/core";
+import { type DockerHostListResponse, MODEL_CATALOG, officialSandboxImage, type Sql } from "@armada/core";
 import { encryptSecret } from "@armada/core/server";
 import { admitDockerCapacity } from "../src/docker-capacity.ts";
 import { admitDockerDurableLaunch, type DockerDurableLaunchPayload } from "../src/docker-durable-admission.ts";
+import { createDockerHostRoutes } from "../src/docker-host-routes.ts";
+import { cancelDockerLaunchMailbox, createDockerHostStore } from "../src/docker-host-store.ts";
 import { createDockerSandboxService } from "../src/docker-sandbox-service.ts";
 import { type Actor, durableStore, hash } from "../src/durable-agents-store.ts";
 import { createLaunchJob, enqueueLaunch } from "../src/jobs/launch.ts";
@@ -11,7 +13,10 @@ import {
   dockerLaunchDispatchAllowed,
   JOBS_WAKE,
   recordDockerLaunchEvidence,
+  recordResumeAuthority,
 } from "../src/jobs/store.ts";
+import { createRuntimeEnrolments, scopedRuntimeSql } from "../src/runtime-enrolment.ts";
+import { failDockerStartup, recordDockerCleanupReceipt } from "../src/sandbox-lifecycle.ts";
 import { runtimeWakes, shareTransactionWakes } from "../src/wake-bus.ts";
 import { rowOnlyDatabase } from "./row-only-database.ts";
 import { bunLikeSql, ENCRYPTION_KEY, PUBLIC_URL } from "./support.ts";
@@ -118,7 +123,51 @@ async function fixture(snapshot = true) {
     expect((await store.read(sql, actor))?.activeSandboxId).toBeNull();
   };
   const host = { hostId, installationId, snapshotId, image };
-  return { db, sql, jobs, store, actor, create, admit, empty, host, binding, issuer, people };
+  return { db, sql, jobs, store, actor, create, admit, empty, host, binding, issuer, people, openaiCredentialId };
+}
+
+async function capacityFixture(capacity = 1) {
+  const f = await fixture(false);
+  const { hostId } = f.host;
+  const { ownerId, orgId } = f.actor;
+  const owner = { userId: ownerId, orgId };
+  const issuer = { userId: f.issuer, orgId };
+  const hosts = createDockerHostStore(f.sql, ENCRYPTION_KEY);
+  const hostToken = hash(crypto.randomUUID());
+  await f.db.query("update docker_hosts set max_sandboxes=$1,resource_policy_version=1,hash=$2", [
+    capacity,
+    hash(hostToken),
+  ]);
+  const running = async () => (await hosts.list(issuer)).find((h) => h.id === hostId)!.running;
+  const ordinary = () =>
+    f.store.transaction(async (tx) => {
+      const { id } = await createDockerSandboxService(scopedRuntimeSql(tx)).reserve(owner, {
+        hostId,
+        image: officialSandboxImage(),
+        requestId: crypto.randomUUID(),
+        credentialId: f.openaiCredentialId,
+        credentialVersion: 1,
+        ttlSeconds: 3600,
+      });
+      const options = { orgId, maxAttempts: 1, deadline: new Date(now()), request: { ownerId, digest: hash(id) } };
+      const job = await enqueueLaunch(f.jobs, id, 1, id, {}, options, tx);
+      await recordDockerLaunchEvidence(tx, job.id, { docker_actor_epoch: "1" });
+      return { id };
+    });
+  const handoff = (sandboxId: string) =>
+    hosts.submitMachineCreate(owner, {
+      sandboxId,
+      generation: 1,
+      source: { kind: "image", ref: officialSandboxImage() },
+      size: null,
+      computeTtlSeconds: 3600,
+    });
+  const recheck = (id?: string) =>
+    f.store.transaction(async (tx) => {
+      await tx.query("select 1 from docker_hosts where id=$1 for update", [hostId]);
+      await admitDockerCapacity(tx, hostId, id);
+    });
+  return { ...f, hosts, hostToken, issuer, running, ordinary, handoff, recheck };
 }
 
 test("a wake commits one private tainted sandbox, the exact Machine binding and an encrypted Docker launch", async () => {
@@ -296,29 +345,243 @@ test.each(["generation", "accounts"])("the lifecycle insert rejects stale wake %
 });
 
 test("ordinary launches and wakes respect each other's undispatched reservations until the deadline", async () => {
-  const f = await fixture();
-  const { ownerId, orgId } = f.actor;
-  const service = createDockerSandboxService(f.sql);
-  const ordinary = () =>
-    service.reserve(
-      { userId: ownerId, orgId },
-      {
-        hostId: f.host.hostId,
-        image: officialSandboxImage(),
-        requestId: crypto.randomUUID(),
-        credentialId: f.actor.modelAccountIds[0]!,
-        credentialVersion: 1,
-      },
-    );
+  const f = await capacityFixture();
   await f.admit();
-  await expect(ordinary()).rejects.toMatchObject({ code: "host_full" });
+  await expect(f.ordinary()).rejects.toMatchObject({ code: "host_full" });
   await f.db.query("update jobs set deadline_at='-infinity'");
-  const { id } = await ordinary();
-  const options = { orgId, maxAttempts: 1, deadline: new Date(now()), request: { ownerId, digest: hash(id) } };
-  const job = await enqueueLaunch(f.jobs, id, 1, id, {}, options);
-  await recordDockerLaunchEvidence(f.sql, job.id, { docker_actor_epoch: "1" });
+  expect(await f.running()).toBe(0);
+  await f.ordinary();
   await expect(f.admit(await f.create())).rejects.toMatchObject({ code: "host_full" });
 });
+
+test.each([
+  ["wake", "ordinary", "ordinary"],
+  ["ordinary", "wake", "ordinary"],
+  ["ordinary", "ordinary", "wake"],
+  ["wake", "wake", "ordinary"],
+  ["wake", "ordinary", "wake"],
+  ["ordinary", "wake", "wake"],
+] as const)("a two-slot host with pending %s and %s refuses a third %s", async (first, second, third) => {
+  const f = await capacityFixture(2);
+  const launch = { wake: async () => f.admit(await f.create()), ordinary: f.ordinary };
+  await launch[first]();
+  await launch[second]();
+  await expect(launch[third]()).rejects.toMatchObject({ code: "host_full" });
+  expect(await f.running()).toBe(2);
+  expect((await f.db.query("select 1 from docker_host_jobs")).rows).toHaveLength(0);
+});
+
+test("the host endpoints protect pending wakes from resource edits and capacity reductions", async () => {
+  const f = await capacityFixture(2);
+  const { orgId, userId } = f.issuer;
+  const { hostId } = f.host;
+  const route = createDockerHostRoutes(f.hosts, async () => ({
+    ok: true,
+    caller: { userId, orgs: [{ orgId, role: "admin" }], via: "supabase" },
+  }));
+  const post = async (path: string, fields: object) =>
+    (await route(
+      new Request(`https://armada.example/api/v1/docker/hosts/${path}`, {
+        method: "POST",
+        body: JSON.stringify({ org: orgId, ...fields }),
+      }),
+    ))!;
+  await f.admit();
+  await f.admit(await f.create());
+  for (const patch of [{ maxSandboxes: 1 }, { cpus: 1 }, { memoryBytes: 2 * 1024 ** 3 }])
+    expect((await post("limits", { hostId, ...patch })).status).toBe(409);
+  const list = (await (await post("list", {})).json()) as DockerHostListResponse;
+  expect(list.hosts[0]).toMatchObject({
+    id: hostId,
+    running: 2,
+    resources: { capacity: 2, perSandbox: { cpus: 2, memoryBytes: 4 * 1024 ** 3 } },
+  });
+  expect((await post("limits", { hostId, maxSandboxes: 3 })).status).toBe(200);
+  await f.db.query("update jobs set state='failed'");
+  expect((await post("limits", { hostId, cpus: 1, memoryBytes: 2 * 1024 ** 3, maxSandboxes: 1 })).status).toBe(200);
+});
+
+test("automatic headroom and listing keep pending slots on their own host", async () => {
+  const f = await capacityFixture();
+  await f.admit();
+  await f.db.query("update docker_hosts set available_cpus=0,available_memory_bytes=0");
+  const reset = await f.hosts.setLimits(f.issuer, f.host.hostId, { auto: true });
+  expect(reset.resources.capacity).toBe(1);
+  const other = await f.hosts.issueRegistration(f.issuer);
+  await f.hosts.exchangeRegistration(other.registrationToken, crypto.randomUUID());
+  const hosts = await f.hosts.list(f.issuer);
+  expect(hosts.find((h) => h.id === f.host.hostId)).toMatchObject({ running: 1, resources: { capacity: 1 } });
+  expect(hosts.find((h) => h.id === other.hostId)?.running).toBe(0);
+});
+
+test("handoff and dispatch rechecks exclude only the candidate, including alongside an ordinary launch", async () => {
+  const f = await capacityFixture(2);
+  const wake = await f.admit();
+  const ordinary = await f.ordinary();
+  for (const id of [wake.id, ordinary.id]) {
+    await f.recheck(id);
+    expect(await f.running()).toBe(2);
+    await expect(f.recheck()).rejects.toMatchObject({ code: "host_full" });
+    await expect(f.recheck(crypto.randomUUID())).rejects.toMatchObject({ code: "host_full" });
+    expect(await f.handoff(id)).toMatchObject({ kind: "pending" });
+    await f.recheck(id);
+    expect(await f.running()).toBe(2);
+  }
+  await f.db.query("update docker_hosts set max_sandboxes=1");
+  await expect(f.recheck(wake.id)).rejects.toMatchObject({ code: "host_full" });
+});
+
+test.each([
+  "update jobs set attempts=max_attempts",
+  "update jobs set generation=generation+1",
+  "update jobs set state='done'",
+  "update sandboxes set stop_requested_at=now()",
+  "update sandboxes set expires_at=now()-interval '1 hour'",
+  "update durable_agents set generation=generation+1",
+  "update durable_agents set active_sandbox_id=null",
+  "delete from durable_agent_sandboxes",
+  "update docker_hosts set installation_id=gen_random_uuid()",
+])("the host releases an undispatched wake after %s", async (change) => {
+  const f = await capacityFixture();
+  await f.admit();
+  expect(await f.running()).toBe(1);
+  await f.db.query(change);
+  expect(await f.running()).toBe(0);
+  await f.recheck();
+  await f.hosts.setLimits(f.issuer, f.host.hostId, { cpus: 1 });
+});
+
+test("the last dispatch attempt reserves a slot only while its lease is live", async () => {
+  const f = await capacityFixture();
+  await f.admit();
+  await f.db.query(
+    "update jobs set state='leased',attempts=max_attempts,lease_owner=gen_random_uuid(),lease_until='infinity'",
+  );
+  await expect(f.recheck()).rejects.toMatchObject({ code: "host_full" });
+  await f.db.query("update jobs set lease_until='-infinity'");
+  expect(await f.running()).toBe(0);
+  await f.recheck();
+});
+
+test.each(["detach", "confirmed stop", "authenticated cleanup"])(
+  "a cancelled durable create holds its slot through failure until %s",
+  async (end) => {
+    const f = await capacityFixture();
+    const { id } = await f.admit();
+    await f.handoff(id);
+    await f.store.transaction(async (tx) => {
+      const actor = (await f.store.read(tx, f.actor, true))!;
+      expect(await failDockerStartup(tx, id, 1, "docker_host_retired", "Host retired")).toBe(true);
+      await cancelDockerLaunchMailbox(tx, id, "1");
+      await f.store.set(tx, actor, "archived", id, actor.generation + 1);
+    });
+    await f.db.query("update mcp_actor_epochs set epoch=epoch+1");
+    expect((await f.db.query("select stopped_at,deleted_at from sandboxes")).rows).toEqual([
+      { stopped_at: null, deleted_at: null },
+    ]);
+    expect(await f.running()).toBe(1);
+    await expect(f.recheck()).rejects.toMatchObject({ code: "host_full" });
+    await expect(f.hosts.setLimits(f.issuer, f.host.hostId, { cpus: 1 })).rejects.toMatchObject({ code: "conflict" });
+    if (end === "authenticated cleanup") {
+      const { rows } = await f.db.query<{ request_id: string }>(
+        "select request_id from docker_host_jobs where bound_operation='create'",
+      );
+      await f.hosts.cleaned(f.hostToken, f.host.installationId, { requestId: rows[0]!.request_id });
+    } else {
+      await f.store.transaction(async (tx) => {
+        const actor = (await f.store.read(tx, f.actor, true))!;
+        if (end === "detach") await f.store.set(tx, actor, "archived", null);
+        else expect(await recordDockerCleanupReceipt(tx, id, 2, "stop")).toMatchObject({ kind: "applied" });
+      });
+    }
+    expect(await f.running()).toBe(0);
+    await f.recheck();
+  },
+);
+
+test("a cancelled ordinary create releases its slot even while the old launch job is queued", async () => {
+  const f = await capacityFixture();
+  const { id } = await f.ordinary();
+  await f.handoff(id);
+  expect(await f.running()).toBe(1);
+  await f.store.transaction((tx) => cancelDockerLaunchMailbox(tx, id, "1"));
+  expect(await f.running()).toBe(0);
+  await f.admit();
+});
+
+test.each(["ordinary", "wake"] as const)("a retained restore rechecks a pending %s on the same host", async (kind) => {
+  const f = await capacityFixture();
+  const { id } = await f.ordinary();
+  const machineId = hash(id);
+  await f.handoff(id);
+  await f.db.query("update docker_host_jobs set outcome='completed',completed_at=now(),result_machine_id=$1", [
+    machineId,
+  ]);
+  await f.hosts.enqueueCleanup(f.issuer, id, { operation: "stop" });
+  await f.db.query("update docker_host_jobs set outcome='completed',completed_at=now() where bound_operation='stop'");
+  await f.db.query("update jobs set state='done' where sandbox_id=$1", [id]);
+  const { rows } = await f.db.query<{ expires_at: Date }>(
+    "update sandboxes set lifecycle_generation=2 where id=$1 returning expires_at",
+    [id],
+  );
+  const pending = kind === "wake" ? await f.admit() : await f.ordinary();
+  const { orgId, ownerId } = f.actor;
+  const requestId = crypto.randomUUID();
+  await f.jobs.enqueue("resume", id, 2, requestId, {}, { orgId, deadline: new Date(now()), maxAttempts: 2 });
+  await recordResumeAuthority(f.sql, id, 2, requestId, rows[0]!.expires_at.toISOString(), {}, undefined, true);
+  const restoreClaim = (await f.jobs.claim("resume", crypto.randomUUID(), 30, 1))!;
+  const machine = f.hosts.machine({
+    actor: { orgId, userId: ownerId },
+    hostId: f.host.hostId,
+    installationId: f.host.installationId,
+    restoreClaim,
+  });
+  const resume = () =>
+    machine.resume({
+      sandboxId: id,
+      generation: 2,
+      computeTtlSeconds: 3600,
+      size: null,
+      predecessor: { kind: "container", sandboxId: id, generation: 1, ref: machineId },
+    });
+  await expect(resume()).rejects.toMatchObject({ code: "host_full" });
+  await f.db.query("update jobs set state='failed' where sandbox_id=$1", [pending.id]);
+  await expect(resume()).rejects.toMatchObject({ outcome: "pending" });
+  expect(await f.running()).toBe(1);
+  await f.db.query(
+    "update docker_host_jobs set outcome='failed',cancelled_at=now(),completed_at=now() where bound_operation='restore'",
+  );
+  expect(await f.running()).toBe(0);
+});
+
+test.each(["stop", "delete"] as const)(
+  "runtime enrolment keeps one slot after launch until a completed %s",
+  async (operation) => {
+    const f = await capacityFixture();
+    const { id } = await f.admit();
+    await f.handoff(id);
+    await f.db.query("update docker_host_jobs set outcome='completed',completed_at=now(),result_machine_id=$1", [
+      hash(id),
+    ]);
+    const runtime = createRuntimeEnrolments(f.sql, ENCRYPTION_KEY, { allowDockerIssue: true });
+    const ticket = await runtime.issue({ sandboxId: id, ownerId: f.actor.ownerId, configuration: {} });
+    await runtime.enrol(ticket.enrolmentToken);
+    await f.db.query("update jobs set state='done',outcome=null where kind='launch'");
+    expect((await f.db.query("select status from sandboxes")).rows).toEqual([{ status: "ready" }]);
+    expect(await f.running()).toBe(1);
+    await f.db.query(
+      `insert into docker_host_jobs(request_id,host_id,input_enc,bound_sandbox_id,bound_actor_id,bound_actor_epoch,bound_operation)
+     select gen_random_uuid(),docker_host_id,$1,id,owner_id,1,$2 from sandboxes`,
+      [await encryptSecret("{}", ENCRYPTION_KEY), operation],
+    );
+    await expect(f.recheck()).rejects.toMatchObject({ code: "host_full" });
+    await f.db.query("update docker_host_jobs set outcome='completed',completed_at=now() where bound_operation=$1", [
+      operation,
+    ]);
+    expect(await f.running()).toBe(0);
+    await f.recheck();
+  },
+);
 
 test.each(["owner", "admin"] as const)("a new %s epoch releases an undispatched wake slot", async (who) => {
   const f = await fixture();
