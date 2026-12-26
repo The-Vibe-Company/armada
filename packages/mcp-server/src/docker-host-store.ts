@@ -53,7 +53,7 @@ import {
   type DockerPolicyRow,
   hostResourcePolicy,
 } from "./docker-capacity.ts";
-import { dockerBacking, enqueueBackingStop } from "./docker-durable-stop.ts";
+import { DURABLE_DOCKER_STOP_ATTEMPTS, dockerBacking, enqueueBackingStop } from "./docker-durable-stop.ts";
 import { hostDrainingSql } from "./docker-host-drain.ts";
 import { dockerHostVersionStatus, supportsDockerHostProtocol } from "./docker-host-version.ts";
 import {
@@ -66,6 +66,7 @@ import { type DockerInventoryContainer, dockerInventoryDeploymentId } from "./do
 import { authorizeSnapshotBuild, resolveDockerSnapshot } from "./docker-snapshot-data.ts";
 import { durableChildCompleted } from "./durable-agents-children.ts";
 import { durableDockerVolume, lockDockerActor, markDockerVolumeInitialized } from "./durable-agents-docker-volume.ts";
+import type { Actor as DurableActor } from "./durable-agents-store.ts";
 import { resumeDispatchAuthority } from "./jobs/resume-authority.ts";
 import type { Job as RunnerJob } from "./jobs/runner.ts";
 import type { DockerStopIntent } from "./jobs/stop.ts";
@@ -101,6 +102,11 @@ import { enqueueStopOutput } from "./sandbox-outputs.ts";
 import { broadcastTransactionWake, deferTransactionWake, eventFeedWakeKey } from "./wake-bus.ts";
 
 type Actor = { userId: string; orgId: string };
+type DurableCreateOwner = Pick<
+  DurableActor,
+  "id" | "orgId" | "ownerId" | "generation" | "status" | "activeSandboxId" | "dockerHostId" | "dockerInstallationId"
+>;
+type DurableCreateOutcome = "undispatched" | "pending" | "removed" | "unknown" | { machineId: string };
 type Job = DockerHostJob;
 type StartupPreparation = Omit<BootstrapDescriptor, "enrolmentToken"> & {
   configuration: Record<string, unknown>;
@@ -531,8 +537,9 @@ export function createDockerHostStore(sql: Sql, key: string) {
     machineRetain?: boolean,
     machinePhysicalDelete?: true,
     retryAfter?: string,
-    durableId?: string,
+    durable?: { id: string; partialCreateGeneration?: number },
   ) {
+    const durableId = durable?.id;
     const canonical = input(job);
     if (retryAfter && !durableId && (job.operation !== "stop" || !machineRetain || !lifecycleGeneration)) deny();
     if (
@@ -552,6 +559,7 @@ export function createDockerHostStore(sql: Sql, key: string) {
       machinePhysicalDelete,
       retryAfter,
       durableId,
+      partialCreateGeneration: durable?.partialCreateGeneration,
     });
     const metadata: Bound = { snapshot_id: null, ...bound };
     const inserted = await tx.query(
@@ -596,6 +604,8 @@ export function createDockerHostStore(sql: Sql, key: string) {
 
   async function readStoredJob(row: StoredJob, expectedGeneration?: Sandbox["lifecycle_generation"]) {
     let durablePickedUp = false;
+    let partialCreateGeneration: number | undefined;
+    let pickup: string | undefined;
     let runnerJobId: string | undefined;
     let lifecycleGeneration: string | undefined;
     let machineRetain: boolean | undefined;
@@ -619,16 +629,22 @@ export function createDockerHostStore(sql: Sql, key: string) {
         generationFenced(row.bound_operation) ||
         (isCleanupOperation(row.bound_operation) && "lifecycleGeneration" in stored);
       const machineStop = fenced && row.bound_operation === "stop";
-      durablePickedUp = row.bound_operation === "create" && "durablePickedUp" in stored;
       if (fenced && isCleanupOperation(row.bound_operation) && "durableId" in stored) {
         id(stored.durableId);
         durableId = stored.durableId;
       }
+      if (durableId && row.bound_operation === "delete" && "partialCreateGeneration" in stored) {
+        const generation = stored.partialCreateGeneration;
+        if (typeof generation !== "number" || !Number.isSafeInteger(generation) || generation < 1) deny();
+        partialCreateGeneration = generation;
+      }
+      durablePickedUp = (row.bound_operation === "create" || !!partialCreateGeneration) && "durablePickedUp" in stored;
       machinePhysicalDelete = row.bound_operation === "deletePhysical" && "machinePhysicalDelete" in stored;
       exact(stored, [
         "bound",
         "job",
         ...(durablePickedUp ? ["durablePickedUp"] : []),
+        ...(partialCreateGeneration ? ["partialCreateGeneration"] : []),
         ...(fenced ? ["lifecycleGeneration"] : []),
         ...(machineStop ? ["machineRetain"] : []),
         ...(durableId ? ["durableId"] : []),
@@ -642,6 +658,7 @@ export function createDockerHostStore(sql: Sql, key: string) {
       }
       if (stored.bound !== 1 || (machinePhysicalDelete && stored.machinePhysicalDelete !== true)) deny();
       if (durablePickedUp && stored.durablePickedUp !== true) deny();
+      if (partialCreateGeneration && !durablePickedUp) pickup = JSON.stringify({ ...stored, durablePickedUp: true });
       if (machineStop) {
         if (typeof stored.machineRetain !== "boolean") deny();
         machineRetain = stored.machineRetain;
@@ -702,6 +719,9 @@ export function createDockerHostStore(sql: Sql, key: string) {
       machinePhysicalDelete,
       durablePickedUp,
       durableId,
+      partialCreateGeneration,
+      pickup,
+      retryAfter,
     };
   }
   async function sandbox(tx: Sql, sandboxId: string, host: Host, installationId: string) {
@@ -1251,22 +1271,132 @@ export function createDockerHostStore(sql: Sql, key: string) {
       )
     ).rows[0]?.result_machine_id;
   }
-  async function machineCleanupReceipt(tx: Sql, row: Sandbox, operation: MachineCleanupOperation) {
+  async function durableCreateJournal(tx: Sql, sandboxId: string, replayReceipt = false) {
+    const {
+      rows: [row],
+    } = await tx.query<
+      Sandbox & {
+        durable_actor_id: string;
+        actorStatus: DurableActor["status"];
+        actorGeneration: number;
+        backingGeneration: number;
+        machineGeneration: string;
+        stateDir: string;
+        fenced: boolean;
+      }
+    >(
+      `select s.*,d.actor_id as durable_actor_id,d.generation as "backingGeneration",
+         a.status as "actorStatus",a.generation as "actorGeneration",a.state_dir as "stateDir",
+         b.machine_generation::text as "machineGeneration",
+         ((a.active_sandbox_id=s.id or ($2::boolean and a.active_sandbox_id is null))
+           and a.generation=d.generation+case when a.status='archived' then 1 else 0 end
+           and s.status in ('failed','stopping','stopped') and s.deleted_at is null) as fenced
+       from public.sandboxes s
+       join public.durable_agent_sandboxes d on d.sandbox_id=s.id and d.org_id=s.org_id
+       join public.durable_agents a on a.id=d.actor_id and a.org_id=s.org_id and a.owner_id=s.owner_id
+         and a.provider='docker' and a.docker_host_id=s.docker_host_id and a.docker_installation_id=s.docker_installation_id
+       join public.docker_hosts h on h.id=s.docker_host_id and h.installation_id=s.docker_installation_id and h.org_id=s.org_id
+         and h.hash is not null and h.registration_hash is null
+       join public.docker_machine_bindings b on b.sandbox_id=s.id and b.host_id=h.id
+         and b.installation_id=h.installation_id and b.daemon_generation=s.docker_generation
+       where s.id=$1 and s.provider='docker' and s.provider_sandbox_id=concat('armada-',h.installation_id,'-',h.id,'-',s.id,'-',s.docker_generation)
+         and not exists(select 1 from public.durable_agent_sandboxes newer
+           where newer.actor_id=d.actor_id and newer.generation>d.generation)
+         and not exists(select 1 from public.docker_machine_bindings later where later.sandbox_id=s.id
+           and later.machine_generation>b.machine_generation)
+         and not exists(select 1 from public.docker_host_jobs r where r.bound_sandbox_id=s.id and r.bound_operation='restore')
+         and not exists(select 1 from public.jobs j where j.sandbox_id=s.id and j.kind='resume' and j.state in ('queued','leased'))
+       for update of s`,
+      [sandboxId, replayReceipt],
+    );
+    if (!row || (await currentMachineCleanup(tx, row)) !== row.machineGeneration) return;
+    const { rows } = await tx.query<StoredJob>(
+      `select * from public.docker_host_jobs where request_id=$2
+       or (bound_sandbox_id=$1 and bound_operation='create') for update`,
+      [sandboxId, row.docker_generation],
+    );
+    const receipt = rows[0];
+    if (!receipt) {
+      const evidence = await tx.query(
+        `select 1 from public.docker_host_jobs where bound_sandbox_id=$1
+         union all select 1 from public.sandbox_launch_stages where sandbox_id=$1
+           and stage in ('provider_claimed','machine_started') limit 1`,
+        [sandboxId],
+      );
+      return evidence.rows.length ? undefined : { row };
+    }
+    if (
+      rows.length !== 1 ||
+      receipt.request_id !== row.docker_generation ||
+      receipt.host_id !== row.docker_host_id ||
+      receipt.bound_sandbox_id !== row.id ||
+      receipt.bound_operation !== "create" ||
+      receipt.bound_actor_id !== row.owner_id
+    )
+      return;
+    const { job, durablePickedUp } = await readStoredJob(receipt);
+    if (
+      job.request.durableVolume?.actorId !== row.durable_actor_id ||
+      job.request.durableVolume.mountPath !== row.stateDir
+    )
+      return;
+    await requireCurrentMachine(tx, row, job);
+    return { row, create: { ...receipt, durablePickedUp, request: job.request } };
+  }
+
+  async function machineCleanupReceipt(
+    tx: Sql,
+    row: Sandbox,
+    operation: MachineCleanupOperation,
+    partial?: { actorGeneration: number; create: StoredJob; through?: string },
+  ) {
     let requestId = dockerMachineJobId(row.docker_generation, operation);
-    let latest: (StoredJob & { retain: boolean | undefined; durableId: string | undefined }) | undefined;
+    let latest:
+      | (StoredJob & { retain: boolean | undefined; durableId: string | undefined; attempts: number })
+      | undefined;
     const generation = await currentMachineCleanup(tx, row);
     if (!generation) return undefined;
-    for (;;) {
+    for (let attempts = 1; ; attempts++) {
       const receipt = await machineJob(tx, row, requestId, operation);
       if (!receipt || (await supersededLifecycle(tx, receipt))) return latest;
       const delivered = await readStoredJob(receipt);
+      if (
+        partial &&
+        (delivered.partialCreateGeneration !== partial.actorGeneration ||
+          delivered.durableId !== row.durable_actor_id ||
+          delivered.lifecycleGeneration !== generation ||
+          delivered.retryAfter !== latest?.request_id ||
+          receipt.bound_actor_id !== row.owner_id ||
+          String(receipt.bound_actor_epoch) !== String(partial.create.bound_actor_epoch) ||
+          BigInt(receipt.position) <= BigInt(latest?.position ?? partial.create.position) ||
+          (receipt.outcome !== null && !receipt.cancelled_at && !delivered.durablePickedUp))
+      )
+        deny();
       if (!delivered.machineCleanup || delivered.lifecycleGeneration !== generation) return latest;
       await requireCurrentMachine(tx, row, delivered.job);
-      latest = { ...receipt, retain: delivered.machineRetain, durableId: delivered.durableId };
-      if (receipt.outcome !== "failed" || receipt.cancelled_at || (!latest.retain && !delivered.durableId))
+      latest = { ...receipt, retain: delivered.machineRetain, durableId: delivered.durableId, attempts };
+      if (
+        receipt.outcome !== "failed" ||
+        receipt.cancelled_at ||
+        (!latest.retain && !delivered.durableId) ||
+        (partial && (partial.through === requestId || attempts >= DURABLE_DOCKER_STOP_ATTEMPTS))
+      )
         return latest;
       requestId = dockerMachineJobId(requestId, operation);
     }
+  }
+  async function currentPartialDelete(tx: Sql, deletion: StoredJob) {
+    const recorded = deletion.outcome !== null && !deletion.cancelled_at;
+    const journal = await durableCreateJournal(tx, deletion.bound_sandbox_id ?? deny(), recorded);
+    if (!journal?.row.fenced || !journal.create?.durablePickedUp || !journal.create.outcome) return false;
+    const { row, create } = journal;
+    // WARNING: Machine.stop must still consume this exact delete if the create ID arrived after handoff.
+    const latest = await machineCleanupReceipt(tx, row, "delete", {
+      actorGeneration: row.backingGeneration,
+      create,
+      through: deletion.request_id,
+    });
+    return latest?.request_id === deletion.request_id && !latest.cancelled_at;
   }
   async function stopOutcome(tx: Sql, sandboxId: string, generation: string, intent: DockerStopIntent) {
     const row = (
@@ -1689,6 +1819,76 @@ export function createDockerHostStore(sql: Sql, key: string) {
   async function heartbeat(tx: Sql, hostId: string) {
     await tx.query("update public.docker_hosts set last_seen_at=now() where id=$1", [hostId]);
   }
+  // WARNING: Call only from the claim-fenced wake/archive transaction after fencing sandbox dispatch.
+  const reconcileDurableCreate: (
+    tx: Sql,
+    actor: DurableCreateOwner,
+    sandboxGeneration: string | number,
+  ) => Promise<DurableCreateOutcome> = async (tx, actor, sandboxGeneration) => {
+    const sandboxId = actor.activeSandboxId;
+    if (!sandboxId || !actor.dockerHostId || !actor.dockerInstallationId) return "unknown";
+    await lockDockerActor(tx, sandboxId);
+    const host = await tx.query(
+      "select id from public.docker_hosts where id=$1 and org_id=$2 and installation_id=$3 for update",
+      [actor.dockerHostId, actor.orgId, actor.dockerInstallationId],
+    );
+    if (!host.rows.length) return "unknown";
+    const journal = await durableCreateJournal(tx, sandboxId);
+    if (!journal?.row.fenced) return "unknown";
+    const { row, create } = journal;
+    if (
+      row.durable_actor_id !== actor.id ||
+      row.org_id !== actor.orgId ||
+      row.owner_id !== actor.ownerId ||
+      row.actorGeneration !== actor.generation ||
+      row.actorStatus !== actor.status ||
+      row.docker_host_id !== actor.dockerHostId ||
+      row.docker_installation_id !== actor.dockerInstallationId ||
+      String(row.lifecycle_generation) !== String(sandboxGeneration)
+    )
+      return "unknown";
+    await cancelDockerLaunchMailbox(tx, sandboxId, row.machineGeneration);
+    if (!create) return "undispatched";
+    if (!create.durablePickedUp)
+      return (create.outcome === null || create.cancelled_at) && !create.result_machine_id ? "undispatched" : "unknown";
+    if (create.outcome === "completed" || create.result_machine_id)
+      return create.outcome === "completed" && !create.cancelled_at && create.result_machine_id
+        ? { machineId: create.result_machine_id }
+        : "unknown";
+
+    const previous = await machineCleanupReceipt(tx, row, "delete", {
+      actorGeneration: row.backingGeneration,
+      create,
+    });
+    if (previous?.cancelled_at) return "unknown";
+    if (previous?.outcome === "completed") return "removed";
+    if (previous?.outcome === null) return "pending";
+    if (previous && previous.attempts >= DURABLE_DOCKER_STOP_ATTEMPTS) return "unknown";
+    const retryAfter = previous?.request_id;
+    await insert(
+      tx,
+      row.docker_host_id,
+      {
+        requestId: dockerMachineJobId(retryAfter ?? row.docker_generation, "delete"),
+        operation: "delete",
+        request: create.request,
+      },
+      {
+        bound_sandbox_id: sandboxId,
+        bound_actor_id: row.owner_id,
+        bound_actor_epoch: create.bound_actor_epoch,
+        bound_operation: "delete",
+      },
+      row.machineGeneration,
+      undefined,
+      undefined,
+      undefined,
+      retryAfter,
+      { id: actor.id, partialCreateGeneration: row.backingGeneration },
+    );
+    return "pending";
+  };
+
   const store = {
     list(actor: Actor): Promise<DockerHostSummary[]> {
       return transaction(async (tx) => {
@@ -2498,7 +2698,7 @@ export function createDockerHostStore(sql: Sql, key: string) {
               operation === "stop" ? retain : undefined,
               undefined,
               retryAfter,
-              backing?.id,
+              backing,
             );
             return undefined;
           });
@@ -2512,34 +2712,22 @@ export function createDockerHostStore(sql: Sql, key: string) {
     },
     // WARNING: Fence new creates and cancel the mailbox under the same sandbox lock before detaching.
     async durableCreateEvidence(tx: Sql, sandboxId: string, generation: string) {
-      const {
-        rows: [row],
-      } = await tx.query<Sandbox>(
-        `select s.*,d.actor_id as durable_actor_id from public.sandboxes s
-         join public.durable_agent_sandboxes d on d.sandbox_id=s.id and d.org_id=s.org_id
-         join public.durable_agents a on a.id=d.actor_id and a.org_id=s.org_id and a.owner_id=s.owner_id
-           and a.docker_host_id=s.docker_host_id and a.docker_installation_id=s.docker_installation_id
-         join public.docker_hosts h on h.id=s.docker_host_id and h.installation_id=s.docker_installation_id and h.org_id=s.org_id
-         where s.id=$1 and s.provider_sandbox_id=concat('armada-',h.installation_id,'-',h.id,'-',s.id,'-',s.docker_generation)
-           and not exists(select 1 from public.durable_agent_sandboxes newer
-           where newer.actor_id=d.actor_id and newer.generation>d.generation) for update of s`,
-        [sandboxId],
-      );
-      if (!row || (await currentMachineCleanup(tx, row)) !== generation) return "uncertain" as const;
-      const {
-        rows: [receipt],
-      } = await tx.query<StoredJob>(
-        "select * from public.docker_host_jobs where bound_sandbox_id=$1 and bound_operation='create' for update",
-        [sandboxId],
-      );
+      const journal = await durableCreateJournal(tx, sandboxId);
+      if (journal?.row.machineGeneration !== generation) return "uncertain" as const;
+      const receipt = journal.create;
       if (!receipt) return "undispatched" as const;
-      const { job, durablePickedUp } = await readStoredJob(receipt);
-      await requireCurrentMachine(tx, row, job);
-      if (!durablePickedUp && receipt.cancelled_at && !receipt.result_machine_id) return "undispatched" as const;
-      if (durablePickedUp && receipt.outcome === "completed" && !receipt.cancelled_at && receipt.result_machine_id)
+      if (!receipt.durablePickedUp && receipt.cancelled_at && !receipt.result_machine_id)
+        return "undispatched" as const;
+      if (
+        receipt.durablePickedUp &&
+        receipt.outcome === "completed" &&
+        !receipt.cancelled_at &&
+        receipt.result_machine_id
+      )
         return { machineId: receipt.result_machine_id };
       return "uncertain" as const;
     },
+    reconcileDurableCreate,
     async submitMachineCreate(actor: Actor, request: Parameters<Machine["create"]>[0], scope?: MachineHost) {
       const { sandboxId, generation, source, computeTtlSeconds, signal } = request;
       signal?.throwIfAborted();
@@ -3071,7 +3259,9 @@ export function createDockerHostStore(sql: Sql, key: string) {
             const actor = { userId: row.bound_actor_id ?? deny(), orgId: host.org_id };
             const delivered = isCleanupOperation(row.bound_operation) ? await readStoredJob(row) : undefined;
             const durableId = delivered?.durableId;
-            if (durableId) {
+            if (delivered?.partialCreateGeneration) {
+              if (!(await currentPartialDelete(tx, row))) return null;
+            } else if (durableId) {
               const backing = await cleanupTarget(tx, logical.id, logical.lifecycle_generation, actor, durableId);
               if (backing.actorEpoch !== String(row.bound_actor_epoch)) deny();
             } else await permission(tx, actor, logical, row.bound_operation ?? deny(), row.bound_actor_epoch);
@@ -3109,7 +3299,7 @@ export function createDockerHostStore(sql: Sql, key: string) {
             return null;
           }
         }
-        const { job, durablePickedUp } = await readStoredJob(row);
+        const { job, durablePickedUp, pickup } = await readStoredJob(row);
         if (job.request.durableVolume && (!supportsVolume || !verified)) return null;
         if ((job.operation === "deletePhysical" && !supportsPhysicalDelete) || job.operation === "restore") return null;
         if (job.operation === "create" || job.operation === "bootstrap") {
@@ -3119,11 +3309,11 @@ export function createDockerHostStore(sql: Sql, key: string) {
           );
           if (!eligible.rows.length) return null;
         }
-        if (job.operation === "create" && job.request.durableVolume) {
+        if ((job.operation === "create" && job.request.durableVolume) || pickup) {
           if (!durablePickedUp)
             await tx.query("update public.docker_host_jobs set input_enc=$2 where request_id=$1", [
               row.request_id,
-              await encryptSecret(pickedUpEnvelope(job), key),
+              await encryptSecret(pickup ?? pickedUpEnvelope(job), key),
             ]);
           return { job };
         }
@@ -3165,7 +3355,7 @@ export function createDockerHostStore(sql: Sql, key: string) {
             ],
           )
         ).rows[0];
-        if (hint?.bound_sandbox_id && (hint.bound_operation === "create" || hint.bound_operation === "bootstrap"))
+        if (hint?.bound_sandbox_id && ["create", "bootstrap", "delete"].includes(hint.bound_operation ?? ""))
           await lockDockerActor(tx, hint.bound_sandbox_id);
         const startup =
           details?.createBootstrap && hint && (hint.bound_operation === "create" || hint.bound_operation === "restore")
@@ -3570,7 +3760,7 @@ export function createDockerHostStore(sql: Sql, key: string) {
             [result.requestId, hash(hostToken), installationId],
           )
         ).rows[0];
-        if (peek?.bound_sandbox_id && peek.bound_operation === "create")
+        if (peek?.bound_sandbox_id && (peek.bound_operation === "create" || peek.bound_operation === "delete"))
           await lockDockerActor(tx, peek.bound_sandbox_id);
         const host = peek?.bound_sandbox_id
           ? await reconcileHost(
@@ -3639,7 +3829,13 @@ export function createDockerHostStore(sql: Sql, key: string) {
         )
           deny();
         const cleanup = isCleanupOperation(job.bound_operation);
-        const machineCleanup = cleanup && (await readStoredJob(job)).machineCleanup;
+        const delivery = cleanup ? await readStoredJob(job) : undefined;
+        if (
+          delivery?.partialCreateGeneration &&
+          (!logical || !delivery.durablePickedUp || !(await currentPartialDelete(tx, job)))
+        )
+          deny();
+        const machineCleanup = delivery?.machineCleanup;
         if (
           result.machineId !== undefined &&
           (result.outcome !== "completed" ||
