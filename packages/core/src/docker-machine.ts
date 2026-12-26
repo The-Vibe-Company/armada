@@ -58,7 +58,10 @@ export interface DockerMachineState {
   error: "container_error" | null;
 }
 
-export type DockerMachineExecutionRequest = DockerMachineRequest & { timings?: Omit<DockerHostTimings, "bootstrapMs"> };
+export type DockerMachineExecutionRequest = DockerMachineRequest & {
+  timings?: Omit<DockerHostTimings, "bootstrapMs">;
+  requireExistingDurableVolume?: true;
+};
 
 export function dockerPhaseMs(start: number, end: number) {
   return Math.min(MAX_DOCKER_HOST_PHASE_MS, Math.max(0, Math.round(end - start)));
@@ -352,24 +355,29 @@ export function createDockerMachineExecutor(options: {
       : checked(["container", "exec", "--user", "1000:1000", "--workdir", "/", id, ...command]);
   }
 
-  async function prepareDurableMount(id: string, { mountPath, initialize }: Durable, expiresAt: number) {
+  async function prepareDurableMount(id: string, durable: Durable, expiresAt: number) {
+    const { mountPath, initialize } = durable;
     const command = [
       "/bin/sh",
       "-c",
       'while read -r id parent device root target rest; do [ "$target" = "$1" ] || continue; ' +
-        'if [ -O "$1" ] && [ -G "$1" ] && [ -w "$1" ] && [ -x "$1" ]; then printf ready; else printf init; fi; ' +
+        'if [ -O "$1" ] && [ -G "$1" ] && [ -w "$1" ] && [ -x "$1" ]; then printf ready; ' +
+        'else /usr/bin/find "$1" -maxdepth 0 -type d -empty -printf "%U:%G:%m"; fi; ' +
         "exit; done < /proc/self/mountinfo; exit 1",
       "armada-state",
       mountPath,
     ];
     const status = await probeDirectory(id, command, expiresAt);
     if (status === "ready") return;
-    if (!initialize || status !== "init") fail("ownership_mismatch");
+    const pristine = status === "0:0:755";
+    if (!initialize || !pristine) fail("ownership_mismatch");
     const archive = pack();
     const name = basename(mountPath);
     archive.entry({ name, type: "directory", mode: 0o700, uid: 1000, gid: 1000, mtime: new Date(0) });
     archive.finalize();
     const bytes = await buffer(archive);
+    requireUnexpired(expiresAt);
+    await requireAttachment(durable.name, id);
     requireUnexpired(expiresAt);
     if (engine) await engineCall(engine.archive(id, [bytes], dirname(mountPath)));
     else await checked(["cp", "--archive", "-", `${id}:${dirname(mountPath)}`], bytes);
@@ -536,7 +544,7 @@ export function createDockerMachineExecutor(options: {
     if (durable && !state.container) {
       await requireAttachment(durable.name);
       if (!(await inspectDurable(durable))) {
-        if (!durable.initialize || state.volume) fail("ownership_mismatch");
+        if (!durable.initialize || request.requireExistingDurableVolume || state.volume) fail("ownership_mismatch");
         await createVolume(durable.name, durable.labels, frozen?.expiresAt);
         if (!(await inspectDurable(durable))) fail("docker_failed");
       }

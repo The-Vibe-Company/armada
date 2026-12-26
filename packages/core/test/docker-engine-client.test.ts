@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { type Api, type State, type Store, tick, validateLedger } from "../../docker-host/src/daemon.ts";
 import { createDockerEngineClient } from "../src/docker-engine-client.ts";
 import { createDockerMachineExecutor } from "../src/docker-machine.ts";
 
@@ -22,6 +23,7 @@ const unexpectedCli = { run: () => Promise.reject(Error("Unexpected Docker CLI c
 type ExpiryPoint =
   | "volume inspection"
   | "mount probe"
+  | "preparation attachment"
   | "final attachment"
   | "proxy lookup"
   | "bind fallback"
@@ -37,8 +39,12 @@ function actorEngineFixture(expireDuring?: ExpiryPoint) {
     expireDuring,
     refuseBind: expireDuring === "bind fallback",
     duplicateMount: false,
+    writerDuringProbe: false,
     running: false,
     writable: false,
+    interruptAt: "",
+    preparations: 0,
+    starts: 0,
     removals: 0,
     creates: 0,
     updates: 0,
@@ -51,7 +57,7 @@ function actorEngineFixture(expireDuring?: ExpiryPoint) {
     attach: async () => {
       state.execStarts++;
       if (state.expireDuring === "mount probe") state.time = actor.expiresAt;
-      return state.writable ? "ready" : "init";
+      return state.writable ? "ready" : "0:0:755";
     },
     async fetch(url, init) {
       const { pathname: path, searchParams } = new URL(url);
@@ -59,6 +65,7 @@ function actorEngineFixture(expireDuring?: ExpiryPoint) {
       if (path === "/volumes/create") {
         expect(body.Driver).toBe("local");
         disks.set(`/volumes/${body.Name}`, { ...body, Options: {}, Scope: "local", Mountpoint: `/data/${body.Name}` });
+        if (body.Name === disk && state.interruptAt === "volume") return reply(500);
       } else if (path.startsWith("/volumes/")) {
         if (path === `/volumes/${disk}` && state.expireDuring === "volume inspection") state.time = actor.expiresAt;
         if (init.method !== "DELETE") return disks.has(path) ? Response.json(disks.get(path)) : reply(404);
@@ -75,6 +82,10 @@ function actorEngineFixture(expireDuring?: ExpiryPoint) {
           if (state.loseStateOnAttachment) disks.delete(`/volumes/${disk}`);
         }
         if (state.expireDuring === "replay" && config) state.time = actor.expiresAt;
+        if (state.execStarts && state.running && !state.writable) {
+          if (state.expireDuring === "preparation attachment") state.time = actor.expiresAt;
+          if (state.writerDuringProbe) return Response.json([{ Id: id }, { Id: "d".repeat(64) }]);
+        }
         return Response.json(config ? [{ Id: id }] : []);
       } else if (path === container) {
         if (!config) return reply(404);
@@ -103,12 +114,17 @@ function actorEngineFixture(expireDuring?: ExpiryPoint) {
           return reply(500);
         }
         config = body;
-      } else if (path === `/containers/${id}/start`) state.running = true;
-      else if (path === `/containers/${id}/update`) state.updates++;
+      } else if (path === `/containers/${id}/start`) {
+        if (state.interruptAt === "before start") return reply(500);
+        state.starts++;
+        state.running = true;
+        if (state.interruptAt === "after start") return reply(500);
+      } else if (path === `/containers/${id}/update`) state.updates++;
       else if (path === `/containers/${id}/archive`) {
         expect(searchParams.get("path")).toBe("/data");
         expect(searchParams.get("copyUIDGID")).toBe("1");
         expect((await new Response(init.body).text()).startsWith("state\0")).toBe(true);
+        state.preparations++;
         state.writable = true;
       } else if (path === `/containers/${id}/exec` && init.method === "POST") {
         expect(body.User).toBe("1000:1000");
@@ -136,6 +152,54 @@ function actorEngineFixture(expireDuring?: ExpiryPoint) {
   });
   return { actor, disk, disks, machine, state, config: () => config };
 }
+
+test.each(["volume", "before start", "after start", "ready"])(
+  "daemon replay completes the same first Engine mount after interruption at %s",
+  async (point) => {
+    const { actor, disk, disks, machine, state } = actorEngineFixture();
+    const job = { operation: "create", requestId: actor.generation, request: actor } as const;
+    let saved: State = { server: "https://example.test", hostId, installationId, hostToken: "unused", receipts: [] };
+    const results: string[] = [];
+    const store: Store = {
+      async load() {
+        const ledger = structuredClone(saved);
+        validateLedger(ledger);
+        return ledger;
+      },
+      async save(ledger) {
+        if (state.interruptAt && ledger.receipts[0]?.outcome) throw Error("interrupted");
+        saved = structuredClone(ledger);
+      },
+    };
+    const api: Api = {
+      register: async () => {
+        throw Error("unused");
+      },
+      poll: async () => ({ job }),
+      async result(_ledger, receipt) {
+        results.push(receipt.outcome ?? "pending");
+      },
+    };
+    const run = () => tick(store, api, machine, false, () => state.time);
+    state.interruptAt = point;
+    await expect(run()).rejects.toThrow("interrupted");
+    const original = disks.get(`/volumes/${disk}`);
+    expect(original).toBeDefined();
+    expect(state.creates).toBe(point === "volume" ? 0 : 1);
+    expect(state.running).toBe(point === "after start" || point === "ready");
+    expect(state.writable).toBe(point === "ready");
+    expect(saved.receipts[0]?.outcome).toBeUndefined();
+    expect(results).toEqual([]);
+    state.interruptAt = "";
+    await run();
+    expect(results).toEqual(["completed"]);
+    expect(saved.receipts[0]).toMatchObject({ ...job, machineId: id, stateRequired: true });
+    await run();
+    expect(results).toEqual(["completed", "completed"]);
+    expect(disks.get(`/volumes/${disk}`)).toBe(original);
+    expect(state).toMatchObject({ creates: 1, starts: 1, preparations: 1, writable: true, removals: 0 });
+  },
+);
 
 test("Engine expiry during actor probe creation prevents exec start", async () => {
   const { actor, machine, state } = actorEngineFixture();
@@ -174,7 +238,7 @@ test("Engine refuses create when detached actor state disappears during the fina
   expect([...disks.keys()]).toEqual([volume]);
 });
 
-test.each(["volume inspection", "mount probe"] as const)(
+test.each(["volume inspection", "mount probe", "preparation attachment"] as const)(
   "Engine expiry during the %s prevents actor writes",
   async (phase) => {
     const { actor, disks, machine, state } = actorEngineFixture(phase);
@@ -183,6 +247,34 @@ test.each(["volume inspection", "mount probe"] as const)(
     expect(state.writable).toBe(false);
   },
 );
+
+test("Engine never provisions missing or mismatched state on a volume-only replay", async () => {
+  const { actor, disk, disks, machine, state } = actorEngineFixture();
+  state.interruptAt = "volume";
+  await expect(machine.create(actor)).rejects.toMatchObject({ code: "docker_failed" });
+  const path = `/volumes/${disk}`;
+  expect([...disks.keys()]).toEqual([path]);
+  const replay = { ...actor, requireExistingDurableVolume: true } as const;
+  state.interruptAt = "";
+  disks.set(path, { ...disks.get(path), Labels: {} });
+  await expect(machine.create(replay)).rejects.toMatchObject({ code: "ownership_mismatch" });
+  disks.delete(path);
+  await expect(machine.create(replay)).rejects.toMatchObject({ code: "ownership_mismatch" });
+  expect(disks.size).toBe(0);
+  expect(state).toMatchObject({ creates: 0, preparations: 0, removals: 0 });
+});
+
+test("Engine replay rechecks for another writer after probing the pristine mount", async () => {
+  const { actor, machine, state } = actorEngineFixture();
+  state.interruptAt = "after start";
+  await expect(machine.create(actor)).rejects.toMatchObject({ code: "docker_failed" });
+  state.interruptAt = "";
+  state.writerDuringProbe = true;
+  await expect(machine.create({ ...actor, requireExistingDurableVolume: true })).rejects.toMatchObject({
+    code: "ownership_mismatch",
+  });
+  expect(state).toMatchObject({ creates: 1, starts: 1, execStarts: 1, preparations: 0, removals: 0 });
+});
 
 test.each(["final attachment", "proxy lookup", "bind fallback"] as const)(
   "Engine expiry during %s leaves the actor volume unattached",

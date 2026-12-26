@@ -30,6 +30,7 @@ import {
   type State,
   type Store,
   tick,
+  validateLedger,
 } from "../src/daemon.ts";
 import { withDiskFloor } from "../src/disk.ts";
 import { fileStore, hostFailureClass, httpApi, observeRetainedStop, readDockerOutputArchive } from "../src/host.ts";
@@ -183,13 +184,16 @@ function actorFixture() {
 }
 
 test.each([true, false])(
-  "an interrupted create replays without initialization authority (state present %s)",
+  "an interrupted first create can finish preparation but never replace storage (state present %s)",
   async (present) => {
     const f = actorFixture();
     const allocate = f.executor.create;
+    const requireExisting: boolean[] = [];
     f.executor.create = async (request) => {
       const result = await allocate(request);
-      if (!request.durableVolume?.initialize && !present) throw new DockerMachineError("ownership_mismatch");
+      requireExisting.push(!!request.requireExistingDurableVolume);
+      if ((!request.durableVolume?.initialize || request.requireExistingDurableVolume) && !present)
+        throw new DockerMachineError("ownership_mismatch");
       return result;
     };
     const store: Store = {
@@ -200,20 +204,71 @@ test.each([true, false])(
       },
     };
     await expect(f.run(f.create, store)).rejects.toThrow("interrupted");
+    await expect(f.run(f.create, store)).rejects.toThrow("interrupted");
     expect(f.outcomes).toEqual([]);
     await f.run(f.create);
     await f.run(f.create);
-    expect(f.initializations).toEqual([true, false]);
+    expect(f.initializations).toEqual([true, true, true]);
+    expect(requireExisting).toEqual([false, true, true]);
     expect(f.state().receipts[0]?.request).toEqual(f.create.request);
+    expect(f.state().receipts[0]).toHaveProperty("stateRequired", true);
     expect(f.outcomes).toEqual(present ? ["completed", "completed"] : ["failed", "failed"]);
     f.executor.delete = async () => {};
     await f.run({ request: f.create.request, operation: "delete", requestId: crypto.randomUUID() });
     await f.compact();
     await f.run(f.wake());
-    expect(f.initializations).toEqual([true, false, false]);
+    expect(f.initializations).toEqual([true, true, true, false]);
     expect(f.outcomes.at(-1)).toBe(present ? "completed" : "failed");
   },
 );
+
+test.each(["server", "journal"])("pending create cannot override a %s initialization fence", async (source) => {
+  const f = actorFixture();
+  const durableVolume = { ...f.create.request.durableVolume, initialize: source !== "server" };
+  const pending = { ...f.create, request: { ...f.create.request, durableVolume } };
+  f.state().receipts.push({ ...pending, ...(source === "journal" && { stateRequired: true as const }) });
+  validateLedger(f.state());
+  await expect(f.run({ ...pending, request: { ...pending.request, ttlSeconds: 61 } })).rejects.toThrow(
+    "Changed host job",
+  );
+  await f.run(pending);
+  expect(f.initializations).toEqual([false]);
+  expect(f.state().receipts[0]?.request).toEqual(pending.request);
+});
+
+test.each([
+  ["completed", false],
+  ["completed", true],
+  ["failed", false],
+  ["failed", true],
+] as const)("replay honors a %s previous create with expected state (compact %s)", async (outcome, compact) => {
+  const f = actorFixture();
+  const wake = f.wake();
+  f.state().receipts.push(
+    { ...f.create, outcome, ...(outcome === "failed" ? { stateRequired: true as const } : { machineId: f.machineId }) },
+    { ...f.cleanup, outcome: "completed" },
+    wake,
+  );
+  if (compact) await f.compact();
+  validateLedger(f.state());
+  await f.run(wake);
+  expect(f.initializations).toEqual([false]);
+});
+
+test.each(["expired", "cleaned", "archive", "writer"])("pending actor replay is fenced by %s", async (reason) => {
+  const f = actorFixture();
+  f.state().receipts.push({
+    ...f.create,
+    ...(reason === "expired" && { expired: true as const }),
+    ...(reason === "cleaned" && { cleaned: true as const }),
+  });
+  if (reason === "archive") f.state().receipts.push(f.archive);
+  if (reason === "writer") f.state().receipts.push(f.wake());
+  validateLedger(f.state());
+  await f.run(f.create);
+  expect(f.initializations).toEqual([]);
+  expect(f.outcomes).toEqual(["failed"]);
+});
 
 test.each([true, false])(
   "durable actor identity and initialization survive HOME removal (compact %s)",
@@ -861,10 +916,12 @@ test("saved actor requests and retained cleanup use the strict machine codec on 
   try {
     const f = actorFixture();
     const store = await fileStore(directory);
-    await store.save(f.state());
-    await f.run(f.create, store);
+    await store.save({ ...f.state(), receipts: [f.create] });
+    await f.run(f.create, await fileStore(directory));
     const ledger = await (await fileStore(directory)).load();
     const receipt = ledger.receipts[0] ?? fail();
+    expect(receipt).toMatchObject({ stateRequired: true, outcome: "completed" });
+    expect(receipt.request).toEqual(f.create.request);
     f.executor.delete = async () => {};
     await f.run({ request: receipt.request, operation: "delete", requestId: crypto.randomUUID() }, store);
     const deleted = await store.load();
@@ -874,7 +931,12 @@ test("saved actor requests and retained cleanup use the strict machine codec on 
     f.executor.deleteDurableVolume = async () => {
       archives++;
     };
-    await f.run(f.archive, await fileStore(directory));
+    const restarted = await fileStore(directory);
+    expect((await restarted.load()).retired?.[0]?.[16]).toEqual({
+      actorId: f.create.request.durableVolume.actorId,
+      stateRequired: true,
+    });
+    await f.run(f.archive, restarted);
     const archived = await store.load();
     compactReceipts(archived, COMPACTION_BYTES);
     await store.save(archived);
@@ -891,6 +953,8 @@ test("saved actor requests and retained cleanup use the strict machine codec on 
       { receipts: [{ ...receipt, actorRefused: true }] },
       { receipts: [{ ...receipt, actorRefused: "false" }] },
       { receipts: [{ ...receipt, cleaned: "false" }] },
+      { receipts: [{ ...receipt, stateRequired: false }] },
+      { receipts: [{ ...receipt, request: { ...receipt.request, requireExistingDurableVolume: true } }] },
       { receipts: [{ ...receipt, request }] },
       { receipts: [{ ...receipt, operation: "resume" }] },
       { receipts: [{ ...receipt, operation: "deleteDurableVolume", request: f.job.request }] },

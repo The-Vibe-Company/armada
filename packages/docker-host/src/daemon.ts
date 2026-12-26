@@ -1346,7 +1346,7 @@ async function admitLocked(
 
   async function perform(receipt: Receipt, job: Job, admitted: boolean, refusal: unknown, retryDisk = true) {
     const timings: NonNullable<DockerMachineExecutionRequest["timings"]> = {};
-    const request = { ...receipt.request, timings };
+    const request: DockerMachineExecutionRequest = { ...receipt.request, timings };
     try {
       if (refusal) throw refusal;
       if (receipt.operation === "buildSnapshot") {
@@ -1425,8 +1425,10 @@ async function admitLocked(
         )
           receipt.absentMachineId = result.absentMachineId;
       } else if (receipt.operation === "create") {
-        if (request.durableVolume && receipt.stateRequired)
-          request.durableVolume = { ...request.durableVolume, initialize: false };
+        if (request.durableVolume) {
+          if (receipt.stateRequired) request.durableVolume = { ...request.durableVolume, initialize: false };
+          if (!admitted) request.requireExistingDurableVolume = true;
+        }
         recordAllocation(receipt, await executor.create(request));
       } else if (receipt.operation === "deleteDurableVolume") {
         if (!executor.deleteDurableVolume) throw Error("Volume deletion unavailable");
@@ -1525,6 +1527,8 @@ async function admitLocked(
       if (accepted.outcome) await lock.housekeepingDone;
       else {
         await perform(accepted, job, admitted, refusal);
+        if (!admitted && accepted.operation === "create" && accepted.request.durableVolume)
+          accepted.stateRequired = true;
         await exclusive(store, () => finish(accepted, Boolean(refusal)));
       }
       if (accepted.retentionProofPending && polled?.retainedStopProof) {
@@ -1819,7 +1823,7 @@ async function admitJob({
     accepted.operation === "create" &&
     !accepted.outcome &&
     accepted.request.durableVolume &&
-    (!admitted || actor?.initialized || !accepted.request.durableVolume.initialize)
+    (actor?.initialized || !accepted.request.durableVolume.initialize)
   )
     accepted.stateRequired = true;
   start(job, accepted, admitted, refusal);
