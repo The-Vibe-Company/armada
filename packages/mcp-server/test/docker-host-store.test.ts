@@ -4811,6 +4811,59 @@ async function partialFixture(
   return { ...a, current: owner, creation, deletion, reconcile, fence, report };
 }
 
+test("early manual Docker stop recovers admission, compensation and settlement crashes under the same request", async () => {
+  const a = await partialFixture();
+  const request = randomUUID();
+  const admission = (mailbox = store) => mailbox.enqueueStop(a.owner, a.sandboxId, request);
+  const lost = interruptDockerCommit(async () => true);
+  await expect(admission(lost.faultingStore)).rejects.toMatchObject({ cause: lost.failure });
+  expect(await lifecycle(a.sandboxId)).toMatchObject({ status: "starting", lifecycle_generation: "1" });
+  expect((await a.poll())?.requestId).toBe(a.generation);
+  const job = await admission();
+  const reclaim = () => sql.query("update jobs set lease_until='-infinity' where id=$1", [job]);
+  const run = (completion = sql) => runDockerStop(sql, key, a.sandboxId, completion);
+  expect(await a.reconcile()).toBe("pending");
+  expect(await a.poll()).toBeNull();
+  const dispatch = failDockerJobCommit(a.deletion, null);
+  await expect(runDockerStop(dispatch.faultingSql, key, a.sandboxId)).rejects.toThrow(dispatch.failure);
+  expect(await a.poll()).toBeNull();
+  await reclaim();
+  await expect(run(lost.faultingSql)).rejects.toThrow(lost.failure);
+  expect((await a.poll())?.requestId).toBe(a.deletion);
+  await reclaim();
+  expect((await run()).status).toBe("retry");
+  expect(await a.report()).toBe(200);
+  await expect(run(lost.faultingSql)).rejects.toThrow(lost.failure);
+  expect(await admission()).toBe(job);
+  expect(await a.reconcile()).toBe("pending");
+  expect((await lifecycle(a.sandboxId))?.stopped_at).toBeNull();
+  await reclaim();
+  expect((await run()).status).toBe("done");
+  expect(await a.reconcile()).toBe("removed");
+  expect(await a.poll()).toBeNull();
+});
+
+test("early manual Docker stop yields to authenticated cleanup while the original compensation remains pending", async () => {
+  const a = await partialFixture();
+  const id = await store.enqueueStop(a.owner, a.sandboxId, randomUUID());
+  expect((await runDockerStop(sql, key, a.sandboxId)).status).toBe("retry");
+  expect((await a.poll())?.requestId).toBe(a.deletion);
+  await a.complete();
+  const jobs = createJobsStore(sql, key);
+  const worker = randomUUID();
+  await sql.query("update jobs set run_after='-infinity' where id=$1", [id]);
+  const claim = (await jobs.claim("stop", worker, 30, 8))!;
+  expect(id).toBe(claim.id);
+  await store.cleaned(a.hostToken, a.installationId, { requestId: a.generation });
+  expect(await jobs.inspect(claim, worker)).toBe("stale");
+  await jobs.retireStale(claim, worker, "no_dispatch");
+  expect(await a.reconcile(a.current, 3)).toBe("pending");
+  expect(await a.report()).toBe(200);
+  expect(await a.reconcile(a.current, 3)).toEqual({ machineId: a.receipt.machineId });
+  expect(await sql.transaction!((tx) => requestDurableDockerStop(tx, jobs, a.current, 3))).toBe("removed");
+  expect(await a.poll()).toBeNull();
+});
+
 test("durable compensation cleans up a failed picked-up create without a machine ID", async () => {
   const a = await partialFixture("picked", true);
   expect(a.creation?.request.snapshot?.id).toBe(a.request.source.ref);
@@ -5543,6 +5596,47 @@ test("durable archive still recognizes a confirmed compensation if the original 
   expect(await remove()).toBe(false);
   expect((await a.poll())?.requestId).toBe(ack.requestId);
   expect(await a.reportAllocation()).toBe(200);
+  expect(await a.reportAllocation(ack)).toBe(200);
+  expect(await remove()).toBe(true);
+});
+
+test("early manual Docker stop cannot settle non-delivery against a replaced launch", async () => {
+  const a = await partialFixture("reserved");
+  const stop = await store.enqueueStop(a.owner, a.sandboxId, randomUUID());
+  const replaced: Sql = {
+    query: sql.query,
+    transaction: async (work) => {
+      await sql.query("update jobs set id=gen_random_uuid() where id=$1", [a.launch]);
+      return sql.transaction!(work);
+    },
+  };
+  await expect(runDockerStop(sql, key, a.sandboxId, replaced)).rejects.toThrow("Docker backing stop target changed.");
+  expect((await lifecycle(a.sandboxId))?.stopped_at).toBeNull();
+  await sql.query("update jobs set lease_until='-infinity' where id=$1", [stop]);
+  expect((await runDockerStop(sql, key, a.sandboxId)).status).toBe("fail");
+});
+
+test("early manual Docker stop preserves an older volume across interrupted settlement and pruning", async () => {
+  const a = await sleepingDockerActor();
+  const later = await partialFixture("queued", false, a);
+  const stop = await store.enqueueStop(later.owner, later.sandboxId, randomUUID());
+  const lost = interruptDockerCommit(async () => true);
+  await expect(runDockerStop(sql, key, later.sandboxId, lost.faultingSql)).rejects.toThrow(lost.failure);
+  expect((await lifecycle(later.sandboxId))?.stopped_at).toBeNull();
+  const proof = () => sql.query("select 1 from jobs where id=$1 and outcome ? 'docker_undispatched'", [later.launch]);
+  expect((await proof()).rows).toBeEmpty();
+  await sql.query("update jobs set lease_until='-infinity' where id=$1", [stop]);
+  expect((await runDockerStop(sql, key, later.sandboxId)).status).toBe("done");
+  expect((await proof()).rows).toHaveLength(1);
+  await sql.query("update durable_agents set status='error',active_sandbox_id=null where id=$1", [a.actorId]);
+  await sql.query("update docker_host_jobs set completed_at='1999-01-01' where host_id=$1", [a.hostId]);
+  await pruneCompletedDockerHostJobs(sql, new Date(Date.UTC(2000, 0, 1)));
+  expect((await sql.query("select 1 from docker_host_jobs where request_id=$1", [later.generation])).rows).toBeEmpty();
+  const { remove, requestId, ack } = await archiveMailbox(a, 5);
+  expect(await remove()).toBe(false);
+  const deletion = await a.poll();
+  expect(deletion).toMatchObject({ operation: "deleteDurableVolume", requestId });
+  expect(deletion?.request).toEqual(a.creation!.request);
   expect(await a.reportAllocation(ack)).toBe(200);
   expect(await remove()).toBe(true);
 });

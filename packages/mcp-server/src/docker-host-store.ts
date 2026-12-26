@@ -53,7 +53,13 @@ import {
   type DockerPolicyRow,
   hostResourcePolicy,
 } from "./docker-capacity.ts";
-import { DURABLE_DOCKER_STOP_ATTEMPTS, dockerBacking, enqueueBackingStop } from "./docker-durable-stop.ts";
+import {
+  DURABLE_DOCKER_STOP_ATTEMPTS,
+  type DurableDockerStop,
+  dockerBacking,
+  enqueueBackingStop,
+  lockCancelledDockerLaunch,
+} from "./docker-durable-stop.ts";
 import { hostDrainingSql } from "./docker-host-drain.ts";
 import { dockerHostVersionStatus, supportsDockerHostProtocol } from "./docker-host-version.ts";
 import { bootstrapIdSql, cancelDockerLaunchMailbox, machineStartupMailbox } from "./docker-launch-mailbox.ts";
@@ -72,6 +78,7 @@ import { resumeDispatchAuthority } from "./jobs/resume-authority.ts";
 import type { Job as RunnerJob } from "./jobs/runner.ts";
 import type { DockerStopIntent } from "./jobs/stop.ts";
 import {
+  ConflictingJobRequest,
   createJobsStore,
   dockerStopPending,
   expireDurableDockerLaunch,
@@ -81,6 +88,7 @@ import {
   recordDockerStartupPreparation,
   recordResumeBootstrapTicket,
   wakeSandboxJobs,
+  withJobLease,
 } from "./jobs/store.ts";
 import { recordLaunchStageForActivation } from "./launch-stage-record.ts";
 import { collectOutputTransfers, DOCKER_RETAINED_OUTPUT_STOP, recordDockerOutputUpload } from "./output-transfers.ts";
@@ -826,7 +834,8 @@ export function createDockerHostStore(sql: Sql, key: string) {
         )
       ).rows[0] ?? deny();
     if (scope && (scope.hostId !== hint.docker_host_id || scope.installationId !== hint.docker_installation_id)) deny();
-    if (operation === "create" || operation === "bootstrap") await lockDockerActor(tx, sandboxId);
+    if (operation === "create" || operation === "bootstrap" || (operation === "stop" && !scope))
+      await lockDockerActor(tx, sandboxId);
     const members = await tx.query<{ user_id: string }>(
       `select user_id from public.members where org_id=$1 and user_id in ($2,$3,$4) order by user_id for update`,
       [actor.orgId, actor.userId, hint.issuer_id, hint.owner_id],
@@ -1434,6 +1443,57 @@ export function createDockerHostStore(sql: Sql, key: string) {
     return { row, create: { ...receipt, durablePickedUp, request: job.request } };
   }
 
+  async function pendingCreateStop(tx: Sql, sandboxId: string, host: Host) {
+    const { row, create } = (await durableCreateJournal(tx, sandboxId)) ?? deny();
+    const { status, backingGeneration, machineGeneration } = row;
+    if (
+      !row.attached ||
+      (status !== "starting" && status !== "stopping") ||
+      (status === "starting" && row.actorStatus !== "waking") ||
+      (status === "stopping" && !row.fenced) ||
+      create?.outcome === "completed" ||
+      create?.result_machine_id
+    )
+      deny();
+    const {
+      rows: [grant],
+    } = await tx.query<{ id: string; epoch: string; issuerFence: string }>(
+      `select j.id,owner.epoch::text,j.outcome->>'docker_issuer_fence' as "issuerFence" from public.jobs j
+       join public.mcp_actor_epochs owner on owner.org_id=j.org_id and owner.user_id=j.request_owner_id
+       join public.mcp_actor_epochs issuer on issuer.org_id=j.org_id and issuer.user_id=$5
+       where j.sandbox_id=$1 and j.kind='launch' and j.generation=$2 and j.org_id=$3 and j.request_owner_id=$4
+         and j.outcome->>'docker_actor_epoch'=owner.epoch::text
+         and j.outcome->>'docker_issuer_fence'=issuer.user_id::text||':'||issuer.epoch::text
+         and (j.state in ('queued','leased') or $6::boolean)
+       for share of j,owner,issuer`,
+      [sandboxId, machineGeneration, row.org_id, row.owner_id, host.owner_id, status === "stopping"],
+    );
+    if (!grant || (create && String(create.bound_actor_epoch) !== grant.epoch)) deny();
+    return {
+      id: row.durable_actor_id,
+      generation: backingGeneration,
+      activeSandboxId: sandboxId,
+      orgId: row.org_id,
+      ownerId: row.owner_id,
+      hostId: row.docker_host_id,
+      installationId: row.docker_installation_id,
+      lifecycle: String(row.lifecycle_generation),
+      sandboxStatus: status,
+      machineGeneration,
+      daemonGeneration: row.docker_generation,
+      attached: row.attached,
+      removed: false,
+      pending: null,
+      pendingCreate: {
+        launchId: grant.id,
+        actorGeneration: backingGeneration,
+        ownerEpoch: grant.epoch,
+        issuerFence: grant.issuerFence,
+        pickedUp: create?.durablePickedUp ?? null,
+      },
+    } as const;
+  }
+
   async function machineCleanupReceipt(
     tx: Sql,
     row: Sandbox,
@@ -2017,7 +2077,7 @@ export function createDockerHostStore(sql: Sql, key: string) {
     if (!host.rows.length) return "unknown";
     const journal = await durableCreateJournal(tx, sandboxId);
     if (!journal?.row.fenced) return "unknown";
-    const { row, create } = journal;
+    const { row } = journal;
     if (
       row.durable_actor_id !== actor.id ||
       row.org_id !== actor.orgId ||
@@ -2029,7 +2089,20 @@ export function createDockerHostStore(sql: Sql, key: string) {
       String(row.lifecycle_generation) !== String(sandboxGeneration)
     )
       return "unknown";
+    if (row.status === "stopping" && !journal.create?.result_machine_id) {
+      const stop = await tx.query(`select 1 where ${dockerStopPending("$1", "$2")}`, [sandboxId, sandboxGeneration]);
+      if (stop.rows.length) return "pending";
+    }
     await cancelDockerLaunchMailbox(tx, sandboxId, row.machineGeneration);
+    return reconcileCreateReceipt(tx, journal);
+  };
+
+  const reconcileCreateReceipt: (
+    tx: Sql,
+    journal: NonNullable<Awaited<ReturnType<typeof durableCreateJournal>>>,
+    canDispatch?: (tx: Sql) => Promise<boolean>,
+  ) => Promise<DurableCreateOutcome> = async (tx, journal, canDispatch) => {
+    const { row, create } = journal;
     if (!create) return "undispatched";
     if (!create.durablePickedUp)
       return (create.outcome === null || create.cancelled_at) && !create.result_machine_id ? "undispatched" : "unknown";
@@ -2049,6 +2122,7 @@ export function createDockerHostStore(sql: Sql, key: string) {
     if (previous?.outcome === "completed") return "removed";
     if (previous?.outcome === null) return "pending";
     if (previous && previous.attempts >= DURABLE_DOCKER_STOP_ATTEMPTS) return "unknown";
+    if (canDispatch && !(await canDispatch(tx))) return "pending";
     const retryAfter = previous?.request_id;
     await insert(
       tx,
@@ -2059,7 +2133,7 @@ export function createDockerHostStore(sql: Sql, key: string) {
         request: create.request,
       },
       {
-        bound_sandbox_id: sandboxId,
+        bound_sandbox_id: row.id,
         bound_actor_id: row.owner_id,
         bound_actor_epoch: create.bound_actor_epoch,
         bound_operation: "delete",
@@ -2069,7 +2143,7 @@ export function createDockerHostStore(sql: Sql, key: string) {
       undefined,
       undefined,
       retryAfter,
-      { id: actor.id, partialCreateGeneration: row.backingGeneration },
+      { id: row.durable_actor_id, partialCreateGeneration: row.backingGeneration },
     );
     return "pending";
   };
@@ -2139,7 +2213,16 @@ export function createDockerHostStore(sql: Sql, key: string) {
       if (!journal || !["failed", "stopped", "deleted"].includes(journal.row.status)) return;
       const { row, create } = journal;
       if (!create || !create.durablePickedUp) {
-        if (row.stopped_at || (create && (!create.cancelled_at || create.result_machine_id))) return;
+        if (create && (!create.cancelled_at || create.result_machine_id)) return;
+        if (row.stopped_at) {
+          // WARNING: Only launch evidence survives pruning of both the stop job and a never-delivered create.
+          const proof = await tx.query(
+            `select 1 from public.jobs where sandbox_id=$1 and org_id=$2 and request_owner_id=$3
+               and kind='launch' and generation=$4 and outcome->>'docker_undispatched'=$5`,
+            [row.id, row.org_id, row.owner_id, row.machineGeneration, row.docker_generation],
+          );
+          if (row.status !== "stopped" || !proof.rows.length) return;
+        }
         continue;
       }
       if (
@@ -2743,6 +2826,10 @@ export function createDockerHostStore(sql: Sql, key: string) {
         const { host, row } = await lockSandboxAdmission(tx, actor, sandboxId, "stop");
         const actorEpoch = await permission(tx, actor, row, "stop");
         if (row.deleted_at !== null || row.status === "stopped" || row.stopped_at != null) return null;
+        const early =
+          row.durable_actor_id && !(await allocationReceipt(tx, row))
+            ? await pendingCreateStop(tx, sandboxId, host)
+            : undefined;
         const request =
           requestId && !options.checkpoint
             ? { ownerId: actor.userId, digest: `${sandboxId}:${options.idleSequence !== undefined}` }
@@ -2771,9 +2858,14 @@ export function createDockerHostStore(sql: Sql, key: string) {
         const proof = options.checkpoint ? await checkpointedStop(tx, row, options.checkpoint) : undefined;
         if (options.idleSequence !== undefined) await assertIdleStop(tx, row, host.id, options.idleSequence);
         if (row.durable_actor_id) {
-          const target = (await dockerBacking(tx, row.id, row.lifecycle_generation)) ?? deny();
+          const target = early ?? (await dockerBacking(tx, row.id, row.lifecycle_generation)) ?? deny();
           const manual = request && requestId ? { id: requestId, ...request } : undefined;
-          return enqueueBackingStop(tx, stopJobs, target, "manual", Date.now, manual);
+          try {
+            return await enqueueBackingStop(tx, stopJobs, target, "manual", Date.now, manual);
+          } catch (error) {
+            if (early && error instanceof ConflictingJobRequest) deny();
+            throw error;
+          }
         }
         const machineId = await allocationReceipt(tx, row);
         const bound = machineId && (await currentMachineCleanup(tx, row));
@@ -3071,6 +3163,46 @@ export function createDockerHostStore(sql: Sql, key: string) {
       return "uncertain" as const;
     },
     reconcileDurableCreate,
+    reconcilePendingStop(
+      job: RunnerJob,
+      intent: Extract<DurableDockerStop, { pendingCreate: unknown }>,
+      canDispatch: (tx: Sql) => Promise<boolean>,
+    ) {
+      const sandboxId = job.sandbox_id ?? deny();
+      const { pendingCreate } = intent;
+      return withJobLease(
+        sql,
+        job,
+        async (tx) => {
+          const journal = (await durableCreateJournal(tx, sandboxId)) ?? deny();
+          const { row, create } = journal;
+          if (
+            !(await lockCancelledDockerLaunch(tx, sandboxId, intent)) ||
+            job.kind !== "stop" ||
+            !row.fenced ||
+            row.status !== "stopping" ||
+            String(row.lifecycle_generation) !== job.generation ||
+            BigInt(row.lifecycle_generation) !== BigInt(row.machineGeneration) + 1n ||
+            row.machineGeneration !== intent.machineGeneration ||
+            row.docker_generation !== intent.daemonGeneration ||
+            row.docker_host_id !== intent.hostId ||
+            row.docker_installation_id !== intent.installationId ||
+            row.durable_actor_id !== intent.durableDocker ||
+            row.org_id !== intent.orgId ||
+            row.owner_id !== intent.ownerId ||
+            row.backingGeneration !== pendingCreate.actorGeneration ||
+            (create?.durablePickedUp ?? null) !== pendingCreate.pickedUp ||
+            (create && (String(create.bound_actor_epoch) !== pendingCreate.ownerEpoch || !create.outcome))
+          )
+            deny();
+          return reconcileCreateReceipt(tx, journal, canDispatch);
+        },
+        async (tx) => {
+          await lockDockerActor(tx, sandboxId);
+          await tx.query("select id from public.docker_hosts where id=$1 for update", [intent.hostId]);
+        },
+      );
+    },
     async submitMachineCreate(actor: Actor, request: Parameters<Machine["create"]>[0], scope?: MachineHost) {
       const { sandboxId, generation, source, computeTtlSeconds, signal } = request;
       signal?.throwIfAborted();
