@@ -2,12 +2,12 @@ import { afterEach, expect, mock, spyOn, test } from "bun:test";
 import { MODEL_CATALOG } from "@armada/core";
 import { AppRouterContext, type AppRouterInstance } from "next/dist/shared/lib/app-router-context.shared-runtime";
 import { PathnameContext, SearchParamsContext } from "next/dist/shared/lib/hooks-client-context.shared-runtime";
-import { Profiler, useContext, useEffect } from "react";
+import { useContext, useEffect } from "react";
 import { renderToReadableStream, renderToString } from "react-dom/server";
 import { act, create, type ReactTestRenderer } from "react-test-renderer";
 import SandboxesPage from "@/app/(app)/sandboxes/page";
 import * as sandboxActions from "@/app/actions/sandboxes";
-import { SidebarProvider } from "@/components/ui/sidebar";
+import { SidebarContent, SidebarProvider } from "@/components/ui/sidebar";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { clearChatCache, getChatDraft, setChatCache } from "@/lib/chat-cache";
 import { SEND_KEY_FIELD } from "@/lib/composer";
@@ -204,101 +204,110 @@ test("NavLinks skips redundant SSR mount poll, broadcasts live fingerprint chang
   const urls: string[] = [];
   let refreshes = 0;
   const spyRouter = { ...router, refresh: () => (refreshes += 1) } satisfies AppRouterInstance;
-  let navCommits = 0;
   const { windowEvents, documentEvents } = installDom(async (input) => {
     urls.push(String(input));
     const rows = responses[Math.min(urls.length - 1, responses.length - 1)]!;
     return Response.json(rows, { headers: { "X-Live-Count": String(rows.length) } });
   });
-  let renderer!: ReactTestRenderer;
   const view = () => (
     <TooltipProvider>
       <AppRouterContext.Provider value={spyRouter}>
         <PathnameContext.Provider value="/sandboxes">
           <SidebarProvider>
-            <Profiler id="nav" onRender={() => navCommits++}>
-              <NavLinks
-                organizationId="org-1"
-                initialLive={{
-                  total: 1,
-                  rows: [{ id: "s1", label: "modal-working", status: "ready", working: false }],
-                }}
-              />
-            </Profiler>
+            <NavLinks
+              organizationId="org-1"
+              initialLive={{
+                total: 1,
+                rows: [{ id: "s1", label: "modal-working", status: "ready", working: false }],
+              }}
+            />
             <SandboxListLiveSync organizationId="org-1" />
           </SidebarProvider>
         </PathnameContext.Provider>
       </AppRouterContext.Provider>
     </TooltipProvider>
   );
-  await act(async () => {
-    renderer = create(view());
-  });
-  expect(urls).toEqual([]);
-  expect(refreshes).toBe(0);
-  expect(renderer.root.findByProps({ href: "/sandboxes/s1" }).props.title).toBe("modal-working · Waiting for you");
-  await act(async () => {
-    windowEvents.dispatchEvent(new Event("focus"));
-    documentEvents.dispatchEvent(new Event("visibilitychange"));
-  });
-  await act(async () => {
-    documentEvents.dispatchEvent(new Event("visibilitychange"));
-  });
-  expect(urls).toEqual(["/api/fleet/live?organizationId=org-1"]);
-  expect(refreshes).toBe(1);
-  expect(renderer.root.findByProps({ href: "/sandboxes/s1" }).props.title).toBe("modal-working · Working");
-  expect(renderer.root.findByProps({ href: "/sandboxes/s2" }).props.title).toBe("starting-queued · Working");
-  expect(renderer.root.findByProps({ href: "/sandboxes/s3" }).props.title).toBe("stopped-waking · Working");
-  const idleLink = renderer.root.findByProps({ href: "/sandboxes/s4" });
-  expect(idleLink.props.title).toBe("modal-idle · Waiting for you");
-  expect(renderer.root.findAllByProps({ "data-pulse": true })).toHaveLength(3);
-  expect(idleLink.findAllByProps({ "data-pulse": true })).toHaveLength(0);
-  const commitsAfterChange = navCommits;
-  expect(commitsAfterChange).toBeGreaterThan(0);
-  await act(async () => {
-    windowEvents.dispatchEvent(new CustomEvent(LIVE_FLEET_REFRESH_EVENT));
-  });
-  expect(urls).toHaveLength(2);
-  expect(navCommits).toBe(commitsAfterChange);
-  expect(refreshes).toBe(1);
-  await act(async () => renderer.update(view()));
-  expect(renderer.root.findByProps({ href: "/sandboxes/s1" }).props.title).toBe("modal-working · Waiting for you");
-  await act(async () => {
-    windowEvents.dispatchEvent(new Event("focus"));
-  });
-  expect(urls).toHaveLength(2);
-  await act(async () => {
-    windowEvents.dispatchEvent(new CustomEvent(LIVE_FLEET_REFRESH_EVENT));
-  });
-  expect(urls).toHaveLength(3);
-  expect(refreshes).toBe(1);
-  expect(renderer.root.findByProps({ href: "/sandboxes/s1" }).props.title).toBe("modal-working · Waiting for you");
-  await act(async () => {
-    windowEvents.dispatchEvent(new CustomEvent(LIVE_FLEET_CHANGE_EVENT, { detail: { organizationId: "org-2" } }));
-  });
-  expect(refreshes).toBe(1);
-  await act(async () => renderer.unmount());
+  let renderer!: ReactTestRenderer;
+  try {
+    await act(async () => {
+      renderer = create(view());
+    });
+    const navOutput = () => renderer.root.findByType(SidebarContent).props.children;
+    const initialOutput = navOutput();
+    expect(urls).toEqual([]);
+    expect(refreshes).toBe(0);
+    expect(renderer.root.findByProps({ href: "/sandboxes/s1" }).props.title).toBe("modal-working · Waiting for you");
+    await act(async () => {
+      windowEvents.dispatchEvent(new Event("focus"));
+      documentEvents.dispatchEvent(new Event("visibilitychange"));
+    });
+    await act(async () => {
+      documentEvents.dispatchEvent(new Event("visibilitychange"));
+    });
+    expect(urls).toEqual(["/api/fleet/live?organizationId=org-1"]);
+    expect(refreshes).toBe(1);
+    expect(renderer.root.findByProps({ href: "/sandboxes/s1" }).props.title).toBe("modal-working · Working");
+    expect(renderer.root.findByProps({ href: "/sandboxes/s2" }).props.title).toBe("starting-queued · Working");
+    expect(renderer.root.findByProps({ href: "/sandboxes/s3" }).props.title).toBe("stopped-waking · Working");
+    const idleLink = renderer.root.findByProps({ href: "/sandboxes/s4" });
+    expect(idleLink.props.title).toBe("modal-idle · Waiting for you");
+    expect(renderer.root.findAllByProps({ "data-pulse": true })).toHaveLength(3);
+    expect(idleLink.findAllByProps({ "data-pulse": true })).toHaveLength(0);
+    const changedOutput = navOutput();
+    expect(changedOutput).not.toBe(initialOutput);
+    await act(async () => {
+      windowEvents.dispatchEvent(new CustomEvent(LIVE_FLEET_REFRESH_EVENT));
+    });
+    expect(urls).toHaveLength(2);
+    expect(navOutput()).toBe(changedOutput);
+    expect(refreshes).toBe(1);
+    await act(async () => renderer.update(view()));
+    const reseededOutput = navOutput();
+    expect(reseededOutput).not.toBe(changedOutput);
+    expect(renderer.root.findByProps({ href: "/sandboxes/s1" }).props.title).toBe("modal-working · Waiting for you");
+    await act(async () => {
+      windowEvents.dispatchEvent(new Event("focus"));
+    });
+    expect(urls).toHaveLength(2);
+    await act(async () => {
+      windowEvents.dispatchEvent(new CustomEvent(LIVE_FLEET_REFRESH_EVENT));
+    });
+    expect(urls).toHaveLength(3);
+    expect(navOutput()).toBe(reseededOutput);
+    expect(refreshes).toBe(1);
+    expect(renderer.root.findByProps({ href: "/sandboxes/s1" }).props.title).toBe("modal-working · Waiting for you");
+    await act(async () => {
+      windowEvents.dispatchEvent(new CustomEvent(LIVE_FLEET_CHANGE_EVENT, { detail: { organizationId: "org-2" } }));
+    });
+    expect(refreshes).toBe(1);
+  } finally {
+    await act(async () => renderer?.unmount());
+  }
 
   const mobileUrls: string[] = [];
   installDom(async (input) => {
     mobileUrls.push(String(input));
     return Response.json([], { headers: { "X-Live-Count": "0" } });
   }, 390);
-  await act(async () => {
-    renderer = create(
-      <TooltipProvider>
-        <AppRouterContext.Provider value={router}>
-          <PathnameContext.Provider value="/sandboxes">
-            <SidebarProvider>
-              <NavLinks organizationId="org-1" initialLive={null} />
-            </SidebarProvider>
-          </PathnameContext.Provider>
-        </AppRouterContext.Provider>
-      </TooltipProvider>,
-    );
-  });
-  expect(mobileUrls).toEqual([]);
-  await act(async () => renderer.unmount());
+  let mobileRenderer: ReactTestRenderer | undefined;
+  try {
+    await act(async () => {
+      mobileRenderer = create(
+        <TooltipProvider>
+          <AppRouterContext.Provider value={router}>
+            <PathnameContext.Provider value="/sandboxes">
+              <SidebarProvider>
+                <NavLinks organizationId="org-1" initialLive={null} />
+              </SidebarProvider>
+            </PathnameContext.Provider>
+          </AppRouterContext.Provider>
+        </TooltipProvider>,
+      );
+    });
+    expect(mobileUrls).toEqual([]);
+  } finally {
+    await act(async () => mobileRenderer?.unmount());
+  }
 });
 
 test("ThreadSandboxState live-updates between Working and Ready as turns start and finish on a ready sandbox", async () => {
