@@ -42,11 +42,15 @@ function actorEngineFixture(expireDuring?: ExpiryPoint) {
     removals: 0,
     creates: 0,
     updates: 0,
+    time: 1000,
+    execDelayMs: 0,
+    execStarts: 0,
+    loseStateOnAttachment: false,
   };
-  let time = 1000;
   const engine = createDockerEngineClient(endpoint, {
     attach: async () => {
-      if (state.expireDuring === "mount probe") time = actor.expiresAt;
+      state.execStarts++;
+      if (state.expireDuring === "mount probe") state.time = actor.expiresAt;
       return state.writable ? "ready" : "init";
     },
     async fetch(url, init) {
@@ -56,7 +60,7 @@ function actorEngineFixture(expireDuring?: ExpiryPoint) {
         expect(body.Driver).toBe("local");
         disks.set(`/volumes/${body.Name}`, { ...body, Options: {}, Scope: "local", Mountpoint: `/data/${body.Name}` });
       } else if (path.startsWith("/volumes/")) {
-        if (path === `/volumes/${disk}` && state.expireDuring === "volume inspection") time = actor.expiresAt;
+        if (path === `/volumes/${disk}` && state.expireDuring === "volume inspection") state.time = actor.expiresAt;
         if (init.method !== "DELETE") return disks.has(path) ? Response.json(disks.get(path)) : reply(404);
         disks.delete(path);
         if (path === `/volumes/${disk}`) {
@@ -66,8 +70,11 @@ function actorEngineFixture(expireDuring?: ExpiryPoint) {
       } else if (path === "/containers/json") {
         expect(searchParams.get("all")).toBe("true");
         expect(JSON.parse(searchParams.get("filters")!)).toEqual({ volume: [disk] });
-        if (state.expireDuring === "final attachment" && disks.has(volume) && !config) time = actor.expiresAt;
-        if (state.expireDuring === "replay" && config) time = actor.expiresAt;
+        if (disks.has(volume) && !config) {
+          if (state.expireDuring === "final attachment") state.time = actor.expiresAt;
+          if (state.loseStateOnAttachment) disks.delete(`/volumes/${disk}`);
+        }
+        if (state.expireDuring === "replay" && config) state.time = actor.expiresAt;
         return Response.json(config ? [{ Id: id }] : []);
       } else if (path === container) {
         if (!config) return reply(404);
@@ -92,7 +99,7 @@ function actorEngineFixture(expireDuring?: ExpiryPoint) {
         state.creates++;
         if (state.refuseBind && state.creates === 1) {
           expect(body.HostConfig.Mounts).toContainEqual(expect.objectContaining({ Type: "bind" }));
-          if (state.expireDuring === "bind fallback") time = actor.expiresAt;
+          if (state.expireDuring === "bind fallback") state.time = actor.expiresAt;
           return reply(500);
         }
         config = body;
@@ -103,8 +110,9 @@ function actorEngineFixture(expireDuring?: ExpiryPoint) {
         expect(searchParams.get("copyUIDGID")).toBe("1");
         expect((await new Response(init.body).text()).startsWith("state\0")).toBe(true);
         state.writable = true;
-      } else if (path === `/containers/${id}/exec`) {
+      } else if (path === `/containers/${id}/exec` && init.method === "POST") {
         expect(body.User).toBe("1000:1000");
+        state.time += state.execDelayMs;
         return Response.json({ Id: execId });
       } else if (path === `/exec/${execId}/json`) return Response.json({ Running: false, ExitCode: 0 });
       else if (path === `/containers/${id}` && init.method === "DELETE") {
@@ -119,15 +127,52 @@ function actorEngineFixture(expireDuring?: ExpiryPoint) {
     hostId,
     engine,
     cli: unexpectedCli,
-    now: () => time,
+    now: () => state.time,
     sharedArtifacts: { dir: "/cache", ensure: async () => state.refuseBind },
     proxyEnv: async () => {
-      if (state.expireDuring === "proxy lookup") time = actor.expiresAt;
+      if (state.expireDuring === "proxy lookup") state.time = actor.expiresAt;
       return [];
     },
   });
   return { actor, disk, disks, machine, state, config: () => config };
 }
+
+test("Engine expiry during actor probe creation prevents exec start", async () => {
+  const { actor, machine, state } = actorEngineFixture();
+  state.execDelayMs = actor.expiresAt - state.time;
+  await expect(machine.create(actor)).rejects.toMatchObject({ code: "expired" });
+  expect(state.time).toBe(actor.expiresAt);
+  expect(state.execStarts).toBe(0);
+  expect(state.writable).toBe(false);
+});
+
+test("Engine bootstrap cannot attach when exec creation reaches the original TTL cap", async () => {
+  const { actor, machine, state } = actorEngineFixture();
+  const job = { ...actor, expiresAt: 62000 };
+  const { expiresAt } = await machine.create(job);
+  expect(expiresAt).toBeLessThan(job.expiresAt);
+  const starts = state.execStarts;
+  state.time = expiresAt - 1;
+  state.execDelayMs = 1;
+  await expect(machine.bootstrap(job, { command: ["/enrol"], stdin: "inert" })).rejects.toMatchObject({
+    code: "expired",
+  });
+  expect(state.time).toBe(expiresAt);
+  expect(state.execStarts).toBe(starts);
+});
+
+test("Engine refuses create when detached actor state disappears during the final attachment query", async () => {
+  const { actor, machine, state, disks } = actorEngineFixture();
+  await machine.create(actor);
+  await machine.delete(actor);
+  const creates = state.creates;
+  state.loseStateOnAttachment = true;
+  const warm = { ...actor, durableVolume: { ...actor.durableVolume, initialize: false } };
+  await expect(machine.create(warm)).rejects.toMatchObject({ code: "ownership_mismatch" });
+  expect(state.creates).toBe(creates);
+  expect(state.removals).toBe(0);
+  expect([...disks.keys()]).toEqual([volume]);
+});
 
 test.each(["volume inspection", "mount probe"] as const)(
   "Engine expiry during the %s prevents actor writes",

@@ -162,7 +162,9 @@ export function createDockerMachineExecutor(options: {
   }
 
   function engineCall<T>(call: Promise<T>) {
-    return call.catch(() => fail("docker_failed"));
+    return call.catch((error: unknown) =>
+      fail(error instanceof DockerMachineError && error.code === "expired" ? "expired" : "docker_failed"),
+    );
   }
 
   async function changeContainer(action: "start" | "stop" | "update" | "remove", id: string) {
@@ -346,7 +348,7 @@ export function createDockerMachineExecutor(options: {
   function probeDirectory(id: string, command: string[], expiresAt: number) {
     requireUnexpired(expiresAt);
     return engine
-      ? engineCall(engine.exec(id, command, undefined, "/"))
+      ? engineCall(engine.exec(id, command, () => requireUnexpired(expiresAt), undefined, "/"))
       : checked(["container", "exec", "--user", "1000:1000", "--workdir", "/", id, ...command]);
   }
 
@@ -628,8 +630,8 @@ export function createDockerMachineExecutor(options: {
           fail("docker_failed");
         }
         if (durable) {
-          if (!(await inspectDurable(durable))) fail("ownership_mismatch");
           await requireAttachment(durable.name);
+          if (!(await inspectDurable(durable))) fail("ownership_mismatch");
         }
         requireUnexpired(verifiedVolume.expiresAt);
         if (!engine) return (await measure(timings, "createMs", () => run(createArgs(mountShared)))).exitCode === 0;
@@ -834,7 +836,10 @@ export function createDockerMachineExecutor(options: {
       fail("invalid_request");
     const state = await runtimeTarget(request);
     // Trusted fixed host command/arguments only, never forwarded remote exec flags or secrets.
-    if (engine) await engineCall(engine.exec(mutationTarget(state), input.command, input.stdin));
+    if (engine)
+      await engineCall(
+        engine.exec(mutationTarget(state), input.command, () => requireUnexpired(state.expiresAt), input.stdin),
+      );
     else
       await checked(
         ["container", "exec", "--interactive", "--user", "1000:1000", mutationTarget(state), ...input.command],
