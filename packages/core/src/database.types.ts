@@ -900,6 +900,7 @@ export type Database = {
           pinned_version: string | null;
           update_requested: boolean;
           last_update_result: Json | null;
+          supports_durable_volume: boolean;
         };
         Insert: {
           id: string;
@@ -935,6 +936,7 @@ export type Database = {
           pinned_version?: string | null;
           update_requested?: boolean;
           last_update_result?: Json | null;
+          supports_durable_volume?: boolean;
         };
         Update: {
           id?: string;
@@ -970,6 +972,7 @@ export type Database = {
           pinned_version?: string | null;
           update_requested?: boolean;
           last_update_result?: Json | null;
+          supports_durable_volume?: boolean;
         };
         Relationships: [
           {
@@ -1294,6 +1297,9 @@ export type Database = {
           updated_at: string;
           org_subscription_access: boolean;
           model_account_ids: string[];
+          docker_host_id: string | null;
+          docker_installation_id: string | null;
+          docker_volume_initialized: boolean;
         };
         Insert: {
           id?: string;
@@ -1319,6 +1325,9 @@ export type Database = {
           updated_at?: string;
           org_subscription_access?: boolean;
           model_account_ids?: string[];
+          docker_host_id?: string | null;
+          docker_installation_id?: string | null;
+          docker_volume_initialized?: boolean;
         };
         Update: {
           id?: string;
@@ -1344,6 +1353,9 @@ export type Database = {
           updated_at?: string;
           org_subscription_access?: boolean;
           model_account_ids?: string[];
+          docker_host_id?: string | null;
+          docker_installation_id?: string | null;
+          docker_volume_initialized?: boolean;
         };
         Relationships: [
           {
@@ -1352,6 +1364,13 @@ export type Database = {
             isOneToOne: false;
             referencedRelation: "sandboxes";
             referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "durable_agents_docker_host_fk";
+            columns: ["docker_host_id", "org_id"];
+            isOneToOne: false;
+            referencedRelation: "docker_hosts";
+            referencedColumns: ["id", "org_id"];
           },
           {
             foreignKeyName: "durable_agents_golden_id_fkey";
