@@ -406,6 +406,20 @@ export async function rescheduleRecurringJob(tx: Sql, job: Job, after: Date) {
   await tx.query("update public.jobs set attempts=0,run_after=$2 where id=$1", [job.id, after]);
 }
 
+// WARNING: Under the actor lock, only the oldest event could run. Other jobs can have polled it before this claim.
+export async function resetLaterWakeAttempts(tx: Sql, orgId: string, actorId: string, eventId: string) {
+  await tx.query(
+    `update public.jobs j set attempts=0
+     from public.durable_agent_events settled, public.durable_agent_events later
+     where settled.org_id=$1 and settled.actor_id=$2 and settled.id=$3 and settled.status in ('acked','failed')
+       and later.org_id=settled.org_id and later.actor_id=settled.actor_id and later.status='queued'
+       and (later.created_at,later.id)>(settled.created_at,settled.id)
+       and j.org_id=$1 and j.durable_actor_id=$2 and j.kind='durable_wake' and j.state='queued'
+       and j.attempts>0 and j.idem_key::jsonb->>5=later.id::text`,
+    [orgId, actorId, eventId],
+  );
+}
+
 const PERMANENTLY_TERMINAL_SANDBOX_SQL = `(
   s.id is null
   or s.status = 'deleted'

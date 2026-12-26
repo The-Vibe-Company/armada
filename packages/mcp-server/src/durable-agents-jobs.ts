@@ -16,7 +16,7 @@ import { durableSource } from "./durable-agents-source.ts";
 import { type Actor, durableStore, first, token, unavailable, type Wake } from "./durable-agents-store.ts";
 import { admitModalLaunch, type ModalLaunchAdmission } from "./jobs/modal-launch.ts";
 import { DURABLE_ALARM, DURABLE_WAKE, type Job, type JobContext, type JobKind, type JobResult } from "./jobs/runner.ts";
-import { dockerStopPending, durableDockerDispatchBudget } from "./jobs/store.ts";
+import { dockerStopPending, durableDockerDispatchBudget, resetLaterWakeAttempts } from "./jobs/store.ts";
 import { usesHostLaunch } from "./provider-runtime-admission.ts";
 import { readRuntimeCommandSuccess } from "./runtime-commands.ts";
 import { liveRuntime, scopedRuntimeSql } from "./runtime-enrolment.ts";
@@ -160,6 +160,20 @@ function admissionRefused(error: unknown) {
   );
 }
 
+async function hostAdmissionExhausted(sql: Sql, actor: Actor, job: Job) {
+  const remaining = MAX_WAKE_ADMISSIONS - job.attempts;
+  if (remaining < 0) return true;
+  // WARNING: A replacement can switch jobs while the oldest event is still pending. Its lost claims stay charged.
+  const { rows } = await sql.query(
+    `select 1 from public.jobs j
+     where j.durable_actor_id=$1 and j.org_id=$2 and j.kind='durable_wake' and j.state='queued' and j.attempts>0
+       and j.idem_key::jsonb->>5 in (select id::text ${pending})
+     having sum(j.attempts)>$3`,
+    [actor.id, actor.orgId, remaining],
+  );
+  return rows.length > 0;
+}
+
 async function wakeEvent(sql: Sql, actor: Actor, scope: Wake) {
   if (!scope.eventId || actor.status === "archived" || actor.status === "draining") return;
   return first(
@@ -189,6 +203,15 @@ export function durableWorkers(
   const store = durableStore(sql, key, jobs);
   const retry = () => ({ status: "retry", after: new Date(now() + 1000), unattempted: true }) satisfies JobResult;
   const hosts = createDockerHostStore(sql, key);
+  async function settleEvent(tx: Sql, actor: Actor, eventId: string, outcome: "acked" | "failed" | "actor_unhealthy") {
+    if (outcome === "actor_unhealthy")
+      await tx.query(
+        "update public.durable_agent_events set status='failed',last_error=$4 where actor_id=$1 and org_id=$2 and id=$3",
+        [actor.id, actor.orgId, eventId, outcome],
+      );
+    else await store.eventStatus(tx, actor, eventId, outcome);
+    if (usesHostLaunch(actor.provider)) await resetLaterWakeAttempts(tx, actor.orgId, actor.id, eventId);
+  }
   async function reconcileHost(tx: Sql, current: Actor, locked: Sandbox) {
     if (locked.pending_stop) return "pending";
     const stop = (generation: string) => requestDurableDockerStop(tx, jobs, current, generation, now);
@@ -283,7 +306,7 @@ export function durableWorkers(
         removed ? settled : retry(),
         async (tx, current) => {
           await store.set(tx, current, "error", removed ? null : current.activeSandboxId);
-          if (event) await store.eventStatus(tx, current, event.id, "failed");
+          if (event) await settleEvent(tx, current, event.id, "failed");
         },
         generation,
       );
@@ -293,9 +316,9 @@ export function durableWorkers(
     if (actor.status === "sleeping" || actor.status === "error") return;
     const refuse = async (tx: Sql, current: Actor) => {
       await store.set(tx, current, "error", null);
-      await store.eventStatus(tx, current, event.id, "failed");
+      await settleEvent(tx, current, event.id, "failed");
     };
-    if (!dockerEnabled || job.attempts > MAX_WAKE_ADMISSIONS) return commit(settled, refuse);
+    if (!dockerEnabled || (await hostAdmissionExhausted(sql, actor, job))) return commit(settled, refuse);
     return commit(retry(), async (tx, current) => {
       // WARNING: A refusal can follow a generation reservation. Keep the actor and job locks through settlement.
       await tx.query("savepoint host_admission");
@@ -523,11 +546,7 @@ export function durableWorkers(
           return commit(replace ? retry() : settled, async (tx, current) => {
             await store.set(tx, current, replace ? "sleeping" : "error", null);
             await tx.query("update public.durable_agents set last_error=$3 where id=$1 and org_id=$2", [...ids, cause]);
-            if (replace) return;
-            await tx.query(
-              "update public.durable_agent_events set status='failed',last_error=$4 where actor_id=$1 and org_id=$2 and id=$3",
-              [...ids, event.id, "actor_unhealthy"],
-            );
+            if (!replace) await settleEvent(tx, current, event.id, "actor_unhealthy");
           });
         }
         if (
@@ -537,7 +556,7 @@ export function durableWorkers(
         )
           return commit(settled, async (tx, current) => {
             await store.set(tx, current, "error", null);
-            await store.eventStatus(tx, actor, event.id, "failed");
+            await settleEvent(tx, current, event.id, "failed");
           });
         if (!sandbox)
           return commit(retry(), async (tx, current) => {
@@ -633,8 +652,8 @@ export function durableWorkers(
         });
         if (receipt?.id !== event.id || !["acked", "failed"].includes(String(receipt.status))) return retry();
         await assertBacking(sql);
-        return commit(settled, async (tx) => {
-          await store.eventStatus(tx, actor, event.id, receipt.status === "acked" ? "acked" : "failed");
+        return commit(settled, async (tx, current) => {
+          await settleEvent(tx, current, event.id, receipt.status === "acked" ? "acked" : "failed");
           const idleAt = new Date(now() + actor.idleTimeoutSeconds * 1000);
           await store.schedule(
             tx,
