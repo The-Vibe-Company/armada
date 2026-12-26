@@ -1,4 +1,9 @@
-import { isSandboxPlacementProvider, PROVIDER_LIMITS, type SandboxPlacementProviderId } from "./sandbox-provider.ts";
+import {
+  isSandboxPlacementProvider,
+  PROVIDER_LIMITS,
+  SANDBOX_PLACEMENT_PROVIDERS,
+  type SandboxPlacementProviderId,
+} from "./sandbox-provider.ts";
 
 export const MACHINE_SIZES = ["small", "medium", "large", "xlarge"] as const;
 export type MachineSize = (typeof MACHINE_SIZES)[number];
@@ -19,7 +24,7 @@ export interface MachineCapabilities {
 }
 
 const catalogSizes = Object.freeze([...MACHINE_SIZES]);
-const machineCapabilities: Readonly<Record<SandboxPlacementProviderId, MachineCapabilities>> = {
+const machineCapabilities = {
   boat: Object.freeze({
     launchSource: "golden",
     maxTtlSeconds: PROVIDER_LIMITS.boat.maxTtlSeconds,
@@ -59,10 +64,10 @@ const machineCapabilities: Readonly<Record<SandboxPlacementProviderId, MachineCa
     sizeResources: "none",
     idleStop: false,
     resumeAfterStop: true,
-    durableVolume: false,
+    durableVolume: true,
     sizes: Object.freeze([]),
   }),
-};
+} as const satisfies Record<SandboxPlacementProviderId, MachineCapabilities>;
 
 const runtimePolicies = {
   boat: { openCodeRequiresDiscovery: true, connectionTest: "runtime-enrollment" },
@@ -85,7 +90,19 @@ export function modelConnectionTestSupport(provider: unknown) {
 }
 
 export function capabilities(providerId: SandboxPlacementProviderId) {
-  return machineCapabilities[providerId];
+  const machine: MachineCapabilities = machineCapabilities[providerId];
+  return machine;
+}
+
+export function durableProviders<Source extends MachineCapabilities["launchSource"]>(source: Source) {
+  type Match = { durableVolume: true; launchSource: Source };
+  type Eligible = {
+    [Id in SandboxPlacementProviderId]: (typeof machineCapabilities)[Id] extends Match ? Id : never;
+  }[SandboxPlacementProviderId];
+  return SANDBOX_PLACEMENT_PROVIDERS.filter((id): id is Eligible => {
+    const machine = capabilities(id);
+    return machine.durableVolume && machine.launchSource === source;
+  });
 }
 
 export function assertDurableVolumeSupported(provider: SandboxPlacementProviderId) {

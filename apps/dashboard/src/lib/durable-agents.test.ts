@@ -39,6 +39,8 @@ test("a list keeps agents on the contract and of the organization, and refuses a
 });
 
 test("durable agent control reads with GET under the selected org and confirms an archive", async () => {
+  const docker = { ...agent("sleeping", "40000000-0000-4000-8000-000000000003"), provider: "docker" as const };
+  const mixed = [agent("running"), docker];
   const calls: { url: string; method: string | undefined; body: unknown }[] = [];
   let reply: (url: string) => Response = (url) =>
     Response.json(
@@ -46,7 +48,7 @@ test("durable agent control reads with GET under the selected org and confirms a
         ? { id: ID, status: "archived" }
         : url.includes(ID)
           ? agent("running")
-          : { agents: [agent("running")] },
+          : { agents: mixed },
     );
   const control = createDurableAgentControl({
     serverUrl: "https://armada.test/mcp",
@@ -59,7 +61,7 @@ test("durable agent control reads with GET under the selected org and confirms a
       { preconnect: fetch.preconnect },
     ),
   });
-  expect(await control.list(ORG)).toHaveLength(1);
+  expect(await control.list(ORG)).toEqual(mixed);
   expect((await control.get(ORG, ID)).status).toBe("running");
   await control.archive(ORG, ID);
   expect(calls).toEqual([

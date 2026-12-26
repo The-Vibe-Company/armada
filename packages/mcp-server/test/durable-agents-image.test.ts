@@ -1,7 +1,6 @@
 import { expect, test } from "bun:test";
 import { MODEL_CATALOG, officialSandboxImage } from "@armada/core";
 import { durableAgentOperations as ops } from "@armada/core/contract";
-import { capabilities } from "@armada/core/machine-capabilities";
 import { createSqlVaultStore, createTemplateService, decryptSecret, encryptSecret } from "@armada/core/server";
 import { scopeKey } from "@armada/provider-modal";
 import { createSqlData } from "../src/data.ts";
@@ -12,6 +11,7 @@ import { durableSource } from "../src/durable-agents-source.ts";
 import { durableStore, hash } from "../src/durable-agents-store.ts";
 import { DURABLE_WAKE } from "../src/jobs/runner.ts";
 import { createJobsStore } from "../src/jobs/store.ts";
+import { publishedFailure, publishedGetResponse, publishedResponse } from "./published-response.ts";
 import { rowOnlyDatabase } from "./row-only-database.ts";
 import { bunLikeSql, ENCRYPTION_KEY, fakeBoat, harness, PUBLIC_URL } from "./support.ts";
 
@@ -20,7 +20,7 @@ const key = ENCRYPTION_KEY;
 const binding = { workspace: "workspace", appId: "ap-test", environment: "main" };
 const { defaultModel, defaultReasoningEffort } = MODEL_CATALOG.codex;
 
-async function setup() {
+async function setup(dockerEnabled = false) {
   const fixture = await seeded();
   const { db, people, sharedGoldenId } = fixture;
   const sql = bunLikeSql(db);
@@ -28,7 +28,7 @@ async function setup() {
   const jobs = createJobsStore(sql, key);
   const store = durableStore(sql, key, jobs);
   const route = durableRoutes({
-    dockerEnabled: false,
+    dockerEnabled,
     sql,
     jobs,
     config: { encryptionKey: key },
@@ -190,8 +190,8 @@ async function ownedSecret(f: Awaited<ReturnType<typeof setup>>, name: string, o
 
 const revision = (templateId: string, templateRevision: number) => ({ templateId, templateRevision });
 
-async function hostFixture() {
-  const f = await setup();
+async function hostFixture(dockerEnabled = true) {
+  const f = await setup(dockerEnabled);
   const { db, people } = f;
   const hostId = "abcdef01-0000-4000-8000-000000000001";
   const installationId = crypto.randomUUID();
@@ -267,7 +267,9 @@ test("durable host templates resolve the published or pinned revision and use on
 
 test("host creation pins the installation and current revision and publishes only durable agent fields", async () => {
   const f = await hostFixture();
-  const actor = await f.createHost();
+  const actor = await f.create(f.source, "host-actor");
+  expect(publishedResponse("durable-agents", "post", "integration", 201).parse(actor)).toEqual(actor);
+  expect(actor).toMatchObject({ ...f.source, goldenId: null, templateRevision: 3 });
   const saved = (await f.store.read(f.sql, actor))!;
   expect([saved.dockerHostId, saved.dockerInstallationId, saved.dockerVolumeInitialized]).toEqual([
     f.hostId,
@@ -276,14 +278,38 @@ test("host creation pins the installation and current revision and publishes onl
   ]);
   expect([saved.templateRevision, saved.goldenId, saved.generation, saved.status]).toEqual([3, null, 0, "sleeping"]);
   const base = ops.get.route.path.replace("{id}", actor.id);
-  const read = await (await f.request(base, f.owner))?.json();
-  const list = await (await f.request(ops.list.route.path, f.owner))?.json();
-  expect(Object.keys(read as object).sort()).toEqual(Object.keys(ops.get.output.shape).sort());
-  expect(list).toEqual({ agents: [read] });
+  const read = ops.get.output.parse(await (await f.request(base, f.owner))?.json());
+  expect(publishedGetResponse("durable-agents/{id}", "200").parse(read)).toEqual(actor);
+  const modal = await f.create({ goldenId: f.goldens.a1 }, "modal-actor");
+  const list = ops.list.output.parse(await (await f.request(ops.list.route.path, f.owner))?.json());
+  expect(publishedGetResponse("durable-agents", "200").parse(list)).toEqual(list);
+  expect(list.agents).toHaveLength(2);
+  expect(list.agents).toEqual(expect.arrayContaining([actor, modal]));
   await f.db.query("update launch_templates set status='deleted' where id=$1", [f.templateId]);
   const resolve = (archived: boolean) => durableSource(f.sql, actor.orgId, actor.ownerId, saved, archived);
   await expect(resolve(false)).rejects.toMatchObject({ code: "not_found" });
   expect(await resolve(true)).toMatchObject({ revision: 3, host: { ...f.next, installationId: f.installationId } });
+});
+
+test("authenticated creation rejects incompatible sources and host mounts before inserting an actor", async () => {
+  const f = await hostFixture();
+  const create = (source: object) =>
+    f.request(ops.create.route.path, f.owner, { externalRef: "actor", entrypoint: ["node"], ...source });
+  for (const invalid of [
+    { ...f.source, provider: "boat" },
+    { provider: f.source.provider, goldenId: f.goldens.a1 },
+    { ...f.source, templateId: f.otherTemplate },
+    { ...f.source, stateDir: "/tmp/state" },
+    { ...f.source, stateDir: "/root/data" },
+  ]) {
+    const reply = await create(invalid);
+    expect(reply?.status).toBe(400);
+    expect(publishedFailure().parse(await reply?.json())).toMatchObject({ error: { code: "invalid" } });
+  }
+  expect((await f.store.list(f.people.org)).rows).toHaveLength(0);
+  const modal = await create({ provider: "modal", goldenId: f.goldens.a1, stateDir: "/tmp/state" });
+  expect(modal?.status).toBe(201);
+  expect(ops.create.output.parse(await modal?.json()).stateDir).toBe("/tmp/state");
 });
 
 test("host admission rejects mixed sources and invalid or incompatible template placements", async () => {
@@ -369,25 +395,24 @@ const hostMove = (templateId: string, from: number, to: number, expectedGenerati
 });
 
 test("disabled placement refuses authenticated host creation without inserting an actor", async () => {
-  const f = await hostFixture();
+  const f = await hostFixture(false);
   const reply = await f.request(ops.create.route.path, f.owner, {
     ...f.source,
     externalRef: "disabled-host",
     entrypoint: ["/opt/actor"],
     stateDir: "/data/actor",
   });
-  const supported = capabilities(f.source.provider).durableVolume;
-  expect(reply?.status).toBe(supported ? 503 : 400);
-  expect(await reply?.json()).toMatchObject({ error: { code: supported ? "unavailable" : "invalid" } });
+  expect(reply?.status).toBe(503);
+  expect(publishedFailure().parse(await reply?.json())).toMatchObject({ error: { code: "unavailable" } });
   expect((await f.store.list(f.people.org)).rows).toHaveLength(0);
 });
 
 test("disabled placement preserves host actor updates, event replay and owner archive", async () => {
-  const f = await hostFixture();
+  const f = await hostFixture(false);
   const { id } = await f.createHost(1);
   const path = ops.get.route.path.replace("{id}", id);
   const update = await f.request(`${path}/accounts`, f.owner, { orgSubscriptionAccess: true });
-  expect(await update?.json()).toMatchObject({ id, orgSubscriptionAccess: true });
+  expect(ops.updateAccounts.output.parse(await update?.json())).toMatchObject({ id, orgSubscriptionAccess: true });
   const event = { type: "wake", idempotencyKey: crypto.randomUUID(), payload: null };
   const send = async () =>
     ops.enqueueEvent.output.parse(await (await f.request(`${path}/events`, f.owner, event))?.json());
@@ -438,8 +463,8 @@ test("only the owner can compare and swap a host snapshot, including after the o
   expect((await apply(move(2, 3, 1)))?.status).toBe(409);
   const response = await apply(forward);
   expect(response?.status).toBe(200);
-  const moved = await response?.json();
-  expect(Object.keys(moved as object).sort()).toEqual(Object.keys(ops.updateImage.output.shape).sort());
+  const moved = ops.updateImage.output.parse(await response?.json());
+  expect(publishedResponse("durable-agents/{id}/image").parse(moved)).toEqual(moved);
   expect(moved).toMatchObject({ id: actor.id, templateRevision: 3, generation: 0, status: "sleeping" });
   const version = async () => (await f.db.query("select xmin::text from durable_agents where id=$1", [actor.id])).rows;
   const applied = await version();

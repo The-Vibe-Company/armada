@@ -12,6 +12,7 @@ import {
   durableActorHttpRoutes,
 } from "@armada/core/durable-agents";
 import { capabilities } from "@armada/core/machine-capabilities";
+import { parseDockerDurableVolume } from "../src/docker-durable-volume.ts";
 
 const id = "abc12345-0000-4000-8000-000000000001";
 const orgId = "abc12345-0000-4000-8000-000000000002";
@@ -58,16 +59,51 @@ test("both entry points share the actor HTTP protocol", () => {
 });
 
 test("durable volumes are available only on providers with the capability", () => {
-  expect(capabilities("modal").durableVolume).toBe(true);
-  expect(() => assertDurableVolumeSupported("modal")).not.toThrow();
-  for (const provider of ["boat", "docker"] as const) {
-    expect(capabilities(provider).durableVolume).toBe(false);
-    expect(() => assertDurableVolumeSupported(provider)).toThrow("does not support durable volumes");
-    expect(create.input.body.safeParse({ ...createRequest, provider }).success).toBe(false);
+  for (const provider of ["modal", "docker"] as const) {
+    expect(capabilities(provider).durableVolume).toBe(true);
+    expect(() => assertDurableVolumeSupported(provider)).not.toThrow();
   }
+  expect(() => assertDurableVolumeSupported("boat")).toThrow("does not support durable volumes");
+  expect(create.input.body.safeParse({ ...createRequest, provider: "boat" }).success).toBe(false);
+  expect(get.output.safeParse({ ...agent, provider: "boat" }).success).toBe(false);
 });
 
 describe("durable agent creation", () => {
+  const host = {
+    provider: "docker",
+    templateId: id,
+    externalRef: "counter",
+    entrypoint: ["node", "actor.mjs"],
+  } satisfies CreateDurableAgentRequest;
+
+  test("a host requires a template and returns the pinned revision without a golden", () => {
+    expect(create.input.body.parse(host)).toMatchObject({ ...host, stateDir: agent.stateDir });
+    for (const invalid of [
+      { ...host, provider: "boat" },
+      { ...createRequest, provider: host.provider },
+      { ...host, goldenId: id },
+      { ...host, hostId: id },
+      { ...host, snapshotId: id },
+    ])
+      expect(create.input.body.safeParse(invalid).success).toBe(false);
+    const pinned = { ...agent, ...host, goldenId: null, templateRevision: 1 };
+    expect(get.output.parse(pinned)).toEqual(pinned);
+    for (const change of [{ goldenId: id }, { templateRevision: null }, { templateId: null }, { stateDir: "/tmp" }])
+      expect(get.output.safeParse({ ...pinned, ...change }).success).toBe(false);
+  });
+
+  test("host creation and daemon descriptors share mount exclusions without restricting Modal", () => {
+    for (const stateDir of ["/tmp/state", "/root/data", "/var", "/var/run", "/var/tmp/a", "/var/lock", "/.dockerenv"]) {
+      expect(create.input.body.safeParse({ ...host, stateDir }).success).toBe(false);
+      expect(parseDockerDurableVolume({ actorId: id, mountPath: stateDir, initialize: true })).toBeUndefined();
+      expect(create.input.body.safeParse({ ...createRequest, stateDir }).success).toBe(true);
+    }
+    for (const stateDir of ["/rooted/data", "/var/runtime", "/tmp-data", agent.stateDir]) {
+      expect(create.input.body.safeParse({ ...host, stateDir }).success).toBe(true);
+      expect(parseDockerDurableVolume({ actorId: id, mountPath: stateDir, initialize: true })).toBeDefined();
+    }
+  });
+
   test("supplies storage and idle defaults for a golden-backed actor", () => {
     expect(create.input.body.parse(createRequest)).toEqual({
       ...createRequest,

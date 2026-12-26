@@ -150,7 +150,7 @@ export function DurableAgentDetail({
           trigger="Archive"
           triggerLabel={`Archive ${agent.externalRef}`}
           title={`Archive ${agent.externalRef}?`}
-          description="Its queued events fail, its alarms are canceled, its sandbox stops and its state volume is removed. This cannot be undone."
+          description="Queued events fail and alarms are canceled. Armada stops the sandbox and permanently deletes its state volume in the background. For Docker agents, cleanup waits until the host reconnects if it is offline. This cannot be undone."
           confirm="Archive agent"
           pendingLabel="Archiving…"
           successFocusId={`durable-agent-${agent.id}-status`}

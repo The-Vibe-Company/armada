@@ -47,7 +47,7 @@ test("machine capabilities match the approved runtime provider matrix", () => {
       sizeResources: "none",
       idleStop: false,
       resumeAfterStop: true,
-      durableVolume: false,
+      durableVolume: true,
       sizes: [],
     },
   });

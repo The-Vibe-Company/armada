@@ -131,13 +131,19 @@ the [direct Armada server origin](dave-onboarding.md). All methods accept an opt
 `org` selector and the standard request options. For a scoped token, omit `org` or use
 its organization UUID.
 
+For Docker, follow the [counter quickstart](durable-docker-quickstart.md) or
+[create a Docker template](api/README.md#docker-templates-for-durable-agents).
+This example assumes revisions 1 and 2 each pin a ready snapshot on the same
+trusted installation with an actor in the `triage` repository directory.
+The [coordinator smoke](../scripts/durable-docker-smoke/README.md) uses test images.
+
 ```ts
 const { id } = await client.durableAgents.create({
   externalRef: "triage",
-  provider: "modal",
+  provider: "docker",
   templateId,
   templateRevision: 1,
-  entrypoint: ["/usr/bin/node", "/app/actor.mjs"],
+  entrypoint: ["node", "/home/user/triage/actor.mjs"],
 });
 const { agents } = await client.durableAgents.list();
 const agent = await client.durableAgents.get({ id });
@@ -152,9 +158,12 @@ const event = await client.durableAgents.send({
 });
 ```
 
-Creation registers a sleeping agent from either a snapshot UUID (`goldenId`) or a launch
-template UUID (`templateId`, optionally pinned with `templateRevision`). The provider must
-support durable volumes. The entrypoint takes an executable followed by zero or more arguments. The server
+`CreateDurableAgentRequest` accepts a launch template UUID (`templateId`, optionally pinned
+with `templateRevision`) for Docker and Modal. Only Modal also accepts `goldenId`.
+Docker receipts always include a pinned revision and `goldenId: null`. Lists can contain both
+providers. An old daemon without volume support returns `400 invalid` and disabled placement
+returns `503 unavailable`. The host operator can read state and runtime secrets.
+Keep credentials out of snapshots and the entrypoint, which takes an executable and its arguments. The server
 defaults to `/var/lib/armada-state` and a 45-second idle timeout. Optional
 `allowedChildTemplates` lists permitted child template UUIDs. After an uncertain create,
 check the list for the agent's external reference before submitting again.
@@ -171,8 +180,8 @@ detached, idle agent to another explicit revision of the same template
 agents, returning the updated `UpdateDurableAgentImageResponse`. It is **owner-only**
 (non-owner organization admins receive 403 `forbidden`) and uses compare-and-set on both
 `expectedGeneration` and `expected`. The target snapshot must be active, visible to the owner,
-ready, and in the same provider, Modal workspace, app and environment as the current snapshot;
-template updates must also keep all non-snapshot revision fields unchanged unless
+ready, and on the original Docker host installation or in the same Modal workspace, app and environment.
+Template updates must also keep all non-snapshot revision fields unchanged unless
 `allowDefinitionChange: true`, which accepts a revision whose `secrets`, `variables`, `model` or
 `reasoningEffort` differ (the owner must be able to use the target's secrets and variables; other
 changed fields are refused by name, see the API reference). Status, volume,
@@ -187,7 +196,8 @@ CAS).
 character idempotency key before sending and reuse it with the same agent, organization
 and event body after uncertain delivery. `archive({ id })` returns an archived receipt and
 schedules permanent removal of the state volume. Owners and organization admins can send
-events and archive agents.
+events and archive agents. Keep the original Docker installation online for cleanup.
+If initialized state disappears, the wake fails. Changing revisions cannot restore it.
 
 ### Stream sandbox events
 

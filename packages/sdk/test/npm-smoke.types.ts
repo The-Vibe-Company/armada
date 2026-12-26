@@ -2,6 +2,7 @@ import {
   type ArchiveDurableAgentResponse,
   Armada,
   ArmadaClient,
+  type CreateDurableAgentRequest,
   type CreateDurableAgentResponse,
   type DeleteDockerSnapshotResult,
   type EnqueueDurableAgentEventResponse,
@@ -142,6 +143,21 @@ const createDurable = () =>
     templateId: "template-id",
     entrypoint: ["/usr/bin/node", "/app/worker.mjs"],
   });
+export const createDurableHost = () =>
+  durable.create({
+    externalRef: "counter",
+    provider: "docker",
+    templateId: "template-id",
+    templateRevision: 1,
+    entrypoint: ["node", "/home/user/counter/actor.mjs"],
+  });
+export type DurableProviders = Assert<Equal<CreateDurableAgentRequest["provider"], "modal" | "docker">>;
+export type DurableGoldenProvider = Assert<
+  Equal<Extract<CreateDurableAgentRequest, { goldenId: string }>["provider"], "modal">
+>;
+type HostAgent = Extract<CreateDurableAgentResponse, { provider: "docker" }>;
+export type DurableHostTemplate = Assert<Equal<HostAgent["templateId"], string>>;
+export type DurableHostGolden = Assert<Equal<HostAgent["goldenId"], null>>;
 const listDurable = () => durable.list({ org: "team" });
 const getDurable = () => durable.get({ id: "agent-id" });
 const configureDurable = () =>

@@ -31,6 +31,10 @@ ORG=ORG_UUID
 armada host ls --org "$ORG" --json
 ```
 
+Refresh the list until the selected host reports `resources.capacity` greater
+than `running` before creating the first agent. The first automatic resource
+sample can show zero slots on a newly registered host.
+
 Omitting `snapshotId` selects the official image. The template requires a harness
 name, but this actor needs no model account, GitHub account or extra packages.
 
