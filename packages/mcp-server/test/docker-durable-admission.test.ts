@@ -186,7 +186,16 @@ async function capacityFixture(capacity = 1, snapshot = false) {
       await tx.query("select 1 from docker_hosts where id=$1 for update", [hostId]);
       await admitDockerCapacity(tx, hostId, id);
     });
-  return { ...f, hosts, hostToken, issuer, running, ordinary, handoff, recheck };
+  const poll = async () => {
+    const hostScope = [hostToken, f.host.installationId, "4.0.0", false, undefined, 1] as const;
+    const telemetry = [undefined, undefined, [], undefined] as const;
+    const features = [false, false, false, true, undefined] as const;
+    const support = { supportsDurableVolume: true, createBootstrap: true };
+    const reply = await hosts.pollHost(...hostScope, ...telemetry, ...features, support);
+    expect(reply.allocationBootstrap === undefined).toBe(true);
+    return reply.job;
+  };
+  return { ...f, hosts, hostToken, issuer, running, ordinary, handoff, recheck, poll };
 }
 
 test("a wake commits one private tainted sandbox, the exact Machine binding and an encrypted Docker launch", async () => {
@@ -562,6 +571,7 @@ test.each(["detach", "confirmed stop", "authenticated cleanup"])(
     const f = await capacityFixture();
     const { id } = await f.admit();
     await f.handoff(id);
+    const delivered = end === "authenticated cleanup" ? await f.poll() : undefined;
     await f.store.transaction(async (tx) => {
       const actor = (await f.store.read(tx, f.actor, true))!;
       expect(await failDockerStartup(tx, id, 1, "docker_host_retired", "Host retired")).toBe(true);
@@ -576,10 +586,8 @@ test.each(["detach", "confirmed stop", "authenticated cleanup"])(
     await expect(f.recheck()).rejects.toMatchObject({ code: "host_full" });
     await expect(f.hosts.setLimits(f.issuer, f.host.hostId, { cpus: 1 })).rejects.toMatchObject({ code: "conflict" });
     if (end === "authenticated cleanup") {
-      const { rows } = await f.db.query<{ request_id: string }>(
-        "select request_id from docker_host_jobs where bound_operation='create'",
-      );
-      await f.hosts.cleaned(f.hostToken, f.host.installationId, { requestId: rows[0]!.request_id });
+      expect(delivered?.operation).toBe("create");
+      await f.hosts.cleaned(f.hostToken, f.host.installationId, { requestId: delivered!.requestId });
     } else {
       await f.store.transaction(async (tx) => {
         const actor = (await f.store.read(tx, f.actor, true))!;
@@ -717,21 +725,12 @@ async function launchFixture(snapshot = true) {
   });
   onTestFinished(() => stub.mockRestore());
   const f = await capacityFixture(1, snapshot);
-  const { db, sql, jobs, actor, store, host, hosts, hostToken } = f;
+  const { db, sql, jobs, actor, store, host, hosts, hostToken, poll } = f;
   const worker = crypto.randomUUID();
   await store.transaction((tx) => store.updateAccounts(tx, actor, { orgSubscriptionAccess: false }));
   const { id } = await f.admit();
   const authority = createRuntimeEnrolments(sql, ENCRYPTION_KEY);
   const manifest = { runtime: { sha256: "b".repeat(64), bytes: 42 }, harnesses: {} };
-  const poll = async () => {
-    const hostScope = [hostToken, host.installationId, "4.0.0", false, undefined, 1] as const;
-    const telemetry = [undefined, undefined, [], undefined] as const;
-    const features = [false, false, false, true, undefined] as const;
-    const support = { supportsDurableVolume: true, createBootstrap: true };
-    const reply = await hosts.pollHost(...hostScope, ...telemetry, ...features, support);
-    expect(reply.allocationBootstrap === undefined).toBe(true);
-    return reply.job;
-  };
   const machineId = hash(id);
   const ack = (intent: { requestId: string; operation: string }) =>
     hosts.complete(hostToken, host.installationId, {
