@@ -1,4 +1,5 @@
 import type { SandboxStatus, Sql } from "@armada/core";
+import { cancelDockerLaunchMailbox } from "./docker-launch-mailbox.ts";
 import type { Actor } from "./durable-agents-store.ts";
 import type { createJobsStore } from "./jobs/store.ts";
 import { requireGenerationHeadroom } from "./sandbox-activity.ts";
@@ -105,6 +106,7 @@ export async function enqueueBackingStop(
     generation = moved.generation;
   }
   const { hostId, installationId, ownerId, orgId, machineGeneration, daemonGeneration, machineId } = target;
+  await cancelDockerLaunchMailbox(tx, sandboxId, machineGeneration);
   const payload: DurableDockerStop = {
     durableDocker: target.id,
     hostId,
