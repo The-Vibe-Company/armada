@@ -29,6 +29,7 @@ import {
 import { createDockerMachineGenerationBindings } from "../src/docker-machine-bindings.ts";
 import { createDockerSandboxControls } from "../src/docker-sandbox-controls.ts";
 import { SNAPSHOT_COLUMNS } from "../src/docker-snapshot-data.ts";
+import { durableStore } from "../src/durable-agents-store.ts";
 import { createResumeJob } from "../src/jobs/resume.ts";
 import type { Job, JobKind } from "../src/jobs/runner.ts";
 import { createStopJob } from "../src/jobs/stop.ts";
@@ -4369,7 +4370,7 @@ test("only the exact template checkpoint carries queued Docker messages into the
   await sql.query("delete from jobs where sandbox_id=$1 and kind='turn_dispatch'", [a.sandboxId]);
 });
 
-async function bindDockerActor(a: Awaited<ReturnType<typeof boundFixture>>, initialized = false) {
+async function bindDockerActor(a: Awaited<ReturnType<typeof boundFixture>>, initialized = false, attached = true) {
   const { sandboxId, owner, hostId, installationId } = a;
   const actorId = randomUUID();
   const template = randomUUID();
@@ -4384,21 +4385,40 @@ async function bindDockerActor(a: Awaited<ReturnType<typeof boundFixture>>, init
     `insert into durable_agents(id,org_id,owner_id,external_ref,volume_name,entrypoint,actor_token_hash,
        provider,template_id,template_revision,docker_host_id,docker_installation_id,docker_volume_initialized,
        status,active_sandbox_id,generation,state_dir)
-     values($1,$2,$3,'worker',$1::uuid::text,'["run"]',repeat('a',64),'docker',$4,1,$5,$6,$7,'waking',$8,3,'/var/lib/state')`,
-    [actorId, owner.orgId, owner.userId, template, hostId, installationId, initialized, sandboxId],
+     values($1,$2,$3,'worker',$1::uuid::text,'["run"]',repeat('a',64),'docker',$4,1,$5,$6,$7,$8,$9,$10,'/var/lib/state')`,
+    [
+      actorId,
+      owner.orgId,
+      owner.userId,
+      template,
+      hostId,
+      installationId,
+      initialized,
+      attached ? "waking" : "sleeping",
+      attached ? sandboxId : null,
+      attached ? 3 : 0,
+    ],
   );
   return actorId;
 }
 
-async function durableMailbox(initialized = false, snapshot = false) {
-  const a = snapshot ? await snapshotMachineFixture() : await machineCreateFixture();
+type PriorDockerActor = Awaited<ReturnType<typeof fixture>> & { actorId: string };
+async function durableMailbox(initialized = false, snapshot = false, prior?: PriorDockerActor) {
+  const a = snapshot ? await snapshotMachineFixture() : await machineCreateFixture(prior);
   const { sandboxId, owner, installationId, hostToken } = a;
   await sql.query(
     `update sandboxes set visibility='private',access_owner_id=owner_id,application_secret_tainted=true,
       model='gpt-5.4',reasoning_effort='high' where id=$1`,
     [sandboxId],
   );
-  const actorId = await bindDockerActor(a, initialized);
+  const actorId = prior?.actorId ?? (await bindDockerActor(a, initialized));
+  const actorGeneration = prior ? 4 : 3;
+  if (prior)
+    await sql.query("update durable_agents set status='waking',generation=$3,active_sandbox_id=$2 where id=$1", [
+      actorId,
+      sandboxId,
+      actorGeneration,
+    ]);
   const epoch = async (userId: string) =>
     (
       await sql.query<{ e: string }>("select epoch::text e from mcp_actor_epochs where org_id=$1 and user_id=$2", [
@@ -4415,7 +4435,7 @@ async function durableMailbox(initialized = false, snapshot = false) {
     {
       orgId: owner.orgId,
       ownerId: owner.userId,
-      actorGeneration: 3,
+      actorGeneration,
       issuerFence,
       durableActor: { actorId, stateDir: "/var/lib/state" },
     },
@@ -4483,13 +4503,17 @@ async function durableMailbox(initialized = false, snapshot = false) {
   return { ...a, actorId, launch, create, poll, evidence, cancel, complete, reportAllocation, receipt, volume };
 }
 
-async function partialFixture(stage: "reserved" | "queued" | "picked" = "picked", initialized = false) {
-  const a = await durableMailbox(initialized, initialized);
+async function partialFixture(
+  stage: "reserved" | "queued" | "picked" = "picked",
+  initialized = false,
+  prior?: PriorDockerActor,
+) {
+  const a = await durableMailbox(initialized, initialized, prior);
   const owner = {
     id: a.actorId,
     orgId: a.owner.orgId,
     ownerId: a.owner.userId,
-    generation: 3,
+    generation: prior ? 4 : 3,
     status: "waking" as const,
     activeSandboxId: a.sandboxId,
     dockerHostId: a.hostId,
@@ -4756,6 +4780,281 @@ test("durable compensation never treats lost original evidence as an undispatche
   expect(await a.reconcile()).toBe("pending");
   await sql.query("delete from docker_host_jobs where request_id=$1", [a.generation]);
   expect(await a.reconcile()).toBe("unknown");
+});
+
+async function archiveMailbox(a: Awaited<ReturnType<typeof durableMailbox>>, generation = 4) {
+  const scope = { id: a.actorId, orgId: a.owner.orgId, generation };
+  await sql.query("update durable_agents set status='archived',generation=$2 where id=$1", [scope.id, generation]);
+  const remove = (mailbox = store, current = scope, allowed = true) =>
+    mailbox.deleteDurableVolume(current, async () => allowed);
+  const requestId = dockerMachineJobId(a.generation, "deleteDurableVolume");
+  const ack = { requestId, outcome: "completed" as const };
+  return { scope, remove, requestId, ack };
+}
+
+async function sleepingDockerActor() {
+  const { a, request, run, poll, complete, creation } = await durableStopFixture();
+  expect(await request(1)).toBe("pending");
+  for (const phase of ["stop", "delete"] as const) {
+    await run();
+    const job = await poll();
+    expect(job?.operation).toBe(phase);
+    await complete(job!.requestId);
+  }
+  await run();
+  expect(await request(2)).toBe("removed");
+  await sql.query("update durable_agents set active_sandbox_id=null,status='sleeping' where id=$1", [a.actorId]);
+  expect(await poll()).toBeNull();
+  return { ...a, creation };
+}
+
+test("durable archive settles an actor never attached to a backing without granting host work", async () => {
+  const a = await boundFixture();
+  const id = await bindDockerActor(a, false, false);
+  const scope = { id, orgId: a.owner.orgId, generation: 1 };
+  await sql.query("update durable_agents set status='archived',generation=1 where id=$1", [id]);
+  expect(await store.deleteDurableVolume(scope, async () => true)).toBe(true);
+  await sql.query("update durable_agents set docker_volume_initialized=true where id=$1", [id]);
+  expect(await store.deleteDurableVolume(scope, async () => true)).toBe(false);
+  expect((await sql.query("select 1 from docker_host_jobs where host_id=$1", [a.hostId])).rows).toEqual([]);
+});
+
+test("durable archive keeps a detached receipt for the reclaimed archive wake after the cutoff", async () => {
+  const a = await sleepingDockerActor();
+  const jobs = createJobsStore(sql, key);
+  const actors = durableStore(sql, key, jobs);
+  const scope = { id: a.actorId, orgId: a.owner.orgId, generation: 4 };
+  await actors.transaction(async (tx) => actors.archive(tx, (await actors.read(tx, scope, true))!));
+  const worker = randomUUID();
+  const claim = (await jobs.claim("durable_wake", worker, 30, 1))!;
+  const remove = (job: Job) =>
+    store.deleteDurableVolume(scope, async (tx) => (await jobs.inspect(job, worker, tx)) === "dispatch");
+  await sql.query("update jobs set lease_until=now() where id=$1", [claim.id]);
+  expect(await remove(claim)).toBe(false);
+  expect(await a.poll()).toBeNull();
+  const reclaimed = (await jobs.claim("durable_wake", worker, 30, 1))!;
+  const deletion = await a.poll("1", async () => {
+    await store.revoke(a.actor, a.hostId);
+    expect(await remove(reclaimed)).toBe(false);
+  });
+  expect(deletion?.operation).toBe("deleteDurableVolume");
+  const ack = { requestId: deletion!.requestId, outcome: "completed" as const };
+  expect(await a.reportAllocation(ack)).toBe(200);
+  await sql.query("update docker_host_jobs set completed_at='1999-01-01' where host_id=$1", [a.hostId]);
+  await pruneCompletedDockerHostJobs(sql, new Date(Date.UTC(2000, 0, 1)));
+  expect(await remove(reclaimed)).toBe(true);
+  expect(await jobs.complete(reclaimed, worker, { status: "done" })).toBe(true);
+  expect(await a.reportAllocation(ack)).toBe(200);
+});
+
+test("durable archive accepts exact pressure cleanup but never treats a failed volume deletion as success", async () => {
+  const { a } = await durableStopFixture();
+  const { remove, ack } = await archiveMailbox(a);
+  expect(await remove()).toBe(false);
+  expect(await a.poll()).toBeNull();
+  await store.cleaned(a.hostToken, a.installationId, { requestId: a.generation, cleanupReason: "disk_pressure" });
+  expect(await remove()).toBe(false);
+  expect((await a.poll())?.requestId).toBe(ack.requestId);
+  expect(await a.reportAllocation({ ...ack, outcome: "failed" })).toBe(200);
+  expect(await remove()).toBe(false);
+  expect(await a.reportAllocation(ack)).toBe(401);
+  expect(await a.poll()).toBeNull();
+  expect((await sql.query("select active_sandbox_id from durable_agents where id=$1", [a.actorId])).rows).toEqual([
+    { active_sandbox_id: a.sandboxId },
+  ]);
+});
+
+test("durable archive preserves the compensating delete anchor after authenticated pressure cleanup", async () => {
+  const a = await partialFixture();
+  await a.fence();
+  expect(await a.reconcile()).toBe("pending");
+  expect((await a.poll())?.requestId).toBe(a.deletion);
+  expect(await a.report()).toBe(200);
+  await store.cleaned(a.hostToken, a.installationId, { requestId: a.generation, cleanupReason: "disk_pressure" });
+  const { remove, ack } = await archiveMailbox(a);
+  expect(await remove()).toBe(false);
+  expect((await a.poll())?.requestId).toBe(ack.requestId);
+  expect(await a.reportAllocation(ack)).toBe(200);
+  expect(await remove()).toBe(true);
+});
+
+test("durable archive still recognizes a confirmed compensation if the original machine ID arrives later", async () => {
+  const a = await partialFixture();
+  await a.fence();
+  expect(await a.reconcile()).toBe("pending");
+  expect((await a.poll())?.requestId).toBe(a.deletion);
+  expect(await a.report()).toBe(200);
+  const { remove, ack } = await archiveMailbox(a);
+  expect(await remove()).toBe(false);
+  expect((await a.poll())?.requestId).toBe(ack.requestId);
+  expect(await a.reportAllocation()).toBe(200);
+  expect(await a.reportAllocation(ack)).toBe(200);
+  expect(await remove()).toBe(true);
+});
+
+test("durable archive uses the removed generation through sleep, a cancelled wake and the retention cutoff", async () => {
+  const a = await sleepingDockerActor();
+  const later = await partialFixture("queued", false, a);
+  await later.fence();
+  expect(await later.reconcile()).toBe("undispatched");
+  await sql.query("update durable_agents set status='error',active_sandbox_id=null where id=$1", [a.actorId]);
+  await sql.query("update docker_host_jobs set completed_at='1999-01-01' where host_id=$1", [a.hostId]);
+  await pruneCompletedDockerHostJobs(sql, new Date(Date.UTC(2000, 0, 1)));
+  const { remove, requestId, ack } = await archiveMailbox(a, 5);
+  await sql.query("update launch_templates set status='deleted' where org_id=$1", [a.owner.orgId]);
+  await sql.query("update docker_hosts set last_seen_at='1999-01-01',max_sandboxes=1 where id=$1", [a.hostId]);
+  expect(await remove()).toBe(false);
+  await store.revoke(a.actor, a.hostId);
+  await sql.query("delete from members where user_id in ($1,$2)", [a.owner.userId, a.actor.userId]);
+  await denied(store.poll(a.hostToken, a.installationId));
+  const job = await a.poll();
+  expect(job).toMatchObject({ operation: "deleteDurableVolume", requestId });
+  expect(job?.request).toEqual(a.creation!.request);
+  expect(await a.reportAllocation(ack)).toBe(200);
+  expect(await remove()).toBe(true);
+  await denied(store.poll(a.hostToken, a.installationId));
+});
+
+test("durable archive requires the newest picked-up create to be compensated before shipping its own descriptor", async () => {
+  const first = await sleepingDockerActor();
+  const a = await partialFixture("picked", false, first);
+  expect(a.creation?.request.durableVolume?.initialize).toBe(false);
+  expect(await a.report(a.generation, "failed")).toBe(200);
+  const { remove, requestId, ack } = await archiveMailbox(a, 5);
+  expect(await remove()).toBe(false);
+  expect(await a.poll()).toBeNull();
+  const archived = { ...a.current, status: "archived" as const, generation: 5 };
+  expect(await a.reconcile(archived)).toBe("pending");
+  expect((await a.poll())?.requestId).toBe(a.deletion);
+  expect(await a.report()).toBe(200);
+  expect(await a.reconcile(archived)).toBe("removed");
+  await sql.query("update docker_host_jobs set completed_at='1999-01-01' where host_id=$1", [a.hostId]);
+  await pruneCompletedDockerHostJobs(sql, new Date(Date.UTC(2000, 0, 1)), 1);
+  expect(await remove()).toBe(false);
+  const job = await a.poll();
+  expect(job?.requestId).toBe(requestId);
+  expect(job?.request).toEqual(a.creation!.request);
+  expect(await a.reportAllocation(ack)).toBe(200);
+  expect(await remove()).toBe(true);
+});
+
+test.each(["reserved", "queued"] as const)(
+  "durable archive settles a fenced %s backing only with its original binding",
+  async (stage) => {
+    const a = await partialFixture(stage);
+    await a.fence();
+    expect(await a.reconcile()).toBe("undispatched");
+    const { remove, scope } = await archiveMailbox(a);
+    expect(await remove(store, scope, false)).toBe(false);
+    expect(await remove()).toBe(true);
+    expect(await a.poll()).toBeNull();
+    await sql.query("delete from docker_machine_bindings where sandbox_id=$1", [a.sandboxId]);
+    expect(await remove()).toBe(false);
+  },
+);
+
+test("durable archive rechecks a held poll on downgrade and accepts the original receipt after revocation", async () => {
+  const a = await sleepingDockerActor();
+  const { remove, ack } = await archiveMailbox(a);
+  const held = await a.poll("1", async () => {
+    expect(await remove()).toBe(false);
+    expect(await a.poll("0")).toBeNull();
+  });
+  expect(held).toBeNull();
+  expect(await a.reportAllocation(ack)).toBe(401);
+  expect((await a.poll())?.requestId).toBe(ack.requestId);
+  await store.revoke(a.actor, a.hostId);
+  await denied(store.poll(a.hostToken, a.installationId));
+  expect(await a.reportAllocation(ack)).toBe(200);
+  expect(await remove()).toBe(true);
+});
+
+test("durable archive requires the exact stop and delete receipts even after the runner recorded removal", async () => {
+  const a = await sleepingDockerActor();
+  const { remove, ack } = await archiveMailbox(a);
+  const changeProof = (operation: "stop" | "delete", invalid: boolean) =>
+    sql.query("update docker_host_jobs set cancelled_at=case when $2 then completed_at end where request_id=$1", [
+      dockerMachineJobId(a.generation, operation),
+      invalid,
+    ]);
+  expect(await remove()).toBe(false);
+  await changeProof("stop", true);
+  expect(await a.poll()).toBeNull();
+  await changeProof("stop", false);
+  expect((await a.poll())?.requestId).toBe(ack.requestId);
+  await changeProof("delete", true);
+  expect(await a.reportAllocation(ack)).toBe(401);
+  expect(await remove()).toBe(false);
+  await changeProof("delete", false);
+  expect(await a.reportAllocation(ack)).toBe(200);
+  expect(await remove()).toBe(true);
+});
+
+test("durable archive validates claim, tombstone, owner, installation and machine generation at every handoff", async () => {
+  const a = await sleepingDockerActor();
+  const scope = { id: a.actorId, orgId: a.owner.orgId, generation: 3 };
+  expect(await store.deleteDurableVolume(scope, async () => true)).toBe(false);
+  const { remove, requestId, ack } = await archiveMailbox(a);
+  expect(await remove(store, scope)).toBe(false);
+  scope.generation++;
+  expect(await remove(store, { ...scope, orgId: randomUUID() })).toBe(false);
+  expect(await remove(store, scope, false)).toBe(false);
+  expect(await a.poll()).toBeNull();
+  expect(await remove()).toBe(false);
+  await sql.query("update durable_agents set generation=5 where id=$1", [a.actorId]);
+  expect(await a.poll()).toBeNull();
+  await sql.query("update durable_agents set generation=4 where id=$1", [a.actorId]);
+  expect((await a.poll())?.requestId).toBe(requestId);
+  const other = await fixture();
+  await denied(store.complete(other.hostToken, other.installationId, ack));
+  await denied(store.complete(a.hostToken, other.installationId, ack));
+  await denied(store.cleaned(a.hostToken, a.installationId, { requestId }));
+  await sql.query("update durable_agents set status='sleeping' where id=$1", [a.actorId]);
+  expect(await a.reportAllocation(ack)).toBe(401);
+  await sql.query("update durable_agents set status='archived' where id=$1", [a.actorId]);
+  await sql.query("update docker_host_jobs set bound_actor_id=$2 where request_id=$1", [requestId, a.actor.userId]);
+  expect(await a.reportAllocation(ack)).toBe(401);
+  await sql.query("update docker_host_jobs set bound_actor_id=$2 where request_id=$1", [requestId, a.owner.userId]);
+  await createDockerMachineGenerationBindings(sql, a).bind({ sandboxId: a.sandboxId, generation: 2 });
+  expect(await a.reportAllocation(ack)).toBe(401);
+  expect(await remove()).toBe(false);
+  expect((await sql.query("select outcome from docker_host_jobs where request_id=$1", [requestId])).rows).toEqual([
+    { outcome: null },
+  ]);
+});
+
+test("durable archive replays a compensated create across lost intent, pickup, ACK and wake commits", async () => {
+  const a = await partialFixture("picked", true);
+  await a.fence();
+  await a.reconcile();
+  const { remove, requestId, ack } = await archiveMailbox(a);
+  expect(await remove()).toBe(false);
+  expect((await a.poll())?.requestId).toBe(a.deletion);
+  expect(await a.report()).toBe(200);
+  const lost = failDockerJobCommit(requestId, null);
+  await expect(remove(lost.faultingStore)).rejects.toMatchObject({ cause: lost.failure });
+  expect(await a.poll()).toBeNull();
+  expect(await remove()).toBe(false);
+  expect(await a.reportAllocation(ack)).toBe(401);
+  await expect(a.poll("1", undefined, lost.faultingStore)).rejects.toThrow("Poll returned 503");
+  expect(await a.reportAllocation(ack)).toBe(401);
+  const deletion = await a.poll();
+  expect(deletion).toMatchObject({ operation: "deleteDurableVolume", requestId });
+  expect(deletion?.request).toEqual(a.creation!.request);
+  expect(await remove()).toBe(false);
+  expect(await a.poll()).toEqual(deletion);
+  expect(await a.reportAllocation(ack, failDockerJobCommit(requestId, "completed").faultingStore)).toBe(503);
+  expect(await remove()).toBe(false);
+  expect(await a.poll()).toEqual(deletion);
+  expect(await a.reportAllocation(ack)).toBe(200);
+  const crash = interruptDockerCommit(async () => true);
+  await expect(remove(crash.faultingStore)).rejects.toMatchObject({ cause: crash.failure });
+  expect(await remove(createDockerHostStore(sql, key))).toBe(true);
+  await sql.query("update durable_agents set active_sandbox_id=null where id=$1", [a.actorId]);
+  expect(await a.reportAllocation(ack)).toBe(200);
+  expect(await a.report(requestId, "failed")).toBe(401);
+  expect(await a.poll()).toBeNull();
+  expect(await lifecycle(a.sandboxId)).toMatchObject({ status: "failed", stopped_at: null });
 });
 
 test("durable mailbox negotiates support before a held poll, skips legacy daemons and preserves replay bytes", async () => {
