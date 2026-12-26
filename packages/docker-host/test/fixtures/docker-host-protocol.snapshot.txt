@@ -107,6 +107,9 @@ export type DockerHostJob = {
 } & ({
     operation: "create" | "stop" | "delete";
 } | {
+    operation: "deleteDurableVolume";
+    request: Required<Pick<DockerMachineRequest, "durableVolume">>;
+} | {
     operation: "deletePhysical";
     machineId: string;
 } | {
@@ -122,7 +125,7 @@ export type DockerHostJob = {
     operation: "buildSnapshot";
     build: DockerSnapshotBuildDescriptor;
 });
-export declare function dockerMachineJobId(generation: string, operation: "bootstrap" | "stop" | "delete" | "deletePhysical"): string;
+export declare function dockerMachineJobId(generation: string, operation: "bootstrap" | "stop" | "delete" | "deletePhysical" | "deleteDurableVolume"): string;
 export declare function parseDockerHostJob(value: unknown): DockerHostJob;
 export declare function canonicalDockerHostJob(value: unknown): string;
 
@@ -133,6 +136,11 @@ export interface DockerMachineRequest {
     ttlSeconds: number;
     expiresAt?: number;
     snapshot?: DockerSnapshotBinding;
+    durableVolume?: {
+        actorId: string;
+        mountPath: string;
+        initialize: boolean;
+    };
 }
 
 export interface DockerSnapshotBinding {

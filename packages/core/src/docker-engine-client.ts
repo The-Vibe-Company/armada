@@ -122,9 +122,10 @@ export function createDockerEngineClient(
     },
     post: (path: string, body?: object, allowUnchanged?: boolean) => mutate(path, post(body), allowUnchanged),
     remove: (path: string) => mutate(path, { method: "DELETE" }),
-    archive(id: string, chunks: Iterable<Uint8Array>) {
+    archive(id: string, chunks: Iterable<Uint8Array>, directory = "/home") {
       const source = chunks[Symbol.iterator]();
-      return mutate(`${dockerContainerPath(id)}/archive?path=%2Fhome&copyUIDGID=1&noOverwriteDirNonDir=1`, {
+      const path = `${dockerContainerPath(id)}/archive?path=${encodeURIComponent(directory)}`;
+      return mutate(`${path}&copyUIDGID=1&noOverwriteDirNonDir=1`, {
         method: "PUT",
         headers: { "Content-Type": "application/x-tar" },
         body: new ReadableStream({
