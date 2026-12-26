@@ -10,8 +10,10 @@ import {
 } from "../src/docker-host-store.ts";
 import { createDockerMachineGenerationBindings } from "../src/docker-machine-bindings.ts";
 import { durableStore, hash } from "../src/durable-agents-store.ts";
-import { createJobsStore, pruneCompletedJobs } from "../src/jobs/store.ts";
+import { createJobsStore, pruneCompletedJobs, recordResumeAuthority } from "../src/jobs/store.ts";
 import { retentionMaintenanceJob, seedRetentionMaintenance } from "../src/retention-maintenance.ts";
+import { failDockerStartup, transitionSandbox } from "../src/sandbox-lifecycle.ts";
+import { runDockerStop } from "./docker-stop.fixture.ts";
 import { rowOnlyDatabase } from "./row-only-database.ts";
 import { bunLikeSql, ENCRYPTION_KEY, PUBLIC_URL } from "./support.ts";
 
@@ -30,11 +32,12 @@ type Operation =
   | "restore";
 
 async function fixture() {
-  const { db, people } = await database();
+  const { db, people, openaiCredentialId } = await database();
   const sql = bunLikeSql(db);
   const owner = { orgId: people.org, userId: people.owner };
+  const admin = { orgId: people.org, userId: people.admin };
   const hosts = createDockerHostStore(sql, ENCRYPTION_KEY);
-  const registration = await hosts.issueRegistration({ orgId: people.org, userId: people.admin });
+  const registration = await hosts.issueRegistration(admin);
   const installationId = crypto.randomUUID();
   const { hostId, hostToken } = await hosts.exchangeRegistration(registration.registrationToken, installationId);
   await db.query("update docker_hosts set last_seen_at=now(),supports_durable_volume=true where id=$1", [hostId]);
@@ -131,7 +134,23 @@ async function fixture() {
     await db.query("update durable_agents set status='sleeping',active_sandbox_id=null where id=$1", [actor.id]);
   }
   const prune = (limit?: number) => pruneCompletedDockerHostJobs(sql, cutoff, limit);
-  return { db, sql, owner, hosts, hostId, installationId, hostToken, jobs, actors, actor, backing, detach, prune };
+  return {
+    db,
+    sql,
+    owner,
+    admin,
+    hosts,
+    hostId,
+    installationId,
+    hostToken,
+    jobs,
+    actors,
+    actor,
+    backing,
+    detach,
+    prune,
+    openaiCredentialId,
+  };
 }
 
 test("maintenance keeps a cancelled create for a late host ACK and a non-retaining stop beyond the cutoff", async () => {
@@ -298,6 +317,258 @@ test("the stop and delete receipts include only retries reachable from their exa
   expect(await b.operations()).toEqual(["create", "stop", "stop", "stop", "delete", "delete", "delete"]);
 });
 
+async function snapshotCreate() {
+  const a = await fixture();
+  const { db, owner, hosts, hostId, installationId, hostToken } = a;
+  const snapshot = { id: crypto.randomUUID(), ownerId: owner.userId, visibility: "private" };
+  const b = await a.backing(false, snapshot.id);
+  const target = { sandboxId: b.sandboxId, generation: 1, machineId };
+  const scope = { actor: owner, hostId, installationId };
+  const adapter = () => createDockerHostStore(a.sql, ENCRYPTION_KEY).machine(scope);
+  const poll = () =>
+    hosts.poll(hostToken, installationId, undefined, false, undefined, undefined, null, null, [], null, true, true);
+  const ack = (requestId: string, outcome: "completed" | "failed", id?: string) =>
+    hosts.complete(hostToken, installationId, { requestId, outcome, ...(id && { machineId: id }) });
+  const age = () =>
+    db.query("update docker_host_jobs set completed_at=$2 where bound_sandbox_id=$1 and outcome is not null", [
+      b.sandboxId,
+      old,
+    ]);
+  await hosts.submitMachineCreate(owner, {
+    sandboxId: b.sandboxId,
+    generation: 1,
+    source: { kind: "snapshot", ref: snapshot.id },
+    computeTtlSeconds: 3600,
+    size: null,
+  });
+  const create = await poll();
+  expect(create).toMatchObject({ operation: "create", requestId: b.daemon, request: { snapshot } });
+  return { ...a, ...b, target, scope, adapter, poll, ack, age, original: create!.request };
+}
+
+async function stoppedSnapshot(retryAdminStop = false) {
+  const a = await snapshotCreate();
+  await a.ack(a.daemon, "completed", machineId);
+  const run = () => runDockerStop(a.sql, ENCRYPTION_KEY, a.sandboxId);
+  if (retryAdminStop) {
+    await a.hosts.enqueueStop(a.admin, a.sandboxId, crypto.randomUUID());
+    expect((await run()).status).toBe("retry");
+    const first = await a.poll();
+    expect(first?.requestId).toBe(a.id("stop"));
+    await a.ack(first!.requestId, "failed");
+    expect((await run()).status).toBe("fail");
+  }
+  await a.hosts.enqueueStop(a.owner, a.sandboxId, crypto.randomUUID());
+  expect((await run()).status).toBe("retry");
+  const stop = await a.poll();
+  expect(stop).toMatchObject({ operation: "stop", request: a.original });
+  if (retryAdminStop) expect(stop?.requestId).toBe(dockerMachineJobId(a.id("stop"), "stop"));
+  await a.ack(stop!.requestId, "completed", machineId);
+  expect((await run()).status).toBe("done");
+  expect(await a.adapter().observe(a.target)).toMatchObject({ kind: "present", phase: "stopped" });
+  return a;
+}
+
+async function queuedRestore() {
+  const a = await stoppedSnapshot();
+  const { db, sql, sandboxId, hosts, owner } = a;
+  const {
+    rows: [row],
+  } = await db.query<{ expires_at: Date; lifecycle_generation: number }>(
+    "update sandboxes set credential_id=$2,credential_version=1 where id=$1 returning expires_at,lifecycle_generation",
+    [sandboxId, a.openaiCredentialId],
+  );
+  const expiresAt = row!.expires_at.toISOString();
+  const moved = await transitionSandbox(sql, {
+    sandboxId,
+    expectedGeneration: row!.lifecycle_generation,
+    fromStates: ["stopped"],
+    toState: "starting",
+    actor: "resume_admission",
+    code: "runtime_resume_job_admitted",
+    effects: [{ kind: "resume", idem_key: "docker", max_attempts: 2, deadline_at: expiresAt }],
+  });
+  if (moved.kind !== "applied") throw new Error("Missing snapshot resume.");
+  const { generation } = moved;
+  expect(
+    await recordResumeAuthority(sql, sandboxId, generation, crypto.randomUUID(), expiresAt, {}, undefined, true),
+  ).toBe(true);
+  const worker = crypto.randomUUID();
+  const claim = (await a.jobs.claim("resume", worker, 30, 1))!;
+  const { predecessor, ttl } = await hosts.resumeMachineTarget(owner, claim);
+  const machine = hosts.machine({ ...a.scope, restoreClaim: claim });
+  await expect(
+    machine.resume({ sandboxId, generation, size: null, computeTtlSeconds: ttl, predecessor }),
+  ).rejects.toMatchObject({ outcome: "pending" });
+  const replacement = { sandboxId, generation, machineId: "c".repeat(64) };
+  return { ...a, claim, worker, replacement };
+}
+
+async function deliveredRestore() {
+  const a = await queuedRestore();
+  const restore = await a.poll();
+  if (restore?.operation !== "restore") throw new Error("Missing snapshot restore.");
+  expect(restore.predecessor).toEqual({ request: a.original, machineId });
+  expect(restore.request.snapshot).toEqual(a.original.snapshot);
+  return { ...a, restore };
+}
+
+test("a failed snapshot create keeps the frozen HOME identity until authorized cleanup", async () => {
+  const a = await snapshotCreate();
+  await a.ack(a.daemon, "failed");
+  expect(
+    (await a.db.query("select outcome,cancelled_at from docker_host_jobs where request_id=$1", [a.daemon])).rows,
+  ).toEqual([{ outcome: "failed", cancelled_at: null }]);
+  await a.age();
+  await a.prune(1);
+  expect(await a.adapter().observe(a.target)).toEqual({ kind: "unknown" });
+  const { requestId } = await a.hosts.enqueueCleanup(a.owner, a.sandboxId, { operation: "delete" });
+  expect(await a.poll()).toEqual({ operation: "delete", requestId, request: a.original });
+  await a.ack(requestId, "completed");
+  await a.age();
+  expect(await a.prune()).toBe(2);
+});
+
+test("a snapshot stop retry keeps the original authorized admin attempt in the chain", async () => {
+  const a = await stoppedSnapshot(true);
+  await a.age();
+  await a.prune(1);
+  expect(await a.adapter().observe(a.target)).toMatchObject({ kind: "present", phase: "stopped" });
+  expect(await a.operations()).toEqual(["create", "stop", "stop"]);
+});
+
+test("a delivered snapshot restore survives maintenance before adoption and supersedes its source", async () => {
+  const a = await deliveredRestore();
+  const { restore, replacement } = a;
+  await a.ack(restore.requestId, "completed", replacement.machineId);
+  await a.age();
+  await a.prune(1);
+  expect(await a.adapter().observe(replacement)).toMatchObject({ kind: "present", machine: replacement });
+  expect(await a.hosts.attachMachineRestore(a.owner, a.claim)).toEqual(replacement);
+  expect(await a.prune(1)).toBe(1);
+  expect(await a.prune(1)).toBe(1);
+  expect(await a.operations()).toEqual(["restore"]);
+  expect(await a.adapter().observe(a.target)).toEqual({ kind: "unknown" });
+  await a.hosts.cleaned(a.hostToken, a.installationId, { requestId: restore.requestId });
+  expect(await a.prune(1)).toBe(1);
+});
+
+test("a snapshot restore cancelled before pickup releases its intent", async () => {
+  const a = await queuedRestore();
+  expect(await a.jobs.complete(a.claim, a.worker, { status: "fail", reason: "interrupted" })).toBe(true);
+  expect(await a.poll()).toBeNull();
+  await a.age();
+  expect(await a.prune(1)).toBe(1);
+  expect(await a.operations()).toEqual(["create", "stop"]);
+});
+
+test("a stop overtaking snapshot adoption retains the replacement for later HOME deletion", async () => {
+  const a = await deliveredRestore();
+  const { restore, replacement, sandboxId } = a;
+  await a.ack(restore.requestId, "completed", replacement.machineId);
+  expect(await a.jobs.complete(a.claim, a.worker, { status: "retry", after: now })).toBe(true);
+  await a.hosts.enqueueStop(a.owner, sandboxId, crypto.randomUUID());
+  await a.age();
+  await a.prune(1);
+  const run = () => runDockerStop(a.sql, ENCRYPTION_KEY, sandboxId);
+  expect((await run()).status).toBe("retry");
+  const stop = dockerMachineJobId(restore.requestId, "stop");
+  expect(await a.poll()).toEqual({ operation: "stop", requestId: stop, request: restore.request });
+  await a.ack(stop, "completed", replacement.machineId);
+  expect((await run()).status).toBe("done");
+  await a.age();
+  expect(await a.prune()).toBe(2);
+  expect(await a.adapter().observe(replacement)).toMatchObject({ kind: "present", phase: "stopped" });
+  const { requestId } = await a.hosts.enqueueCleanup(a.owner, sandboxId, { operation: "delete" });
+  expect(await a.poll()).toEqual({ operation: "delete", requestId, request: restore.request });
+  await a.ack(requestId, "completed");
+  await a.age();
+  expect(await a.prune()).toBe(3);
+});
+
+test("a late restore ACK after failed resume redirects snapshot cleanup to the replacement", async () => {
+  const a = await deliveredRestore();
+  const { restore, replacement } = a;
+  expect(await a.jobs.complete(a.claim, a.worker, { status: "fail", reason: "interrupted" })).toBe(true);
+  expect(await a.poll()).toBeNull();
+  expect(
+    await failDockerStartup(a.sql, a.sandboxId, replacement.generation, "docker_startup_failed", "Interrupted"),
+  ).toBe(true);
+  await a.age();
+  await a.prune(1);
+  expect(await a.hosts.restoreRecoveryForHost(a.hostToken, a.installationId, [])).toEqual(restore);
+  await a.ack(restore.requestId, "completed", replacement.machineId);
+  await a.age();
+  await a.prune(1);
+  const { requestId } = await a.hosts.enqueueCleanup(a.owner, a.sandboxId, { operation: "delete" });
+  await a.prune();
+  expect(await a.poll()).toEqual({ requestId, operation: "delete", request: restore.request });
+  await a.ack(requestId, "completed");
+  await a.age();
+  expect(await a.prune()).toBe(2);
+});
+
+test("a delivered restore without a machine ID fences predecessor cleanup only in its adoption window", async () => {
+  const a = await deliveredRestore();
+  await a.ack(a.restore.requestId, "completed");
+  expect(
+    await failDockerStartup(a.sql, a.sandboxId, a.replacement.generation, "docker_startup_failed", "Interrupted"),
+  ).toBe(true);
+  await a.age();
+  await a.prune(1);
+  expect(await a.adapter().observe(a.replacement)).toEqual({ kind: "unknown" });
+  await expect(a.hosts.enqueueCleanup(a.owner, a.sandboxId, { operation: "delete" })).rejects.toMatchObject({
+    outcome: "pending",
+  });
+  await a.db.query("update sandboxes set lifecycle_generation=lifecycle_generation+1 where id=$1", [a.sandboxId]);
+  expect(await a.prune(1)).toBe(1);
+  expect(await a.operations()).toEqual(["create", "stop"]);
+});
+
+test.each(["physical-only", "physical-and-retained"] as const)(
+  "snapshot %s deletion never exposes a retained stop across single-row batches",
+  async (scope) => {
+    const a = await stoppedSnapshot();
+    const removal = { ...a.target, scope };
+    const remover = a.hosts.machine({ ...a.scope, actor: scope === "physical-only" ? a.owner : a.admin });
+    const remove = async () => {
+      await expect(remover.delete(removal)).rejects.toMatchObject({ outcome: "pending" });
+      const job = await a.poll();
+      expect(job).toMatchObject({
+        operation: scope === "physical-only" ? "deletePhysical" : "delete",
+        request: a.original,
+      });
+      return job!.requestId;
+    };
+    if (scope === "physical-only") {
+      const first = await remove();
+      await a.ack(first, "failed");
+      await a.age();
+      await a.prune(1);
+      expect(await a.adapter().observe(a.target)).toEqual({ kind: "unknown" });
+    }
+    const requestId = await remove();
+    await a.ack(requestId, "completed");
+    const absent = { kind: "absent", receipt: { operation: "delete" } } as const;
+    expect(await a.adapter().observe(a.target)).toEqual(absent);
+    await a.age();
+    await a.receipt("bootstrap", "failed");
+    await a.receipt("delete", "completed", crypto.randomUUID());
+    for (let i = 0; i < (scope === "physical-only" ? 3 : 2); i++) {
+      expect(await a.prune(1)).toBe(1);
+      expect(await a.adapter().observe(a.target)).toEqual(absent);
+    }
+    expect(await a.prune(1)).toBe(0);
+    await remover.delete(removal);
+    await a.hosts.cleaned(a.hostToken, a.installationId, { requestId: a.daemon });
+    for (let i = 0; i < 3; i++) {
+      expect(await a.prune(1)).toBe(1);
+      expect((await a.adapter().observe(a.target)).kind).not.toBe("present");
+    }
+    expect(await a.operations()).toEqual([]);
+  },
+);
+
 test("ordinary snapshot cleanup keeps its private descriptor through cancellation, late ACK and a long stop", async () => {
   const { db, sql, hosts, owner, hostToken, installationId, backing, prune } = await fixture();
   const snapshotId = crypto.randomUUID();
@@ -335,9 +606,10 @@ test("only the adopted snapshot restore survives until physical cleanup", async 
   const { db, backing, prune } = await fixture();
   const b = await backing(false, crypto.randomUUID());
   await b.receipt("create", "completed", crypto.randomUUID());
+  await b.receipt("deletePhysical", "completed", crypto.randomUUID());
   await b.receipt("restore", "completed", b.daemon);
   await b.receipt("restore", "completed", crypto.randomUUID());
-  expect(await prune()).toBe(2);
+  expect(await prune()).toBe(3);
   expect((await db.query("select request_id from docker_host_jobs")).rows).toEqual([{ request_id: b.daemon }]);
   await db.query("update sandboxes set status='deleted',deleted_at=$2 where id=$1", [b.sandboxId, old]);
   expect(await prune()).toBe(1);
