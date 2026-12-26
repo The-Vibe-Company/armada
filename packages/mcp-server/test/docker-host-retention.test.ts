@@ -1,0 +1,438 @@
+import { expect, test } from "bun:test";
+import { DOCKER_HOST_PROTOCOL, DOCKER_HOST_PROTOCOL_HEADER, officialSandboxImage } from "@armada/core";
+import { dockerMachineJobId } from "../../core/src/docker-host-job.ts";
+import { DOCKER_HOST_MACHINE_BOOTSTRAP_HEADER, type DockerHostPollResponse } from "../../core/src/docker-host-wire.ts";
+import { createDockerHostRoutes } from "../src/docker-host-routes.ts";
+import {
+  cancelDockerLaunchMailbox,
+  createDockerHostStore,
+  pruneCompletedDockerHostJobs,
+} from "../src/docker-host-store.ts";
+import { createDockerMachineGenerationBindings } from "../src/docker-machine-bindings.ts";
+import { durableStore, hash } from "../src/durable-agents-store.ts";
+import { createJobsStore, pruneCompletedJobs } from "../src/jobs/store.ts";
+import { retentionMaintenanceJob, seedRetentionMaintenance } from "../src/retention-maintenance.ts";
+import { rowOnlyDatabase } from "./row-only-database.ts";
+import { bunLikeSql, ENCRYPTION_KEY, PUBLIC_URL } from "./support.ts";
+
+const database = rowOnlyDatabase();
+const now = new Date("2026-12-26T12:00:00Z");
+const cutoff = new Date("2026-12-19T12:00:00Z");
+const old = "2026-11-01T12:00:00Z";
+const machineId = "d".repeat(64);
+const cleanup = ["create", "stop", "delete"] as const;
+type Operation =
+  | (typeof cleanup)[number]
+  | "bootstrap"
+  | "deleteDurableVolume"
+  | "deletePhysical"
+  | "resume"
+  | "restore";
+
+async function fixture() {
+  const { db, people } = await database();
+  const sql = bunLikeSql(db);
+  const owner = { orgId: people.org, userId: people.owner };
+  const hosts = createDockerHostStore(sql, ENCRYPTION_KEY);
+  const registration = await hosts.issueRegistration({ orgId: people.org, userId: people.admin });
+  const installationId = crypto.randomUUID();
+  const { hostId, hostToken } = await hosts.exchangeRegistration(registration.registrationToken, installationId);
+  await db.query("update docker_hosts set last_seen_at=now(),supports_durable_volume=true where id=$1", [hostId]);
+  const templateId = crypto.randomUUID();
+  await db.query(
+    "insert into launch_templates(id,org_id,owner_id,scope,name,current_revision) values($1,$2,$3,'personal','actor',1)",
+    [templateId, people.org, people.owner],
+  );
+  await db.query(
+    "insert into launch_template_revisions(template_id,revision,definition,digest,created_by) values($1,1,$2,$3,$4)",
+    [templateId, JSON.stringify({ provider: "docker", hostId }), hash(templateId), people.owner],
+  );
+  const jobs = createJobsStore(sql, ENCRYPTION_KEY);
+  const actors = durableStore(sql, ENCRYPTION_KEY, jobs);
+  const actor = await actors.transaction((tx) =>
+    actors.create(tx, { id: crypto.randomUUID(), orgId: people.org }, people.owner, {
+      provider: "docker",
+      templateId,
+      externalRef: "actor",
+      entrypoint: ["/opt/actor"],
+      stateDir: "/data/actor",
+      idleTimeoutSeconds: 45,
+      allowedChildTemplates: [],
+      orgSubscriptionAccess: false,
+      modelAccountIds: [],
+    }),
+  );
+  const bindings = createDockerMachineGenerationBindings(sql, { hostId, installationId });
+  async function backing(attach = true, snapshotId?: string) {
+    const sandboxId = crypto.randomUUID();
+    const daemon = await bindings.bind({ sandboxId, generation: 1 });
+    const image = snapshotId ? `sha256:${"a".repeat(64)}` : officialSandboxImage();
+    if (snapshotId)
+      await db.query(
+        `insert into docker_snapshots(id,org_id,owner_id,host_id,installation_id,name,visibility,config,request_hash,
+          actor_epoch,issuer_epoch,generation,base_image,build_expires_at,status,image_id)
+         values($1,$2,$3,$4,$5,'source','private','{}',$6,1,1,gen_random_uuid(),$7,now(),'ready',$8)`,
+        [snapshotId, people.org, people.owner, hostId, installationId, hash(snapshotId), officialSandboxImage(), image],
+      );
+    await db.query(
+      `insert into sandboxes(id,org_id,owner_id,provider,provider_sandbox_id,harness,status,docker_host_id,
+         docker_installation_id,docker_generation,docker_image,expires_at,effective_ttl_seconds,docker_snapshot_id)
+       values($1,$2,$3,'docker',$4,'codex','starting',$5,$6,$7,$8,now()+interval '1 hour',3600,$9)`,
+      [
+        sandboxId,
+        people.org,
+        people.owner,
+        `armada-${installationId}-${hostId}-${sandboxId}-${daemon}`,
+        hostId,
+        installationId,
+        daemon,
+        image,
+        snapshotId ?? null,
+      ],
+    );
+    if (attach)
+      await db.query(
+        "update durable_agents set active_sandbox_id=$2,generation=generation+1,status='waking' where id=$1",
+        [actor.id, sandboxId],
+      );
+    const id = (operation: Operation) =>
+      operation === "create"
+        ? daemon
+        : operation === "resume" || operation === "restore"
+          ? crypto.randomUUID()
+          : dockerMachineJobId(daemon, operation);
+    async function receipt(operation: Operation, outcome = "completed", requestId = id(operation)) {
+      await db.query(
+        `insert into docker_host_jobs(request_id,host_id,bound_sandbox_id,bound_actor_id,bound_actor_epoch,bound_operation,
+           input_enc,outcome,created_at,completed_at,result_machine_id) values($1,$2,$3,$4,1,$5,$6,$7,$8,$8,$9)`,
+        [
+          requestId,
+          hostId,
+          sandboxId,
+          people.owner,
+          operation,
+          Buffer.alloc(40, 1),
+          outcome,
+          old,
+          (operation === "create" || operation === "restore") && outcome === "completed" ? machineId : null,
+        ],
+      );
+    }
+    const operations = async () =>
+      (
+        await db.query<{ bound_operation: string }>(
+          "select bound_operation from docker_host_jobs where bound_sandbox_id=$1 order by position",
+          [sandboxId],
+        )
+      ).rows.map((row) => row.bound_operation);
+    return { sandboxId, daemon, id, receipt, operations, image };
+  }
+  async function detach() {
+    await db.query("update durable_agents set status='sleeping',active_sandbox_id=null where id=$1", [actor.id]);
+  }
+  const prune = (limit?: number) => pruneCompletedDockerHostJobs(sql, cutoff, limit);
+  return { db, sql, owner, hosts, hostId, installationId, hostToken, jobs, actors, actor, backing, detach, prune };
+}
+
+test("maintenance keeps a cancelled create for a late host ACK and a non-retaining stop beyond the cutoff", async () => {
+  const { db, sql, owner, hosts, hostId, installationId, hostToken, jobs, actor, backing, prune } = await fixture();
+  const b = await backing();
+  const incarnation = { sandboxId: b.sandboxId, generation: 1 };
+  await db.query(
+    `with backing as (
+       update sandboxes set visibility='private',access_owner_id=owner_id,application_secret_tainted=true
+       where id=$1 returning *
+     ) insert into jobs(kind,sandbox_id,org_id,generation,idem_key,request_owner_id,request_digest,
+                         deadline_at,max_attempts,outcome)
+     select 'launch',s.id,s.org_id,1,'launch',s.owner_id,'fixture',s.expires_at,3,
+       jsonb_build_object('docker_actor_epoch',o.epoch::text,'docker_issuer_fence',h.owner_id::text||':'||i.epoch::text)
+     from backing s join docker_hosts h on h.id=s.docker_host_id
+     join mcp_actor_epochs o on o.org_id=s.org_id and o.user_id=s.owner_id
+     join mcp_actor_epochs i on i.org_id=s.org_id and i.user_id=h.owner_id`,
+    [b.sandboxId],
+  );
+  await hosts.submitMachineCreate(owner, {
+    ...incarnation,
+    source: { kind: "image", ref: b.image },
+    computeTtlSeconds: 3600,
+    size: null,
+  });
+  const route = createDockerHostRoutes(hosts, async () => ({ ok: false }));
+  const response = await route(
+    new Request(`${PUBLIC_URL}/api/docker-host/poll`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${hostToken}`,
+        [DOCKER_HOST_PROTOCOL_HEADER]: String(DOCKER_HOST_PROTOCOL),
+        [DOCKER_HOST_MACHINE_BOOTSTRAP_HEADER]: "1",
+        "x-armada-durable-volume": "1",
+      },
+      body: JSON.stringify({ installationId }),
+    }),
+  );
+  expect(response?.status).toBe(200);
+  const { job } = (await response!.json()) as DockerHostPollResponse;
+  expect(job?.requestId).toBe(b.daemon);
+  expect(job?.request.durableVolume?.actorId).toBe(actor.id);
+  await cancelDockerLaunchMailbox(sql, b.sandboxId, "1");
+  await b.receipt("bootstrap", "failed");
+  const age = () =>
+    db.query("update docker_host_jobs set completed_at=$2 where host_id=$1 and outcome is not null", [hostId, old]);
+  await age();
+  await seedRetentionMaintenance(jobs);
+  const worker = crypto.randomUUID();
+  const tick = (await jobs.claim("maintenance", worker, 30, 1))!;
+  const logs: string[] = [];
+  const result = await retentionMaintenanceJob(
+    sql,
+    undefined,
+    (message) => logs.push(message),
+    () => now,
+  ).run(tick);
+  expect(logs).toEqual([]);
+  expect(await jobs.complete(tick, worker, result)).toBe(true);
+  expect(await b.operations()).toEqual(["create"]);
+  const complete = (operation: "create" | "stop" | "delete") =>
+    hosts.complete(hostToken, installationId, {
+      requestId: b.id(operation),
+      outcome: "completed",
+      ...(operation === "create" && { machineId }),
+    });
+  await complete("create");
+  const request = { ...incarnation, machineId, retain: false };
+  const adapter = () => createDockerHostStore(sql, ENCRYPTION_KEY).machineCleanup(owner);
+  for (const phase of ["stop", "delete"] as const) {
+    await age();
+    expect(await prune()).toBe(0);
+    await expect(adapter().stop(request)).rejects.toThrow("outcome is unknown");
+    expect((await b.operations()).at(-1)).toBe(phase);
+    await complete(phase);
+  }
+  await age();
+  expect(await prune()).toBe(0);
+  expect(await adapter().observe(request)).toEqual({ kind: "absent", receipt: { operation: "delete" } });
+});
+
+test("a failed wake without a machine cannot supersede the last allocation while the actor sleeps", async () => {
+  const { db, backing, detach, prune } = await fixture();
+  const first = await backing();
+  for (const op of cleanup) await first.receipt(op);
+  await detach();
+  expect(await prune()).toBe(0);
+  const failed = await backing();
+  await failed.receipt("create", "failed");
+  await detach();
+  await prune();
+  expect(await first.operations()).toEqual([...cleanup]);
+  const next = await backing();
+  await next.receipt("create");
+  await db.query("update durable_agent_sandboxes set created_at=created_at-interval '1 day' where sandbox_id=$1", [
+    next.sandboxId,
+  ]);
+  await prune();
+  expect(await first.operations()).toEqual([]);
+  expect(await failed.operations()).toEqual([]);
+  expect(await next.operations()).toEqual(["create"]);
+});
+
+test("the latest compensated create keeps its exact delete chain alongside the last known machine", async () => {
+  const { db, backing, detach, prune, actor } = await fixture();
+  const original = await backing();
+  await original.receipt("create");
+  await detach();
+  const failed = await backing();
+  await failed.receipt("create", "failed");
+  await failed.receipt("delete");
+  await detach();
+  expect(await prune()).toBe(0);
+  const latest = await backing();
+  await latest.receipt("create", "failed");
+  await db.query("update docker_host_jobs set cancelled_at=completed_at where request_id=$1", [latest.daemon]);
+  await latest.receipt("delete", "failed");
+  await latest.receipt("delete", "completed", dockerMachineJobId(latest.id("delete"), "delete"));
+  await latest.receipt("stop");
+  await detach();
+  const unrelated = await backing();
+  await unrelated.receipt("create", "failed");
+  await unrelated.receipt("delete", "completed", crypto.randomUUID());
+  await detach();
+  expect(await prune()).toBe(5);
+  expect(await original.operations()).toEqual(["create"]);
+  expect(await latest.operations()).toEqual(["create", "delete", "delete"]);
+  await db.query("update durable_agents set status='archived',generation=generation+1 where id=$1", [actor.id]);
+  await latest.receipt("deleteDurableVolume");
+  expect(await prune()).toBe(4);
+  expect(await prune()).toBe(1);
+});
+
+test("protected jobs do not consume the prune batch or exempt ordinary, unrelated or legacy jobs", async () => {
+  const { backing, prune } = await fixture();
+  const current = await backing();
+  for (const op of cleanup) await current.receipt(op);
+  for (const op of ["bootstrap", "deletePhysical", "restore", "resume"] as const) await current.receipt(op);
+  await current.receipt("delete", "completed", crypto.randomUUID());
+  const ordinary = await backing(false);
+  for (const op of cleanup) await ordinary.receipt(op);
+  expect(await prune(1)).toBe(1);
+  expect(await prune()).toBe(7);
+  expect(await current.operations()).toEqual([...cleanup]);
+  expect(await ordinary.operations()).toEqual([]);
+});
+
+test("the stop and delete receipts include only retries reachable from their exact machine operation", async () => {
+  const { backing, detach, prune } = await fixture();
+  const b = await backing();
+  await b.receipt("create");
+  for (const op of ["stop", "delete"] as const) {
+    const retry = dockerMachineJobId(b.id(op), op);
+    await b.receipt(op, "failed");
+    await b.receipt(op, "failed", retry);
+    await b.receipt(op, "completed", dockerMachineJobId(retry, op));
+    const other = crypto.randomUUID();
+    await b.receipt(op, "failed", other);
+    await b.receipt(op, "completed", dockerMachineJobId(other, op));
+  }
+  expect(await prune()).toBe(4);
+  await detach();
+  expect(await prune()).toBe(0);
+  expect(await b.operations()).toEqual(["create", "stop", "stop", "stop", "delete", "delete", "delete"]);
+});
+
+test("ordinary snapshot cleanup keeps its private descriptor through cancellation, late ACK and a long stop", async () => {
+  const { db, sql, hosts, owner, hostToken, installationId, backing, prune } = await fixture();
+  const snapshotId = crypto.randomUUID();
+  const b = await backing(false, snapshotId);
+  await hosts.submitMachineCreate(owner, {
+    sandboxId: b.sandboxId,
+    generation: 1,
+    source: { kind: "snapshot", ref: snapshotId },
+    computeTtlSeconds: 3600,
+    size: null,
+  });
+  expect((await hosts.poll(hostToken, installationId))?.requestId).toBe(b.daemon);
+  await cancelDockerLaunchMailbox(sql, b.sandboxId, "1");
+  await db.query("update docker_host_jobs set completed_at=$2 where request_id=$1", [b.daemon, old]);
+  expect(await prune()).toBe(0);
+  await hosts.complete(hostToken, installationId, { requestId: b.daemon, outcome: "completed", machineId });
+  await db.query("update sandboxes set status='stopped',lifecycle_generation=2,stopped_at=$2 where id=$1", [
+    b.sandboxId,
+    old,
+  ]);
+  await db.query("update docker_host_jobs set completed_at=$2 where request_id=$1", [b.daemon, old]);
+  await b.receipt("stop");
+  await b.receipt("bootstrap");
+  expect(await prune()).toBe(1);
+  const { requestId } = await hosts.enqueueCleanup(owner, b.sandboxId, { operation: "delete" });
+  const job = await hosts.poll(hostToken, installationId);
+  expect(job?.request.snapshot).toEqual({ id: snapshotId, ownerId: owner.userId, visibility: "private" });
+  await hosts.complete(hostToken, installationId, { requestId, outcome: "completed" });
+  await db.query("update docker_host_jobs set completed_at=$2 where request_id=$1", [requestId, old]);
+  expect(await prune()).toBe(3);
+  expect(await b.operations()).toEqual([]);
+});
+
+test("only the adopted snapshot restore survives until physical cleanup", async () => {
+  const { db, backing, prune } = await fixture();
+  const b = await backing(false, crypto.randomUUID());
+  await b.receipt("create", "completed", crypto.randomUUID());
+  await b.receipt("restore", "completed", b.daemon);
+  await b.receipt("restore", "completed", crypto.randomUUID());
+  expect(await prune()).toBe(2);
+  expect((await db.query("select request_id from docker_host_jobs")).rows).toEqual([{ request_id: b.daemon }]);
+  await db.query("update sandboxes set status='deleted',deleted_at=$2 where id=$1", [b.sandboxId, old]);
+  expect(await prune()).toBe(1);
+});
+
+test("archive confirmation survives a delayed wake commit and releases every aged receipt in small batches", async () => {
+  const { db, actors, actor, backing, detach, prune } = await fixture();
+  const b = await backing();
+  for (const op of cleanup) await b.receipt(op);
+  await detach();
+  await actors.transaction(async (tx) => actors.archive(tx, (await actors.read(tx, actor, true))!));
+  await b.receipt("deleteDurableVolume", "failed");
+  const removal = b.id("deleteDurableVolume");
+  await db.query("update docker_host_jobs set cancelled_at=completed_at where request_id=$1", [removal]);
+  expect(await prune()).toBe(0);
+  await db.query("update docker_host_jobs set outcome='completed',cancelled_at=null where request_id=$1", [removal]);
+  expect(await prune()).toBe(0);
+  await db.query("update jobs set state='done' where durable_actor_id=$1 and kind='durable_wake'", [actor.id]);
+  for (let count = 0; count < 4; count++) expect(await prune(1)).toBe(1);
+  expect(await b.operations()).toEqual([]);
+});
+
+test("archive on a later unallocated binding releases prior evidence without resurrecting a skipped create", async () => {
+  const { db, backing, detach, prune, actor } = await fixture();
+  const prior = await backing();
+  await prior.receipt("create");
+  await detach();
+  const last = await backing();
+  for (const op of cleanup) await last.receipt(op);
+  await detach();
+  const failed = await backing();
+  await failed.receipt("create", "failed");
+  await detach();
+  await db.query("update durable_agents set status='archived',generation=generation+1 where id=$1", [actor.id]);
+  await db.query("update docker_host_jobs set completed_at=$2 where request_id=$1", [
+    prior.daemon,
+    cutoff.toISOString(),
+  ]);
+  await prior.receipt("deleteDurableVolume");
+  await failed.receipt("deleteDurableVolume");
+  await db.query(
+    `update docker_host_jobs j set bound_actor_id=h.owner_id from docker_hosts h
+     where h.id=j.host_id and j.request_id=$1`,
+    [failed.id("deleteDurableVolume")],
+  );
+  await prune();
+  expect(await last.operations()).toEqual([...cleanup]);
+  expect(await failed.operations()).toEqual([]);
+  await failed.receipt("deleteDurableVolume");
+  await prune();
+  expect(await last.operations()).toEqual([]);
+  expect(await failed.operations()).toEqual(["deleteDurableVolume"]);
+  await db.query("update docker_host_jobs set completed_at=$2 where request_id=$1", [prior.daemon, old]);
+  expect(await prune(1)).toBe(1);
+  expect(await prune(1)).toBe(1);
+  expect((await db.query("select 1 from docker_host_jobs")).rows).toEqual([]);
+});
+
+test("the exact stop proof survives owner withdrawal and archive until its allocation is pruned", async () => {
+  const { db, sql, owner, backing, actor, actors, detach, prune: pruneHost } = await fixture();
+  const b = await backing();
+  await b.receipt("create");
+  const ordinary = await backing(false);
+  await db.query("update sandboxes set status='failed',stopped_at=$3,lifecycle_generation=2 where id in ($1,$2)", [
+    b.sandboxId,
+    ordinary.sandboxId,
+    old,
+  ]);
+  await db.query(
+    `insert into jobs(kind,sandbox_id,org_id,generation,idem_key,state,deadline_at,max_attempts,created_at,outcome,payload_enc)
+     select kind,sandbox_id,$1,generation,label,state,$2,1,$2,jsonb_build_object('docker_removed',removed),$7
+     from (values
+       ('stop',$3::uuid,2,'proof','done',$4::text),
+       ('stop',$3,1,'stale','done',$4),
+       ('stop',$3,2,'unrelated','done',null),
+       ('stop',$3,2,'wrong-machine','done',$6::text),
+       ('stop',$3,2,'failure','failed',$4),
+       ('resume',$3,2,'resume','done',$4),
+       ('stop',$5::uuid,2,'ordinary','done',$6)
+     ) as evidence(kind,sandbox_id,generation,label,state,removed)`,
+    [actor.orgId, old, b.sandboxId, b.daemon, ordinary.sandboxId, ordinary.daemon, Buffer.alloc(40, 1)],
+  );
+  const prune = () => pruneCompletedJobs(sql, cutoff, now);
+  await db.query("delete from members where org_id=$1 and user_id=$2", [owner.orgId, owner.userId]);
+  expect(await pruneHost()).toBe(0);
+  expect(await prune()).toEqual({ jobsDeleted: 6, launchPayloadsCleared: 0 });
+  expect((await db.query("select idem_key,payload_enc is null as cleared from jobs where kind='stop'")).rows).toEqual([
+    { idem_key: "proof", cleared: true },
+  ]);
+  await detach();
+  expect((await prune()).jobsDeleted).toBe(0);
+  await actors.transaction(async (tx) => actors.archive(tx, (await actors.read(tx, actor, true))!));
+  expect((await prune()).jobsDeleted).toBe(0);
+  await b.receipt("deleteDurableVolume");
+  await db.query("update jobs set state='done' where durable_actor_id=$1 and kind='durable_wake'", [actor.id]);
+  expect(await pruneHost()).toBe(1);
+  expect((await prune()).jobsDeleted).toBe(1);
+});

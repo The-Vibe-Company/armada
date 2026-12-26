@@ -383,6 +383,24 @@ export async function pruneCompletedJobs(sql: Sql, cutoff: Date, now: Date = new
   }
   const cutoffIso = cutoff.toISOString();
   const nowIso = now.toISOString();
+  const durableRemoval = `j.kind='stop' and j.state='done' and exists (
+    select 1 from public.durable_agent_sandboxes d
+    join public.durable_agents a on a.id=d.actor_id and a.org_id=d.org_id and a.generation>=d.generation
+    join public.docker_machine_bindings b on b.sandbox_id=d.sandbox_id
+      and b.host_id=a.docker_host_id and b.installation_id=a.docker_installation_id
+    where d.sandbox_id=s.id and d.org_id=s.org_id and a.owner_id=s.owner_id
+      and b.host_id=s.docker_host_id and b.installation_id=s.docker_installation_id
+      and b.daemon_generation=s.docker_generation and s.stopped_at is not null
+      and j.org_id=s.org_id and j.generation=s.lifecycle_generation
+      and j.generation between b.machine_generation and b.machine_generation+case when s.status='deleted' then 2 else 1 end
+      and j.outcome->>'docker_removed'=b.daemon_generation::text
+      and (a.active_sandbox_id=s.id or exists (
+        select 1 from public.docker_host_jobs c where c.request_id=b.daemon_generation
+          and c.host_id=b.host_id and c.bound_sandbox_id=s.id and c.bound_actor_id=s.owner_id
+          and c.bound_operation='create' and c.outcome='completed' and c.cancelled_at is null
+          and c.result_machine_id is not null
+      ))
+  )`;
   const { rows: deleted } = await sql.query<{ count: number }>(
     `with batch as (
        select j.ctid
@@ -407,6 +425,7 @@ export async function pruneCompletedJobs(sql: Sql, cutoff: Date, now: Date = new
            or (
              j.kind in ('stop', 'resume', 'modal_initial_turn', 'langfuse_export')
              and (j.sandbox_id is null or (${PERMANENTLY_TERMINAL_SANDBOX_SQL}))
+             and not (${durableRemoval})
            )
          )
        limit $3
@@ -425,7 +444,7 @@ export async function pruneCompletedJobs(sql: Sql, cutoff: Date, now: Date = new
        select j.ctid
        from public.jobs j
        left join public.sandboxes s on s.id = j.sandbox_id
-       where j.kind = 'launch'
+       where (j.kind = 'launch' or (${durableRemoval}))
          and j.state in ('done', 'failed')
          and j.payload_enc is not null
          and j.created_at < $1::timestamptz
@@ -438,9 +457,9 @@ export async function pruneCompletedJobs(sql: Sql, cutoff: Date, now: Date = new
        from batch
        where j.ctid = batch.ctid
          and j.payload_enc is not null
-       returning 1
+       returning j.kind
      )
-     select count(*)::int as count from cleared`,
+     select count(*) filter (where kind='launch')::int as count from cleared`,
     [cutoffIso, nowIso, batchLimit],
   );
   return {
