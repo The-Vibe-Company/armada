@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { PROTOCOL_VERSION } from "@armada/agent-runtime";
 import { officialSandboxImage } from "@armada/core";
-import { decryptSecret } from "@armada/core/server";
+import { decryptSecret, encryptSecret } from "@armada/core/server";
 import { dockerMachineJobId } from "../../core/src/docker-host-job.ts";
 import { DockerHostDenied, pruneCompletedDockerHostJobs } from "../src/docker-host-store.ts";
 import { createDockerSandboxControls } from "../src/docker-sandbox-controls.ts";
@@ -10,7 +10,7 @@ import { hash } from "../src/durable-agents-store.ts";
 import { DURABLE_WAKE } from "../src/jobs/runner.ts";
 import { pruneCompletedJobs } from "../src/jobs/store.ts";
 import { transitionSandbox } from "../src/sandbox-lifecycle.ts";
-import { stoppedBackingControls } from "./docker-backing-controls.fixture.ts";
+import { backingControls } from "./docker-backing-controls.fixture.ts";
 import { runDockerStop } from "./docker-stop.fixture.ts";
 import { dockerWakeFixture } from "./docker-wake.fixture.ts";
 import { publishedFailure } from "./published-response.ts";
@@ -904,9 +904,293 @@ async function stoppedBacking() {
   const sandbox = await f.launch(event.id, "running");
   await f.step(event.id);
   expect((await f.enqueue("first")).status).toBe("acked");
-  const controls = await stoppedBackingControls(f, sandbox, () => f.remove(sandbox, hash(sandbox)));
+  const controls = backingControls(f, sandbox, () => f.remove(sandbox, hash(sandbox)));
+  await controls.stopBacking();
   return { ...f, sandbox, ...controls, idle: `idle:${event.id}` };
 }
+
+async function compensatedBacking({ identityAfterStop = false } = {}) {
+  const f = await fixture();
+  const { id } = await f.enqueue("partial");
+  const sandbox = await f.attach(id);
+  await f.create(sandbox);
+  const create = await f.poll("create");
+  const runStop = () => runDockerStop(f.sql, f.config.encryptionKey, sandbox);
+  const controls = backingControls(f, sandbox, async () => {
+    expect((await runStop()).status).toBe("retry");
+    const deletion = await f.poll("delete");
+    expect(deletion).toBe(dockerMachineJobId(create, "delete"));
+    await f.ack(deletion);
+    expect((await f.read()).dockerVolumeInitialized).toBe(false);
+    if (!identityAfterStop) await f.ack(create, hash(sandbox));
+    expect((await runStop()).status).toBe("done");
+  });
+  await controls.stopBacking();
+  if (identityAfterStop) {
+    expect((await controls.control("delete")).status).toBe(409);
+    expect(await f.read()).toMatchObject({ activeSandboxId: sandbox, dockerVolumeInitialized: false });
+    await f.ack(create, hash(sandbox));
+  }
+  expect((await f.read()).dockerVolumeInitialized).toBe(true);
+  expect((await f.db.query("select bound_operation from docker_host_jobs order by position")).rows).toEqual([
+    { bound_operation: "create" },
+    { bound_operation: "delete" },
+  ]);
+  return { ...f, ...controls, sandbox, id };
+}
+
+async function unhealthyBacking({ retryStop = false } = {}) {
+  const f = await fixture();
+  const { id } = await f.enqueue("unhealthy");
+  const sandbox = await f.launch(id, "ready");
+  const controls = backingControls(f, sandbox);
+  await f.step(id, async () => {
+    throw Error("Unavailable");
+  });
+  const history = await f.db.query(
+    "select from_status,actor,code,generation::int from sandbox_transitions where to_status='failed'",
+  );
+  expect(history.rows).toEqual([
+    { from_status: "ready", actor: "lifecycle_runner", code: "durable_actor_unhealthy", generation: 1 },
+  ]);
+  await f.step(id);
+  expect((await controls.control("delete")).status).toBe(409);
+  if (retryStop) {
+    expect((await runDockerStop(f.sql, f.config.encryptionKey, sandbox)).status).toBe("retry");
+    const requestId = await f.poll("stop");
+    await f.hosts.complete(f.hostToken, f.installationId, { requestId, outcome: "failed" });
+  }
+  await f.remove(sandbox, hash(sandbox));
+  return { ...f, ...controls, sandbox, id };
+}
+
+test("owner DELETE after compensation and late identity lets the next wake reuse initialized storage", async () => {
+  const f = await compensatedBacking();
+  await f.removeBacking();
+  await f.step(f.id);
+  expect((await f.read()).activeSandboxId).toBeNull();
+  expect((await f.enqueue("partial")).status).toBe("failed");
+  const next = await f.enqueue("next");
+  expect(await f.launch(next.id, "running")).not.toBe(f.sandbox);
+  await f.step(next.id);
+  expect((await f.enqueue("next")).status).toBe("acked");
+  expect(f.initialize).toEqual([true, false]);
+});
+
+test("owner DELETE of a removed unhealthy backing preserves its generation and queued event", async () => {
+  const f = await unhealthyBacking();
+  await f.removeBacking();
+  const history = await f.db.query(
+    "select from_status,actor,code,generation::int from sandbox_transitions where to_status='deleted'",
+  );
+  expect(history.rows).toEqual([
+    { from_status: "failed", actor: "delete_job", code: "docker_delete_completed", generation: 1 },
+  ]);
+  expect(await f.step(f.id)).toBe("retry");
+  expect(await f.read()).toMatchObject({ status: "sleeping", activeSandboxId: null });
+  expect((await f.enqueue("unhealthy")).status).toBe("queued");
+  expect(await f.launch(f.id, "running")).not.toBe(f.sandbox);
+  await f.step(f.id);
+  expect((await f.enqueue("unhealthy")).status).toBe("acked");
+  expect(f.initialize).toEqual([true, false]);
+});
+
+test("DELETE after an expired stop revalidates the full compensation chain through archive", async () => {
+  const f = await earlyManualStop("picked");
+  const controls = backingControls(f, f.sandbox);
+  expect(await f.runStop()).toMatchObject({ status: "fail", reason: "stop_dispatch_deadline" });
+  await f.step(f.id);
+  const first = await f.poll("delete");
+  await f.hosts.complete(f.hostToken, f.installationId, { requestId: first, outcome: "failed" });
+  await f.step(f.id);
+  const retry = await f.poll("delete");
+  expect(retry).toBe(dockerMachineJobId(first, "delete"));
+  await f.ack(retry);
+  await f.ack(f.createId!, hash(f.sandbox));
+  await f.step(f.id);
+  expect((await controls.control("delete")).status).toBe(409);
+  expect((await f.runStop()).status).toBe("done");
+  await controls.removeBacking();
+  await controls.prune();
+  await f.db.query("update docker_host_jobs set bound_actor_epoch=bound_actor_epoch+1 where request_id=$1", [first]);
+  expect(await f.step(f.id)).toBe("retry");
+  expect((await f.read()).activeSandboxId).toBe(f.sandbox);
+  const archive = await f.archive();
+  expect(await f.step(archive)).toBe("retry");
+  expect(
+    (await f.db.query("select 1 from docker_host_jobs where bound_operation='deleteDurableVolume'")).rows,
+  ).toBeEmpty();
+  await f.db.query("update docker_host_jobs set bound_actor_epoch=bound_actor_epoch-1 where request_id=$1", [first]);
+  expect(await f.step(archive)).toBe("retry");
+  const deletion = await f.poll("deleteDurableVolume");
+  expect(deletion).toBe(dockerMachineJobId(f.createId!, "deleteDurableVolume"));
+  expect((await f.read()).activeSandboxId).toBe(f.sandbox);
+  await f.ack(deletion);
+  expect(await f.step(archive)).toBe("done");
+  expect((await f.read()).activeSandboxId).toBeNull();
+});
+
+test("DELETE cannot substitute an ordinary, unpicked or stale removal for a compensation", async () => {
+  const f = await compensatedBacking({ identityAfterStop: true });
+  expect((await f.control("delete", f.people.member)).status).toBe(404);
+  const { rows } = await f.sql.query<{ input_enc: Uint8Array<ArrayBuffer> }>(
+    "select input_enc from docker_host_jobs where bound_operation='delete'",
+  );
+  const { encryptionKey } = f.config;
+  const receipt = JSON.parse(await decryptSecret(rows[0]!.input_enc, encryptionKey));
+  for (const change of [
+    { partialCreateGeneration: undefined, durablePickedUp: undefined },
+    { durablePickedUp: undefined },
+    { partialCreateGeneration: 2 },
+    { lifecycleGeneration: "2" },
+  ]) {
+    const sealed = await encryptSecret(JSON.stringify({ ...receipt, ...change }), encryptionKey);
+    await f.sql.query("update docker_host_jobs set input_enc=$1 where bound_operation='delete'", [sealed]);
+    const refused = await f.control("delete");
+    expect(refused.status).toBe(409);
+    expect(publishedFailure().parse(await refused.json())).toMatchObject({ error: { code: "conflict" } });
+  }
+  expect((await f.db.query("select status,deleted_at from sandboxes")).rows).toEqual([
+    { status: "stopped", deleted_at: null },
+  ]);
+  expect((await f.read()).activeSandboxId).toBe(f.sandbox);
+  expect(await f.pickup()).toBeNull();
+  await f.sql.query("update docker_host_jobs set input_enc=$1 where bound_operation='delete'", [rows[0]!.input_enc]);
+  await f.removeBacking();
+});
+
+test("DELETE of a mixed compensation and regular removal checks the failed predecessor", async () => {
+  const f = await lateMachineCleanup({ identityFirst: true, retryStop: true });
+  await f.ack(f.retry);
+  expect((await f.runStop()).status).toBe("done");
+  const controls = backingControls(f, f.sandbox);
+  await f.db.query("update docker_host_jobs set cancelled_at=completed_at where request_id=$1", [f.partial]);
+  expect((await controls.control("delete")).status).toBe(409);
+  await f.db.query("update docker_host_jobs set cancelled_at=null where request_id=$1", [f.partial]);
+  await controls.removeBacking();
+  await f.step(f.id);
+  expect((await f.read()).activeSandboxId).toBeNull();
+});
+
+test("DELETE after startup failure waits for in-flight compensation and the matching launch grant", async () => {
+  const f = await fixture();
+  const { id } = await f.enqueue("partial");
+  const sandbox = await f.attach(id);
+  const controls = backingControls(f, sandbox);
+  await f.create(sandbox);
+  const create = await f.poll("create");
+  await f.db.query("update jobs set deadline_at='-infinity' where kind='launch'");
+  await f.step(id);
+  const deletion = await f.poll("delete");
+  await f.ack(create, hash(sandbox));
+  await f.step(id);
+  const runStop = () => runDockerStop(f.sql, f.config.encryptionKey, sandbox);
+  expect((await runStop()).status).toBe("retry");
+  expect((await controls.control("delete")).status).toBe(409);
+  expect(await f.poll("delete")).toBe(deletion);
+  await f.ack(deletion);
+  expect((await runStop()).status).toBe("done");
+  const { rows } = await f.sql.query<{ issuer: string }>(
+    "select outcome->>'docker_issuer_fence' as issuer from jobs where kind='launch'",
+  );
+  await f.db.query("update jobs set outcome=outcome-'docker_issuer_fence' where kind='launch'");
+  expect((await controls.control("delete")).status).toBe(409);
+  const issuer = (value: string) =>
+    f.db.query(
+      "update jobs set outcome=outcome||jsonb_build_object('docker_issuer_fence',$1::text) where kind='launch'",
+      [value],
+    );
+  await issuer(`${f.owner.userId}:1`);
+  expect((await controls.control("delete")).status).toBe(409);
+  await issuer(rows[0]!.issuer);
+  await f.db.query("update mcp_actor_epochs set epoch=epoch+1 where user_id=$1", [f.people.admin]);
+  await controls.removeBacking();
+  await f.step(id);
+  expect((await f.read()).activeSandboxId).toBeNull();
+  expect((await f.db.query("select 1 from docker_host_jobs where bound_operation='stop'")).rows).toBeEmpty();
+});
+
+test("admin DELETE of an unhealthy backing survives lease loss, pruning and detached archive", async () => {
+  const f = await unhealthyBacking();
+  await f.removeBacking(f.people.admin);
+  await f.hosts.revoke({ orgId: f.actor.orgId, userId: f.people.admin }, f.hostId);
+  await f.prune();
+  const claim = await f.claim(f.id);
+  const result = await f.run(claim, true, f.call);
+  await f.db.query("update jobs set lease_until='-infinity' where id=$1", [claim.id]);
+  expect(await f.jobs.complete(claim, f.worker, result)).toBe(false);
+  expect((await f.read()).activeSandboxId).toBe(f.sandbox);
+  expect(await f.step(f.id)).toBe("retry");
+  expect((await f.read()).activeSandboxId).toBeNull();
+  const archive = await f.archive();
+  await f.db.query("update sandbox_transitions set actor='docker_host',code='disk_pressure' where to_status='deleted'");
+  expect(await f.step(archive)).toBe("retry");
+  expect(
+    (await f.db.query("select 1 from docker_host_jobs where bound_operation='deleteDurableVolume'")).rows,
+  ).toBeEmpty();
+  await f.db.query(
+    "update sandbox_transitions set actor='delete_job',code='docker_delete_completed' where to_status='deleted'",
+  );
+  expect(await f.step(archive)).toBe("retry");
+  await f.ack(await f.poll("deleteDurableVolume"));
+  expect(await f.step(archive)).toBe("done");
+});
+
+test("same-generation DELETE requires the unhealthy transition and the ordinary physical stop", async () => {
+  const f = await unhealthyBacking();
+  await f.db.query("update sandbox_transitions set code='docker_startup_failed' where to_status='failed'");
+  expect((await f.control("delete")).status).toBe(409);
+  await f.db.query("update sandbox_transitions set code='durable_actor_unhealthy' where to_status='failed'");
+  await f.db.query("delete from docker_host_jobs where bound_operation='stop'");
+  expect((await f.control("delete")).status).toBe(409);
+  expect((await f.db.query("select status,deleted_at from sandboxes")).rows).toEqual([
+    { status: "failed", deleted_at: null },
+  ]);
+  expect((await f.read()).activeSandboxId).toBe(f.sandbox);
+  expect(await f.pickup()).toBeNull();
+});
+
+test("DELETE of an unhealthy backing rejects an earlier stop attempt from a different owner epoch", async () => {
+  const f = await unhealthyBacking({ retryStop: true });
+  const predecessor = "where bound_operation='stop' and outcome='failed'";
+  await f.db.query(`update docker_host_jobs set bound_actor_epoch=bound_actor_epoch+1 ${predecessor}`);
+  expect((await f.control("delete")).status).toBe(409);
+  await f.db.query(`update docker_host_jobs set bound_actor_epoch=bound_actor_epoch-1 ${predecessor}`);
+  await f.removeBacking();
+});
+
+test("replaying an unhealthy DELETE requires the original launch and ordered transition evidence", async () => {
+  const f = await unhealthyBacking();
+  await f.db.query(
+    `insert into sandbox_transitions(sandbox_id,from_status,to_status,actor,code,generation)
+     select sandbox_id,'ready','failed','docker_host','docker_startup_failed',generation
+     from sandbox_transitions where to_status='failed'`,
+  );
+  expect((await f.control("delete")).status).toBe(409);
+  await f.db.query("delete from sandbox_transitions where code='docker_startup_failed'");
+  await f.removeBacking();
+  const actor = await f.read();
+  await f.sql.transaction!(async (tx) => {
+    const proof = () => f.hosts.reconcileDurableCreate(tx, actor, 1);
+    await tx.query("savepoint invalid_proof");
+    for (const change of [
+      "delete from sandbox_transitions where to_status='ready'",
+      "update sandbox_transitions set from_status='starting' where to_status='failed'",
+      "update sandbox_transitions set actor='docker_host' where to_status='failed'",
+      "update sandbox_transitions set generation=2 where to_status='failed'",
+      "update jobs set state='failed' where kind='launch'",
+      "update jobs set outcome=outcome-'docker_issuer_fence' where kind='launch'",
+      "update runtime_enrolments set docker_issuer_fence='other'",
+      "update sandbox_transitions set from_status='running' where to_status='failed'",
+      "update docker_host_jobs set request_id=gen_random_uuid() where bound_operation='delete'",
+    ]) {
+      await tx.query(change);
+      expect(await proof(), change).toBe("unknown");
+      await tx.query("rollback to savepoint invalid_proof");
+    }
+    expect(await proof()).toEqual({ machineId: hash(f.sandbox) });
+  });
+});
 
 test("owner DELETE before idle lets a later event wake against the initialized volume", async () => {
   const f = await stoppedBacking();
