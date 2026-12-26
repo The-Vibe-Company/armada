@@ -85,7 +85,7 @@ export async function admitDockerDisk(tx: Sql, hostId: string): Promise<void> {
  * releasing only after a physical stop/delete ACK prevents concurrent over-admission.
  * Failed/expired logical state alone is not proof the container stopped.
  */
-export async function admitDockerCapacity(tx: Sql, hostId: string): Promise<void> {
+export async function admitDockerCapacity(tx: Sql, hostId: string, durableSandboxId?: string): Promise<void> {
   const host = (
     await tx.query<DockerPolicyRow & { name: string | null }>(
       "select name,machine_cpus,machine_memory_bytes,sandbox_cpus,sandbox_memory_bytes,max_sandboxes,available_cpus,available_memory_bytes from public.docker_hosts where id=$1",
@@ -94,13 +94,33 @@ export async function admitDockerCapacity(tx: Sql, hostId: string): Promise<void
   ).rows[0];
   if (!host || host.machine_cpus == null || host.machine_memory_bytes == null) return;
   const { rows } = await tx.query<{ running: string | number }>(
-    `select (${DOCKER_CAPACITY_USAGE_SQL}) as running from public.docker_hosts h where h.id=$1`,
-    [hostId],
+    `select (${DOCKER_CAPACITY_USAGE_SQL} and start.bound_sandbox_id is distinct from $2::uuid)
+          + (${pendingLaunchReservations}) as running from public.docker_hosts h where h.id=$1`,
+    [hostId, durableSandboxId ?? null],
   );
   const running = Number(rows[0]?.running ?? 0);
   const capacity = hostResourcePolicy(host, running)!.capacity;
   if (running >= capacity) throw new DockerHostFull(host.name ?? hostId, running, capacity);
 }
+
+const pendingLaunchReservations = `select count(distinct s.id)
+  from public.sandboxes s join public.jobs j on j.sandbox_id=s.id and j.org_id=s.org_id
+    and j.kind='launch' and j.generation=s.lifecycle_generation and j.request_owner_id=s.owner_id
+  join public.mcp_actor_epochs e on e.org_id=s.org_id and e.user_id=s.owner_id
+  join public.mcp_actor_epochs i on i.org_id=h.org_id and i.user_id=h.owner_id
+  left join public.durable_agent_sandboxes d on d.sandbox_id=s.id and d.org_id=s.org_id
+  left join public.durable_agents a on a.id=d.actor_id and a.org_id=d.org_id
+  where s.org_id=h.org_id and s.docker_host_id=h.id and s.docker_installation_id=h.installation_id
+    and h.revoked_at is null and s.id is distinct from $2::uuid
+    and s.status='starting' and s.stop_requested_at is null and s.expires_at>clock_timestamp()
+    and j.outcome->>'docker_actor_epoch'=e.epoch::text and j.state in ('queued','leased')
+    and j.deadline_at>clock_timestamp() and (j.attempts<j.max_attempts or
+      (j.attempts=j.max_attempts and j.state='leased' and j.lease_until>clock_timestamp()))
+    and (($2::uuid is not null and d.sandbox_id is null)
+      or (a.status='waking' and a.active_sandbox_id=s.id and a.generation=d.generation
+        and j.outcome->>'docker_issuer_fence'=h.owner_id::text||':'||i.epoch::text))
+    and not exists(select 1 from public.docker_host_jobs c where c.host_id=h.id
+      and c.bound_sandbox_id=s.id and c.bound_operation='create')`;
 
 /** Physical reservations, shared by admission and its displayed usage. Correlated with host alias h.
  * Only the newest create/resume/restore per sandbox reserves a slot, so cancelling a queued
