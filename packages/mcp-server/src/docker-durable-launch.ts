@@ -12,6 +12,7 @@ import { createRuntimeEnrolments, liveRuntime, RuntimeEnrolmentDenied, scopedRun
 import { prepareDurableActorRuntime } from "./runtime-launch-environment.ts";
 import { requireGenerationHeadroom } from "./sandbox-activity.ts";
 import { failDockerStartup } from "./sandbox-lifecycle.ts";
+import { shareTransactionWakes } from "./wake-bus.ts";
 
 export function createDockerDurableLaunch(
   sql: Sql,
@@ -92,19 +93,21 @@ export function createDockerDurableLaunch(
         return { state: "enrolled" } as const;
       };
       awaitingObservationSql = true;
-      return await sql.transaction<JobResult>(async (tx) => {
+      return await sql.transaction<JobResult>(async (connection) => {
         awaitingObservationSql = false;
-        const current = await inspect({
+        // WARNING: An existing bootstrap can enrol between a failed read and settlement of the last lease.
+        let readOnly = true;
+        const tx = shareTransactionWakes(connection, {
           async query<T>(statement: string, params?: unknown[]) {
             try {
-              return await tx.query<T>(statement, params);
+              return await connection.query<T>(statement, params);
             } catch (error) {
-              // WARNING: Machine.observe can translate a database outage to an unknown machine.
-              awaitingObservationSql = true;
+              awaitingObservationSql = readOnly;
               throw error;
             }
           },
         });
+        const current = await inspect(tx);
         if (current.state === "enrolled") {
           awaitingObservationSql = true;
           return {
@@ -127,6 +130,7 @@ export function createDockerDurableLaunch(
         const machine = hosts.machine(scope);
         const pending = async () => {
           await assertClaim(tx);
+          awaitingObservationSql = readOnly;
           return { ...retry(), unattempted: true as const };
         };
         // WARNING: A pending Machine intent must commit together with its ticket.
@@ -134,6 +138,7 @@ export function createDockerDurableLaunch(
           if (!(error instanceof DockerMachinePending) || error.outcome !== "pending") throw error;
         };
         if (target.allocation === "new") {
+          readOnly = false;
           await admitDockerDisk(tx, hostId);
           await admitDockerCapacity(tx, hostId, sandboxId);
           await machine
@@ -148,6 +153,8 @@ export function createDockerDurableLaunch(
         }
 
         const observed = await observe(tx, hosts);
+        // WARNING: Machine.observe can hide a SQL outage as "unknown". Do not refund that attempt.
+        if (awaitingObservationSql) throw unavailable();
         if (!observed) return pending();
         if (observed.phase !== "starting") throw unavailable();
 
@@ -162,6 +169,7 @@ export function createDockerDurableLaunch(
         let adapter = machine;
         let bindingRef = runtime?.binding;
         if (!runtime) {
+          readOnly = false;
           const { durableActorSecretBindings: secrets, durableActorOrgSubscriptions: accounts } = payload;
           const prepared = await prepareDurableActorRuntime(local, key, target, manifest, program, secrets, accounts);
           const pins = prepared.configuration.durableActorAccountPins;
