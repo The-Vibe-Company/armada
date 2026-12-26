@@ -201,7 +201,13 @@ function fixture(
           return { exitCode: 1, stdout: "" };
         const name =
           kind === "container" ? ([...containers].find(([, container]) => container.Id === last)?.[0] ?? last) : last;
-        if (!retainRemoved) store.delete(name);
+        if (!retainRemoved) {
+          store.delete(name);
+          if (kind === "volume") {
+            workspaces.delete(name);
+            writableRoots.delete(name);
+          }
+        }
       } else if (action === "exec" && argv.at(-2) === "armada-state") {
         const container = [...containers.values()].find((c) => c.Id === argv[6]);
         const mount = container?.Mounts.find((m: { Destination: string }) => m.Destination === last);
@@ -298,11 +304,35 @@ describe("Docker machine executor", () => {
     expect(f.containers.size).toBe(0);
   });
 
+  test.each([
+    ["attachment check", 2000, 2000],
+    ["mount probe", 2000, 2000],
+    ["attachment check", 62000, 61000],
+    ["mount probe", 62000, 61000],
+  ] as const)(
+    "CLI expiry during the %s prevents actor writes (deadline %i, effective end %i)",
+    async (phase, expiresAt, end) => {
+      const f = fixture();
+      const run = f.cli.run;
+      f.cli.run = async (...args) => {
+        const result = await run(...args);
+        const [argv] = args;
+        if (phase === "attachment check" ? argv.includes("--filter") : argv.at(-2) === "armada-state") f.setTime(end);
+        return result;
+      };
+      await expect(f.executor.create({ ...actor, expiresAt })).rejects.toThrow("expired");
+      expect(f.volumes.size).toBe(phase === "attachment check" ? 0 : 2);
+      expect(f.calls.some(({ argv }) => argv[0] === "cp")).toBe(false);
+    },
+  );
+
   test("CLI actor state survives expiry and HOME cleanup across isolated wakes, then archives once", async () => {
     const f = fixture(undefined, { dir: "/cache", ensure: async () => true });
     const first = await f.executor.create(actor);
     const container = f.containers.get(first.containerName);
     const name = container.Mounts[1].Name;
+    const original = f.volumes.get(name);
+    f.workspaces.set(name, "first wake marker");
     expect(container.Mounts).toHaveLength(3);
     expect(name).toContain(durableVolume.actorId);
     expect(name).not.toContain(actor.sandboxId);
@@ -320,6 +350,7 @@ describe("Docker machine executor", () => {
     await expect(f.executor.create(nextWake)).rejects.toThrow("ownership_mismatch");
     f.setTime(first.expiresAt);
     expect(await f.executor.stopIfExpired(actor)).toBe(true);
+    expect(container.State.Status).toBe("exited");
     await expect(f.executor.deleteDurableVolume(actor)).rejects.toThrow("ownership_mismatch");
     expect(await f.executor.readExpiredOutputs(actor)).toBeNull();
     expect(await f.executor.isRetainedStop(actor)).toBe(false);
@@ -331,6 +362,8 @@ describe("Docker machine executor", () => {
     const second = await f.executor.create(nextWake);
     expect(second.volumeName).not.toBe(first.volumeName);
     expect(f.containers.get(second.containerName).Mounts[1].Name).toBe(name);
+    expect(f.volumes.get(name)).toBe(original);
+    expect(f.workspaces.get(name)).toBe("first wake marker");
     expect(f.calls.filter(({ argv }) => argv[0] === "cp")).toHaveLength(1);
     await f.executor.delete(nextWake, { scope: "physical-and-retained", machineId: second.machineId });
     const other = { ...actor, durableVolume: { ...durableVolume, actorId: request.sandboxId } };
@@ -339,6 +372,7 @@ describe("Docker machine executor", () => {
     await f.executor.deleteDurableVolume(nextWake);
     await f.executor.deleteDurableVolume(nextWake);
     expect(f.volumes.has(name)).toBe(false);
+    expect(f.workspaces.has(name)).toBe(false);
     expect(f.volumes.has(otherVolume)).toBe(true);
     expect(f.calls.filter(({ argv }) => argv[1] === "rm" && argv.at(-1) === name)).toHaveLength(1);
   });

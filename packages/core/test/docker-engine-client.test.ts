@@ -19,18 +19,19 @@ const execId = "c".repeat(64);
 const reply = (status: number) => new Response(null, { status });
 const unexpectedCli = { run: () => Promise.reject(Error("Unexpected Docker CLI call")) };
 
-test("Engine verifies the actor mount before start and reconciles lost archive deletion replies", async () => {
+function actorEngineFixture(expireDuring?: "volume inspection" | "mount probe") {
   const durableVolume = { actorId: "aaaaaaa1-1111-4111-8111-111111111111", mountPath: "/data/state", initialize: true };
-  const actor = { ...request, durableVolume };
+  const actor = { ...request, durableVolume, expiresAt: 2000 };
   const disk = `armada-${installationId}-${hostId}-actor-${durableVolume.actorId}`;
   const disks = new Map<string, object>();
   let config: { HostConfig: { Mounts: { Source: string; Target: string }[] } } | undefined;
-  let changed = true;
-  let running = false;
-  let writable = false;
-  let removals = 0;
+  const state = { duplicateMount: false, running: false, writable: false, removals: 0 };
+  let time = 1000;
   const engine = createDockerEngineClient(endpoint, {
-    attach: async () => (writable ? "ready" : "init"),
+    attach: async () => {
+      if (expireDuring === "mount probe") time = actor.expiresAt;
+      return state.writable ? "ready" : "init";
+    },
     async fetch(url, init) {
       const { pathname: path, searchParams } = new URL(url);
       const body = init.body && typeof init.body === "string" ? JSON.parse(init.body) : undefined;
@@ -38,10 +39,11 @@ test("Engine verifies the actor mount before start and reconciles lost archive d
         expect(body.Driver).toBe("local");
         disks.set(`/volumes/${body.Name}`, { ...body, Options: {}, Scope: "local", Mountpoint: `/data/${body.Name}` });
       } else if (path.startsWith("/volumes/")) {
+        if (path === `/volumes/${disk}` && expireDuring === "volume inspection") time = actor.expiresAt;
         if (init.method !== "DELETE") return disks.has(path) ? Response.json(disks.get(path)) : reply(404);
         disks.delete(path);
         if (path === `/volumes/${disk}`) {
-          removals++;
+          state.removals++;
           return reply(500);
         }
       } else if (path === "/containers/json") {
@@ -63,18 +65,18 @@ test("Engine verifies the actor mount before start and reconciles lost archive d
           Name: `/${name}`,
           Config: config,
           HostConfig: { ...config.HostConfig, Privileged: false },
-          Mounts: changed ? [...mounts, mounts[1]] : mounts,
-          State: { Status: running ? "running" : "created", Running: running },
+          Mounts: state.duplicateMount ? [...mounts, mounts[1]] : mounts,
+          State: { Status: state.running ? "running" : "created", Running: state.running },
         });
       } else if (path.startsWith("/images/")) return Response.json({ Id: id });
       else if (path === "/containers/create") config = body;
-      else if (path === `/containers/${id}/start`) running = true;
+      else if (path === `/containers/${id}/start`) state.running = true;
       else if (path === `/containers/${id}/update`) return reply(200);
       else if (path === `/containers/${id}/archive`) {
         expect(searchParams.get("path")).toBe("/data");
         expect(searchParams.get("copyUIDGID")).toBe("1");
         expect((await new Response(init.body).text()).startsWith("state\0")).toBe(true);
-        writable = true;
+        state.writable = true;
       } else if (path === `/containers/${id}/exec`) {
         expect(body.User).toBe("1000:1000");
         return Response.json({ Id: execId });
@@ -84,22 +86,38 @@ test("Engine verifies the actor mount before start and reconciles lost archive d
       return reply(204);
     },
   });
-  const machine = createDockerMachineExecutor({ installationId, hostId, engine, cli: unexpectedCli, now: () => 1000 });
+  const machine = createDockerMachineExecutor({ installationId, hostId, engine, cli: unexpectedCli, now: () => time });
+  return { actor, disk, disks, machine, state, config: () => config };
+}
+
+test.each(["volume inspection", "mount probe"] as const)(
+  "Engine expiry during the %s prevents actor writes",
+  async (phase) => {
+    const { actor, disks, machine, state } = actorEngineFixture(phase);
+    await expect(machine.create(actor)).rejects.toThrow("expired");
+    expect(disks.size).toBe(phase === "volume inspection" ? 0 : 2);
+    expect(state.writable).toBe(false);
+  },
+);
+
+test("Engine verifies the actor mount before start and reconciles lost archive deletion replies", async () => {
+  const { actor, disk, disks, machine, state, config } = actorEngineFixture();
+  state.duplicateMount = true;
   await expect(machine.create(actor)).rejects.toThrow("ownership_mismatch");
-  expect(running).toBe(false);
-  expect(config!.HostConfig.Mounts[1]).toMatchObject({
+  expect(state.running).toBe(false);
+  expect(config()!.HostConfig.Mounts[1]).toMatchObject({
     Source: disk,
     Target: "/data/state",
     VolumeOptions: { NoCopy: true },
   });
-  changed = false;
+  state.duplicateMount = false;
   expect((await machine.create(actor)).machineId).toBe(id);
-  expect(writable).toBe(true);
+  expect(state.writable).toBe(true);
   await machine.delete(actor);
   expect([...disks.keys()]).toEqual([`/volumes/${disk}`]);
   await expect(machine.deleteDurableVolume(actor)).rejects.toThrow("docker_failed");
   await machine.deleteDurableVolume(actor);
-  expect(removals).toBe(1);
+  expect(state.removals).toBe(1);
 });
 
 test("only accepts absolute unix endpoints", () => {

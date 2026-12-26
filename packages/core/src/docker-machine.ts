@@ -345,7 +345,7 @@ export function createDockerMachineExecutor(options: {
       : checked(["container", "exec", "--user", "1000:1000", "--workdir", "/", id, ...command]);
   }
 
-  async function prepareDurableMount(id: string, { mountPath, initialize }: Durable) {
+  async function prepareDurableMount(id: string, { mountPath, initialize }: Durable, expiresAt: number) {
     const command = [
       "/bin/sh",
       "-c",
@@ -363,6 +363,7 @@ export function createDockerMachineExecutor(options: {
     archive.entry({ name, type: "directory", mode: 0o700, uid: 1000, gid: 1000, mtime: new Date(0) });
     archive.finalize();
     const bytes = await buffer(archive);
+    if (expiresAt <= now()) fail("expired");
     if (engine) await engineCall(engine.archive(id, [bytes], dirname(mountPath)));
     else await checked(["cp", "--archive", "-", `${id}:${dirname(mountPath)}`], bytes);
     if ((await probeDirectory(id, command)) !== "ready") fail("ownership_mismatch");
@@ -508,14 +509,15 @@ export function createDockerMachineExecutor(options: {
       return state;
     }
 
+    function allocationTimes() {
+      const created = now();
+      const expiresAt = Math.min(request.expiresAt ?? Number.POSITIVE_INFINITY, created + request.ttlSeconds * 1000);
+      return { created, expiresAt };
+    }
+
     let state = await target();
-    const absoluteCreationTime = request.expiresAt === undefined ? undefined : now();
-    if (
-      absoluteCreationTime !== undefined &&
-      request.expiresAt !== undefined &&
-      request.expiresAt <= absoluteCreationTime
-    )
-      fail("expired");
+    const frozen = request.expiresAt === undefined ? undefined : allocationTimes();
+    if (frozen && frozen.expiresAt <= frozen.created) fail("expired");
     // An immutable local ID alone is not authorization to consume another host's cache.
     // Approval is checked before any new allocation, never required for retained cleanup/resume.
     if (!state.container) await approveLocalImage(request.image, request.snapshot);
@@ -524,6 +526,7 @@ export function createDockerMachineExecutor(options: {
       await requireAttachment(durable.name);
       if (!(await inspectDurable(durable))) {
         if (!durable.initialize || state.volume) fail("ownership_mismatch");
+        if (frozen && frozen.expiresAt <= now()) fail("expired");
         await createVolume(durable.name, durable.labels);
         if (!(await inspectDurable(durable))) fail("docker_failed");
       }
@@ -539,14 +542,12 @@ export function createDockerMachineExecutor(options: {
       await options.beforeRestoreAllocation?.();
     }
     if (!state.volume) {
-      const created = absoluteCreationTime ?? now();
+      const { created, expiresAt } = frozen ?? allocationTimes();
       const labels = {
         ...state.labels,
         ...(restoreIdentity === undefined ? {} : { [restoredFrom]: restoreIdentity }),
         [`${prefix}created-at`]: String(created),
-        [`${prefix}expires-at`]: String(
-          Math.min(request.expiresAt ?? Number.POSITIVE_INFINITY, created + request.ttlSeconds * 1000),
-        ),
+        [`${prefix}expires-at`]: String(expiresAt),
       };
       await createVolume(state.volumeName, labels);
       state = await target({ container: null });
@@ -679,7 +680,7 @@ export function createDockerMachineExecutor(options: {
       await measure(timings, "startMs", () => changeContainer("start", machineId));
     }
     if (durable) {
-      await prepareDurableMount(machineId, durable);
+      await prepareDurableMount(machineId, durable, state.expiresAt);
       if (state.expiresAt <= now()) fail("expired");
     }
     return { machineId, containerName: state.containerName, volumeName: state.volumeName, expiresAt: state.expiresAt };
