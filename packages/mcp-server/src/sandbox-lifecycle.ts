@@ -1,6 +1,7 @@
 import {
   HARNESS_CAPABILITIES,
   type Harness,
+  type ModelChoice,
   SANDBOX_PLACEMENT_PROVIDERS,
   type SandboxPlacementProviderId,
   type SandboxRecord,
@@ -16,6 +17,7 @@ import { DOCKER_STARTUP_FAILURE_HELP } from "@armada/core/docker";
 import {
   decryptSecret,
   type MachineIdentity,
+  type MachineIncarnation,
   type OutputFailureReason,
   type Provider,
   ProviderError,
@@ -28,6 +30,8 @@ import { REFUSE_STOPPED_SANDBOX_TURNS } from "./account-turn-queue-sql.ts";
 import type { ServerSandboxPatch } from "./data.ts";
 import { DataError } from "./data-error.ts";
 import { isDockerPromptRefusal } from "./docker-prompt-refusal.ts";
+import type { DurableHostSource } from "./durable-agents-source.ts";
+import type { Actor } from "./durable-agents-store.ts";
 import { pruneEventLogBatch } from "./event-feed.ts";
 import type { Job } from "./jobs/runner.ts";
 import {
@@ -146,6 +150,53 @@ export async function insertStartingDockerSandbox(
     ],
   );
   return result.rows[0];
+}
+
+export async function insertStartingDockerDurableSandbox(
+  tx: Sql,
+  actor: Actor,
+  host: DurableHostSource["host"],
+  target: MachineIncarnation & ModelChoice & { daemonGeneration: string; ttlSeconds: number; harness: Harness },
+) {
+  const { rows } = await tx.query<{ id: string }>(
+    `insert into public.sandboxes(id,org_id,owner_id,access_owner_id,provider,provider_sandbox_id,lifecycle_generation,
+       docker_host_id,docker_installation_id,docker_generation,docker_image,docker_snapshot_id,harness,model,reasoning_effort,
+       status,visibility,credential_id,credential_version,application_secret_tainted,stop_when_work_merged,
+       effective_ttl_seconds,expires_at)
+     select $1::uuid,a.org_id,a.owner_id,a.owner_id,'docker',
+       concat('armada-',a.docker_installation_id,'-',a.docker_host_id,'-',$1::uuid,'-',$2::uuid),$3,
+       a.docker_host_id,a.docker_installation_id,$2::uuid,$4,$5,$6,$7,$8,
+       'starting','private',null,null,true,false,$9,now()+$9::integer*interval '1 second'
+     from public.durable_agents a
+     where a.id=$10 and a.org_id=$11 and a.owner_id=$12 and a.generation=$13
+       and a.status='waking' and a.active_sandbox_id is null and a.template_id=$14 and a.template_revision=$15
+       and a.docker_host_id=$16 and a.docker_installation_id=$17 and a.org_subscription_access=$18
+       and a.model_account_ids=$19::uuid[] and a.actor_token_hash=$20 returning id`,
+    [
+      target.sandboxId,
+      target.daemonGeneration,
+      target.generation,
+      host.image,
+      host.snapshotId ?? null,
+      target.harness,
+      target.model,
+      target.reasoningEffort,
+      target.ttlSeconds,
+      actor.id,
+      actor.orgId,
+      actor.ownerId,
+      actor.generation,
+      actor.templateId,
+      actor.templateRevision,
+      host.hostId,
+      host.installationId,
+      actor.orgSubscriptionAccess,
+      actor.modelAccountIds,
+      actor.tokenHash,
+    ],
+  );
+  if (!rows[0]) throw new VaultError("conflict", "Durable agent changed.");
+  return rows[0];
 }
 
 export async function recordDockerPromptProjection(
