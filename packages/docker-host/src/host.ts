@@ -37,6 +37,7 @@ import {
   type State,
   type Store,
   serverOrigin,
+  validateLedger,
   validId,
   validToken,
 } from "./daemon.ts";
@@ -109,6 +110,7 @@ export async function fileStore(directory: string, platform = process.platform, 
         !Array.isArray(state.receipts)
       )
         throw new Error("Invalid host state");
+      validateLedger(state);
       validated = `${stat.dev}:${stat.ino}:${stat.ctimeMs}`;
       return state;
     } finally {
@@ -328,6 +330,7 @@ export function httpApi(
         ...(endpoint === "poll"
           ? {
               "x-armada-docker-host-delete-physical": "1",
+              "x-armada-durable-volume": "1",
               [DOCKER_HOST_RESTORE_RECOVERY_HEADER]: "1",
               [DOCKER_HOST_MACHINE_BOOTSTRAP_HEADER]: "1",
               [DOCKER_HOST_CREATE_BOOTSTRAP_HEADER]: "1",
