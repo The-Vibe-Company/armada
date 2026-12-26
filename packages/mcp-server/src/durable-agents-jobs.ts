@@ -189,6 +189,14 @@ async function currentHostIdleReceipt(sql: Sql, actor: Actor, eventId: string | 
   return rows.length > 0;
 }
 
+// WARNING: Schedule on the claim_next_job clock so a slower worker cannot continually requeue already due work.
+async function hostIdleAfter(sql: Sql, seconds: number) {
+  const { rows } = await sql.query<{ at: Date }>("select clock_timestamp() + make_interval(secs => $1) as at", [
+    seconds,
+  ]);
+  return rows[0]!.at;
+}
+
 async function wakeEvent(sql: Sql, actor: Actor, scope: Wake, manualAt: string | null = null) {
   if (!scope.eventId || actor.status === "archived" || actor.status === "draining") return;
   return first(
@@ -402,17 +410,20 @@ export function durableWorkers(
       if (host) {
         if (scheduledIdle && scope.idleGeneration !== actor.generation) return done;
         const claim = await first(
-          sql.query<{ run_after: Date }>(
-            "select run_after from public.jobs where id=$1 and kind='durable_wake' and durable_actor_id=$2 and org_id=$3",
+          sql.query<{ deferred_until: Date | null }>(
+            `select case when run_after>clock_timestamp() then run_after end as deferred_until
+             from public.jobs where id=$1 and kind='durable_wake' and durable_actor_id=$2 and org_id=$3`,
             [job.id, ...ids],
           ),
         );
         if (!claim) return done;
-        if (scheduledIdle && actor.status === "running") {
-          if (!(await currentHostIdleReceipt(sql, actor, scope.idleEventId))) return done;
-          if (claim.run_after > new Date(now())) return { status: "retry", after: claim.run_after, unattempted: true };
+        if (scheduledIdle) {
+          if (actor.status === "running" && !(await currentHostIdleReceipt(sql, actor, scope.idleEventId))) return done;
+          if (claim.deferred_until) return { status: "retry", after: claim.deferred_until, unattempted: true };
         }
       }
+      const scheduleRetry = async (result: JobResult = retry()) =>
+        host && scheduledIdle && result.status === "retry" ? { ...result, after: await hostIdleAfter(sql, 1) } : result;
       const sandbox = await sandboxRow(sql, actor);
       const assertBacking = async (tx: Sql, lock = false, generation = sandbox?.generation) => {
         if (!host || !sandbox) return;
@@ -505,7 +516,7 @@ export function durableWorkers(
             settled,
             unhealthyStreak,
           });
-          if (result) return result;
+          if (result) return scheduleRetry(result);
         }
         if (archiving || actor.status === "draining") {
           if (sandbox && !sandbox.stopped_at && (sandbox.machine || !sandbox.launch_failed)) {
@@ -553,7 +564,7 @@ export function durableWorkers(
             return done;
           const hasPending = (tx: Sql) => first(tx.query(`select 1 ${pending} limit 1`, ids));
           if (await hasPending(sql)) return done;
-          return commit(retry(), async (tx, current) => {
+          return commit(await scheduleRetry(), async (tx, current) => {
             if (await hasPending(tx)) return;
             if (host && !(await currentHostIdleReceipt(tx, current, scope.idleEventId))) return;
             await store.set(tx, current, "draining");
@@ -679,7 +690,9 @@ export function durableWorkers(
         await assertBacking(sql);
         return commit(settled, async (tx, current) => {
           await settleEvent(tx, current, event.id, receipt.status === "acked" ? "acked" : "failed");
-          const idleAt = new Date(now() + actor.idleTimeoutSeconds * 1000);
+          const idleAt = host
+            ? await hostIdleAfter(tx, actor.idleTimeoutSeconds)
+            : new Date(now() + actor.idleTimeoutSeconds * 1000);
           await store.schedule(
             tx,
             DURABLE_WAKE,
@@ -691,7 +704,7 @@ export function durableWorkers(
         });
       } catch {
         context.signal.throwIfAborted();
-        return retry();
+        return scheduleRetry();
       }
     },
   };
