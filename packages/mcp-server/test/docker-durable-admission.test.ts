@@ -19,7 +19,7 @@ import {
   recordResumeAuthority,
 } from "../src/jobs/store.ts";
 import { createRuntimeEnrolments, scopedRuntimeSql } from "../src/runtime-enrolment.ts";
-import { failDockerStartup, recordDockerCleanupReceipt } from "../src/sandbox-lifecycle.ts";
+import { failDockerStartup, recordDockerCleanupReceipt, transitionSandbox } from "../src/sandbox-lifecycle.ts";
 import { runtimeWakes, shareTransactionWakes } from "../src/wake-bus.ts";
 import { rowOnlyDatabase } from "./row-only-database.ts";
 import { bunLikeSql, ENCRYPTION_KEY, PUBLIC_URL, SECRETS } from "./support.ts";
@@ -828,6 +828,161 @@ describe("durable Docker launch", () => {
     expect(await f.proof()).toEqual({ machineId: f.machineId });
   });
 
+  test.each(["deadline", "attempts"])("a lost launch commit after enrolment survives exhausted %s", async (bound) => {
+    const f = await launchFixture(false);
+    const intent = await f.bootstrap();
+    if (bound === "attempts") await f.ack(intent);
+    const session = await f.authority.enrol(intent.bootstrap.enrolmentToken);
+    await f.step("done", true);
+    if (bound === "deadline") await f.db.query("update jobs set deadline_at='-infinity'");
+    else {
+      await f.db.query("update jobs set attempts=max_attempts");
+      await f.store.transaction((tx) =>
+        transitionSandbox(tx, {
+          sandboxId: f.id,
+          expectedGeneration: 1,
+          fromStates: ["ready"],
+          toState: "running",
+          actor: "docker_host",
+          code: "docker_prompt_accepted",
+          effects: [],
+        }),
+      );
+    }
+    const job = await f.claim();
+    expect(await f.jobs.inspect(job, f.worker)).toBe("reconcile");
+    const result = await f.run(job);
+    expect(result.status).toBe("done");
+    expect(await f.jobs.complete(job, f.worker, result)).toBe(true);
+    expect((await f.poll())?.operation).toBeUndefined();
+    if (bound === "deadline") await f.ack(intent);
+    const { rows } = await f.db.query(`select s.status,j.state,j.outcome,
+      (select count(*)::int from docker_host_jobs where cancelled_at is null) as intents,
+      (select count(*)::int from runtime_commands) as commands,
+      (select count(*)::int from sandbox_transitions where to_status='ready') as publications
+      from sandboxes s join jobs j on j.sandbox_id=s.id`);
+    const status = bound === "deadline" ? "ready" : "running";
+    expect(rows).toEqual([{ status, state: "done", outcome: f.outcome, intents: 2, commands: 0, publications: 1 }]);
+    expect((await f.authority.checkSession(session.runtimeToken, session.epoch)).scope.sandboxId).toBe(f.id);
+  });
+
+  test("a pending worker returning after enrolment preserves the receipt for the next claim", async () => {
+    const f = await launchFixture(false);
+    await f.step();
+    await f.ack((await f.poll())!);
+    const job = await f.claim();
+    const pending = await f.run(job);
+    expect(pending.status).toBe("retry");
+    const intent = await f.poll();
+    if (intent?.operation !== "bootstrap") throw Error("missing bootstrap");
+    await f.authority.enrol(intent.bootstrap.enrolmentToken);
+    expect(await f.jobs.complete(job, f.worker, pending)).toBe(true);
+    await f.db.query("update jobs set deadline_at='-infinity'");
+    await f.step("done");
+    expect((await f.db.query("select status from sandboxes")).rows).toEqual([{ status: "ready" }]);
+  });
+
+  test.each(["before create", "before bootstrap", "before enrolment"])(
+    "expiry %s cannot dispatch or publish readiness",
+    async (phase) => {
+      const f = await launchFixture(false);
+      if (phase === "before bootstrap") {
+        await f.step();
+        await f.ack((await f.poll())!);
+      }
+      const intent = phase === "before enrolment" ? await f.bootstrap() : undefined;
+      await f.db.query("update jobs set deadline_at='-infinity'");
+      if (intent)
+        await expect(f.authority.enrol(intent.bootstrap.enrolmentToken).then(() => undefined)).rejects.toThrow(
+          "runtime_enrolment_denied",
+        );
+      await f.step("fail");
+      expect((await f.poll())?.operation).toBeUndefined();
+      expect((await f.db.query("select status from sandboxes")).rows).toEqual([{ status: "failed" }]);
+      expect((await f.db.query("select 1 from docker_host_jobs")).rows).toHaveLength(
+        phase === "before create" ? 0 : intent ? 2 : 1,
+      );
+      expect((await f.db.query("select 1 from runtime_enrolments where runtime_hash is not null")).rows).toBeEmpty();
+    },
+  );
+
+  test.each(["lost ACK", "completed bootstrap"])("explicit cancellation survives a %s after enrolment", async (ack) => {
+    const f = await launchFixture(false);
+    const intent = await f.bootstrap();
+    await f.authority.enrol(intent.bootstrap.enrolmentToken);
+    if (ack === "completed bootstrap") await f.ack(intent);
+    await f.store.transaction((tx) => cancelDockerLaunchMailbox(tx, f.id, "1"));
+    if (ack === "lost ACK") await f.ack(intent);
+    await f.step("fail");
+    expect((await f.db.query("select status from sandboxes")).rows).toEqual([{ status: "failed" }]);
+    expect(await f.proof()).toEqual({ machineId: f.machineId });
+  });
+
+  test("a pending stop cannot turn a reconciliation claim into launch success", async () => {
+    const f = await launchFixture(false);
+    await f.authority.enrol((await f.bootstrap()).bootstrap.enrolmentToken);
+    await f.jobs.enqueue(
+      "stop",
+      f.id,
+      1,
+      crypto.randomUUID(),
+      {},
+      {
+        orgId: f.actor.orgId,
+        maxAttempts: 1,
+        deadline: new Date(now()),
+      },
+    );
+    await f.step("fail");
+    const { rows } = await f.db.query("select kind,state from jobs order by kind");
+    expect(rows).toEqual([
+      { kind: "launch", state: "failed" },
+      { kind: "stop", state: "queued" },
+    ]);
+  });
+
+  test.each([
+    "update durable_agents set generation=generation+1",
+    "update mcp_actor_epochs set epoch=epoch+1 where user_id=(select owner_id from durable_agents)",
+    "update mcp_actor_epochs set epoch=epoch+1 where user_id=(select owner_id from docker_hosts)",
+    "update runtime_enrolments set runtime_hash=null",
+    "update runtime_enrolments set epoch=epoch+1",
+    "update docker_host_jobs set result_machine_id=repeat('a',64) where bound_operation='create'",
+    "update docker_host_jobs set cancelled_at=now(),outcome='failed',completed_at=now() where bound_operation='bootstrap'",
+    "update docker_host_jobs set bound_actor_epoch=bound_actor_epoch+1 where bound_operation='bootstrap'",
+    "delete from docker_host_jobs where bound_operation='bootstrap'",
+    "update jobs set id=gen_random_uuid()",
+    "update jobs set idem_key='unrelated'",
+    "update jobs set request_digest='unrelated'",
+  ])("expired launch refuses unrelated readiness after %s", async (change) => {
+    const f = await launchFixture(false);
+    await f.authority.enrol((await f.bootstrap()).bootstrap.enrolmentToken);
+    await f.db.query("update jobs set deadline_at='-infinity'");
+    await f.db.query(change);
+    await f.step("fail");
+    expect((await f.db.query("select status from sandboxes")).rows).toEqual([{ status: "failed" }]);
+  });
+
+  test.each(["cancellation", "owner revocation", "lost lease"])(
+    "launch settlement rechecks %s after successful observation",
+    async (change) => {
+      const f = await launchFixture(false);
+      await f.authority.enrol((await f.bootstrap()).bootstrap.enrolmentToken);
+      await f.db.query("update jobs set deadline_at='-infinity'");
+      const job = await f.claim();
+      const observed = await f.run(job);
+      expect(observed.status).toBe("done");
+      if (change === "cancellation") await f.store.transaction((tx) => cancelDockerLaunchMailbox(tx, f.id, "1"));
+      if (change === "owner revocation")
+        await f.db.query("update mcp_actor_epochs set epoch=epoch+1 where user_id=$1", [f.actor.ownerId]);
+      if (change === "lost lease") await f.db.query("update jobs set lease_until='-infinity'");
+      expect(await f.jobs.complete(job, f.worker, observed)).toBe(false);
+      expect((await f.db.query("select status from sandboxes")).rows).toEqual([{ status: "ready" }]);
+      await f.db.query("update jobs set lease_until='-infinity'");
+      await f.step(change === "lost lease" ? "done" : "fail");
+    },
+  );
+
   test.each([
     "update docker_hosts set disk_free_bytes=1",
     "update docker_hosts set available_cpus=0,available_memory_bytes=0,max_sandboxes=null",
@@ -909,6 +1064,77 @@ describe("durable Docker launch", () => {
     expect(await f.proof()).toEqual({ machineId: f.machineId });
     const { rows } = await f.db.query("select 1 from runtime_enrolments where configuration_enc is not null");
     expect(rows).toHaveLength(0);
+  });
+
+  test.each([
+    ["ticket", "before bootstrap reporting", "select s.id,s.lifecycle_generation::text,s.provider_sandbox_id"],
+    ["ticket", "before consumption", "select case when $5::boolean then configuration_enc"],
+    ["launch", "before consumption", "select case when $5::boolean then configuration_enc"],
+    ["launch", "before publication", "update public.runtime_enrolments set epoch=epoch+1"],
+    ["ticket", "after publication", "from public.sandbox_transition("],
+    ["launch", "after publication", "from public.sandbox_transition("],
+    ["final lease", "after publication", "from public.sandbox_transition("],
+    ["worker", "before commit", "set outcome=j.outcome||jsonb_build_object('docker_enrolment'"],
+  ])("losing the %s %s leaves the durable grant unspent", async (deadline, phase, boundary) => {
+    const f = await launchFixture(false);
+    const ticket = (await f.bootstrap()).bootstrap.enrolmentToken;
+    if (deadline === "final lease") await f.claim();
+    let crossed = false;
+    const sql: Sql = {
+      ...f.sql,
+      transaction: (work) =>
+        f.store.transaction(async (tx) => {
+          if (deadline === "ticket")
+            await tx.query("update runtime_enrolments set enrolment_expires_at=now()+interval '1 minute'");
+          if (deadline === "launch") await tx.query("update jobs set deadline_at=now()+interval '1 minute'");
+          if (deadline === "final lease")
+            await tx.query("update jobs set attempts=max_attempts,lease_until=now()+interval '1 minute'");
+          const result = await work(
+            shareTransactionWakes(tx, {
+              async query<T>(query: string, params?: unknown[]) {
+                const reply = await tx.query<T>(query, params);
+                if (!crossed && query.includes(boundary)) {
+                  crossed = true;
+                  if (deadline === "worker") throw Error("interrupted");
+                  await tx.query(`create function public.clock_timestamp() returns timestamptz language sql
+                    as $$select now()+interval '2 minutes'$$`);
+                  await tx.query("set local search_path=public,pg_catalog");
+                }
+                return reply;
+              },
+            }),
+          );
+          if (crossed) await tx.query("drop function public.clock_timestamp()");
+          return result;
+        }),
+    };
+    const authority = createRuntimeEnrolments(sql, ENCRYPTION_KEY);
+    const exchange =
+      phase === "before bootstrap reporting"
+        ? authority.withBootstrap(ticket, async () => true)
+        : authority.enrol(ticket);
+    await expect(exchange.then(() => undefined)).rejects.toThrow(
+      deadline === "worker" ? "interrupted" : "runtime_enrolment_denied",
+    );
+    expect(crossed).toBe(true);
+    const { rows } = await f.db.query(`select s.status,r.epoch::int,r.runtime_hash is null as inactive,
+      r.enrolment_hash is not null and r.configuration_enc is not null as unspent,
+      exists(select 1 from sandbox_launch_stages where stage='enrolled') as enrolled,
+      exists(select 1 from sandbox_transitions where to_status='ready') as published,
+      exists(select 1 from jobs where outcome ? 'docker_enrolment') as recorded
+      from sandboxes s join runtime_enrolments r on r.sandbox_id=s.id`);
+    expect(rows).toEqual([
+      {
+        status: "starting",
+        epoch: 0,
+        inactive: true,
+        unspent: true,
+        enrolled: false,
+        published: false,
+        recorded: false,
+      },
+    ]);
+    expect((await f.authority.enrol(ticket)).sandboxId).toBe(f.id);
   });
 
   test.each([

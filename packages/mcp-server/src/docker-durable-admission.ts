@@ -33,6 +33,16 @@ export type DockerDurableLaunchPayload = {
 
 const ttlSeconds = 3600;
 
+export function dockerDurableRequest(actor: Actor, { host, revision }: DurableHostSource) {
+  const { id, generation: actorGeneration, templateId } = actor;
+  const subscriptions = { enabled: actor.orgSubscriptionAccess, accountIds: actor.modelAccountIds };
+  return {
+    subscriptions,
+    key: JSON.stringify(["docker-durable", id, actorGeneration]),
+    digest: ordinaryLaunchFingerprint({ id, actorGeneration, templateId, revision, host, subscriptions, ttlSeconds }),
+  };
+}
+
 export async function admitDockerDurableLaunch(
   tx: Sql,
   config: Pick<ServerServices["config"], "encryptionKey" | "publicUrl">,
@@ -58,7 +68,7 @@ export async function admitDockerDurableLaunch(
   await lock(`docker-normal-launch:${sandboxId}`);
   const source = await durableSource(tx, actor.orgId, actor.ownerId, actor);
   if (!("host" in source)) throw unavailable();
-  const { definition, host, revision } = source;
+  const { definition, host } = source;
   await lock(`docker-reserve:${sandboxId}`);
   const authority = await first(
     tx.query<{ epoch: string; issuer: string; shared: boolean }>(
@@ -77,7 +87,7 @@ export async function admitDockerDurableLaunch(
   const env = await resolveLaunchVariables(tx, owner, variables, authority.shared);
   await assertLaunchSecretBindings(tx, owner, bindings, authority.shared);
   await assertDurableAgentModelAccountIds(tx, orgId, actor.modelAccountIds);
-  const subscriptions = { enabled: actor.orgSubscriptionAccess, accountIds: actor.modelAccountIds };
+  const { subscriptions, key, digest } = dockerDurableRequest(actor, source);
   const payload: DockerDurableLaunchPayload = {
     orgId,
     ownerId,
@@ -108,20 +118,11 @@ export async function admitDockerDurableLaunch(
     harness: definition.harness,
     ...model,
   });
-  const digest = ordinaryLaunchFingerprint({
-    id,
-    actorGeneration,
-    templateId: actor.templateId,
-    revision,
-    host,
-    subscriptions,
-    ttlSeconds,
-  });
   const job = await enqueueLaunch(
     createJobsStore(tx, config.encryptionKey),
     sandbox.id,
     incarnation.generation,
-    JSON.stringify(["docker-durable", id, actorGeneration]),
+    key,
     payload,
     { orgId, request: { ownerId, digest }, deadline: new Date(now() + 900_000), maxAttempts: 3 },
     tx,

@@ -1577,6 +1577,13 @@ export function createDockerHostStore(sql: Sql, key: string) {
       return undefined;
     const job = await readJob(receipt);
     if (job.operation !== "bootstrap") deny();
+    if (row.durable_actor_id) {
+      if (receipt.cancelled_at || receipt.bound_actor_id !== row.owner_id || receipt.bound_actor_epoch === null)
+        return undefined;
+      const owner = { orgId: row.org_id, userId: row.owner_id };
+      await permission(tx, owner, row, "bootstrap", receipt.bound_actor_epoch);
+      await requireCurrentMachine(tx, row, job);
+    }
     return {
       operation: "bootstrap",
       bindingRef: createHash("sha256").update(job.bootstrap.enrolmentToken).digest("hex"),

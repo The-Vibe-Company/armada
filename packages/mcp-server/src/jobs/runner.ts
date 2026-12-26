@@ -23,7 +23,7 @@ export interface GenerationHandoff {
 }
 
 export type JobResult = (
-  | { status: "done"; outcome?: unknown }
+  | { status: "done"; outcome?: unknown; confirmLaunch?: (tx: Sql) => Promise<boolean> }
   | { status: "retry"; after: Date; outcome?: unknown }
   | { status: "fail"; reason: string; outcome?: unknown }
 ) & { commit?: (tx: Sql) => Promise<void>; unattempted?: true };
