@@ -7,9 +7,8 @@ Use a CLI, server and host daemon that support Docker durable agents. Your
 [registered host](own-machine-quickstart.md#2-register-the-docker-machine) needs
 free capacity. The daemon and sandbox must reach the server over trusted HTTPS.
 
-Run the blocks in one shell with Node 18.20.4 or newer. Use an environment
-that already supplies the HTTPS server origin in `ARMADA_URL` and an authorized
-user's `ARMADA_TOKEN`. Keep credentials out of commands and logs.
+Select an authenticated Armada CLI session for that server. Run the blocks in
+one shell with Node 18.20.4 or newer. Stop if a command fails.
 
 ## Pin a personal template to the host
 
@@ -17,7 +16,7 @@ Find your organization UUID with `armada org list`, then choose an `online` host
 from the list below. Check that `placement` is true.
 
 ```sh
-export ORG=ORG_UUID
+ORG=ORG_UUID
 armada host ls --org "$ORG" --json
 ```
 
@@ -25,28 +24,24 @@ Omitting `snapshotId` selects the official image. The template requires a harnes
 name, but this actor runs Node without a model account, GitHub or extra packages.
 
 ```sh
-export HOST_ID=HOST_UUID
-export COUNTER_NAME="docker-counter-$(date +%s)"
-TEMPLATE=$(node --input-type=module <<'TEMPLATE_JS'
-try {
-  const { ARMADA_URL, ARMADA_TOKEN, ORG, HOST_ID, COUNTER_NAME } = process.env;
-  const url = new URL("/api/v1/templates/create", ARMADA_URL);
-  if (url.protocol !== "https:" || !ARMADA_TOKEN) throw Error();
-  const response = await fetch(url, {
-    method: "POST", redirect: "error",
-    headers: { authorization: "Bearer " + ARMADA_TOKEN, "content-type": "application/json" },
-    body: JSON.stringify({ org: ORG, name: COUNTER_NAME, scope: "personal",
-      definition: { provider: "docker", hostId: HOST_ID, harness: "codex" } })
-  });
-  const { item } = response.ok ? await response.json() : {};
-  if (!item?.id || item.currentRevision !== 1) throw Error();
-  console.log(item.id);
-} catch {
-  console.error("Could not confirm template creation.");
-  process.exitCode = 1;
-}
-TEMPLATE_JS
-) && echo "$TEMPLATE"
+HOST_ID=HOST_UUID
+COUNTER_NAME="docker-counter-$(date +%s)"
+TEMPLATE=$(
+  receipt=$(armada api templates/create - <<JSON
+{"org":"$ORG","name":"$COUNTER_NAME","scope":"personal",
+ "definition":{"provider":"docker","hostId":"$HOST_ID","harness":"codex"}}
+JSON
+  ) || exit 1
+  printf '%s\n' "$receipt" | node -e '
+    try {
+      const { id, currentRevision } = JSON.parse(require("node:fs").readFileSync(0, "utf8")).item;
+      const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+      if (currentRevision !== 1 || typeof id !== "string" || !uuid.test(id)) throw Error();
+      console.log(id);
+    } catch { process.exitCode = 1; }
+  '
+)
+printf '%s\n' "${TEMPLATE:?Could not confirm template creation}"
 ```
 
 ## Create the sleeping agent
