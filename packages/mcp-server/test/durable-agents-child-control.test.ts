@@ -36,6 +36,7 @@ async function children(hold?: Promise<void>) {
     throw new RuntimeCheckpointRejected();
   }) as unknown as NonNullable<ToolContext["runtimeStopCheckpoint"]>;
   const route = durableRoutes({
+    dockerEnabled: false,
     sql,
     jobs,
     config: { encryptionKey: key },

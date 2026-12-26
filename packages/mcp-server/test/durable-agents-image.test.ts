@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { MODEL_CATALOG, officialSandboxImage } from "@armada/core";
 import { durableAgentOperations as ops } from "@armada/core/contract";
+import { capabilities } from "@armada/core/machine-capabilities";
 import { createSqlVaultStore, createTemplateService, decryptSecret, encryptSecret } from "@armada/core/server";
 import { scopeKey } from "@armada/provider-modal";
 import { createSqlData } from "../src/data.ts";
@@ -27,6 +28,7 @@ async function setup() {
   const jobs = createJobsStore(sql, key);
   const store = durableStore(sql, key, jobs);
   const route = durableRoutes({
+    dockerEnabled: false,
     sql,
     jobs,
     config: { encryptionKey: key },
@@ -152,6 +154,7 @@ async function launchAfterWake(f: Awaited<ReturnType<typeof setup>>, actorId: st
     throw Error("Unexpected provider, runtime or handoff call.");
   };
   const services = {
+    dockerEnabled: false,
     ...{ sql: f.sql, jobs: f.jobs, config: { encryptionKey: key, publicUrl: PUBLIC_URL } },
     ...{ modal: { modalTokensFor: unexpected }, runtimeCommands: { call: unexpected } },
     runtimeMcp: { async bindLaunch() {} },
@@ -365,6 +368,37 @@ const hostMove = (templateId: string, from: number, to: number, expectedGenerati
   target: revision(templateId, to),
 });
 
+test("disabled placement refuses authenticated host creation without inserting an actor", async () => {
+  const f = await hostFixture();
+  const reply = await f.request(ops.create.route.path, f.owner, {
+    ...f.source,
+    externalRef: "disabled-host",
+    entrypoint: ["/opt/actor"],
+    stateDir: "/data/actor",
+  });
+  const supported = capabilities(f.source.provider).durableVolume;
+  expect(reply?.status).toBe(supported ? 503 : 400);
+  expect(await reply?.json()).toMatchObject({ error: { code: supported ? "unavailable" : "invalid" } });
+  expect((await f.store.list(f.people.org)).rows).toHaveLength(0);
+});
+
+test("disabled placement preserves host actor updates, event replay and owner archive", async () => {
+  const f = await hostFixture();
+  const { id } = await f.createHost(1);
+  const path = ops.get.route.path.replace("{id}", id);
+  const update = await f.request(`${path}/accounts`, f.owner, { orgSubscriptionAccess: true });
+  expect(await update?.json()).toMatchObject({ id, orgSubscriptionAccess: true });
+  const event = { type: "wake", idempotencyKey: crypto.randomUUID(), payload: null };
+  const send = async () =>
+    ops.enqueueEvent.output.parse(await (await f.request(`${path}/events`, f.owner, event))?.json());
+  const queued = await send();
+  expect(queued.status).toBe("queued");
+  expect(await send()).toEqual(queued);
+  const archived = await f.request(`${path}/archive`, f.owner, {});
+  expect(ops.archive.output.parse(await archived?.json())).toEqual({ id, status: "archived" });
+  expect(await send()).toEqual({ id: queued.id, status: "failed" });
+});
+
 test("a snapshot change accepts a different case for the same host UUID", async () => {
   const f = await hostFixture();
   const templateId = await f.template(f.base, {
@@ -506,7 +540,14 @@ test("owner moves a sleeping template actor N to N+1 and back; the next wake lau
   };
   const config = { encryptionKey: key, publicUrl: PUBLIC_URL };
   const external = { modal: { modalTokensFor: unexpected }, runtimeCommands: { call: unexpected } };
-  const services = { sql: f.sql, jobs: f.jobs, config, ...external, runtimeMcp: { async bindLaunch() {} } };
+  const services = {
+    dockerEnabled: false,
+    sql: f.sql,
+    jobs: f.jobs,
+    config,
+    ...external,
+    runtimeMcp: { async bindLaunch() {} },
+  };
   const workers = durableWorkers(services, () => 0);
   const worker = crypto.randomUUID();
   const wake = async (steps: number) => {

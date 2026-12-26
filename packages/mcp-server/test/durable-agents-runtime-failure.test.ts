@@ -28,6 +28,7 @@ async function setup() {
   const jobs = createJobsStore(sql, key);
   const store = durableStore(sql, key, jobs);
   const route = durableRoutes({
+    dockerEnabled: false,
     sql,
     jobs,
     config: { encryptionKey: key },
@@ -110,6 +111,7 @@ async function setup() {
   const clock = Date.now() - 60_000;
   const workers = durableWorkers(
     {
+      dockerEnabled: false,
       sql,
       jobs,
       config,

@@ -17,6 +17,7 @@ import { type Actor, durableStore, unavailable } from "./durable-agents-store.ts
 import type { Route } from "./http.ts";
 import { templateRuntime } from "./launch-control.ts";
 import { enqueueDurableActorWebhook } from "./outbound-webhooks.ts";
+import { usesHostLaunch } from "./provider-runtime-admission.ts";
 import type { ServerServices } from "./server-services.ts";
 
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
@@ -39,13 +40,13 @@ async function readBody(request: Request, maxBytes: number) {
   }
 }
 
-type Services = Pick<ServerServices, "jobs" | "templates"> & {
+type Services = Pick<ServerServices, "jobs" | "templates" | "dockerEnabled"> & {
   sql: Sql;
   config: Pick<ServerServices["config"], "encryptionKey">;
   handlerOptions: Parameters<typeof authenticatedControlCaller>[1];
   control: Parameters<typeof templateRuntime>[0] & Omit<ControlOptions, "authStore" | "supabase">;
 };
-export function durableRoutes({ sql, config, jobs, handlerOptions, control, templates }: Services) {
+export function durableRoutes({ sql, config, jobs, handlerOptions, control, templates, dockerEnabled }: Services) {
   const key = config.encryptionKey;
   const store = durableStore(sql, key, jobs);
   const route: Route = async (request) => {
@@ -147,6 +148,7 @@ export function durableRoutes({ sql, config, jobs, handlerOptions, control, temp
       }
       if (url.pathname === base && request.method === "POST") {
         const input = validate(ops.create.input.body, await readBody(request, ops.create.input.maxBodyBytes));
+        if (usesHostLaunch(input.provider) && !dockerEnabled) throw unavailable();
         const id = crypto.randomUUID();
         return await store.transaction(async (tx) => {
           const actor = await store.create(tx, { id, orgId }, caller.userId, input);
