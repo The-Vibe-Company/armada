@@ -1,5 +1,16 @@
 # Changelog
 
+## [14.29.1](https://github.com/The-Vibe-Company/armada/compare/v14.29.0...v14.29.1) (2026-12-27)
+
+
+### Bug Fixes
+
+* **dashboard:** restore an untouched draft after a refused steer ([#4924](https://github.com/The-Vibe-Company/armada/issues/4924)) ([841f150](https://github.com/The-Vibe-Company/armada/commit/841f150b83f1898528f9ccefe9207ac1db64ccd7))
+* **release:** verify original evidence for carried jobs ([#4920](https://github.com/The-Vibe-Company/armada/issues/4920)) ([4411b7d](https://github.com/The-Vibe-Company/armada/commit/4411b7ddd120c4b4ae5a2ee01a208f4fe0a2270c))
+* **server:** lock durable account reservations before runtime enrolment ([#4923](https://github.com/The-Vibe-Company/armada/issues/4923)) ([e34f84f](https://github.com/The-Vibe-Company/armada/commit/e34f84f476ab39c64473210e45456474ee7c01f7))
+* **server:** recover undelivered durable alarms after launch failure ([#4925](https://github.com/The-Vibe-Company/armada/issues/4925)) ([c0501c4](https://github.com/The-Vibe-Company/armada/commit/c0501c44001e4b7cfa629bedb92425c0633501d1))
+* **server:** refuse steering without a recorded conversation ([#4922](https://github.com/The-Vibe-Company/armada/issues/4922)) ([b8cbc8d](https://github.com/The-Vibe-Company/armada/commit/b8cbc8d75b295b75dea87253a8f39f12c69eb77f))
+
 ## [14.29.0](https://github.com/The-Vibe-Company/armada/compare/v14.28.1...v14.29.0) (2026-12-27)
 
 
