@@ -13,8 +13,15 @@ import {
 } from "@armada/core/server";
 import { hasTemplatePause } from "./account-template-pause.ts";
 import { hasTemplateSteps } from "./account-template-turn.ts";
-import { IDLE_STOP_PENDING, LAUNCH_PENDING, TURN_LIFECYCLE_WAITING, UNSETTLED_TASK } from "./account-turn-dispatch.ts";
+import {
+  IDLE_STOP_PENDING,
+  LAUNCH_PENDING,
+  TURN_LIFECYCLE_WAITING,
+  UNCERTAIN_DISPATCH_MESSAGE,
+  UNSETTLED_TASK,
+} from "./account-turn-dispatch.ts";
 import type { Caller } from "./caller.ts";
+import { UUID } from "./control-input.ts";
 import { DOCKER_SEND_REFUSAL, DOCKER_SEND_REQUEST } from "./docker-send-request-schema.ts";
 import { assertModalLaunchSetup } from "./jobs/modal-launch-setup.ts";
 import type { JobContext } from "./jobs/runner.ts";
@@ -45,9 +52,16 @@ type Entry = {
   input_enc: Uint8Array<ArrayBuffer>;
   state: string;
   result_enc: Uint8Array<ArrayBuffer> | null;
+  native_prompt_id: string | null;
   conversation_id: string;
 };
 type DispatchJobEntry = Pick<Entry, "sandbox_id" | "request_id" | "org_id" | "queued_generation">;
+
+const LATE_ACCEPTANCE = `q.state='failed' and q.failure_reason='${UNCERTAIN_DISPATCH_MESSAGE}'
+  and q.native_prompt_id is not null and exists (
+    select 1 from public.runtime_commands c where c.sandbox_id=q.sandbox_id
+      and c.request_id in ('follow_'||q.request_id::text,'docker_prompt_'||q.request_id::text,'resume_'||q.request_id::text)
+      and c.accepted_prompt_id::text=q.native_prompt_id)`;
 
 function normalizedTurnInput(input: RuntimeFollowupInput & { request_id: string }) {
   return {
@@ -123,6 +137,7 @@ export function createAccountTurnQueue(sql: Sql, key: string) {
     resumeOnly = false,
     readRetainedReceipt = false,
   ) {
+    if (!UUID.test(input.id)) throw new VaultError("not_found", "No owned sandbox.");
     const requestId = input.request_id;
     const normalized = normalizedTurnInput(input);
     const hash = accountTurnInputDigest(input);
@@ -385,6 +400,8 @@ export function createAccountTurnQueue(sql: Sql, key: string) {
     if (!entry) return null;
     if ("historical" in entry) return entry.historical;
     if (entry.result_enc) return JSON.parse(await decryptSecret(entry.result_enc, key));
+    if (entry.state === "failed" && entry.failure_reason === UNCERTAIN_DISPATCH_MESSAGE)
+      throw new VaultError("conflict", "Dispatch receipt uncertain. Check status with the original request ID.");
     if (entry.state === "failed")
       throw new VaultError("conflict", "Queued prompt was cancelled; inspect sandbox status.");
     return {
@@ -408,6 +425,7 @@ export function createAccountTurnQueue(sql: Sql, key: string) {
       return Boolean(await persist(caller, input, { generation, canDispatch, authority }));
     },
     async cancelQueued(caller: Caller, sandboxId: string) {
+      if (!UUID.test(sandboxId)) return;
       await sql.query(
         `update public.account_turn_queue q set state='failed',failure_reason='Queued prompt was cancelled.'
         from public.sandboxes s join public.members m on m.org_id=s.org_id and m.user_id=$2
@@ -420,25 +438,33 @@ export function createAccountTurnQueue(sql: Sql, key: string) {
     async publicPromptIdsBatch(caller: Caller, requests: { sandboxId: string; nativeIds: string[] }[]) {
       const ids = new Map<string, Map<string, string>>();
       const wanted = new Map(
-        requests.filter((r) => r.nativeIds.length).map((r) => [r.sandboxId, new Set(r.nativeIds)]),
+        requests
+          .filter((r) => r.nativeIds.length && UUID.test(r.sandboxId))
+          .map((r) => [r.sandboxId, new Set(r.nativeIds)]),
       );
       if (!wanted.size) return ids;
       const rows = (
-        await sql.query<Entry>(
-          `select q.* from public.account_turn_queue q
+        await sql.query<Pick<Entry, "sandbox_id" | "request_id" | "result_enc" | "native_prompt_id">>(
+          `select q.sandbox_id,q.request_id,q.result_enc,q.native_prompt_id from public.account_turn_queue q
          join public.members m on m.org_id=q.org_id and m.user_id=$2
          join public.sandboxes s on s.id=q.sandbox_id
          where q.sandbox_id=any($1::uuid[]) and (s.visibility='org' or s.owner_id=$2) and q.org_id=any($3::uuid[])
-         and q.result_enc is not null order by q.sequence`,
+         and (q.result_enc is not null or (${LATE_ACCEPTANCE})) order by q.sequence`,
           [[...wanted.keys()], caller.userId, caller.orgs.map((org) => org.orgId)],
         )
       ).rows;
-      for (const sandboxId of wanted.keys()) {
-        const aliases = await queuedPromptAliases(
-          rows.filter((row) => row.sandbox_id === sandboxId),
-          key,
-        );
-        ids.set(sandboxId, new Map([...aliases].filter(([nativeId]) => wanted.get(sandboxId)?.has(nativeId))));
+      const bySandbox = new Map<string, typeof rows>();
+      for (const row of rows) {
+        const group = bySandbox.get(row.sandbox_id) ?? [];
+        group.push(row);
+        bySandbox.set(row.sandbox_id, group);
+      }
+      for (const [sandboxId, nativeIds] of wanted) {
+        const receipts = bySandbox.get(sandboxId.toLowerCase()) ?? [];
+        const aliases = await queuedPromptAliases(receipts, key);
+        for (const row of receipts)
+          if (!row.result_enc && row.native_prompt_id) aliases.set(row.native_prompt_id, row.request_id);
+        ids.set(sandboxId, new Map([...aliases].filter(([nativeId]) => nativeIds.has(nativeId))));
       }
       return ids;
     },
@@ -449,26 +475,25 @@ export function createAccountTurnQueue(sql: Sql, key: string) {
       );
     },
     async status(caller: Caller, sandboxId: string, promptId?: string) {
+      if (!UUID.test(sandboxId) || (promptId && !UUID.test(promptId))) return null;
       promptId = promptId?.toLowerCase();
       const row = (
         await sql.query<Entry>(
-          `select q.* from public.account_turn_queue q join public.members m on m.org_id=q.org_id and m.user_id=$2
+          `select q.sandbox_id,q.org_id,q.account_id,q.request_id,q.conversation_id,q.state,q.failure_reason,q.result_enc,
+         case when ${LATE_ACCEPTANCE} then q.native_prompt_id end as native_prompt_id
+         from public.account_turn_queue q join public.members m on m.org_id=q.org_id and m.user_id=$2
          join public.sandboxes s on s.id=q.sandbox_id
          where q.sandbox_id=$1 and (s.visibility='org' or s.owner_id=$2) and ($3::uuid is null or q.request_id=$3::uuid)
          order by q.sequence desc limit 1`,
-          [
-            sandboxId,
-            caller.userId,
-            promptId && /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(promptId) ? promptId : null,
-          ],
+          [sandboxId, caller.userId, promptId || null],
         )
       ).rows[0];
       if (!row || !caller.orgs.some((org) => org.orgId === row.org_id) || (promptId && row.request_id !== promptId))
         return null;
-      if (row.result_enc) {
-        const result = JSON.parse(await decryptSecret(row.result_enc, key));
-        return { nativePromptId: result.promptId as string, ...(!promptId ? { publicPromptId: row.request_id } : {}) };
-      }
+      const nativePromptId: string | null = row.result_enc
+        ? JSON.parse(await decryptSecret(row.result_enc, key)).promptId
+        : row.native_prompt_id;
+      if (nativePromptId) return { nativePromptId, ...(!promptId ? { publicPromptId: row.request_id } : {}) };
       return {
         requestId: row.request_id,
         conversationId: row.conversation_id,

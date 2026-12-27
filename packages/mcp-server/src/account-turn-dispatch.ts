@@ -13,7 +13,7 @@ import { AccountCapacityRefusal, admitAccountCapacity } from "./account-capacity
 import { hasTemplatePause, type TemplatePause, templatePauseTarget } from "./account-template-pause.ts";
 import { hasTemplateSteps, readTemplateTurn, templateTurnChange } from "./account-template-turn.ts";
 import type { Caller } from "./caller.ts";
-import type { Job, JobKind } from "./jobs/runner.ts";
+import { type Job, type JobKind, MODAL_INITIAL_TURN } from "./jobs/runner.ts";
 import { type LaunchAuthority, launchAuthorityCurrent } from "./jobs/template-launch-authority.ts";
 import { unresolvedResume } from "./modal-launch-handoff.ts";
 import { continueRequest, recordOperatorDiagnostic } from "./request-observability.ts";
@@ -211,7 +211,7 @@ export async function admitClaimedAccountTurn(
     rows: [candidate],
   } = await sql.query<AdmissionEntry>(
     `select q.*, (${hasTemplateSteps("q.sandbox_id")}
-      and not exists(select 1 from public.jobs j where j.id=q.request_id and j.sandbox_id=q.sandbox_id and j.kind='launch_initial_turn')) as ordered
+      and not exists(select 1 from public.jobs j where j.id=q.request_id and j.sandbox_id=q.sandbox_id and j.kind='${MODAL_INITIAL_TURN}')) as ordered
       from public.account_turn_queue q where q.sandbox_id=$1 and q.request_id=$2 and q.state in ('queued','dispatching')`,
     [sandboxId, requestId],
   );
@@ -506,7 +506,7 @@ export function createTurnDispatchJob(
 
 export function publishAccountTurnReceipt(tx: Sql, sandboxId: string, requestId: string, result: Uint8Array) {
   return tx.query(
-    `with admitted as (update public.account_turn_queue set state='admitted',result_enc=$3
+    `with admitted as (update public.account_turn_queue set state='admitted',result_enc=$3,failure_reason=null
         where sandbox_id=$1 and request_id=$2 and state='dispatching' returning sandbox_id)
       delete from public.account_agent_reservations r using admitted a where r.sandbox_id=a.sandbox_id`,
     [sandboxId, requestId, result],
