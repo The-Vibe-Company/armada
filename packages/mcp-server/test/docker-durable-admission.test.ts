@@ -2,11 +2,18 @@ import { describe, expect, onTestFinished, spyOn, test } from "bun:test";
 import { type DockerHostListResponse, MODEL_CATALOG, officialSandboxImage, type Sql } from "@armada/core";
 import * as registry from "@armada/core/machine-capabilities";
 import { encryptSecret } from "@armada/core/server";
+import { dockerMachineJobId } from "../../core/src/docker-host-job.ts";
+import { type Api, type Executor, type State, type Store, tick } from "../../docker-host/src/daemon.ts";
+import { httpApi } from "../../docker-host/src/host.ts";
 import { admitDockerCapacity } from "../src/docker-capacity.ts";
 import { admitDockerDurableLaunch, type DockerDurableLaunchPayload } from "../src/docker-durable-admission.ts";
 import { createDockerDurableLaunch } from "../src/docker-durable-launch.ts";
 import { createDockerHostRoutes } from "../src/docker-host-routes.ts";
-import { cancelDockerLaunchMailbox, createDockerHostStore } from "../src/docker-host-store.ts";
+import {
+  cancelDockerLaunchMailbox,
+  createDockerHostStore,
+  pruneCompletedDockerHostJobs,
+} from "../src/docker-host-store.ts";
 import { createDockerSandboxService } from "../src/docker-sandbox-service.ts";
 import { type Actor, durableStore, hash } from "../src/durable-agents-store.ts";
 import { createLaunchJob, enqueueLaunch } from "../src/jobs/launch.ts";
@@ -18,6 +25,7 @@ import {
   recordDockerLaunchEvidence,
   recordResumeAuthority,
 } from "../src/jobs/store.ts";
+import { retentionMaintenanceJob, seedRetentionMaintenance } from "../src/retention-maintenance.ts";
 import { createRuntimeEnrolments, scopedRuntimeSql } from "../src/runtime-enrolment.ts";
 import { failDockerStartup, recordDockerCleanupReceipt, transitionSandbox } from "../src/sandbox-lifecycle.ts";
 import { runtimeWakes, shareTransactionWakes } from "../src/wake-bus.ts";
@@ -826,6 +834,154 @@ describe("durable Docker launch", () => {
     await f.step("done");
     await f.ack(intent);
     expect(await f.proof()).toEqual({ machineId: f.machineId });
+  });
+
+  test.each([
+    ["disk_pressure", "ready", 1],
+    ["retention_elapsed", "failed", 2],
+  ] as const)(
+    "the daemon can report %s by bootstrap ID after eight days offline with a %s backing",
+    async (reason, phase, generation) => {
+      const f = await launchFixture();
+      const {
+        db,
+        sql,
+        store,
+        actor,
+        jobs,
+        worker,
+        hostToken,
+        host: { hostId, installationId },
+      } = f;
+      const route = createDockerHostRoutes(f.hosts, async () => ({ ok: false }));
+      const api = httpApi((async (url, init) => (await route(new Request(String(url), init)))!) as typeof fetch);
+      const { cleaned } = api;
+      if (!cleaned) throw Error("Missing host cleanup callback");
+      const online = { ...api, poll: async () => ({ job: await f.poll() }) };
+      let state: State = { server: PUBLIC_URL, hostId, installationId, hostToken, receipts: [], retentionSeconds: 0 };
+      const ledger: Store = {
+        load: async () => structuredClone(state),
+        async save(next) {
+          state = structuredClone(next);
+        },
+      };
+      const unexpected = async () => {
+        throw Error("Unexpected machine operation");
+      };
+      let starts = 0;
+      const executor: Executor = {
+        create: async () => ({ machineId: f.machineId }),
+        async startRuntime(_, descriptor) {
+          starts++;
+          if (phase === "failed") throw Error("Runtime unavailable");
+          await f.authority.enrol(descriptor.enrolmentToken);
+        },
+        stop: unexpected,
+        delete: unexpected,
+        stopIfExpired: async () => false,
+      };
+      const start = await db.query<{ created_at: Date }>("select created_at from sandboxes where id=$1", [f.id]);
+      let clock = start.rows[0]!.created_at.getTime();
+      const run = (callbacks: Api) =>
+        tick(ledger, callbacks, executor, false, () => clock, { monotonicNow: () => clock });
+      await f.step();
+      expect(await run(online)).toBe("worked");
+      await f.step();
+      expect(await run(online)).toBe("worked");
+      const [create, bootstrap] = state.receipts;
+      expect(create?.operation).toBe("create");
+      expect(bootstrap?.operation).toBe("bootstrap");
+      const requestId = dockerMachineJobId(create!.requestId, "bootstrap");
+      expect(bootstrap?.requestId).toBe(requestId);
+      expect(bootstrap?.outcome).toBe(phase === "failed" ? "failed" : "completed");
+      if (phase === "ready") await f.step("done");
+      else await store.transaction(async (tx) => store.archive(tx, (await store.read(tx, actor, true))!));
+
+      let pollFailed = false;
+      const removed: string[] = [];
+      executor.isStopped = async () => reason === "retention_elapsed" || pollFailed;
+      executor.diskFreeBytes = async () => (reason === "disk_pressure" ? 0 : null);
+      executor.deleteStopped = async (target) => {
+        removed.push(target.generation);
+      };
+      const offline = async () => {
+        pollFailed = true;
+        throw Error("Host offline");
+      };
+      await expect(run({ ...api, poll: offline, cleaned: offline })).rejects.toThrow("Host offline");
+      expect(state.retention?.map((entry) => [entry.requestId, entry.cleanupReason, entry.deleted])).toEqual([
+        [requestId, reason, true],
+      ]);
+      await db.query("update mcp_actor_epochs set epoch=epoch+1");
+      const day = 86_400_000;
+      clock += 8 * day;
+      await seedRetentionMaintenance(jobs);
+      const claim = (await jobs.claim("maintenance", worker, 30, 1))!;
+      const logs: string[] = [];
+      const result = await retentionMaintenanceJob(
+        sql,
+        undefined,
+        (line) => logs.push(line),
+        () => new Date(clock),
+      ).run(claim);
+      expect(logs).toEqual([]);
+      expect(await jobs.complete(claim, worker, result)).toBe(true);
+      await expect(cleaned({ ...state, installationId: crypto.randomUUID() }, requestId, reason)).rejects.toMatchObject(
+        {
+          status: 401,
+        },
+      );
+      if (phase === "ready") await cleaned(state, create!.requestId, reason);
+      const status = async () => (await db.query("select status,lifecycle_generation from sandboxes")).rows;
+      expect(await status()).toEqual([{ status: phase, lifecycle_generation: generation }]);
+      await run({
+        ...online,
+        async cleaned(...args) {
+          await cleaned(...args);
+          throw Error("Response lost after commit");
+        },
+      });
+      expect(await status()).toEqual([{ status: "deleted", lifecycle_generation: generation + 1 }]);
+      expect(state.retention).toHaveLength(1);
+      const prune = () => pruneCompletedDockerHostJobs(sql, new Date(clock - 7 * day), 1);
+      expect(await prune()).toBe(0);
+      expect(await run(online)).toBe("idle");
+      expect(state.retention).toHaveLength(0);
+      expect(removed).toEqual([create!.requestId]);
+      expect(starts).toBe(1);
+      expect((await db.query("select actor,code from sandbox_transitions where to_status='deleted'")).rows).toEqual([
+        { actor: "docker_host", code: reason },
+      ]);
+      await store.transaction(async (tx) => {
+        const current = (await store.read(tx, actor, true))!;
+        await store.set(tx, current, current.status === "archived" ? "archived" : "sleeping", null);
+      });
+      expect(await prune()).toBe(1);
+      expect((await db.query("select bound_operation from docker_host_jobs")).rows).toEqual([
+        { bound_operation: "create" },
+      ]);
+    },
+  );
+
+  test("a stop preserves a picked-up bootstrap for cleanup without reopening enrolment", async () => {
+    const f = await launchFixture(false);
+    const boot = await f.bootstrap();
+    const owner = { orgId: f.actor.orgId, userId: f.actor.ownerId };
+    await f.hosts.enqueueStop(owner, f.id, crypto.randomUUID());
+    const cancelled = await f.db.query<{ request_id: string; completed_at: Date }>(
+      "select request_id,completed_at from docker_host_jobs where cancelled_at is not null",
+    );
+    expect(cancelled.rows).toEqual([{ request_id: boot.requestId, completed_at: expect.any(Date) }]);
+    const cutoff = new Date(cancelled.rows[0]!.completed_at.getTime() + 1);
+    expect(await pruneCompletedDockerHostJobs(f.sql, cutoff, 1)).toBe(0);
+    expect((await f.poll())?.operation).toBeUndefined();
+    await expect(f.authority.enrol(boot.bootstrap.enrolmentToken).then(() => undefined)).rejects.toThrow(
+      "runtime_enrolment_denied",
+    );
+    await f.hosts.cleaned(f.hostToken, f.host.installationId, { requestId: boot.requestId });
+    expect((await f.db.query("select status,lifecycle_generation from sandboxes")).rows).toEqual([
+      { status: "deleted", lifecycle_generation: 3 },
+    ]);
   });
 
   test.each(["deadline", "attempts"])("a lost launch commit after enrolment survives exhausted %s", async (bound) => {

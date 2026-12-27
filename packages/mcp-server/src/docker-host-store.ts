@@ -295,6 +295,21 @@ export async function pruneCompletedDockerHostJobs(sql: Sql, cutoff: Date, batch
     where c.host_id=p.host_id and c.bound_actor_id=p.owner_id and c.bound_operation='create'
       and c.outcome is not null
   )`;
+  const attachedBootstrap = `
+    -- The daemon can report cleanup against its last bootstrap even after a failed start or lost ACK.
+    a.active_sandbox_id=p.sandbox_id
+    and a.generation=d.generation+case when a.status='archived' then 1 else 0 end
+    and p.lifecycle_generation between p.machine_generation and p.machine_generation+
+      case when p.status='deleted' then 2 when p.status in ('stopping','failed','stopped') then 1 else 0 end
+    and not exists (select 1 from public.docker_machine_bindings newer where newer.sandbox_id=p.sandbox_id
+      and newer.machine_generation>p.machine_generation)
+    and exists (
+      select 1 from public.docker_host_jobs c
+      join public.docker_hosts h on h.id=c.host_id and h.org_id=p.org_id and h.installation_id=p.installation_id
+      where c.request_id=p.daemon_generation and c.host_id=p.host_id and c.bound_sandbox_id=p.sandbox_id
+        and c.bound_actor_id=p.owner_id and c.bound_actor_epoch=j.bound_actor_epoch and c.position<j.position
+        and c.bound_operation='create' and c.outcome='completed' and c.cancelled_at is null and c.result_machine_id is not null
+    )`;
   const pendingRestore = `exists (
     -- Before adoption even an ID-less receipt fences the source in reconcileRestoreStop.
     select 1 from public.docker_machine_bindings target
@@ -349,7 +364,7 @@ export async function pruneCompletedDockerHostJobs(sql: Sql, cutoff: Date, batch
        from public.docker_host_jobs j
        where j.outcome is not null
          and coalesce(j.completed_at, j.created_at) < $1::timestamptz
-         and (j.bound_sandbox_id is null or j.bound_operation not in ('create','restore','stop','delete','deletePhysical','deleteDurableVolume')
+         and (j.bound_sandbox_id is null or j.bound_operation not in ('create','bootstrap','restore','stop','delete','deletePhysical','deleteDurableVolume')
            or not exists (
              select 1 from placement p
              left join public.durable_agent_sandboxes d on d.sandbox_id=p.sandbox_id
@@ -380,6 +395,7 @@ export async function pruneCompletedDockerHostJobs(sql: Sql, cutoff: Date, batch
                      or j.bound_operation in ('stop','delete','deletePhysical') and ${snapshotCleanup})
                  when a.id is null
                    or (j.bound_operation='deleteDurableVolume' and a.status<>'archived') then false
+                 when j.bound_operation='bootstrap' then ${attachedBootstrap}
                  -- A cancellation can still receive a late authenticated ACK while attached.
                  when a.active_sandbox_id=p.sandbox_id then true
                  when j.bound_operation<>'deleteDurableVolume' and p.evidence is null then false
@@ -3535,7 +3551,7 @@ export function createDockerHostStore(sql: Sql, key: string) {
               await state(tx, logical, row.bound_operation ?? deny());
             if (row.bound_operation !== "deletePhysical") await machine(tx, logical, row.bound_operation ?? deny());
             // Create pickup belongs to activation 1. Resume timing comes from its durable host claim.
-            if (row.bound_operation === "create")
+            if (row.bound_operation === "create" && !logical.durable_actor_id)
               await recordLaunchStageForActivation(tx, logical.id, 1, "provider_claimed");
           } catch (error) {
             if (!(error instanceof DockerHostDenied)) throw error;
@@ -3568,11 +3584,15 @@ export function createDockerHostStore(sql: Sql, key: string) {
           if (!eligible.rows.length) return null;
         }
         if ((job.operation === "create" && job.request.durableVolume) || pickup) {
-          if (!durablePickedUp)
+          if (!durablePickedUp) {
             await tx.query("update public.docker_host_jobs set input_enc=$2 where request_id=$1", [
               row.request_id,
               await encryptSecret(pickup ?? pickedUpEnvelope(job), key),
             ]);
+            // WARNING: After pruning, archive treats provider_claimed alone as evidence of possible delivery.
+            if (job.operation === "create")
+              await recordLaunchStageForActivation(tx, job.request.sandboxId, 1, "provider_claimed");
+          }
           return { job };
         }
         return verified && job.operation === "create" ? deliverAllocation(tx, row, verified, job, startup) : { job };

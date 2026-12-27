@@ -5159,14 +5159,41 @@ test("durable archive still recognizes a confirmed compensation if the original 
   expect(await remove()).toBe(true);
 });
 
-test("durable archive uses the removed generation through sleep, a cancelled wake and the retention cutoff", async () => {
+test("durable archive uses the removed generation after a later wake expires at final pickup and is pruned", async () => {
   const a = await sleepingDockerActor();
   const later = await partialFixture("queued", false, a);
+  let expired = false;
+  const expiring = createDockerHostStore(
+    {
+      ...sql,
+      transaction: (work) =>
+        sql.transaction!((tx) =>
+          work({
+            async query<T>(statement: string, params?: unknown[]) {
+              const result = await tx.query<T>(statement, params);
+              if (statement.includes("for share of j,issuer,owner") && result.rows.length) {
+                await tx.query("update jobs set deadline_at='-infinity' where id=$1", [later.launch]);
+                expired = true;
+              }
+              return result;
+            },
+          }),
+        ),
+    },
+    key,
+  );
+  expect(await later.poll("1", undefined, expiring)).toBeNull();
+  expect(expired).toBe(true);
+  const stages = await sql.query("select stage from sandbox_launch_stages where sandbox_id=$1", [later.sandboxId]);
+  expect(stages.rows).toEqual([{ stage: "accepted" }]);
+  await denied(later.complete());
   await later.fence();
   expect(await later.reconcile()).toBe("undispatched");
   await sql.query("update durable_agents set status='error',active_sandbox_id=null where id=$1", [a.actorId]);
   await sql.query("update docker_host_jobs set completed_at='1999-01-01' where host_id=$1", [a.hostId]);
   await pruneCompletedDockerHostJobs(sql, new Date(Date.UTC(2000, 0, 1)));
+  expect((await sql.query("select 1 from docker_host_jobs where request_id=$1", [later.generation])).rows).toEqual([]);
+  expect(await later.evidence()).toBe("undispatched");
   const { remove, requestId, ack } = await archiveMailbox(a, 5);
   await sql.query("update launch_templates set status='deleted' where org_id=$1", [a.owner.orgId]);
   await sql.query("update docker_hosts set last_seen_at='1999-01-01',max_sandboxes=1 where id=$1", [a.hostId]);
@@ -5743,6 +5770,9 @@ test("durable mailbox rolls back pickup before delivery and rejects ACKs on neve
   await a.create();
   const { faultingStore } = failDockerJobCommit(a.generation, null);
   await expect(a.poll("1", undefined, faultingStore)).rejects.toThrow("Poll returned 503");
+  expect((await sql.query("select stage from sandbox_launch_stages where sandbox_id=$1", [a.sandboxId])).rows).toEqual([
+    { stage: "accepted" },
+  ]);
   await sql.query(
     "insert into sandbox_launch_stages(sandbox_id,activation,stage,at) values($1,1,'provider_claimed',now()) on conflict do nothing",
     [a.sandboxId],
@@ -5758,7 +5788,11 @@ test("durable mailbox reconciles a late allocation after owner withdrawal withou
   await a.poll();
   await a.create();
   expect((await a.poll())?.operation).toBe("create");
-  await sql.query("delete from sandbox_launch_stages where sandbox_id=$1 and stage='provider_claimed'", [a.sandboxId]);
+  const claimed = await sql.query(
+    "delete from sandbox_launch_stages where sandbox_id=$1 and stage='provider_claimed' returning 1",
+    [a.sandboxId],
+  );
+  expect(claimed.rows).toHaveLength(1);
   await sql.query("delete from members where org_id=$1 and user_id=$2", [a.owner.orgId, a.owner.userId]);
   expect(await a.poll()).toBeNull();
   await sql.query("update docker_host_jobs set completed_at='1999-01-01' where request_id=$1", [a.generation]);

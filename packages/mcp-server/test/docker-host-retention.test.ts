@@ -287,15 +287,37 @@ test("the latest compensated create keeps its exact delete chain alongside the l
 test("protected jobs do not consume the prune batch or exempt ordinary, unrelated or legacy jobs", async () => {
   const { backing, prune } = await fixture();
   const current = await backing();
-  for (const op of cleanup) await current.receipt(op);
-  for (const op of ["bootstrap", "deletePhysical", "restore", "resume"] as const) await current.receipt(op);
+  for (const op of ["create", "bootstrap", "stop", "delete"] as const) await current.receipt(op);
+  for (const op of ["deletePhysical", "restore", "resume"] as const) await current.receipt(op);
+  await current.receipt("bootstrap", "completed", dockerMachineJobId(crypto.randomUUID(), "bootstrap"));
   await current.receipt("delete", "completed", crypto.randomUUID());
   const ordinary = await backing(false);
   for (const op of cleanup) await ordinary.receipt(op);
   expect(await prune(1)).toBe(1);
   expect(await prune()).toBe(7);
-  expect(await current.operations()).toEqual([...cleanup]);
+  expect(await current.operations()).toEqual(["create", "bootstrap", "stop", "delete"]);
   expect(await ordinary.operations()).toEqual([]);
+});
+
+test.each([
+  "update durable_agents set generation=generation+1",
+  "update durable_agents set status='archived',generation=generation+2",
+  "update sandboxes set lifecycle_generation=lifecycle_generation+1",
+  `insert into docker_machine_bindings(sandbox_id,machine_generation,host_id,installation_id)
+   select sandbox_id,machine_generation+1,host_id,installation_id from docker_machine_bindings`,
+  "update docker_machine_bindings set installation_id=gen_random_uuid()",
+  "update docker_hosts set installation_id=gen_random_uuid()",
+  "update docker_host_jobs set bound_actor_id=(select owner_id from docker_hosts) where bound_operation='bootstrap'",
+  "update docker_host_jobs set bound_actor_epoch=bound_actor_epoch+1 where bound_operation='bootstrap'",
+  "update docker_host_jobs set result_machine_id=null where bound_operation='create'",
+])("maintenance releases stale bootstrap evidence after %s", async (change) => {
+  const { db, backing, prune } = await fixture();
+  const b = await backing();
+  await b.receipt("create");
+  await b.receipt("bootstrap");
+  await db.query(change);
+  await prune();
+  expect(await b.operations()).not.toContain("bootstrap");
 });
 
 test("the stop and delete receipts include only retries reachable from their exact machine operation", async () => {
