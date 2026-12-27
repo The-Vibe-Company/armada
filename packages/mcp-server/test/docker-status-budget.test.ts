@@ -58,7 +58,7 @@ for (const selection of ["implicit", "native", "historical"] as const) {
               reasoning_effort: null,
               conversation_ids: [],
               expires_at: null,
-              usage_turns: null,
+              usage: null,
               prompt_sequence: "0",
               journal_sequence: "50000",
             },

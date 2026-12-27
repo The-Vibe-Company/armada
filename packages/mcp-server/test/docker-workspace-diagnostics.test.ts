@@ -1,9 +1,9 @@
-import { afterEach, expect, spyOn, test } from "bun:test";
+import { afterAll, expect, spyOn, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { logWorkspaceCommand } from "../src/runtime-workspace-diagnostics.ts";
 
 const info = spyOn(console, "info");
-afterEach(() => info.mockClear());
+afterAll(() => info.mockRestore());
 
 test("Docker checkout commands log the same workspace timings as runtime workspace steps", () => {
   const scope = { sandboxId: randomUUID(), epoch: "2" };
