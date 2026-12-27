@@ -27,6 +27,7 @@ import {
   type StatusReport,
   unfinishedTurnOutcome,
   waitSettled,
+  withinBudget,
 } from "./turns.ts";
 
 export { DEFAULT_WAIT_SECONDS, MAX_WAIT_SECONDS } from "@armada/core/contract";
@@ -34,19 +35,6 @@ export { DEFAULT_WAIT_SECONDS, MAX_WAIT_SECONDS } from "@armada/core/contract";
 type VisibleSandbox = (sandboxId: string) => Promise<SandboxView>;
 
 const LIVE_STATUS_BUDGET_MS = 2000;
-
-async function withinBudget<T>(signal: AbortSignal, work: (lift: () => void) => Promise<T>) {
-  if (signal.aborted) return undefined;
-  const spent = Promise.withResolvers<undefined>();
-  const expire = () => spent.resolve(undefined);
-  const lift = () => signal.removeEventListener("abort", expire);
-  signal.addEventListener("abort", expire, { once: true });
-  try {
-    return await Promise.race([spent.promise, work(lift)]);
-  } finally {
-    lift();
-  }
-}
 
 export function logicalExpiry(expiresAt: string | null | undefined, now: Date) {
   const deadline = expiresAt ? Date.parse(expiresAt) : Number.NaN;
@@ -100,19 +88,25 @@ export function registerStatusTools(
   const statusOf = async (
     sandboxId: string,
     promptId: string | undefined,
-    stored = false,
-    allowRecordedFallback = false,
-    recorded = false,
+    options: {
+      stored?: boolean;
+      allowRecordedFallback?: boolean;
+      recorded?: boolean;
+      signal?: AbortSignal;
+      onVisible?: (row: SandboxView) => void;
+    } = {},
   ) => {
+    const { stored, allowRecordedFallback, recorded, signal } = options;
     const currentTurn = promptId === undefined;
     const budget =
       allowRecordedFallback && !recorded
-        ? (context.liveStatusBudget?.() ?? AbortSignal.timeout(LIVE_STATUS_BUDGET_MS))
+        ? (context.liveStatusBudget?.(LIVE_STATUS_BUDGET_MS) ?? AbortSignal.timeout(LIVE_STATUS_BUDGET_MS))
         : undefined;
     const [queued, row] = await Promise.all([
       context.accountTurns?.status(caller, sandboxId, promptId),
       measure("sandbox_read", () => data.sandboxes.get(sandboxId)),
     ]);
+    signal?.throwIfAborted();
     const publicPromptId = queued && "nativePromptId" in queued ? (promptId ?? queued.publicPromptId) : undefined;
     const publicReport = (report: StatusReport) =>
       publicPromptId
@@ -135,11 +129,16 @@ export function registerStatusTools(
     const waiting = queued && !("nativePromptId" in queued) ? queued : undefined;
     const routed =
       !row || usesHostLaunch(row.provider)
-        ? await context.dockerControls?.invoke(caller, "status", {
-            id: sandboxId,
-            ...(promptId && !waiting ? { prompt_id: promptId } : {}),
-            ...(recorded ? { recorded: true } : {}),
-          })
+        ? await context.dockerControls?.invoke(
+            caller,
+            "status",
+            {
+              id: sandboxId,
+              ...(promptId && !waiting ? { prompt_id: promptId } : {}),
+              ...(recorded ? { recorded: true } : {}),
+            },
+            signal ? { signal } : undefined,
+          )
         : undefined;
     const queuePatch = waiting
       ? {
@@ -158,6 +157,7 @@ export function registerStatusTools(
       return { ...report, ...logicalExpiry(report.expiresAt, context.now()), providerExpiresAt: null, ...queuePatch };
     }
     const found = row ?? (await visible(sandboxId));
+    options.onVisible?.(found);
     const confirmedStop = hasConfirmedStop(found);
     const fenced = found.status === "deleted" || isStatusReadFenced(found);
     const enrolled = found.status === "ready" || found.status === "running";
@@ -165,6 +165,7 @@ export function registerStatusTools(
       enrolled || (!recorded && (confirmedStop || (!waiting && !fenced)))
         ? await context.modalJobReader?.(found)
         : null;
+    signal?.throwIfAborted();
     const enrolledStatus = enrolled ? jobReader?.enrolledStatus : undefined;
     const setupPending = enrolledStatus === "starting";
     if (setupPending || enrolledStatus === "failed")
@@ -203,6 +204,7 @@ export function registerStatusTools(
       const result = await measure("state", () =>
         readStatus(provider, data.sandboxes, found, {
           stored: storedProvider !== undefined,
+          ...(signal ? { signal } : {}),
           ...(promptId ? { promptId } : {}),
           ...(lift && !jobReader ? { onState: lift } : {}),
           now: context.now(),
@@ -254,7 +256,11 @@ export function registerStatusTools(
     sandboxOperations.sandboxStatus.tool,
     async (args) => {
       const [report, launch] = await Promise.all([
-        statusOf(args.id, args.prompt_id, args.recorded === undefined, true, args.recorded === true),
+        statusOf(args.id, args.prompt_id, {
+          stored: args.recorded === undefined,
+          allowRecordedFallback: true,
+          recorded: args.recorded === true,
+        }),
         data.sandboxes.launchTiming?.(args.id),
       ]);
       return launch === undefined ? report : { ...report, launch };
@@ -265,12 +271,32 @@ export function registerStatusTools(
   const waitTool = tool(
     "wait",
     sandboxOperations.waitSandbox.tool,
-    (args) =>
-      waitSettled(() => statusOf(args.id, args.prompt_id), {
-        timeoutMs: (args.timeout_seconds ?? DEFAULT_WAIT_SECONDS) * 1000,
-        now: context.now,
-        sleep: context.sleep,
-      }),
+    (args) => {
+      const timeoutMs = (args.timeout_seconds ?? DEFAULT_WAIT_SECONDS) * 1000;
+      let visibleRow: SandboxView | undefined;
+      return waitSettled(
+        (signal) =>
+          statusOf(args.id, args.prompt_id, {
+            ...(signal ? { signal } : { allowRecordedFallback: true }),
+            onVisible: (row) => {
+              visibleRow = row;
+            },
+          }),
+        {
+          timeoutMs,
+          ...(timeoutMs && context.liveStatusBudget ? { budget: context.liveStatusBudget(timeoutMs) } : {}),
+          fallback: () =>
+            visibleRow && {
+              ...recordedStatus(visibleRow),
+              ...logicalExpiry(visibleRow.expiresAt, context.now()),
+              statusMessage: "Wait deadline reached before live details were available. Showing recorded state.",
+              settled: false,
+            },
+          now: context.now,
+          sleep: context.sleep,
+        },
+      );
+    },
     true,
   );
 
