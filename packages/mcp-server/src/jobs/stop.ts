@@ -1,6 +1,7 @@
 import { type MachineIdentity, type Provider, ProviderError, type Sql, VaultError } from "@armada/core/server";
 import type { ModalProvider } from "@armada/provider-modal";
 import { carryPausedTurns } from "../account-template-pause.ts";
+import { type DurableDockerStop, durableStopOptions } from "../docker-durable-stop.ts";
 import { createDockerHostStore, DockerHostDenied } from "../docker-host-store.ts";
 import { DockerMachinePending } from "../docker-machine-adapter.ts";
 import { createDockerOutputReader } from "../docker-outputs.ts";
@@ -32,6 +33,7 @@ export interface DockerStopIntent {
   captureUntil: number;
 }
 type DockerExpiry = { expired: true; orgId: string };
+type DurableStopHandler = (job: Job, context: JobContext, intent: DurableDockerStop) => Promise<JobResult>;
 export function createStopJob(
   sql: Sql,
   key: string,
@@ -43,6 +45,73 @@ export function createStopJob(
   const boatStop = createBoatStop(sql, key, deploymentId, now);
   const hosts = createDockerHostStore(sql, key);
   const jobs = createJobsStore(sql, key);
+  const runDurable: DurableStopHandler = async (job, context, intent) => {
+    const sandboxId = job.sandbox_id!;
+    const generation = job.generation!;
+    const { hostId, installationId, orgId, machineId, daemonGeneration } = intent;
+    const actor = { userId: intent.ownerId, orgId };
+    let dispatched: boolean | undefined;
+    let handoff = false;
+    const machine = hosts.machineCleanup(actor, {
+      hostId,
+      installationId,
+      durable: {
+        id: intent.durableDocker,
+        lifecycle: generation,
+        jobId: job.id,
+        daemonGeneration,
+        async dispatch(tx, operation, retry) {
+          if (intent.removeOnly && operation !== "delete") throw new DockerHostDenied();
+          dispatched = await context.canDispatch(tx);
+          handoff = !dispatched && operation === "delete" && !retry && !intent.removeOnly;
+          return dispatched;
+        },
+      },
+    });
+    try {
+      const target = { sandboxId, generation: Number(intent.machineGeneration), machineId };
+      if (await machine.stop({ ...target, retain: false, signal: context.signal }))
+        return { status: "fail", reason: "stop_retention_unexpected" };
+    } catch (error) {
+      context.signal.throwIfAborted();
+      if (error instanceof DockerHostDenied) return { status: "fail", reason: "stop_authority_changed" };
+      if (!(error instanceof DockerMachinePending)) throw error;
+      if (handoff)
+        return {
+          status: "done",
+          async commit(tx) {
+            const requestId = `remove:${daemonGeneration}`;
+            const removal: DurableDockerStop = { ...intent, removeOnly: true };
+            const options = durableStopOptions(orgId, now);
+            await jobs.enqueue("stop", sandboxId, Number(generation), requestId, removal, options, tx);
+          },
+        };
+      if (dispatched === false) return { status: "fail", reason: "stop_dispatch_deadline" };
+      return {
+        status: "retry",
+        after: new Date(now() + ((await context.canDispatch()) ? 2_000 : 30_000)),
+        ...(!dispatched && { unattempted: true as const }),
+      };
+    }
+    return {
+      status: "done",
+      outcome: { docker_removed: daemonGeneration },
+      async commit(tx) {
+        const result = await recordDockerCleanupReceipt(tx, sandboxId, Number(generation), "stop");
+        if (result.kind === "conflict") throw new Error("Docker backing stop target changed.");
+        if (intent.expired)
+          await transitionSandbox(tx, {
+            sandboxId,
+            expectedGeneration: generation,
+            fromStates: ["stopped", "failed"],
+            toState: "stopped",
+            actor: "docker_host",
+            code: "docker_expiry_observed",
+            effects: [],
+          });
+      },
+    };
+  };
   const runModal: (job: Job, context: JobContext, sandboxId: string, generation: string) => Promise<JobResult> = async (
     job,
     context,
@@ -229,8 +298,9 @@ export function createStopJob(
           ? boatStop(job, context)
           : runModal(job, context, job.sandbox_id, job.generation);
       }
-      const intent = job.payload as DockerStopIntent | DockerExpiry | null;
+      const intent = job.payload as DockerStopIntent | DockerExpiry | DurableDockerStop | null;
       if (!job.sandbox_id || !job.generation || !intent) return { status: "fail", reason: "stop_intent_missing" };
+      if ("durableDocker" in intent) return runDurable(job, context, intent);
       const sandboxId = job.sandbox_id;
       const generation = job.generation;
       const expired = "expired" in intent;

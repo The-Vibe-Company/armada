@@ -117,6 +117,7 @@ export function createFinishedDockerCleanup(sql: Sql, key: string) {
         `select id from public.sandboxes where provider='docker'
          and status_reason='agent_finished' and status in ('stopping','stopped')
          and preservation_note is not null and reconcile_after<=now()
+         and not exists(select 1 from public.durable_agent_sandboxes d where d.sandbox_id=sandboxes.id)
          and not exists(select 1 from public.docker_host_jobs j where j.bound_sandbox_id=sandboxes.id
            and j.bound_operation in ('stop','delete') and j.outcome is null)
          order by reconcile_after,id limit 1`,
@@ -130,6 +131,7 @@ export function createFinishedDockerCleanup(sql: Sql, key: string) {
           await tx.query<{ owner_id: string; org_id: string; status: string }>(
             `select owner_id,org_id,status from public.sandboxes where id=$1 and status_reason='agent_finished'
              and status in ('stopping','stopped') and reconcile_after<=now()
+             and not exists(select 1 from public.durable_agent_sandboxes d where d.sandbox_id=$1)
              and not exists(select 1 from public.docker_host_jobs where bound_sandbox_id=$1
                and bound_operation in ('stop','delete') and outcome is null)`,
             [candidate.id],
