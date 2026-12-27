@@ -1,14 +1,16 @@
-import { expect, test } from "bun:test";
+import { describe, expect, onTestFinished, spyOn, test } from "bun:test";
 import { type DockerHostListResponse, MODEL_CATALOG, officialSandboxImage, type Sql } from "@armada/core";
+import * as registry from "@armada/core/machine-capabilities";
 import { encryptSecret } from "@armada/core/server";
 import { admitDockerCapacity } from "../src/docker-capacity.ts";
 import { admitDockerDurableLaunch, type DockerDurableLaunchPayload } from "../src/docker-durable-admission.ts";
+import { createDockerDurableLaunch } from "../src/docker-durable-launch.ts";
 import { createDockerHostRoutes } from "../src/docker-host-routes.ts";
 import { cancelDockerLaunchMailbox, createDockerHostStore } from "../src/docker-host-store.ts";
 import { createDockerSandboxService } from "../src/docker-sandbox-service.ts";
 import { type Actor, durableStore, hash } from "../src/durable-agents-store.ts";
 import { createLaunchJob, enqueueLaunch } from "../src/jobs/launch.ts";
-import { createJobsRunner } from "../src/jobs/runner.ts";
+import { createJobsRunner, type Job, type JobResult } from "../src/jobs/runner.ts";
 import {
   createJobsStore,
   dockerLaunchDispatchAllowed,
@@ -20,7 +22,7 @@ import { createRuntimeEnrolments, scopedRuntimeSql } from "../src/runtime-enrolm
 import { failDockerStartup, recordDockerCleanupReceipt } from "../src/sandbox-lifecycle.ts";
 import { runtimeWakes, shareTransactionWakes } from "../src/wake-bus.ts";
 import { rowOnlyDatabase } from "./row-only-database.ts";
-import { bunLikeSql, ENCRYPTION_KEY, PUBLIC_URL } from "./support.ts";
+import { bunLikeSql, ENCRYPTION_KEY, PUBLIC_URL, SECRETS } from "./support.ts";
 
 const seeded = rowOnlyDatabase();
 const config = { encryptionKey: ENCRYPTION_KEY, publicUrl: PUBLIC_URL };
@@ -127,8 +129,8 @@ async function fixture(snapshot = true) {
   return { db, sql, jobs, store, actor, create, admit, empty, host, binding, issuer, people, openaiCredentialId };
 }
 
-async function capacityFixture(capacity = 1) {
-  const f = await fixture(false);
+async function capacityFixture(capacity = 1, snapshot = false) {
+  const f = await fixture(snapshot);
   const { hostId } = f.host;
   const { ownerId, orgId } = f.actor;
   const owner = { userId: ownerId, orgId };
@@ -255,7 +257,7 @@ test("a wake commits one private tainted sandbox, the exact Machine binding and 
   });
   expect(payload.durableActorSecretBindings).toEqual([f.binding]);
   expect(payload.durableActorOrgSubscriptions).toEqual({ enabled: true, accountIds: actor.modelAccountIds });
-  const launch = createLaunchJob({ docker: async () => ({ status: "done" }) });
+  const launch = createLaunchJob({ dockerDurable: async () => ({ status: "done" }) });
   const reply = await launch.run(job, {
     canDispatch: async () => true,
     signal: new AbortController().signal,
@@ -640,15 +642,9 @@ test.each(["ordinary", "wake"] as const)("a retained restore rechecks a pending 
 test.each(["stop", "delete"] as const)(
   "runtime enrolment keeps one slot after launch until a completed %s",
   async (operation) => {
-    const f = await capacityFixture();
-    const { id } = await f.admit();
-    await f.handoff(id);
-    await f.db.query("update docker_host_jobs set outcome='completed',completed_at=now(),result_machine_id=$1", [
-      hash(id),
-    ]);
-    const runtime = createRuntimeEnrolments(f.sql, ENCRYPTION_KEY, { allowDockerIssue: true });
-    const ticket = await runtime.issue({ sandboxId: id, ownerId: f.actor.ownerId, configuration: {} });
-    await runtime.enrol(ticket.enrolmentToken);
+    const f = await launchFixture(false);
+    await f.authority.enrol((await f.bootstrap()).bootstrap.enrolmentToken);
+    await f.step("done");
     await f.db.query("update jobs set state='done',outcome=null where kind='launch'");
     expect((await f.db.query("select status from sandboxes")).rows).toEqual([{ status: "ready" }]);
     expect(await f.running()).toBe(1);
@@ -702,4 +698,264 @@ test("ordinary Docker reservations still require a native credential and version
   for (const fields of [{}, { credentialId: null, credentialVersion: null }, { durableActor: true }])
     await expect(service.reserve(owner, { ...input, ...fields } as never)).rejects.toThrow("Docker sandbox denied");
   await f.empty();
+});
+
+async function launchFixture(snapshot = true) {
+  const capabilities = registry.capabilities;
+  // oxlint-disable-next-line landmines-testing/no-test-doubles -- Exercise real launch and enrolment before the Docker durableVolume cutover.
+  const stub = spyOn(registry, "capabilities").mockImplementation((provider) => {
+    const current = capabilities(provider);
+    return current.launchSource === "host" ? { ...current, durableVolume: true } : current;
+  });
+  onTestFinished(() => stub.mockRestore());
+  const f = await capacityFixture(1, snapshot);
+  const { db, sql, jobs, actor, store, host, hosts, hostToken } = f;
+  const worker = crypto.randomUUID();
+  await store.transaction((tx) => store.updateAccounts(tx, actor, { orgSubscriptionAccess: false }));
+  const { id } = await f.admit();
+  const authority = createRuntimeEnrolments(sql, ENCRYPTION_KEY);
+  const manifest = { runtime: { sha256: "b".repeat(64), bytes: 42 }, harnesses: {} };
+  const poll = async () => {
+    const hostScope = [hostToken, host.installationId, "4.0.0", false, undefined, 1] as const;
+    const telemetry = [undefined, undefined, [], undefined] as const;
+    const features = [false, false, false, true, undefined] as const;
+    const support = { supportsDurableVolume: true, createBootstrap: true };
+    const reply = await hosts.pollHost(...hostScope, ...telemetry, ...features, support);
+    expect(reply.allocationBootstrap === undefined).toBe(true);
+    return reply.job;
+  };
+  const machineId = hash(id);
+  const ack = (intent: { requestId: string; operation: string }) =>
+    hosts.complete(hostToken, host.installationId, {
+      requestId: intent.requestId,
+      outcome: "completed",
+      ...(intent.operation === "create" && { machineId }),
+    });
+  const claim = async () => {
+    await db.query("update jobs set run_after='-infinity' where state='queued'");
+    return (await jobs.claim("launch", worker, 30, 1))!;
+  };
+  const run = (job: Job, database = sql) =>
+    createLaunchJob({ dockerDurable: createDockerDurableLaunch(database, config, manifest, now) }).run(job, {
+      signal: new AbortController().signal,
+      canDispatch: async (tx) => (await jobs.inspect(job, worker, tx)) === "dispatch",
+      handoffGeneration: () => Promise.reject(new Error("unexpected handoff")),
+    });
+  const step = async (expected: JobResult["status"] = "retry", crash = false) => {
+    const job = await claim();
+    const result: JobResult = await run(job);
+    expect(result.status).toBe(expected);
+    expect(result.outcome === undefined).toBe(true);
+    if (crash) await db.query("update jobs set lease_until='-infinity' where state='leased'");
+    else expect(await jobs.complete(job, worker, result)).toBe(true);
+  };
+  const proof = () => store.transaction((tx) => hosts.durableCreateEvidence(tx, id, "1"));
+  const bootstrap = async (crash = false) => {
+    await step();
+    const create = (await poll())!;
+    await ack(create);
+    await step("retry", crash);
+    const intent = await poll();
+    if (intent?.operation !== "bootstrap") throw Error("missing bootstrap");
+    return { ...intent, create };
+  };
+  const outcome = { docker_actor_epoch: "1", docker_issuer_fence: `${f.issuer.userId}:1` };
+  return { ...f, id, worker, run, claim, step, poll, ack, proof, machineId, authority, bootstrap, outcome };
+}
+
+describe("durable Docker launch", () => {
+  test("a lost job commit replays the original create until the host ACK", async () => {
+    const f = await launchFixture();
+    await f.step("retry", true);
+    const create = (await f.poll())!;
+    expect(create.operation).toBe("create");
+    const { id: actorId, stateDir: mountPath } = f.actor;
+    expect(create.request.durableVolume).toEqual({ actorId, mountPath, initialize: true });
+    expect(create.request.snapshot?.id).toBe(f.host.snapshotId);
+    expect(await f.proof()).toBe("uncertain");
+    await f.step();
+    expect((await f.poll())?.requestId).toBe(create.requestId);
+    await f.ack(create);
+    expect(await f.proof()).toEqual({ machineId: f.machineId });
+  });
+
+  test("a lost bootstrap commit replays the same ticket pinned to the original credentials", async () => {
+    const f = await launchFixture();
+    const first = await f.bootstrap(true);
+    await f.step();
+    const replay = await f.poll();
+    if (replay?.operation !== "bootstrap") throw Error("missing replay");
+    expect(replay.requestId).toBe(first.requestId);
+    expect(Object.keys(first.bootstrap).sort()).toEqual(["artifact", "enrolmentToken", "serverUrl"]);
+    expect(first.bootstrap.enrolmentToken === replay.bootstrap.enrolmentToken).toBe(true);
+    const wire = JSON.stringify([first.create, replay]);
+    expect([SECRETS.orgOpenai, "placeholder", f.actor.entrypoint[0]].some((s) => wire.includes(s))).toBe(false);
+    const rotated = await encryptSecret("rotated", ENCRYPTION_KEY);
+    await f.db.query("update credentials set value_enc=$1 where kind='openai'", [rotated]);
+    await expect(f.authority.enrol(replay.bootstrap.enrolmentToken)).rejects.toThrow("runtime_enrolment_denied");
+  });
+
+  test("only enrolment releases the restricted program and publishes readiness", async () => {
+    const f = await launchFixture();
+    const first = await f.bootstrap();
+    await f.ack(first);
+    await f.step();
+    expect((await f.db.query("select status from sandboxes")).rows).toEqual([{ status: "starting" }]);
+    const ticket = first.bootstrap.enrolmentToken;
+    const session = await f.authority.enrol(ticket);
+    const configuration = session.configuration as Pick<DockerDurableLaunchPayload, "durableActor">;
+    const program = configuration.durableActor;
+    expect(!("durableActorAccountPins" in configuration) && session.relayDisabled === true).toBe(true);
+    expect(hash(program.actorToken) === f.actor.tokenHash).toBe(true);
+    expect(program.entrypoint).toEqual(f.actor.entrypoint);
+    expect(program.env?.APP_MODE === "test" && program.env.APP_DATA === "placeholder").toBe(true);
+    expect(program.env?.OPENAI_API_KEY === SECRETS.orgOpenai && !program.env.CLAUDE_CODE_OAUTH_TOKEN).toBe(true);
+    await expect(f.authority.enrol(ticket)).rejects.toThrow("runtime_enrolment_denied");
+    await f.step("done");
+    const { rows } = await f.db.query(`select s.status,j.state,j.outcome,cardinality(s.conversation_ids) as chats,
+      (select count(*)::int from runtime_commands) as commands,(select count(*)::int from docker_host_jobs) as intents
+      from sandboxes s join jobs j on j.sandbox_id=s.id`);
+    expect(rows).toEqual([{ status: "ready", state: "done", outcome: f.outcome, chats: 0, commands: 0, intents: 2 }]);
+  });
+
+  test("a lost bootstrap ACK and a crash before completion reconcile from the enrolled runtime", async () => {
+    const f = await launchFixture(false);
+    const intent = await f.bootstrap();
+    await f.authority.enrol(intent.bootstrap.enrolmentToken);
+    await f.step("done", true);
+    await f.step("done");
+    await f.ack(intent);
+    expect(await f.proof()).toEqual({ machineId: f.machineId });
+  });
+
+  test.each([
+    "update docker_hosts set disk_free_bytes=1",
+    "update docker_hosts set available_cpus=0,available_memory_bytes=0,max_sandboxes=null",
+    "update durable_agents set active_sandbox_id=null",
+    "update durable_agents set generation=generation+1",
+    "update durable_agents set org_subscription_access=true",
+    "update mcp_actor_epochs set epoch=epoch+1 where user_id=(select owner_id from durable_agents)",
+    "update docker_hosts set installation_id=gen_random_uuid()",
+    "update docker_snapshots set image_id='sha256:'||repeat('b',64)",
+    "update docker_hosts set supports_durable_volume=false",
+  ])("no create is dispatched after %s", async (change) => {
+    const f = await launchFixture();
+    await f.db.query(change);
+    await f.step("fail");
+    expect((await f.db.query("select 1 from docker_host_jobs")).rows).toHaveLength(0);
+  });
+
+  test.each([
+    "update docker_hosts set last_seen_at='-infinity'",
+    "update docker_hosts set draining_at=now()",
+    "update jobs set deadline_at='-infinity'",
+    "update mcp_actor_epochs set epoch=epoch+1 where user_id=(select owner_id from docker_hosts)",
+    "delete from members where user_id=(select owner_id from durable_agents)",
+  ])("a picked-up create has an uncertain outcome until its late receipt after %s", async (change) => {
+    const f = await launchFixture();
+    await f.step();
+    const create = (await f.poll())!;
+    await f.db.query(change);
+    await f.step("fail");
+    expect(await f.proof()).toBe("uncertain");
+    const { rows } = await f.db.query(`select s.status,s.stopped_at,j.generation::int,j.state,j.outcome from jobs j
+      join sandboxes s on s.id=j.sandbox_id join durable_agents a on a.active_sandbox_id=s.id`);
+    const outcome = { ...f.outcome, reason: "docker_launch_inactive" };
+    expect(rows).toEqual([{ status: "failed", stopped_at: null, generation: 1, state: "failed", outcome }]);
+    await f.ack(create);
+    expect(await f.proof()).toEqual({ machineId: f.machineId });
+    expect((await f.db.query("select 1 from runtime_enrolments")).rows).toHaveLength(0);
+  });
+
+  test("a superseded sandbox generation fences both dispatch and failure commit", async () => {
+    const f = await launchFixture();
+    const job = await f.claim();
+    await f.db.query("update sandboxes set lifecycle_generation=2");
+    const result = await f.run(job);
+    expect(await f.jobs.complete(job, f.worker, result)).toBe(false);
+    expect((await f.db.query("select 1 from docker_host_jobs")).rows).toHaveLength(0);
+    expect((await f.db.query("select status from sandboxes")).rows).toEqual([{ status: "starting" }]);
+  });
+
+  test.each([
+    "update application_secrets set expires_at='-infinity'",
+    "update credentials set status='revoked' where kind='openai'",
+    "update docker_host_jobs set result_machine_id=null where bound_operation='create'",
+    "update mcp_actor_epochs set epoch=epoch+1 where user_id=(select owner_id from docker_hosts)",
+  ])("no ticket or bootstrap is issued after %s", async (change) => {
+    const f = await launchFixture();
+    await f.step();
+    await f.ack((await f.poll())!);
+    await f.db.query(change);
+    await f.step("fail");
+    expect((await f.db.query("select 1 from runtime_enrolments")).rows).toHaveLength(0);
+    expect((await f.db.query("select 1 from docker_host_jobs where bound_operation='bootstrap'")).rows).toHaveLength(0);
+  });
+
+  test.each([
+    "update runtime_enrolments set enrolment_expires_at='-infinity'",
+    "update readable_variables set version=version+1",
+    "update application_secrets set version=version+1",
+    "update credentials set status='revoked' where kind='openai'",
+    "update durable_agents set status='archived',generation=generation+1",
+    "update launch_templates set status='deleted'",
+    "update mcp_actor_epochs set epoch=epoch+1 where user_id=(select owner_id from durable_agents)",
+  ])("existing tickets deny runtime access after %s", async (change) => {
+    const f = await launchFixture();
+    const intent = await f.bootstrap();
+    await f.db.query(change);
+    await expect(f.authority.enrol(intent.bootstrap.enrolmentToken)).rejects.toThrow("runtime_enrolment_denied");
+    await f.step("fail");
+    expect(await f.proof()).toEqual({ machineId: f.machineId });
+    const { rows } = await f.db.query("select 1 from runtime_enrolments where configuration_enc is not null");
+    expect(rows).toHaveLength(0);
+  });
+
+  test.each([
+    ["create", "insert into public.docker_host_jobs"],
+    ["ticket", "insert into public.runtime_enrolments"],
+    ["bootstrap", "insert into public.docker_host_jobs"],
+    ["cancellation", "update public.docker_host_jobs j set outcome='failed'"],
+  ] as const)("interruption rolls back %s and permits recovery", async (phase, fault) => {
+    const f = await launchFixture();
+    if (phase !== "create") {
+      await f.step();
+      if (phase === "cancellation") await f.db.query("update jobs set deadline_at='-infinity'");
+      else await f.ack((await f.poll())!);
+    }
+    let injected = false;
+    const interrupt = (tx: Sql) =>
+      shareTransactionWakes(tx, {
+        async query<T>(query: string, params?: unknown[]) {
+          const reply = await tx.query<T>(query, params);
+          if (query.includes(fault)) {
+            injected = true;
+            throw Error("interrupted");
+          }
+          return reply;
+        },
+      });
+    const interrupted: Sql = {
+      ...f.sql,
+      transaction: (work) => f.store.transaction((tx) => work(interrupt(tx))),
+    };
+    const job = await f.claim();
+    const result = await f.run(job, interrupted);
+    if (phase === "cancellation") {
+      const jobs = createJobsStore(interrupted, ENCRYPTION_KEY);
+      await expect(jobs.complete(job, f.worker, result)).rejects.toThrow("interrupted");
+    }
+    expect(injected).toBe(true);
+    const changed = await f.db.query(
+      `select 1 from runtime_enrolments union all select 1 from docker_host_jobs
+        where cancelled_at is not null or bound_operation='bootstrap' or $1`,
+      [phase === "create"],
+    );
+    expect(changed.rows).toHaveLength(0);
+    await f.db.query("update jobs set lease_until='-infinity'");
+    expect(await f.jobs.complete(job, f.worker, result)).toBe(false);
+    await f.step(phase === "cancellation" ? "fail" : "retry");
+    if (phase === "cancellation") expect(await f.proof()).toBe("undispatched");
+    else expect((await f.poll())?.operation).toBe(phase === "create" ? "create" : "bootstrap");
+  });
 });

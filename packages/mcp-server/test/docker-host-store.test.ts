@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { createHash, randomUUID } from "node:crypto";
+import { PROTOCOL_VERSION } from "@armada/agent-runtime";
 import {
   DOCKER_HOST_PROTOCOL,
   DOCKER_HOST_PROTOCOL_HEADER,
@@ -33,7 +34,7 @@ import type { Job, JobKind } from "../src/jobs/runner.ts";
 import { createStopJob } from "../src/jobs/stop.ts";
 import { createJobsStore, JOBS_WAKE, OUTPUTS_CAPTURE, recordResumeAuthority } from "../src/jobs/store.ts";
 import { createRuntimeCommands } from "../src/runtime-commands.ts";
-import { createRuntimeEnrolments } from "../src/runtime-enrolment.ts";
+import { createRuntimeEnrolments, liveRuntime } from "../src/runtime-enrolment.ts";
 import { createSandboxAccessServices } from "../src/sandbox-access-services.ts";
 import { createSandboxDockerDetail } from "../src/sandbox-docker-detail.ts";
 import { createFinishedDockerCleanup, requestSandboxFinish, selfFinishToken } from "../src/sandbox-finish.ts";
@@ -4971,10 +4972,18 @@ test("a runtime enrolled before cancellation cannot publish readiness from a lat
   await a.create();
   await a.poll();
   const { enrol } = await durableBootstrap(a);
-  expect(await enrol()).toBe(200);
+  expect(await enrol()).toBe(401);
+  const { rows: historical } = await sql.query(
+    `update runtime_enrolments r set epoch=r.epoch+1,runtime_hash=encode(sha256(uuid_send(s.id)),'hex'),
+     enrolment_hash=null,enrolment_expires_at=null,configuration_enc=null,runtime_protocol_version=$2
+     from sandboxes s where r.sandbox_id=s.id and s.id=$1 returning ${liveRuntime("r", "s")} as enrolled`,
+    [a.sandboxId, PROTOCOL_VERSION],
+  );
+  expect(historical).toEqual([{ enrolled: true }]);
   expect((await lifecycle(a.sandboxId))?.status).toBe("starting");
   await a.cancel();
   expect(await a.reportAllocation()).toBe(200);
+  expect(await a.evidence()).toEqual({ machineId: a.receipt.machineId });
   expect(await sql.transaction!((tx) => publishRuntimeReadiness(tx, a.sandboxId, "1", "bootstrap"))).toBe("skipped");
   expect((await lifecycle(a.sandboxId))?.status).toBe("starting");
 });
