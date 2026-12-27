@@ -83,8 +83,8 @@ export class DockerMachineError extends Error {
 }
 
 export class DockerMountPreparationInterrupted extends DockerMachineError {
-  constructor() {
-    super("docker_failed");
+  constructor(code: "docker_failed" | "image_unavailable" | "expired") {
+    super(code);
   }
 }
 
@@ -361,6 +361,15 @@ export function createDockerMachineExecutor(options: {
       : checked(["container", "exec", "--user", "1000:1000", "--workdir", "/", id, ...command]);
   }
 
+  function interruptedPreparation(error: unknown): never {
+    if (
+      error instanceof DockerMachineError &&
+      (error.code === "docker_failed" || error.code === "image_unavailable" || error.code === "expired")
+    )
+      throw new DockerMountPreparationInterrupted(error.code);
+    throw error;
+  }
+
   async function prepareDurableMount(id: string, durable: Durable, expiresAt: number) {
     const { mountPath, initialize } = durable;
     const command = [
@@ -373,24 +382,23 @@ export function createDockerMachineExecutor(options: {
       "armada-state",
       mountPath,
     ];
-    const status = await probeDirectory(id, command, expiresAt);
-    if (status === "ready") return;
-    const pristine = status === "0:0:755";
-    if (!initialize || !pristine) fail("ownership_mismatch");
-    const archive = pack();
-    const name = basename(mountPath);
-    archive.entry({ name, type: "directory", mode: 0o700, uid: 1000, gid: 1000, mtime: new Date(0) });
-    archive.finalize();
-    const bytes = await buffer(archive);
-    requireUnexpired(expiresAt);
+    let bytes: Buffer;
     try {
+      const status = await probeDirectory(id, command, expiresAt);
+      if (status === "ready") return;
+      if (!initialize || status !== "0:0:755") fail("ownership_mismatch");
+      const archive = pack();
+      const name = basename(mountPath);
+      archive.entry({ name, type: "directory", mode: 0o700, uid: 1000, gid: 1000, mtime: new Date(0) });
+      archive.finalize();
+      bytes = await buffer(archive);
+      requireUnexpired(expiresAt);
       await requireAttachment(durable.name, id);
+      requireUnexpired(expiresAt);
     } catch (error) {
-      if (error instanceof DockerMachineError && error.code === "docker_failed")
-        throw new DockerMountPreparationInterrupted();
-      throw error;
+      interruptedPreparation(error);
     }
-    requireUnexpired(expiresAt);
+    // WARNING: A lost archive response may hide a completed ownership change. Never mark it pending.
     if (engine) await engineCall(engine.archive(id, [bytes], dirname(mountPath)));
     else await checked(["cp", "--archive", "-", `${id}:${dirname(mountPath)}`], bytes);
     if ((await probeDirectory(id, command, expiresAt)) !== "ready") fail("ownership_mismatch");
@@ -524,7 +532,7 @@ export function createDockerMachineExecutor(options: {
     }
   }
 
-  async function allocate(request: DockerMachineExecutionRequest, predecessor?: DockerRetainedPredecessor) {
+  async function allocateContainer(request: DockerMachineExecutionRequest, predecessor?: DockerRetainedPredecessor) {
     const { timings } = request;
     const restoreIdentity = predecessor && `${predecessor.request.generation}/${predecessor.machineId}`;
     async function target(known?: Parameters<typeof owned>[1]) {
@@ -719,11 +727,25 @@ export function createDockerMachineExecutor(options: {
       requireUnexpired(state.expiresAt);
       await measure(timings, "startMs", () => changeContainer("start", machineId));
     }
+    return {
+      durable,
+      machineId,
+      containerName: state.containerName,
+      volumeName: state.volumeName,
+      expiresAt: state.expiresAt,
+    };
+  }
+
+  async function allocate(request: DockerMachineExecutionRequest, predecessor?: DockerRetainedPredecessor) {
+    const { durable, ...machine } = await allocateContainer(request, predecessor).catch((error: unknown) => {
+      if (request.durableVolume?.initialize && request.requireExistingDurableVolume) interruptedPreparation(error);
+      throw error;
+    });
     if (durable) {
-      await prepareDurableMount(machineId, durable, state.expiresAt);
-      requireUnexpired(state.expiresAt);
+      await prepareDurableMount(machine.machineId, durable, machine.expiresAt);
+      requireUnexpired(machine.expiresAt);
     }
-    return { machineId, containerName: state.containerName, volumeName: state.volumeName, expiresAt: state.expiresAt };
+    return machine;
   }
 
   async function removeInactiveCopyHelper(volumeName: string, sourceId: string) {
