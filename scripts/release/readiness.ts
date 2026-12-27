@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
+import { isDeepStrictEqual } from "node:util";
 
 const repo = "The-Vibe-Company/armada";
 const sha = /^[a-f0-9]{40}$/;
@@ -81,25 +82,144 @@ export function github(path: string, ...args: string[]) {
 }
 
 interface ReleaseJob {
+  id: number;
+  run_id: number;
+  run_attempt: number;
+  head_sha: string;
   name: string;
+  status: string;
   conclusion: string | null;
-  steps?: { name: string }[];
+  started_at: string;
+  completed_at: string;
+  runner_id: number;
+  runner_name: string;
+  steps: { name: string; status: string; conclusion: string | null }[];
 }
 
-function stagingImage(candidate: string, pages: { jobs: ReleaseJob[] }[]) {
+function positiveId(value: number) {
+  return Number.isSafeInteger(value) && value > 0;
+}
+
+function executionTime(value: string) {
+  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/.test(value)) return NaN;
+  const time = Date.parse(value);
+  return Number.isFinite(time) && new Date(time).toISOString() === value.replace("Z", ".000Z") ? time : NaN;
+}
+
+function sameExecution(a: ReleaseJob, b: ReleaseJob) {
+  return (
+    a.started_at === b.started_at &&
+    a.completed_at === b.completed_at &&
+    a.runner_id === b.runner_id &&
+    a.runner_name === b.runner_name
+  );
+}
+
+function resolveExecution(attempts: Map<number, ReleaseJob>, current: number, message: string) {
+  const latest = attempts.get(current);
+  if (
+    !latest ||
+    !positiveId(latest.runner_id) ||
+    typeof latest.runner_name !== "string" ||
+    !latest.runner_name.trim() ||
+    !(executionTime(latest.started_at) <= executionTime(latest.completed_at))
+  )
+    throw new Error(message);
+
+  const chain = [...attempts.values()]
+    .filter((job) => sameExecution(latest, job))
+    .sort((a, b) => b.run_attempt - a.run_attempt);
+  const original = chain.at(-1);
+  if (
+    !original ||
+    !Array.isArray(original.steps) ||
+    !original.steps.every(
+      (step) =>
+        typeof step?.name === "string" &&
+        step.name.trim() &&
+        step.status === "completed" &&
+        (step.conclusion === "success" || step.conclusion === "skipped"),
+    ) ||
+    !original.steps.some((step) => step.conclusion === "success")
+  )
+    throw new Error(message);
+
+  for (const [offset, job] of chain.entries()) {
+    if (
+      job.run_attempt !== current - offset ||
+      job.status !== "completed" ||
+      job.conclusion !== "success" ||
+      !Array.isArray(job.steps) ||
+      (job.steps.length > 0 && !isDeepStrictEqual(job.steps, original.steps))
+    )
+      throw new Error(message);
+  }
+  return original;
+}
+
+function releaseJobs(id: string, read: typeof github) {
+  const path = `actions/runs/${id}`;
+  const run = JSON.parse(read(path));
+  if (
+    !positiveId(run?.id) ||
+    String(run.id) !== id ||
+    !positiveId(run.run_attempt) ||
+    typeof run.head_sha !== "string" ||
+    !sha.test(run.head_sha) ||
+    run.head_repository?.full_name !== repo ||
+    run.head_branch !== "main" ||
+    !["push", "workflow_dispatch"].includes(run.event) ||
+    run.path !== ".github/workflows/release.yml"
+  )
+    throw new Error("Expected a Release run on main.");
+
+  const pages: { jobs: ReleaseJob[] }[] = JSON.parse(
+    read(`${path}/jobs?filter=all&per_page=100`, "--paginate", "--slurp"),
+  );
+  if (!Array.isArray(pages) || pages.some((page) => !Array.isArray(page?.jobs)))
+    throw new Error("Invalid release jobs.");
   const jobs = pages.flatMap((page) => page.jobs);
-  const build = jobs.filter((job) => job.name === "Release pipeline / Build candidate sandbox image (linux/amd64)");
-  if (build.length !== 1 || build[0]?.conclusion !== "success")
-    throw new Error("Wait for a successful candidate image build.");
-  const staging = jobs.filter(
-    (job) => job.name === "Release pipeline / Smoke exact release commit on staging / staging",
+  return (name: string, message: string) => {
+    const history = jobs.filter((job) => job.name === name);
+    const attempts = new Map<number, ReleaseJob>();
+    const ids = new Set<number>();
+    for (const job of history) {
+      if (
+        job.run_id !== run.id ||
+        job.head_sha !== run.head_sha ||
+        !positiveId(job.id) ||
+        ids.has(job.id) ||
+        !positiveId(job.run_attempt) ||
+        job.run_attempt > run.run_attempt ||
+        attempts.has(job.run_attempt)
+      )
+        throw new Error(message);
+      ids.add(job.id);
+      attempts.set(job.run_attempt, job);
+    }
+
+    return resolveExecution(attempts, run.run_attempt, message);
+  };
+}
+
+function stagingImage(candidate: string, resolve: ReturnType<typeof releaseJobs>) {
+  resolve(
+    "Release pipeline / Build candidate sandbox image (linux/amd64)",
+    "Wait for a successful candidate image build.",
   );
-  if (staging.length !== 1) throw new Error("Expected one pinned staging job.");
-  const pins = staging[0]?.steps?.filter(({ name }) => name.startsWith("Record release/staging-smoke success ("));
-  const pin = pins?.[0]?.name.match(
-    /^Record release\/staging-smoke success \(([a-f0-9]{40}), (sha256:[a-f0-9]{64})\)$/,
+  const staging = resolve(
+    "Release pipeline / Smoke exact release commit on staging / staging",
+    "Expected one pinned staging job.",
   );
-  if (pins?.length !== 1 || pin?.[1] !== candidate) throw new Error("Missing or ambiguous candidate image digest.");
+  const pins = staging.steps.filter(({ name }) => name.startsWith("Record release/staging-smoke success ("));
+  const pin = pins[0]?.name.match(/^Record release\/staging-smoke success \(([a-f0-9]{40}), (sha256:[a-f0-9]{64})\)$/);
+  if (
+    pins.length !== 1 ||
+    pins[0]?.status !== "completed" ||
+    pins[0].conclusion !== "success" ||
+    pin?.[1] !== candidate
+  )
+    throw new Error("Missing or ambiguous candidate image digest.");
   return `ghcr.io/the-vibe-company/armada-sandbox@${pin[2]}`;
 }
 
@@ -133,23 +253,14 @@ export function coordinator(args: string[], read = github, report = () => readFi
       "Usage: bun scripts/release/readiness.ts train | candidate RUN_ID | image RUN_ID | approval RUN_ID",
     );
   const run = `actions/runs/${id}`;
-  const path = read(
-    run,
-    "--jq",
-    `select(.head_repository.full_name=="${repo}" and .head_branch=="main" and (.event=="push" or .event=="workflow_dispatch")) | .path`,
+  const resolve = releaseJobs(id, read);
+  const job = resolve(
+    "Release pipeline / Validate the release version and source SHA",
+    "Release metadata is unavailable or ambiguous.",
   );
-  if (path !== ".github/workflows/release.yml") throw new Error("Expected a Release run on main.");
-  const job = read(
-    `${run}/jobs`,
-    "--paginate",
-    "--jq",
-    '.jobs[] | select((.name | split(" / ") | last) == "Validate the release version and source SHA" and .conclusion == "success") | .id',
-  );
-  if (!/^[1-9]\d*$/.test(job)) throw new Error("Release metadata is unavailable or ambiguous.");
-  const candidate = releaseCandidate(read(`actions/jobs/${job}/logs`));
+  const candidate = releaseCandidate(read(`actions/jobs/${job.id}/logs`));
   if (command === "candidate") return candidate;
-  if (command === "image")
-    return stagingImage(candidate, JSON.parse(read(`${run}/jobs?per_page=100`, "--paginate", "--slurp")));
+  if (command === "image") return stagingImage(candidate, resolve);
   const comment = fixtureEvidence(candidate, report());
   requireClearStaging();
   const environment = read(
