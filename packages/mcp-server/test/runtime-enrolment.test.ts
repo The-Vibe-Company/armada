@@ -1,7 +1,10 @@
 import { expect, test } from "bun:test";
 import { PROTOCOL_VERSION } from "@armada/agent-runtime";
 import { DelegatedAuthority, encryptSecret, type Sql } from "@armada/core/server";
+import { assembleServer } from "../src/modules.ts";
+import { ingressRequest, withRequestBodyCeiling } from "../src/request-body-ceiling.ts";
 import { createRuntimeEnrolments } from "../src/runtime-enrolment.ts";
+import type { ServerServices } from "../src/server-services.ts";
 import { rowOnlyConnection } from "./row-only-database.ts";
 import { ENCRYPTION_KEY } from "./support.ts";
 
@@ -384,4 +387,148 @@ test("a session check waits for the runtime slot before it takes a connection", 
   gate.resolve();
   expect((await response)?.status).toBe(200);
   expect(queries).toHaveLength(1);
+});
+
+test("mounted enrol POST sets a bounded 20 s idle timeout on the ingress request before async work while exclusions keep defaults", async () => {
+  const f = await fixture();
+  let gate: ReturnType<typeof Promise.withResolvers<void>> | undefined;
+  let entered: ReturnType<typeof Promise.withResolvers<void>> | undefined;
+  const gatedSql: Sql = {
+    query: (q, v) => f.sql.query(q, v),
+    transaction: async (work) => {
+      entered?.resolve();
+      if (gate) await gate.promise;
+      return f.sql.transaction!(work);
+    },
+  };
+  const runtimeEnrolments = createRuntimeEnrolments(gatedSql, ENCRYPTION_KEY);
+  const configured: { request: Request; wrapped: boolean; seconds: number }[] = [];
+  let currentIngress: Request | undefined;
+  const routes = assembleServer({
+    env: {},
+    sql: gatedSql,
+    config: { encryptionKey: ENCRYPTION_KEY, publicUrl: "https://armada.example" },
+    runtimeEnrolments,
+    modelAuth: {},
+    runtimeEvents: { route: async () => null },
+    langfuse: { route: () => async () => null },
+    runtimeCommands: { route: async () => null },
+    delegatedAccess: { scopedToolsRoute: async () => null },
+    relayPreview: { route: async () => null },
+    outputs: { route: () => async () => null },
+    webhooks: { route: () => async () => null },
+    mcp: { route: async () => null },
+    control: {},
+    options: {},
+    handlerOptions: { supabase: { supabaseUrl: "https://supabase.test", anonKey: "anon" } },
+  } as unknown as ServerServices).mounts((request, seconds) => {
+    configured.push({ request: ingressRequest(request), wrapped: request !== currentIngress, seconds });
+  });
+  const dispatch = (request: Request) => {
+    currentIngress = request;
+    return withRequestBodyCeiling(request, 1024, async (bounded) => {
+      for (const route of routes) {
+        const answer = await route(bounded);
+        if (answer) return answer;
+      }
+      return new Response(null, { status: 404 });
+    });
+  };
+
+  // Initial enrol POST configures the 20 s idle bound before awaiting SQL work.
+  const ticket = await f.issue();
+  entered = Promise.withResolvers<void>();
+  gate = Promise.withResolvers<void>();
+  const enrolRequest = new Request("https://armada.example/api/runtime/enrol", {
+    method: "POST",
+    headers: {
+      authorization: `Bearer ${ticket.enrolmentToken}`,
+      "x-armada-runtime-protocol": String(PROTOCOL_VERSION),
+    },
+  });
+  const pending = dispatch(enrolRequest);
+  let enrolledResponse: Response;
+  try {
+    await entered.promise;
+    expect(configured).toEqual([{ request: enrolRequest, wrapped: false, seconds: 20 }]);
+  } finally {
+    gate.resolve();
+    enrolledResponse = await pending;
+  }
+  expect(enrolledResponse.status).toBe(200);
+  expect(enrolledResponse.headers.get("cache-control")).toBe("no-store");
+  const session = (await enrolledResponse.json()) as { runtimeToken: string; epoch: string };
+  entered = undefined;
+  gate = undefined;
+
+  // Chunked requests wrapped by the body ceiling still resolve to the original ingress Request.
+  configured.length = 0;
+  const chunkedTicket = await f.issue();
+  const chunkedRequest = new Request("https://armada.example/api/runtime/enrol", {
+    method: "POST",
+    headers: {
+      authorization: `Bearer ${chunkedTicket.enrolmentToken}`,
+      "x-armada-runtime-protocol": String(PROTOCOL_VERSION),
+    },
+    body: new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.close();
+      },
+    }),
+    duplex: "half",
+  } as RequestInit);
+  const chunkedResponse = await dispatch(chunkedRequest);
+  expect(chunkedResponse.status).toBe(200);
+  expect(configured).toEqual([{ request: chunkedRequest, wrapped: true, seconds: 20 }]);
+  const active = (await chunkedResponse.json()) as { runtimeToken: string; epoch: string };
+
+  // Exclusions and earlier rejection edges never extend the HTTP idle timeout.
+  configured.length = 0;
+  const sessionCheck = await dispatch(
+    new Request("https://armada.example/api/runtime/session", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${active.runtimeToken}`,
+        "x-armada-runtime-epoch": active.epoch,
+      },
+    }),
+  );
+  expect(sessionCheck.status).toBe(200);
+
+  for (const method of ["GET", "HEAD", "PUT", "DELETE"]) {
+    const wrongMethod = await dispatch(new Request("https://armada.example/api/runtime/enrol", { method }));
+    expect(wrongMethod.status).toBe(405);
+    expect(wrongMethod.headers.get("allow")).toBe("POST");
+    expect(wrongMethod.headers.get("cache-control")).toBe("no-store");
+  }
+
+  expect((await dispatch(new Request("https://armada.example/healthz"))).status).toBe(404);
+  expect(
+    (await dispatch(new Request("https://armada.example/api/runtime/enrol/extra", { method: "POST" }))).status,
+  ).toBe(404);
+
+  for (const headers of [
+    {},
+    { authorization: "Bearer not-a-runtime-token" },
+    { authorization: `Bearer ${session.runtimeToken}` },
+  ] as Record<string, string>[]) {
+    const refused = await dispatch(
+      new Request("https://armada.example/api/runtime/enrol", { method: "POST", headers }),
+    );
+    expect(refused.status).toBe(401);
+    expect(refused.headers.get("cache-control")).toBe("no-store");
+    expect(await refused.json()).toEqual({ error: "runtime_enrolment_denied" });
+  }
+
+  const oversized = await dispatch(
+    new Request("https://armada.example/api/runtime/enrol", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${(await f.issue()).enrolmentToken}`,
+        "content-length": "2048",
+      },
+    }),
+  );
+  expect(oversized.status).toBe(413);
+  expect(configured).toEqual([]);
 });
