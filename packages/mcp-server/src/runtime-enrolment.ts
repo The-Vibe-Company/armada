@@ -17,7 +17,11 @@ import {
   enrolmentTicket,
   lockDockerDurableTicket,
 } from "./docker-durable-authority.ts";
-import { type DurableActorAccountPin, durableActorAccountPinsCurrent } from "./durable-agents-accounts.ts";
+import {
+  type DurableActorAccountPin,
+  durableActorAccountPinsCurrent,
+  lockEnrolmentAccounts,
+} from "./durable-agents-accounts.ts";
 import type { Route } from "./http.ts";
 import { resumeDispatchBlocked } from "./jobs/resume-authority.ts";
 import { dockerLaunchDispatchAllowed, recordDockerEnrolment } from "./jobs/store.ts";
@@ -109,7 +113,7 @@ export function createRuntimeEnrolments(
     if (!sql.transaction) throw Error("runtime_enrolment_transaction_required");
     return sql.transaction(work);
   }
-  type Selector = string | { enrolmentHash: string; exchange?: true } | { runtimeHash: string };
+  type Selector = string | { enrolmentHash: string; exchange?: { supported: boolean } } | { runtimeHash: string };
   // Lock every source actor in one stable order, before credentials, hosts or sandboxes.
   // The unlocked host owner is only a hint; lockSandbox pins it under the host lock.
   async function lockMemberRows(tx: Sql, target: Selector, ownerId?: string) {
@@ -130,15 +134,16 @@ export function createRuntimeEnrolments(
       docker_installation_id: string | null;
       issuer_id: string | null;
       durable?: DockerDurableTicket | null;
+      hint?: Uint8Array<ArrayBuffer> | null;
     }>(
       `${ticket ? enrolmentTicket + "\n" : ""}select m.user_id,s.id,s.provider,s.org_id,s.owner_id,
-       s.docker_host_id,s.docker_installation_id,h.owner_id as issuer_id${ticket ? ",ticket.durable" : ""}
+       s.docker_host_id,s.docker_installation_id,h.owner_id as issuer_id${ticket ? ",ticket.durable,ticket.hint" : ""}
        from public.sandboxes s${ticket ? " cross join ticket" : ""}
        left join public.docker_hosts h on h.id=s.docker_host_id and h.org_id=s.org_id
        join public.members m on m.org_id=s.org_id and (m.user_id=s.owner_id or (s.provider='docker' and m.user_id=h.owner_id))
        where s.id=${ticket ? "ticket.sandbox_id" : selector}
          and ($2::uuid is null or s.owner_id=$2) order by m.user_id for share of m`,
-      [value, ownerId ?? null],
+      [value, ownerId ?? null, ...(ticket ? [ticket.supported] : [])],
     );
     const candidate = members.rows[0];
     const locked = new Set(members.rows.map((row) => row.user_id));
@@ -164,13 +169,33 @@ export function createRuntimeEnrolments(
     return Object.freeze({ ...candidate, docker_issuer_fence, [SOURCE_TRANSACTION]: tx });
   }
   type Source = Awaited<ReturnType<typeof lockSourceMembers>>;
+  // WARNING: The unlocked ciphertext only plans locks. Authorize against the ticket read under FOR UPDATE.
+  async function lockExchangePrerequisites(tx: Sql, candidate: Awaited<ReturnType<typeof lockMemberRows>>) {
+    if (!candidate.hint && !candidate.durable) return;
+    try {
+      const configuration: unknown = candidate.hint
+        ? JSON.parse(await decryptSecret(candidate.hint, encryptionKey))
+        : {};
+      const pins = isRecord(configuration) ? configuration.durableActorAccountPins : undefined;
+      const ids = pins === undefined ? [] : (pins as DurableActorAccountPin[]).map(({ id }) => id);
+      if (candidate.durable) return await lockDockerDurableTicket(tx, candidate.durable, encryptionKey, ids);
+      await lockEnrolmentAccounts(tx, candidate.org_id, ids);
+    } catch (error) {
+      if (isRecord(error) && ["55P03", "57014"].includes(String(error.errno ?? error.code))) denyAccounts("contention");
+      throw new RuntimeEnrolmentDenied();
+    }
+  }
+  function denyAccounts(reason: "contention" | "stale"): never {
+    recordOperatorDiagnostic("runtime.enrol.accounts", {
+      errorClass: "RuntimeEnrolmentDenied",
+      message: reason,
+      stack: [],
+    });
+    throw new RuntimeEnrolmentDenied();
+  }
   async function lockSandbox(tx: Sql, target: Selector, ownerId?: string, source?: Source) {
     const candidate = source ?? (await lockMemberRows(tx, target, ownerId));
-    const durable =
-      candidate.durable &&
-      (await lockDockerDurableTicket(tx, candidate.durable, encryptionKey).catch(() => {
-        throw new RuntimeEnrolmentDenied();
-      }));
+    const durable = await lockExchangePrerequisites(tx, candidate);
     if (
       (source && (source[SOURCE_TRANSACTION] !== tx || typeof target !== "string")) ||
       (typeof target === "string" && candidate.id !== target) ||
@@ -222,7 +247,14 @@ export function createRuntimeEnrolments(
       )
     ).rows[0];
     if (!row) throw new RuntimeEnrolmentDenied();
-    return { ...row, provider: candidate.provider, org_id: candidate.org_id, docker_issuer_fence, durable };
+    return {
+      ...row,
+      provider: candidate.provider,
+      org_id: candidate.org_id,
+      docker_issuer_fence,
+      durable,
+      hint: candidate.hint,
+    };
   }
   async function issue(input: {
     sandboxId: string;
@@ -348,7 +380,7 @@ export function createRuntimeEnrolments(
     const runtimeToken = token("runtime");
     const runtimeHash = await sha256Hex(runtimeToken);
     const result = await transaction(async (tx) => {
-      const sandbox = await lockSandbox(tx, { enrolmentHash: hash, exchange: true });
+      const sandbox = await lockSandbox(tx, { enrolmentHash: hash, exchange: { supported } });
       const { durable } = sandbox;
       const actorId = durable?.actorId;
       const row = (
@@ -365,6 +397,7 @@ export function createRuntimeEnrolments(
       if (!row) throw new RuntimeEnrolmentDenied();
       if (!supported) return new RuntimeProtocolUnsupported(sandbox.id);
       if (!row.configuration_enc) throw new RuntimeEnrolmentDenied();
+      if (sandbox.hint && !Buffer.from(sandbox.hint).equals(row.configuration_enc)) denyAccounts("stale");
       if (sandbox.boat_runtime && sandbox.status === "starting") {
         const { rows } = await tx.query<{
           expired: boolean;
@@ -414,10 +447,18 @@ export function createRuntimeEnrolments(
         (!actorId || !isRecord(actor) || actor.actorId !== actorId)
       )
         throw new RuntimeEnrolmentDenied();
-      if (isRecord(configuration) && configuration.durableActorAccountPins !== undefined) {
-        const pins = configuration.durableActorAccountPins as DurableActorAccountPin[];
-        const current = await durableActorAccountPinsCurrent(tx, sandbox.org_id, pins).catch(() => false);
-        if (!current) throw new RuntimeEnrolmentDenied();
+      if (
+        isRecord(configuration) &&
+        (configuration.durableActorAccountPins !== undefined || durable?.explicit.length)
+      ) {
+        const pins =
+          configuration.durableActorAccountPins === undefined
+            ? []
+            : (configuration.durableActorAccountPins as DurableActorAccountPin[]);
+        const current = await durableActorAccountPinsCurrent(tx, sandbox.org_id, pins, durable?.explicit).catch(
+          () => false,
+        );
+        if (!current) denyAccounts("stale");
         delete configuration.durableActorAccountPins;
       }
       const updated = (
@@ -426,6 +467,7 @@ export function createRuntimeEnrolments(
          enrolment_expires_at=null,configuration_enc=null,runtime_protocol_version=$3
          where sandbox_id=$1 and enrolment_hash=$4 and lifecycle_generation=$5
            and enrolment_expires_at>clock_timestamp() and ${dockerLaunchDispatchAllowed("$1", "$5", "durable")}
+           and exists(select 1 from public.sandboxes s where s.id=$1 and s.expires_at>clock_timestamp())
          returning epoch::text`,
           [sandbox.id, runtimeHash, version, hash, sandbox.lifecycle_generation],
         )
