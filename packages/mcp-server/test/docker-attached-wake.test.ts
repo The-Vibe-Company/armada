@@ -1,9 +1,13 @@
 import { expect, test } from "bun:test";
 import { PROTOCOL_VERSION } from "@armada/agent-runtime";
 import { officialSandboxImage } from "@armada/core";
+import { dockerMachineJobId } from "../../core/src/docker-host-job.ts";
+import { pruneCompletedDockerHostJobs } from "../src/docker-host-store.ts";
+import { createDockerSandboxControls } from "../src/docker-sandbox-controls.ts";
 import { MAX_EVENT_DELIVERIES, MAX_UNHEALTHY_WAKES } from "../src/durable-agents-jobs.ts";
 import { hash } from "../src/durable-agents-store.ts";
 import { DURABLE_WAKE } from "../src/jobs/runner.ts";
+import { pruneCompletedJobs } from "../src/jobs/store.ts";
 import { transitionSandbox } from "../src/sandbox-lifecycle.ts";
 import { runDockerStop } from "./docker-stop.fixture.ts";
 import { dockerWakeFixture } from "./docker-wake.fixture.ts";
@@ -306,6 +310,226 @@ test("an event submitted after a manual stop waits for the offline host", async 
   const next = await f.enqueue("next");
   await f.step(next.id);
   expect(await f.enqueue("next")).toEqual(next);
+});
+
+async function earlyManualStop(stage: "reserved" | "queued" | "picked", limit: "deadline" | "attempts" = "deadline") {
+  const f = await fixture();
+  const { id } = await f.enqueue("first");
+  const sandbox = await f.attach(id);
+  const launch = (await f.jobs.claim("launch", f.worker, 30, 1))!;
+  if (stage !== "reserved") await f.create(sandbox);
+  const createId = stage === "picked" ? await f.poll("create") : undefined;
+  const controls = createDockerSandboxControls(f.sql, f.config.encryptionKey, { timeoutMs: 0 });
+  const caller = { ...f.owner, orgs: [{ orgId: f.owner.orgId, role: "member" }], via: "service" } as const;
+  const request = crypto.randomUUID();
+  const stop = () => controls.invoke(caller, "stop", { id: sandbox, request_id: request });
+  const runStop = () => runDockerStop(f.sql, f.config.encryptionKey, sandbox);
+  const state = async () =>
+    (
+      await f.db.query<{ status: string; generation: string; settled: boolean; requested: boolean }>(
+        `select status,lifecycle_generation::text as generation,stopped_at is not null as settled,
+           stop_requested_at is not null as requested from sandboxes where id=$1`,
+        [sandbox],
+      )
+    ).rows[0]!;
+  await expect(stop()).rejects.toMatchObject({ code: "conflict" });
+  expect(await f.jobs.inspect(launch, f.worker)).toBe("stale");
+  await f.jobs.retireStale(launch, f.worker, "no_dispatch");
+  if (limit === "attempts") {
+    await f.db.query("update jobs set attempts=max_attempts-1 where kind='stop'");
+    const last = (await f.jobs.claim("stop", f.worker, 30, 1))!;
+    expect(await f.jobs.inspect(last, f.worker)).toBe("dispatch");
+    await f.db.query("update jobs set lease_until='-infinity' where id=$1", [last.id]);
+  } else await f.db.query("update jobs set deadline_at='-infinity' where kind='stop'");
+  expect(await state()).toEqual({ status: "stopping", generation: "2", settled: false, requested: true });
+  return { ...f, id, sandbox, createId, stop, runStop, state };
+}
+
+test("wake settles an expired manual stop after exact partial deletion and permits later archive", async () => {
+  const f = await earlyManualStop("picked");
+  expect(await f.runStop()).toMatchObject({ status: "fail", reason: "stop_dispatch_deadline" });
+  await expect(f.stop()).rejects.toMatchObject({ code: "conflict" });
+  const lost = await f.claim(f.id);
+  await f.db.query("update jobs set lease_until='-infinity' where id=$1", [lost.id]);
+  expect(await f.jobs.complete(lost, f.worker, await f.run(lost, true, f.call))).toBe(false);
+  expect((await f.db.query("select 1 from docker_host_jobs where outcome is null")).rows).toBeEmpty();
+  expect(await f.step(f.id)).toBe("retry");
+  expect((await f.enqueue("first")).status).toBe("failed");
+  const removal = await f.poll("delete");
+  expect(removal).toBe(dockerMachineJobId(f.createId!, "delete"));
+  expect(await f.step(f.id)).toBe("retry");
+  expect((await f.read()).activeSandboxId).toBe(f.sandbox);
+  expect((await f.state()).status).toBe("stopping");
+  await f.ack(removal);
+  await f.step(f.id);
+  expect((await f.read()).activeSandboxId).toBeNull();
+  expect(await f.state()).toEqual({ status: "stopped", generation: "2", settled: true, requested: false });
+  expect(await f.stop()).toEqual({ handled: true, result: { id: f.sandbox, status: "stopped" } });
+  const cutoff = new Date(Date.UTC(2100, 0, 1));
+  expect((await pruneCompletedJobs(f.sql, cutoff, cutoff)).jobsDeleted).toBe(1);
+  expect(await pruneCompletedDockerHostJobs(f.sql, cutoff)).toBe(0);
+  const archive = await f.archive();
+  expect(await f.step(archive)).toBe("retry");
+  await f.ack(await f.poll("deleteDurableVolume"));
+  expect(await f.step(archive)).toBe("done");
+  expect(f.calls).toBeEmpty();
+});
+
+test.each(["reserved", "queued"] as const)(
+  "an expired manual stop proves non-delivery of a %s create without dispatch",
+  async (stage) => {
+    const f = await earlyManualStop(stage);
+    expect(await f.step(f.id)).toBe("retry");
+    expect((await f.read()).activeSandboxId).toBe(f.sandbox);
+    expect((await f.runStop()).status).toBe("done");
+    expect(await f.state()).toEqual({ status: "stopped", generation: "2", settled: true, requested: false });
+    const proof = await f.db.query(
+      `select 1 from jobs j join sandboxes s on s.id=j.sandbox_id where s.id=$1 and j.kind='launch'
+       and j.outcome->>'docker_undispatched'=s.docker_generation::text`,
+      [f.sandbox],
+    );
+    expect(proof.rows).toHaveLength(1);
+    await f.step(f.id);
+    expect((await f.read()).activeSandboxId).toBeNull();
+    expect(await f.step(await f.archive())).toBe("done");
+    expect((await f.db.query("select 1 from docker_host_jobs where cancelled_at is null")).rows).toBeEmpty();
+    expect(f.calls).toBeEmpty();
+  },
+);
+
+test("archive settles an exhausted manual stop before requesting volume deletion", async () => {
+  const f = await earlyManualStop("picked", "attempts");
+  const archive = await f.archive();
+  await f.db.query("delete from members where org_id=$1 and user_id=$2", [f.owner.orgId, f.owner.userId]);
+  await expect(f.stop()).rejects.toMatchObject({ code: "not_found" });
+  expect(await f.step(archive)).toBe("retry");
+  expect((await f.db.query("select 1 from docker_host_jobs where outcome is null")).rows).toBeEmpty();
+  expect(await f.runStop()).toMatchObject({ status: "fail", reason: "stop_dispatch_deadline" });
+  expect(await f.step(archive)).toBe("retry");
+  const removal = await f.poll("delete");
+  expect(await f.step(archive)).toBe("retry");
+  expect(await f.poll("delete")).toBe(removal);
+  expect((await f.state()).status).toBe("stopping");
+  await f.ack(removal);
+  expect(await f.step(archive)).toBe("retry");
+  expect((await f.state()).status).toBe("stopped");
+  expect((await f.read()).activeSandboxId).toBe(f.sandbox);
+  await f.ack(await f.poll("deleteDurableVolume"));
+  expect(await f.step(archive)).toBe("done");
+  expect((await f.read()).activeSandboxId).toBeNull();
+  expect(f.calls).toBeEmpty();
+});
+
+test("an expired manual stop with a late machine ID must finish non-retaining stop before the next wake", async () => {
+  const f = await earlyManualStop("picked");
+  expect(await f.runStop()).toMatchObject({ status: "fail", reason: "stop_dispatch_deadline" });
+  await f.ack(f.createId!, hash(f.sandbox));
+  expect(await f.step(f.id)).toBe("retry");
+  expect((await f.state()).status).toBe("stopping");
+  expect((await f.enqueue("first")).status).toBe("failed");
+  const next = await f.enqueue("next");
+  expect(await f.step(next.id)).toBe("retry");
+  await f.remove(f.sandbox);
+  expect((await f.state()).status).toBe("stopped");
+  expect(f.calls).toBeEmpty();
+  await f.step(next.id);
+  expect((await f.read()).activeSandboxId).toBeNull();
+  expect(await f.attach(next.id)).not.toBe(f.sandbox);
+  expect((await f.read()).generation).toBe(2);
+});
+
+test("a late machine ID after partial deletion still settles the expired manual stop through Machine.stop", async () => {
+  const f = await earlyManualStop("picked");
+  expect(await f.runStop()).toMatchObject({ status: "fail", reason: "stop_dispatch_deadline" });
+  await f.step(f.id);
+  await f.ack(await f.poll("delete"));
+  await f.ack(f.createId!, hash(f.sandbox));
+  await f.step(f.id);
+  expect((await f.state()).status).toBe("stopping");
+  expect((await f.read()).activeSandboxId).toBe(f.sandbox);
+  expect((await f.runStop()).status).toBe("done");
+  expect((await f.state()).status).toBe("stopped");
+  await f.step(f.id);
+  expect((await f.read()).activeSandboxId).toBeNull();
+  expect(
+    (await f.db.query("select 1 from docker_host_jobs where bound_operation in ('stop','delete')")).rows,
+  ).toHaveLength(1);
+  expect(f.calls).toBeEmpty();
+});
+
+test("an expired manual stop with a refused grant cannot use cancellation alone to detach", async () => {
+  const f = await earlyManualStop("queued");
+  await f.db.query("update jobs set id=gen_random_uuid() where kind='launch'");
+  expect(await f.runStop()).toMatchObject({ status: "fail", reason: "stop_authority_changed" });
+  expect(await f.step(f.id)).toBe("retry");
+  expect((await f.read()).activeSandboxId).toBe(f.sandbox);
+  expect((await f.state()).status).toBe("stopping");
+  expect((await f.db.query("select 1 from docker_host_jobs where cancelled_at is null")).rows).toBeEmpty();
+});
+
+test("an expired manual stop cannot compensate a replaced launch under the wake lease", async () => {
+  const f = await earlyManualStop("picked");
+  expect(await f.runStop()).toMatchObject({ status: "fail", reason: "stop_dispatch_deadline" });
+  await f.db.query("update jobs set id=gen_random_uuid() where kind='launch'");
+  expect(await f.step(f.id)).toBe("retry");
+  expect((await f.db.query("select 1 from docker_host_jobs where bound_operation='delete'")).rows).toBeEmpty();
+  expect((await f.read()).activeSandboxId).toBe(f.sandbox);
+  expect((await f.state()).status).toBe("stopping");
+});
+
+test.each([
+  ["launch", "update jobs set outcome=outcome-'docker_issuer_fence' where kind='launch'"],
+  ["delete", "update docker_host_jobs set bound_actor_epoch=bound_actor_epoch+1 where bound_operation='delete'"],
+])("an expired manual stop cannot detach on stale %s evidence after the delete ACK", async (_, change) => {
+  const f = await earlyManualStop("picked");
+  expect(await f.runStop()).toMatchObject({ status: "fail", reason: "stop_dispatch_deadline" });
+  await f.step(f.id);
+  await f.ack(await f.poll("delete"));
+  await f.db.query(change);
+  expect(await f.step(f.id)).toBe("retry");
+  expect((await f.read()).activeSandboxId).toBe(f.sandbox);
+  expect((await f.state()).status).toBe("stopping");
+});
+
+test("an expired manual stop settles exactly once across wake lease loss before and after the transition", async () => {
+  const f = await earlyManualStop("picked");
+  expect(await f.runStop()).toMatchObject({ status: "fail", reason: "stop_dispatch_deadline" });
+  await f.step(f.id);
+  await f.ack(await f.poll("delete"));
+  const inspect = f.jobs.inspect;
+  let interrupted = false;
+  f.jobs.inspect = async (job, worker, tx) => {
+    if (tx && !interrupted) {
+      const { rows } = await tx.query(
+        `update jobs set lease_until='-infinity' where id=$1
+         and exists(select 1 from sandboxes where id=$2 and status='stopped') returning 1`,
+        [job.id, f.sandbox],
+      );
+      interrupted = rows.length > 0;
+    }
+    return inspect(job, worker, tx);
+  };
+  expect(await f.step(f.id)).toBe("retry");
+  expect(interrupted).toBe(true);
+  expect((await f.state()).status).toBe("stopping");
+  expect((await f.read()).activeSandboxId).toBe(f.sandbox);
+
+  const stale = await f.claim(f.id);
+  const result = await f.run(stale, true, f.call);
+  expect((await f.state()).status).toBe("stopped");
+  expect((await f.read()).activeSandboxId).toBe(f.sandbox);
+  await f.db.query("update jobs set lease_until='-infinity' where id=$1", [stale.id]);
+  expect(await f.jobs.complete(stale, f.worker, result)).toBe(false);
+  await f.step(f.id);
+  expect((await f.read()).activeSandboxId).toBeNull();
+  const { rows } = await f.db.query(
+    `select from_status,to_status,actor,code from sandbox_transitions where sandbox_id=$1 and generation=2 order by id`,
+    [f.sandbox],
+  );
+  expect(rows).toEqual([
+    { from_status: "starting", to_status: "stopping", actor: "owner", code: "docker_stop_admitted" },
+    { from_status: "stopping", to_status: "stopped", actor: "lifecycle_runner", code: "docker_stop_completed" },
+  ]);
 });
 
 test("an expired machine must be removed before its event can wake a new generation", async () => {

@@ -1658,22 +1658,28 @@ export function createDockerHostStore(sql: Sql, key: string) {
       await enqueueStopOutput(tx, stopJobs, sandboxId, intent.actor.orgId, settled.generation, true);
     }
   }
-  async function settleAbandonedStop(tx: Sql, row: Sandbox) {
+  async function readFailedStop(tx: Sql, row: Sandbox) {
     const {
       rows: [stop],
-    } = await tx.query<{ generation: string; payload_enc: string }>(
-      `select j.generation::text as generation,encode(j.payload_enc,'hex') as payload_enc from public.jobs j
-       where j.sandbox_id=$1 and j.kind='stop' and j.generation=$2 and j.state='failed' and j.payload_enc is not null
+    } = await tx.query<{ generation: string; reason: string | null; payload_enc: string }>(
+      `select j.generation::text as generation,j.outcome->>'reason' as reason,encode(j.payload_enc,'hex') as payload_enc
+       from public.jobs j where j.sandbox_id=$1 and j.kind='stop' and j.generation=$2 and j.org_id=$3
+         and j.state='failed' and j.payload_enc is not null
          and not exists(select 1 from public.jobs l where l.sandbox_id=j.sandbox_id and l.kind='stop'
            and l.generation=j.generation and l.state in ('queued','leased'))
        order by j.created_at desc,j.id desc limit 1`,
-      [row.id, row.lifecycle_generation],
+      [row.id, row.lifecycle_generation, row.org_id],
     );
     if (!stop) return;
     const intent = JSON.parse(await decryptSecret(Uint8Array.from(Buffer.from(stop.payload_enc, "hex")), key)) as
       | DockerStopIntent
+      | DurableDockerStop
       | { expired: true };
-    if (!("expired" in intent)) await settleLateStop(tx, row.id, stop.generation, intent);
+    return { generation: stop.generation, reason: stop.reason, intent };
+  }
+  async function settleAbandonedStop(tx: Sql, row: Sandbox) {
+    const stop = await readFailedStop(tx, row);
+    if (stop && !("expired" in stop.intent)) await settleLateStop(tx, row.id, stop.generation, stop.intent);
   }
   async function physicalRemovalReceipt(tx: Sql, row: Sandbox, machineId: string, machineOnly = false) {
     const { rows } = await tx.query<StoredJob>(
@@ -2064,6 +2070,33 @@ export function createDockerHostStore(sql: Sql, key: string) {
       await lockDockerActor(tx, peek.bound_sandbox_id);
     return peek;
   }
+  async function matchesPendingStop(
+    tx: Sql,
+    journal: NonNullable<Awaited<ReturnType<typeof durableCreateJournal>>>,
+    generation: string | null,
+    intent: Extract<DurableDockerStop, { pendingCreate: unknown }>,
+  ) {
+    const { row, create } = journal;
+    const { pendingCreate } = intent;
+    return (
+      row.fenced &&
+      row.status === "stopping" &&
+      String(row.lifecycle_generation) === generation &&
+      BigInt(row.lifecycle_generation) === BigInt(row.machineGeneration) + 1n &&
+      row.machineGeneration === intent.machineGeneration &&
+      row.docker_generation === intent.daemonGeneration &&
+      row.docker_host_id === intent.hostId &&
+      row.docker_installation_id === intent.installationId &&
+      row.durable_actor_id === intent.durableDocker &&
+      row.org_id === intent.orgId &&
+      row.owner_id === intent.ownerId &&
+      row.backingGeneration === pendingCreate.actorGeneration &&
+      (create?.durablePickedUp ?? null) === pendingCreate.pickedUp &&
+      (!create || (String(create.bound_actor_epoch) === pendingCreate.ownerEpoch && !!create.outcome)) &&
+      (await lockCancelledDockerLaunch(tx, row.id, intent))
+    );
+  }
+
   // WARNING: Call only from the claim-fenced wake/archive transaction after fencing sandbox dispatch.
   const reconcileDurableCreate: (
     tx: Sql,
@@ -2092,12 +2125,26 @@ export function createDockerHostStore(sql: Sql, key: string) {
       String(row.lifecycle_generation) !== String(sandboxGeneration)
     )
       return "unknown";
-    if (row.status === "stopping" && !journal.create?.result_machine_id) {
-      const stop = await tx.query(`select 1 where ${dockerStopPending("$1", "$2")}`, [sandboxId, sandboxGeneration]);
-      if (stop.rows.length) return "pending";
+    if (row.status === "stopping") {
+      const pending = await tx.query(`select 1 where ${dockerStopPending("$1", "$2")}`, [sandboxId, sandboxGeneration]);
+      if (pending.rows.length) return "pending";
+      const stop = await readFailedStop(tx, row);
+      if (stop && "pendingCreate" in stop.intent) {
+        // WARNING: Even an expired stop settles non-delivery itself. Only a picked-up create needs compensation.
+        if (
+          stop.reason !== "stop_dispatch_deadline" ||
+          !journal.create?.durablePickedUp ||
+          !(await matchesPendingStop(tx, journal, stop.generation, stop.intent))
+        )
+          return "unknown";
+      } else if (!journal.create?.result_machine_id) return "unknown";
     }
     await cancelDockerLaunchMailbox(tx, sandboxId, row.machineGeneration);
-    return reconcileCreateReceipt(tx, journal);
+    const proof = await reconcileCreateReceipt(tx, journal);
+    if (row.status !== "stopping" || proof !== "removed") return proof;
+    const generation = requireGenerationHeadroom(row.lifecycle_generation, 0);
+    const settled = await recordDockerCleanupReceipt(tx, sandboxId, generation, "stop");
+    return settled.kind === "applied" ? proof : "unknown";
   };
 
   const reconcileCreateReceipt: (
@@ -3172,32 +3219,12 @@ export function createDockerHostStore(sql: Sql, key: string) {
       canDispatch: (tx: Sql) => Promise<boolean>,
     ) {
       const sandboxId = job.sandbox_id ?? deny();
-      const { pendingCreate } = intent;
       return withJobLease(
         sql,
         job,
         async (tx) => {
           const journal = (await durableCreateJournal(tx, sandboxId)) ?? deny();
-          const { row, create } = journal;
-          if (
-            !(await lockCancelledDockerLaunch(tx, sandboxId, intent)) ||
-            job.kind !== "stop" ||
-            !row.fenced ||
-            row.status !== "stopping" ||
-            String(row.lifecycle_generation) !== job.generation ||
-            BigInt(row.lifecycle_generation) !== BigInt(row.machineGeneration) + 1n ||
-            row.machineGeneration !== intent.machineGeneration ||
-            row.docker_generation !== intent.daemonGeneration ||
-            row.docker_host_id !== intent.hostId ||
-            row.docker_installation_id !== intent.installationId ||
-            row.durable_actor_id !== intent.durableDocker ||
-            row.org_id !== intent.orgId ||
-            row.owner_id !== intent.ownerId ||
-            row.backingGeneration !== pendingCreate.actorGeneration ||
-            (create?.durablePickedUp ?? null) !== pendingCreate.pickedUp ||
-            (create && (String(create.bound_actor_epoch) !== pendingCreate.ownerEpoch || !create.outcome))
-          )
-            deny();
+          if (job.kind !== "stop" || !(await matchesPendingStop(tx, journal, job.generation, intent))) deny();
           return reconcileCreateReceipt(tx, journal, canDispatch);
         },
         async (tx) => {
