@@ -178,6 +178,25 @@ async function hostAdmissionExhausted(sql: Sql, actor: Actor, job: Job) {
   return rows.length > 0;
 }
 
+// WARNING: Host admission time orders events at microsecond precision and can be ahead of the receipt clock.
+async function currentHostIdleReceipt(sql: Sql, actor: Actor, eventId: string | undefined) {
+  if (!eventId) return false;
+  const { rows } = await sql.query(
+    `select 1 from public.durable_agent_events e join public.durable_agents a on a.id=e.actor_id and a.org_id=e.org_id
+     where e.id=$1 and e.actor_id=$2 and e.org_id=$3 and e.status in ('acked','failed') and e.created_at=a.last_event_at`,
+    [eventId, actor.id, actor.orgId],
+  );
+  return rows.length > 0;
+}
+
+// WARNING: Schedule on the claim_next_job clock so a slower worker cannot continually requeue already due work.
+async function hostWakeAfter(sql: Sql, seconds: number) {
+  const { rows } = await sql.query<{ at: Date }>("select clock_timestamp() + make_interval(secs => $1) as at", [
+    seconds,
+  ]);
+  return rows[0]!.at;
+}
+
 async function wakeEvent(sql: Sql, actor: Actor, scope: Wake, manualAt: string | null = null) {
   if (!scope.eventId || actor.status === "archived" || actor.status === "draining") return;
   return first(
@@ -264,7 +283,6 @@ export function durableWorkers(
       if (!removed) return retry();
       return commit(done, (tx, current) => store.set(tx, current, "archived", null), generation);
     };
-    if (scope.idleGeneration !== undefined && scope.idleGeneration !== actor.generation) return done;
     if (actor.activeSandboxId) {
       const active = actor.status === "waking" || actor.status === "running";
       if (!event && active && (await first(sql.query(`select 1 ${pending} limit 1`, [actor.id, actor.orgId]))))
@@ -378,23 +396,40 @@ export function durableWorkers(
       await client.close();
     }
   }
-  const wake: JobKind = {
-    concurrency: 8,
-    async run(job, context) {
+  function withWakeActor(
+    work: (input: Pick<HostWake, "actor" | "scope" | "job" | "context"> & { host: boolean }) => Promise<JobResult>,
+  ) {
+    return async (job: Job, context: JobContext) => {
       const scope = job.payload as Wake;
       const actor = await store.read(sql, scope);
       if (!actor || !(await context.canDispatch())) return done;
-      const archiving = actor.status === "archived";
-      if (archiving && scope.archiveGeneration !== actor.generation) return done;
-      const ids = [actor.id, actor.orgId];
+      if (actor.status === "archived" && scope.archiveGeneration !== actor.generation) return done;
       const host = usesHostLaunch(actor.provider);
       if (host) {
-        const claim = await sql.query(
-          "select 1 from public.jobs where id=$1 and kind='durable_wake' and durable_actor_id=$2 and org_id=$3",
-          [job.id, ...ids],
+        const scheduledIdle = scope.idleGeneration !== undefined;
+        if (scheduledIdle && scope.idleGeneration !== actor.generation) return done;
+        const claim = await first(
+          sql.query<{ deferred_until: Date | null }>(
+            `select case when run_after>clock_timestamp() then run_after end as deferred_until
+             from public.jobs where id=$1 and kind='durable_wake' and durable_actor_id=$2 and org_id=$3`,
+            [job.id, actor.id, actor.orgId],
+          ),
         );
-        if (!claim.rows.length) return done;
+        if (!claim) return done;
+        if (scheduledIdle) {
+          if (actor.status === "running" && !(await currentHostIdleReceipt(sql, actor, scope.idleEventId))) return done;
+          if (claim.deferred_until) return { status: "retry", after: claim.deferred_until, unattempted: true } as const;
+        }
       }
+      const result = await work({ actor, scope, job, context, host });
+      return host && result.status === "retry" ? { ...result, after: await hostWakeAfter(sql, 1) } : result;
+    };
+  }
+  const wake: JobKind = {
+    concurrency: 8,
+    run: withWakeActor(async ({ actor, scope, job, context, host }) => {
+      const ids = [actor.id, actor.orgId];
+      const archiving = actor.status === "archived";
       const sandbox = await sandboxRow(sql, actor);
       const assertBacking = async (tx: Sql, lock = false, generation = sandbox?.generation) => {
         if (!host || !sandbox) return;
@@ -527,17 +562,18 @@ export function durableWorkers(
           return commit(scope.eventId ? retry() : done, (tx, current) => store.set(tx, current, "sleeping", null));
         }
         if (scope.idleGeneration !== undefined) {
-          const idleSince = new Date(actor.lastEventAt ?? 0).getTime();
           if (
             scope.idleGeneration !== actor.generation ||
             actor.status !== "running" ||
-            idleSince + actor.idleTimeoutSeconds * 1000 > now()
+            (!host && new Date(actor.lastEventAt ?? 0).getTime() + actor.idleTimeoutSeconds * 1000 > now())
           )
             return done;
           const hasPending = (tx: Sql) => first(tx.query(`select 1 ${pending} limit 1`, ids));
           if (await hasPending(sql)) return done;
           return commit(retry(), async (tx, current) => {
-            if (!(await hasPending(tx))) await store.set(tx, current, "draining");
+            if (await hasPending(tx)) return;
+            if (host && !(await currentHostIdleReceipt(tx, current, scope.idleEventId))) return;
+            await store.set(tx, current, "draining");
           });
         }
         if (!event) return done;
@@ -660,13 +696,15 @@ export function durableWorkers(
         await assertBacking(sql);
         return commit(settled, async (tx, current) => {
           await settleEvent(tx, current, event.id, receipt.status === "acked" ? "acked" : "failed");
-          const idleAt = new Date(now() + actor.idleTimeoutSeconds * 1000);
+          const idleAt = host
+            ? await hostWakeAfter(tx, current.idleTimeoutSeconds)
+            : new Date(now() + actor.idleTimeoutSeconds * 1000);
           await store.schedule(
             tx,
             DURABLE_WAKE,
             actor,
             `idle:${event.id}`,
-            { idleGeneration: actor.generation },
+            { idleGeneration: actor.generation, ...(host && { idleEventId: event.id }) },
             idleAt,
           );
         });
@@ -674,7 +712,7 @@ export function durableWorkers(
         context.signal.throwIfAborted();
         return retry();
       }
-    },
+    }),
   };
   const alarm: JobKind = {
     concurrency: 4,

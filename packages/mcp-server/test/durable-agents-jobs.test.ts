@@ -540,6 +540,29 @@ async function onMachine(f: Fixture, scope: Scope, status: "running" | "waking")
   return sandbox;
 }
 
+test("Modal scheduled idle still waits for the last event timeout with a generation-only wake", async () => {
+  let now = 0;
+  const f = await fixture({
+    now: () => now,
+    call: async (_owner, request, options) => {
+      if (request.op !== "deliverDurableEvent") throw Error("Unexpected runtime request.");
+      return reply(request.requestId, options, { id: request.event.id, status: "acked" });
+    },
+  });
+  await onMachine(f, f.actor, "running");
+  await enqueue(f, f.actor, "first");
+  const event = (await f.claim(DURABLE_WAKE))!;
+  expect(await f.jobs.complete(event, f.owner, await f.run(event))).toBe(true);
+  const idle = (await f.claim(DURABLE_WAKE))!;
+  expect(idle.payload).toEqual({ ...f.actor, idleGeneration: 1 });
+  const actor = await f.read();
+  now = new Date(actor.lastEventAt!).getTime() + actor.idleTimeoutSeconds * 1000 - 1;
+  expect(await f.run(idle)).toEqual({ status: "done" });
+  now++;
+  expect(await f.jobs.complete(idle, f.owner, await f.run(idle))).toBe(true);
+  expect((await f.read()).status).toBe("draining");
+});
+
 async function serve(f: Fixture, finished: () => Promise<boolean>, tick = async () => {}) {
   const running = new Set<Promise<unknown>>();
   const active = new Map<string, number>();

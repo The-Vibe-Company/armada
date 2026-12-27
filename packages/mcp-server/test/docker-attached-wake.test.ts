@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, setSystemTime, test } from "bun:test";
 import { PROTOCOL_VERSION } from "@armada/agent-runtime";
 import { officialSandboxImage } from "@armada/core";
 import { decryptSecret, encryptSecret } from "@armada/core/server";
@@ -12,15 +12,15 @@ import { pruneCompletedJobs } from "../src/jobs/store.ts";
 import { transitionSandbox } from "../src/sandbox-lifecycle.ts";
 import { backingControls } from "./docker-backing-controls.fixture.ts";
 import { runDockerStop } from "./docker-stop.fixture.ts";
-import { dockerWakeFixture } from "./docker-wake.fixture.ts";
+import { dockerWakeFixture, eventAt } from "./docker-wake.fixture.ts";
 import { publishedFailure } from "./published-response.ts";
 import { rowOnlyDatabase } from "./row-only-database.ts";
 
 const seeded = rowOnlyDatabase();
 
-async function fixture(delivery: "acked" | "failed" = "acked") {
+async function fixture(delivery: "acked" | "failed" = "acked", now?: () => number) {
   const seed = await seeded();
-  const f = { ...(await dockerWakeFixture(seed)), people: seed.people, initialize: [] as boolean[] };
+  const f = { ...(await dockerWakeFixture(seed, now)), people: seed.people, initialize: [] as boolean[] };
   const { db, sql, actor, hosts, hostToken, installationId, jobs, worker, store } = f;
   const owner = { orgId: actor.orgId, userId: actor.ownerId };
   const calls: string[] = [];
@@ -149,6 +149,236 @@ test("lost ACK replays the same command, idle drains and a queued event waits fo
   await f.step(next.id);
   expect((await f.enqueue("next")).status).toBe("acked");
   expect((await f.read()).generation).toBe(2);
+  expect(await f.step(idle)).toBe("done");
+  expect(await f.read()).toMatchObject({ status: "running", activeSandboxId: second });
+});
+
+describe("host idle deadlines on the claim clock", () => {
+  const noon = Date.UTC(2032, 0, 1, 12);
+  beforeEach(() => setSystemTime(noon));
+  afterEach(() => setSystemTime());
+  const claim = (f: Fixture) => f.jobs.claim(DURABLE_WAKE, f.worker, 30, 1);
+  const step = async (f: Fixture, at: number) => {
+    setSystemTime(at);
+    const job = (await claim(f))!;
+    return f.finish(job, await f.run(job, true, f.call));
+  };
+
+  test.each(["idle", "event", "archive"])("%s wakes yield to a ready peer despite clock skew", async (source) => {
+    let skew = 0;
+    const f = await fixture("acked", () => Date.now() - skew);
+    const { id } = await f.enqueue();
+    const sandbox = await f.launch(id, "running");
+    await f.step(id);
+    const deadline = noon + f.actor.idleTimeoutSeconds * 1000;
+    setSystemTime(deadline);
+    if (source !== "idle") {
+      await step(f, deadline);
+      await step(f, deadline + 1_000);
+      if (source === "event") await f.enqueue("during-drain");
+      else await f.store.transaction(async (tx) => f.store.archive(tx, (await f.store.read(tx, f.actor, true))!));
+    }
+    const wake = (await claim(f))!;
+    setSystemTime(Date.now() + 1);
+    const peerId = crypto.randomUUID();
+    await f.store.transaction(async (tx) => {
+      const peer = await f.store.create(tx, { id: peerId, orgId: f.actor.orgId }, f.actor.ownerId, {
+        ...f.actor,
+        externalRef: "peer",
+        templateId: f.actor.templateId!,
+        templateRevision: f.actor.templateRevision!,
+      });
+      await f.store.event(tx, peer, "other", "wake", null);
+    });
+    skew = 120_000;
+    expect(await f.finish(wake, await f.run(wake, true, f.call))).toBe("retry");
+    const next = await claim(f);
+    expect(next?.id).not.toBe(wake.id);
+    expect(next?.payload).toMatchObject({ id: peerId });
+    expect(await f.read()).toMatchObject({
+      status: source === "archive" ? "archived" : "draining",
+      activeSandboxId: sandbox,
+    });
+    if (source === "event") expect((await f.enqueue("during-drain")).status).toBe("queued");
+    const { rows } = await f.db.query(
+      "select attempts,run_after=clock_timestamp()+interval '1 second' as deferred from jobs where id=$1",
+      [wake.id],
+    );
+    expect(rows).toEqual([{ attempts: 0, deferred: true }]);
+  });
+
+  test("an event starting a new generation waits one database second before admission", async () => {
+    const f = await fixture("acked", () => Date.now() - 120_000);
+    const { id } = await f.enqueue();
+    expect(await step(f, noon)).toBe("retry");
+    expect((await f.read()).status).toBe("waking");
+    expect(await claim(f)).toBeUndefined();
+    setSystemTime(noon + 1_000);
+    expect(await claim(f)).toMatchObject({ attempts: 1, payload: { eventId: id } });
+  });
+
+  test.each(["acked", "failed"] as const)("the %s receipt freezes the owner's timeout at commit", async (outcome) => {
+    const f = await fixture(outcome, Date.now);
+    const { id } = await f.enqueue("first");
+    await f.launch(id, "running");
+    const changeTimeout = (seconds: number) =>
+      f.db.transaction(async (tx) => {
+        await tx.query("select set_config('request.jwt.claim.sub',$1,true)", [f.actor.ownerId]);
+        await tx.exec("set local role authenticated");
+        const { rows } = await tx.query(
+          "update durable_agents set idle_timeout_seconds=$2 where id=$1 returning idle_timeout_seconds",
+          [f.actor.id, seconds],
+        );
+        expect(rows).toEqual([{ idle_timeout_seconds: seconds }]);
+      });
+    await f.step(id, async (...args) => {
+      const reply = await f.call(...args);
+      await changeTimeout(15);
+      return reply;
+    });
+    expect((await f.enqueue("first")).status).toBe(outcome);
+    await changeTimeout(90);
+    const { rows } = await f.db.query("select run_after from jobs where durable_actor_id=$1 and state='queued'", [
+      f.actor.id,
+    ]);
+    expect(rows).toEqual([{ run_after: new Date(noon + 15_000) }]);
+    setSystemTime(noon + 14_999);
+    expect(await claim(f)).toBeUndefined();
+    expect(await step(f, noon + 15_000)).toBe("retry");
+    expect((await f.read()).status).toBe("draining");
+  });
+
+  test("the next drain observation waits a full second after a slow runtime call", async () => {
+    const f = await fixture("acked", () => Date.now() - 60_000);
+    const { id } = await f.enqueue();
+    await f.launch(id, "running");
+    await f.step(id);
+    const deadline = noon + f.actor.idleTimeoutSeconds * 1000;
+    await step(f, deadline);
+    setSystemTime(deadline + 1_000);
+    const drain = (await claim(f))!;
+    const result = await f.run(drain, true, async (...args) => {
+      const reply = await f.call(...args);
+      setSystemTime(deadline + 4_000);
+      return reply;
+    });
+    expect(await f.finish(drain, result)).toBe("retry");
+    setSystemTime(deadline + 4_999);
+    expect(await claim(f)).toBeUndefined();
+    setSystemTime(deadline + 5_000);
+    expect(await claim(f)).toMatchObject({ id: drain.id, attempts: 1 });
+  });
+
+  test.each([
+    ["acked", -120_000],
+    ["acked", 120_000],
+    ["failed", -120_000],
+    ["failed", 120_000],
+  ] as const)(
+    "after a clock correction the %s receipt drains on time with a worker offset of %i ms",
+    async (outcome, offset) => {
+      let skew = 0;
+      const f = await fixture(outcome, () => Date.now() + skew);
+      await f.db.query("update durable_agents set idle_timeout_seconds=15 where id=$1", [f.actor.id]);
+      const prior = await f.enqueue("prior");
+      const sandbox = await f.launch(prior.id, "running");
+      await f.step(prior.id);
+      await step(f, noon + 15_000);
+      await step(f, noon + 16_000);
+      await f.remove(sandbox);
+      await step(f, noon + 17_000);
+      expect(await f.read()).toMatchObject({ status: "sleeping", activeSandboxId: null });
+
+      setSystemTime(noon - 30_000);
+      const next = await f.enqueue("next");
+      const { rows } = await f.db.query(
+        `select e.created_at='2032-01-01 12:00:00.000001Z' and e.created_at=a.last_event_at as advanced
+         from durable_agent_events e join durable_agents a on a.id=e.actor_id where e.id=$1`,
+        [next.id],
+      );
+      expect(rows).toEqual([{ advanced: true }]);
+      const attached = await f.launch(next.id, "running");
+      setSystemTime(noon - 20_000);
+      skew = offset;
+      await f.step(next.id);
+      expect((await f.enqueue("next")).status).toBe(outcome);
+      const deadline = noon - 5_000;
+      const queued = await f.db.query(
+        "select run_after from jobs where kind='durable_wake' and durable_actor_id=$1 and state='queued'",
+        [f.actor.id],
+      );
+      expect(queued.rows).toEqual([{ run_after: new Date(deadline) }]);
+      expect(await claim(f)).toBeUndefined();
+      setSystemTime(deadline - 1);
+      expect(await claim(f)).toBeUndefined();
+      expect(await step(f, deadline)).toBe("retry");
+      expect(await f.read()).toMatchObject({ status: "draining", generation: 2, activeSandboxId: attached });
+    },
+  );
+
+  test("clock rollback after pickup preserves the original deadline and refunds the unattempted claim", async () => {
+    let ahead = 0;
+    const f = await fixture("acked", () => Date.now() + ahead);
+    const { id } = await f.enqueue();
+    await f.launch(id, "running");
+    await f.step(id);
+    const deadline = noon + f.actor.idleTimeoutSeconds * 1000;
+    setSystemTime(deadline);
+    const early = (await claim(f))!;
+    setSystemTime(deadline - 5_000);
+    ahead = 120_000;
+    const decision = await f.run(early, true, f.call);
+    expect(decision).toEqual({ status: "retry", after: new Date(deadline), unattempted: true });
+    await f.finish(early, decision);
+    expect((await f.read()).status).toBe("running");
+    setSystemTime(deadline - 1);
+    expect(await claim(f)).toBeUndefined();
+    setSystemTime(deadline);
+    const due = (await claim(f))!;
+    expect(due.id).toBe(early.id);
+    expect(due.attempts).toBe(1);
+    await f.finish(due, await f.run(due, true, f.call));
+    expect((await f.read()).status).toBe("draining");
+  });
+});
+
+test("a same-generation admission during idle commit supersedes the older receipt by one microsecond", async () => {
+  const f = await fixture();
+  const at = "2000-01-01 12:00:00Z";
+  const { id } = await eventAt(f, at, "first");
+  const sandbox = await f.launch(id, "running");
+  await f.step(id);
+  const idle = `idle:${id}`;
+  const job = await f.claim(idle);
+  const decision = await f.run(job, true, f.call);
+  expect(decision.status).toBe("retry");
+  const next = await eventAt(f, at, "next");
+  await f.finish(job, decision);
+  expect((await f.read()).status).toBe("running");
+  await f.step(next.id);
+  expect((await f.enqueue("next")).status).toBe("acked");
+  expect(await f.step(idle)).toBe("done");
+  expect(await f.read()).toMatchObject({ status: "running", generation: 1, activeSandboxId: sandbox });
+  await f.step(`idle:${next.id}`);
+  expect((await f.read()).status).toBe("draining");
+});
+
+test("a runtime epoch change rolls back the idle decision and leaves the same job recoverable", async () => {
+  const f = await fixture();
+  const { id } = await f.enqueue();
+  const sandbox = await f.launch(id, "running");
+  await f.step(id);
+  const idle = `idle:${id}`;
+  const job = await f.claim(idle);
+  const decision = await f.run(job, true, f.call);
+  await f.db.query("update runtime_enrolments set epoch=epoch+1 where sandbox_id=$1", [sandbox]);
+  await expect(f.jobs.complete(job, f.worker, decision)).rejects.toMatchObject({ code: "unavailable" });
+  expect(await f.read()).toMatchObject({ status: "running", activeSandboxId: sandbox });
+  await f.db.query("update jobs set lease_until='-infinity' where id=$1", [job.id]);
+  const recovered = await f.claim(idle);
+  expect(recovered.id).toBe(job.id);
+  await f.finish(recovered, await f.run(recovered, true, f.call));
+  expect((await f.read()).status).toBe("draining");
 });
 
 test.each(["active", "sleeping"])("archive of a retired %s actor waits for explicit volume deletion", async (state) => {
