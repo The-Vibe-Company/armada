@@ -25,6 +25,7 @@ import { NavLinks } from "./nav-links";
 import { SandboxAttention } from "./sandbox-attention";
 import { SandboxAttentionRefresh, SandboxAttentionUpdates } from "./sandbox-attention-actions";
 import { SandboxChat, SandboxThreadStateProvider, ThreadSandboxState } from "./sandbox-chat";
+import { SandboxLaunchAction } from "./sandbox-launch-action";
 import { SandboxListRows } from "./sandbox-list";
 import { SandboxListLiveSync } from "./sandbox-list-live-sync";
 import { SandboxListTabs } from "./sandbox-list-tabs";
@@ -1501,3 +1502,33 @@ test("SandboxListTabs renders Button pagination range and actionable empty tab s
   expect(hostStopped).toContain('aria-label="Actions for Host box"');
   expect(hostStopped).toContain("size-8");
 });
+
+for (const shortcut of [false, true]) {
+  test(`${shortcut ? "Sidebar" : "Page and toolbar"} launch is disabled until the first click can open the dialog`, async () => {
+    const action = <SandboxLaunchAction shortcut={shortcut} />;
+    const html = await new Response(await renderToReadableStream(action)).text();
+    const trigger = html.match(/<button[^>]*aria-label="Launch a sandbox"[^>]*>/)?.[0];
+    // oxlint-disable-next-line landmines-testing/no-test-doubles -- Isolate the server read and prove a failed request still opens the dialog.
+    const read = spyOn(sandboxActions, "readLaunchDialogOptions").mockRejectedValue(new Error("Unavailable"));
+    installDom(async () => {
+      throw new Error("Unexpected request");
+    });
+    let renderer!: ReactTestRenderer;
+    await act(async () => {
+      renderer = create(action);
+    });
+    try {
+      const button = renderer.root.findByType("button");
+      expect(button.props.disabled).toBeFalsy();
+      expect(button.props["aria-expanded"]).toBe(false);
+      await act(async () => {
+        button.props.onClick(new Event("click"));
+      });
+      expect(button.props["aria-expanded"]).toBe(true);
+      expect(trigger).toContain(' disabled=""');
+    } finally {
+      read.mockRestore();
+      await act(async () => renderer.unmount());
+    }
+  });
+}

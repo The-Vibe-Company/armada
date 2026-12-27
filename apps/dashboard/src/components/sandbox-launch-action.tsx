@@ -9,6 +9,7 @@ import { LaunchDialogContent } from "@/components/launch-dialog-shell";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogDescription, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
 import { Kbd } from "@/components/ui/kbd";
+import { useHydrated } from "@/hooks/use-hydrated";
 import { shouldIgnoreGlobalShortcut } from "@/lib/shortcut";
 import { cn } from "@/lib/utils";
 
@@ -32,6 +33,7 @@ function LaunchLoading() {
 }
 
 export function SandboxLaunchAction({ shortcut = false }: { shortcut?: boolean }) {
+  const hydrated = useHydrated();
   const [options, setOptions] = useState<Awaited<ReturnType<typeof readLaunchDialogOptions>> | null>(null);
   const [loading, setLoading] = useState(false);
   const [open, setOpen] = useState(false);
@@ -81,6 +83,7 @@ export function SandboxLaunchAction({ shortcut = false }: { shortcut?: boolean }
       <DialogTrigger asChild>
         <Button
           aria-label="Launch a sandbox"
+          disabled={!hydrated}
           variant={shortcut ? "ghost" : "default"}
           className={cn(shortcut && "w-full justify-start group-data-[state=collapsed]:justify-center")}
           onFocus={prefetchLaunch}

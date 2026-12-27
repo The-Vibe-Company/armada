@@ -88,6 +88,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { useToast } from "@/components/ui/toast";
 import { useMutationState } from "@/components/use-mutation-state";
 import { usePreservedActionForm } from "@/components/use-preserved-action-form";
+import { useHydrated } from "@/hooks/use-hydrated";
 import { formatBorrowPercent } from "@/lib/account-borrows";
 import type { ActionResult } from "@/lib/action";
 import { ANTIGRAVITY_METHODS, antigravityMethod } from "@/lib/antigravity-account";
@@ -2369,6 +2370,7 @@ export function ModelsOverview({
   const [refreshing, startRefresh] = useTransition();
   const [filter, setFilter] = useState("all");
   const [query, setQuery] = useState("");
+  const hydrated = useHydrated();
   const shown = orderAccounts(accounts, now).filter(
     (account) =>
       (filter === "all" || accountsFor([account], filter as Harness).length > 0) &&
@@ -2431,6 +2433,7 @@ export function ModelsOverview({
             <Input
               type="search"
               value={query}
+              disabled={!hydrated}
               onChange={(event) => setQuery(event.target.value)}
               placeholder="Search accounts"
               aria-label="Search accounts"
