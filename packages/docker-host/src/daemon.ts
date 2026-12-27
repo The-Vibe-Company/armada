@@ -1366,9 +1366,27 @@ async function admitLocked(
     if (failureReason) receipt.telemetry = { ...receipt.telemetry, failureReason };
   }
 
+  async function persistMountIntent(job: Job) {
+    const latest = await store.load();
+    const intent = latest.receipts.find((entry) => entry.requestId === job.requestId);
+    const actor = actorHistory(latest, job, generationKey(job.request));
+    if (
+      intent?.operation !== "create" ||
+      intent.outcome ||
+      fingerprint(intent) !== fingerprint(job) ||
+      !actor ||
+      actor.unavailable ||
+      actor.requireReadyMount
+    )
+      throw Error("Actor mount unavailable");
+    intent.stateRequired = true;
+    await store.save(latest);
+  }
+
   async function perform(receipt: Receipt, job: Job, recoverOnly: boolean, refusal: unknown, retryDisk = true) {
     const timings: NonNullable<DockerMachineExecutionRequest["timings"]> = {};
     const request: DockerMachineExecutionRequest = { ...receipt.request, timings };
+    let writingIntent = false;
     try {
       if (refusal) throw refusal;
       if (receipt.operation === "buildSnapshot") {
@@ -1449,6 +1467,14 @@ async function admitLocked(
       } else if (receipt.operation === "create") {
         if (request.durableVolume) {
           if (receipt.stateRequired) request.durableVolume = { ...request.durableVolume, initialize: false };
+          else if (request.durableVolume.initialize) {
+            request.requireDurableState = async () => {
+              writingIntent = true;
+              await exclusive(store, () => persistMountIntent(job));
+              receipt.stateRequired = true;
+              writingIntent = false;
+            };
+          }
           if (recoverOnly) request.requireExistingDurableVolume = true;
         }
         recordAllocation(receipt, await executor.create(request));
@@ -1473,7 +1499,7 @@ async function admitLocked(
       }
       receipt.outcome = "completed";
     } catch (error) {
-      if (isUncertainDockerFailure(receipt.operation, error)) throw error;
+      if (writingIntent || isUncertainDockerFailure(receipt.operation, error)) throw error;
       if (receipt.operation === "stop" && !refusal && polled?.retainedStopProof && executor.isRetainedStop)
         receipt.retentionProofPending = true;
       if (error instanceof DockerDiskFloorError) {
@@ -1514,8 +1540,10 @@ async function admitLocked(
           receipt.operation === "create" &&
           request.durableVolume?.initialize &&
           error instanceof DockerMountPreparationInterrupted
-        )
-          receipt.preparationPending = true;
+        ) {
+          if (error.code === "ownership_mismatch") receipt.stateRequired = true;
+          else receipt.preparationPending = true;
+        }
         if (error instanceof DockerMachineError && error.code === "image_unavailable") receipt.reason = error.code;
         else await diagnoseStartupFailure(receipt);
       }
@@ -1562,8 +1590,10 @@ async function admitLocked(
           accepted.operation === "create" &&
           accepted.request.durableVolume &&
           !accepted.preparationPending
-        )
-          accepted.stateRequired = true;
+        ) {
+          if (refusal && !accepted.stateRequired) accepted.preparationPending = true;
+          else accepted.stateRequired = true;
+        }
         await exclusive(store, () => finish(accepted, Boolean(refusal)));
       }
       if (accepted.retentionProofPending && polled?.retainedStopProof) {
@@ -1610,7 +1640,8 @@ function actorHistory(state: State, job: Job, key: string) {
     }
     if (operation === "create") {
       if (generation === key) creation = outcome;
-      if (outcome !== "failed") requireReadyMount = true;
+      if (outcome === "completed") requireReadyMount = true;
+      else if (!outcome) requireExistingVolume = true;
       writers.add(generation);
     }
     if (operation === "delete" && outcome !== "completed") writers.add(generation);
@@ -1627,7 +1658,8 @@ function actorHistory(state: State, job: Job, key: string) {
     const generation = generationKey(r.request);
     if (r.requestId !== job.requestId && !r.actorRefused)
       observe(generation, r.operation, r.outcome, r.operation === "stop" && !!r.absentMachineId);
-    if (r.operation === "create" && r.stateRequired) requireReadyMount = true;
+    if (r.operation === "create" && (r.stateRequired || (!r.actorRefused && !r.request.durableVolume.initialize)))
+      requireReadyMount = true;
     if (r.operation === "create" && r.preparationPending) requireExistingVolume = true;
     if (r.cleaned) removed.add(generation);
     if (generation === key && r.expired) closed = true;
@@ -1860,7 +1892,7 @@ async function admitJob({
     accepted.operation === "create" &&
     !accepted.outcome &&
     accepted.request.durableVolume &&
-    (actor?.requireReadyMount || !accepted.request.durableVolume.initialize)
+    ((!refusal && actor?.requireReadyMount) || !accepted.request.durableVolume.initialize)
   )
     accepted.stateRequired = true;
   start(job, accepted, recoverOnly, refusal);
