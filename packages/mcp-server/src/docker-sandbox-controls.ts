@@ -481,9 +481,13 @@ export function createDockerSandboxControls(
     for (;;) {
       const {
         rows: [job],
-      } = await sql.query<{ state: string }>(
+      } = await sql.query<{ state: string | null }>(
         stop
-          ? "select state::text from public.jobs where id=$1 and sandbox_id=$2 and kind='stop'"
+          ? `select case when j.state='done' and j.outcome ? 'docker_removal_job' then r.state else j.state end as state
+             from public.jobs j left join public.jobs r on r.id=(j.outcome->>'docker_removal_job')::uuid
+               and r.org_id=j.org_id and r.sandbox_id=j.sandbox_id and r.generation=j.generation
+               and r.kind='stop' and r.request_owner_id is null
+             where j.id=$1 and j.sandbox_id=$2 and j.kind='stop'`
           : "select outcome as state from public.docker_host_jobs where request_id=$1 and bound_sandbox_id=$2 and bound_operation='delete'",
         [selected, row.id],
       );

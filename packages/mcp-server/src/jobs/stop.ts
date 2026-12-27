@@ -83,7 +83,8 @@ export function createStopJob(
             const requestId = `remove:${daemonGeneration}`;
             const removal: DurableDockerStop = { ...intent, removeOnly: true };
             const options = durableStopOptions(orgId, now);
-            await jobs.enqueue("stop", sandboxId, Number(generation), requestId, removal, options, tx);
+            const nextId = await jobs.enqueue("stop", sandboxId, Number(generation), requestId, removal, options, tx);
+            await mergeStopOutcome(tx, job.id, { docker_removal_job: nextId });
           },
         };
       if (dispatched === false) return { status: "fail", reason: "stop_dispatch_deadline" };

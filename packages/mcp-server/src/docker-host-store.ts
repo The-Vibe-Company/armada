@@ -56,6 +56,7 @@ import {
 import { DURABLE_DOCKER_STOP_ATTEMPTS, dockerBacking, enqueueBackingStop } from "./docker-durable-stop.ts";
 import { hostDrainingSql } from "./docker-host-drain.ts";
 import { dockerHostVersionStatus, supportsDockerHostProtocol } from "./docker-host-version.ts";
+import { bootstrapIdSql, cancelDockerLaunchMailbox, machineStartupMailbox } from "./docker-launch-mailbox.ts";
 import {
   createDockerMachineAdapter,
   type DockerMachineMailbox,
@@ -228,10 +229,6 @@ function notRunning(n: number): string {
       and (j.bound_operation is distinct from 'restore' or r.bound_operation not in ('stop','delete','deletePhysical')))
       or (r.snapshot_id is not null and j.snapshot_id is not null)))`;
 }
-const bootstrapIdSql =
-  "left(encode(sha256(convert_to('docker-machine:' || b.daemon_generation::text || ':bootstrap', 'UTF8')), 'hex'),32)::uuid";
-const machineStartupMailbox = `(j.bound_operation='create' and j.request_id=b.daemon_generation
-  or j.bound_operation='bootstrap' and j.request_id=${bootstrapIdSql})`;
 function eligibleMachineLaunch(capability: number) {
   return `not exists(select 1 from public.jobs launch
     join public.docker_machine_bindings b on b.sandbox_id=launch.sandbox_id and b.machine_generation=launch.generation
@@ -264,16 +261,7 @@ function eligibleJob(physical: number, restore: number, bootstrap: number, durab
         and pending.bound_operation='restore' and pending.outcome is null))`;
 }
 
-export async function cancelDockerLaunchMailbox(tx: Sql, sandboxId: string, generation: string) {
-  await expireDurableDockerLaunch(tx, sandboxId, generation);
-  await tx.query(
-    `update public.docker_host_jobs j set outcome='failed',completed_at=now(),cancelled_at=now()
-     from public.docker_machine_bindings b where b.sandbox_id=$1 and b.machine_generation=$2
-       and j.bound_sandbox_id=b.sandbox_id and j.host_id=b.host_id and j.outcome is null
-       and ${machineStartupMailbox}`,
-    [sandboxId, generation],
-  );
-}
+export { cancelDockerLaunchMailbox };
 
 export async function pruneCompletedDockerHostJobs(sql: Sql, cutoff: Date, batchLimit = 5000) {
   if (!Number.isFinite(cutoff.getTime())) throw new Error("Invalid retention cutoff.");
@@ -1443,12 +1431,36 @@ export function createDockerHostStore(sql: Sql, key: string) {
       if (
         receipt.outcome !== "failed" ||
         receipt.cancelled_at ||
-        (!latest.retain && !delivered.durableId) ||
+        (!latest.retain && !delivered.durableId && !row.durable_actor_id) ||
         (partial && (partial.through === requestId || attempts >= DURABLE_DOCKER_STOP_ATTEMPTS))
       )
         return latest;
       requestId = dockerMachineJobId(requestId, operation);
     }
+  }
+  async function reclaimCancelledCleanup(tx: Sql, receipt: StoredJob, durableId: string) {
+    const envelope: Record<string, unknown> = JSON.parse(await decryptSecret(receipt.input_enc, key));
+    envelope.durableId = durableId;
+    if (receipt.bound_operation === "stop") envelope.machineRetain = false;
+    const { rows } = await tx.query(
+      `update public.docker_host_jobs set input_enc=$3,outcome=null,completed_at=null,cancelled_at=null
+       where request_id=$1 and host_id=$2 and bound_operation in ('stop','delete')
+         and input_enc=$4 and bound_sandbox_id=$5 and bound_actor_id=$6 and bound_actor_epoch=$7
+         and outcome='failed' and cancelled_at is not null
+         and result_machine_id is null and absent_machine_id is null returning request_id`,
+      [
+        receipt.request_id,
+        receipt.host_id,
+        await encryptSecret(JSON.stringify(envelope), key),
+        receipt.input_enc,
+        receipt.bound_sandbox_id,
+        receipt.bound_actor_id,
+        receipt.bound_actor_epoch,
+      ],
+    );
+    if (!rows.length) deny();
+    await broadcastTransactionWake(tx, `host:${receipt.host_id}`);
+    noteAdmission();
   }
   async function currentPartialDelete(tx: Sql, deletion: StoredJob) {
     const recorded = deletion.outcome !== null && !deletion.cancelled_at;
@@ -2631,21 +2643,18 @@ export function createDockerHostStore(sql: Sql, key: string) {
           requestId && !options.checkpoint
             ? { ownerId: actor.userId, digest: `${sandboxId}:${options.idleSequence !== undefined}` }
             : undefined;
+        const requestKey = request && requestId ? jobRequestKey(actor.orgId, "stop", actor.userId, requestId) : null;
         const {
           rows: [prior],
         } = await tx.query<{ id: string; state: string; idem_key: string; request_digest: string | null }>(
           `select id,state,idem_key,request_digest from public.jobs where sandbox_id=$1 and generation=$2 and kind='stop'
-           and state in ('queued','leased','failed') order by (state='failed'),created_at desc,id desc limit 1`,
-          [row.id, row.lifecycle_generation],
+           and (state in ('queued','leased','failed') or
+             (state='done' and idem_key=$3 and outcome ? 'docker_removal_job'))
+           order by (state='done') desc,(state='failed'),created_at desc,id desc limit 1`,
+          [row.id, row.lifecycle_generation, row.durable_actor_id ? requestKey : null],
         );
         if (prior && prior.state !== "failed") {
-          if (
-            request &&
-            requestId &&
-            (prior.idem_key !== jobRequestKey(actor.orgId, "stop", actor.userId, requestId) ||
-              prior.request_digest !== request.digest)
-          )
-            deny();
+          if (request && (prior.idem_key !== requestKey || prior.request_digest !== request.digest)) deny();
           return prior.id;
         }
         if (host.draining) throw new DockerHostDraining();
@@ -2868,13 +2877,20 @@ export function createDockerHostStore(sql: Sql, key: string) {
             if (
               backing &&
               ((stopped?.result_machine_id && stopped.result_machine_id !== machineId) ||
-                [stopped, removal].some((r) => r?.durableId && r.durableId !== backing.id))
+                [stopped, removal].some(
+                  (r) =>
+                    r &&
+                    (r.bound_actor_id !== backing.ownerId ||
+                      String(r.bound_actor_epoch) !== backing.actorEpoch ||
+                      (r.durableId && r.durableId !== backing.id)),
+                ))
             )
               deny();
-            if (removal && !(backing && removal.durableId && removal.outcome === "failed" && !removal.cancelled_at))
+            if (removal && !(backing && removal.outcome === "failed"))
               return !retain && removal.outcome === "completed" && !removal.cancelled_at ? null : undefined;
             if (row.status === "deleted") deny();
-            if (stopped?.outcome === "completed" && !stopped.cancelled_at && retain) {
+            const confirmedStop = stopped?.outcome === "completed" && !stopped.cancelled_at;
+            if (confirmedStop && retain) {
               if (
                 host.revoked ||
                 stopped.result_machine_id !== machineId ||
@@ -2883,18 +2899,24 @@ export function createDockerHostStore(sql: Sql, key: string) {
                 return undefined;
               return { sandboxId, generation, kind: "container" as const, ref: machineId };
             }
-            let retryAfter =
-              stopped?.outcome === "failed" &&
-              !stopped.cancelled_at &&
-              (backing || (stopped.retain && scope?.retryAfter === stopped.request_id))
-                ? stopped.request_id
-                : undefined;
-            if (stopped && !retryAfter && (stopped.outcome !== "completed" || stopped.cancelled_at)) return undefined;
-            const operation = stopped && !retryAfter ? "delete" : "stop";
-            if (operation === "delete") retryAfter = removal?.request_id;
+            const operation = confirmedStop ? "delete" : "stop";
+            const previous = confirmedStop ? removal : stopped;
+            if (previous && previous.outcome !== "failed") return undefined;
+            if (
+              previous &&
+              !backing &&
+              (previous.cancelled_at || !previous.retain || scope?.retryAfter !== previous.request_id)
+            )
+              return undefined;
+            if (previous?.cancelled_at && previous.durableId) deny();
             const allocation = await machine(tx, row, operation);
             request.signal?.throwIfAborted();
-            if (service && !(await service.dispatch(tx, operation, !!retryAfter))) return undefined;
+            if (service && !(await service.dispatch(tx, operation, !!previous))) return undefined;
+            if (backing && previous?.cancelled_at) {
+              await reclaimCancelledCleanup(tx, previous, backing.id);
+              return undefined;
+            }
+            const retryAfter = previous?.request_id;
             await insert(
               tx,
               host.id,
