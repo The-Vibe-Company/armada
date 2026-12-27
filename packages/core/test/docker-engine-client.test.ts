@@ -62,6 +62,7 @@ function actorEngineFixture(expireDuring?: ExpiryPoint) {
     running: false,
     writable: false,
     interruptAt: "",
+    beforeRecheck: undefined as (() => Promise<void>) | undefined,
     beforeArchive: undefined as (() => Promise<void>) | undefined,
     preparations: 0,
     starts: 0,
@@ -76,6 +77,7 @@ function actorEngineFixture(expireDuring?: ExpiryPoint) {
   const engine = createDockerEngineClient(endpoint, {
     attach: async () => {
       state.execStarts++;
+      if (state.execStarts === 2) await state.beforeRecheck?.();
       if (state.expireDuring === "mount probe") state.time = actor.expiresAt;
       return state.writable ? "ready" : state.populated ? "" : "0:0:755";
     },
@@ -206,6 +208,10 @@ function actorDaemonFixture() {
       if (preparing) {
         if (state.interruptAt === "before transfer") throw Error("interrupted");
         if (state.failAt === "expired after save") state.time = actor.expiresAt;
+        if (state.failAt === "probe after save") state.failAt = "mount probe";
+        if (state.failAt === "inspection after save") state.failAt = "volume inspection";
+        if (state.failAt === "attachment after save") state.failAt = "preparation attachment";
+        if (state.failAt === "deadline after attachment") state.expireDuring = "preparation attachment";
         if (state.failAt === "writer after save") state.writerDuringProbe = true;
         if (state.failAt === "lost after save") disks.delete(`/volumes/${disk}`);
         if (state.failAt === "relabelled after save") Object.assign(disks.get(`/volumes/${disk}`)!, { Labels: {} });
@@ -365,14 +371,105 @@ test("the persisted ownership intent fences another writer while Docker runs out
   expect(state.preparations).toBe(1);
 });
 
-test.each(["expired after save", "writer after save", "lost after save", "relabelled after save", "data after save"])(
-  "first preparation refuses ownership change on %s",
-  async (failure) => {
-    const { state, run, results } = actorDaemonFixture();
+test.each([
+  ["expired after save", false, false],
+  ["expired after save", true, true],
+  ["probe after save", false, true],
+  ["inspection after save", true, false],
+  ["attachment after save", true, true],
+  ["deadline after attachment", false, false],
+] as const)(
+  "first preparation can finish after cleanup on %s (redelivery %j, compact %j)",
+  async (failure, replay, compact) => {
+    const { disk, disks, state, run, wake, cleanup, results, ledger } = actorDaemonFixture();
+    if (replay) {
+      state.interruptAt = "after start";
+      await expect(run()).rejects.toThrow("interrupted");
+      state.interruptAt = "";
+    }
     state.failAt = failure;
     await run();
     expect(results).toEqual(["failed"]);
     expect(state).toMatchObject({ preparations: 0, writable: false });
+    const path = `/volumes/${disk}`;
+    const original = disks.get(path);
+    expect(original).toBeDefined();
+    const receipt = ledger().receipts[0];
+    state.failAt = "";
+    state.expireDuring = undefined;
+    await run(wake());
+    expect(ledger().receipts.at(-1)).toMatchObject({ actorRefused: true });
+    await cleanup();
+    if (compact) compactReceipts(ledger(), COMPACTION_BYTES);
+    await run(wake());
+    expect(results).toEqual(["failed", "failed", "completed", "completed"]);
+    expect(disks.get(path)).toBe(original);
+    expect(state).toMatchObject({ preparations: 1, writable: true, removals: 0 });
+    expect(receipt).toMatchObject({ outcome: "failed", preparationPending: true });
+    expect(receipt).not.toHaveProperty("stateRequired");
+    if (compact) expect(ledger().retired?.[0]?.[16]).toMatchObject({ preparationPending: true });
+  },
+);
+
+test("a failed final save after an interrupted recheck leaves the durable ownership intent intact", async () => {
+  const { state, run, wake, cleanup, results, ledger } = actorDaemonFixture();
+  state.interruptAt = "failure save";
+  state.failAt = "probe after save";
+  await expect(run()).rejects.toThrow("interrupted");
+  expect(ledger().receipts[0]).toHaveProperty("stateRequired", true);
+  expect(ledger().receipts[0]).not.toHaveProperty("outcome");
+  expect(ledger().receipts[0]).not.toHaveProperty("preparationPending");
+  state.interruptAt = state.failAt = "";
+  await cleanup();
+  compactReceipts(ledger(), COMPACTION_BYTES);
+  await run(wake());
+  expect(results).toEqual(["completed", "failed"]);
+  expect(state.preparations).toBe(0);
+});
+
+test("cleanup racing a failed mount recheck preserves the ownership fence", async () => {
+  const { state, run, wake, cleanup, results, ledger } = actorDaemonFixture();
+  state.beforeRecheck = async () => {
+    await cleanup();
+    throw Error("probe interrupted");
+  };
+  await run();
+  expect(results).toEqual(["completed", "failed"]);
+  expect(ledger().receipts[0]).toMatchObject({ stateRequired: true, outcome: "failed" });
+  compactReceipts(ledger(), COMPACTION_BYTES);
+  await run(wake());
+  expect(results.at(-1)).toBe("failed");
+  expect(state.preparations).toBe(0);
+});
+
+test("a failed probe after archive dispatch preserves the ownership fence", async () => {
+  const { state, run, wake, cleanup, results, ledger } = actorDaemonFixture();
+  state.beforeArchive = async () => {
+    state.failAt = "mount probe";
+  };
+  await run();
+  expect(ledger().receipts[0]).toMatchObject({ stateRequired: true, outcome: "failed" });
+  expect(state).toMatchObject({ preparations: 1, writable: true });
+  state.beforeArchive = undefined;
+  state.failAt = "";
+  await cleanup();
+  compactReceipts(ledger(), COMPACTION_BYTES);
+  state.writable = false;
+  await run(wake());
+  expect(results).toEqual(["failed", "completed", "failed"]);
+  expect(state.preparations).toBe(1);
+});
+
+test.each(["writer after save", "lost after save", "relabelled after save", "data after save"])(
+  "first preparation refuses ownership change on %s",
+  async (failure) => {
+    const { state, run, results, ledger } = actorDaemonFixture();
+    state.failAt = failure;
+    await run();
+    expect(results).toEqual(["failed"]);
+    expect(state).toMatchObject({ preparations: 0, writable: false });
+    expect(ledger().receipts[0]).toHaveProperty("stateRequired", true);
+    expect(ledger().receipts[0]).not.toHaveProperty("preparationPending");
   },
 );
 

@@ -89,6 +89,12 @@ export class DockerMountPreparationInterrupted extends DockerMachineError {
   }
 }
 
+export class DockerMountRecheckInterrupted extends DockerMachineError {
+  constructor(code: "docker_failed" | "expired") {
+    super(code);
+  }
+}
+
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const dockerContainerId = /^[a-f0-9]{64}$/;
 const prefix = "dev.armada.machine.";
@@ -413,14 +419,20 @@ export function createDockerMachineExecutor(options: {
     } catch (error) {
       interruptedPreparation(error);
     }
-    // WARNING: A lost archive response may hide a completed ownership change. Never mark it pending.
     if (requireState) {
       await requireState();
-      if ((await probeDirectory(id, command, expiresAt)) !== "0:0:755") fail("ownership_mismatch");
-      if (!(await inspectDurable(durable))) fail("ownership_mismatch");
-      await requireAttachment(durable.name, id);
-      requireUnexpired(expiresAt);
+      try {
+        if ((await probeDirectory(id, command, expiresAt)) !== "0:0:755") fail("ownership_mismatch");
+        if (!(await inspectDurable(durable))) fail("ownership_mismatch");
+        await requireAttachment(durable.name, id);
+        requireUnexpired(expiresAt);
+      } catch (error) {
+        if (error instanceof DockerMachineError && (error.code === "docker_failed" || error.code === "expired"))
+          throw new DockerMountRecheckInterrupted(error.code);
+        throw error;
+      }
     }
+    // WARNING: A lost archive response may hide a completed ownership change. Never mark it pending.
     if (engine) await engineCall(engine.archive(id, [bytes], dirname(mountPath)));
     else await checked(["cp", "--archive", "-", `${id}:${dirname(mountPath)}`], bytes);
     if ((await probeDirectory(id, command, expiresAt)) !== "ready") fail("ownership_mismatch");
