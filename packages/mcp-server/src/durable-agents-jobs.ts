@@ -13,7 +13,15 @@ import { admitDockerDurableLaunch } from "./docker-durable-admission.ts";
 import { requestDurableDockerStop } from "./docker-durable-stop.ts";
 import { createDockerHostStore } from "./docker-host-store.ts";
 import { durableSource } from "./durable-agents-source.ts";
-import { type Actor, durableStore, first, token, unavailable, type Wake } from "./durable-agents-store.ts";
+import {
+  type Actor,
+  durableStore,
+  type EventFailure,
+  first,
+  token,
+  unavailable,
+  type Wake,
+} from "./durable-agents-store.ts";
 import { admitModalLaunch, type ModalLaunchAdmission } from "./jobs/modal-launch.ts";
 import { DURABLE_ALARM, DURABLE_WAKE, type Job, type JobContext, type JobKind, type JobResult } from "./jobs/runner.ts";
 import {
@@ -36,6 +44,25 @@ export const MAX_UNHEALTHY_WAKES = 3;
 export const MAX_EVENT_DELIVERIES = 3;
 const UNHEALTHY = "durable_actor_unhealthy";
 const MAX_WAKE_ADMISSIONS = 3;
+
+// WARNING: HTTP error text is actor-controlled and can impersonate a driver code.
+function deliveryFailure({ httpStatus, error }: Record<string, unknown>) {
+  if (httpStatus !== undefined) {
+    if (typeof httpStatus === "number" && Number.isInteger(httpStatus) && httpStatus >= 400 && httpStatus < 600)
+      return httpStatus < 500 ? "actor_http_4xx" : "actor_http_5xx";
+    return "actor_event_failed";
+  }
+  switch (error) {
+    case "actor_draining":
+    case "actor_not_ready":
+    case "actor_event_timeout":
+    case "actor_event_aborted":
+    case "actor_unreachable":
+      return error;
+    default:
+      return "actor_event_failed";
+  }
+}
 type Sandbox = {
   id: string;
   status: string;
@@ -55,6 +82,13 @@ type Sandbox = {
   online: boolean;
   stop_exhausted: boolean;
 };
+function wakeFailure(sandbox: Sandbox | undefined, attempts: number) {
+  if (!sandbox) return "actor_wake_unavailable";
+  if (sandbox.launch_failed && !sandbox.machine) return "actor_launch_failed";
+  if (attempts >= MAX_EVENT_DELIVERIES) return "actor_delivery_exhausted";
+  if (sandbox.unhealthy) return "actor_unhealthy";
+  return sandbox.stopped_at ? "actor_stopped" : "actor_wake_unavailable";
+}
 function hostReady(sandbox: Sandbox) {
   return (
     sandbox.allocation &&
@@ -226,13 +260,8 @@ export function durableWorkers(
   const store = durableStore(sql, key, jobs);
   const retry = () => ({ status: "retry", after: new Date(now() + 1000), unattempted: true }) satisfies JobResult;
   const hosts = createDockerHostStore(sql, key);
-  async function settleEvent(tx: Sql, actor: Actor, eventId: string, outcome: "acked" | "failed" | "actor_unhealthy") {
-    if (outcome === "actor_unhealthy")
-      await tx.query(
-        "update public.durable_agent_events set status='failed',last_error=$4 where actor_id=$1 and org_id=$2 and id=$3",
-        [actor.id, actor.orgId, eventId, outcome],
-      );
-    else await store.eventStatus(tx, actor, eventId, outcome);
+  async function settleEvent(tx: Sql, actor: Actor, eventId: string, outcome: "acked" | EventFailure) {
+    await store.eventStatus(tx, actor, eventId, outcome === "acked" ? outcome : { failed: outcome });
     if (usesHostLaunch(actor.provider)) await resetLaterWakeAttempts(tx, actor.orgId, actor.id, eventId);
   }
   async function reconcileHost(tx: Sql, current: Actor, locked: Sandbox) {
@@ -330,7 +359,7 @@ export function durableWorkers(
         removed ? settled : retry(),
         async (tx, current) => {
           await store.set(tx, current, "error", removed ? null : current.activeSandboxId);
-          if (event) await settleEvent(tx, current, event.id, "failed");
+          if (event) await settleEvent(tx, current, event.id, wakeFailure(sandbox, event.attempts));
         },
         generation,
       );
@@ -340,7 +369,7 @@ export function durableWorkers(
     if (actor.status === "sleeping" || actor.status === "error") return;
     const refuse = async (tx: Sql, current: Actor) => {
       await store.set(tx, current, "error", null);
-      await settleEvent(tx, current, event.id, "failed");
+      await settleEvent(tx, current, event.id, "actor_wake_unavailable");
     };
     if (!dockerEnabled || (await hostAdmissionExhausted(sql, actor, job))) return commit(settled, refuse);
     return commit(retry(), async (tx, current) => {
@@ -598,7 +627,7 @@ export function durableWorkers(
         )
           return commit(settled, async (tx, current) => {
             await store.set(tx, current, "error", null);
-            await settleEvent(tx, current, event.id, "failed");
+            await settleEvent(tx, current, event.id, wakeFailure(sandbox, event.attempts));
           });
         if (!sandbox)
           return commit(retry(), async (tx, current) => {
@@ -692,10 +721,10 @@ export function durableWorkers(
             payload: await store.unseal(event.payload_enc),
           },
         });
-        if (receipt?.id !== event.id || !["acked", "failed"].includes(String(receipt.status))) return retry();
+        if (receipt?.id !== event.id || (receipt.status !== "acked" && receipt.status !== "failed")) return retry();
         await assertBacking(sql);
         return commit(settled, async (tx, current) => {
-          await settleEvent(tx, current, event.id, receipt.status === "acked" ? "acked" : "failed");
+          await settleEvent(tx, current, event.id, receipt.status === "acked" ? "acked" : deliveryFailure(receipt));
           const idleAt = host
             ? await hostWakeAfter(tx, current.idleTimeoutSeconds)
             : new Date(now() + actor.idleTimeoutSeconds * 1000);

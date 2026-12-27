@@ -762,6 +762,31 @@ const newestFirst = async (f: Fixture, newer: string) =>
     [DURABLE_WAKE, newer],
   );
 
+test("event failures keep a closed cause without persisting actor responses", async () => {
+  let failure: object = {};
+  const f = await fixture({
+    now: () => Date.UTC(2070, 0, 1),
+    call: async (_owner, request, options) => {
+      if (request.op !== "deliverDurableEvent") throw Error("Unexpected request");
+      return reply(request.requestId, options, { id: request.event.id, status: "failed", ...failure });
+    },
+  });
+  await onMachine(f, f.actor, "running");
+  for (const [result, cause] of [
+    [{ error: "actor_not_ready" }, "actor_not_ready"],
+    [{ error: "actor_event_timeout" }, "actor_event_timeout"],
+    [{ httpStatus: 429, error: "actor_not_ready" }, "actor_http_4xx"],
+    [{ httpStatus: 503, error: "private response" }, "actor_http_5xx"],
+    [{ error: "private response" }, "actor_event_failed"],
+  ] as const) {
+    failure = result;
+    const event = await enqueue(f, f.actor, cause);
+    const job = (await f.claim(DURABLE_WAKE))!;
+    expect(await f.jobs.complete(job, f.owner, await f.run(job))).toBe(true);
+    expect(await eventStatus(f, event.id)).toEqual({ status: "failed", last_error: cause });
+  }
+});
+
 test("an event whose machine stops is delivered on a new machine, at most three times", async () => {
   const { f, state, step, wake } = await unhealthyWakes();
   state.healthy = true;
@@ -779,7 +804,7 @@ test("an event whose machine stops is delivered on a new machine, at most three 
   await wake();
   expect(await step()).toBe("retry");
   expect(await step()).toBe("done");
-  expect((await eventStatus(f, replayed.id)).status).toBe("acked");
+  expect(await eventStatus(f, replayed.id)).toEqual({ status: "acked", last_error: null });
 
   await lose(f, (await f.read()).activeSandboxId!);
   const poison = await enqueue(f, f.actor, "poison");
@@ -787,7 +812,7 @@ test("an event whose machine stops is delivered on a new machine, at most three 
   await newestFirst(f, poison.id);
   expect(await step()).toBe("done");
   expect(await f.read()).toMatchObject({ status: "error", activeSandboxId: null });
-  expect((await eventStatus(f, poison.id)).status).toBe("failed");
+  expect(await eventStatus(f, poison.id)).toEqual({ status: "failed", last_error: "actor_delivery_exhausted" });
 });
 
 test("failing the oldest event leaves the newer one its job", async () => {
@@ -798,7 +823,7 @@ test("failing the oldest event leaves the newer one its job", async () => {
   const newer = await enqueue(stopped.f, stopped.f.actor, "newer");
   await newestFirst(stopped.f, newer.id);
   expect(await stopped.step()).toBe("retry");
-  expect((await eventStatus(stopped.f, older.id)).status).toBe("failed");
+  expect(await eventStatus(stopped.f, older.id)).toEqual({ status: "failed", last_error: "actor_stopped" });
   await newestFirst(stopped.f, newer.id);
   await stopped.wake();
   expect(await stopped.step()).toBe("retry");
