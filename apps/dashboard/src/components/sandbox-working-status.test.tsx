@@ -9,8 +9,8 @@ import SandboxesPage from "@/app/(app)/sandboxes/page";
 import * as sandboxActions from "@/app/actions/sandboxes";
 import { SidebarContent, SidebarProvider } from "@/components/ui/sidebar";
 import { TooltipProvider } from "@/components/ui/tooltip";
-import { clearChatCache, getChatDraft, setChatCache } from "@/lib/chat-cache";
-import { SEND_KEY_FIELD } from "@/lib/composer";
+import { clearChatCache, deleteChatCache, getChatDraft, setChatCache, setChatDraft } from "@/lib/chat-cache";
+import { drivingFailureMessage, SEND_KEY_FIELD, STEER_NO_RUNNING_TURN } from "@/lib/composer";
 import * as dockerHosts from "@/lib/data/docker-hosts";
 import * as providerSetup from "@/lib/data/provider-setup";
 import * as sandboxInventory from "@/lib/data/sandbox-inventory";
@@ -641,7 +641,16 @@ function mountChat(
   routerOverride: AppRouterInstance = router,
   createNodeMock?: (el: { type: unknown }) => unknown,
 ) {
-  return create(
+  return create(chatTree(sandboxId, initialStatus, routerOverride), createNodeMock ? { createNodeMock } : undefined);
+}
+
+function chatTree(
+  sandboxId: string,
+  initialStatus: "ready" | "running",
+  routerOverride: AppRouterInstance,
+  currentConversation: string | null = "c1",
+) {
+  return (
     <AppRouterContext.Provider value={routerOverride}>
       <SandboxThreadStateProvider>
         <header>
@@ -651,7 +660,7 @@ function mountChat(
           key={sandboxId}
           orgId="org-1"
           sandboxId={sandboxId}
-          currentConversation="c1"
+          currentConversation={currentConversation ?? undefined}
           initialStatus={initialStatus}
           live
           harness="claude"
@@ -661,8 +670,7 @@ function mountChat(
           pinnedModel
         />
       </SandboxThreadStateProvider>
-    </AppRouterContext.Provider>,
-    createNodeMock ? { createNodeMock } : undefined,
+    </AppRouterContext.Provider>
   );
 }
 
@@ -869,6 +877,40 @@ test("SandboxChat runs a catch-up read when a cursor=tail stream opens after his
   }
 });
 
+function holdComposerActions() {
+  let resolveSend!: (result: { ok: true; message: string; promptId?: string } | { ok: false; error: string }) => void;
+  let resolveSteer!: (result: { ok: true; message: string } | { ok: false; error: string }) => void;
+  let resolveInterrupt!: (result: { ok: true; message: string } | { ok: false; error: string }) => void;
+  const sentKeys: string[] = [];
+  /* oxlint-disable landmines-testing/no-test-doubles -- Control server action settlement timing to assert 0ms optimistic UI state. */
+  spyOn(sandboxActions, "sendToSandbox").mockImplementation(async (_prev, data) => {
+    sentKeys.push(String(data.get(SEND_KEY_FIELD) ?? ""));
+    return new Promise((resolve) => {
+      resolveSend = resolve;
+    });
+  });
+  const steer = spyOn(sandboxActions, "steerSandbox").mockImplementation(
+    async () =>
+      new Promise((resolve) => {
+        resolveSteer = resolve;
+      }),
+  );
+  spyOn(sandboxActions, "interruptSandbox").mockImplementation(
+    async () =>
+      new Promise((resolve) => {
+        resolveInterrupt = resolve;
+      }),
+  );
+  /* oxlint-enable landmines-testing/no-test-doubles */
+  return {
+    sentKeys,
+    steer,
+    resolveSend: (result: Parameters<typeof resolveSend>[0]) => resolveSend(result),
+    resolveSteer: (result: Parameters<typeof resolveSteer>[0]) => resolveSteer(result),
+    resolveInterrupt: (result: Parameters<typeof resolveInterrupt>[0]) => resolveInterrupt(result),
+  };
+}
+
 test("SandboxChat hydrates synchronously from LRU cache and supports 0ms optimistic send, steer, and interrupt", async () => {
   const sandboxId = "33333333-3333-4333-8333-333333333333";
   setChatCache("org-1", sandboxId, {
@@ -891,30 +933,7 @@ test("SandboxChat hydrates synchronously from LRU cache and supports 0ms optimis
     fetchedUrls.push(String(input));
     return new Promise<Response>(() => {});
   });
-  let resolveSend!: (result: { ok: true; message: string; promptId?: string } | { ok: false; error: string }) => void;
-  let resolveSteer!: (result: { ok: true; message: string } | { ok: false; error: string }) => void;
-  let resolveInterrupt!: (result: { ok: true; message: string } | { ok: false; error: string }) => void;
-  const sentKeys: string[] = [];
-  /* oxlint-disable landmines-testing/no-test-doubles -- Control server action settlement timing to assert 0ms optimistic UI state. */
-  spyOn(sandboxActions, "sendToSandbox").mockImplementation(async (_prev, data) => {
-    sentKeys.push(String(data.get(SEND_KEY_FIELD) ?? ""));
-    return new Promise((resolve) => {
-      resolveSend = resolve;
-    });
-  });
-  spyOn(sandboxActions, "steerSandbox").mockImplementation(
-    async () =>
-      new Promise((resolve) => {
-        resolveSteer = resolve;
-      }),
-  );
-  spyOn(sandboxActions, "interruptSandbox").mockImplementation(
-    async () =>
-      new Promise((resolve) => {
-        resolveInterrupt = resolve;
-      }),
-  );
-  /* oxlint-enable landmines-testing/no-test-doubles */
+  const { sentKeys, resolveSend, resolveSteer, resolveInterrupt } = holdComposerActions();
 
   let renderer!: ReactTestRenderer;
   const formStub = { elements: { namedItem: () => null }, reset: noop, requestSubmit: noop };
@@ -1002,6 +1021,111 @@ test("SandboxChat hydrates synchronously from LRU cache and supports 0ms optimis
     await act(async () => {
       resolveInterrupt({ ok: true, message: "Interrupt requested." });
     });
+  } finally {
+    mock.restore();
+    await act(async () => renderer?.unmount());
+  }
+});
+
+test.each([
+  "untouched",
+  "turn ended",
+  "missing prompt metadata",
+  "transcript only",
+  "transcript conversation changed",
+  "first conversation identified",
+  "live conversation changed",
+  "new text",
+  "edited then cleared",
+  "replaced in cache",
+  "conversation changed",
+  "cache cleared",
+  "cache entry deleted",
+  "unmounted",
+  "outcome unknown",
+])("SandboxChat restores a refused steer only in its untouched draft (%s)", async (scenario) => {
+  const id = "33333333-3333-4333-8333-333333333333";
+  const original = "  Keep these lines\n  together  ";
+  const newer = "New draft";
+  let ended = false;
+  const transcript = scenario === "transcript only" || scenario === "transcript conversation changed";
+  const firstId = scenario === "first conversation identified";
+  const changed = scenario === "live conversation changed" || scenario === "transcript conversation changed";
+  const liveOnly = scenario === "missing prompt metadata" || changed || transcript || firstId;
+  const tree = () => chatTree(id, ended ? "ready" : "running", router, liveOnly ? null : "c1");
+  installDom(async () =>
+    Response.json({
+      status: ended ? "ready" : "running",
+      configured: true,
+      cursor: `ar1_${id}_1`,
+      hasMore: false,
+      prompt: ended
+        ? scenario === "missing prompt metadata"
+          ? null
+          : { state: "finished", conversationId: changed ? "c2" : "c1" }
+        : transcript
+          ? null
+          : { state: "running", conversationId: firstId ? null : "c1" },
+      events:
+        transcript && !ended
+          ? [{ id: "ev-1", at: 1, kind: "prompt", text: "hi", status: "running", promptId: "p1", conversationId: "c1" }]
+          : [],
+    }),
+  );
+  const actions = holdComposerActions();
+  let renderer!: ReactTestRenderer;
+  const textarea = () => renderer.root.findByType("textarea");
+  const edit = (value: string) => act(async () => textarea().props.onChange({ target: { value } }));
+  const open = () =>
+    act(async () => {
+      renderer = create(tree(), { createNodeMock: (el) => (el.type === "form" ? {} : null) });
+    });
+  try {
+    await open();
+    await edit(original);
+    if (scenario === "turn ended") {
+      const steer = renderer.root.findAllByType("button").find((button) => button.props["aria-label"] === "Steer");
+      await act(async () => steer!.props.onClick());
+    } else await act(async () => textarea().props.onKeyDown({ key: "Enter", preventDefault: noop }));
+    expect(actions.steer).toHaveBeenCalledTimes(1);
+    expect(textarea().props.value).toBe("");
+    expect(getChatDraft("org-1", id)).toBe("");
+    expect(renderer.root.findAllByProps({ "data-chat-item": "steer" })).toHaveLength(1);
+    if (scenario === "new text" || scenario === "edited then cleared") await edit(newer);
+    if (scenario === "edited then cleared") await edit("");
+    if (scenario === "replaced in cache") setChatDraft("org-1", id, newer);
+    if (scenario === "cache cleared") clearChatCache();
+    if (scenario === "cache entry deleted") deleteChatCache("org-1", id);
+    if (scenario === "turn ended" || liveOnly) {
+      ended = true;
+      await act(async () => renderer.update(tree()));
+      expect(textarea().props.placeholder).toBe("Send the next prompt…");
+    }
+    if (scenario === "conversation changed")
+      await act(async () => renderer.update(chatTree(id, "running", router, "c2")));
+    if (scenario === "unmounted") await act(async () => renderer.unmount());
+    const error =
+      scenario === "outcome unknown"
+        ? drivingFailureMessage({ code: "outcome_unknown", status: 503, message: "private" }, true)
+        : STEER_NO_RUNNING_TURN;
+    await act(async () => actions.resolveSteer({ ok: false, error }));
+    const restored = scenario === "untouched" || scenario === "turn ended" || (liveOnly && !changed);
+    const expected = restored ? original : scenario === "new text" ? newer : "";
+    expect(getChatDraft("org-1", id)).toBe(scenario === "replaced in cache" ? newer : expected);
+    if (scenario !== "unmounted") {
+      expect(textarea().props.value).toBe(expected);
+      expect(renderer.root.findAllByProps({ "data-chat-item": "steer" })).toHaveLength(0);
+    }
+    if (scenario === "conversation changed" || changed)
+      expect(renderer.root.findAllByProps({ role: "alert" })).toHaveLength(0);
+    if (restored) {
+      expect(renderer.root.findByProps({ role: "alert" }).children).toContain(STEER_NO_RUNNING_TURN);
+      await act(async () => renderer.unmount());
+      await open();
+      expect(textarea().props.value).toBe(original);
+    }
+    expect(actions.steer).toHaveBeenCalledTimes(1);
+    expect(actions.sentKeys).toEqual([]);
   } finally {
     mock.restore();
     await act(async () => renderer?.unmount());

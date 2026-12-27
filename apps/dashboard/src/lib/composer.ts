@@ -15,6 +15,8 @@ export function modelChange(fields: ModelFields): "none" | "changed" | "incomple
 
 export const INCOMPLETE_MODEL = "Enter the model id, or choose a listed model.";
 export const STEER_KEEPS_MODEL = "A model or effort change needs a new turn. Send it instead.";
+export const STEER_NO_RUNNING_TURN =
+  "No running turn was found to steer. Check the sandbox status and history first. Use Send only for new work.";
 
 /** On an owned Docker host the model and effort chosen at launch serve every message (#1526). */
 export const PINNED_MODEL = "This sandbox keeps the model and effort chosen at launch for every message.";

@@ -68,6 +68,7 @@ import {
   getChatDraft,
   setChatCache,
   setChatDraft,
+  trackChatDraftSubmission,
 } from "@/lib/chat-cache";
 import { type ChatStreamFrame, chatEventStream } from "@/lib/chat-event-stream";
 import {
@@ -705,6 +706,16 @@ export function SandboxChat(props: Props) {
 
   const { currentConversation } = props;
   const chat = useMemo(() => projectChat(events, currentConversation), [events, currentConversation]);
+  const composerConversation = useMemo(
+    () =>
+      currentConversation ??
+      turnModel?.conversationId ??
+      (chat.running
+        ? chat.items.findLast((item) => item.kind === "user" && (item.status === "running" || item.status === "queued"))
+            ?.conversationId
+        : undefined),
+    [chat, currentConversation, turnModel?.conversationId],
+  );
   const chatItemsRef = useRef(chat.items);
   chatItemsRef.current = chat.items;
   const unconfirmed = useMemo(() => unconfirmedMessages(outbox, chat.items), [outbox, chat.items]);
@@ -863,6 +874,7 @@ export function SandboxChat(props: Props) {
             <Composer
               key={`${orgId}:${sandboxId}`}
               {...props}
+              currentConversation={composerConversation}
               status={status}
               idlePaused={idlePaused}
               running={turnRunning}
@@ -1429,6 +1441,7 @@ const Composer = memo(ComposerView);
 function ComposerView({
   orgId,
   sandboxId,
+  currentConversation,
   harness,
   catalog,
   launchedModel,
@@ -1455,11 +1468,20 @@ function ComposerView({
 }) {
   const form = useRef<HTMLFormElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
-  const mountedRef = useRef(true);
-  useEffect(() => {
-    mountedRef.current = true;
+  const pendingDraft = useRef<(() => boolean) | null>(null);
+  const lastConversation = useRef(currentConversation);
+  useLayoutEffect(() => {
+    if (!currentConversation) return;
+    if (lastConversation.current && lastConversation.current !== currentConversation) {
+      pendingDraft.current?.();
+      pendingDraft.current = null;
+    }
+    lastConversation.current = currentConversation;
+  }, [currentConversation]);
+  useLayoutEffect(() => {
     return () => {
-      mountedRef.current = false;
+      pendingDraft.current?.();
+      pendingDraft.current = null;
     };
   }, []);
   const [draft, setDraftState] = useState(() => getChatDraft(orgId, sandboxId));
@@ -1555,9 +1577,9 @@ function ComposerView({
       });
     }
     const hadOverride = override;
-    if (intent !== "interrupt") {
-      setDraft("");
-    }
+    if (intent !== "interrupt") setDraft("");
+    const submission = intent === "interrupt" ? null : trackChatDraftSubmission(orgId, sandboxId);
+    pendingDraft.current = submission;
     const action = intent === "send" ? sendToSandbox : intent === "steer" ? steerSandbox : interruptSandbox;
     setWaking(intent === "send" && wakes);
     setPending(intent);
@@ -1570,17 +1592,15 @@ function ComposerView({
         outcome = { ok: false, error: UNCONFIRMED_ACTION };
       }
       if (requestId) onSendSettled(requestId, outcome.ok ? (outcome.promptId ?? requestId) : undefined);
+      const untouched = submission?.();
       setPending(null);
       setWaking(false);
-      setResult(outcome);
+      if (pendingDraft.current === submission) {
+        pendingDraft.current = null;
+        setResult(outcome);
+      }
       if (!outcome.ok) {
-        if (
-          mountedRef.current &&
-          intent !== "interrupt" &&
-          isDefiniteComposerRefusal(outcome) &&
-          draftRef.current === "" &&
-          getChatDraft(orgId, sandboxId) === ""
-        ) {
+        if (untouched && isDefiniteComposerRefusal(outcome)) {
           if (intent === "send" && submittedKey) sendKey.current = submittedKey;
           setDraft(submittedDraft);
         }

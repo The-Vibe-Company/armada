@@ -21,6 +21,7 @@ import {
   pinnedSend,
   SEND_KEY_FIELD,
   STEER_KEEPS_MODEL,
+  STEER_NO_RUNNING_TURN,
 } from "@/lib/composer";
 import { CONNECTION_CHOICE_FIELD, launchSelection } from "@/lib/connections";
 import { CAPABILITIES_TIMEOUT_MS, ControlError, createControlClient, readGoldenCapabilities } from "@/lib/control";
@@ -245,8 +246,9 @@ export async function steerSandbox(_previous: ActionResult | null, data: FormDat
   try {
     receipt = await target.gateway.steer(id, text);
   } catch (error) {
-    if (error instanceof GatewayError) return drivingFailure(error, target.owner);
-    throw error;
+    if (!(error instanceof GatewayError)) throw error;
+    if (error.status === 409 && error.code === "no_running_turn") return fail(STEER_NO_RUNNING_TURN);
+    return drivingFailure(error, target.owner);
   }
   const restarted =
     typeof receipt === "object" && receipt !== null && "delivery" in receipt && receipt.delivery === "restart";

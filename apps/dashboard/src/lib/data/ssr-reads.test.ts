@@ -8,7 +8,7 @@ import { disconnectGitHub } from "@/app/actions/github";
 import { execSandbox, interruptSandbox, sendToSandbox, steerSandbox, stopSandbox } from "@/app/actions/sandboxes";
 import { readTemplateUsage } from "@/app/actions/template-usage";
 import { GET as getSandboxEvents } from "@/app/api/sandboxes/[id]/events/route";
-import { SEND_KEY_FIELD } from "@/lib/composer";
+import { isDefiniteComposerRefusal, SEND_KEY_FIELD, UNCONFIRMED_ACTION } from "@/lib/composer";
 import { type ModelAccount, parseAccount } from "@/lib/model-accounts";
 import type { Database } from "@/lib/supabase/types";
 import type { TemplateDefinition } from "@/lib/templates";
@@ -647,6 +647,38 @@ test("send, steer and interrupt use 1-RTT REST without revalidating while stop s
     { path: "/api/v1/sandbox/exec", body: { id: firstId, command: "echo ok", timeout_seconds: 30 } },
     { path: "/api/v1/sandbox/stop", body: { id: firstId } },
   ]);
+});
+
+test("steer treats 409 no_running_turn as a definite refusal without resending", async () => {
+  const form = new FormData();
+  form.set("sandbox", firstId);
+  form.set("prompt", "change direction");
+  const message = "Private provider diagnostics";
+  async function failure(action: "steer" | "interrupt", status: number, code: string) {
+    const paths: string[] = [];
+    recordFetch((url) => {
+      if (url.pathname === "/rest/v1/sandboxes") return Response.json([sandboxRow({ status: "running" })]);
+      if (url.pathname === "/rest/v1/rpc/sandbox_detail_status") return Response.json("running");
+      paths.push(url.pathname);
+      return Response.json({ error: { code, message } }, { status });
+    });
+    const result = await (action === "steer" ? steerSandbox : interruptSandbox)(null, form);
+    expect(paths).toEqual([`/api/v1/sandbox/${action}`]);
+    if (result.ok) throw new Error(`Expected ${action} to fail`);
+    return result;
+  }
+
+  const refused = await failure("steer", 409, "no_running_turn");
+  expect(refused.error).toMatch(/check .*status.*history.*send only for new work/i);
+  expect(refused.error).not.toContain(message);
+  expect(isDefiniteComposerRefusal(refused)).toBe(true);
+
+  const unknown = await failure("steer", 503, "outcome_unknown");
+  expect(unknown.error).toContain("before retrying");
+  expect(isDefiniteComposerRefusal(unknown)).toBe(false);
+  expect((await failure("steer", 503, "no_running_turn")).error).toBe(UNCONFIRMED_ACTION);
+  expect((await failure("steer", 409, "conflict")).error).toBe(UNCONFIRMED_ACTION);
+  expect((await failure("interrupt", 409, "no_running_turn")).error).toBe(UNCONFIRMED_ACTION);
 });
 
 test("readSandboxConversation returns 401 JSON when signed out and /events sets private no-store", async () => {
