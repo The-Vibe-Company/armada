@@ -39,6 +39,8 @@ import {
   dockerLaunchDispatchAllowed,
   dockerStopPending,
   mergeStopOutcome,
+  recordDurableLaunchIntent,
+  wakeExitedArchive,
   wakeSandboxJobs,
 } from "./jobs/store.ts";
 import {
@@ -1104,6 +1106,7 @@ export async function recordFailedModalLaunchExit(tx: Sql, sandboxId: string, ge
     [sandboxId, generation, MODAL_LAUNCH_FAILURE, provider],
   );
   if (!rows.length) throw new Error("Failed Modal launch exit target changed.");
+  await wakeExitedArchive(tx, sandboxId, generation);
 }
 
 export async function recordDockerCleanupReceipt(
@@ -1221,25 +1224,36 @@ export async function requestStartingModalStop(
     if (!launch) return null;
     if (!launch.allowed) throw new VaultError("forbidden", "Only the owner or an org admin may stop this sandbox.");
     const {
+      rows: [actor],
+    } = await tx.query<{ stop_at: string }>(
+      `select greatest(clock_timestamp(),a.last_event_at)::text as stop_at
+       from public.durable_agent_sandboxes d join public.durable_agents a on a.id=d.actor_id and a.org_id=d.org_id
+       where d.sandbox_id=$1 and a.active_sandbox_id=d.sandbox_id and a.generation=d.generation for update of a`,
+      [sandboxId],
+    );
+    const {
       rows: [target],
     } = await tx.query<{ status: SandboxStatus; status_reason: string | null }>(
       `select status, status_reason from public.sandboxes
        where id=$1 and lifecycle_generation=$2 and deleted_at is null for update`,
       [sandboxId, generation],
     );
-    if (target?.status === "failed" && target.status_reason === MODAL_LAUNCH_FAILURE)
+    if (target?.status === "failed" && target.status_reason === MODAL_LAUNCH_FAILURE) {
+      if (actor) await recordDurableLaunchIntent(tx, sandboxId, generation, actor.stop_at);
       return { id: sandboxId, status: target.status };
+    }
     if (target?.status !== "starting") throw new SandboxStopTargetChanged();
     signal?.throwIfAborted();
     await tx.query(
-      `update public.sandboxes set stop_requested_at=coalesce(stop_requested_at, clock_timestamp()) where id=$1`,
-      [sandboxId],
+      `update public.sandboxes set stop_requested_at=coalesce(stop_requested_at, $2::timestamptz, clock_timestamp()) where id=$1`,
+      [sandboxId, actor?.stop_at ?? null],
     );
     return { id: sandboxId, status: target.status };
   });
 }
 
 export async function clearStartingModalStop(tx: Sql, sandboxId: string, generation: number) {
+  await recordDurableLaunchIntent(tx, sandboxId, generation);
   await tx.query(
     `update public.sandboxes set stop_requested_at=null where id=$1 and lifecycle_generation=$2
        and status='failed' and status_reason=$3 and stop_requested_at is not null`,
