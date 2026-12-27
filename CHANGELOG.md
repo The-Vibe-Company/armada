@@ -1,5 +1,17 @@
 # Changelog
 
+## [14.29.2](https://github.com/The-Vibe-Company/armada/compare/v14.29.1...v14.29.2) (2026-12-27)
+
+
+### Bug Fixes
+
+* **server:** keep the initial runtime enrolment response open through the client deadline ([#4928](https://github.com/The-Vibe-Company/armada/issues/4928)) ([aa4f0d4](https://github.com/The-Vibe-Company/armada/commit/aa4f0d41bb7292658e08886f462797bc7e922fca))
+
+
+### Performance Improvements
+
+* **db:** index sandbox job lookups for completed launches ([#4927](https://github.com/The-Vibe-Company/armada/issues/4927)) ([600c2fa](https://github.com/The-Vibe-Company/armada/commit/600c2fa8d7fd5d34808e9dcdea56077917bb6897))
+
 ## [14.29.1](https://github.com/The-Vibe-Company/armada/compare/v14.29.0...v14.29.1) (2026-12-27)
 
 
