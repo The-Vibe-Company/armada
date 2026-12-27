@@ -7,7 +7,7 @@ import {
   SANDBOX_STATUSES,
   sandboxOperations,
 } from "@armada/core/contract";
-import { type Provider, ProviderError, type SandboxStatus } from "@armada/core/server";
+import { type Provider, ProviderError, type SandboxStatus, VaultError } from "@armada/core/server";
 import * as z from "zod";
 import type { SandboxView } from "./data.ts";
 import { readEventPages } from "./event-pagination.ts";
@@ -93,40 +93,26 @@ export function registerStatusTools(
       allowRecordedFallback?: boolean;
       recorded?: boolean;
       signal?: AbortSignal;
-      onVisible?: (row: SandboxView) => void;
+      onVisible?: (report: StatusReport) => void;
+      onState?: (report: StatusReport) => void;
+      publicIds?: Map<string, string>;
+      row?: SandboxView | null | undefined;
     } = {},
   ) => {
     const { stored, allowRecordedFallback, recorded, signal } = options;
     const currentTurn = promptId === undefined;
-    const budget =
-      allowRecordedFallback && !recorded
-        ? (context.liveStatusBudget?.(LIVE_STATUS_BUDGET_MS) ?? AbortSignal.timeout(LIVE_STATUS_BUDGET_MS))
-        : undefined;
     const [queued, row] = await Promise.all([
       context.accountTurns?.status(caller, sandboxId, promptId),
-      measure("sandbox_read", () => data.sandboxes.get(sandboxId)),
+      options.row !== undefined ? options.row : measure("sandbox_read", () => data.sandboxes.get(sandboxId)),
     ]);
     signal?.throwIfAborted();
-    const publicPromptId = queued && "nativePromptId" in queued ? (promptId ?? queued.publicPromptId) : undefined;
-    const publicReport = (report: StatusReport) =>
-      publicPromptId
-        ? {
-            ...report,
-            ...(report.prompt ? { prompt: { ...report.prompt, promptId: publicPromptId } } : {}),
-            ...(report.usage
-              ? {
-                  usage: {
-                    ...report.usage,
-                    turns: report.usage.turns.map((turn) =>
-                      turn.promptId === promptId ? { ...turn, promptId: publicPromptId } : turn,
-                    ),
-                  },
-                }
-              : {}),
-          }
-        : report;
-    if (queued && "nativePromptId" in queued) promptId = queued.nativePromptId;
+    if (queued && "nativePromptId" in queued) {
+      const publicId = promptId ?? queued.publicPromptId;
+      if (publicId) options.publicIds?.set(queued.nativePromptId, publicId);
+      promptId = queued.nativePromptId;
+    }
     const waiting = queued && !("nativePromptId" in queued) ? queued : undefined;
+    if (waiting?.requestId) options.publicIds?.set(waiting.requestId, waiting.requestId);
     const routed =
       !row || usesHostLaunch(row.provider)
         ? await context.dockerControls?.invoke(
@@ -137,7 +123,12 @@ export function registerStatusTools(
               ...(promptId && !waiting ? { prompt_id: promptId } : {}),
               ...(recorded ? { recorded: true } : {}),
             },
-            signal ? { signal } : undefined,
+            signal
+              ? {
+                  signal,
+                  onVisible: (status) => options.onVisible?.({ ...status, providerExpiresAt: null, prompt: null }),
+                }
+              : undefined,
           )
         : undefined;
     const queuePatch = waiting
@@ -153,11 +144,11 @@ export function registerStatusTools(
         }
       : {};
     if (routed?.handled) {
-      const report = publicReport(routed.result as StatusReport);
+      const report = routed.result as StatusReport;
       return { ...report, ...logicalExpiry(report.expiresAt, context.now()), providerExpiresAt: null, ...queuePatch };
     }
+    if (signal && !row) throw new ToolError("not_found", `No sandbox with id '${sandboxId}' that you can see.`);
     const found = row ?? (await visible(sandboxId));
-    options.onVisible?.(found);
     const confirmedStop = hasConfirmedStop(found);
     const fenced = found.status === "deleted" || isStatusReadFenced(found);
     const enrolled = found.status === "ready" || found.status === "running";
@@ -188,7 +179,7 @@ export function registerStatusTools(
         ...stopEvidence(found.status),
       };
     if (recorded) {
-      const report = publicReport(recordedStatus(found));
+      const report = recordedStatus(found);
       return {
         ...report,
         settled: report.settled && (jobReader?.settled ?? true),
@@ -196,7 +187,7 @@ export function registerStatusTools(
         statusMessage: `Recorded state only; use armada info ${sandboxId} --live for provider and prompt details.`,
       };
     }
-    const live = async (lift?: () => void) => {
+    const live = async () => {
       const storedProvider = stored ? context.storedProviders?.[found.provider] : undefined;
       const provider = fenced
         ? null
@@ -206,19 +197,19 @@ export function registerStatusTools(
           stored: storedProvider !== undefined,
           ...(signal ? { signal } : {}),
           ...(promptId ? { promptId } : {}),
-          ...(lift && !jobReader ? { onState: lift } : {}),
+          ...(options.onState && !jobReader ? { onState: options.onState } : {}),
           now: context.now(),
         }),
       );
       return {
-        ...publicReport(result),
+        ...result,
         settled: result.settled && (!jobReader || !currentTurn || jobReader.settled),
         ...logicalExpiry(result.expiresAt, context.now()),
         statusMessage: idlePauseMessage(result, context.now()),
         ...stopEvidence(result.status),
       };
     };
-    if (!budget || fenced) return live();
+    if (!signal || fenced) return live();
     const fallback = (statusMessage: string) => {
       const journal = jobReader?.journal;
       const open = journal?.promptId && journal.unfinished && (!promptId || promptId === journal.promptId);
@@ -233,37 +224,115 @@ export function registerStatusTools(
             }
           : null;
       return {
-        ...publicReport({ ...recordedStatus(found), prompt }),
+        ...recordedStatus(found),
+        prompt,
         settled: confirmedStop,
         ...logicalExpiry(found.expiresAt, context.now()),
         statusMessage,
         ...stopEvidence(found.status),
       };
     };
+    if (jobReader) options.onVisible?.(fallback(""));
+    if (!allowRecordedFallback) return live();
     try {
-      return (
-        (await withinBudget(budget, live)) ??
-        fallback(`Live details did not answer within ${LIVE_STATUS_BUDGET_MS / 1000} seconds; showing recorded state.`)
-      );
+      return await live();
     } catch (error) {
       if (jobReader || !(error instanceof ProviderError)) throw error;
       return fallback("Provider observation unavailable; showing recorded state.");
     }
   };
 
+  function observation(
+    args: { id: string; prompt_id?: string | undefined; recorded?: boolean | undefined },
+    timeoutMs?: number,
+  ) {
+    const ms = timeoutMs || LIVE_STATUS_BUDGET_MS;
+    const signal = context.liveStatusBudget?.(ms) ?? AbortSignal.timeout(ms);
+    const publicIds = new Map<string, string>();
+    let known: (StatusReport & ReturnType<typeof logicalExpiry>) | undefined;
+    const onVisible = (report: StatusReport) => {
+      known = {
+        ...report,
+        ...logicalExpiry(report.expiresAt, context.now()),
+        statusMessage: timeoutMs
+          ? "Wait deadline reached before live details were available. Showing recorded state."
+          : "Live details did not answer within 2 seconds; showing recorded state.",
+      };
+    };
+    const read = async () => {
+      const lookup = () => measure("sandbox_read", () => data.sandboxes.get(args.id));
+      const row = timeoutMs || signal.aborted ? await lookup() : await withinBudget(signal, lookup);
+      if (row && !usesHostLaunch(row.provider))
+        onVisible({ ...recordedStatus(row), settled: row.status === "deleted" || hasConfirmedStop(row) });
+      const observe = () =>
+        statusOf(args.id, args.prompt_id, {
+          row,
+          stored: timeoutMs === undefined && args.recorded === undefined,
+          recorded: args.recorded === true,
+          allowRecordedFallback: !timeoutMs && !args.recorded,
+          signal,
+          publicIds,
+          onVisible,
+          onState: (report) => {
+            known = {
+              ...report,
+              ...logicalExpiry(report.expiresAt, context.now()),
+              statusMessage: idlePauseMessage(report, context.now()),
+            };
+          },
+        });
+      if (timeoutMs) {
+        signal.throwIfAborted();
+        return observe();
+      }
+      const result = await withinBudget(signal, observe);
+      if (result) return result;
+      if (known) return known;
+      throw new VaultError("unavailable", "Sandbox status was unavailable before the deadline.");
+    };
+    const enrich = async <T extends StatusReport>(report: T) => {
+      const ids = [
+        ...(report.prompt ? [report.prompt.promptId] : []),
+        ...(report.usage?.turns.map((turn) => turn.promptId) ?? []),
+      ].filter((id) => !publicIds.has(id));
+      const map = ids.length && context.accountTurns?.publicPromptIds;
+      const [aliases, billingAccount, launch] = await Promise.all([
+        map ? withinBudget(signal, () => context.accountTurns!.publicPromptIds(caller, args.id, ids)) : undefined,
+        context.sandboxBillingAccount ? withinBudget(signal, () => context.sandboxBillingAccount!(args.id)) : undefined,
+        timeoutMs === undefined && data.sandboxes.launchTiming
+          ? withinBudget(signal, () => data.sandboxes.launchTiming!(args.id))
+          : undefined,
+      ]);
+      if (map || publicIds.size) {
+        const resolve = (id: string) => publicIds.get(id) ?? (map && !aliases ? undefined : (aliases?.get(id) ?? id));
+        if (report.prompt) {
+          const promptId = resolve(report.prompt.promptId);
+          report.prompt = promptId ? { ...report.prompt, promptId } : null;
+        }
+        if (report.usage)
+          report.usage = {
+            ...report.usage,
+            turns: report.usage.turns.flatMap((turn) => {
+              const promptId = resolve(turn.promptId);
+              return promptId ? [{ ...turn, promptId }] : [];
+            }),
+          };
+      }
+      return {
+        ...report,
+        ...(billingAccount !== undefined && { billingAccount }),
+        ...(launch !== undefined && { launch }),
+      };
+    };
+    return { signal, read, enrich, fallback: () => known };
+  }
+
   const readStatusTool = tool(
     "status",
     sandboxOperations.sandboxStatus.tool,
     async (args) => {
-      const [report, launch] = await Promise.all([
-        statusOf(args.id, args.prompt_id, {
-          stored: args.recorded === undefined,
-          allowRecordedFallback: true,
-          recorded: args.recorded === true,
-        }),
-        data.sandboxes.launchTiming?.(args.id),
-      ]);
-      return launch === undefined ? report : { ...report, launch };
+      const current = observation(args);
+      return current.enrich(await current.read());
     },
     true,
   );
@@ -271,30 +340,17 @@ export function registerStatusTools(
   const waitTool = tool(
     "wait",
     sandboxOperations.waitSandbox.tool,
-    (args) => {
+    async (args) => {
       const timeoutMs = (args.timeout_seconds ?? DEFAULT_WAIT_SECONDS) * 1000;
-      let visibleRow: SandboxView | undefined;
-      return waitSettled(
-        (signal) =>
-          statusOf(args.id, args.prompt_id, {
-            ...(signal ? { signal } : { allowRecordedFallback: true }),
-            onVisible: (row) => {
-              visibleRow = row;
-            },
-          }),
-        {
+      const current = observation(args, timeoutMs);
+      return current.enrich(
+        await waitSettled(current.read, {
           timeoutMs,
-          ...(timeoutMs && context.liveStatusBudget ? { budget: context.liveStatusBudget(timeoutMs) } : {}),
-          fallback: () =>
-            visibleRow && {
-              ...recordedStatus(visibleRow),
-              ...logicalExpiry(visibleRow.expiresAt, context.now()),
-              statusMessage: "Wait deadline reached before live details were available. Showing recorded state.",
-              settled: false,
-            },
+          budget: current.signal,
+          fallback: current.fallback,
           now: context.now,
           sleep: context.sleep,
-        },
+        }),
       );
     },
     true,
