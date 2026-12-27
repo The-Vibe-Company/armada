@@ -41,12 +41,23 @@ export function dockerStopPending(sandboxId: string, generation: string, require
       and stop.kind='stop' and stop.state in ('queued','leased') ${budget})`;
 }
 
-export function dockerLaunchDispatchAllowed(sandboxId: string, generation: string) {
+export function dockerLaunchDispatchAllowed(sandboxId: string, generation: string, scope: "all" | "durable" = "all") {
+  const grant = scope === "durable" ? "docker_issuer_fence" : "docker_actor_epoch";
   return `not exists(select 1 from public.jobs j where j.kind='launch' and j.sandbox_id=${sandboxId}
-           and j.generation=${generation} and j.outcome ? 'docker_actor_epoch'
+           and j.generation=${generation} and j.outcome ? '${grant}'
            and (j.deadline_at<=clock_timestamp() or j.attempts>j.max_attempts or j.state in ('failed','done') or not exists(
              select 1 from public.mcp_actor_epochs e where e.org_id=j.org_id and e.user_id=j.request_owner_id
                and e.epoch::text=j.outcome->>'docker_actor_epoch')))`;
+}
+
+export async function expireDurableDockerLaunch(tx: Sql, sandboxId: string, generation: string) {
+  await tx.query(
+    `update public.jobs j set deadline_at=least(j.deadline_at,clock_timestamp())
+     where j.kind='launch' and j.sandbox_id=$1 and j.generation=$2 and j.state in ('queued','leased')
+       and j.outcome ? 'docker_issuer_fence'
+       and exists(select 1 from public.sandboxes s where s.id=j.sandbox_id for update of s)`,
+    [sandboxId, generation],
+  );
 }
 
 export function jobRequestKey(orgId: string, kind: string, ownerId: string, key: string) {
@@ -1049,6 +1060,10 @@ export function createJobsStore(sql: Sql, encryptionKey?: string) {
            from (
              select kind, exists(select 1 from public.sandboxes s where s.id=jobs.sandbox_id and s.provider='boat') as boat_stop, case when kind = 'launch' and $6::jsonb is not null
                          then jsonb_build_object('result', $6::jsonb) ||
+                           case when outcome ? 'docker_issuer_fence'
+                                then jsonb_build_object('docker_actor_epoch', outcome->'docker_actor_epoch',
+                                                        'docker_issuer_fence', outcome->'docker_issuer_fence')
+                                else '{}'::jsonb end ||
                            case when outcome->'modal_machine' is null then '{}'::jsonb
                                 else jsonb_build_object('modal_machine', outcome->'modal_machine') end ||
                            case when $5 = 'queued' and outcome ? 'modal_handoff'

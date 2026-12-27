@@ -37,6 +37,7 @@ import { createRuntimeEnrolments } from "../src/runtime-enrolment.ts";
 import { createSandboxAccessServices } from "../src/sandbox-access-services.ts";
 import { createSandboxDockerDetail } from "../src/sandbox-docker-detail.ts";
 import { createFinishedDockerCleanup, requestSandboxFinish, selfFinishToken } from "../src/sandbox-finish.ts";
+import { publishRuntimeReadiness } from "../src/sandbox-lifecycle.ts";
 import { createSandboxOutputs } from "../src/sandbox-outputs.ts";
 import { runtimeWakes, SANDBOX_ADMISSION_WAKE } from "../src/wake-bus.ts";
 import { readWorkRecovery } from "../src/work-preservation.ts";
@@ -4457,8 +4458,20 @@ async function durableMailbox(initialized = false, snapshot = false) {
     return ((await response!.json()) as DockerHostPollResponse).job;
   };
   const evidence = () => sql.transaction!((tx) => store.durableCreateEvidence(tx, sandboxId, "1"));
+  const cancel = (generation = "1") => sql.transaction!((tx) => cancelDockerLaunchMailbox(tx, sandboxId, generation));
   const receipt = { requestId: a.generation, outcome: "completed" as const, machineId: "a".repeat(64) };
   const complete = (mailbox = store) => mailbox.complete(hostToken, installationId, receipt);
+  const reportAllocation = async () => {
+    const route = createDockerHostRoutes(store, async () => ({ ok: false }));
+    const reply = await route(
+      new Request("https://armada.example/api/docker-host/results", {
+        method: "POST",
+        headers: { authorization: `Bearer ${hostToken}`, [DOCKER_HOST_PROTOCOL_HEADER]: String(DOCKER_HOST_PROTOCOL) },
+        body: JSON.stringify({ installationId, ...receipt }),
+      }),
+    );
+    return reply?.status;
+  };
   const volume = async () =>
     (
       await sql.query<{ initialized: boolean }>(
@@ -4466,7 +4479,7 @@ async function durableMailbox(initialized = false, snapshot = false) {
         [actorId],
       )
     ).rows[0]!.initialized;
-  return { ...a, actorId, launch, create, poll, evidence, complete, receipt, volume };
+  return { ...a, actorId, launch, create, poll, evidence, cancel, complete, reportAllocation, receipt, volume };
 }
 
 test("durable mailbox negotiates support before a held poll, skips legacy daemons and preserves replay bytes", async () => {
@@ -4566,18 +4579,15 @@ test("durable mailbox rechecks the host drain under lock before pickup", async (
   await denied(a.complete());
 });
 
-test("durable mailbox keeps the original initialization grant and snapshot through bootstrap and removal", async () => {
-  const a = await durableMailbox(false, true);
-  await a.poll();
-  await a.create();
-  const first = await a.poll();
-  expect(first?.request.snapshot?.id).toBe(a.request.source.ref);
-  await a.complete();
-  const ticket = await createRuntimeEnrolments(sql, key, { allowDockerIssue: true }).issue({
-    sandboxId: a.sandboxId,
-    ownerId: a.owner.userId,
-    configuration: { durableActor: { actorId: a.actorId, stateDir: "/var/lib/state" } },
-  });
+async function durableBootstrap(a: Awaited<ReturnType<typeof durableMailbox>>) {
+  const authority = createRuntimeEnrolments(sql, key, { allowDockerIssue: true });
+  const issue = () =>
+    authority.issue({
+      sandboxId: a.sandboxId,
+      ownerId: a.owner.userId,
+      configuration: { durableActor: { actorId: a.actorId, stateDir: "/var/lib/state" } },
+    });
+  const ticket = await issue();
   const adapter = store.machine({
     actor: a.owner,
     hostId: a.hostId,
@@ -4590,7 +4600,29 @@ test("durable mailbox keeps the original initialization grant and snapshot throu
   });
   const target = { sandboxId: a.sandboxId, generation: 1, machineId: a.receipt.machineId };
   const bindingRef = createHash("sha256").update(ticket.enrolmentToken).digest("hex");
-  await expect(adapter.bootstrap({ ...target, bindingRef })).rejects.toThrow("outcome is pending");
+  const bootstrap = () => adapter.bootstrap({ ...target, bindingRef });
+  const enrol = async () =>
+    (
+      await authority.route(
+        new Request("https://armada.example/api/runtime/enrol", {
+          method: "POST",
+          headers: { authorization: `Bearer ${ticket.enrolmentToken}` },
+        }),
+      )
+    )?.status;
+  const report = () => authority.withBootstrap(ticket.enrolmentToken, async () => undefined);
+  return { adapter, target, bootstrap, enrol, issue, report };
+}
+
+test("durable mailbox keeps the original initialization grant and snapshot through bootstrap and removal", async () => {
+  const a = await durableMailbox(false, true);
+  await a.poll();
+  await a.create();
+  const first = await a.poll();
+  expect(first?.request.snapshot?.id).toBe(a.request.source.ref);
+  await a.complete();
+  const { adapter, target, bootstrap } = await durableBootstrap(a);
+  await expect(bootstrap()).rejects.toThrow("outcome is pending");
   expect((await a.poll("0"))?.operation).toBeUndefined();
   const boot = await a.poll();
   expect(boot?.operation).toBe("bootstrap");
@@ -4617,13 +4649,165 @@ test("durable mailbox honors a downgrade while held and never initializes an exi
   expect(await a.evidence()).toBe("uncertain");
 });
 
+test("a held poll after a downgrade skips a durable create and delivers the following ordinary job", async () => {
+  const a = await durableMailbox();
+  const ordinary = await machineCreateFixture({ ...a, memberId: a.backupAdmin });
+  const held = await a.poll("1", async () => {
+    await a.create();
+    expect(await store.poll(a.hostToken, a.installationId)).toBeNull();
+    await store.submitMachineCreate(ordinary.owner, ordinary.request);
+  });
+  expect(held?.requestId).toBe(ordinary.generation);
+  expect(held?.request.durableVolume).toBeUndefined();
+  expect((await store.list(a.actor))[0]?.running).toBe(2);
+  await denied(a.create());
+  await denied(a.complete());
+  await store.complete(a.hostToken, a.installationId, { requestId: ordinary.generation, outcome: "completed" });
+  expect(await store.mayHaveWork(a.hostToken, a.installationId, false, [], true, false, true, false, true)).toBe(false);
+  expect((await a.poll())?.requestId).toBe(a.generation);
+  expect((await store.list(a.actor))[0]?.running).toBe(2);
+});
+
+test("a cancelled durable create keeps a late ACK for cleanup without reopening the authorized launch", async () => {
+  const a = await durableMailbox();
+  await a.poll();
+  await a.create();
+  expect((await a.poll())?.requestId).toBe(a.generation);
+  const { bootstrap, target, adapter, enrol } = await durableBootstrap(a);
+  await a.cancel();
+  expect(await a.evidence()).toBe("uncertain");
+  expect(await a.reportAllocation()).toBe(200);
+  expect(await a.reportAllocation()).toBe(200);
+  expect(await a.evidence()).toEqual({ machineId: target.machineId });
+  expect(await a.volume()).toBe(true);
+  expect((await store.list(a.actor))[0]?.running).toBe(1);
+  await denied(bootstrap());
+  await denied(a.create());
+  expect(await enrol()).toBe(401);
+  expect(await a.poll()).toBeNull();
+  expect((await lifecycle(a.sandboxId))?.status).toBe("starting");
+  await expect(adapter.stop({ ...target, retain: false })).rejects.toThrow("outcome is unknown");
+  expect((await a.poll())?.operation).toBe("stop");
+});
+
+test("a runtime enrolled before cancellation cannot publish readiness from a late durable create ACK", async () => {
+  const a = await durableMailbox();
+  await a.poll();
+  await a.create();
+  await a.poll();
+  const { enrol } = await durableBootstrap(a);
+  expect(await enrol()).toBe(200);
+  expect((await lifecycle(a.sandboxId))?.status).toBe("starting");
+  await a.cancel();
+  expect(await a.reportAllocation()).toBe(200);
+  expect(await sql.transaction!((tx) => publishRuntimeReadiness(tx, a.sandboxId, "1", "bootstrap"))).toBe("skipped");
+  expect((await lifecycle(a.sandboxId))?.status).toBe("starting");
+});
+
+test("a cancelled durable bootstrap cannot register its runtime or replay after a late success", async () => {
+  const a = await durableMailbox();
+  await a.poll();
+  await a.create();
+  await a.poll();
+  await a.complete();
+  const { bootstrap, enrol, issue, report } = await durableBootstrap(a);
+  await expect(bootstrap()).rejects.toThrow("outcome is pending");
+  const boot = await a.poll();
+  expect(boot?.operation).toBe("bootstrap");
+  await a.cancel();
+  await store.complete(a.hostToken, a.installationId, { requestId: boot!.requestId, outcome: "completed" });
+  await expect(report()).rejects.toThrow("runtime_enrolment_denied");
+  expect(await enrol()).toBe(401);
+  await denied(bootstrap());
+  await expect(issue().then(() => undefined)).rejects.toThrow("runtime_enrolment_denied");
+  expect((await lifecycle(a.sandboxId))?.status).toBe("starting");
+});
+
+async function claimDurableLaunch(launch: string) {
+  const jobs = createJobsStore(sql, key);
+  const worker = randomUUID();
+  await sql.query("update jobs set run_after='-infinity' where id=$1", [launch]);
+  const claim = (await jobs.claim("launch", worker, 30, 8))!;
+  expect(claim.id).toBe(launch);
+  expect(await jobs.inspect(claim, worker)).toBe("dispatch");
+  return { jobs, claim, worker };
+}
+
+test("settling a cancelled durable launch with a result cannot reactivate its runtime ticket", async () => {
+  const a = await durableMailbox();
+  const { jobs, claim, worker } = await claimDurableLaunch(a.launch);
+  await a.poll();
+  await a.create();
+  await a.poll();
+  const { enrol } = await durableBootstrap(a);
+  await a.cancel();
+  expect(await jobs.inspect(claim, worker)).toBe("reconcile");
+  await a.complete();
+  expect(await jobs.complete(claim, worker, { status: "fail", reason: "docker_launch_inactive", outcome: {} })).toBe(
+    true,
+  );
+  expect(await enrol()).toBe(401);
+  expect((await lifecycle(a.sandboxId))?.status).toBe("starting");
+});
+
+test.each(["pickup denial", "host revocation"] as const)(
+  "a durable pickup cancelled by %s stays fenced when the pending stop fails",
+  async (reason) => {
+    const a = await durableMailbox();
+    const { jobs, claim, worker } = await claimDurableLaunch(a.launch);
+    await a.poll();
+    await a.create();
+    expect((await a.poll())?.requestId).toBe(a.generation);
+    const stop = await jobs.enqueue(
+      "stop",
+      a.sandboxId,
+      1,
+      randomUUID(),
+      { expired: true },
+      {
+        orgId: a.owner.orgId,
+        deadline: new Date(Date.UTC(2099, 0, 1)),
+        maxAttempts: 1,
+      },
+    );
+    if (reason === "host revocation") await store.revoke(a.actor, a.hostId);
+    else expect(await a.poll()).toBeNull();
+    expect((await lifecycle(a.sandboxId))?.status).toBe("starting");
+    await sql.query("update jobs set state='failed' where id=$1", [stop]);
+    expect(await a.reportAllocation()).toBe(200);
+    expect(await a.evidence()).toEqual({ machineId: a.receipt.machineId });
+    expect(await jobs.inspect(claim, worker)).toBe("reconcile");
+    await denied(a.create());
+  },
+);
+
+test("durable cancellation before mailbox insertion is transactional and generation specific", async () => {
+  const a = await durableMailbox();
+  await a.poll();
+  await a.cancel("2");
+  const failure = new Error("interrupted");
+  await expect(
+    sql.transaction!(async (tx) => {
+      await cancelDockerLaunchMailbox(tx, a.sandboxId, "1");
+      throw failure;
+    }),
+  ).rejects.toBe(failure);
+  const interrupted = failDockerJobCommit(a.generation, null);
+  await expect(interrupted.faultingStore.submitMachineCreate(a.owner, a.request)).rejects.toMatchObject({
+    cause: interrupted.failure,
+  });
+  await a.cancel();
+  await denied(a.create());
+  expect(await a.evidence()).toBe("undispatched");
+});
+
 test("durable mailbox fences an expired launch and stale evidence before pickup", async () => {
   const a = await durableMailbox();
   await a.poll();
   await a.create();
   await sql.query("update jobs set deadline_at='-infinity' where id=$1", [a.launch]);
   expect(await a.poll()).toBeNull();
-  await sql.transaction!((tx) => cancelDockerLaunchMailbox(tx, a.sandboxId, "1"));
+  await a.cancel();
   expect(await a.evidence()).toBe("undispatched");
   expect(await sql.transaction!((tx) => store.durableCreateEvidence(tx, a.sandboxId, "2"))).toBe("uncertain");
 });
@@ -4635,15 +4819,7 @@ test("durable mailbox accepts a picked-up create receipt after concurrent archiv
   await a.poll();
   await sql.query("update durable_agents set status='archived',generation=generation+1 where id=$1", [a.actorId]);
   await store.revoke(a.actor, a.hostId);
-  const route = createDockerHostRoutes(store, async () => ({ ok: false }));
-  const reply = await route(
-    new Request("https://armada.example/api/docker-host/results", {
-      method: "POST",
-      headers: { authorization: `Bearer ${a.hostToken}`, [DOCKER_HOST_PROTOCOL_HEADER]: String(DOCKER_HOST_PROTOCOL) },
-      body: JSON.stringify({ installationId: a.installationId, ...a.receipt }),
-    }),
-  );
-  expect(reply?.status).toBe(200);
+  expect(await a.reportAllocation()).toBe(200);
   expect(await a.evidence()).toEqual({ machineId: a.receipt.machineId });
   expect(await a.volume()).toBe(true);
   expect((await lifecycle(a.sandboxId))?.status).toBe("failed");
@@ -4659,7 +4835,7 @@ test("durable mailbox rolls back pickup before delivery and rejects ACKs on neve
     "insert into sandbox_launch_stages(sandbox_id,activation,stage,at) values($1,1,'provider_claimed',now()) on conflict do nothing",
     [a.sandboxId],
   );
-  await sql.transaction!((tx) => cancelDockerLaunchMailbox(tx, a.sandboxId, "1"));
+  await a.cancel();
   expect(await a.evidence()).toBe("undispatched");
   await denied(a.complete());
   expect(await a.volume()).toBe(false);
