@@ -2,11 +2,11 @@ import {
   GOLDEN_SELECT,
   type GoldenRow,
   isDockerImageReference,
-  isOfficialSandboxImageReference,
   mapGoldenRow,
   officialSandboxImage,
   type TemplateDefinition,
 } from "@armada/core";
+import { isOfficialSandboxImageReference } from "@armada/core/docker";
 import { capabilities } from "@armada/core/machine-capabilities";
 import { type Sql, VaultError } from "@armada/core/server";
 import { UUID } from "./control-input.ts";
