@@ -56,13 +56,7 @@ function fail(): never {
   throw new Error("missing receipt");
 }
 
-function fixture(
-  operation: Exclude<
-    Job["operation"],
-    "bootstrap" | "resume" | "buildSnapshot" | "deletePhysical" | "restore"
-  > = "create",
-  bootstrap?: BootstrapDescriptor,
-) {
+function fixture(operation: "create" | "stop" | "delete" = "create", bootstrap?: BootstrapDescriptor) {
   const job: Job = {
     requestId: crypto.randomUUID(),
     ...(bootstrap ? { operation: "bootstrap" as const, bootstrap } : { operation }),
@@ -142,6 +136,335 @@ function fixture(
     },
   };
 }
+
+function actorFixture() {
+  const f = fixture();
+  const durableVolume = { actorId: crypto.randomUUID(), mountPath: "/data", initialize: true };
+  const request = { ...f.job.request, durableVolume };
+  const create = { operation: "create", requestId: request.generation, request } as const;
+  const wake = () => {
+    const generation = crypto.randomUUID();
+    return { ...create, requestId: generation, request: { ...request, generation, sandboxId: crypto.randomUUID() } };
+  };
+  const archive = {
+    operation: "deleteDurableVolume",
+    requestId: dockerMachineJobId(request.generation, "deleteDurableVolume"),
+    request,
+  } as const;
+  const machineId = "a".repeat(64);
+  const initializations: boolean[] = [];
+  const outcomes: string[] = [];
+  f.executor.create = async (input) => {
+    initializations.push(input.durableVolume?.initialize ?? fail());
+    return { machineId, expiresAt: 60_000 };
+  };
+  f.api.result = async (_ledger, receipt) => {
+    outcomes.push(receipt.outcome ?? fail());
+  };
+  const run = (job: Job | null, store = f.store) =>
+    tick(store, { ...f.api, poll: async () => ({ job }) }, f.executor, false, () => 1);
+  const compact = async () => {
+    const state = await f.store.load();
+    compactReceipts(state, COMPACTION_BYTES);
+    await f.store.save(state);
+  };
+  return { ...f, create, wake, archive, machineId, run, compact, initializations, outcomes };
+}
+
+test.each([true, false])(
+  "an interrupted create replays without initialization authority (state present %s)",
+  async (present) => {
+    const f = actorFixture();
+    const allocate = f.executor.create;
+    f.executor.create = async (request) => {
+      const result = await allocate(request);
+      if (!request.durableVolume?.initialize && !present) throw new DockerMachineError("ownership_mismatch");
+      return result;
+    };
+    const store: Store = {
+      load: f.store.load,
+      save: async (state) => {
+        if (state.receipts[0]?.outcome) throw Error("interrupted");
+        await f.store.save(state);
+      },
+    };
+    await expect(f.run(f.create, store)).rejects.toThrow("interrupted");
+    expect(f.outcomes).toEqual([]);
+    await f.run(f.create);
+    await f.run(f.create);
+    expect(f.initializations).toEqual([true, false]);
+    expect(f.state().receipts[0]?.request).toEqual(f.create.request);
+    expect(f.outcomes).toEqual(present ? ["completed", "completed"] : ["failed", "failed"]);
+    f.executor.delete = async () => {};
+    await f.run({ request: f.create.request, operation: "delete", requestId: crypto.randomUUID() });
+    await f.compact();
+    await f.run(f.wake());
+    expect(f.initializations).toEqual([true, false, false]);
+    expect(f.outcomes.at(-1)).toBe(present ? "completed" : "failed");
+  },
+);
+
+test.each([true, false])(
+  "durable actor identity and initialization survive HOME removal (compact %s)",
+  async (compact) => {
+    const f = actorFixture();
+    const { request } = f.create;
+    f.executor.delete = async () => {};
+    await f.run(f.create);
+    await f.run({ request, operation: "delete", requestId: crypto.randomUUID() });
+    if (compact) {
+      await f.compact();
+      expect(f.state().receipts).toHaveLength(0);
+    }
+    await f.run(f.create);
+    for (const change of [{ actorId: crypto.randomUUID() }, { mountPath: "/other" }, { initialize: false }]) {
+      const changed = { ...request, durableVolume: { ...request.durableVolume, ...change } };
+      await expect(f.run({ ...f.create, request: changed })).rejects.toThrow();
+      await expect(f.run({ ...f.archive, request: changed })).rejects.toThrow();
+    }
+    const wake = f.wake();
+    const allocate = f.executor.create;
+    f.executor.create = async (input) => {
+      await allocate(input);
+      throw new DockerMachineError("ownership_mismatch");
+    };
+    await f.run(wake);
+    await f.run(wake);
+    expect(f.initializations).toEqual([true, false]);
+    expect(f.outcomes).toEqual(["completed", "completed", "completed", "failed", "failed"]);
+  },
+);
+
+test("actor bootstrap requires a confirmed create for this generation", async () => {
+  const f = actorFixture();
+  const { request } = f.create;
+  f.state().receipts.push(f.create);
+  let starts = 0;
+  f.executor.startRuntime = async () => {
+    starts++;
+  };
+  await f.run({
+    request,
+    operation: "bootstrap",
+    requestId: dockerMachineJobId(request.generation, "bootstrap"),
+    bootstrap: bootstrapDescriptor(),
+  });
+  expect(starts).toBe(0);
+  expect(f.outcomes).toEqual(["failed"]);
+});
+
+test("actor bootstrap and stop retain the complete original snapshot binding", async () => {
+  const f = actorFixture();
+  const snapshot = { id: crypto.randomUUID(), ownerId: crypto.randomUUID(), visibility: "private" as const };
+  const omitted = { ...f.create.request, image: `sha256:${"f".repeat(64)}` };
+  const request = { ...omitted, snapshot };
+  const boot = {
+    operation: "bootstrap",
+    requestId: dockerMachineJobId(request.generation, "bootstrap"),
+    bootstrap: bootstrapDescriptor(),
+    request,
+  } as const;
+  const stop = { operation: "stop", requestId: crypto.randomUUID(), request } as const;
+  const inputs: unknown[] = [];
+  f.executor.startRuntime = f.executor.stop = async (input) => {
+    inputs.push(input);
+  };
+  await f.run({ ...f.create, request });
+  for (const job of [boot, stop]) {
+    await expect(f.run({ ...job, request: omitted })).rejects.toThrow("Changed machine generation");
+    await f.run(job);
+  }
+  expect(inputs).toEqual([request, request]);
+});
+
+test("the mailbox serializes one actor across sandboxes and refuses a second attached writer", async () => {
+  const f = actorFixture();
+  const other = f.wake();
+  let polls = 0;
+  let done = false;
+  const release = Promise.withResolvers<void>();
+  const allocate = f.executor.create;
+  f.executor.create = async (request) => {
+    await release.promise;
+    return allocate(request);
+  };
+  f.api.poll = async () => ({ job: ++polls === 1 ? f.create : other, held: true });
+  await runJobs(f.store, f.api, f.executor, {
+    stopping: () => done,
+    now: () => 1,
+    sleep: async () => {
+      release.resolve();
+    },
+    beforeTick: async () => {
+      if (polls === 2) {
+        done = true;
+        release.resolve();
+      }
+    },
+  });
+  expect(f.state().receipts).toHaveLength(1);
+  await f.run(other);
+  expect(f.outcomes).toEqual(["completed", "failed"]);
+  expect(f.initializations).toEqual([true]);
+});
+
+test("a pending create cannot revive a physically deleted generation or its TTL after restart", async () => {
+  const f = actorFixture();
+  f.state().receipts.push(f.create);
+  f.executor.delete = async () => {};
+  await f.run({ operation: "delete", request: f.create.request, requestId: crypto.randomUUID() });
+  await f.compact();
+  await f.run(f.create);
+  expect(f.initializations).toEqual([]);
+  expect(f.outcomes).toEqual(["completed", "failed"]);
+  expect(f.state().activeTtl).toEqual([]);
+});
+
+test("an uncertain HOME delete is not proof of detachment for archive", async () => {
+  const f = actorFixture();
+  f.executor.delete = async () => {
+    throw new DockerMachineError("docker_failed");
+  };
+  let calls = 0;
+  f.executor.deleteDurableVolume = async () => {
+    calls++;
+  };
+  await f.run(f.create);
+  const cleanup = { operation: "delete", request: f.create.request, requestId: crypto.randomUUID() } as const;
+  await expect(f.run(cleanup)).rejects.toThrow("docker_failed");
+  await expect(f.run(f.archive)).rejects.toThrow("Unverified");
+  expect(calls).toBe(0);
+});
+
+test("pressure cleanup only removes HOME and archive still verifies the detached volume after compaction", async () => {
+  const f = actorFixture();
+  const effects: string[] = [];
+  f.executor.diskFreeBytes = async () => 0;
+  f.executor.isStopped = async () => true;
+  f.executor.deleteStopped = async () => {
+    effects.push("HOME");
+  };
+  f.api.cleaned = async () => {
+    effects.push("cleaned");
+  };
+  f.executor.deleteDurableVolume = async () => {
+    effects.push("verify");
+    throw new DockerMachineError("ownership_mismatch");
+  };
+  await f.run(f.create);
+  await f.run(null);
+  await f.compact();
+  expect(effects).toEqual(["HOME", "cleaned"]);
+  await f.run(f.archive);
+  await f.run(f.archive);
+  expect(effects).toEqual(["HOME", "cleaned", "verify"]);
+  expect(f.outcomes).toEqual(["completed", "failed", "failed"]);
+});
+
+test("archive requires the exact removed machine and a dedicated request identity", async () => {
+  const f = actorFixture();
+  const { request } = f.create;
+  const mutations: unknown[] = [];
+  f.executor.stop = async (_request, machineId) => ({ machineId });
+  f.executor.delete = async (_request, target) => {
+    mutations.push(target);
+  };
+  f.executor.deleteDurableVolume = async (input) => {
+    mutations.push(input);
+  };
+  await expect(f.run(f.archive)).rejects.toThrow();
+  await f.run(f.create);
+  await expect(f.run(f.archive)).rejects.toThrow();
+  await f.run({ request, operation: "stop", requestId: crypto.randomUUID() });
+  await expect(f.run(f.archive)).rejects.toThrow();
+  await f.run({ request, operation: "deletePhysical", requestId: crypto.randomUUID(), machineId: f.machineId });
+  await f.compact();
+  await expect(f.run({ ...f.archive, requestId: crypto.randomUUID() })).rejects.toThrow();
+  expect(mutations).toEqual([{ scope: "physical-only", machineId: f.machineId }]);
+  await f.run(f.archive);
+  expect(mutations[1]).toEqual(request);
+  expect(f.state().activeTtl).toEqual([]);
+  expect(f.state().cleanupGenerations).toBeUndefined();
+  await f.run(f.wake());
+  expect(f.outcomes.at(-1)).toBe("failed");
+  expect(f.initializations).toEqual([true]);
+});
+
+test("archive rechecks uncertain removal, persists before ACK and replays its compacted receipt", async () => {
+  const f = actorFixture();
+  f.executor.delete = async () => {};
+  await f.run(f.create);
+  await f.run({ request: f.create.request, operation: "delete", requestId: crypto.randomUUID() });
+  await f.compact();
+  let calls = 0;
+  f.executor.deleteDurableVolume = async () => {
+    if (++calls === 1) throw new DockerMachineError("docker_failed");
+  };
+  await expect(f.run(f.archive)).rejects.toThrow("docker_failed");
+  expect(f.state().receipts[0]?.outcome).toBeUndefined();
+  const results: unknown[] = [];
+  f.api.result = httpApi((async (_url, init) => {
+    results.push(JSON.parse(String(init?.body)));
+    if (results.length === 1) throw Error("lost ACK");
+    return new Response(null, { status: 204 });
+  }) as typeof fetch).result;
+  await expect(f.run(f.archive)).rejects.toThrow("lost ACK");
+  expect(f.state().receipts[0]?.outcome).toBe("completed");
+  await f.run(f.archive);
+  await f.compact();
+  expect(f.state().receipts).toHaveLength(0);
+  await f.run(f.archive);
+  expect(calls).toBe(2);
+  expect(results).toEqual(
+    Array(3).fill({ installationId: f.state().installationId, requestId: f.archive.requestId, outcome: "completed" }),
+  );
+  const changed = { ...f.archive.request.durableVolume, initialize: false };
+  await expect(f.run({ ...f.archive, request: { ...f.archive.request, durableVolume: changed } })).rejects.toThrow();
+});
+
+test("saved actor requests and retained cleanup use the strict machine codec on restart", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "armada-actor-ledger-"));
+  try {
+    const f = actorFixture();
+    const store = await fileStore(directory);
+    await store.save(f.state());
+    await f.run(f.create, store);
+    const ledger = await (await fileStore(directory)).load();
+    const receipt = ledger.receipts[0] ?? fail();
+    f.executor.delete = async () => {};
+    await f.run({ request: receipt.request, operation: "delete", requestId: crypto.randomUUID() }, store);
+    const deleted = await store.load();
+    compactReceipts(deleted, COMPACTION_BYTES);
+    await store.save(deleted);
+    let archives = 0;
+    f.executor.deleteDurableVolume = async () => {
+      archives++;
+    };
+    await f.run(f.archive, await fileStore(directory));
+    const archived = await store.load();
+    compactReceipts(archived, COMPACTION_BYTES);
+    await store.save(archived);
+    await f.run(f.archive, await fileStore(directory));
+    expect(archives).toBe(1);
+    const retired = structuredClone(archived.retired) ?? fail();
+    retired[0]![16] = { actorId: crypto.randomUUID() };
+    const request = { ...receipt.request, durableVolume: { ...f.create.request.durableVolume, extra: true } };
+    for (const change of [
+      { receipts: [], retired },
+      { receipts: [{ ...receipt, cleaned: "false" }] },
+      { receipts: [{ ...receipt, request }] },
+      { receipts: [{ ...receipt, operation: "resume" }] },
+      { receipts: [{ ...receipt, operation: "deleteDurableVolume", request: f.job.request }] },
+      { retention: [{ requestId: receipt.requestId, deadline: 2, request }] },
+    ]) {
+      await writeFile(join(directory, "state.json"), JSON.stringify({ ...ledger, ...change }));
+      const restarted = await fileStore(directory);
+      await expect(restarted.load().then(() => true)).rejects.toThrow();
+    }
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
 
 test("shutdown discards a late held poll and leaves the same request replayable after restart", async () => {
   const f = fixture();
@@ -1325,6 +1648,7 @@ test("HTTP registration is single-use and host credentials remain in authorizati
       "content-type": "application/json",
       "x-armada-docker-host-protocol": "1",
       "x-armada-docker-host-delete-physical": "1",
+      "x-armada-durable-volume": "1",
       "x-armada-docker-host-create-bootstrap": "1",
       "x-armada-docker-host-machine-bootstrap": "1",
       "x-armada-docker-host-restore": "1",
@@ -3075,6 +3399,7 @@ test("a saturated heartbeat uses a short poll without requesting restore deliver
     Object.assign(
       async (_url: string | URL | Request, init?: RequestInit) => {
         const headers = new Headers(init?.headers);
+        expect(headers.get("x-armada-durable-volume")).toBe("1");
         expect(headers.get("x-armada-docker-host-restore")).toBeNull();
         expect(headers.get("x-armada-docker-host-restore-recovery")).toBe("1");
         const body = JSON.parse(String(init?.body));
