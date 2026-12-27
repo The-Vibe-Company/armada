@@ -34,10 +34,11 @@ import {
   type Api,
   COMPACTION_BYTES,
   compactReceipts,
+  parseLedger,
   type State,
   type Store,
+  serializeLedger,
   serverOrigin,
-  validateLedger,
   validId,
   validToken,
 } from "./daemon.ts";
@@ -101,16 +102,14 @@ export async function fileStore(directory: string, platform = process.platform, 
         stat.size > MAX_STATE_BYTES
       )
         throw new Error("Unsafe host state");
-      const state: State = JSON.parse(await file.readFile("utf8"));
+      const state = parseLedger(await file.readFile("utf8"));
       if (
         serverOrigin(state.server) !== state.server ||
         !validId(state.installationId) ||
         !validId(state.hostId) ||
-        !validToken(state.hostToken) ||
-        !Array.isArray(state.receipts)
+        !validToken(state.hostToken)
       )
         throw new Error("Invalid host state");
-      validateLedger(state);
       validated = `${stat.dev}:${stat.ino}:${stat.ctimeMs}`;
       return state;
     } finally {
@@ -136,10 +135,10 @@ export async function fileStore(directory: string, platform = process.platform, 
     },
     async save(state) {
       writable();
-      let serialized = JSON.stringify(state);
+      let serialized = serializeLedger(state);
       if (state.cleanupLimit === undefined || Buffer.byteLength(serialized) >= COMPACTION_BYTES) {
         compactReceipts(state, Buffer.byteLength(serialized));
-        serialized = JSON.stringify(state);
+        serialized = serializeLedger(state);
       }
       if (Buffer.byteLength(serialized) > MAX_STATE_BYTES) throw new Error("Host state capacity reached");
       const current = await identity();

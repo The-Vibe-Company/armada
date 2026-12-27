@@ -860,6 +860,180 @@ test("the ordinary delete compactor still writes the 09d4560be record", () => {
   expect(state.retired).toEqual([retiredBy09d4560be]);
 });
 
+async function compactAs09d4560be(directory: string) {
+  const path = join(directory, "state.json");
+  const disk: State = JSON.parse(await readFile(path, "utf8"));
+  for (const receipt of disk.receipts) {
+    if (receipt.operation === "create" && receipt.outcome === "failed") receipt.cleaned = true;
+    delete receipt.request.durableVolume;
+  }
+  for (const retained of disk.retention ?? []) retained.deleted = true;
+  disk.receipts.push({ ...legacyDelete(2), outcome: "completed" });
+  compactReceipts(disk, COMPACTION_BYTES);
+  expect(disk.retired?.at(-1)).toEqual(retiredBy09d4560be);
+  await writeFile(path, JSON.stringify(disk));
+}
+
+test.each(["sleep", "archive", "failed create"])(
+  "old daemon compaction after %s preserves removal proof and exact archive replay",
+  async (phase) => {
+    const directory = await mkdtemp(join(tmpdir(), "armada-actor-downgrade-"));
+    try {
+      const f = actorFixture();
+      const store = await fileStore(directory);
+      await store.save(f.state());
+      let archives = 0;
+      f.executor.deleteDurableVolume = async () => {
+        archives++;
+      };
+      f.executor.stop = f.executor.delete = async () => {};
+      if (phase === "failed create")
+        f.executor.create = async () => {
+          throw new DockerMachineError("image_unavailable");
+        };
+      await f.run(f.create, store);
+      if (phase !== "failed create") {
+        await f.run({ request: f.create.request, operation: "stop", requestId: crypto.randomUUID() }, store);
+        await f.run(f.cleanup, store);
+        if (phase === "archive") await f.run(f.archive, store);
+      }
+      const before = await store.load();
+      await compactAs09d4560be(directory);
+      const reopened = await fileStore(directory);
+      const after = await reopened.load();
+      expect(after.receipts).toEqual(before.receipts);
+      expect(after.activeTtl).toEqual(before.activeTtl);
+      if (phase === "failed create") {
+        await expect(f.run(f.archive, reopened)).rejects.toThrow("Unverified");
+        await f.run(f.cleanup, reopened);
+      }
+      await f.run(f.archive, reopened);
+      const compacted = await reopened.load();
+      compactReceipts(compacted, COMPACTION_BYTES);
+      await reopened.save(compacted);
+      await f.run(f.archive, reopened);
+      expect(archives).toBe(1);
+      await f.run(legacyDelete(2), reopened);
+      expect(f.outcomes.slice(-3)).toEqual(["completed", "completed", "completed"]);
+      const changed = { ...f.archive.request, ttlSeconds: 61 };
+      await expect(f.run({ ...f.archive, request: changed }, reopened)).rejects.toThrow("Changed retired host job");
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  },
+);
+
+test("full actor receipts block legacy replay and count toward both admission limits", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "armada-actor-capacity-"));
+  try {
+    const f = actorFixture();
+    const store = await fileStore(directory);
+    const state = f.state();
+    state.receipts.push(f.create, { ...f.cleanup, outcome: "completed" });
+    await store.save(state);
+    const disk: State = JSON.parse(await readFile(join(directory, "state.json"), "utf8"));
+    expect(disk.receipts.length + (disk.retired?.length ?? 0)).toBe(2);
+    expect(disk.cleanupLimit).toBe(state.cleanupLimit);
+    expect(disk.receipts).toEqual([]);
+    const { sandboxId, generation } = f.create.request;
+    const key = createHash("sha256")
+      .update(JSON.stringify([sandboxId, generation]))
+      .digest("hex");
+    for (const receipt of state.receipts) {
+      const record = disk.retired?.find((row) => row[0] === receipt.requestId) ?? fail();
+      expect(record[1]).not.toMatch(/^[a-f0-9]{64}$/);
+      expect(record[2]).toBe(key);
+      expect(typeof record[3]).not.toBe("string");
+      expect(record[4]).toBeUndefined();
+      expect(record[5]).toBeUndefined();
+    }
+    expect((await store.load()).receipts).toEqual(state.receipts);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test.each([true, false])(
+  "old compaction preserves mixed receipt order, actor retention and physical expiry (TTL list present %j)",
+  async (hasTtl) => {
+    const directory = await mkdtemp(join(tmpdir(), "armada-actor-expiry-"));
+    try {
+      const f = actorFixture();
+      const store = await fileStore(directory);
+      const live = { ...f.create, outcome: "completed", physicalExpiresAt: 60_000 } as const;
+      const pending = actorFixture().create;
+      const ordinary = { ...fixture().job, operation: "create", outcome: "completed" } as const;
+      const retained = { requestId: pending.requestId, request: pending.request, deadline: 120_000 };
+      const state = f.state();
+      state.receipts.push({ ...legacyDelete(1), outcome: "completed" }, live, ordinary, pending);
+      state.retention = [{ requestId: ordinary.requestId, request: ordinary.request, deadline: 100_000 }, retained];
+      const active = [live.requestId, ordinary.requestId, pending.requestId];
+      if (hasTtl) state.activeTtl = [pending.requestId, live.requestId, ordinary.requestId];
+      await store.save(state);
+      await compactAs09d4560be(directory);
+      const reopened = await fileStore(directory);
+      const after = await reopened.load();
+      expect(after.receipts).toEqual([live, ordinary, pending]);
+      expect(after.retention).toEqual([{ ...state.retention[0]!, deleted: true }, retained]);
+      expect(after.activeTtl).toEqual(state.activeTtl ?? active);
+      let now = 59_999;
+      const expiry = createPhysicalExpirySweep(reopened, f.executor, () => now);
+      await expiry.sweep();
+      await expiry.drain();
+      expect(f.swept).toEqual([ordinary.request.generation, pending.request.generation]);
+      now++;
+      await expiry.sweep();
+      await expiry.drain();
+      expect(f.swept).toContain(live.request.generation);
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  },
+);
+
+test("reassembly rejects malformed actor entries, duplicate identities and conflicting generation bindings", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "armada-actor-identity-"));
+  try {
+    const f = actorFixture();
+    const store = await fileStore(directory);
+    const { request, requestId } = f.create;
+    const retained = { request, requestId, deadline: 60_000 };
+    await store.save({ ...f.state(), receipts: [f.create], retention: [retained] });
+    const path = join(directory, "state.json");
+    const disk = JSON.parse(await readFile(path, "utf8"));
+    const [record] = disk.retired;
+    const [id, marker, key] = record;
+    const changed = { ...request, durableVolume: { ...request.durableVolume, initialize: false } };
+    for (const change of [
+      { retired: [record, record] },
+      { retired: [[crypto.randomUUID(), marker, key, record[3]]] },
+      { retired: [[id, "other", key, record[3]]] },
+      { retired: [[id, marker, "b".repeat(64), record[3]]] },
+      { retired: [[id, marker, key, [f.create, [id]]]] },
+      { retired: [[id, marker, key, [{ ...f.create, cleaned: "true" }, []]]] },
+      { retired: [[id, marker, key, [{ ...f.create, request: { ...request, extra: true } }, []]]] },
+      { retired: [[id, marker, key, [f.create, []], "delete", "completed"]] },
+      { receipts: [{ ...f.create, request: f.job.request }] },
+      { actorRetention: {} },
+      { actorRetention: [[f.create, []]] },
+      { actorRetention: [[{ ...retained, deadline: "unknown" }, []]] },
+      {
+        actorRetention: [
+          [retained, []],
+          [retained, []],
+        ],
+      },
+      { actorRetention: [[{ ...retained, request: changed }, []]] },
+      { actorRetention: [[{ ...retained, request: f.job.request }, []]] },
+    ]) {
+      await writeFile(path, JSON.stringify({ ...disk, ...change }));
+      await expect(store.load().then(() => true)).rejects.toThrow();
+    }
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
 test("mixed legacy and actor journals fence late create and bootstrap after a delete-only restart", async () => {
   const directory = await mkdtemp(join(tmpdir(), "armada-actor-delete-"));
   try {

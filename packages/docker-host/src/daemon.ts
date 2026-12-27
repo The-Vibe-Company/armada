@@ -285,7 +285,12 @@ export function validateLedger(state: State) {
   if (
     (state.retired !== undefined && !Array.isArray(state.retired)) ||
     (state.retention !== undefined && !Array.isArray(state.retention)) ||
-    state.retention?.some((entry) => !flag(entry.deleted) || !flag(entry.cleanupAuthorized))
+    state.retention?.some(
+      (entry) =>
+        !flag(entry.deleted) ||
+        !flag(entry.cleanupAuthorized) ||
+        (entry.request.durableVolume && ("operation" in entry || !Number.isFinite(entry.deadline))),
+    )
   )
     invalid();
   for (const record of state.retired ?? []) {
@@ -400,6 +405,26 @@ function updateActiveTtl(state: State, receipt: Receipt): void {
     active.push(receipt.requestId);
   }
 }
+function initialActiveTtl(state: State) {
+  const initialized = { ...state, activeTtl: [] as string[] };
+  const terminal = new Set<string>();
+  const stopped = new Set<string>();
+  const resumed = new Set(state.receipts.filter((r) => r.operation === "resume").map((r) => generationKey(r.request)));
+  for (const retired of state.retired ?? []) {
+    if (retired[16]?.actorRefused) continue;
+    if ((retired[4] === "stop" || retired[4] === "delete") && retired[5] !== "completed") continue;
+    if (retired[4] === "stop") stopped.add(retired[2]);
+    else if (retired[4] !== "buildSnapshot" && retired[4] !== "deletePhysical" && retired[4] !== "deleteDurableVolume")
+      terminal.add(retired[2]);
+  }
+  for (const receipt of state.receipts) {
+    const key = generationKey(receipt.request);
+    if (terminal.has(key) || (stopped.has(key) && !resumed.has(key))) continue;
+    updateActiveTtl(initialized, receipt);
+  }
+  return initialized.activeTtl;
+}
+
 export async function register(store: Store, api: Api, server: string, token: string): Promise<void> {
   if (!validToken(token)) throw new Error("Invalid registration token");
   const origin = serverOrigin(server);
@@ -983,30 +1008,7 @@ async function admitLocked(
       await saveIfChanged();
     }
   }
-  if (!state.activeTtl) {
-    state.activeTtl = [];
-    const terminal = new Set<string>();
-    const stopped = new Set<string>();
-    const resumed = new Set(
-      state.receipts.filter((r) => r.operation === "resume").map((r) => generationKey(r.request)),
-    );
-    for (const retired of state.retired ?? []) {
-      if (retired[16]?.actorRefused) continue;
-      if ((retired[4] === "stop" || retired[4] === "delete") && retired[5] !== "completed") continue;
-      if (retired[4] === "stop") stopped.add(retired[2]);
-      else if (
-        retired[4] !== "buildSnapshot" &&
-        retired[4] !== "deletePhysical" &&
-        retired[4] !== "deleteDurableVolume"
-      )
-        terminal.add(retired[2]);
-    }
-    for (const receipt of state.receipts) {
-      const key = generationKey(receipt.request);
-      if (terminal.has(key) || (stopped.has(key) && !resumed.has(key))) continue;
-      updateActiveTtl(state, receipt);
-    }
-  }
+  state.activeTtl ??= initialActiveTtl(state);
   const id = state.activeTtl[0];
   const rotateTtl = state.activeTtl.length > 1;
   const dispatched = Boolean(options.dispatch && polled?.held);
@@ -1788,7 +1790,7 @@ async function admitJob({
     state.cleanupLimit ??= Math.max(17408, count + 1024);
     if (count >= (cleanup ? state.cleanupLimit : 16384))
       throw new Error("Host replay ledger capacity reached; retire installation");
-    if (!cleanup && Buffer.byteLength(JSON.stringify(state)) > 8 * 1024 * 1024)
+    if (!cleanup && Buffer.byteLength(serializeLedger(state)) > 8 * 1024 * 1024)
       throw new Error("Host admission capacity reached; cleanup remains available");
     const generation = state.receipts.filter(
       (r) => r.request.sandboxId === job.request.sandboxId && r.request.generation === job.request.generation,
@@ -1932,6 +1934,114 @@ function digest(value: string): string {
 function generationKey(request: { sandboxId: string; generation: string }): string {
   return digest(JSON.stringify([request.sandboxId, request.generation]));
 }
+
+type ActorRow<T> = [row: T, preceding: string[]];
+type Retained = NonNullable<State["retention"]>[number];
+type Retired = NonNullable<State["retired"]>[number];
+type StoredLedger = Omit<State, "retired"> & {
+  retired?: (Retired | [requestId: string, marker: "actor", generation: string, full: ActorRow<Receipt>])[];
+  actorRetention?: ActorRow<Retained>[];
+};
+
+function separateActors<T extends Receipt | Retained>(rows: T[], save: (actor: ActorRow<T>) => void) {
+  let preceding: string[] = [];
+  return rows.filter((row) => {
+    if (!row.request.durableVolume) {
+      preceding.push(row.requestId);
+      return true;
+    }
+    save([row, preceding]);
+    preceding = [];
+    return false;
+  });
+}
+
+export function serializeLedger(state: State) {
+  const actors = state.receipts.some((row) => row.request.durableVolume);
+  const retained = state.retention?.some((row) => row.request.durableVolume);
+  if (!actors && !retained) return JSON.stringify(state);
+  const disk: StoredLedger = { ...state };
+  if (actors) {
+    // WARNING: Older daemons count retired entries. Non-digest slots 1 and 3 fence replay and generation reuse.
+    const records: NonNullable<StoredLedger["retired"]> = [...(state.retired ?? [])];
+    disk.receipts = separateActors(state.receipts, (full) => {
+      const [row] = full;
+      records.push([row.requestId, "actor", generationKey(row.request), full]);
+    });
+    disk.retired = records;
+    disk.activeTtl ??= initialActiveTtl(state);
+  }
+  if (retained) {
+    const entries: ActorRow<Retained>[] = [];
+    disk.retention = separateActors(state.retention!, (entry) => entries.push(entry));
+    disk.actorRetention = entries;
+  }
+  return JSON.stringify(disk);
+}
+
+function restoreActors<T extends Receipt | Retained>(rows: T[], actors: ActorRow<T>[]) {
+  const remaining = new Map(rows.map((row) => [row.requestId, row]));
+  if (remaining.size !== rows.length || rows.some((row) => row.request.durableVolume))
+    throw Error("Invalid host ledger");
+  const restored: T[] = [];
+  const seen = new Set<string>();
+  for (const entry of actors) {
+    if (!Array.isArray(entry) || entry.length !== 2 || !entry[0]?.request?.durableVolume || !Array.isArray(entry[1]))
+      throw Error("Invalid host ledger");
+    const [actor, preceding] = entry;
+    for (const id of preceding) {
+      if (!validId(id) || seen.has(id)) throw Error("Invalid host ledger");
+      seen.add(id);
+      const row = remaining.get(id);
+      if (row) restored.push(row);
+      remaining.delete(id);
+    }
+    if (seen.has(actor.requestId) || remaining.has(actor.requestId)) throw Error("Invalid host ledger");
+    seen.add(actor.requestId);
+    restored.push(actor);
+  }
+  return restored.concat([...remaining.values()]);
+}
+
+export function parseLedger(serialized: string) {
+  const { retired, actorRetention, ...rest }: StoredLedger = JSON.parse(serialized);
+  const state: State = rest;
+  if (!Array.isArray(state.receipts)) throw Error("Invalid host state");
+  if (retired !== undefined) {
+    if (!Array.isArray(retired)) throw Error("Invalid host ledger");
+    const actors: ActorRow<Receipt>[] = [];
+    state.retired = [];
+    for (const record of retired) {
+      if (!Array.isArray(record)) throw Error("Invalid host ledger");
+      if (record.length !== 4) state.retired.push(record);
+      else {
+        const [id, marker, key, full] = record;
+        if (
+          marker !== "actor" ||
+          !validId(id) ||
+          !Array.isArray(full) ||
+          full[0]?.requestId !== id ||
+          !full[0].request ||
+          generationKey(full[0].request) !== key
+        )
+          throw Error("Invalid host ledger");
+        actors.push(full);
+      }
+    }
+    if (actors.length) {
+      state.receipts = restoreActors(state.receipts, actors);
+      if (!state.retired.length) delete state.retired;
+    }
+  }
+  if (actorRetention !== undefined) {
+    if (!Array.isArray(actorRetention) || !actorRetention.length || !Array.isArray(state.retention))
+      throw Error("Invalid host ledger");
+    state.retention = restoreActors(state.retention, actorRetention);
+  }
+  validateLedger(state);
+  return state;
+}
+
 export const COMPACTION_BYTES = 1024 * 1024;
 function deletedGenerations(state: State) {
   const keys = new Set<string>();
@@ -1940,7 +2050,7 @@ function deletedGenerations(state: State) {
   for (const entry of state.retired ?? []) if (entry[4] === "delete" && entry[5] === "completed") keys.add(entry[2]);
   return keys;
 }
-export function compactReceipts(state: State, bytes = Buffer.byteLength(JSON.stringify(state))): void {
+export function compactReceipts(state: State, bytes = Buffer.byteLength(serializeLedger(state))): void {
   state.cleanupLimit ??= Math.max(17408, state.receipts.length + (state.retired?.length ?? 0) + 1024);
   if (bytes < COMPACTION_BYTES) return;
   state.retired ??= [];

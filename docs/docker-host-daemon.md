@@ -110,6 +110,13 @@ without this capability receives no durable volume jobs, including deletion.
 Agent creation returns `400 invalid` in that case, or `503 unavailable` if
 server placement is disabled. Upgrade the existing installation in place.
 
+Before manually downgrading the daemon, pause new wakes, put every active
+agent to sleep and wait for its backing sandbox to be removed. Let the current
+daemon finish any outstanding cleanup or archive. An older daemon cannot
+enforce expiry for a container with both HOME and an agent volume. Keep the
+registration and state file intact. Upgrade in place before waking, archiving
+or otherwise managing agents, including before uninstalling their host.
+
 Each wake gets a disposable sandbox and home directory. A separate local
 volume belongs to the installation, host and agent. The daemon checks ownership
 and mounts it with `volume-nocopy` for UID/GID 1000 at `ARMADA_STATE_DIR`
@@ -1133,6 +1140,13 @@ cleanup must still match its original machine fingerprint. Fences are never
 evicted or aged out within an installation. Compaction retains a stopped
 generation's receipt until exact-generation retention or deletion evidence is
 durable, so the daemon can still discover and clean up the allocation.
+
+On disk, full agent receipts occupy distinct entries in the counted `retired`
+array. An older daemon preserves these entries when it compacts ordinary jobs.
+It cannot replay them or accept a different request for their generation.
+Agent retention entries stay in `actorRetention` so older cleanup cannot act
+on them. The current daemon restores both lists in order and validates the
+combined ledger on load. The active TTL list still includes agent obligations.
 
 Admission stops at 16,384 total full receipts plus fences or 8 MiB of state for
 non-cleanup jobs. Legacy installations receive a one-time cleanup ceiling of their existing
