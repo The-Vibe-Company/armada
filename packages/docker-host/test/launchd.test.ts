@@ -182,6 +182,35 @@ test("failed binary retirement restores launchd with its original log directory 
   }
 });
 
+test("launchd rollback refuses to bootstrap into a log directory replaced during enable", async () => {
+  const { home, directory, logs, state, io, commands } = await installAgent();
+  try {
+    const store = await fileStore(directory, "darwin", fakeLockHolder().spawnLock);
+    commands.length = 0;
+    await expect(
+      removeDrainedInstallation({ ...store, load: async () => state }, state, undefined, {
+        ...io,
+        async service(args) {
+          await io.service(args);
+          if (args[1] === "disable") throw new Error("Interrupted disable");
+          if (args[1] === "enable") {
+            await rename(logs, `${logs}.original`);
+            await mkdir(logs, { mode: 0o700 });
+          }
+        },
+        inventory: {
+          run: async () => ({ exitCode: 0, stdout: "" }),
+          readVolumes: async () => ({ Volumes: [], Warnings: null }),
+        },
+      }),
+    ).rejects.toThrow("Cannot safely restore");
+    expect(commands.at(-1)).toBe(`launchctl enable gui/501/${label}`);
+    expect(await readdir(logs)).toEqual([]);
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
 test("darwin installs, upgrades and removes a launchd user agent with private files", async () => {
   const { home, binary, directory, plistFile, logs, state, io, commands } = await installAgent();
   try {

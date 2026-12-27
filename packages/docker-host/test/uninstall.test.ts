@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { lstat, mkdir, mkdtemp, readdir, readFile, rename, rm, unlink, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readdir, readFile, rename, rm, unlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import type { State } from "../src/daemon.ts";
@@ -185,6 +185,258 @@ test("last ownership check preserves the executable needed by the restored updat
     await f.cleanup();
   }
 });
+
+test.each([
+  ["stop", "hook", "replace"],
+  ["disable", "previous", "replace"],
+  ["daemon-reload", "hook", "insert"],
+  ["enable", "previous", "insert"],
+  ["enable", "hook", "replace"],
+  ["enable", "binary", "replace"],
+  ["enable", "unit", "replace"],
+  ["enable", "previous", "remove"],
+  ["enable", "previous", "edit"],
+  ["enable", "hook", "edit"],
+] as const)("recovery stops after %s changes %s (%s)", async (step, dependency, change) => {
+  const f = await installation();
+  try {
+    const path = f[dependency];
+    const bytes = await readFile(path);
+    if (change === "edit") await utimes(path, 1, 1);
+    if (change === "insert") {
+      await unlink(f.hook);
+      await unlink(f.previous);
+    }
+    const service = f.io.service;
+    f.io.service = async (args) => {
+      const output = await service(args);
+      if (args.includes(step)) {
+        if (change === "edit") {
+          await writeFile(path, bytes.fill(1));
+          await utimes(path, 1, 1);
+          return output;
+        } else {
+          if (change !== "insert") await rename(path, `${path}.original`);
+          if (change !== "remove") {
+            const mode = dependency === "hook" || dependency === "unit" ? 0o600 : 0o700;
+            await writeFile(path, bytes, { flag: "wx", mode });
+          }
+        }
+        throw new Error("Interrupted command");
+      }
+      if (args.includes("disable")) throw new Error("Interrupted disable");
+      return output;
+    };
+    await expect(f.remove()).rejects.toThrow("Cannot safely restore");
+    expect(f.events.at(-1)).toBe(step);
+    if (change === "remove") await expect(lstat(path)).rejects.toMatchObject({ code: "ENOENT" });
+    else expect(await readFile(path)).toEqual(bytes);
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test.each(["hook", "previous", "binary"] as const)(
+  "a successful disable cannot transfer ownership of %s",
+  async (key) => {
+    const f = await installation();
+    try {
+      const bytes = await readFile(f[key]);
+      const service = f.io.service;
+      f.io.service = async (args) => {
+        const output = await service(args);
+        if (args.includes("disable")) {
+          await rename(f[key], `${f[key]}.original`);
+          await writeFile(f[key], bytes, { flag: "wx", mode: key === "hook" ? 0o600 : 0o700 });
+        }
+        return output;
+      };
+      await expect(f.remove()).rejects.toThrow("Cannot safely restore");
+      expect(f.events).toEqual(["stop", "disable"]);
+      expect(await readFile(f[key])).toEqual(bytes);
+      await f.store.load();
+    } finally {
+      await f.cleanup();
+    }
+  },
+);
+
+test.each([
+  [true, "enabled-runtime"],
+  [true, "disabled"],
+  [false, "enabled"],
+] as const)("reload failure still recovers verified service state (%j, %s)", async (active, enabled) => {
+  const f = await installation(active, enabled);
+  try {
+    const service = f.io.service;
+    f.io.service = async (args) => {
+      const output = await service(args);
+      if (args.includes("daemon-reload")) throw new Error("Lost reload response");
+      return output;
+    };
+    await expect(f.remove()).rejects.toThrow(/^User service command failed during Docker host uninstall\.$/);
+    expect(f.events.filter((verb) => verb === "daemon-reload")).toHaveLength(2);
+    expect(f.events.includes("enable")).toBe(enabled !== "disabled");
+    expect(f.events.includes("start")).toBe(active);
+    await f.restored();
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test.each(["binary", "directory", "restore"] as const)(
+  "lost %s rename response restores the original files",
+  async (step) => {
+    const f = await installation();
+    try {
+      let interrupted = false;
+      f.io.files.rename = async (from, to) => {
+        await rename(from, to);
+        if (step === "restore" ? to === f.directory : from === f[step]) {
+          interrupted = true;
+          throw new Error("Lost rename response");
+        }
+      };
+      f.io.files.unlink = async (path) => {
+        if (step === "restore" && !interrupted && path.startsWith(`${f.binary}.uninstall-`))
+          throw new Error("Interrupted retirement");
+        await unlink(path);
+      };
+      await expect(f.remove()).rejects.toThrow("Installation restored");
+      expect(interrupted).toBe(true);
+      await f.restored();
+      for (const path of [f.binary, f.directory])
+        expect((await readdir(dirname(path))).some((name) => name.includes(".uninstall-"))).toBe(false);
+    } finally {
+      await f.cleanup();
+    }
+  },
+);
+
+test.each([
+  ["binary", "source"],
+  ["directory", "source"],
+  ["binary", "destination"],
+  ["directory", "destination"],
+] as const)("an uncertain %s move cannot reclaim a replaced %s", async (step, side) => {
+  const f = await installation();
+  try {
+    let retired = "";
+    let replaced = "";
+    f.io.files.rename = async (from, to) => {
+      await rename(from, to);
+      if (from !== f[step]) return;
+      retired = side === "source" ? to : `${to}.original`;
+      replaced = side === "source" ? from : to;
+      if (side === "destination") await rename(to, retired);
+      if (step === "directory") await mkdir(replaced, { mode: 0o700 });
+      else await writeFile(replaced, "replacement", { flag: "wx", mode: 0o700 });
+      throw new Error("Lost rename response");
+    };
+    await expect(f.remove()).rejects.toThrow("Cannot safely restore");
+    if (step === "directory") expect(await readdir(replaced)).toEqual([]);
+    else expect(await readFile(replaced, "utf8")).toBe("replacement");
+    if (side === "destination") await expect(lstat(f[step])).rejects.toMatchObject({ code: "ENOENT" });
+    const preserved = step === "directory" ? f.lock.replace(f.directory, retired) : retired;
+    expect(await readFile(preserved, "utf8")).toBe(step === "directory" ? "owner" : "installed");
+    expect(f.events).toEqual(["stop", "disable", "daemon-reload"]);
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test("recovery never starts a hook without its previous executable", async () => {
+  const f = await installation();
+  try {
+    await unlink(f.previous);
+    const service = f.io.service;
+    f.io.service = async (args) => {
+      const output = await service(args);
+      if (args.includes("disable")) throw new Error("Interrupted disable");
+      return output;
+    };
+    await expect(f.remove()).rejects.toThrow("Cannot safely restore");
+    expect(f.events).toEqual(["stop", "disable"]);
+    await expect(lstat(f.previous)).rejects.toMatchObject({ code: "ENOENT" });
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test.each(["hook", "unit"] as const)("lost %s unlink response restores the verified startup files", async (key) => {
+  const f = await installation();
+  try {
+    f.io.files.unlink = async (path) => {
+      await unlink(path);
+      if (path === f[key]) throw new Error("Lost unlink response");
+    };
+    await expect(f.remove()).rejects.toThrow("Installation restored");
+    await f.restored();
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test.each(["hook directory", "previous", "absent previous"])(
+  "rollback does not publish startup files if the %s changes during the return move",
+  async (change) => {
+    const f = await installation();
+    try {
+      if (change === "absent previous") {
+        await unlink(f.hook);
+        await unlink(f.previous);
+      }
+      f.io.files.rename = async (from, to) => {
+        await rename(from, to);
+        if (from === f.directory) throw new Error("Lost retirement response");
+        if (to !== f.directory) return;
+        if (change === "hook directory") {
+          await rename(dirname(f.hook), `${dirname(f.hook)}.original`);
+          await mkdir(dirname(f.hook), { mode: 0o700 });
+        } else {
+          if (change === "previous") await rename(f.previous, `${f.previous}.original`);
+          await writeFile(f.previous, "replacement", { flag: "wx", mode: 0o700 });
+        }
+        throw new Error("Lost restore response");
+      };
+      await expect(f.remove()).rejects.toThrow("Cannot safely restore");
+      await f.store.load();
+      if (change !== "hook directory") expect(await readFile(f.previous, "utf8")).toBe("replacement");
+      for (const path of [f.hook, f.unit, f.binary])
+        await expect(lstat(path)).rejects.toMatchObject({ code: "ENOENT" });
+      expect(f.events).toEqual(["stop", "disable", "daemon-reload"]);
+    } finally {
+      await f.cleanup();
+    }
+  },
+);
+
+test.each(["hook", "previous"] as const)(
+  "a replaced %s after unlock blocks recovery of a restored unit",
+  async (key) => {
+    const f = await installation();
+    try {
+      const lock = f.store.lock;
+      f.store.lock = async () => {
+        const release = await lock();
+        return async () => {
+          await release();
+          await rename(f[key], `${f[key]}.original`);
+          await writeFile(f[key], "replacement", { flag: "wx", mode: key === "hook" ? 0o600 : 0o700 });
+        };
+      };
+      f.io.files.rename = async (from, to) => {
+        if (from === f.directory) throw new Error("Interrupted retirement");
+        await rename(from, to);
+      };
+      await expect(f.remove()).rejects.toThrow("Cannot safely restore");
+      expect(await readFile(f[key], "utf8")).toBe("replacement");
+      expect(f.events).toEqual(["stop", "disable", "daemon-reload"]);
+    } finally {
+      await f.cleanup();
+    }
+  },
+);
 
 test.each([
   ["directory rename", true, false],

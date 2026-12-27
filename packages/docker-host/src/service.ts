@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { constants } from "node:fs";
 import {
   copyFile,
+  type FileHandle,
   lstat,
   mkdir,
   open,
@@ -715,7 +716,11 @@ type RemovalIo = ServiceIo & {
   files?: { rename(from: string, to: string): Promise<void>; unlink(path: string): Promise<void> };
 };
 
-class InstallationUnavailable extends Error {}
+class InstallationUnavailable extends Error {
+  constructor(message = "Cannot safely restore the Docker host. Inspect the installation before retrying.") {
+    super(message);
+  }
+}
 
 export async function removeDrainedInstallation(
   store: Pick<Awaited<ReturnType<typeof fileStore>>, "load" | "lock" | "assertLock">,
@@ -723,13 +728,9 @@ export async function removeDrainedInstallation(
   instance?: string,
   io: RemovalIo = localService(),
 ) {
-  const service = userService(
-    {
-      ...io,
-      service: (args) => runPreflight(io.service, args, "User service command failed during Docker host uninstall."),
-    },
-    instance,
-  );
+  const serviceError = "User service command failed during Docker host uninstall.";
+  const run = (args: string[]) => runPreflight(io.service, args, serviceError);
+  const service = userService({ ...io, service: run }, instance);
   async function verifyIdentity() {
     const state = await store.load();
     if (
@@ -744,27 +745,32 @@ export async function removeDrainedInstallation(
     await verifyIdentity();
     await validateInstallation(drained, io.home, instance, io.platform);
   }
-  async function preflight() {
-    await verifyRegistration();
+  async function checkInventory() {
     if (!(await inventory(drained, io.inventory)).empty)
       throw new Error("Host resources remain after drain; preserve registration files and inspect through Armada.");
   }
 
-  await preflight();
+  await verifyRegistration();
+  const startup = await removalStartup(io, instance);
+  await checkInventory();
   const active = await service.active();
   const enabled = "enabled" in service ? await service.enabled() : undefined;
+  await startup.verify();
   let disableAttempted = false;
   try {
     if (active) await service.stop();
     const unlock = await store.lock();
     try {
-      await preflight();
+      await verifyRegistration();
+      await checkInventory();
+      await startup.verify();
       await store.assertLock();
       disableAttempted = true;
       await service.disable();
       await verifyRegistration();
+      await startup.verify();
       await store.assertLock();
-      await removeInstallation(instance, io, async () => {
+      await removeInstallation(instance, io, startup, async () => {
         await verifyIdentity();
         await store.assertLock();
       });
@@ -772,30 +778,47 @@ export async function removeDrainedInstallation(
       await unlock();
     }
   } catch (error) {
-    if (error instanceof InstallationUnavailable) throw error;
-    if (active || disableAttempted) {
+    if (error instanceof InstallationUnavailable || (!active && !disableAttempted)) throw error;
+    async function verifyRestart() {
       await verifyRegistration();
-      if (disableAttempted && "enable" in service) {
-        await service.reload();
+      await startup.verify("restart");
+    }
+    if ("enable" in service) {
+      let failed = false;
+      const attempt = async (action: () => Promise<void>) => {
+        await verifyRestart();
         try {
-          if (enabled !== "disabled") await service.enable(enabled === "enabled-runtime");
-        } finally {
-          if (active) {
-            await verifyRegistration();
-            await service.start();
-          }
+          await action();
+        } catch {
+          failed = true;
         }
-      } else if (active) {
-        if (disableAttempted) await service.install();
-        else await service.start();
+      };
+      if (disableAttempted) {
+        await attempt(service.reload);
+        if (enabled !== "disabled") await attempt(() => service.enable(enabled === "enabled-runtime"));
       }
+      if (active) await attempt(service.start);
+      if (failed) throw new Error(serviceError);
+    } else if (active) {
+      const recovery = userService(
+        {
+          ...io,
+          async service(args) {
+            await verifyRestart();
+            return run(args);
+          },
+        },
+        instance,
+      );
+      if (disableAttempted) await recovery.install();
+      else await recovery.start();
     }
     throw error;
   }
 }
 
-async function removalTarget(path: string, kind: "private" | "directory" | "binary" = "private") {
-  const original = await lstat(path);
+async function removalTarget(path: string, kind: "private" | "directory" | "binary" = "private", created?: FileHandle) {
+  const original = created ? await created.stat() : await lstat(path);
   const directory = kind === "directory";
   if (
     original.uid !== process.getuid?.() ||
@@ -812,13 +835,114 @@ async function removalTarget(path: string, kind: "private" | "directory" | "bina
       info.ino !== original.ino ||
       info.uid !== original.uid ||
       info.mode !== original.mode ||
-      (!directory && (info.nlink !== 1 || info.mtimeMs !== original.mtimeMs))
+      (!directory &&
+        (info.nlink !== 1 ||
+          info.size !== original.size ||
+          info.mtimeMs !== original.mtimeMs ||
+          (current === path && info.ctimeMs !== original.ctimeMs)))
     )
       throw new Error("Installation changed during uninstall.");
   };
 }
 
-async function removeInstallation(instance: string | undefined, io: RemovalIo, assertOwner: () => Promise<void>) {
+async function occupied(path: string) {
+  try {
+    await lstat(path);
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    return false;
+  }
+}
+
+async function requireVacant(path: string) {
+  if (await occupied(path)) throw new InstallationUnavailable();
+}
+
+async function observeMove(from: string, to: string, verify: (path: string) => Promise<void>) {
+  const moved = !(await occupied(from));
+  if (!moved) await requireVacant(to);
+  await verify(moved ? to : from);
+  return moved;
+}
+
+async function removalStartup(io: RemovalIo, instance?: string) {
+  const p = paths(io.home, instance, io.platform);
+  const sameBinDirectory = await removalTarget(dirname(p.binary), "directory");
+  const sameBinary = await removalTarget(p.binary, "binary");
+  let activeBinary = sameBinary;
+  async function restoreBinary(retired: string) {
+    await safeAncestors(p.binary, io.home);
+    await sameBinDirectory();
+    await sameBinary(retired);
+    await copyFile(retired, p.binary, constants.COPYFILE_EXCL);
+    activeBinary = await removalTarget(p.binary, "binary");
+  }
+  const { hook, previous } = updatePaths(io.home, instance, io.platform);
+  const extra = p.logs ?? previous;
+  const sameExtra = (await occupied(extra)) ? await removalTarget(extra, p.logs ? "directory" : "binary") : undefined;
+  const previousDigest = sameExtra && !p.logs ? sha256(await ownedFile(previous, io.home, true)) : undefined;
+  async function startupFile(path: string) {
+    const sameParent = await removalTarget(dirname(path), "directory");
+    let sameFile = await removalTarget(path);
+    const bytes = await ownedFile(path, io.home);
+    async function checkDestination() {
+      await safeAncestors(path, io.home);
+      await sameParent();
+      await requireVacant(path);
+    }
+    return {
+      path,
+      checkDestination,
+      async check() {
+        await sameParent();
+        await sameFile();
+        if (!(await ownedFile(path, io.home)).equals(bytes)) throw new InstallationUnavailable();
+      },
+      async restore() {
+        await checkDestination();
+        const file = await open(path, "wx", 0o600);
+        try {
+          await file.writeFile(bytes);
+          sameFile = await removalTarget(path, "private", file);
+        } finally {
+          await file.close();
+        }
+      },
+    };
+  }
+  const files = [await startupFile(p.unit)];
+  const hasHook = await occupied(hook);
+  if (hasHook) files.unshift(await startupFile(hook));
+  async function checkDependencies() {
+    await sameBinDirectory();
+    if (!hasHook) await requireVacant(hook);
+    if (sameExtra) await sameExtra();
+    else await requireVacant(extra);
+  }
+  async function verify(phase: "removal" | "restart" = "removal") {
+    try {
+      await activeBinary();
+      await checkDependencies();
+      for (const file of files) await file.check();
+      if (phase === "restart" && !p.logs) {
+        if (hasHook && !sameExtra) throw new InstallationUnavailable();
+        if (previousDigest && sha256(await ownedFile(previous, io.home, true)) !== previousDigest)
+          throw new InstallationUnavailable();
+      }
+    } catch {
+      throw new InstallationUnavailable();
+    }
+  }
+  return { files, verify, checkDependencies, sameBinary, restoreBinary, extra, sameExtra };
+}
+
+async function removeInstallation(
+  instance: string | undefined,
+  io: RemovalIo,
+  startup: Awaited<ReturnType<typeof removalStartup>>,
+  assertOwner: () => Promise<void>,
+) {
   const files = io.files ?? { rename, unlink };
   const p = userService(io, instance);
   const directory = stateDirectory(io.home, instance);
@@ -840,84 +964,67 @@ async function removeInstallation(instance: string | undefined, io: RemovalIo, a
     await sameDirectory(path);
     for (const { name, check } of privateFiles) await check(join(path, name));
   }
-  const sameBinary = await removalTarget(p.binary, "binary");
-  const startupFile = async (path: string) => ({
-    path,
-    check: await removalTarget(path),
-    bytes: await ownedFile(path, io.home),
-  });
-  const startup = [await startupFile(p.unit)];
-  const { hook, previous } = updatePaths(io.home, instance, io.platform);
-  try {
-    startup.unshift(await startupFile(hook));
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  const { sameBinary, extra, sameExtra } = startup;
+  const removed: typeof startup.files = [];
+  async function checkStartupPaths() {
+    await startup.checkDependencies();
+    for (const file of startup.files) {
+      if (removed.includes(file)) await file.checkDestination();
+      else await file.check();
+    }
   }
-  const extra = p.logs ?? previous;
-  const sameExtra = await removalTarget(extra, p.logs ? "directory" : "binary").catch(
-    (error: NodeJS.ErrnoException) => {
-      if (error.code !== "ENOENT") throw error;
-    },
-  );
-  const removed: typeof startup = [];
-  let binaryMoved = false;
-  let directoryMoved = false;
   try {
     await assertOwner();
-    for (const file of startup) {
+    for (const file of startup.files) {
       await file.check();
-      await files.unlink(file.path);
+      try {
+        await files.unlink(file.path);
+      } catch {
+        if (!(await occupied(file.path))) removed.push(file);
+        throw new InstallationUnavailable();
+      }
       removed.push(file);
     }
     await p.reload();
+    await checkStartupPaths();
     await assertOwner();
     for (const cache of CACHE_DIRECTORIES) await rm(join(directory, cache), { recursive: true, force: true });
     await assertOwner();
+    await requireVacant(binary);
     await sameBinary();
     await files.rename(p.binary, binary);
-    binaryMoved = true;
     await assertOwner();
+    await requireVacant(retired);
+    await checkRegistration(directory);
     await files.rename(directory, retired);
-    directoryMoved = true;
     await checkRegistration(retired);
+    await checkStartupPaths();
     await sameBinary(binary);
     await files.unlink(binary);
   } catch {
+    let binaryMoved: boolean;
     try {
-      await sameBinary(binaryMoved ? binary : p.binary);
-      await sameExtra?.();
-      for (const file of startup) if (!removed.includes(file)) await file.check();
-      const vacant = removed.map((file) => file.path);
-      if (binaryMoved) vacant.push(p.binary);
-      if (!startup.some((file) => file.path === hook)) vacant.push(hook);
-      for (const path of vacant) {
-        const existing = await lstat(path).catch((error: NodeJS.ErrnoException) => {
-          if (error.code !== "ENOENT") throw error;
-        });
-        if (existing) throw new Error("Installation path already in use.");
-      }
+      binaryMoved = await observeMove(p.binary, binary, sameBinary);
+      const directoryMoved = await observeMove(directory, retired, checkRegistration);
+      await checkStartupPaths();
       if (directoryMoved) {
-        await checkRegistration(retired);
         await safeAncestors(directory, io.home);
+        await checkRegistration(retired);
         await mkdir(directory, { mode: 0o700 });
-        await files.rename(retired, directory);
+        try {
+          await files.rename(retired, directory);
+        } catch {
+          await requireVacant(retired);
+        }
+        await checkStartupPaths();
       }
       await checkRegistration(directory);
-      if (binaryMoved) {
-        await safeAncestors(p.binary, io.home);
-        await sameBinary(binary);
-        await copyFile(binary, p.binary, constants.COPYFILE_EXCL);
-      }
-      for (const file of removed) {
-        await safeAncestors(file.path, io.home);
-        await writeFile(file.path, file.bytes, { flag: "wx", mode: 0o600 });
-      }
-      await sameExtra?.();
+      if (binaryMoved) await startup.restoreBinary(binary);
+      for (const file of removed) await file.restore();
+      await startup.verify();
       await assertOwner();
     } catch {
-      throw new InstallationUnavailable(
-        "Cannot safely restore the Docker host. Inspect the installation before retrying.",
-      );
+      throw new InstallationUnavailable();
     }
     if (binaryMoved) {
       try {
