@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { parseDockerDurableVolume } from "./docker-durable-volume.ts";
 import { type DockerSnapshotBinding, isDockerImageReference, parseDockerSnapshotBinding } from "./docker-image.ts";
 import type { DockerMachineRequest } from "./docker-machine.ts";
 import { type GoldenConfig, parseGoldenConfig } from "./golden-config.ts";
@@ -15,12 +16,16 @@ export type DockerSnapshotBuildDescriptor = DockerSnapshotBinding & {
 };
 export type DockerHostJob = { requestId: string; request: DockerMachineRequest } & (
   | { operation: "create" | "stop" | "delete" }
+  | { operation: "deleteDurableVolume"; request: Required<Pick<DockerMachineRequest, "durableVolume">> }
   | { operation: "deletePhysical"; machineId: string }
   | { operation: "restore"; predecessor: { request: DockerMachineRequest; machineId: string } }
   | { operation: "bootstrap" | "resume"; bootstrap: BootstrapDescriptor }
   | { operation: "buildSnapshot"; build: DockerSnapshotBuildDescriptor }
 );
-export function dockerMachineJobId(generation: string, operation: "bootstrap" | "stop" | "delete" | "deletePhysical") {
+export function dockerMachineJobId(
+  generation: string,
+  operation: "bootstrap" | "stop" | "delete" | "deletePhysical" | "deleteDurableVolume",
+) {
   const digest = createHash("sha256").update(`docker-machine:${generation}:${operation}`).digest("hex");
   return `${digest.slice(0, 8)}-${digest.slice(8, 12)}-${digest.slice(12, 16)}-${digest.slice(16, 20)}-${digest.slice(20, 32)}`;
 }
@@ -39,6 +44,7 @@ function id(value: unknown): asserts value is string {
 }
 function parseMachineRequest(r: unknown) {
   const absolute = r !== null && typeof r === "object" && Object.hasOwn(r, "expiresAt");
+  const durable = r !== null && typeof r === "object" && "durableVolume" in r;
   exact(r, [
     "sandboxId",
     "generation",
@@ -46,6 +52,7 @@ function parseMachineRequest(r: unknown) {
     "ttlSeconds",
     ...(absolute ? ["expiresAt"] : []),
     ...(r !== null && typeof r === "object" && Object.hasOwn(r, "snapshot") ? ["snapshot"] : []),
+    ...(durable ? ["durableVolume"] : []),
   ]);
   id(r.sandboxId);
   id(r.generation);
@@ -72,6 +79,7 @@ function parseMachineRequest(r: unknown) {
     if (typeof end !== "number" || !Number.isSafeInteger(end) || end <= 0 || end > 8_640_000_000_000_000) invalid();
     request.expiresAt = end;
   }
+  if (durable) request.durableVolume = parseDockerDurableVolume(r.durableVolume) ?? invalid();
   return request;
 }
 /** Shared strict mailbox admission, with no network, cryptography or filesystem dependencies. */
@@ -91,6 +99,15 @@ export function parseDockerHostJob(value: unknown): DockerHostJob {
     ...(restore ? ["predecessor"] : []),
   ]);
   id(value.requestId);
+  const request = parseMachineRequest(value.request);
+  if (value.operation === "deleteDurableVolume") {
+    if (!request.durableVolume) invalid();
+    return {
+      requestId: value.requestId,
+      operation: value.operation,
+      request: { ...request, durableVolume: request.durableVolume },
+    };
+  }
   if (
     typeof value.operation !== "string" ||
     !["create", "stop", "delete", "deletePhysical", "restore", "bootstrap", "resume", "buildSnapshot"].includes(
@@ -98,12 +115,13 @@ export function parseDockerHostJob(value: unknown): DockerHostJob {
     )
   )
     invalid();
-  const request = parseMachineRequest(value.request);
+  if (request.durableVolume && (restore || build || value.operation === "resume")) invalid();
   if (restore) {
     const predecessor = value.predecessor;
     exact(predecessor, ["request", "machineId"]);
     const source = parseMachineRequest(predecessor.request);
     if (
+      source.durableVolume ||
       request.expiresAt === undefined ||
       request.sandboxId !== source.sandboxId ||
       request.generation === source.generation ||

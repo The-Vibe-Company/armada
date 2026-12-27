@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DOCKER_DEFAULT_IMAGE } from "../src/docker-api.ts";
 import { DOCKER_DISK_FLOOR_BYTES, DockerDiskFloorError, requireDockerDiskSpace } from "../src/docker-disk-policy.ts";
+import { canonicalDockerHostJob, dockerMachineJobId, parseDockerHostJob } from "../src/docker-host-job.ts";
 import { DOCKER_LOCAL_IMAGE_LABELS } from "../src/docker-image.ts";
 import {
   createDockerMachineExecutor,
@@ -21,6 +22,18 @@ const request: DockerMachineRequest = {
   ttlSeconds: 60,
 };
 const localImageId = `sha256:${"f".repeat(64)}`;
+const durableVolume = {
+  actorId: "aaaaaaa1-1111-4111-8111-111111111111",
+  mountPath: "/var/lib/armada-state",
+  initialize: true,
+};
+const actor = { ...request, durableVolume };
+const nextWake = {
+  ...request,
+  sandboxId: "55555555-5555-5555-5555-555555555555",
+  generation: "66666666-6666-6666-6666-666666666666",
+  durableVolume: { ...durableVolume, initialize: false },
+};
 
 // Minimal independent Docker state machine: inspect returns stored Docker-shaped records,
 // not receipts or ownership decisions supplied by the executor.
@@ -37,6 +50,7 @@ function fixture(
     options?: { timeoutMs?: number };
   }[] = [];
   const copies = new Map<string, Uint8Array>();
+  const writableRoots = new Set<string>();
   const workspaces = new Map<string, string>();
   let time = 1000;
   let failCommand = "";
@@ -91,8 +105,17 @@ function fixture(
       if (`${kind} ${action}` === failCommand) return { exitCode: 1, stdout: "SECRET Docker diagnostic" };
       if (kind === "cp") {
         const [name, destination] = (argv.at(-1) ?? "").split(":");
-        if (!name || !containers.get(name)?.State.Running || destination !== "/home" || !(stdin instanceof Uint8Array))
+        const container = containers.get(name ?? "") ?? [...containers.values()].find((c) => c.Id === name);
+        if (!name || !container?.State.Running || !(stdin instanceof Uint8Array))
           return { exitCode: 1, stdout: "invalid copy destination or archive" };
+        if (destination !== "/home") {
+          const leaf = Buffer.from(stdin).toString("utf8", 0, 100).split("\0")[0];
+          const mount = container.Mounts.find(
+            (m: { Destination: string }) => m.Destination === `${destination}/${leaf}`,
+          );
+          if (!mount) return { exitCode: 1, stdout: "" };
+          writableRoots.add(mount.Name);
+        }
         copies.set(name, stdin);
         return { exitCode: 0, stdout: "" };
       }
@@ -108,15 +131,19 @@ function fixture(
         }
       });
       if (action === "ls") {
+        const filter = argv.find((arg) => arg.startsWith("volume="))?.slice(7);
         const rows =
-          kind === "container" && value("--format") === "{{.ID}}"
-            ? [...containers.values()].map((container) => container.Id)
+          kind === "container" && (argv.includes("--quiet") || value("--format") === "{{.ID}}")
+            ? [...containers.values()]
+                .filter((c) => !filter || c.Mounts.some((m: { Name: string }) => m.Name === filter))
+                .map((container) => container.Id)
             : [...store.keys()].map((name) => JSON.stringify(name));
         return { exitCode: 0, stdout: rows.join("\n") };
       }
       if (action === "inspect") return { exitCode: store.has(last) ? 0 : 1, stdout: JSON.stringify([store.get(last)]) };
       if (action === "create" && kind === "volume") {
-        if (!store.has(last)) store.set(last, { Name: last, Driver: "local", Options: null, Labels: labels });
+        const volume = { Name: last, Driver: "local", Scope: "local", Options: null, Labels: labels };
+        if (!store.has(last)) store.set(last, { ...volume, Mountpoint: `/volumes/${last}` });
       } else if (action === "create") {
         const name = value("--name");
         if (store.has(name)) return { exitCode: 1, stdout: "name already exists" };
@@ -125,20 +152,37 @@ function fixture(
         const mountOptions = argv
           .flatMap((arg, i) => (arg === "--mount" ? [argv[i + 1]!] : []))
           .map((spec) => Object.fromEntries(spec.split(",").map((part) => part.split("="))));
-        const home = mountOptions.find((mount) => mount.type === "volume")?.src;
-        if (home && !workspaces.get(home) && !mountOptions.some((mount) => "volume-nocopy" in mount))
+        const workspace = mountOptions.find((mount) => mount.dst === "/home/user")!;
+        const home = workspace.src;
+        if (home && !workspaces.get(home) && !("volume-nocopy" in workspace))
           workspaces.set(home, "image default workspace");
         const mounts = mountOptions.map((mount) =>
           mount.type === "bind"
             ? { Type: "bind", Source: mount.src, Destination: mount.dst, RW: !("readonly" in mount) }
-            : { Type: mount.type, Name: mount.src, Destination: mount.dst, RW: true },
+            : {
+                Type: mount.type,
+                Name: mount.src,
+                Destination: mount.dst,
+                RW: true,
+                ...(mount.src !== home && { Driver: "local", Source: volumes.get(mount.src!)?.Mountpoint }),
+              },
         );
         store.set(name, {
           Id: String(nextContainerId++).padStart(64, "0"),
           Image: localImageId,
           Name: `/${name}`,
           Config: { Image: argv[argv.indexOf("--entrypoint") + 2], User: value("--user"), Labels: labels },
-          HostConfig: { Privileged: false },
+          HostConfig: {
+            Privileged: false,
+            CapDrop: [value("--cap-drop")],
+            SecurityOpt: [value("--security-opt")],
+            Mounts: mountOptions.map((m) => ({
+              Type: m.type,
+              Source: m.src,
+              Target: m.dst,
+              VolumeOptions: { NoCopy: "volume-nocopy" in m },
+            })),
+          },
           Mounts: mounts,
           State: { Status: "created", Running: false },
         });
@@ -156,6 +200,11 @@ function fixture(
         const name =
           kind === "container" ? ([...containers].find(([, container]) => container.Id === last)?.[0] ?? last) : last;
         if (!retainRemoved) store.delete(name);
+      } else if (action === "exec" && argv.at(-2) === "armada-state") {
+        const container = [...containers.values()].find((c) => c.Id === argv[6]);
+        const mount = container?.Mounts.find((m: { Destination: string }) => m.Destination === last);
+        if (!mount || !container.State.Running || value("--user") !== "1000:1000") return { exitCode: 1, stdout: "" };
+        return { exitCode: 0, stdout: writableRoots.has(mount.Name) ? "ready" : "init" };
       } else if (action !== "exec") throw new Error("Unexpected fake Docker operation");
       return { exitCode: 0, stdout: "" };
     },
@@ -166,6 +215,7 @@ function fixture(
     hostId: "22222222-2222-2222-2222-222222222222",
     cli,
     now: () => time,
+    readArchive: () => Promise.reject(Error("Unexpected output collection")),
     ...(limits ? { limits } : {}),
     ...(sharedArtifacts ? { sharedArtifacts } : {}),
   });
@@ -195,6 +245,206 @@ function fixture(
 }
 
 describe("Docker machine executor", () => {
+  test("durable mailbox jobs use canonical descriptors and a separate archive identity", () => {
+    const requestId = dockerMachineJobId(actor.generation, "deleteDurableVolume");
+    const job = { requestId, operation: "deleteDurableVolume", request: actor } as const;
+    expect(requestId).toBe("bc24e09c-b752-eaab-3847-8d5353a91137");
+    expect(requestId).not.toBe(dockerMachineJobId(actor.generation, "delete"));
+    expect(parseDockerHostJob(job)).toEqual(job);
+    const reordered = { initialize: true, mountPath: durableVolume.mountPath, actorId: durableVolume.actorId };
+    expect(canonicalDockerHostJob({ ...job, request: { ...request, durableVolume: reordered } })).toBe(
+      JSON.stringify({ operation: job.operation, request: actor }),
+    );
+    expect(() => parseDockerHostJob({ ...job, request })).toThrow();
+    expect(() => parseDockerHostJob({ ...job, machineId: "a".repeat(64) })).toThrow();
+  });
+
+  test("durable volume admission rejects unsafe descriptors before any Docker access", async () => {
+    const f = fixture();
+    const paths = ["/", "/data/../user", "/tmp", "/tmp/x", "/var/tmp/x", "/var/run", "/var", "/dev", "/opt"];
+    const invalid = [
+      { actorId: durableVolume.actorId.toUpperCase() },
+      { actorId: "invalid" },
+      { initialize: 1 },
+      { initialize: undefined },
+      { name: "unmanaged" },
+      ...[...paths, "/home/user", "/opt/armada/cache", "/data,ro"].map((mountPath) => ({ mountPath })),
+    ].map((change) => ({ ...durableVolume, ...change }));
+    for (const value of [...invalid, undefined, null, [], Object.create(durableVolume)]) {
+      const bad = { ...request, durableVolume: value } as DockerMachineRequest;
+      expect(() => parseDockerHostJob({ requestId: request.sandboxId, operation: "create", request: bad })).toThrow();
+      await expect(f.executor.create(bad)).rejects.toMatchObject({ code: "invalid_request" });
+    }
+    const inherited = Object.assign(Object.create({ durableVolume }), request);
+    expect(() => parseDockerHostJob({ requestId: actor.sandboxId, operation: "create", request: inherited })).toThrow();
+    await expect(f.executor.create(inherited)).rejects.toThrow("invalid_request");
+    await expect(f.executor.deleteDurableVolume(request)).rejects.toThrow("invalid_request");
+    expect(f.calls).toHaveLength(0);
+  });
+
+  test("a missing durable volume never becomes an empty wake or an interrupted create replay", async () => {
+    const f = fixture();
+    await expect(f.executor.create(nextWake)).rejects.toThrow("ownership_mismatch");
+    expect(f.volumes.size).toBe(0);
+    f.fail("container create");
+    await expect(f.executor.create(actor)).rejects.toThrow("docker_failed");
+    const name = [...f.volumes.keys()].find((key) => !key.endsWith("-home"))!;
+    expect(f.volumes.delete(name)).toBe(true);
+    f.fail("");
+    await expect(f.executor.create(actor)).rejects.toThrow("ownership_mismatch");
+    expect(f.volumes.has(name)).toBe(false);
+    expect(f.containers.size).toBe(0);
+  });
+
+  test("CLI actor state survives expiry and HOME cleanup across isolated wakes, then archives once", async () => {
+    const f = fixture(undefined, { dir: "/cache", ensure: async () => true });
+    const first = await f.executor.create(actor);
+    const container = f.containers.get(first.containerName);
+    const name = container.Mounts[1].Name;
+    expect(container.Mounts).toHaveLength(3);
+    expect(name).toContain(durableVolume.actorId);
+    expect(name).not.toContain(actor.sandboxId);
+    const args = f.calls.find(({ argv }) => argv[0] === "container" && argv[1] === "create")!.argv;
+    expect(args).toContain(`type=volume,src=${name},dst=${durableVolume.mountPath},volume-nocopy`);
+    expect(args).toContain("no-new-privileges");
+    const header = Buffer.from(f.copies.get(first.machineId)!);
+    expect(header.length).toBe(1536);
+    expect(header[156]).toBe("5".charCodeAt(0));
+    expect([100, 108, 116].map((offset) => Number.parseInt(header.toString("ascii", offset, offset + 8), 8))).toEqual([
+      0o700, 1000, 1000,
+    ]);
+    expect(await f.executor.create(actor)).toEqual(first);
+    await expect(f.executor.delete(request)).rejects.toThrow("ownership_mismatch");
+    await expect(f.executor.create(nextWake)).rejects.toThrow("ownership_mismatch");
+    f.setTime(first.expiresAt);
+    expect(await f.executor.stopIfExpired(actor)).toBe(true);
+    await expect(f.executor.deleteDurableVolume(actor)).rejects.toThrow("ownership_mismatch");
+    expect(await f.executor.readExpiredOutputs(actor)).toBeNull();
+    expect(await f.executor.isRetainedStop(actor)).toBe(false);
+    await f.executor.deleteStopped(actor);
+    expect(await f.executor.isAbsent(actor)).toBe(true);
+    expect([...f.volumes.keys()]).toEqual([name]);
+    const moved = { ...nextWake, durableVolume: { ...nextWake.durableVolume, mountPath: "/other" } };
+    await expect(f.executor.create(moved)).rejects.toThrow("ownership_mismatch");
+    const second = await f.executor.create(nextWake);
+    expect(second.volumeName).not.toBe(first.volumeName);
+    expect(f.containers.get(second.containerName).Mounts[1].Name).toBe(name);
+    expect(f.calls.filter(({ argv }) => argv[0] === "cp")).toHaveLength(1);
+    await f.executor.delete(nextWake, { scope: "physical-and-retained", machineId: second.machineId });
+    const other = { ...actor, durableVolume: { ...durableVolume, actorId: request.sandboxId } };
+    const otherMachine = await f.executor.create(other);
+    const otherVolume = f.containers.get(otherMachine.containerName).Mounts[1].Name;
+    await f.executor.deleteDurableVolume(nextWake);
+    await f.executor.deleteDurableVolume(nextWake);
+    expect(f.volumes.has(name)).toBe(false);
+    expect(f.volumes.has(otherVolume)).toBe(true);
+    expect(f.calls.filter(({ argv }) => argv[1] === "rm" && argv.at(-1) === name)).toHaveLength(1);
+  });
+
+  test("replay without initialization authority cannot repair an unwritable volume", async () => {
+    const f = fixture();
+    f.fail("container exec");
+    await expect(f.executor.create(actor)).rejects.toThrow("docker_failed");
+    f.fail("");
+    const replay = { ...actor, durableVolume: nextWake.durableVolume };
+    await expect(f.executor.create(replay)).rejects.toThrow("ownership_mismatch");
+    expect(f.copies.size).toBe(0);
+  });
+
+  test("a lost ownership transfer response reuses the same volume and running machine", async () => {
+    const f = fixture();
+    const run = f.cli.run;
+    f.cli.run = async (...args) => {
+      const result = await run(...args);
+      if (args[0][0] === "cp") throw Error();
+      return result;
+    };
+    await expect(f.executor.create(actor)).rejects.toThrow("docker_failed");
+    const receipt = await f.executor.create({ ...actor, durableVolume: nextWake.durableVolume });
+    expect(receipt.machineId).toBe([...f.containers.values()][0].Id);
+    expect(f.calls.filter(({ argv }) => argv[1] === "create")).toHaveLength(3);
+    expect(f.calls.filter(({ argv }) => argv[0] === "cp")).toHaveLength(1);
+  });
+
+  test("foreign volume identities, drivers, options and labels reject both mount and archive", async () => {
+    const f = fixture();
+    const { containerName } = await f.executor.create(actor);
+    const name = f.containers.get(containerName).Mounts[1].Name;
+    await f.executor.delete(actor);
+    const original = f.volumes.get(name);
+    f.calls.length = 0;
+    for (const changed of [
+      { Name: "foreign" },
+      { Driver: "other" },
+      { Scope: "global" },
+      { Options: { type: "bind" } },
+      { Labels: { ...original.Labels, extra: "foreign" } },
+      ...Object.keys(original.Labels).map((key) => ({ Labels: { ...original.Labels, [key]: "other" } })),
+    ]) {
+      f.volumes.set(name, { ...original, ...changed });
+      await expect(f.executor.create(nextWake)).rejects.toThrow("ownership_mismatch");
+      await expect(f.executor.deleteDurableVolume(actor)).rejects.toThrow("ownership_mismatch");
+    }
+    expect(f.calls.every(({ argv }) => ["ls", "inspect"].includes(argv[1]!))).toBe(true);
+  });
+
+  test("create, stop and delete check the exact durable mount and privileges", async () => {
+    const f = fixture();
+    const { containerName } = await f.executor.create(actor);
+    const original = f.containers.get(containerName);
+    f.calls.length = 0;
+    const fields = ["Name", "Driver", "Destination", "Type", "RW", "Source", "NoCopy", "Subpath"];
+    for (const field of [...fields, "CapDrop", "CapAdd", "SecurityOpt"]) {
+      const container = structuredClone(original);
+      if (!fields.includes(field)) container.HostConfig[field] = ["SYS_ADMIN"];
+      else if (field === "NoCopy") container.HostConfig.Mounts[1].VolumeOptions.NoCopy = false;
+      else if (field === "Subpath") container.HostConfig.Mounts[1].VolumeOptions.Subpath = "unexpected";
+      else container.Mounts[1][field] = field === "RW" ? false : "other";
+      f.containers.set(containerName, container);
+      await expect(f.executor.create(actor)).rejects.toThrow("ownership_mismatch");
+      await expect(f.executor.stop(actor)).rejects.toThrow("ownership_mismatch");
+      await expect(f.executor.delete(actor)).rejects.toThrow("ownership_mismatch");
+    }
+    expect(f.calls.every(({ argv }) => ["ls", "inspect"].includes(argv[1]!))).toBe(true);
+  });
+
+  test("actor mounts cannot be inherited by restore, resume, or snapshot jobs", async () => {
+    const f = fixture();
+    const target = { ...request, generation: nextWake.generation, expiresAt: 60000 };
+    const requestId = nextWake.sandboxId;
+    for (const source of [request, actor]) {
+      const destination = source === actor ? target : { ...target, durableVolume };
+      const predecessor = { request: source, machineId: "a".repeat(64) };
+      expect(() =>
+        parseDockerHostJob({ requestId, operation: "restore", request: destination, predecessor }),
+      ).toThrow();
+      await expect(f.executor.restore(destination, predecessor)).rejects.toThrow("invalid_request");
+      await expect(f.executor.reconcileRestore(destination, predecessor)).rejects.toThrow("invalid_request");
+    }
+    const build = {
+      id: actor.sandboxId,
+      ownerId: requestId,
+      visibility: "org" as const,
+      token: "x",
+      armadaVersion: "1.0.0",
+      config: { repos: [{ url: "https://github.com/acme/example", branch: "main", dir: "example" }], init: [] },
+    };
+    const snapshot = { requestId, operation: "buildSnapshot" as const, request: actor, build };
+    expect(parseDockerHostJob({ ...snapshot, request }).operation).toBe("buildSnapshot");
+    expect(() => parseDockerHostJob(snapshot)).toThrow();
+    await expect(f.executor.buildSnapshot(snapshot)).rejects.toThrow("invalid_request");
+    const bootstrap = {
+      serverUrl: "https://example.test",
+      artifact: { sha256: "a".repeat(64), bytes: 1 },
+      enrolmentToken: `armada_enrol_${"b".repeat(64)}`,
+    };
+    const job = { requestId, operation: "bootstrap", request: actor, bootstrap };
+    expect(parseDockerHostJob(job).request).toEqual(actor);
+    expect(() => parseDockerHostJob({ ...job, operation: "resume" })).toThrow();
+    await expect(f.executor.resume(actor)).rejects.toThrow("invalid_request");
+    expect(f.calls).toHaveLength(0);
+  });
+
   test.each([
     [6, 3, 1.5],
     [128, 64, 32],

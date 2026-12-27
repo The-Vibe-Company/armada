@@ -1245,6 +1245,7 @@ export function createDockerHostStore(sql: Sql, key: string) {
     };
   };
   async function requireCurrentMachine(tx: Sql, logical: Sandbox, delivered: Job) {
+    if (delivered.operation === "deleteDurableVolume") deny();
     const frozen = await machine(tx, logical, "stop");
     if (input(delivered) !== input({ ...delivered, request: frozen })) deny();
     return logical;

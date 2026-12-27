@@ -34,7 +34,7 @@ import {
 
 import type { SnapshotBaselineTool } from "../../core/src/snapshot-baseline.ts";
 
-export type Job = DockerHostJob;
+export type Job = Exclude<DockerHostJob, { operation: "deleteDurableVolume" }>;
 type StartupFailureReason = (typeof DOCKER_HOST_TELEMETRY_FAILURE_REASONS)[number];
 type LegacyFailureReason = Exclude<DockerJobFailureReason, StartupFailureReason>;
 export type Receipt = {
@@ -808,6 +808,8 @@ async function admitLocked(
   if (polled?.job) {
     try {
       const observed = parseDockerHostJob(polled.job);
+      if (observed.operation === "deleteDurableVolume" || observed.request.durableVolume)
+        throw Error("Invalid host job");
       job = observed;
       if (observed.operation === "bootstrap" || observed.operation === "resume")
         if (!expiredGenerations.has(generationKey(observed.request))) claimed.add(generationKey(observed.request));
