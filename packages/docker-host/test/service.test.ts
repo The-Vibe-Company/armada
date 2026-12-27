@@ -234,6 +234,7 @@ test("managed service persists registration and refuses cleanup of unknown files
       service: async (args: string[]) => {
         commands.push(args);
         if (args.includes("--property=ActiveState")) return "inactive";
+        if (args.includes("--property=UnitFileState")) return "enabled";
       },
     };
     await installService(state, undefined, io);
@@ -292,7 +293,7 @@ test("managed service persists registration and refuses cleanup of unknown files
           return io.service(args);
         },
       }),
-    ).rejects.toBe(reloadFailure);
+    ).rejects.toThrow(/^User service command failed during Docker host uninstall\.$/);
     expect(await readFile(stateFile, "utf8")).toBe(JSON.stringify(state));
     expect(await readFile(unitFile, "utf8")).toBe(unit);
     expect(await readFile(markerFile, "utf8")).toBe(marker);
@@ -366,6 +367,7 @@ async function upgradeFixture(instance?: string, activeState = "active") {
     service: async (args) => {
       events.push(args.join(" "));
       if (args.includes("--property=ActiveState")) return activeState;
+      if (args.includes("--property=UnitFileState")) return "enabled";
     },
   };
   return {
@@ -389,6 +391,7 @@ async function upgradeFixture(instance?: string, activeState = "active") {
 }
 
 const serviceStateQuery = "systemctl --user show armada-docker-host.service --property=ActiveState --value";
+const enablementQuery = "systemctl --user show armada-docker-host.service --property=UnitFileState --value";
 
 test.each([
   ["present", 1],
@@ -422,6 +425,7 @@ test.each([
         ? []
         : [
             serviceStateQuery,
+            enablementQuery,
             "systemctl --user stop armada-docker-host.service",
             "lock",
             "unlock",
@@ -435,7 +439,7 @@ test.each([
 });
 
 test.each([
-  ["inactive", "Docker inventory unavailable", ["lock", "unlock"]],
+  ["inactive", "Docker inventory unavailable", [enablementQuery, "lock", "unlock"]],
   ["activating", "Cannot confirm Docker host service state", []],
 ] as const)("uninstall leaves a service in state %s untouched on uncertainty", async (state, reason, events) => {
   const f = await upgradeFixture(undefined, state);
@@ -469,7 +473,13 @@ test("the locked uninstall check cannot remove or start a different host registr
         inventory: emptyInventory,
       }),
     ).rejects.toThrow("Installation identity changed");
-    expect(f.events).toEqual([serviceStateQuery, "systemctl --user stop armada-docker-host.service", "lock", "unlock"]);
+    expect(f.events).toEqual([
+      serviceStateQuery,
+      enablementQuery,
+      "systemctl --user stop armada-docker-host.service",
+      "lock",
+      "unlock",
+    ]);
     await validateInstallation(await f.store.load(), f.home);
   } finally {
     await rm(f.home, { recursive: true, force: true });
@@ -494,6 +504,7 @@ test("a drained installation is removed after both inventories confirm cleanup",
       "homes",
       "actors",
       `systemctl --user show armada-docker-host@${instance}.service --property=ActiveState --value`,
+      `systemctl --user show armada-docker-host@${instance}.service --property=UnitFileState --value`,
       `systemctl --user stop armada-docker-host@${instance}.service`,
       "lock",
       "homes",

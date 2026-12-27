@@ -1,6 +1,18 @@
 import { createHash, randomUUID } from "node:crypto";
 import { constants } from "node:fs";
-import { link, lstat, mkdir, open, readdir, readFile, rename, rm, rmdir, unlink, writeFile } from "node:fs/promises";
+import {
+  copyFile,
+  lstat,
+  mkdir,
+  open,
+  readdir,
+  readFile,
+  rename,
+  rm,
+  rmdir,
+  unlink,
+  writeFile,
+} from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import {
@@ -103,6 +115,12 @@ function userService(io: ServiceIo, instance?: string) {
       if (state === "inactive" || state === "failed") return false;
       throw new Error("Cannot confirm Docker host service state. Retry uninstall.");
     },
+    async enabled() {
+      const state = await io.service(["systemctl", "--user", "show", name, "--property=UnitFileState", "--value"]);
+      if (state === "enabled" || state === "enabled-runtime" || state === "disabled") return state;
+      throw new Error("Cannot confirm Docker host service enablement. Retry uninstall.");
+    },
+    enable: (runtime: boolean) => systemctl("enable", ...(runtime ? ["--runtime"] : []), name),
     start: () => systemctl("start", name),
     stop: () => systemctl("stop", name),
     disable: () => systemctl("disable", "--now", name),
@@ -692,13 +710,26 @@ export async function upgradeService(
   return true;
 }
 
+type RemovalIo = ServiceIo & {
+  inventory?: InventoryIo;
+  files?: { rename(from: string, to: string): Promise<void>; unlink(path: string): Promise<void> };
+};
+
+class InstallationUnavailable extends Error {}
+
 export async function removeDrainedInstallation(
   store: Pick<Awaited<ReturnType<typeof fileStore>>, "load" | "lock" | "assertLock">,
   drained: State,
   instance?: string,
-  io: ServiceIo & { inventory?: InventoryIo } = localService(),
+  io: RemovalIo = localService(),
 ) {
-  const service = userService(io, instance);
+  const service = userService(
+    {
+      ...io,
+      service: (args) => runPreflight(io.service, args, "User service command failed during Docker host uninstall."),
+    },
+    instance,
+  );
   async function verifyIdentity() {
     const state = await store.load();
     if (
@@ -721,9 +752,10 @@ export async function removeDrainedInstallation(
 
   await preflight();
   const active = await service.active();
-  if (active) await service.stop();
+  const enabled = "enabled" in service ? await service.enabled() : undefined;
   let disableAttempted = false;
   try {
+    if (active) await service.stop();
     const unlock = await store.lock();
     try {
       await preflight();
@@ -740,70 +772,176 @@ export async function removeDrainedInstallation(
       await unlock();
     }
   } catch (error) {
-    if (active) {
+    if (error instanceof InstallationUnavailable) throw error;
+    if (active || disableAttempted) {
       await verifyRegistration();
-      if (disableAttempted) await service.install();
-      else await service.start();
+      if (disableAttempted && "enable" in service) {
+        await service.reload();
+        try {
+          if (enabled !== "disabled") await service.enable(enabled === "enabled-runtime");
+        } finally {
+          if (active) {
+            await verifyRegistration();
+            await service.start();
+          }
+        }
+      } else if (active) {
+        if (disableAttempted) await service.install();
+        else await service.start();
+      }
     }
     throw error;
   }
 }
 
-async function removeInstallation(instance: string | undefined, io: ServiceIo, assertOwner: () => Promise<void>) {
+async function removalTarget(path: string, kind: "private" | "directory" | "binary" = "private") {
+  const original = await lstat(path);
+  const directory = kind === "directory";
+  if (
+    original.uid !== process.getuid?.() ||
+    (original.mode & 0o022) !== 0 ||
+    (kind === "private" && (original.mode & 0o777) !== 0o600) ||
+    (kind === "binary" && (original.mode & 0o100) === 0) ||
+    (directory ? !original.isDirectory() : !original.isFile() || original.nlink !== 1)
+  )
+    throw new Error("Unverified installation path. Inspect before uninstalling.");
+  return async (current = path) => {
+    const info = await lstat(current);
+    if (
+      info.dev !== original.dev ||
+      info.ino !== original.ino ||
+      info.uid !== original.uid ||
+      info.mode !== original.mode ||
+      (!directory && (info.nlink !== 1 || info.mtimeMs !== original.mtimeMs))
+    )
+      throw new Error("Installation changed during uninstall.");
+  };
+}
+
+async function removeInstallation(instance: string | undefined, io: RemovalIo, assertOwner: () => Promise<void>) {
+  const files = io.files ?? { rename, unlink };
   const p = userService(io, instance);
-  let directory = stateDirectory(io.home, instance);
+  const directory = stateDirectory(io.home, instance);
   const retired = `${directory}.uninstall-${randomUUID()}`;
   const binary = `${p.binary}.uninstall-${randomUUID()}`;
-  const saved = [{ path: p.unit, bytes: await ownedFile(p.unit, io.home) }];
+  const sameDirectory = await removalTarget(directory, "directory");
+  const locks = (await readdir(directory)).filter(
+    (entry) =>
+      (p.platform === "darwin" && entry === "daemon.lock") ||
+      /^daemon-[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\.lock$/.test(entry),
+  );
+  const privateFiles = await Promise.all(
+    [...locks, "state.json", "managed.json"].map(async (name) => ({
+      name,
+      check: await removalTarget(join(directory, name)),
+    })),
+  );
+  async function checkRegistration(path: string) {
+    await sameDirectory(path);
+    for (const { name, check } of privateFiles) await check(join(path, name));
+  }
+  const sameBinary = await removalTarget(p.binary, "binary");
+  const startupFile = async (path: string) => ({
+    path,
+    check: await removalTarget(path),
+    bytes: await ownedFile(path, io.home),
+  });
+  const startup = [await startupFile(p.unit)];
   const { hook, previous } = updatePaths(io.home, instance, io.platform);
   try {
-    saved.push({ path: hook, bytes: await ownedFile(hook, io.home) });
+    startup.unshift(await startupFile(hook));
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
   }
+  const extra = p.logs ?? previous;
+  const sameExtra = await removalTarget(extra, p.logs ? "directory" : "binary").catch(
+    (error: NodeJS.ErrnoException) => {
+      if (error.code !== "ENOENT") throw error;
+    },
+  );
+  const removed: typeof startup = [];
+  let binaryMoved = false;
+  let directoryMoved = false;
   try {
-    if (saved.some((file) => file.path === hook)) await unlink(hook);
-    await unlink(p.unit);
+    await assertOwner();
+    for (const file of startup) {
+      await file.check();
+      await files.unlink(file.path);
+      removed.push(file);
+    }
     await p.reload();
     await assertOwner();
     for (const cache of CACHE_DIRECTORIES) await rm(join(directory, cache), { recursive: true, force: true });
-    await rm(previous, { force: true });
-    if (p.logs) await rm(p.logs, { recursive: true, force: true });
-    await rename(p.binary, binary);
+    await assertOwner();
+    await sameBinary();
+    await files.rename(p.binary, binary);
+    binaryMoved = true;
+    await assertOwner();
+    await files.rename(directory, retired);
+    directoryMoved = true;
+    await checkRegistration(retired);
+    await sameBinary(binary);
+    await files.unlink(binary);
+  } catch {
     try {
-      await assertOwner();
-      await rename(directory, retired);
-    } catch (error) {
-      await link(binary, p.binary);
-      await unlink(binary);
-      throw error;
-    }
-    directory = retired;
-    await unlink(binary);
-    for (const entry of await readdir(directory)) {
-      if (
-        (p.platform === "darwin" && entry === "daemon.lock") ||
-        /^daemon-[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\.lock$/.test(entry)
-      ) {
-        const file = join(directory, entry);
-        const stat = await lstat(file);
-        if (!stat.isFile() || stat.isSymbolicLink() || stat.uid !== process.getuid?.() || (stat.mode & 0o777) !== 0o600)
-          throw new Error("Unsafe stale boot lock; preserve for inspection.");
-        await unlink(file);
+      await sameBinary(binaryMoved ? binary : p.binary);
+      await sameExtra?.();
+      for (const file of startup) if (!removed.includes(file)) await file.check();
+      const vacant = removed.map((file) => file.path);
+      if (binaryMoved) vacant.push(p.binary);
+      if (!startup.some((file) => file.path === hook)) vacant.push(hook);
+      for (const path of vacant) {
+        const existing = await lstat(path).catch((error: NodeJS.ErrnoException) => {
+          if (error.code !== "ENOENT") throw error;
+        });
+        if (existing) throw new Error("Installation path already in use.");
       }
-    }
-    await unlink(join(directory, "state.json"));
-    await unlink(join(directory, "managed.json"));
-    await rmdir(directory);
-  } catch (error) {
-    if (directory === retired) throw error;
-    for (const file of saved) {
-      try {
+      if (directoryMoved) {
+        await checkRegistration(retired);
+        await safeAncestors(directory, io.home);
+        await mkdir(directory, { mode: 0o700 });
+        await files.rename(retired, directory);
+      }
+      await checkRegistration(directory);
+      if (binaryMoved) {
+        await safeAncestors(p.binary, io.home);
+        await sameBinary(binary);
+        await copyFile(binary, p.binary, constants.COPYFILE_EXCL);
+      }
+      for (const file of removed) {
+        await safeAncestors(file.path, io.home);
         await writeFile(file.path, file.bytes, { flag: "wx", mode: 0o600 });
-      } catch (restoreError) {
-        if ((restoreError as NodeJS.ErrnoException).code !== "EEXIST") throw restoreError;
+      }
+      await sameExtra?.();
+      await assertOwner();
+    } catch {
+      throw new InstallationUnavailable(
+        "Cannot safely restore the Docker host. Inspect the installation before retrying.",
+      );
+    }
+    if (binaryMoved) {
+      try {
+        await sameBinary(binary);
+        await files.unlink(binary);
+      } catch {
+        throw new Error("Installation restored. A retired Docker host executable remains for inspection.");
       }
     }
-    throw error;
+    throw new Error("Docker host removal interrupted. Installation restored. Retry uninstall.");
+  }
+  try {
+    await sameDirectory(retired);
+    for (const { name, check } of privateFiles) {
+      const path = join(retired, name);
+      await check(path);
+      await files.unlink(path);
+    }
+    await rmdir(retired);
+    if (sameExtra) {
+      await sameExtra();
+      await rm(extra, { recursive: !!p.logs });
+    }
+  } catch {
+    throw new InstallationUnavailable("Docker host binary removed. Inspect the remaining installation files.");
   }
 }
