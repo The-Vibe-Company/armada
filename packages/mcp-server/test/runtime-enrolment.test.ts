@@ -435,7 +435,6 @@ test("mounted enrol POST sets a bounded 20 s idle timeout on the ingress request
     });
   };
 
-  // Initial enrol POST configures the 20 s idle bound before awaiting SQL work.
   const ticket = await f.issue();
   entered = Promise.withResolvers<void>();
   gate = Promise.withResolvers<void>();
@@ -461,7 +460,6 @@ test("mounted enrol POST sets a bounded 20 s idle timeout on the ingress request
   entered = undefined;
   gate = undefined;
 
-  // Chunked requests wrapped by the body ceiling still resolve to the original ingress Request.
   configured.length = 0;
   const chunkedTicket = await f.issue();
   const chunkedRequest = new Request("https://armada.example/api/runtime/enrol", {
@@ -482,7 +480,6 @@ test("mounted enrol POST sets a bounded 20 s idle timeout on the ingress request
   expect(configured).toEqual([{ request: chunkedRequest, wrapped: true, seconds: 20 }]);
   const active = (await chunkedResponse.json()) as { runtimeToken: string; epoch: string };
 
-  // Exclusions and earlier rejection edges never extend the HTTP idle timeout.
   configured.length = 0;
   const sessionCheck = await dispatch(
     new Request("https://armada.example/api/runtime/session", {

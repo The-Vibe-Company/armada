@@ -22,7 +22,6 @@ import {
   durableActorAccountPinsCurrent,
   lockEnrolmentAccounts,
 } from "./durable-agents-accounts.ts";
-import type { Route } from "./http.ts";
 import { resumeDispatchBlocked } from "./jobs/resume-authority.ts";
 import { dockerLaunchDispatchAllowed, recordDockerEnrolment } from "./jobs/store.ts";
 import { recordLaunchStage } from "./launch-stage-record.ts";
@@ -35,6 +34,7 @@ import { runtimeWakes } from "./wake-bus.ts";
 
 const ENROL_PATH = "/api/runtime/enrol";
 const SESSION_PATH = "/api/runtime/session";
+const ENROL_RESPONSE_IDLE_SECONDS = 20;
 const UNSUPPORTED_PROTOCOL = "runtime_protocol_unsupported";
 const SOURCE_TRANSACTION = Symbol("runtime_source_transaction");
 
@@ -641,17 +641,22 @@ export function createRuntimeEnrolments(
       });
     });
   }
-  const route: Route = async (request) => {
+  async function route(request: Request, configureRequestTimeout?: (request: Request, seconds: number) => void) {
     const path = new URL(request.url).pathname;
     if (![ENROL_PATH, SESSION_PATH].includes(path)) return null;
     const headers = { "cache-control": "no-store" };
     if (request.method !== "POST") return new Response(null, { status: 405, headers: { ...headers, allow: "POST" } });
     const bearer = request.headers.get("authorization")?.match(/^Bearer (\S+)$/)?.[1] ?? "";
     try {
-      const result =
-        path === ENROL_PATH
-          ? await enrol(bearer, request.headers.get("x-armada-runtime-protocol"))
-          : (await checkSession(bearer, request.headers.get("x-armada-runtime-epoch") ?? "", request.signal)).scope;
+      let result: unknown;
+      if (path === ENROL_PATH) {
+        if (!valid(bearer, "enrol")) throw new RuntimeEnrolmentDenied();
+        configureRequestTimeout?.(request, ENROL_RESPONSE_IDLE_SECONDS);
+        result = await enrol(bearer, request.headers.get("x-armada-runtime-protocol"));
+      } else {
+        result = (await checkSession(bearer, request.headers.get("x-armada-runtime-epoch") ?? "", request.signal))
+          .scope;
+      }
       return Response.json(result, { headers });
     } catch (error) {
       if (error instanceof RuntimeProtocolUnsupported) {
@@ -664,7 +669,7 @@ export function createRuntimeEnrolments(
       }
       return runtimeHttpFailure(error instanceof RuntimeEnrolmentDenied ? 401 : 503);
     }
-  };
+  }
   return {
     query: ((text, params) => sql.query(text, params)) as Sql["query"],
     issue,
