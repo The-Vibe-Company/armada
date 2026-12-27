@@ -1,6 +1,16 @@
 import { expect, test } from "bun:test";
-import { type Api, type State, type Store, tick, validateLedger } from "../../docker-host/src/daemon.ts";
+import {
+  type Api,
+  COMPACTION_BYTES,
+  compactReceipts,
+  type Job,
+  type State,
+  type Store,
+  tick,
+  validateLedger,
+} from "../../docker-host/src/daemon.ts";
 import { createDockerEngineClient } from "../src/docker-engine-client.ts";
+import { dockerMachineJobId } from "../src/docker-host-job.ts";
 import { createDockerMachineExecutor } from "../src/docker-machine.ts";
 
 const endpoint = "unix:///run/test-engine.sock";
@@ -35,11 +45,16 @@ function actorEngineFixture(expireDuring?: ExpiryPoint) {
   const disk = `armada-${installationId}-${hostId}-actor-${durableVolume.actorId}`;
   const disks = new Map<string, object>();
   let config: { HostConfig: { Mounts: { Source: string; Target: string }[] } } | undefined;
+  let containerName = name;
+  let machineId = id;
   const state = {
     expireDuring,
     refuseBind: expireDuring === "bind fallback",
     duplicateMount: false,
     writerDuringProbe: false,
+    failAttachmentRead: false,
+    populated: false,
+    losePreparationReply: false,
     running: false,
     writable: false,
     interruptAt: "",
@@ -57,11 +72,12 @@ function actorEngineFixture(expireDuring?: ExpiryPoint) {
     attach: async () => {
       state.execStarts++;
       if (state.expireDuring === "mount probe") state.time = actor.expiresAt;
-      return state.writable ? "ready" : "0:0:755";
+      return state.writable ? "ready" : state.populated ? "" : "0:0:755";
     },
     async fetch(url, init) {
       const { pathname: path, searchParams } = new URL(url);
       const body = init.body && typeof init.body === "string" ? JSON.parse(init.body) : undefined;
+      if (path === "/version") return Response.json({});
       if (path === "/volumes/create") {
         expect(body.Driver).toBe("local");
         disks.set(`/volumes/${body.Name}`, { ...body, Options: {}, Scope: "local", Mountpoint: `/data/${body.Name}` });
@@ -84,11 +100,12 @@ function actorEngineFixture(expireDuring?: ExpiryPoint) {
         if (state.expireDuring === "replay" && config) state.time = actor.expiresAt;
         if (state.execStarts && state.running && !state.writable) {
           if (state.expireDuring === "preparation attachment") state.time = actor.expiresAt;
-          if (state.writerDuringProbe) return Response.json([{ Id: id }, { Id: "d".repeat(64) }]);
+          if (state.failAttachmentRead) return reply(500);
+          if (state.writerDuringProbe) return Response.json([{ Id: machineId }, { Id: "d".repeat(64) }]);
         }
-        return Response.json(config ? [{ Id: id }] : []);
-      } else if (path === container) {
-        if (!config) return reply(404);
+        return Response.json(config ? [{ Id: machineId }] : []);
+      } else if (path.startsWith("/containers/") && path.endsWith("/json")) {
+        if (!config || path !== `/containers/${containerName}/json`) return reply(404);
         const mounts = config.HostConfig.Mounts.map(({ Source, Target }) => ({
           Type: "volume",
           Name: Source,
@@ -98,8 +115,8 @@ function actorEngineFixture(expireDuring?: ExpiryPoint) {
           RW: true,
         }));
         return Response.json({
-          Id: id,
-          Name: `/${name}`,
+          Id: machineId,
+          Name: `/${containerName}`,
           Config: config,
           HostConfig: { ...config.HostConfig, Privileged: false },
           Mounts: state.duplicateMount ? [...mounts, mounts[1]] : mounts,
@@ -113,25 +130,28 @@ function actorEngineFixture(expireDuring?: ExpiryPoint) {
           if (state.expireDuring === "bind fallback") state.time = actor.expiresAt;
           return reply(500);
         }
+        containerName = searchParams.get("name")!;
+        machineId = containerName === name ? id : "e".repeat(64);
         config = body;
-      } else if (path === `/containers/${id}/start`) {
+      } else if (path === `/containers/${machineId}/start`) {
         if (state.interruptAt === "before start") return reply(500);
         state.starts++;
         state.running = true;
         if (state.interruptAt === "after start") return reply(500);
-      } else if (path === `/containers/${id}/update`) state.updates++;
-      else if (path === `/containers/${id}/archive`) {
+      } else if (path === `/containers/${machineId}/update`) state.updates++;
+      else if (path === `/containers/${machineId}/archive`) {
         expect(searchParams.get("path")).toBe("/data");
         expect(searchParams.get("copyUIDGID")).toBe("1");
         expect((await new Response(init.body).text()).startsWith("state\0")).toBe(true);
         state.preparations++;
         state.writable = true;
-      } else if (path === `/containers/${id}/exec` && init.method === "POST") {
+        if (state.losePreparationReply) return reply(500);
+      } else if (path === `/containers/${machineId}/exec` && init.method === "POST") {
         expect(body.User).toBe("1000:1000");
         state.time += state.execDelayMs;
         return Response.json({ Id: execId });
       } else if (path === `/exec/${execId}/json`) return Response.json({ Running: false, ExitCode: 0 });
-      else if (path === `/containers/${id}` && init.method === "DELETE") {
+      else if (path === `/containers/${machineId}` && init.method === "DELETE") {
         config = undefined;
         state.running = false;
       } else throw Error("Unexpected Engine call");
@@ -153,34 +173,47 @@ function actorEngineFixture(expireDuring?: ExpiryPoint) {
   return { actor, disk, disks, machine, state, config: () => config };
 }
 
+function actorDaemonFixture() {
+  const { actor, disk, disks, machine, state } = actorEngineFixture();
+  const job = { operation: "create", requestId: actor.generation, request: actor } as const;
+  let saved: State = { server: "https://example.test", hostId, installationId, hostToken: "unused", receipts: [] };
+  const results: string[] = [];
+  const store: Store = {
+    async load() {
+      const ledger: State = JSON.parse(JSON.stringify(saved));
+      validateLedger(ledger);
+      return ledger;
+    },
+    async save(ledger) {
+      if (state.interruptAt && ledger.receipts[0]?.outcome) throw Error("interrupted");
+      saved = structuredClone(ledger);
+    },
+  };
+  const api: Omit<Api, "poll"> = {
+    register: async () => {
+      throw Error("unused");
+    },
+    async result(_ledger, receipt) {
+      results.push(receipt.outcome ?? "pending");
+    },
+  };
+  const run = (next: Job = job) =>
+    tick(store, { ...api, poll: async () => ({ job: next }) }, machine, false, () => state.time);
+  const wake = (initialize = true) => {
+    const generation = crypto.randomUUID();
+    const durableVolume = { ...actor.durableVolume, initialize };
+    const request = { ...actor, generation, sandboxId: crypto.randomUUID(), durableVolume };
+    return { ...job, requestId: generation, request };
+  };
+  const cleanup = (request = actor) =>
+    run({ request, operation: "delete", requestId: dockerMachineJobId(request.generation, "delete") });
+  return { job, disk, disks, state, run, wake, cleanup, results, ledger: () => saved };
+}
+
 test.each(["volume", "before start", "after start", "ready"])(
   "daemon replay completes the same first Engine mount after interruption at %s",
   async (point) => {
-    const { actor, disk, disks, machine, state } = actorEngineFixture();
-    const job = { operation: "create", requestId: actor.generation, request: actor } as const;
-    let saved: State = { server: "https://example.test", hostId, installationId, hostToken: "unused", receipts: [] };
-    const results: string[] = [];
-    const store: Store = {
-      async load() {
-        const ledger = structuredClone(saved);
-        validateLedger(ledger);
-        return ledger;
-      },
-      async save(ledger) {
-        if (state.interruptAt && ledger.receipts[0]?.outcome) throw Error("interrupted");
-        saved = structuredClone(ledger);
-      },
-    };
-    const api: Api = {
-      register: async () => {
-        throw Error("unused");
-      },
-      poll: async () => ({ job }),
-      async result(_ledger, receipt) {
-        results.push(receipt.outcome ?? "pending");
-      },
-    };
-    const run = () => tick(store, api, machine, false, () => state.time);
+    const { job, disk, disks, state, run, results, ledger } = actorDaemonFixture();
     state.interruptAt = point;
     await expect(run()).rejects.toThrow("interrupted");
     const original = disks.get(`/volumes/${disk}`);
@@ -188,16 +221,108 @@ test.each(["volume", "before start", "after start", "ready"])(
     expect(state.creates).toBe(point === "volume" ? 0 : 1);
     expect(state.running).toBe(point === "after start" || point === "ready");
     expect(state.writable).toBe(point === "ready");
-    expect(saved.receipts[0]?.outcome).toBeUndefined();
+    expect(ledger().receipts[0]?.outcome).toBeUndefined();
     expect(results).toEqual([]);
     state.interruptAt = "";
     await run();
     expect(results).toEqual(["completed"]);
-    expect(saved.receipts[0]).toMatchObject({ ...job, machineId: id, stateRequired: true });
+    expect(ledger().receipts[0]).toMatchObject({ ...job, machineId: id, stateRequired: true });
     await run();
     expect(results).toEqual(["completed", "completed"]);
     expect(disks.get(`/volumes/${disk}`)).toBe(original);
     expect(state).toMatchObject({ creates: 1, starts: 1, preparations: 1, writable: true, removals: 0 });
+  },
+);
+
+async function compensatedFirstMount(compact: boolean) {
+  const f = actorDaemonFixture();
+  const { disk, disks, state, run, results, ledger } = f;
+  state.interruptAt = "after start";
+  await expect(run()).rejects.toThrow("interrupted");
+  const path = `/volumes/${disk}`;
+  const original = disks.get(path);
+  expect(original).toBeDefined();
+  state.interruptAt = "";
+  state.failAttachmentRead = true;
+  await run();
+  expect(results).toEqual(["failed"]);
+  expect(state).toMatchObject({ execStarts: 1, preparations: 0, writable: false, running: true });
+  state.failAttachmentRead = false;
+  await run(f.wake());
+  expect(ledger().receipts.at(-1)).toMatchObject({ outcome: "failed", actorRefused: true });
+  expect(state.creates).toBe(1);
+  await f.cleanup();
+  expect([...disks.keys()]).toEqual([path]);
+  if (compact) {
+    compactReceipts(ledger(), COMPACTION_BYTES);
+    expect(ledger().receipts).toHaveLength(0);
+  }
+  return { ...f, path, original };
+}
+
+test("a pristine mount observed on the initial delivery also cannot be replaced after a failed read", async () => {
+  const { disk, disks, state, run, wake, cleanup, results } = actorDaemonFixture();
+  state.failAttachmentRead = true;
+  await run();
+  state.failAttachmentRead = false;
+  await cleanup();
+  expect(disks.delete(`/volumes/${disk}`)).toBe(true);
+  await run(wake());
+  expect(results).toEqual(["failed", "completed", "failed"]);
+  expect(disks.size).toBe(0);
+  expect(state).toMatchObject({ creates: 1, preparations: 0 });
+});
+
+test.each([false, true])(
+  "a failed attachment read on replay permits first preparation only after compensation (compact %s)",
+  async (compact) => {
+    const { path, original, disks, state, run, wake, results, ledger } = await compensatedFirstMount(compact);
+    await run();
+    expect(results).toEqual(["failed", "failed", "completed", "failed"]);
+    expect(state.execStarts).toBe(1);
+    const next = wake();
+    await run(next);
+    expect(results.at(-1)).toBe("completed");
+    expect(disks.get(path)).toBe(original);
+    expect(state).toMatchObject({ creates: 2, starts: 2, preparations: 1, writable: true, removals: 0 });
+    expect(ledger().receipts.at(-1)).toMatchObject({ ...next, machineId: "e".repeat(64) });
+  },
+);
+
+test.each(["missing", "populated", "server denial", "another writer"])(
+  "a new wake rechecks the compensated mount and fails closed on %s",
+  async (barrier) => {
+    const { path, original, disks, state, run, wake, results, ledger } = await compensatedFirstMount(true);
+    if (barrier === "missing") disks.delete(path);
+    if (barrier === "populated") state.populated = true;
+    if (barrier === "another writer") state.writerDuringProbe = true;
+    await run(wake(barrier !== "server denial"));
+    expect(results.at(-1)).toBe("failed");
+    expect(ledger().receipts.at(-1)).toMatchObject({ stateRequired: true });
+    expect(disks.get(path)).toBe(barrier === "missing" ? undefined : original);
+    expect(state).toMatchObject({ preparations: 0, writable: false, removals: 0 });
+  },
+);
+
+test.each(["writer", "uncertain ownership transfer"])(
+  "an interrupted first create keeps the initialization fence after a replay with %s",
+  async (barrier) => {
+    const { state, run, ledger, cleanup, wake, results } = actorDaemonFixture();
+    state.interruptAt = "after start";
+    await expect(run()).rejects.toThrow("interrupted");
+    state.interruptAt = "";
+    state.writerDuringProbe = barrier === "writer";
+    state.losePreparationReply = !state.writerDuringProbe;
+    await run();
+    expect(ledger().receipts[0]).toMatchObject({ outcome: "failed", stateRequired: true });
+    const preparations = state.preparations;
+    expect(preparations).toBe(barrier === "writer" ? 0 : 1);
+    await cleanup();
+    compactReceipts(ledger(), COMPACTION_BYTES);
+    state.writerDuringProbe = state.losePreparationReply = state.writable = false;
+    await run(wake());
+    expect(results.at(-1)).toBe("failed");
+    expect(state.preparations).toBe(preparations);
   },
 );
 

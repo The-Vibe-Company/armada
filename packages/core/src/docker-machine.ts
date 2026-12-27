@@ -82,6 +82,12 @@ export class DockerMachineError extends Error {
   }
 }
 
+export class DockerMountPreparationInterrupted extends DockerMachineError {
+  constructor() {
+    super("docker_failed");
+  }
+}
+
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const dockerContainerId = /^[a-f0-9]{64}$/;
 const prefix = "dev.armada.machine.";
@@ -377,7 +383,13 @@ export function createDockerMachineExecutor(options: {
     archive.finalize();
     const bytes = await buffer(archive);
     requireUnexpired(expiresAt);
-    await requireAttachment(durable.name, id);
+    try {
+      await requireAttachment(durable.name, id);
+    } catch (error) {
+      if (error instanceof DockerMachineError && error.code === "docker_failed")
+        throw new DockerMountPreparationInterrupted();
+      throw error;
+    }
     requireUnexpired(expiresAt);
     if (engine) await engineCall(engine.archive(id, [bytes], dirname(mountPath)));
     else await checked(["cp", "--archive", "-", `${id}:${dirname(mountPath)}`], bytes);

@@ -22,6 +22,7 @@ import {
   type DockerMachineExecutionRequest,
   type DockerMachineRequest,
   type DockerMachineState,
+  DockerMountPreparationInterrupted,
   dockerPhaseMs,
 } from "../../core/src/docker-machine.ts";
 import type { DockerSandboxLimits } from "../../core/src/docker-resource-policy.ts";
@@ -54,7 +55,7 @@ export type Receipt = {
   telemetry?: DockerHostResultTelemetry & { failureReason?: StartupFailureReason };
 } & (
   | { operation: "delete" | "deleteDurableVolume" }
-  | { operation: "create"; machineId?: string; stateRequired?: true }
+  | { operation: "create"; machineId?: string; stateRequired?: true; preparationPending?: true }
   | { operation: "stop"; machineId?: string; absentMachineId?: string }
   | { operation: "bootstrap" | "resume" | "deletePhysical"; inputHash: string }
   | { operation: "restore"; inputHash: string; predecessorKey: string; machineId?: string }
@@ -90,7 +91,7 @@ export type State = {
     bootstrapOutcome?: Receipt["bootstrapOutcome"],
     telemetry?: Receipt["telemetry"],
     legacyBootstrapFailure?: true,
-    actor?: { actorId: string; cleaned?: true; stateRequired?: true; actorRefused?: true },
+    actor?: { actorId: string; cleaned?: true; stateRequired?: true; preparationPending?: true; actorRefused?: true },
   ][];
   cleanupLimit?: number;
   retention?: {
@@ -295,12 +296,21 @@ export function validateLedger(state: State) {
       !flag(record[16]?.cleaned) ||
       !flag(record[16]?.stateRequired) ||
       (record[16]?.stateRequired && record[4] !== "create") ||
+      !flag(record[16]?.preparationPending) ||
+      (record[16]?.preparationPending &&
+        (record[4] !== "create" ||
+          record[5] !== "failed" ||
+          record[11] != null ||
+          record[13] != null ||
+          record[15] != null ||
+          record[16].stateRequired ||
+          record[16].actorRefused)) ||
       !flag(record[16]?.actorRefused) ||
       (record[16]?.actorRefused &&
         (!failedStartup(record[4], record[5]) || record[11] != null || record[16].stateRequired)) ||
       (record[16] &&
         Object.keys(record[16]).some(
-          (key) => !["actorId", "cleaned", "stateRequired", "actorRefused"].includes(key),
+          (key) => !["actorId", "cleaned", "stateRequired", "preparationPending", "actorRefused"].includes(key),
         )) ||
       (record[16] && ["resume", "restore", "buildSnapshot"].includes(record[4])) ||
       (record[12] != null && (record[4] !== "stop" || !validToken(record[12]))) ||
@@ -333,6 +343,16 @@ export function validateLedger(state: State) {
       ("absentMachineId" in receipt && (operation !== "stop" || !validToken(receipt.absentMachineId))) ||
       ("stateRequired" in receipt &&
         (operation !== "create" || !receipt.request.durableVolume || !flag(receipt.stateRequired))) ||
+      ("preparationPending" in receipt &&
+        (receipt.preparationPending !== true ||
+          operation !== "create" ||
+          outcome !== "failed" ||
+          !receipt.request.durableVolume?.initialize ||
+          "machineId" in receipt ||
+          receipt.bootstrapOutcome ||
+          receipt.legacyBootstrapFailure ||
+          receipt.stateRequired ||
+          receipt.actorRefused)) ||
       (outcome !== undefined && outcome !== "failed" && outcome !== "completed") ||
       (operation === "deleteDurableVolume" &&
         requestId !== dockerMachineJobId(receipt.request.generation, operation)) ||
@@ -1344,7 +1364,7 @@ async function admitLocked(
     if (failureReason) receipt.telemetry = { ...receipt.telemetry, failureReason };
   }
 
-  async function perform(receipt: Receipt, job: Job, admitted: boolean, refusal: unknown, retryDisk = true) {
+  async function perform(receipt: Receipt, job: Job, recoverOnly: boolean, refusal: unknown, retryDisk = true) {
     const timings: NonNullable<DockerMachineExecutionRequest["timings"]> = {};
     const request: DockerMachineExecutionRequest = { ...receipt.request, timings };
     try {
@@ -1371,7 +1391,7 @@ async function admitLocked(
               .catch(() => {});
           });
         try {
-          const built = await executor.buildSnapshot(job, !admitted, report);
+          const built = await executor.buildSnapshot(job, recoverOnly, report);
           receipt.imageId = built.imageId;
           if (built.baselineVersion !== null) receipt.baselineVersion = built.baselineVersion;
         } finally {
@@ -1382,7 +1402,7 @@ async function admitLocked(
         const machineBootstrap =
           job.operation === "bootstrap" && job.requestId === dockerMachineJobId(job.request.generation, "bootstrap");
         if (
-          (!admitted && !machineBootstrap) ||
+          (recoverOnly && !machineBootstrap) ||
           (job.operation !== "bootstrap" && job.operation !== "resume") ||
           !executor.startRuntime
         )
@@ -1427,7 +1447,7 @@ async function admitLocked(
       } else if (receipt.operation === "create") {
         if (request.durableVolume) {
           if (receipt.stateRequired) request.durableVolume = { ...request.durableVolume, initialize: false };
-          if (!admitted) request.requireExistingDurableVolume = true;
+          if (recoverOnly) request.requireExistingDurableVolume = true;
         }
         recordAllocation(receipt, await executor.create(request));
       } else if (receipt.operation === "deleteDurableVolume") {
@@ -1464,7 +1484,7 @@ async function admitLocked(
             job.operation === "buildSnapshot")
         ) {
           await lock.housekeepingDone;
-          await perform(receipt, job, admitted, refusal, false);
+          await perform(receipt, job, recoverOnly, refusal, false);
           return;
         }
         receipt.reason = "disk_full";
@@ -1486,6 +1506,12 @@ async function admitLocked(
           receipt.operation === "resume" ||
           receipt.operation === "bootstrap")
       ) {
+        if (
+          receipt.operation === "create" &&
+          request.durableVolume?.initialize &&
+          error instanceof DockerMountPreparationInterrupted
+        )
+          receipt.preparationPending = true;
         if (error instanceof DockerMachineError && error.code === "image_unavailable") receipt.reason = error.code;
         else await diagnoseStartupFailure(receipt);
       }
@@ -1521,13 +1547,18 @@ async function admitLocked(
     void work.catch(() => {});
   }
 
-  function start(job: Job, accepted: Receipt, admitted: boolean, refusal: unknown) {
+  function start(job: Job, accepted: Receipt, recoverOnly: boolean, refusal: unknown) {
     if (!accepted.outcome) activeJob = job;
     async function work() {
       if (accepted.outcome) await lock.housekeepingDone;
       else {
-        await perform(accepted, job, admitted, refusal);
-        if (!admitted && accepted.operation === "create" && accepted.request.durableVolume)
+        await perform(accepted, job, recoverOnly, refusal);
+        if (
+          recoverOnly &&
+          accepted.operation === "create" &&
+          accepted.request.durableVolume &&
+          !accepted.preparationPending
+        )
           accepted.stateRequired = true;
         await exclusive(store, () => finish(accepted, Boolean(refusal)));
       }
@@ -1563,7 +1594,8 @@ function actorHistory(state: State, job: Job, key: string) {
   )
     return;
   let creation: Receipt["outcome"];
-  let initialized = false;
+  let requireReadyMount = false;
+  let requireExistingVolume = false;
   let closed = state.cleanupGenerations?.includes(key) ?? false;
   const writers = new Set<string>();
   const removed = new Set<string>();
@@ -1574,7 +1606,7 @@ function actorHistory(state: State, job: Job, key: string) {
     }
     if (operation === "create") {
       if (generation === key) creation = outcome;
-      if (outcome !== "failed") initialized = true;
+      if (outcome !== "failed") requireReadyMount = true;
       writers.add(generation);
     }
     if (operation === "delete" && outcome !== "completed") writers.add(generation);
@@ -1591,14 +1623,16 @@ function actorHistory(state: State, job: Job, key: string) {
     const generation = generationKey(r.request);
     if (r.requestId !== job.requestId && !r.actorRefused)
       observe(generation, r.operation, r.outcome, r.operation === "stop" && !!r.absentMachineId);
-    if (r.operation === "create" && r.stateRequired) initialized = true;
+    if (r.operation === "create" && r.stateRequired) requireReadyMount = true;
+    if (r.operation === "create" && r.preparationPending) requireExistingVolume = true;
     if (r.cleaned) removed.add(generation);
     if (generation === key && r.expired) closed = true;
   }
   for (const r of state.retired ?? []) {
     if (r[16]?.actorId !== actorId || r[0] === job.requestId) continue;
     if (!r[16].actorRefused) observe(r[2], r[4], r[5], !!r[12]);
-    if (r[16].stateRequired) initialized = true;
+    if (r[16].stateRequired) requireReadyMount = true;
+    if (r[16].preparationPending) requireExistingVolume = true;
     if (r[16].cleaned) removed.add(r[2]);
   }
   for (const entry of state.retention ?? [])
@@ -1613,7 +1647,7 @@ function actorHistory(state: State, job: Job, key: string) {
     if (creation !== "completed") closed = true;
     writers.delete(key);
   }
-  return { initialized, unavailable: closed || removed.has(key) || writers.size > 0 };
+  return { requireReadyMount, requireExistingVolume, unavailable: closed || removed.has(key) || writers.size > 0 };
 }
 
 async function admitJob({
@@ -1644,7 +1678,7 @@ async function admitJob({
   excludedRequestIds: string[];
   saveIfChanged(): Promise<void>;
   prepare(receipt: Receipt): Promise<unknown>;
-  start(job: Job, receipt: Receipt, admitted: boolean, refusal: unknown): void;
+  start(job: Job, receipt: Receipt, recoverOnly: boolean, refusal: unknown): void;
   reportRetired(receipt: Receipt): void;
   now(): number;
   skipSnapshots: boolean;
@@ -1720,7 +1754,6 @@ async function admitJob({
           .update(JSON.stringify({ requestId: job.requestId, input: canonicalDockerHostJob(job) }))
           .digest("hex")
       : undefined;
-  let admitted = false;
   let receipt = state.receipts.find((r) => r.requestId === job.requestId);
   if (
     receipt &&
@@ -1770,6 +1803,7 @@ async function admitJob({
       throw new Error("Changed machine generation");
   }
   const actor = !receipt?.outcome ? actorHistory(state, job, machineKey) : undefined;
+  const recoverOnly = !!receipt || (job.operation === "create" && actor?.requireExistingVolume === true);
   if (actor?.awaitingRemoval) {
     if (!archiveConflict) throw Error("Unverified actor volume deletion");
     await saveIfChanged();
@@ -1797,7 +1831,6 @@ async function admitJob({
       created.actorRefused = true;
     } else updateActiveTtl(state, created);
     await store.save(state);
-    admitted = true;
   }
   const accepted = { ...receipt };
   let refusal = accepted.outcome ? undefined : await prepare(accepted);
@@ -1823,10 +1856,10 @@ async function admitJob({
     accepted.operation === "create" &&
     !accepted.outcome &&
     accepted.request.durableVolume &&
-    (actor?.initialized || !accepted.request.durableVolume.initialize)
+    (actor?.requireReadyMount || !accepted.request.durableVolume.initialize)
   )
     accepted.stateRequired = true;
-  start(job, accepted, admitted, refusal);
+  start(job, accepted, recoverOnly, refusal);
   return "worked";
 }
 
@@ -1856,6 +1889,7 @@ function replayRetired(job: Job, inputHash: string | undefined, old: NonNullable
     ...(old[14] ? { telemetry: old[14] } : {}),
     ...(old[16]?.cleaned ? { cleaned: true } : {}),
     ...(old[16]?.stateRequired ? { stateRequired: true } : {}),
+    ...(old[16]?.preparationPending ? { preparationPending: true } : {}),
     ...(old[16]?.actorRefused ? { actorRefused: true } : {}),
     ...(job.operation === "restore" ? { predecessorKey: generationKey(job.predecessor.request) } : {}),
     ...(old[15] ? { legacyBootstrapFailure: "acknowledged" as const, cleaned: true as const } : {}),
@@ -1976,6 +2010,7 @@ export function compactReceipts(state: State, bytes = Buffer.byteLength(JSON.str
       if (receipt.cleaned) compacted[16].cleaned = true;
       if (receipt.actorRefused) compacted[16].actorRefused = true;
       if (receipt.operation === "create" && receipt.stateRequired) compacted[16].stateRequired = true;
+      if (receipt.operation === "create" && receipt.preparationPending) compacted[16].preparationPending = true;
     }
     retired.push(compacted);
     return false;

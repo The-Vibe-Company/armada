@@ -236,6 +236,94 @@ test.each(["server", "journal"])("pending create cannot override a %s initializa
   expect(f.state().receipts[0]?.request).toEqual(pending.request);
 });
 
+test.each([false, true])(
+  "a failed pristine mount still requires storage and cannot weaken a later initialization fence (compact %s)",
+  async (compact) => {
+    const f = actorFixture();
+    const next = f.wake();
+    f.state().receipts.push(
+      { ...f.create, outcome: "failed", preparationPending: true },
+      { ...f.cleanup, outcome: "completed" },
+    );
+    if (compact) await f.compact();
+    validateLedger(f.state());
+    const allocate = f.executor.create;
+    const existing: boolean[] = [];
+    f.executor.create = async (input) => {
+      existing.push(!!input.requireExistingDurableVolume);
+      return allocate(input);
+    };
+    await f.run(next);
+    expect(existing).toEqual([true]);
+    expect(f.initializations).toEqual([true]);
+    expect(f.state().receipts.at(-1)).toMatchObject({ ...next, outcome: "completed", stateRequired: true });
+    f.executor.delete = async () => {};
+    await f.run({
+      ...f.cleanup,
+      request: next.request,
+      requestId: dockerMachineJobId(next.request.generation, "delete"),
+    });
+    if (compact) await f.compact();
+    validateLedger(f.state());
+    await f.run(f.wake());
+    expect(f.initializations).toEqual([true, false]);
+  },
+);
+
+test("pending first preparation cannot outlive an archive or bypass proof of writer removal", async () => {
+  const f = actorFixture();
+  f.state().receipts.push({ ...f.create, outcome: "failed", preparationPending: true });
+  f.executor.delete = f.executor.deleteDurableVolume = async () => {};
+  await expect(f.run(f.archive)).rejects.toThrow("Unverified");
+  await f.run(f.cleanup);
+  await f.compact();
+  await f.run(f.archive);
+  await f.compact();
+  validateLedger(f.state());
+  await f.run(f.wake());
+  expect(f.outcomes).toEqual(["completed", "completed", "failed"]);
+  expect(f.initializations).toEqual([]);
+});
+
+test("the journal only accepts pending preparation for an eligible failed create", async () => {
+  const f = actorFixture();
+  const failed = { ...f.create, outcome: "failed", preparationPending: true } as const;
+  f.state().receipts.push(failed);
+  validateLedger(f.state());
+  const denied = { ...failed.request, durableVolume: { ...failed.request.durableVolume, initialize: false } };
+  for (const change of [
+    { request: denied },
+    { request: f.job.request },
+    { operation: "delete" },
+    { outcome: "completed" },
+    { outcome: undefined },
+    { machineId: f.machineId },
+    { bootstrapOutcome: "failed" },
+    { legacyBootstrapFailure: "acknowledged" },
+    { stateRequired: true },
+    { actorRefused: true },
+    { preparationPending: false },
+  ]) {
+    const state = structuredClone(f.state());
+    Object.assign(state.receipts[0]!, change);
+    expect(() => validateLedger(state)).toThrow("Invalid host ledger");
+  }
+  f.state().receipts.push({ ...f.cleanup, outcome: "completed" });
+  await f.compact();
+  const retired = f.state().retired?.[0] ?? fail();
+  expect(retired[16]).toEqual({ actorId: failed.request.durableVolume.actorId, preparationPending: true });
+  for (const change of [{ stateRequired: true }, { actorRefused: true }, { preparationPending: false }]) {
+    const state = structuredClone(f.state());
+    Object.assign(state.retired![0]![16]!, change);
+    expect(() => validateLedger(state)).toThrow("Invalid host ledger");
+  }
+  for (const change of [{ 4: "delete" }, { 5: "completed" }, { 11: f.machineId }, { 13: "failed" }, { 15: true }]) {
+    const state = structuredClone(f.state());
+    Object.assign(state.retired![0]!, change);
+    expect(() => validateLedger(state)).toThrow("Invalid host ledger");
+  }
+});
+
 test.each([
   ["completed", false],
   ["completed", true],
