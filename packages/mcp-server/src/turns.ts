@@ -157,7 +157,7 @@ export async function readStatus(
   provider: StatusReader | null,
   store: ServerSandboxStore,
   sandbox: SandboxView,
-  options: { promptId?: string; now: Date; stored?: boolean; onState?: () => void },
+  options: { promptId?: string; now: Date; stored?: boolean; onState?: () => void; signal?: AbortSignal },
 ): Promise<StatusReport> {
   if (isStatusReadFenced(sandbox)) return report(sandbox, sandbox.status, null, null, null);
 
@@ -165,7 +165,10 @@ export async function readStatus(
     return report({ ...sandbox, statusReason: null }, "deleted", null, null, null);
   }
 
-  const info = await provider.get?.(sandbox.providerSandboxId);
+  const { signal } = options;
+  signal?.throwIfAborted();
+  const info = await provider.get?.(sandbox.providerSandboxId, signal ? { signal } : undefined);
+  signal?.throwIfAborted();
   const stored = options.stored || !info;
   if (retainsDiskOnStop(provider.id) && info?.state === "stopped" && info.retainedSnapshot !== "usable")
     return report(sandbox, "stopping", info, null, info.expiresAt ?? null);
@@ -173,7 +176,7 @@ export async function readStatus(
     ? { promptId: options.promptId, conversationId: null }
     : sandbox.taskPromptId
       ? { promptId: sandbox.taskPromptId, conversationId: null }
-      : await latestPrompt(provider, sandbox.providerSandboxId);
+      : await latestPrompt(provider, sandbox.providerSandboxId, false, signal);
   let prompt: PromptReport | null = null;
   let ended = false;
   const history: StatusReader = provider.journal
@@ -198,6 +201,7 @@ export async function readStatus(
     const request = {
       sandboxId: sandbox.providerSandboxId,
       promptId: target.promptId,
+      ...(signal ? { signal } : {}),
       ...(target.conversationId ? { conversationId: target.conversationId } : {}),
     };
     let rateLimit: ModelRateLimit | null = null;
@@ -205,6 +209,7 @@ export async function readStatus(
     let evidence: TurnModelEvidence;
     let cacheOutcome = false;
     // Terminal observations survive provider history retention. Never substitute the sandbox default.
+    signal?.throwIfAborted();
     if (cached?.terminalOutcome) {
       options.onState?.();
       ended = true;
@@ -218,6 +223,7 @@ export async function readStatus(
       };
     } else {
       const state = await provider.getPrompt(request);
+      signal?.throwIfAborted();
       options.onState?.();
       if (state.status === "running" || state.status === "queued") {
         outcome = unfinishedTurnOutcome(sandbox, info);
@@ -263,6 +269,7 @@ export async function readStatus(
         cacheOutcome = !!recorded && complete && final;
       }
     }
+    signal?.throwIfAborted();
     try {
       if (cacheOutcome) {
         await store.recordTurnModelEvidence?.(sandbox.id, target.promptId, {
@@ -274,6 +281,7 @@ export async function readStatus(
     } catch {
       /* Status stays available. The next observation can retry telemetry storage. */
     }
+    signal?.throwIfAborted();
     try {
       if (info)
         await store.recordAccountRateLimit?.(
@@ -312,12 +320,15 @@ export async function readStatus(
     : prompt
       ? prompt.state !== "running"
       : sandbox.status !== "running";
+  signal?.throwIfAborted();
   if (store.recordUsage && uncollected) {
-    await collectSandboxUsage(history, store, sandbox, prompt?.promptId);
+    await collectSandboxUsage(history, store, sandbox, prompt?.promptId, signal);
+    signal?.throwIfAborted();
     const refreshed = await store.get(sandbox.id);
     if (refreshed?.usage) sandbox = { ...sandbox, usage: refreshed.usage };
   }
 
+  signal?.throwIfAborted();
   if (!info) return report(sandbox, sandbox.status, null, prompt, null);
 
   const runtime = runtimeBridgeTarget(sandbox);
@@ -469,6 +480,7 @@ export async function latestPrompt(
   let latest: AgentEvent | undefined;
   let cursor: string | undefined;
   for (let page = 0; page < EVENT_PAGES; page++) {
+    signal?.throwIfAborted();
     const read = await provider.events({
       sandboxId,
       direction: "backward",
@@ -492,12 +504,19 @@ async function allEvents(
   sandboxId: string,
   complete = false,
   maxPages?: number,
+  signal?: AbortSignal,
 ): Promise<AgentEvent[]> {
   const all: AgentEvent[] = [];
   let cursor: string | undefined;
   const cursors = new Set<string>();
   for (let page = 0; maxPages === undefined ? complete || page < EVENT_PAGES : page < maxPages; page++) {
-    const read = await provider.events({ sandboxId, ...(cursor ? { cursor } : {}), limit: EVENT_PAGE_LIMIT });
+    signal?.throwIfAborted();
+    const read = await provider.events({
+      sandboxId,
+      ...(cursor ? { cursor } : {}),
+      limit: EVENT_PAGE_LIMIT,
+      ...(signal ? { signal } : {}),
+    });
     all.push(...read.events);
     if (!read.hasMore) break;
     if (!read.cursor || cursors.has(read.cursor) || read.cursor === cursor) {
@@ -512,18 +531,49 @@ async function allEvents(
   return dedupeEvents(all);
 }
 
-/** Reads the status until the agent settles or the timeout passes. Never longer than `timeoutMs`. */
+export async function withinBudget<T>(signal: AbortSignal, work: (lift: () => void) => Promise<T>) {
+  if (signal.aborted) return undefined;
+  const spent = Promise.withResolvers<undefined>();
+  const expire = () => spent.resolve(undefined);
+  const lift = () => signal.removeEventListener("abort", expire);
+  signal.addEventListener("abort", expire, { once: true });
+  try {
+    return await Promise.race([spent.promise, work(lift)]);
+  } finally {
+    lift();
+  }
+}
+
+/** One deadline covers all polls. Zero requests one observation without polling. */
 export async function waitSettled<T extends StatusReport>(
-  read: () => Promise<T>,
-  options: { timeoutMs: number; now: () => Date; sleep: (ms: number) => Promise<void> },
+  read: (signal?: AbortSignal) => Promise<T>,
+  options: {
+    timeoutMs: number;
+    now: () => Date;
+    sleep: (ms: number) => Promise<void>;
+    budget?: AbortSignal;
+    fallback?: () => T | undefined;
+  },
 ): Promise<T & { timedOut: boolean }> {
-  const deadline = options.now().getTime() + options.timeoutMs;
-  for (;;) {
+  if (options.timeoutMs <= 0) {
     const status = await read();
-    if (status.settled) return { ...status, timedOut: false };
+    return { ...status, timedOut: !status.settled };
+  }
+  const deadline = options.now().getTime() + options.timeoutMs;
+  const budget = options.budget ?? AbortSignal.timeout(options.timeoutMs);
+  let last: T | undefined;
+  for (;;) {
+    const status = await withinBudget(budget, () => read(budget));
     const left = deadline - options.now().getTime();
-    if (left <= 0) return { ...status, timedOut: true };
+    if (!status || budget.aborted || left <= 0) {
+      const known = last ?? options.fallback?.();
+      if (!known) throw new VaultError("unavailable", "Sandbox status was unavailable before the wait deadline.");
+      return { ...known, timedOut: true };
+    }
+    if (status.settled) return { ...status, timedOut: false };
+    last = status;
     await options.sleep(Math.min(WAIT_POLL_MS, left));
+    if (budget.aborted || options.now().getTime() >= deadline) return { ...last, timedOut: true };
   }
 }
 
@@ -534,11 +584,13 @@ export async function collectSandboxUsage(
   store: ServerSandboxStore,
   sandbox: SandboxView,
   targetPromptId?: string,
+  signal?: AbortSignal,
 ): Promise<void> {
   if (!store.recordUsage) return;
   targetPromptId ??= sandbox.taskPromptId ?? undefined;
   try {
-    const history = await allEvents(provider, sandbox.providerSandboxId, true, EVENT_PAGES).catch(() => null);
+    const history = await allEvents(provider, sandbox.providerSandboxId, true, EVENT_PAGES, signal).catch(() => null);
+    if (signal?.aborted) return;
     const events = history ?? [];
     const collected = reportedTurnUsage(events);
     const observations = [...collected.turns];
@@ -576,6 +628,7 @@ export async function collectSandboxUsage(
     );
     const hasReliableCompletionTime =
       runtimeBridgeProfile(provider.id)?.reliableCompletionTime !== "runtime-only" || sandbox.boatRuntime;
+    if (signal?.aborted) return;
     await store.recordUsage(
       sandbox.id,
       {
