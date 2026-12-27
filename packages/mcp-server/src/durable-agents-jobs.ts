@@ -6,7 +6,7 @@ import {
   ProviderError,
   resolveModelChoice,
 } from "@armada/core";
-import { resolveLaunchVariables, type Sql, VaultError } from "@armada/core/server";
+import { GoldenError, resolveLaunchVariables, type Sql, VaultError } from "@armada/core/server";
 import { createModalMachine, type ModalMachineJournal, modalDeploymentId } from "@armada/provider-modal";
 import { ModalClient } from "modal";
 import { admitDockerDurableLaunch } from "./docker-durable-admission.ts";
@@ -29,6 +29,7 @@ import {
   durableDockerDispatchBudget,
   durableManualStopAt,
   resetLaterWakeAttempts,
+  wakeExitedArchive,
 } from "./jobs/store.ts";
 import { usesHostLaunch } from "./provider-runtime-admission.ts";
 import { readRuntimeCommandSuccess } from "./runtime-commands.ts";
@@ -36,6 +37,7 @@ import { liveRuntime, scopedRuntimeSql } from "./runtime-enrolment.ts";
 import { requireGenerationHeadroom } from "./sandbox-activity.ts";
 import { failDockerStartup, requestFailedModalStop, settleModalStop, transitionSandbox } from "./sandbox-lifecycle.ts";
 import type { ServerServices } from "./server-services.ts";
+import { MODAL_LAUNCH_FAILURE } from "./turns.ts";
 
 const done = { status: "done" } as const;
 export const pending = `from public.durable_agent_events where actor_id=$1 and org_id=$2 and status in ('queued','dispatched')`;
@@ -44,6 +46,7 @@ export const MAX_UNHEALTHY_WAKES = 3;
 export const MAX_EVENT_DELIVERIES = 3;
 const UNHEALTHY = "durable_actor_unhealthy";
 const MAX_WAKE_ADMISSIONS = 3;
+const MAX_GENERATION_BEFORE_ARCHIVE = 2_147_483_646;
 
 // WARNING: HTTP error text is actor-controlled and can impersonate a driver code.
 function deliveryFailure({ httpStatus, error }: Record<string, unknown>) {
@@ -66,6 +69,7 @@ function deliveryFailure({ httpStatus, error }: Record<string, unknown>) {
 type Sandbox = {
   id: string;
   status: string;
+  status_reason: string | null;
   machine: string | null;
   generation: string;
   stopped_at: Date | null;
@@ -142,7 +146,7 @@ async function sandboxRow(tx: Sql, actor: Actor, lock = false) {
       actor.dockerInstallationId,
     ]);
   const { rows } = await tx.query<Sandbox>(
-    `select s.id,s.status,s.provider_sandbox_id as machine,s.lifecycle_generation::text as generation,s.stopped_at,
+    `select s.id,s.status,s.status_reason,s.provider_sandbox_id as machine,s.lifecycle_generation::text as generation,s.stopped_at,
       case when s.status in ('starting','ready','running') and s.stop_requested_at is null and s.deleted_at is null
         and s.expires_at>now() then r.epoch::text end as epoch,case when j.state='done' then j.id end as allocation,j.state='failed' as launch_failed,
       j.generation::text as launch_generation,
@@ -156,6 +160,45 @@ async function sandboxRow(tx: Sql, actor: Actor, lock = false) {
     [actor.activeSandboxId, actor.orgId, actor.ownerId, UNHEALTHY, ...placement],
   );
   return rows[0];
+}
+
+async function launchExit(tx: Sql, actor: Actor, sandbox: Sandbox, lock = false) {
+  const identity = [sandbox.id, actor.orgId, actor.ownerId];
+  const generation = actor.generation - Number(actor.status === "archived");
+  // WARNING: A lock wait can leave joined receipts on the snapshot before a late stop or exit.
+  if (lock) {
+    const locked = await tx.query(
+      "select id from public.sandboxes where id=$1 and org_id=$2 and owner_id=$3 and ($5 or lifecycle_generation=$4) for update",
+      [...identity, sandbox.generation, actor.status === "archived"],
+    );
+    if (!locked.rows.length) return null;
+  }
+  type Exit = { generation: string | null; wait: boolean; stopped: boolean; stop_at: string | null; eligible: boolean };
+  return first(
+    tx.query<Exit>(
+      `select case when s.stopped_at is not null and (c.state='done' or c.id is null) then s.lifecycle_generation::text end as generation,
+       c.state in ('queued','leased') and c.deadline_at>clock_timestamp() as wait,
+       j.outcome->>'durable_intent'='stop' or s.stop_requested_at is not null as stopped,
+       coalesce(s.stop_requested_at::text,j.outcome->>'durable_stop_at') as stop_at,
+       s.status='failed' and s.lifecycle_generation=j.generation and j.generation=$7 and j.outcome->>'durable_intent'='launch'
+         and exists(select 1 from public.jobs where id=c.id and state='done' for share)
+         and s.stop_requested_at is null and s.expires_at>clock_timestamp() and s.activity_lease_id is null
+         and not exists(select 1 from public.runtime_enrolments r where r.sandbox_id=s.id and r.runtime_hash is not null) as eligible
+     from public.sandboxes s join public.durable_agent_sandboxes d on d.sandbox_id=s.id and d.org_id=s.org_id
+     join public.jobs j on j.sandbox_id=s.id and j.org_id=s.org_id and j.request_owner_id=s.owner_id
+       and j.kind='launch' and j.state='failed' and j.outcome->>'reason'=$6 and s.lifecycle_generation>=j.generation
+     join public.sandbox_transitions t on t.sandbox_id=s.id and t.generation=j.generation
+       and t.from_status='starting' and t.to_status='failed' and t.actor='lifecycle_runner' and t.code=$6
+     left join public.jobs c on c.sandbox_id=s.id and c.org_id=s.org_id and c.generation=j.generation
+       and c.kind='delete' and c.idem_key::jsonb->>5='modal-launch-failure'
+     where s.id=$1 and s.org_id=$2 and s.owner_id=$3 and d.actor_id=$4 and d.generation=$5 and (
+       (s.status='failed' and s.status_reason=$6 and s.deleted_at is null) or
+       (s.status='deleted' and s.deleted_at is not null
+         and exists(select 1 from public.sandbox_transitions x where x.sandbox_id=s.id and x.generation=s.lifecycle_generation
+           and x.from_status='failed' and x.to_status='deleted' and x.actor='delete_job' and x.code='sandbox_deleted')))`,
+      [...identity, actor.id, generation, MODAL_LAUNCH_FAILURE, sandbox.generation],
+    ),
+  );
 }
 
 export async function requestDurableIdle(tx: Sql, store: ReturnType<typeof durableStore>, actor: Actor) {
@@ -519,14 +562,14 @@ export function durableWorkers(
           { orgId: actor.orgId, maxAttempts: 30, deadline: new Date(now() + 900_000) },
           tx,
         );
-      const unhealthyStreak = async () =>
+      const unhealthyStreak = async (tx = sql) =>
         (await first(
-          sql.query<{ streak: number }>(
+          tx.query<{ streak: number }>(
             `select count(*)::int as streak from (
                select d.sandbox_id from public.durable_agent_sandboxes d
                where d.actor_id=$1 and d.org_id=$2 order by d.generation desc,d.created_at desc limit $3
-             ) d where exists(select 1 from public.sandbox_transitions t where t.sandbox_id=d.sandbox_id and t.code=$4)`,
-            [...ids, MAX_UNHEALTHY_WAKES, UNHEALTHY],
+             ) d where exists(select 1 from public.sandbox_transitions t where t.sandbox_id=d.sandbox_id and t.code in ($4,$5))`,
+            [...ids, MAX_UNHEALTHY_WAKES, UNHEALTHY, host ? UNHEALTHY : MODAL_LAUNCH_FAILURE],
           ),
         ))!.streak;
       const stopFailed = ({ id, generation }: Sandbox, allocation: string) =>
@@ -553,7 +596,18 @@ export function durableWorkers(
           });
           if (result) return result;
         }
+        const failed = !host && sandbox && (sandbox.launch_failed || sandbox.status_reason === MODAL_LAUNCH_FAILURE);
         if (archiving || actor.status === "draining") {
+          if (!host && actor.activeSandboxId && !sandbox) return done;
+          if (failed) {
+            const exit = await launchExit(sql, actor, sandbox);
+            if (exit?.wait) return retry();
+            if (exit?.generation !== sandbox.generation)
+              return commit(done, async (tx, current) => {
+                const confirmed = await launchExit(tx, current, sandbox, true);
+                if (archiving && confirmed?.generation) await wakeExitedArchive(tx, sandbox.id, confirmed.generation);
+              });
+          }
           if (sandbox && !sandbox.stopped_at && (sandbox.machine || !sandbox.launch_failed)) {
             if (!sandbox.allocation || sandbox.status === "stopping") return retry();
             if (sandbox.status === "failed") return stopFailed(sandbox, sandbox.allocation);
@@ -606,11 +660,12 @@ export function durableWorkers(
           });
         }
         if (!event) return done;
-        if (actor.status === "sleeping" || actor.status === "error")
+        const headroom = host || actor.generation < MAX_GENERATION_BEFORE_ARCHIVE;
+        if (headroom && !actor.activeSandboxId && (actor.status === "sleeping" || actor.status === "error"))
           return commit(retry(), (tx, current) => store.set(tx, current, "waking", null, current.generation + 1));
-        if (sandbox?.stopped_at && actor.status === "running" && event.attempts < MAX_EVENT_DELIVERIES)
+        if (!failed && sandbox?.stopped_at && actor.status === "running" && event.attempts < MAX_EVENT_DELIVERIES)
           return commit(retry(), (tx, current) => store.set(tx, current, "sleeping", null));
-        if (sandbox?.stopped_at && sandbox.unhealthy) {
+        if (!failed && sandbox?.stopped_at && sandbox.unhealthy) {
           const streak = await unhealthyStreak();
           const replace = streak < MAX_UNHEALTHY_WAKES;
           const cause = `The agent server did not become healthy on ${streak} ${streak === 1 ? "machine" : "machines in a row"}.`;
@@ -621,17 +676,19 @@ export function durableWorkers(
           });
         }
         if (
-          (!sandbox && job.attempts > MAX_WAKE_ADMISSIONS) ||
-          sandbox?.stopped_at ||
-          (sandbox?.launch_failed && !sandbox.machine)
+          (!sandbox &&
+            (actor.activeSandboxId ||
+              (!headroom && actor.status !== "waking") ||
+              job.attempts > MAX_WAKE_ADMISSIONS)) ||
+          (!failed && sandbox?.stopped_at)
         )
           return commit(settled, async (tx, current) => {
-            await store.set(tx, current, "error", null);
+            await store.set(tx, current, "error", sandbox ? null : current.activeSandboxId);
             await settleEvent(tx, current, event.id, wakeFailure(sandbox, event.attempts));
           });
-        if (!sandbox)
-          return commit(retry(), async (tx, current) => {
-            const source = await durableSource(tx, actor.orgId, actor.ownerId, actor);
+        if (!sandbox || failed) {
+          const admit = async (tx: Sql, current: Actor, generation = current.generation) => {
+            const source = await durableSource(tx, current.orgId, current.ownerId, current);
             if ("host" in source) throw unavailable();
             const { golden, definition } = source;
             const ttl = 3600;
@@ -667,7 +724,7 @@ export function durableWorkers(
               },
               durableActor: {
                 actorId: actor.id,
-                actorToken: token(key, actor, actor.generation),
+                actorToken: token(key, current, generation),
                 stateDir: actor.stateDir,
                 entrypoint: actor.entrypoint,
                 port: 8080,
@@ -681,8 +738,54 @@ export function durableWorkers(
               },
             };
             const { sandbox: launched } = await admitModalLaunch(scopedRuntimeSql(tx), key, input, runtimeMcp);
-            await store.set(tx, current, "waking", launched.id);
+            await store.set(tx, current, "waking", launched.id, generation, failed ? "actor_launch_failed" : undefined);
+          };
+          if (!sandbox) return commit(retry(), admit);
+          return commit(retry(), async (tx, current) => {
+            if ((await wakeEvent(tx, current, scope))?.id !== event.id) return;
+            const exit = await launchExit(tx, current, sandbox, true);
+            if (exit === null) return;
+            if (exit?.generation && current.status === "error" && !exit.stop_at)
+              return store.set(tx, current, "error", null);
+            const cause = exit?.stopped ? "actor_stopped" : "actor_launch_failed";
+            await tx.query(
+              `update public.durable_agent_events set last_error=$4 where actor_id=$1 and org_id=$2 and id=$3
+               and status='queued' and last_error is distinct from $4`,
+              [...ids, event.id, cause],
+            );
+            if (exit?.wait) return store.set(tx, current, current.status, sandbox.id, current.generation, cause);
+            if (
+              exit?.generation &&
+              exit.eligible &&
+              headroom &&
+              current.status === "waking" &&
+              job.attempts <= MAX_WAKE_ADMISSIONS &&
+              (await store.recoverableAlarm(tx, current, event.id)) &&
+              (await unhealthyStreak(tx)) < MAX_UNHEALTHY_WAKES
+            ) {
+              await tx.query("savepoint alarm_admission");
+              try {
+                if (current.templateId)
+                  await tx.query("select id from public.launch_templates where id=$1 and org_id=$2 for share", [
+                    current.templateId,
+                    current.orgId,
+                  ]);
+                return await admit(tx, current, current.generation + 1);
+              } catch (error) {
+                if (!admissionRefused(error) && !(error instanceof GoldenError)) throw error;
+                await tx.query("rollback to savepoint alarm_admission");
+              }
+            }
+            await store.set(tx, current, "error", exit?.generation ? null : sandbox.id, current.generation, cause);
+            if (!exit?.stop_at || !exit.generation) await settleEvent(tx, current, event.id, cause);
+            if (exit?.stop_at)
+              await tx.query(
+                `update public.durable_agent_events set status='failed',last_error='actor_stopped'
+               where actor_id=$1 and org_id=$2 and status in ('queued','dispatched') and created_at<=$3`,
+                [...ids, exit.stop_at],
+              );
           });
+        }
         if (!sandbox.allocation) return retry();
         if (sandbox.status === "failed") return stopFailed(sandbox, sandbox.allocation);
         if (actor.status === "waking") {
@@ -757,11 +860,10 @@ export function durableWorkers(
             [actor.id, actor.orgId, scope.alarmId],
           ),
         );
-        if (fired)
-          await store.event(tx, actor, scope.alarmId, "alarm.fired", {
-            alarmKey: fired.alarm_key,
-            payload: await store.unseal(fired.payload_enc),
-          });
+        if (fired) {
+          const payload = { alarmKey: fired.alarm_key, payload: await store.unseal(fired.payload_enc) };
+          await store.event(tx, actor, scope.alarmId, "alarm.fired", payload, !usesHostLaunch(actor.provider));
+        }
         return done;
       }),
   };

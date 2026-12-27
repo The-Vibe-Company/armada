@@ -38,6 +38,7 @@ export type EventFailure =
   | "actor_event_failed";
 export type Wake = Scope & {
   eventId?: string;
+  fired?: { alarmId: string; generation: number };
   idleGeneration?: number;
   idleEventId?: string;
   archiveGeneration?: number;
@@ -73,12 +74,14 @@ export function durableStore(sql: Sql, key: string, jobs = createJobsStore(sql, 
     status: Actor["status"],
     sandbox = actor.activeSandboxId,
     generation = actor.generation,
+    cause?: EventFailure,
   ) => {
     const digest = hash(token(key, actor, generation));
     const { rows } = await tx.query(
       `update public.durable_agents set status=$4,active_sandbox_id=$5,generation=$6,actor_token_hash=$7,
-      last_error=case when $4='running' then null else last_error end,updated_at=now() where id=$1 and org_id=$2 and generation=$3 and status=$8 returning id`,
-      [actor.id, actor.orgId, actor.generation, status, sandbox, generation, digest, actor.status],
+      last_error=case when $4='running' then null else coalesce($9,last_error) end,updated_at=now()
+      where id=$1 and org_id=$2 and generation=$3 and status=$8 returning id`,
+      [actor.id, actor.orgId, actor.generation, status, sandbox, generation, digest, actor.status, cause ?? null],
     );
     if (!rows.length) throw new VaultError("conflict", "Durable agent state changed.");
   };
@@ -92,7 +95,7 @@ export function durableStore(sql: Sql, key: string, jobs = createJobsStore(sql, 
     };
     return jobs.enqueue(kind, null, null, receipt, { id: scope.id, orgId: scope.orgId, ...fields }, options, tx);
   }
-  async function event(tx: Sql, actor: Actor, idempotencyKey: string, type: string, payload: unknown) {
+  async function event(tx: Sql, actor: Actor, idempotencyKey: string, type: string, payload: unknown, alarm = false) {
     const params = [actor.id, actor.orgId, idempotencyKey];
     const {
       rows: [replay],
@@ -109,7 +112,13 @@ export function durableStore(sql: Sql, key: string, jobs = createJobsStore(sql, 
              ${durableManualStopAt("a.active_sandbox_id", "a.org_id", "a.id", "a.generation", "t.at")}
            end) + interval '1 microsecond')
          from (select clock_timestamp() as at) t)`
-      : "now()";
+      : actor.activeSandboxId && actor.status === "waking"
+        ? `greatest(now(),(select greatest(a.last_event_at,s.stop_requested_at,(j.outcome->>'durable_stop_at')::timestamptz)
+             from public.sandboxes s join public.jobs j on j.sandbox_id=s.id and j.generation=s.lifecycle_generation
+               and j.kind='launch' and j.org_id=s.org_id and j.request_owner_id=s.owner_id
+             where s.id=a.active_sandbox_id and s.org_id=a.org_id and s.owner_id=a.owner_id
+               and (s.stop_requested_at is not null or j.outcome->>'durable_intent'='stop'))+interval '1 microsecond')`
+        : "now()";
     const {
       rows: [saved],
     } = await tx.query<{ id: string; status: string }>(
@@ -121,7 +130,8 @@ export function durableStore(sql: Sql, key: string, jobs = createJobsStore(sql, 
        select id,org_id,$3,$4,$5::text::bytea,last_event_at from admitted returning id,status`,
       [...params, type, await seal(payload)],
     );
-    await schedule(tx, DURABLE_WAKE, actor, saved!.id, { eventId: saved!.id });
+    const fired = alarm ? { alarmId: idempotencyKey, generation: actor.generation } : undefined;
+    await schedule(tx, DURABLE_WAKE, actor, saved!.id, { eventId: saved!.id, fired });
     return saved!;
   }
   async function create(tx: Sql, scope: Scope, ownerId: string, input: output<typeof createDurableAgentRequest>) {
@@ -255,6 +265,29 @@ export function durableStore(sql: Sql, key: string, jobs = createJobsStore(sql, 
     ]);
   const seal = async (value: unknown) => toBytea(await encryptSecret(JSON.stringify(value), key));
   const unseal = async (bytes: Uint8Array<ArrayBuffer>) => JSON.parse(await decryptSecret(bytes, key));
+  async function recoverableAlarm(tx: Sql, actor: Actor, eventId: string) {
+    const row = await first(
+      tx.query<{ payload_enc: Uint8Array<ArrayBuffer>; alarm_id: string }>(
+        `select j.payload_enc,a.id as alarm_id from public.durable_agent_events e
+       join public.durable_agent_alarms a on a.actor_id=e.actor_id and a.org_id=e.org_id
+         and a.id::text=e.idempotency_key and a.status='fired' and a.fired_at is not null
+       join public.jobs j on j.durable_actor_id=e.actor_id and j.org_id=e.org_id
+         and j.kind='durable_wake' and j.state in ('queued','leased') and j.idem_key::jsonb->>5=e.id::text
+       where e.id=$1 and e.actor_id=$2 and e.org_id=$3 and e.event_type='alarm.fired'
+         and e.status='queued' and e.attempts=0 and e.dispatched_at is null and e.acked_at is null`,
+        [eventId, actor.id, actor.orgId],
+      ),
+    );
+    if (!row?.payload_enc) return false;
+    const wake: Wake | undefined = await unseal(row.payload_enc).catch(() => undefined);
+    return (
+      wake?.id === actor.id &&
+      wake.orgId === actor.orgId &&
+      wake.eventId === eventId &&
+      wake.fired?.alarmId === row.alarm_id &&
+      wake.fired.generation === actor.generation - 1
+    );
+  }
   return {
     transaction,
     authenticate,
@@ -268,6 +301,7 @@ export function durableStore(sql: Sql, key: string, jobs = createJobsStore(sql, 
     set,
     schedule,
     event,
+    recoverableAlarm,
     seal,
     unseal,
     eventStatus: (tx: Sql, actor: Scope, id: string, result: "dispatched" | "acked" | { failed: EventFailure }) =>

@@ -22,6 +22,33 @@ import { DURABLE_WAKE, type Job, type JobStore, MODAL_INITIAL_TURN } from "./run
 export const JOBS_WAKE = "jobs";
 export const OUTPUTS_CAPTURE = "outputs_capture";
 
+export async function wakeExitedArchive(tx: Sql, id: string, generation: number | string) {
+  await tx.query(
+    `update public.jobs j set state='queued',run_after=clock_timestamp()
+     from public.sandboxes s join public.durable_agent_sandboxes d on d.sandbox_id=s.id and d.org_id=s.org_id
+     join public.durable_agents a on a.id=d.actor_id and a.org_id=d.org_id and d.generation=a.generation-1
+     where s.id=$1 and s.lifecycle_generation=$2 and s.runtime_transport='dialout' and s.stopped_at is not null
+       and a.status='archived' and a.active_sandbox_id=s.id and a.owner_id=s.owner_id
+       and j.durable_actor_id=a.id and j.org_id=a.org_id and j.kind='durable_wake' and j.state='done'
+       and j.idem_key::jsonb->>5=('archive:'||a.id::text)`,
+    [id, generation],
+  );
+}
+
+export function recordDurableLaunchIntent(tx: Sql, id: string, generation: number | string, stopAt?: string) {
+  return tx.query(
+    `update public.jobs j set outcome=j.outcome||jsonb_build_object(
+       'durable_intent',case when $3::timestamptz is not null or s.stop_requested_at is not null then 'stop' else 'launch' end,
+       'durable_stop_at',coalesce($3::timestamptz,s.stop_requested_at))
+     from public.sandboxes s join public.durable_agent_sandboxes d on d.sandbox_id=s.id and d.org_id=s.org_id
+     where s.id=$1 and s.lifecycle_generation=$2 and s.runtime_transport='dialout' and s.status='failed'
+       and j.sandbox_id=s.id and j.org_id=s.org_id and j.generation=s.lifecycle_generation
+       and j.request_owner_id=s.owner_id and j.kind='launch' and j.state='failed'
+       and j.outcome->>'reason'=s.status_reason`,
+    [id, generation, stopAt ?? null],
+  );
+}
+
 export function carryTurnJobs(tx: Sql, id: string, generation: number | string, requests: string[]) {
   return tx.query(
     `update public.jobs set generation=$2 where sandbox_id=$1 and kind='turn_dispatch' and state in ('queued','leased')

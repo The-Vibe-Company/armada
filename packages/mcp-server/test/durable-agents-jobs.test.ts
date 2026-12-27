@@ -1,7 +1,8 @@
 import { expect, test } from "bun:test";
 import { decryptSecret, encryptSecret } from "@armada/core/server";
-import { scopeKey } from "@armada/provider-modal";
+import { createModalMachine, type ModalMachineOptions, scopeKey } from "@armada/provider-modal";
 import { NotFoundError } from "modal";
+import { createSqlData } from "../src/data.ts";
 import {
   durableWorkers,
   MAX_EVENT_DELIVERIES,
@@ -10,10 +11,12 @@ import {
 } from "../src/durable-agents-jobs.ts";
 import { durableSource } from "../src/durable-agents-source.ts";
 import { durableStore, first, hash } from "../src/durable-agents-store.ts";
-import { DURABLE_ALARM, DURABLE_WAKE } from "../src/jobs/runner.ts";
+import { type ModalLaunchAllocation, runFailedModalLaunchDelete, runModalLaunch } from "../src/jobs/modal-launch.ts";
+import { DURABLE_ALARM, DURABLE_WAKE, type Job } from "../src/jobs/runner.ts";
 import { createJobsStore } from "../src/jobs/store.ts";
 import { prepareDurableActorRuntime } from "../src/runtime-launch-environment.ts";
 import { transitionSandbox } from "../src/sandbox-lifecycle.ts";
+import { deleteSandboxWithActivity } from "../src/sandbox-rest-controls.ts";
 import { rowOnlyDatabase } from "./row-only-database.ts";
 import { bunLikeSql, ENCRYPTION_KEY, PUBLIC_URL } from "./support.ts";
 
@@ -540,6 +543,346 @@ async function onMachine(f: Fixture, scope: Scope, status: "running" | "waking")
   await f.store.set(f.sql, actor, status, sandbox, 1);
   return sandbox;
 }
+
+const ownerSandboxes = (f: Fixture) =>
+  createSqlData(f.sql)({ via: "service", userId: f.people.owner, orgs: [{ orgId: f.actor.orgId, role: "member" }] })
+    .sandboxes;
+const archive = (f: Fixture) =>
+  f.store.transaction(async (tx) => f.store.archive(tx, (await f.store.read(tx, f.actor, true))!));
+
+async function alarmWake({ spoof = false, healthy = true, generation = 0 } = {}) {
+  const delivered: string[] = [];
+  const removed: string[] = [];
+  const apps = { fromName: async () => ({ appId: "ap-test" }) };
+  const volumes = { delete: async (name: string) => void removed.push(name) };
+  const f: Fixture = await fixture({
+    connect: () => ({ apps, volumes, async close() {} }) as unknown as ReturnType<Connect>,
+    now: () => Date.UTC(2099, 0, 1),
+    call: async (_owner, request, options) => {
+      if (request.op === "health")
+        return reply(request.requestId, options, { ready: healthy, durableActor: { actorId: f.actor.id } });
+      if (request.op !== "deliverDurableEvent") throw Error("Unexpected request.");
+      delivered.push(request.event.id);
+      return reply(request.requestId, options, { id: request.event.id, status: "acked" });
+    },
+  });
+  const { db, sql, actor, store, jobs, owner, claim, read } = f;
+  if (generation) await store.set(sql, await read(), "sleeping", null, generation);
+  const alarm = await store.transaction(async (tx) =>
+    store.alarm(tx, (await store.read(tx, actor, true))!, { alarmKey: "timer", wakeAt: "2000-01-01T00:00:00Z" }),
+  );
+  if (spoof) {
+    const payload = { alarmKey: "timer", payload: null };
+    await store.transaction(async (tx) =>
+      store.event(tx, (await store.read(tx, actor, true))!, alarm.id, "alarm.fired", payload),
+    );
+  }
+  const fired = (await claim(DURABLE_ALARM))!;
+  await f.run(fired);
+  expect(await jobs.complete(fired, owner, await f.run(fired))).toBe(true);
+  const event = (await first(db.query<{ id: string }>("select id from durable_agent_events")))!;
+  const step = async () => {
+    const wake = (await claim(DURABLE_WAKE))!;
+    expect(await jobs.complete(wake, owner, await f.run(wake))).toBe(true);
+    await db.query("update jobs set run_after='-infinity' where id=$1 and state='queued'", [wake.id]);
+    return wake.id;
+  };
+  await step();
+  await step();
+  const credential = (await first(
+    db.query<{ id: string; version: number }>(
+      `with app as (insert into modal_server_apps(org_id,authority,authority_scope,authority_owner_id,app_name,app_id,environment)
+       values($2,'owner','user',$1,'fixture','ap-test','main'))
+       insert into credentials(scope,owner_id,kind,value_enc) values('user',$1,'modal',decode('00','hex')) returning id,version`,
+      [f.people.owner, actor.orgId],
+    ),
+  ))!;
+  const context = (job: Job) => ({
+    signal: new AbortController().signal,
+    canDispatch: async (tx?: typeof sql) => (await jobs.inspect(job, owner, tx)) === "dispatch",
+  });
+  const fail = async (allocated: boolean | "journal") => {
+    const launch = (await claim("launch"))!;
+    const current = await read();
+    const id = current.activeSandboxId!;
+    type Payload = { allocation: ModalLaunchAllocation; durableActor: { actorToken: string } };
+    const { allocation, durableActor } = launch.payload as Payload;
+    expect(hash(durableActor.actorToken) === current.tokenHash).toBe(true);
+    expect(launch.sandbox_id).toBe(id);
+    let tags: unknown;
+    let running = false;
+    const client = {
+      apps,
+      images: { fromId: async () => ({ imageId: "im-snapshot" }) },
+      volumes: { fromName: async () => ({ withMountOptions: () => ({}) }) },
+      sandboxes: {
+        experimentalCreate: async (_app: unknown, _image: unknown, options: { tags: unknown }) => {
+          tags = options.tags;
+          return { sandboxId: "physical" };
+        },
+        fromId: async () => ({
+          sandboxId: "physical",
+          getTags: async () => tags,
+          poll: async () => (running ? null : 0),
+        }),
+      },
+    } as unknown as ModalMachineOptions["client"];
+    const binding = { appId: "ap-test", workspace: "workspace", environment: "main" };
+    const machine = { client, binding, appName: "test", deploymentId: "test", resolveRuntimeTicket: async () => null };
+    const interrupt = () => Promise.reject(Error("Interrupted before enrolment"));
+    if (allocated === "journal")
+      await createModalMachine({ ...machine, journal: jobs.modalLaunchJournal(launch) }).create({
+        ...allocation,
+        sandboxId: id,
+        generation: Number(launch.generation),
+      });
+    else if (allocated)
+      await expect(
+        runModalLaunch(sql, ENCRYPTION_KEY, launch, context(launch), () => ({
+          machine,
+          bindingRef: launch.id,
+          modalCredential: async () => credential,
+          prepareRuntimeTicket: interrupt,
+          allocation,
+          computeExpiresAt: new Date("2100-01-01"),
+          placement: {
+            scope: { orgId: actor.orgId, userId: f.people.owner, visibility: "private", binding },
+            sourceVisibility: "private",
+            snapshot: "snapshot",
+            imageId: "im-snapshot",
+            managementAuthority: { credentialScope: "user", credentialOwnerId: f.people.owner },
+          },
+        })),
+      ).rejects.toThrow("Interrupted before enrolment");
+    await db.query("update jobs set deadline_at='-infinity',lease_until='-infinity' where id=$1", [launch.id]);
+    const next = (await claim("launch"))!;
+    const failure = await runModalLaunch(sql, ENCRYPTION_KEY, next, context(next), interrupt);
+    expect(failure).toMatchObject({ status: "fail", reason: "modal_launch_failed" });
+    expect(await jobs.complete(next, owner, failure)).toBe(true);
+    const cleanup = (await claim("delete"))!;
+    expect(cleanup.payload).toEqual({ launchJobId: launch.id, machineId: allocated ? "physical" : null });
+    return async (unconfirmed = false) => {
+      running = unconfirmed;
+      const result = await runFailedModalLaunchDelete(sql, cleanup, context(cleanup), async () => machine);
+      expect(result.status).toBe(unconfirmed ? "fail" : "done");
+      expect(await jobs.complete(cleanup, owner, result)).toBe(true);
+    };
+  };
+  const diagnostic = async () =>
+    (await db.query<{ last_error: string | null }>("select last_error from durable_agents")).rows[0]!.last_error;
+  return { f, event, delivered, step, fail, diagnostic, removed };
+}
+
+test.each(["bound", "journal", "absent"] as const)(
+  "a fired alarm survives a failed launch before enrolment with %s allocation",
+  async (stage) => {
+    const allocated = stage === "journal" ? stage : stage === "bound";
+    const { f, event, step, fail, delivered, diagnostic } = await alarmWake();
+    const old = (await f.read()).activeSandboxId!;
+    const exit = await fail(allocated);
+    await step();
+    expect((await f.read()).activeSandboxId).toBe(old);
+    expect(await diagnostic()).toBe("actor_launch_failed");
+    expect(await eventStatus(f, event.id)).toEqual({ status: "queued", last_error: "actor_launch_failed" });
+    expect(delivered).toEqual([]);
+    await exit();
+    if (allocated === true) await recover(f);
+    else await step();
+    expect(await f.read()).toMatchObject({ status: "waking", generation: 2 });
+    expect(await diagnostic()).toBe("actor_launch_failed");
+    expect(await eventStatus(f, event.id)).toEqual({ status: "queued", last_error: "actor_launch_failed" });
+    const untouched = await f.db.query(
+      "select id from durable_agent_events where attempts=0 and dispatched_at is null and acked_at is null",
+    );
+    expect(untouched.rows).toEqual([event]);
+    expect(await machines(f, f.actor)).toHaveLength(2);
+    expect((await f.db.query("select status from durable_agent_alarms")).rows).toEqual([{ status: "fired" }]);
+    await f.db.query("update jobs set run_after='-infinity' where kind='durable_wake'");
+    await boot(f, (await f.read()).activeSandboxId!);
+    await step();
+    await step();
+    expect(delivered).toEqual([event.id]);
+    expect(await eventStatus(f, event.id)).toEqual({ status: "acked", last_error: null });
+    expect(await diagnostic()).toBeNull();
+  },
+);
+
+test("the oldest alarm gets one replacement even when a newer job is reclaimed", async () => {
+  const { f, event, step, fail, diagnostic } = await alarmWake();
+  await (await fail(false))();
+  const next = await enqueue(f, f.actor, "later");
+  await newestFirst(f, next.id);
+  await recover(f);
+  expect((await f.read()).generation).toBe(2);
+  await (await fail(true))();
+  await newestFirst(f, next.id);
+  await step();
+  expect((await f.read()).status).toBe("error");
+  expect(await diagnostic()).toBe("actor_launch_failed");
+  expect(await eventStatus(f, event.id)).toEqual({ status: "failed", last_error: "actor_launch_failed" });
+  expect((await eventStatus(f, next.id)).status).toBe("queued");
+  expect(await machines(f, f.actor)).toHaveLength(2);
+});
+
+const interruptedDeletion = "update sandboxes set lifecycle_generation=lifecycle_generation+2";
+const deletionAdmission =
+  "update sandboxes set lifecycle_generation=lifecycle_generation+1,activity_lease_id=gen_random_uuid(),activity_until=now()+interval '1 minute'";
+test.each([
+  ["external event with the alarm's exact key and type", ""],
+  ["archive headroom", ""],
+  ["superseded alarm", "update durable_agent_alarms set id=gen_random_uuid(),status='scheduled',fired_at=null"],
+  ["expired sandbox", "update sandboxes set expires_at=now()"],
+  ["deleted sandbox", "update sandboxes set deleted_at=now()"],
+  ["owner deletion", ""],
+  ["owner deletion admission", deletionAdmission],
+  ["owner admission after pruning", `with purge as (delete from jobs where kind='delete') ${deletionAdmission}`],
+  ["owner interrupted deletion", interruptedDeletion],
+  ["owner retried deletion", interruptedDeletion],
+  ["cleanup retention", "delete from jobs where kind='delete'"],
+  ["pause", "update sandboxes set status_reason='idle_paused'"],
+  ["lost membership", "delete from members where user_id=(select owner_id from durable_agents)"],
+  ["missing image after enqueue", "delete from modal_images"],
+  ["legacy receipt", "update jobs set outcome=outcome-'durable_intent' where kind='launch'"],
+  ["unreadable alarm proof", "update jobs set payload_enc=decode('00','hex') where kind='durable_wake'"],
+  ["dispatched", "update durable_agent_events set status='dispatched'"],
+  ["lost receipt", "update durable_agent_events set dispatched_at=now()"],
+  ["charged delivery", "update durable_agent_events set attempts=1"],
+  ["prior acknowledgment", "update durable_agent_events set acked_at=now()"],
+] as const)("a failed launch refuses replacement after %s", async (reason, change) => {
+  const { f, fail, diagnostic, event, delivered, step } = await alarmWake({
+    spoof: reason.startsWith("external"),
+    generation: reason === "archive headroom" ? 2_147_483_645 : 0,
+  });
+  await (await fail(false))();
+  const job = (await f.claim(DURABLE_WAKE))!;
+  const decision = await f.run(job);
+  if (change) await f.db.query(change);
+  if (reason === "owner deletion" || reason === "owner retried deletion") {
+    const providers = { resolve: () => Promise.reject(Error("Unexpected provider call")) };
+    await deleteSandboxWithActivity(ownerSandboxes(f), providers, (await f.read()).activeSandboxId!);
+  }
+  expect(await f.jobs.complete(job, f.owner, decision)).toBe(true);
+  if (reason.startsWith("owner")) {
+    expect((await f.read()).status).toBe("waking");
+    await f.db.query("update jobs set run_after='-infinity' where id=$1", [job.id]);
+    await step();
+  }
+  expect((await f.read()).status).toBe("error");
+  if (reason.startsWith("owner") || reason === "cleanup retention") expect((await f.read()).activeSandboxId).toBeNull();
+  expect(await diagnostic()).toBe("actor_launch_failed");
+  expect(await eventStatus(f, event.id)).toEqual({ status: "failed", last_error: "actor_launch_failed" });
+  expect((await f.db.query("select state from jobs where kind='launch'")).rows).toEqual([{ state: "failed" }]);
+  expect(delivered).toEqual([]);
+});
+
+test.each(["acked", "failed", "archived"] as const)("wake leaves settled %s events closed", async (status) => {
+  const { f, event, fail } = await alarmWake();
+  await (await fail(false))();
+  const job = (await f.claim(DURABLE_WAKE))!;
+  const decision = await f.run(job);
+  if (status === "archived") await archive(f);
+  else {
+    const result = status === "acked" ? status : ({ failed: "actor_event_failed" } as const);
+    await f.store.eventStatus(f.sql, f.actor, event.id, result);
+  }
+  const before = await eventStatus(f, event.id);
+  expect(await f.jobs.complete(job, f.owner, decision)).toBe(true);
+  expect(await eventStatus(f, event.id)).toEqual(before);
+  expect(await machines(f, f.actor)).toHaveLength(1);
+});
+
+test("failed launches and failed health checks share the three-machine budget", async () => {
+  const { f, event, step, fail } = await alarmWake({ healthy: false });
+  await (await fail(false))();
+  await step();
+  for (let generation = 2; generation <= 3; generation++) {
+    const id = (await f.read()).activeSandboxId!;
+    await boot(f, id);
+    await step();
+    await step();
+    await f.db.query("update sandboxes set stopped_at=now() where id=$1", [id]);
+    await step();
+    if (generation === 2) {
+      await step();
+      await step();
+    }
+  }
+  expect(await machines(f, f.actor)).toHaveLength(3);
+  expect(await eventStatus(f, event.id)).toEqual({ status: "failed", last_error: "actor_unhealthy" });
+  expect(await f.claim(DURABLE_WAKE)).toBeUndefined();
+});
+
+test.each(["terminal", "message", "archive", "race"])("late launch exit handles %s", async (scenario) => {
+  const { f, event, step, fail, delivered, removed } = await alarmWake();
+  const id = (await f.read()).activeSandboxId;
+  const exit = await fail(scenario === "terminal" ? "journal" : false);
+  await f.db.query("update jobs set deadline_at='-infinity' where kind='delete'");
+  if (scenario === "terminal") await exit(true);
+  await step();
+  await step();
+  expect(await eventStatus(f, event.id)).toEqual({ status: "failed", last_error: "actor_launch_failed" });
+  expect((await f.read()).activeSandboxId).toBe(id);
+  if (scenario === "terminal" || scenario === "message") {
+    if (scenario === "message") await exit();
+    const next = await enqueue(f, f.actor, "later");
+    await step();
+    await step();
+    if (scenario === "message") {
+      expect((await eventStatus(f, next.id)).status).toBe("queued");
+      expect((await f.read()).status).toBe("waking");
+      return;
+    }
+    expect((await eventStatus(f, next.id)).status).toBe("failed");
+    expect((await f.read()).activeSandboxId).toBe(id);
+  }
+  await archive(f);
+  const job = (await f.claim(DURABLE_WAKE))!;
+  const decision = await f.run(job);
+  if (scenario === "race") await exit();
+  expect(await f.jobs.complete(job, f.owner, decision)).toBe(true);
+  expect((await f.read()).activeSandboxId).toBe(id);
+  if (scenario !== "race") expect(await f.claim(DURABLE_WAKE)).toBeUndefined();
+  if (scenario === "archive") await exit();
+  expect(removed).toEqual([]);
+  if (scenario !== "terminal") {
+    expect(await step()).toBe(job.id);
+    expect((await f.read()).activeSandboxId).toBeNull();
+    expect(removed).toEqual(["fixture-volume"]);
+  }
+  expect(delivered).toEqual([]);
+});
+
+test.each(["starting", "failed"])("a stop while %s fences older events but permits a later event", async (stage) => {
+  const { f, event, fail, diagnostic } = await alarmWake();
+  const id = (await f.read()).activeSandboxId!;
+  const stop = async () => {
+    const sandboxes = ownerSandboxes(f);
+    expect(await sandboxes.requestStartingModalStop!((await sandboxes.get(id))!)).toEqual({ id, status: stage });
+  };
+  const older = await enqueue(f, f.actor, "before-stop");
+  await f.db.query("update durable_agents set last_event_at='2100-01-01'");
+  const stopped = [event, older];
+  if (stage === "starting") await stop();
+  await (await fail(false))();
+  const claim = (await f.claim(DURABLE_WAKE))!;
+  const decision = await f.run(claim);
+  if (stage === "failed") {
+    await stop();
+    stopped.push(await enqueue(f, f.actor, "between-stops"));
+    await stop();
+  }
+  const newer = await enqueue(f, f.actor, "after-stop");
+  const last = await enqueue(f, f.actor, "last");
+  expect(await f.jobs.complete(claim, f.owner, decision)).toBe(true);
+  for (const entry of stopped)
+    expect(await eventStatus(f, entry.id)).toEqual({ status: "failed", last_error: "actor_stopped" });
+  expect(await diagnostic()).toBe("actor_stopped");
+  const ordered = await f.db.query("select id from durable_agent_events where status='queued' order by created_at");
+  expect(ordered.rows).toEqual([{ id: newer.id }, { id: last.id }]);
+  const times = await f.db.query("select distinct created_at from durable_agent_events where status='queued'");
+  expect(times.rows).toHaveLength(2);
+  expect(await machines(f, f.actor)).toHaveLength(1);
+});
 
 test("Modal scheduled idle still waits for the last event timeout with a generation-only wake", async () => {
   let now = 0;

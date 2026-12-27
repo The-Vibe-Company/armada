@@ -9,6 +9,7 @@ import { changeDurableImage } from "../src/durable-agents-image.ts";
 import { durableWorkers } from "../src/durable-agents-jobs.ts";
 import { durableSource } from "../src/durable-agents-source.ts";
 import { durableStore, hash } from "../src/durable-agents-store.ts";
+import { runFailedModalLaunchDelete, runModalLaunch } from "../src/jobs/modal-launch.ts";
 import { DURABLE_WAKE } from "../src/jobs/runner.ts";
 import { createJobsStore } from "../src/jobs/store.ts";
 import { publishedFailure, publishedGetResponse, publishedResponse } from "./published-response.ts";
@@ -615,8 +616,14 @@ test("owner moves a sleeping template actor N to N+1 and back; the next wake lau
   await wake(2);
   const failedStart = await admitted(1, "snap-a2", f.goldens.a2);
 
-  await f.db.query("update jobs set state='failed' where kind='launch' and sandbox_id=$1", [failedStart]);
-  await wake(1);
+  const context = { signal: new AbortController().signal, canDispatch: async () => false };
+  const launch = (await f.jobs.claim("launch", worker, 30, 1))!;
+  const failure = await runModalLaunch(f.sql, key, launch, context, unexpected);
+  expect(await f.jobs.complete(launch, worker, failure)).toBe(true);
+  const cleanup = (await f.jobs.claim("delete", worker, 30, 1))!;
+  const exit = await runFailedModalLaunchDelete(f.sql, cleanup, context, unexpected);
+  expect(await f.jobs.complete(cleanup, worker, exit)).toBe(true);
+  await wake(2);
   const failed = await f.row(actor.id);
   expect(failed).toMatchObject({ status: "error", active_sandbox_id: null, generation: 1, template_revision: 2 });
   expect((await f.db.query("select status from durable_agent_events where status<>'acked'")).rows).toEqual([
