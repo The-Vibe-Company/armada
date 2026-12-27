@@ -15,6 +15,8 @@ import {
 import { dockerResourceArgs } from "../src/docker-resources.ts";
 import { officialSandboxImage } from "../src/official-sandbox-image.ts";
 
+const installationId = "11111111-1111-1111-1111-111111111111";
+const hostId = "22222222-2222-2222-2222-222222222222";
 const request: DockerMachineRequest = {
   sandboxId: "33333333-3333-3333-3333-333333333333",
   generation: "44444444-4444-4444-4444-444444444444",
@@ -199,7 +201,13 @@ function fixture(
           return { exitCode: 1, stdout: "" };
         const name =
           kind === "container" ? ([...containers].find(([, container]) => container.Id === last)?.[0] ?? last) : last;
-        if (!retainRemoved) store.delete(name);
+        if (!retainRemoved) {
+          store.delete(name);
+          if (kind === "volume") {
+            workspaces.delete(name);
+            writableRoots.delete(name);
+          }
+        }
       } else if (action === "exec" && argv.at(-2) === "armada-state") {
         const container = [...containers.values()].find((c) => c.Id === argv[6]);
         const mount = container?.Mounts.find((m: { Destination: string }) => m.Destination === last);
@@ -211,8 +219,8 @@ function fixture(
   };
   const executor = createDockerMachineExecutor({
     ...(beforeRestoreAllocation ? { beforeRestoreAllocation } : {}),
-    installationId: "11111111-1111-1111-1111-111111111111",
-    hostId: "22222222-2222-2222-2222-222222222222",
+    installationId,
+    hostId,
     cli,
     now: () => time,
     readArchive: () => Promise.reject(Error("Unexpected output collection")),
@@ -241,6 +249,15 @@ function fixture(
     },
     registry,
     cli,
+  };
+}
+
+function expireAfter(f: ReturnType<typeof fixture>, end: number, matches: (argv: readonly string[]) => boolean) {
+  const run = f.cli.run;
+  f.cli.run = async (...args) => {
+    const result = await run(...args);
+    if (matches(args[0])) f.setTime(end);
+    return result;
   };
 }
 
@@ -296,11 +313,96 @@ describe("Docker machine executor", () => {
     expect(f.containers.size).toBe(0);
   });
 
+  test.each([
+    ["attachment check", 2000, 2000],
+    ["mount probe", 2000, 2000],
+    ["attachment check", 62000, 61000],
+    ["mount probe", 62000, 61000],
+  ] as const)(
+    "CLI expiry during the %s prevents actor writes (deadline %i, effective end %i)",
+    async (phase, expiresAt, end) => {
+      const f = fixture();
+      expireAfter(f, end, (argv) =>
+        phase === "attachment check" ? argv.includes("--filter") : argv.at(-2) === "armada-state",
+      );
+      await expect(f.executor.create({ ...actor, expiresAt })).rejects.toThrow("expired");
+      expect(f.volumes.size).toBe(phase === "attachment check" ? 0 : 2);
+      expect(f.calls.some(({ argv }) => argv[0] === "cp")).toBe(false);
+    },
+  );
+
+  test("CLI expiry while inspecting a warm actor volume leaves no new HOME", async () => {
+    const f = fixture();
+    const first = await f.executor.create(actor);
+    const disk = f.containers.get(first.containerName).Mounts[1].Name;
+    await f.executor.delete(actor);
+    expireAfter(f, 2000, (argv) => argv[1] === "inspect" && argv.at(-1) === disk);
+    await expect(f.executor.create({ ...nextWake, expiresAt: 2000 })).rejects.toMatchObject({ code: "expired" });
+    expect([...f.volumes.keys()]).toEqual([disk]);
+    expect(f.containers.size).toBe(0);
+  });
+
+  test.each([1, 2])("CLI expiry in the final attachment check blocks container create attempt %i", async (attempt) => {
+    const f = fixture(undefined, { dir: "/cache", ensure: async () => true });
+    if (attempt === 2) f.refuseBinds();
+    let checks = 0;
+    expireAfter(f, 2000, (argv) => f.volumes.size === 2 && argv.includes("--filter") && ++checks === attempt);
+    const job = { ...actor, expiresAt: 2000 };
+    await expect(f.executor.create(job)).rejects.toMatchObject({ code: "expired" });
+    expect(f.calls.filter(({ argv }) => argv[0] === "container" && argv[1] === "create")).toHaveLength(attempt - 1);
+    expect(f.containers.size).toBe(0);
+    await f.executor.delete(job);
+    await f.executor.deleteDurableVolume(job);
+    expect(f.volumes.size).toBe(0);
+  });
+
+  test.each(["attachment check", "update"])("CLI expiry during replay %s blocks further mutations", async (phase) => {
+    let preparations = 0;
+    const f = fixture(undefined, {
+      dir: "/cache",
+      ensure: async () => {
+        preparations++;
+        return true;
+      },
+    });
+    const job = { ...actor, expiresAt: 62000 };
+    f.fail("container start");
+    await expect(f.executor.create(job)).rejects.toThrow("docker_failed");
+    f.fail("");
+    f.calls.length = 0;
+    preparations = 0;
+    f.setTime(21000);
+    expireAfter(f, 61000, (argv) => (phase === "update" ? argv[1] === "update" : argv.includes("--filter")));
+    await expect(f.executor.create(job)).rejects.toMatchObject({ code: "expired" });
+    const writes = f.calls.map(({ argv }) => argv[1]).filter((action) => action !== "ls" && action !== "inspect");
+    expect(writes).toEqual(phase === "update" ? ["update"] : []);
+    expect(preparations).toBe(0);
+  });
+
+  test.each(["start", "cp"])("CLI expiry during %s prevents a subsequent mount probe", async (action) => {
+    const f = fixture();
+    expireAfter(f, 2000, (argv) => (action === "cp" ? argv[0] === "cp" : argv[1] === "start"));
+    await expect(f.executor.create({ ...actor, expiresAt: 2000 })).rejects.toMatchObject({ code: "expired" });
+    expect(f.calls.filter(({ argv }) => argv[1] === "exec")).toHaveLength(action === "cp" ? 1 : 0);
+  });
+
+  test("CLI expiry during image inspection prevents a pull", async () => {
+    const f = fixture();
+    f.images.delete(request.image);
+    f.registry.add(request.image);
+    expireAfter(f, 2000, (argv) => argv[0] === "image" && argv[1] === "inspect");
+    await expect(f.executor.create({ ...actor, expiresAt: 2000 })).rejects.toMatchObject({ code: "expired" });
+    expect(f.images.has(request.image)).toBe(false);
+    expect(f.containers.size).toBe(0);
+  });
+
   test("CLI actor state survives expiry and HOME cleanup across isolated wakes, then archives once", async () => {
     const f = fixture(undefined, { dir: "/cache", ensure: async () => true });
     const first = await f.executor.create(actor);
     const container = f.containers.get(first.containerName);
     const name = container.Mounts[1].Name;
+    const original = f.volumes.get(name);
+    f.workspaces.set(name, "first wake marker");
     expect(container.Mounts).toHaveLength(3);
     expect(name).toContain(durableVolume.actorId);
     expect(name).not.toContain(actor.sandboxId);
@@ -318,6 +420,7 @@ describe("Docker machine executor", () => {
     await expect(f.executor.create(nextWake)).rejects.toThrow("ownership_mismatch");
     f.setTime(first.expiresAt);
     expect(await f.executor.stopIfExpired(actor)).toBe(true);
+    expect(container.State.Status).toBe("exited");
     await expect(f.executor.deleteDurableVolume(actor)).rejects.toThrow("ownership_mismatch");
     expect(await f.executor.readExpiredOutputs(actor)).toBeNull();
     expect(await f.executor.isRetainedStop(actor)).toBe(false);
@@ -329,6 +432,8 @@ describe("Docker machine executor", () => {
     const second = await f.executor.create(nextWake);
     expect(second.volumeName).not.toBe(first.volumeName);
     expect(f.containers.get(second.containerName).Mounts[1].Name).toBe(name);
+    expect(f.volumes.get(name)).toBe(original);
+    expect(f.workspaces.get(name)).toBe("first wake marker");
     expect(f.calls.filter(({ argv }) => argv[0] === "cp")).toHaveLength(1);
     await f.executor.delete(nextWake, { scope: "physical-and-retained", machineId: second.machineId });
     const other = { ...actor, durableVolume: { ...durableVolume, actorId: request.sandboxId } };
@@ -337,6 +442,7 @@ describe("Docker machine executor", () => {
     await f.executor.deleteDurableVolume(nextWake);
     await f.executor.deleteDurableVolume(nextWake);
     expect(f.volumes.has(name)).toBe(false);
+    expect(f.workspaces.has(name)).toBe(false);
     expect(f.volumes.has(otherVolume)).toBe(true);
     expect(f.calls.filter(({ argv }) => argv[1] === "rm" && argv.at(-1) === name)).toHaveLength(1);
   });
@@ -703,6 +809,38 @@ describe("Docker machine executor", () => {
     expect(await f.executor.isAbsent(target)).toBe(true);
     expect(f.containers.size).toBe(0);
     expect(f.volumes.size).toBe(1);
+    expect(await f.executor.isStopped(request)).toBe(true);
+  });
+
+  test("restore does not launch a new copy after helper removal crosses expiry", async () => {
+    const f = fixture();
+    const source = await f.executor.create(request);
+    await f.executor.stop(request);
+    const predecessor = { request, machineId: source.machineId };
+    const target = { ...request, generation: nextWake.generation, expiresAt: 2000 };
+    f.fail("copy helper start");
+    await expect(f.executor.restore(target, predecessor)).rejects.toThrow("docker_failed");
+    f.fail("");
+    f.calls.length = 0;
+    expireAfter(f, 2000, (argv) => argv[0] === "container" && argv[1] === "rm");
+    await expect(f.executor.restore(target, predecessor)).rejects.toMatchObject({ code: "expired" });
+    expect(f.calls.some(({ argv }) => argv[0] === "run")).toBe(false);
+    expect(f.containers.size).toBe(1);
+  });
+
+  test("a retained container cannot restart on expiry during cache preparation", async () => {
+    let prepare = () => {};
+    const f = fixture(undefined, {
+      dir: "/cache",
+      ensure: async () => {
+        prepare();
+        return true;
+      },
+    });
+    const { expiresAt } = await f.executor.create(request);
+    await f.executor.stop(request);
+    prepare = () => f.setTime(expiresAt);
+    await expect(f.executor.resume(request)).rejects.toMatchObject({ code: "expired" });
     expect(await f.executor.isStopped(request)).toBe(true);
   });
 
@@ -1133,6 +1271,62 @@ test("resume starts only the retained owned stopped machine without reallocating
   await expect(f.executor.resume(request)).rejects.toThrow("not_found");
 });
 
+test("a snapshot-bound actor requires the frozen binding through replay, bootstrap and cleanup", async () => {
+  const f = fixture();
+  const unbound = { ...actor, image: localImageId, expiresAt: 60000 };
+  const snapshot = { id: nextWake.sandboxId, ownerId: nextWake.generation, visibility: "private" as const };
+  const frozen = { ...unbound, snapshot };
+  f.images.set(localImageId, {
+    Id: localImageId,
+    Config: {
+      Labels: {
+        [DOCKER_LOCAL_IMAGE_LABELS.installation]: installationId,
+        [DOCKER_LOCAL_IMAGE_LABELS.host]: hostId,
+        [DOCKER_LOCAL_IMAGE_LABELS.scope]: snapshot.visibility,
+        [DOCKER_LOCAL_IMAGE_LABELS.owner]: snapshot.ownerId,
+        [DOCKER_LOCAL_IMAGE_LABELS.snapshot]: snapshot.id,
+      },
+    },
+  });
+  const receipt = await f.executor.create(frozen);
+  f.images.delete(localImageId);
+  f.calls.length = 0;
+  const input = { command: ["/opt/armada/runtime"], stdin: "" };
+  const target = { scope: "physical-and-retained" as const, machineId: receipt.machineId };
+  await expect(f.executor.create(unbound)).rejects.toThrow("ownership_mismatch");
+  for (const change of [{ id: request.sandboxId }, { ownerId: request.sandboxId }, { visibility: "org" as const }]) {
+    const changed = { ...frozen, snapshot: { ...snapshot, ...change } };
+    await expect(f.executor.isRunning(changed)).rejects.toThrow("ownership_mismatch");
+  }
+  await expect(f.executor.bootstrap(unbound, input)).rejects.toThrow("ownership_mismatch");
+  await expect(f.executor.stop(unbound, receipt.machineId)).rejects.toThrow("ownership_mismatch");
+  await expect(f.executor.delete(unbound, target)).rejects.toThrow("ownership_mismatch");
+  expect(f.calls.every(({ argv }) => ["ls", "inspect"].includes(argv[1]!))).toBe(true);
+
+  expect(await f.executor.create(frozen)).toEqual(receipt);
+  await f.executor.bootstrap(frozen, input);
+  await f.executor.stop(frozen, receipt.machineId);
+  await f.executor.delete(frozen, target);
+  expect(await f.executor.isAbsent(frozen)).toBe(true);
+  expect(f.volumes.size).toBe(1);
+});
+
+test.each(["container", "HOME"])("an unbound request rejects each stray %s snapshot label", async (resource) => {
+  const f = fixture();
+  const { containerName, volumeName } = await f.executor.create(request);
+  const labels = resource === "HOME" ? f.volumes.get(volumeName).Labels : f.containers.get(containerName).Config.Labels;
+  f.calls.length = 0;
+  for (const suffix of ["snapshot", "snapshot-owner", "snapshot-visibility"]) {
+    const key = `dev.armada.machine.${suffix}`;
+    labels[key] = suffix === "snapshot-visibility" ? "org" : nextWake.sandboxId;
+    await expect(f.executor.delete(request)).rejects.toThrow("ownership_mismatch");
+    delete labels[key];
+  }
+  expect(f.calls.every(({ argv }) => ["ls", "inspect"].includes(argv[1]!))).toBe(true);
+  await f.executor.delete(request);
+  expect(await f.executor.isAbsent(request)).toBe(true);
+});
+
 test.each([
   "approved",
   "foreign-host",
@@ -1147,8 +1341,8 @@ test.each([
   const f = fixture();
   const image = `sha256:${"b".repeat(64)}`;
   const labels: Record<string, string> = {
-    [DOCKER_LOCAL_IMAGE_LABELS.installation]: "11111111-1111-1111-1111-111111111111",
-    [DOCKER_LOCAL_IMAGE_LABELS.host]: "22222222-2222-2222-2222-222222222222",
+    [DOCKER_LOCAL_IMAGE_LABELS.installation]: installationId,
+    [DOCKER_LOCAL_IMAGE_LABELS.host]: hostId,
     [DOCKER_LOCAL_IMAGE_LABELS.scope]: "org",
   };
   if (mode === "foreign-host") labels[DOCKER_LOCAL_IMAGE_LABELS.host] = "55555555-5555-5555-5555-555555555555";
