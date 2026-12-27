@@ -88,7 +88,7 @@ export async function dockerBacking(tx: Sql, sandboxId: string, generation: numb
            and j.generation=s.lifecycle_generation and j.state='done' and j.outcome->>'docker_removed'=b.daemon_generation::text
        ) or (s.status='deleted' and s.deleted_at is not null and exists(
          select 1 from public.sandbox_transitions t where t.sandbox_id=s.id and t.generation=s.lifecycle_generation
-           and t.to_status='deleted' and t.code in ('retention_elapsed','disk_pressure','docker_delete_completed')
+           and t.to_status='deleted' and t.actor='docker_host' and t.code in ('retention_elapsed','disk_pressure')
        )))) as removed
      from public.sandboxes s join public.durable_agent_sandboxes d on d.sandbox_id=s.id and d.org_id=s.org_id
      join public.durable_agents a on a.id=d.actor_id and a.org_id=s.org_id and a.owner_id=s.owner_id
@@ -169,8 +169,8 @@ export const requestDurableDockerStop: (
   if (!actor.activeSandboxId) return "unknown";
   const target = await dockerBacking(tx, actor.activeSandboxId, sandboxGeneration);
   if (!target || actorFence.some((field) => target[field] !== actor[field])) return "unknown";
-  if (target.removed) return "removed";
   if (target.pending) return "pending";
+  if (target.removed) return "removed";
   const jobId = await enqueueBackingStop(tx, jobs, target, "wake", now);
   if (!jobId) return "unknown";
   const { rows } = await tx.query("select 1 from public.jobs where id=$1 and state in ('queued','leased')", [jobId]);

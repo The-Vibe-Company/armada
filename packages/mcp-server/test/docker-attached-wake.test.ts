@@ -10,14 +10,17 @@ import { hash } from "../src/durable-agents-store.ts";
 import { DURABLE_WAKE } from "../src/jobs/runner.ts";
 import { pruneCompletedJobs } from "../src/jobs/store.ts";
 import { transitionSandbox } from "../src/sandbox-lifecycle.ts";
+import { stoppedBackingControls } from "./docker-backing-controls.fixture.ts";
 import { runDockerStop } from "./docker-stop.fixture.ts";
 import { dockerWakeFixture } from "./docker-wake.fixture.ts";
+import { publishedFailure } from "./published-response.ts";
 import { rowOnlyDatabase } from "./row-only-database.ts";
 
 const seeded = rowOnlyDatabase();
 
 async function fixture(delivery: "acked" | "failed" = "acked") {
-  const f = await dockerWakeFixture(await seeded());
+  const seed = await seeded();
+  const f = { ...(await dockerWakeFixture(seed)), people: seed.people, initialize: [] as boolean[] };
   const { db, sql, actor, hosts, hostToken, installationId, jobs, worker, store } = f;
   const owner = { orgId: actor.orgId, userId: actor.ownerId };
   const calls: string[] = [];
@@ -57,6 +60,8 @@ async function fixture(delivery: "acked" | "failed" = "acked") {
   const poll = async (operation: "create" | "delete" | "stop" | "deleteDurableVolume") => {
     const job = await pickup();
     expect(job?.operation).toBe(operation);
+    if (job?.operation === "create" && job.request.durableVolume)
+      f.initialize.push(job.request.durableVolume.initialize);
     return job!.requestId;
   };
   const ack = (requestId: string, machineId?: string) =>
@@ -99,11 +104,11 @@ async function fixture(delivery: "acked" | "failed" = "acked") {
     if (state === "running") await step(event);
     return sandboxId;
   };
-  const remove = async (sandbox: string) => {
+  const remove = async (sandbox: string, machineId?: string) => {
     const run = () => runDockerStop(sql, f.config.encryptionKey, sandbox);
     for (const op of ["stop", "delete"] as const) {
       expect((await run()).status).toBe("retry");
-      await ack(await poll(op));
+      await ack(await poll(op), op === "stop" ? machineId : undefined);
       expect((await f.read()).activeSandboxId).toBe(sandbox);
     }
     expect((await run()).status).toBe("done");
@@ -891,4 +896,162 @@ test.each([1, MAX_UNHEALTHY_WAKES])("unhealthy wake %i respects the machine budg
   await f.step(newer.id);
   expect((await f.enqueue("unhealthy")).status).toBe(attempt === 1 ? "queued" : "failed");
   expect((await f.claim(newer.id)).attempts).toBe(attempt === 1 ? 4 : 1);
+});
+
+async function stoppedBacking() {
+  const f = await fixture();
+  const event = await f.enqueue("first");
+  const sandbox = await f.launch(event.id, "running");
+  await f.step(event.id);
+  expect((await f.enqueue("first")).status).toBe("acked");
+  const controls = await stoppedBackingControls(f, sandbox, () => f.remove(sandbox, hash(sandbox)));
+  return { ...f, sandbox, ...controls, idle: `idle:${event.id}` };
+}
+
+test("owner DELETE before idle lets a later event wake against the initialized volume", async () => {
+  const f = await stoppedBacking();
+  await f.removeBacking();
+  const history = await f.db.query(
+    "select from_status,actor,code,generation::int from sandbox_transitions where to_status='deleted'",
+  );
+  expect(history.rows).toEqual([
+    { from_status: "stopped", actor: "delete_job", code: "docker_delete_completed", generation: 2 },
+  ]);
+  const next = await f.enqueue("next");
+  expect(await f.step(next.id)).toBe("retry");
+  expect((await f.read()).activeSandboxId).toBeNull();
+  expect((await f.read()).status).toBe("sleeping");
+  const second = await f.launch(next.id, "running");
+  expect(second).not.toBe(f.sandbox);
+  await f.step(next.id);
+  expect((await f.enqueue("next")).status).toBe("acked");
+  expect(f.initialize).toEqual([true, false]);
+  expect(
+    (await f.db.query("select 1 from docker_host_jobs where bound_operation='deleteDurableVolume'")).rows,
+  ).toBeEmpty();
+});
+
+test("owner DELETE before idle lets archive remove only the confirmed backing's volume", async () => {
+  const f = await stoppedBacking();
+  await f.removeBacking();
+  const archive = await f.archive();
+  expect(await f.step(archive)).toBe("retry");
+  const deletion = await f.poll("deleteDurableVolume");
+  expect((await f.read()).activeSandboxId).toBe(f.sandbox);
+  await f.ack(deletion);
+  expect(await f.step(archive)).toBe("done");
+  expect((await f.read()).activeSandboxId).toBeNull();
+});
+
+test("admin DELETE after a manual stop survives pruning and a lost idle claim before detached archive", async () => {
+  const f = await stoppedBacking();
+  await f.removeBacking(f.people.admin);
+  await f.prune();
+  const claim = await f.claim(f.idle);
+  const result = await f.run(claim, true, f.call);
+  await f.db.query("update jobs set lease_until='-infinity' where id=$1", [claim.id]);
+  expect(await f.jobs.complete(claim, f.worker, result)).toBe(false);
+  expect((await f.read()).activeSandboxId).toBe(f.sandbox);
+  expect(await f.step(f.idle)).toBe("done");
+  expect((await f.read()).activeSandboxId).toBeNull();
+  expect((await f.read()).status).toBe("sleeping");
+  expect((await f.read()).dockerVolumeInitialized).toBe(true);
+  const archive = await f.archive();
+  await f.db.query("update docker_host_jobs set cancelled_at=completed_at where bound_operation='stop'");
+  expect(await f.step(archive)).toBe("retry");
+  expect(
+    (await f.db.query("select 1 from docker_host_jobs where bound_operation='deleteDurableVolume'")).rows,
+  ).toBeEmpty();
+  await f.db.query("update docker_host_jobs set cancelled_at=null where bound_operation='stop'");
+  await f.step(archive);
+  await f.ack(await f.poll("deleteDurableVolume"));
+  expect(await f.step(archive)).toBe("done");
+});
+
+test("public DELETE requires access and exact stop proof before recording a destructive transition", async () => {
+  const f = await stoppedBacking();
+  expect((await f.control("delete", f.people.member)).status).toBe(404);
+  await f.db.query("update docker_host_jobs set result_machine_id=$1 where bound_operation='stop'", [hash("other")]);
+  const refused = await f.control("delete");
+  expect(refused.status).toBe(409);
+  expect(publishedFailure().parse(await refused.json())).toMatchObject({ error: { code: "conflict" } });
+  expect((await f.db.query("select status,deleted_at from sandboxes")).rows).toEqual([
+    { status: "stopped", deleted_at: null },
+  ]);
+  await f.db.query("update docker_host_jobs set result_machine_id=$1 where bound_operation='stop'", [hash(f.sandbox)]);
+  await f.removeBacking();
+  await f.removeBacking();
+  expect((await f.db.query("select 1 from sandbox_transitions where to_status='deleted'")).rows).toHaveLength(1);
+});
+
+test("a pending stop blocks public DELETE and keeps the actor attached during archive", async () => {
+  const f = await stoppedBacking();
+  const queue = () =>
+    f.jobs.enqueue(
+      "stop",
+      f.sandbox,
+      2,
+      crypto.randomUUID(),
+      {},
+      {
+        orgId: f.actor.orgId,
+        maxAttempts: 1,
+        deadline: new Date(Date.UTC(2099, 0, 1)),
+      },
+    );
+  const pending = await queue();
+  expect((await f.control("delete")).status).toBe(409);
+  await f.db.query("update jobs set state='failed' where id=$1", [pending]);
+  await f.removeBacking();
+  await queue();
+  const archive = await f.archive();
+  expect(await f.step(archive)).toBe("retry");
+  expect((await f.read()).activeSandboxId).toBe(f.sandbox);
+  expect(
+    (await f.db.query("select 1 from docker_host_jobs where bound_operation='deleteDurableVolume'")).rows,
+  ).toBeEmpty();
+});
+
+test("a public DELETE transition cannot replace missing, mismatched or superseded removal evidence", async () => {
+  const f = await stoppedBacking();
+  await f.removeBacking();
+  const actor = await f.read();
+  await f.sql.transaction!(async (tx) => {
+    const proof = () => f.hosts.reconcileDurableCreate(tx, actor, 2);
+    await tx.query("savepoint invalid_proof");
+    for (const change of [
+      "update sandbox_transitions set actor='retention_job' where to_status='deleted'",
+      "update sandbox_transitions set from_status='failed' where to_status='deleted'",
+      "delete from sandbox_transitions where to_status='stopping'",
+      "delete from sandbox_transitions where to_status='stopped'",
+      "update jobs set outcome='{}' where kind='stop'",
+      "update jobs set request_owner_id=(select owner_id from docker_hosts) where kind='launch'",
+      "update jobs set idem_key='[]' where kind='launch'",
+      "update docker_host_jobs set bound_actor_epoch=bound_actor_epoch+1",
+      "update docker_host_jobs set result_machine_id=null where bound_operation='create'",
+      "update docker_host_jobs set result_machine_id=repeat('a',64) where bound_operation='stop'",
+      "update docker_host_jobs set cancelled_at=completed_at where bound_operation='stop'",
+      "update docker_host_jobs set bound_actor_epoch=bound_actor_epoch+1 where bound_operation='delete'",
+      "update docker_host_jobs set bound_actor_id=(select owner_id from docker_hosts) where bound_operation='stop'",
+      "update docker_host_jobs set outcome=null,completed_at=null where bound_operation='delete'",
+      "update docker_host_jobs set position=-1 where bound_operation='delete'",
+      "delete from docker_host_jobs where bound_operation='delete'",
+      "update durable_agent_sandboxes set generation=generation+1",
+      "update durable_agents set active_sandbox_id=null",
+      "update docker_machine_bindings set installation_id=gen_random_uuid()",
+      "insert into docker_machine_bindings(sandbox_id,machine_generation,host_id,installation_id) select sandbox_id,2,host_id,installation_id from docker_machine_bindings",
+    ]) {
+      await tx.query(change);
+      expect(await proof(), change).toBe("unknown");
+      await tx.query("rollback to savepoint invalid_proof");
+    }
+    expect(await f.hosts.reconcileDurableCreate(tx, { ...actor, generation: 2 }, 2)).toBe("unknown");
+    expect(await f.hosts.reconcileDurableCreate(tx, { ...actor, ownerId: f.people.admin }, 2)).toBe("unknown");
+    expect(await f.hosts.reconcileDurableCreate(tx, { ...actor, dockerHostId: crypto.randomUUID() }, 2)).toBe(
+      "unknown",
+    );
+    expect(await f.hosts.reconcileDurableCreate(tx, actor, 1)).toBe("unknown");
+    expect(await proof()).toEqual({ machineId: hash(f.sandbox) });
+  });
+  expect((await f.read()).activeSandboxId).toBe(f.sandbox);
 });

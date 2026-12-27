@@ -2,6 +2,10 @@ import type { Sql } from "@armada/core";
 import type { Job } from "./jobs/runner.ts";
 import { dockerStopPending, durableDockerDispatchBudget } from "./jobs/store.ts";
 
+export function dockerDurableLaunchKey(actorId: string, generation: number) {
+  return JSON.stringify(["docker-durable", actorId, generation]);
+}
+
 // WARNING: Wake and archive take the actor before membership, host and sandbox locks.
 export async function lockDockerActor(tx: Sql, sandboxId: string) {
   await tx.query(

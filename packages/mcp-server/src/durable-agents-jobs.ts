@@ -287,12 +287,16 @@ export function durableWorkers(
       const { proof, generation } = release;
       const removed = proof === "undispatched" || proof === "removed";
       if (archived) return removed ? archive(generation) : retry();
-      const later = sandbox?.manual_at && event && event.queued_at > sandbox.manual_at;
-      if (draining || actor.status === "error" || later) {
+      const afterStop =
+        sandbox?.manual_at &&
+        (event
+          ? event.queued_at > sandbox.manual_at
+          : actor.status === "running" && scope.idleGeneration !== undefined);
+      if (draining || actor.status === "error" || afterStop) {
         if (!removed) return retry();
         return commit(
           scope.eventId ? retry() : done,
-          (tx, current) => store.set(tx, current, draining || later ? "sleeping" : "error", null),
+          (tx, current) => store.set(tx, current, draining || afterStop ? "sleeping" : "error", null),
           generation,
         );
       }

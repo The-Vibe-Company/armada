@@ -10,6 +10,7 @@ import { parseDockerDurableVolume } from "../../core/src/docker-durable-volume.t
 import { admitDockerCapacity, admitDockerDisk } from "./docker-capacity.ts";
 import { createDockerMachineGenerationBindings } from "./docker-machine-bindings.ts";
 import { assertDurableAgentModelAccountIds } from "./durable-agents-accounts.ts";
+import { dockerDurableLaunchKey } from "./durable-agents-docker-volume.ts";
 import { type DurableHostSource, durableSource } from "./durable-agents-source.ts";
 import { type Actor, first, hash, token, unavailable } from "./durable-agents-store.ts";
 import { enqueueLaunch } from "./jobs/launch.ts";
@@ -38,7 +39,7 @@ export function dockerDurableRequest(actor: Actor, { host, revision }: DurableHo
   const subscriptions = { enabled: actor.orgSubscriptionAccess, accountIds: actor.modelAccountIds };
   return {
     subscriptions,
-    key: JSON.stringify(["docker-durable", id, actorGeneration]),
+    key: dockerDurableLaunchKey(id, actorGeneration),
     digest: ordinaryLaunchFingerprint({ id, actorGeneration, templateId, revision, host, subscriptions, ttlSeconds }),
   };
 }
