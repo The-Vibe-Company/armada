@@ -1,16 +1,18 @@
 import { createHash, randomUUID } from "node:crypto";
 import { constants } from "node:fs";
-import { lstat, mkdir, open, readdir, readFile, rename, rm, rmdir, unlink, writeFile } from "node:fs/promises";
+import { link, lstat, mkdir, open, readdir, readFile, rename, rm, rmdir, unlink, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import {
   type DockerHostUpdateResult,
   dockerHostReleasePattern as releasePattern,
 } from "../../core/src/contract/docker-host.ts";
+import { createDockerEngineClient } from "../../core/src/docker-engine-client.ts";
+import type { DockerMachineCli } from "../../core/src/docker-machine.ts";
 import { VERSION } from "../../core/src/version.ts";
-import { machineLabelFilters } from "./container-inventory.ts";
+import { installationLabels } from "./container-inventory.ts";
 import { type State, type Store, serverOrigin } from "./daemon.ts";
-import { dockerCli } from "./host.ts";
+import { dockerCli, dockerEngineEndpoint, type fileStore } from "./host.ts";
 import { launchctl, launchdPaths, launchdPlist } from "./launchd.ts";
 
 export function instanceName(instance?: string) {
@@ -94,6 +96,12 @@ function userService(io: ServiceIo, instance?: string) {
     async install() {
       await systemctl("daemon-reload");
       await systemctl("enable", "--now", name);
+    },
+    async active() {
+      const state = await io.service(["systemctl", "--user", "show", name, "--property=ActiveState", "--value"]);
+      if (state === "active") return true;
+      if (state === "inactive" || state === "failed") return false;
+      throw new Error("Cannot confirm Docker host service state. Retry uninstall.");
     },
     start: () => systemctl("start", name),
     stop: () => systemctl("stop", name),
@@ -200,17 +208,40 @@ export async function installService(state: State, instance?: string, io = local
   console.log(p.installed);
 }
 
-export async function inventory(state: State) {
-  const filters = machineLabelFilters(state);
-  const running = await dockerCli.run(["container", "ls", ...filters, "--format", "{{.ID}}"]);
-  const containers = await dockerCli.run(["container", "ls", "--all", ...filters, "--format", "{{.ID}}"]);
-  const volumes = await dockerCli.run(["volume", "ls", ...filters, "--format", "{{.Name}}"]);
-  if ([running, containers, volumes].some((r) => r.exitCode !== 0))
+type InventoryIo = typeof dockerCli & { readVolumes(path: string): Promise<unknown> };
+
+export async function inventory(state: Pick<State, "installationId" | "hostId">, io?: InventoryIo) {
+  const cli: DockerMachineCli = { run: (args) => (io ?? dockerCli).run(args, undefined, { rejectStderr: true }) };
+  const machine = installationLabels(state, "machine");
+  const filters = machine.flatMap((label) => ["--filter", `label=${label}`]);
+  try {
+    const containers = async (...flags: string[]) => {
+      const result = await cli.run(["container", "ls", ...flags, ...filters, "--format", "{{.ID}}"]);
+      if (result.exitCode !== 0 || result.stderr) throw new Error();
+      return result.stdout.trim();
+    };
+    const running = await containers();
+    const all = await containers("--all");
+    const read = io?.readVolumes ?? createDockerEngineClient(await dockerEngineEndpoint(cli)).json;
+    const volumes = async (label: string[]) => {
+      const rows = await read(`/volumes?filters=${encodeURIComponent(JSON.stringify({ label }))}`);
+      if (
+        !rows ||
+        typeof rows !== "object" ||
+        !("Volumes" in rows) ||
+        !("Warnings" in rows) ||
+        (rows.Volumes !== null && !Array.isArray(rows.Volumes)) ||
+        (rows.Warnings !== null && (!Array.isArray(rows.Warnings) || rows.Warnings.length))
+      )
+        throw new Error();
+      return rows.Volumes?.length ?? 0;
+    };
+    const homes = await volumes(machine);
+    const actors = await volumes(installationLabels(state, "durable"));
+    return { running: running ? running.split("\n").length : 0, empty: !running && !all && !homes && !actors };
+  } catch {
     throw new Error("Docker inventory unavailable; no cleanup performed.");
-  return {
-    running: running.stdout.trim() ? running.stdout.trim().split("\n").length : 0,
-    empty: !containers.stdout.trim() && !volumes.stdout.trim(),
-  };
+  }
 }
 
 type ManagedInstallation = {
@@ -660,23 +691,70 @@ export async function upgradeService(
   await verifyInstalled();
   return true;
 }
-export async function uninstallPreflight(state: State, instance?: string) {
-  await validateInstallation(state, homedir(), instance);
-  if (!(await inventory(state)).empty)
-    throw new Error("Host resources remain after drain; preserve registration files and inspect through Armada.");
+
+export async function removeDrainedInstallation(
+  store: Pick<Awaited<ReturnType<typeof fileStore>>, "load" | "lock" | "assertLock">,
+  drained: State,
+  instance?: string,
+  io: ServiceIo & { inventory?: InventoryIo } = localService(),
+) {
+  const service = userService(io, instance);
+  async function verifyIdentity() {
+    const state = await store.load();
+    if (
+      state.server !== drained.server ||
+      state.installationId !== drained.installationId ||
+      state.hostId !== drained.hostId ||
+      state.hostToken !== drained.hostToken
+    )
+      throw new Error("Installation identity changed; registration preserved.");
+  }
+  async function verifyRegistration() {
+    await verifyIdentity();
+    await validateInstallation(drained, io.home, instance, io.platform);
+  }
+  async function preflight() {
+    await verifyRegistration();
+    if (!(await inventory(drained, io.inventory)).empty)
+      throw new Error("Host resources remain after drain; preserve registration files and inspect through Armada.");
+  }
+
+  await preflight();
+  const active = await service.active();
+  if (active) await service.stop();
+  let disableAttempted = false;
+  try {
+    const unlock = await store.lock();
+    try {
+      await preflight();
+      await store.assertLock();
+      disableAttempted = true;
+      await service.disable();
+      await verifyRegistration();
+      await store.assertLock();
+      await removeInstallation(instance, io, async () => {
+        await verifyIdentity();
+        await store.assertLock();
+      });
+    } finally {
+      await unlock();
+    }
+  } catch (error) {
+    if (active) {
+      await verifyRegistration();
+      if (disableAttempted) await service.install();
+      else await service.start();
+    }
+    throw error;
+  }
 }
-export async function stopService(instance?: string) {
-  await userService(localService(), instance).disable();
-}
-export async function removeInstallation(instance?: string, io = localService()) {
+
+async function removeInstallation(instance: string | undefined, io: ServiceIo, assertOwner: () => Promise<void>) {
   const p = userService(io, instance);
-  const directory = stateDirectory(io.home, instance);
-  const saved: { path: string; bytes: Uint8Array }[] = await Promise.all(
-    [p.unit, join(directory, "state.json"), join(directory, "managed.json")].map(async (path) => ({
-      path,
-      bytes: await readFile(path),
-    })),
-  );
+  let directory = stateDirectory(io.home, instance);
+  const retired = `${directory}.uninstall-${randomUUID()}`;
+  const binary = `${p.binary}.uninstall-${randomUUID()}`;
+  const saved = [{ path: p.unit, bytes: await ownedFile(p.unit, io.home) }];
   const { hook, previous } = updatePaths(io.home, instance, io.platform);
   try {
     saved.push({ path: hook, bytes: await ownedFile(hook, io.home) });
@@ -687,7 +765,21 @@ export async function removeInstallation(instance?: string, io = localService())
     if (saved.some((file) => file.path === hook)) await unlink(hook);
     await unlink(p.unit);
     await p.reload();
+    await assertOwner();
     for (const cache of CACHE_DIRECTORIES) await rm(join(directory, cache), { recursive: true, force: true });
+    await rm(previous, { force: true });
+    if (p.logs) await rm(p.logs, { recursive: true, force: true });
+    await rename(p.binary, binary);
+    try {
+      await assertOwner();
+      await rename(directory, retired);
+    } catch (error) {
+      await link(binary, p.binary);
+      await unlink(binary);
+      throw error;
+    }
+    directory = retired;
+    await unlink(binary);
     for (const entry of await readdir(directory)) {
       if (
         (p.platform === "darwin" && entry === "daemon.lock") ||
@@ -703,11 +795,8 @@ export async function removeInstallation(instance?: string, io = localService())
     await unlink(join(directory, "state.json"));
     await unlink(join(directory, "managed.json"));
     await rmdir(directory);
-    await unlink(p.binary);
-    await rm(previous, { force: true });
-    if (p.logs) await rm(p.logs, { recursive: true, force: true });
   } catch (error) {
-    await mkdir(directory, { recursive: true, mode: 0o700 });
+    if (directory === retired) throw error;
     for (const file of saved) {
       try {
         await writeFile(file.path, file.bytes, { flag: "wx", mode: 0o600 });

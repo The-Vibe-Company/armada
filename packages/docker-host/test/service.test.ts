@@ -1,15 +1,19 @@
 import { expect, test } from "bun:test";
+import type { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
+import { EventEmitter } from "node:events";
 import { constants } from "node:fs";
 import { access, chmod, lstat, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { State } from "../src/daemon.ts";
+import { dockerCli } from "../src/host.ts";
 import {
   createManagedUpdater,
   installService,
   instanceName,
-  removeInstallation,
+  inventory,
+  removeDrainedInstallation,
   type ServicePreflightIo,
   servicePreflight,
   stateDirectory,
@@ -17,6 +21,104 @@ import {
   upgradeService,
   validateInstallation,
 } from "../src/service.ts";
+
+const registration = {
+  installationId: "11111111-1111-1111-1111-111111111111",
+  hostId: "22222222-2222-2222-2222-222222222222",
+};
+const emptyInventory = {
+  run: async () => ({ exitCode: 0, stdout: "" }),
+  readVolumes: async () => ({ Volumes: [], Warnings: null }),
+};
+const volumeLabels = (path: string) => JSON.parse(decodeURIComponent(path.replace(/^\/volumes\?filters=/, ""))).label;
+
+test.each(["machine", "durable"])(
+  "managed inventory detects only %s volumes on the exact host and installation",
+  async (kind) => {
+    const labels = [
+      `dev.armada.${kind}.installation=${registration.installationId}`,
+      `dev.armada.${kind}.host=${registration.hostId}`,
+    ];
+    const io = {
+      ...emptyInventory,
+      async readVolumes(path: string) {
+        const matches = volumeLabels(path).every((filter: string) => labels.includes(filter));
+        return { Volumes: matches ? [{ Name: "detached-volume" }] : [], Warnings: [] };
+      },
+    };
+    expect(await inventory(registration, io)).toEqual({ running: 0, empty: false });
+    for (const key of ["hostId", "installationId"]) {
+      const other = { ...registration, [key]: "33333333-3333-3333-3333-333333333333" };
+      expect(await inventory(other, io)).toEqual({ running: 0, empty: true });
+    }
+  },
+);
+
+test("managed status counts only running containers and any observed container blocks removal", async () => {
+  const filters = [
+    "--filter",
+    `label=dev.armada.machine.installation=${registration.installationId}`,
+    "--filter",
+    `label=dev.armada.machine.host=${registration.hostId}`,
+  ];
+  for (const [running, all, count] of [
+    ["a\nb\n", "a\nb\nc\n", 2],
+    ["", "c\n", 0],
+    ["a\n", "", 1],
+  ] as const) {
+    const calls: string[][] = [];
+    const local = await inventory(registration, {
+      ...emptyInventory,
+      async run(args) {
+        calls.push([...args]);
+        return { exitCode: 0, stdout: args.includes("--all") ? all : running };
+      },
+    });
+    expect(local).toEqual({ running: count, empty: false });
+    expect(calls).toEqual([
+      ["container", "ls", ...filters, "--format", "{{.ID}}"],
+      ["container", "ls", "--all", ...filters, "--format", "{{.ID}}"],
+    ]);
+  }
+});
+
+test("a successful empty listing with a warning is not evidence of absence", async () => {
+  const spawnDocker = (() => {
+    const stdin = Object.assign(new EventEmitter(), { end() {} });
+    const child = Object.assign(new EventEmitter(), { stdin, stdout: new EventEmitter(), stderr: new EventEmitter() });
+    stdin.end = () => {
+      child.stderr.emit("data", Buffer.from("private diagnostic"));
+      child.emit("close", 0);
+    };
+    return child;
+  }) as unknown as typeof spawn;
+  expect(await dockerCli.run(["volume", "ls"], undefined, undefined, spawnDocker)).toEqual({ exitCode: 0, stdout: "" });
+  await expect(
+    inventory(registration, {
+      ...emptyInventory,
+      run: (args, stdin, options) => dockerCli.run(args, stdin, options, spawnDocker),
+    }),
+  ).rejects.toThrow(/^Docker inventory unavailable; no cleanup performed\.$/);
+});
+
+test("partial or malformed Engine volume lists cannot prove absence", async () => {
+  for (const rows of [{ Volumes: [], Warnings: ["private diagnostic"] }, {}, { Volumes: {}, Warnings: null }])
+    await expect(inventory(registration, { ...emptyInventory, readVolumes: async () => rows })).rejects.toThrow(
+      /^Docker inventory unavailable; no cleanup performed\.$/,
+    );
+});
+
+test("a nonzero exit from either container listing makes removal unsafe", async () => {
+  for (const failure of [1, 2]) {
+    let calls = 0;
+    await expect(
+      inventory(registration, {
+        ...emptyInventory,
+        run: async () => ({ exitCode: ++calls === failure ? 1 : 0, stdout: "" }),
+      }),
+    ).rejects.toThrow(/^Docker inventory unavailable; no cleanup performed\.$/);
+  }
+});
 
 test("servicePreflight checks docker, flock, systemctl, and linger in order and succeeds when ready", async () => {
   const home = await mkdtemp(join(tmpdir(), "armada-preflight-"));
@@ -128,8 +230,10 @@ test("managed service persists registration and refuses cleanup of unknown files
     const commands: string[][] = [];
     const io = {
       home,
+      inventory: emptyInventory,
       service: async (args: string[]) => {
         commands.push(args);
+        if (args.includes("--property=ActiveState")) return "inactive";
       },
     };
     await installService(state, undefined, io);
@@ -165,12 +269,27 @@ test("managed service persists registration and refuses cleanup of unknown files
       await writeFile(join(directory, cache, "a".repeat(64)), "public bytes", { mode: 0o444 });
     }
     await validateInstallation(state, home);
+    let locked = false;
+    let removing = false;
+    const store = {
+      load: async () => state,
+      lock: async () => {
+        locked = true;
+        return async () => {
+          if (removing) await expect(lstat(directory)).rejects.toMatchObject({ code: "ENOENT" });
+          else await validateInstallation(state, home);
+          locked = false;
+        };
+      },
+      assertLock: async () => expect(locked).toBe(true),
+    };
     const reloadFailure = new Error("systemd reload failed");
     await expect(
-      removeInstallation(undefined, {
-        home,
-        service: async () => {
-          throw reloadFailure;
+      removeDrainedInstallation(store, state, undefined, {
+        ...io,
+        service: async (args) => {
+          if (args.includes("daemon-reload")) throw reloadFailure;
+          return io.service(args);
         },
       }),
     ).rejects.toBe(reloadFailure);
@@ -178,7 +297,8 @@ test("managed service persists registration and refuses cleanup of unknown files
     expect(await readFile(unitFile, "utf8")).toBe(unit);
     expect(await readFile(markerFile, "utf8")).toBe(marker);
 
-    await removeInstallation(undefined, io);
+    removing = true;
+    await removeDrainedInstallation(store, state, undefined, io);
     await expect(lstat(directory)).rejects.toMatchObject({ code: "ENOENT" });
     await expect(lstat(binary)).rejects.toMatchObject({ code: "ENOENT" });
   } finally {
@@ -186,7 +306,7 @@ test("managed service persists registration and refuses cleanup of unknown files
   }
 });
 
-async function upgradeFixture(instance?: string) {
+async function upgradeFixture(instance?: string, activeState = "active") {
   const fixtureDirectory =
     process.platform === "linux"
       ? await access("/dev/shm", constants.W_OK | constants.X_OK).then(
@@ -222,6 +342,9 @@ async function upgradeFixture(instance?: string) {
   const events: string[] = [];
   const store = {
     load: async (): Promise<State> => JSON.parse(await readFile(join(directory, "state.json"), "utf8")),
+    assertLock: async () => {
+      if (events.lastIndexOf("lock") <= events.lastIndexOf("unlock")) throw Error("Lock not held");
+    },
     lock: async () => {
       events.push("lock");
       return async () => {
@@ -242,6 +365,7 @@ async function upgradeFixture(instance?: string) {
     },
     service: async (args) => {
       events.push(args.join(" "));
+      if (args.includes("--property=ActiveState")) return activeState;
     },
   };
   return {
@@ -263,6 +387,127 @@ async function upgradeFixture(instance?: string) {
     io,
   };
 }
+
+const serviceStateQuery = "systemctl --user show armada-docker-host.service --property=ActiveState --value";
+
+test.each([
+  ["present", 1],
+  ["unknown", 1],
+  ["present", 2],
+  ["unknown", 2],
+  ["warning", 2],
+] as const)("uninstall preserves the service and files when actor state is %s on scan %i", async (result, scan) => {
+  const f = await upgradeFixture();
+  try {
+    let scans = 0;
+    const inventory = {
+      ...emptyInventory,
+      async readVolumes(path: string) {
+        if (volumeLabels(path).includes(`dev.armada.durable.host=${f.state.hostId}`) && ++scans === scan) {
+          if (result === "unknown") throw new Error("private diagnostic");
+          if (result === "warning") return { Volumes: [], Warnings: ["private diagnostic"] };
+          return { Volumes: [{ Name: "sleeping-actor-volume" }], Warnings: null };
+        }
+        return emptyInventory.readVolumes();
+      },
+    };
+    await expect(removeDrainedInstallation(f.store, f.state, undefined, { ...f.io, inventory })).rejects.toThrow(
+      result === "present"
+        ? /^Host resources remain after drain/
+        : /^Docker inventory unavailable; no cleanup performed\.$/,
+    );
+    expect(scans).toBe(scan);
+    expect(f.events).toEqual(
+      scan === 1
+        ? []
+        : [
+            serviceStateQuery,
+            "systemctl --user stop armada-docker-host.service",
+            "lock",
+            "unlock",
+            "systemctl --user start armada-docker-host.service",
+          ],
+    );
+    await validateInstallation(await f.store.load(), f.home);
+  } finally {
+    await rm(f.home, { recursive: true, force: true });
+  }
+});
+
+test.each([
+  ["inactive", "Docker inventory unavailable", ["lock", "unlock"]],
+  ["activating", "Cannot confirm Docker host service state", []],
+] as const)("uninstall leaves a service in state %s untouched on uncertainty", async (state, reason, events) => {
+  const f = await upgradeFixture(undefined, state);
+  try {
+    await expect(
+      removeDrainedInstallation(f.store, f.state, undefined, {
+        ...f.io,
+        inventory: {
+          ...emptyInventory,
+          run: async () => ({ exitCode: f.events.includes("lock") ? 1 : 0, stdout: "" }),
+        },
+      }),
+    ).rejects.toThrow(reason);
+    expect(f.events).toEqual([serviceStateQuery, ...events]);
+    await validateInstallation(await f.store.load(), f.home);
+  } finally {
+    await rm(f.home, { recursive: true, force: true });
+  }
+});
+
+test("the locked uninstall check cannot remove or start a different host registration", async () => {
+  const f = await upgradeFixture();
+  try {
+    const store = {
+      ...f.store,
+      load: async () => (f.events.includes("lock") ? { ...f.state, hostId: registration.hostId } : f.state),
+    };
+    await expect(
+      removeDrainedInstallation(store, f.state, undefined, {
+        ...f.io,
+        inventory: emptyInventory,
+      }),
+    ).rejects.toThrow("Installation identity changed");
+    expect(f.events).toEqual([serviceStateQuery, "systemctl --user stop armada-docker-host.service", "lock", "unlock"]);
+    await validateInstallation(await f.store.load(), f.home);
+  } finally {
+    await rm(f.home, { recursive: true, force: true });
+  }
+});
+
+test("a drained installation is removed after both inventories confirm cleanup", async () => {
+  const instance = "f".repeat(64);
+  const f = await upgradeFixture(instance);
+  try {
+    await removeDrainedInstallation(f.store, f.state, instance, {
+      ...f.io,
+      inventory: {
+        ...emptyInventory,
+        async readVolumes(path) {
+          f.events.push(volumeLabels(path).includes(`dev.armada.durable.host=${f.state.hostId}`) ? "actors" : "homes");
+          return emptyInventory.readVolumes();
+        },
+      },
+    });
+    expect(f.events).toEqual([
+      "homes",
+      "actors",
+      `systemctl --user show armada-docker-host@${instance}.service --property=ActiveState --value`,
+      `systemctl --user stop armada-docker-host@${instance}.service`,
+      "lock",
+      "homes",
+      "actors",
+      `systemctl --user disable --now armada-docker-host@${instance}.service`,
+      "systemctl --user daemon-reload",
+      "unlock",
+    ]);
+    for (const path of [f.unitFile, f.directory, f.binary])
+      await expect(lstat(path)).rejects.toMatchObject({ code: "ENOENT" });
+  } finally {
+    await rm(f.home, { recursive: true, force: true });
+  }
+});
 
 test.each(["before swap", "after swap"])(
   "an interrupted upgrade %s accepts the old/pending digest and can finalize a later verified upgrade",

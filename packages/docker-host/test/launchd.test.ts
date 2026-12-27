@@ -11,7 +11,7 @@ import { fileStore } from "../src/host.ts";
 import { launchdPlist } from "../src/launchd.ts";
 import {
   installService,
-  removeInstallation,
+  removeDrainedInstallation,
   servicePreflight,
   stateDirectory,
   upgradeService,
@@ -86,7 +86,7 @@ test("darwin plist escapes XML and rejects control characters in paths", () => {
   expect(() => launchdPlist({ ...files, binary: "/bin\nx" })).toThrow("Unsupported installation path.");
 });
 
-test("darwin installs, upgrades and removes a launchd user agent with private files", async () => {
+async function installAgent() {
   const home = await mkdtemp(join(tmpdir(), "armada-launchd-"));
   try {
     const binary = join(home, ".local/bin/armada-docker-host");
@@ -106,7 +106,49 @@ test("darwin installs, upgrades and removes a launchd user agent with private fi
     await writeFile(join(directory, "state.json"), JSON.stringify(state), { mode: 0o600 });
     const { io, commands } = launchdIo(home);
     await installService(state, undefined, io);
+    return { home, binary, directory, plistFile, logs, state, io, commands };
+  } catch (error) {
+    await rm(home, { recursive: true, force: true });
+    throw error;
+  }
+}
 
+test.each([true, false])("a failed uninstall recheck preserves launchd load state (loaded %s)", async (loaded) => {
+  const { home, directory, state, io, commands, plistFile } = await installAgent();
+  try {
+    if (!loaded) await io.service(["launchctl", "bootout", `gui/501/${label}`]);
+    commands.length = 0;
+    const { calls, spawnLock } = fakeLockHolder();
+    const store = await fileStore(directory, "darwin", spawnLock);
+    await expect(
+      removeDrainedInstallation({ ...store, load: async () => state }, state, undefined, {
+        ...io,
+        inventory: {
+          run: async () => ({ exitCode: calls.length ? 1 : 0, stdout: "" }),
+          readVolumes: async () => ({ Volumes: [], Warnings: null }),
+        },
+      }),
+    ).rejects.toThrow("Docker inventory unavailable");
+    expect(fdInode(calls[0]?.fd)).toBeUndefined();
+    expect(commands.filter((cmd) => !cmd.startsWith("launchctl print "))).toEqual(
+      loaded
+        ? [
+            `launchctl bootout gui/501/${label}`,
+            `launchctl enable gui/501/${label}`,
+            `launchctl bootstrap gui/501 ${plistFile}`,
+            `launchctl kickstart gui/501/${label}`,
+          ]
+        : [],
+    );
+    await validateInstallation(state, home, undefined, "darwin");
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+test("darwin installs, upgrades and removes a launchd user agent with private files", async () => {
+  const { home, binary, directory, plistFile, logs, state, io, commands } = await installAgent();
+  try {
     const plist = await readFile(plistFile, "utf8");
     expect((await lstat(plistFile)).mode & 0o777).toBe(0o600);
     expect((await lstat(logs)).mode & 0o777).toBe(0o700);
@@ -149,8 +191,23 @@ test("darwin installs, upgrades and removes a launchd user agent with private fi
     ]);
 
     await writeFile(join(directory, "daemon.lock"), "", { mode: 0o600 });
-    await removeInstallation(undefined, io);
-    expect(commands).toEqual([]);
+    const { spawnLock } = fakeLockHolder();
+    const owner = await fileStore(directory, "darwin", spawnLock);
+    await removeDrainedInstallation({ ...owner, load: async () => state }, state, undefined, {
+      ...io,
+      async service(args) {
+        if (args[1] === "disable")
+          await expect((await fileStore(directory, "darwin", spawnLock)).lock()).rejects.toThrow(
+            "Docker host already running",
+          );
+        return io.service(args);
+      },
+      inventory: {
+        run: async () => ({ exitCode: 0, stdout: "" }),
+        readVolumes: async () => ({ Volumes: [], Warnings: null }),
+      },
+    });
+    expect(commands).toContain(`launchctl disable gui/501/${label}`);
     for (const path of [plistFile, directory, binary, logs])
       await expect(lstat(path)).rejects.toMatchObject({ code: "ENOENT" });
   } finally {
@@ -182,6 +239,38 @@ function fakeLockHolder() {
   };
   return { calls, spawnLock, crash };
 }
+
+test.each(["lost", "replaced"])("a %s daemon lock invalidates an empty uninstall inventory", async (failure) => {
+  const { home, state, directory, io, commands } = await installAgent();
+  const lock = join(directory, "daemon.lock");
+  try {
+    const { calls, spawnLock, crash } = fakeLockHolder();
+    const store = await fileStore(directory, "darwin", spawnLock);
+    await expect(
+      removeDrainedInstallation({ ...store, load: async () => state }, state, undefined, {
+        ...io,
+        inventory: {
+          run: async () => ({ exitCode: 0, stdout: "" }),
+          async readVolumes(path) {
+            if (calls.length && path.includes("dev.armada.durable.host")) {
+              if (failure === "lost") crash();
+              else {
+                await rm(lock);
+                await writeFile(lock, "other owner", { mode: 0o600 });
+              }
+            }
+            return { Volumes: [], Warnings: null };
+          },
+        },
+      }),
+    ).rejects.toThrow("Docker host lock lost");
+    expect(commands).not.toContain(`launchctl disable gui/501/${label}`);
+    if (failure === "replaced") expect(await readFile(lock, "utf8")).toBe("other owner");
+    await validateInstallation(state, home, undefined, "darwin");
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
+});
 
 const lockState = (hostToken: string) =>
   ({

@@ -118,15 +118,22 @@ export async function fileStore(directory: string, platform = process.platform, 
     }
   }
   let lockLost: Error | undefined;
+  let held: { path: string; dev: number; ino: number } | undefined;
   const writable = () => {
     if (lockLost) throw lockLost;
   };
   const store: Store & {
     lock(onLost?: (error: Error) => void): Promise<() => Promise<void>>;
+    assertLock(): Promise<void>;
     exists(): Promise<boolean>;
   } = {
     load,
     exists,
+    async assertLock() {
+      const current = held && (await lstat(held.path));
+      if (!held || !current || lockLost || current.dev !== held.dev || current.ino !== held.ino || current.nlink !== 1)
+        throw new Error("Docker host lock lost. Installation preserved. Retry uninstall.");
+    },
     async save(state) {
       writable();
       let serialized = JSON.stringify(state);
@@ -208,6 +215,7 @@ export async function fileStore(directory: string, platform = process.platform, 
         });
         try {
           await acquired;
+          held = { path: lockPath, dev: info.dev, ino: info.ino };
         } catch (error) {
           child.stdin?.end();
           await exited;
@@ -215,6 +223,7 @@ export async function fileStore(directory: string, platform = process.platform, 
           throw error;
         }
         return async () => {
+          held = undefined;
           phase = "releasing";
           child.stdin?.end();
           await exited;
@@ -229,8 +238,11 @@ export async function fileStore(directory: string, platform = process.platform, 
   return store;
 }
 class HostRequestDenied extends Error {
-  constructor(readonly status: number) {
-    super("Host request denied");
+  constructor(
+    readonly status: number,
+    message = "Host request denied",
+  ) {
+    super(message);
   }
 }
 export function hostFailureClass(error: unknown) {
@@ -341,7 +353,14 @@ export function httpApi(
       body: JSON.stringify(body),
     });
     if (!response.ok) {
-      await response.body?.cancel();
+      if (endpoint === "unregister" && response.status === 409) {
+        const refusal = await readHostResponse(response).catch(() => undefined);
+        if (refusal?.error?.code !== "docker_host_upgrade_required")
+          throw new HostRequestDenied(
+            409,
+            "Archive any actors pinned to this host, wait for cleanup, then retry uninstall.",
+          );
+      } else await response.body?.cancel();
       throw new HostRequestDenied(response.status);
     }
     onResponse?.(response);
@@ -349,6 +368,9 @@ export function httpApi(
       await response.body?.cancel();
       return undefined;
     }
+    return readHostResponse(response);
+  }
+  async function readHostResponse(response: Response) {
     if (!response.body) throw new Error("Invalid host response");
     let size = 0;
     const reader = response.body.getReader();
@@ -690,8 +712,9 @@ export async function dockerProxyEnv(endpoint: string) {
   );
 }
 
-export const dockerCli: DockerMachineCli = {
-  run(argv, stdin, options) {
+type CliOptions = Parameters<DockerMachineCli["run"]>[2] & { rejectStderr?: true };
+export const dockerCli = {
+  run(argv, stdin?, options?: CliOptions, spawnDocker = spawn) {
     const env = { ...process.env };
     delete env.ARMADA_SNAPSHOT_GITHUB_TOKEN;
     if (options?.githubBuildToken !== undefined) {
@@ -700,12 +723,14 @@ export const dockerCli: DockerMachineCli = {
     }
     return new Promise((resolve, reject) => {
       const captureBuildDiagnostic = options?.githubBuildToken !== undefined;
-      const child = spawn("docker", [...argv], {
+      const child = spawnDocker("docker", [...argv], {
         stdio: ["pipe", "pipe", "pipe"],
         env,
       });
+      let failed = false;
       let buildStderr = "";
       child.stderr.on("data", (data: Buffer) => {
+        if (options?.rejectStderr && data.length) failed = true;
         if (!captureBuildDiagnostic) return;
         const chunk = data.toString("utf8");
         options?.onBuildStderr?.(chunk);
@@ -713,7 +738,6 @@ export const dockerCli: DockerMachineCli = {
       });
       let output = "";
       let bytes = 0;
-      let failed = false;
       const fail = () => {
         failed = true;
         child.kill("SIGKILL");
@@ -737,7 +761,7 @@ export const dockerCli: DockerMachineCli = {
       child.stdin.end(stdin);
     });
   },
-};
+} satisfies DockerMachineCli;
 export async function readDockerOutputArchive(argv: readonly string[]) {
   const child = Bun.spawn(["docker", ...argv], {
     stdin: "ignore",
