@@ -1,4 +1,16 @@
-import { VaultError } from "@armada/core/server";
+import { ProviderError, type SandboxPlacementProviderId, VaultError } from "@armada/core/server";
+
+export class MissingSteerConversation extends ProviderError {
+  constructor(provider: SandboxPlacementProviderId) {
+    super({
+      provider,
+      code: "no_running_turn",
+      retryable: false,
+      message:
+        "No conversation is recorded for this sandbox. Check status and history first. Use send only for new work.",
+    });
+  }
+}
 
 export const SINGLE_CONVERSATION_GUIDANCE =
   "A sandbox has one conversation. Launch another sandbox for a separate conversation.";

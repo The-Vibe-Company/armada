@@ -585,8 +585,11 @@ export function createDockerSandboxControls(
       return { id: row.id, interrupted: true };
     }
     if (name === "steer") {
-      if (typeof args.text !== "string" || !args.text.trim() || !conversationId) throw invalid();
-      const receipt = await agent.steer({ sandboxId: row.id, text: args.text, conversationId }, requestId);
+      if (typeof args.text !== "string" || !args.text.trim()) throw invalid();
+      const receipt = await agent.steer(
+        { sandboxId: row.id, text: args.text, ...(conversationId ? { conversationId } : {}) },
+        requestId,
+      );
       return { id: row.id, ...receipt, delivery: HARNESS_CAPABILITIES[row.harness].steer, mode: receipt.mode ?? null };
     }
     if (

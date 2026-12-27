@@ -191,8 +191,7 @@ export function createRuntimeServing(sql: Sql, key: string) {
             steer(request) {
               authorize();
               const conversationId = request.conversationId ?? sandbox.conversationIds.at(-1);
-              if (!conversationId) throw new VaultError("invalid", "No runtime conversation.");
-              return agent.steer({ ...request, conversationId }, request.requestId);
+              return agent.steer(conversationId ? { ...request, conversationId } : request, request.requestId);
             },
             exec(request) {
               authorize();

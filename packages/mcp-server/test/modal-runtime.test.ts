@@ -1,35 +1,68 @@
-import { afterAll, beforeAll, expect, test } from "bun:test";
+import { expect, test } from "bun:test";
 import { DelegatedAuthority, type Sql } from "@armada/core/server";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { insertSandboxFixture } from "../../core/test/sandbox.fixture.ts";
+import { controlFailureResponse } from "../src/control-errors.ts";
 import { createSqlData } from "../src/data.ts";
 import { createRuntimeEnrolments } from "../src/runtime-enrolment.ts";
 import { createRuntimeEvents } from "../src/runtime-events.ts";
 import { createRuntimeServing } from "../src/runtime-serving.ts";
 import { createSandboxArmadaAccess } from "../src/sandbox-armada-access.ts";
 import { enqueueModalStop } from "../src/sandbox-lifecycle.ts";
+import { callSharedTool } from "../src/tool-api.ts";
+import { createArmadaServer } from "../src/tools.ts";
+import { publishedFailure } from "./published-response.ts";
+import { rowOnlyDatabase } from "./row-only-database.ts";
+import { runtimeFixture } from "./runtime.fixture.ts";
 import { runClaimedStop } from "./stop-job.fixture.ts";
-import { database, ENCRYPTION_KEY, fakeBoat, PUBLIC_URL } from "./support.ts";
+import { ENCRYPTION_KEY, fakeBoat, PUBLIC_URL } from "./support.ts";
 
-let prepared: Promise<Awaited<ReturnType<typeof database>>> | undefined;
-beforeAll(async () => {
-  prepared = database();
-  await prepared;
-});
-afterAll(async () => {
-  const pending = prepared;
-  prepared = undefined;
-  await pending?.then(
-    ({ db }) => db.close(),
-    () => undefined,
-  );
+const database = rowOnlyDatabase();
+
+test("steer without a recorded conversation gives a definite REST and MCP refusal before dispatch", async () => {
+  const f = await runtimeFixture(await database(), "modal", "codex", true);
+  const serve = createRuntimeServing(f.sql, ENCRYPTION_KEY);
+  f.context.provider = (target) => serve({ ...fakeBoat().provider, id: "modal" }, target, f.caller);
+  const server = createArmadaServer(f.context, "test");
+  const client = new Client({ name: "test", version: "test" });
+  const [a, b] = InMemoryTransport.createLinkedPair();
+  try {
+    const id = f.row.id;
+    const response = await callSharedTool(f.context, "steer", {
+      id,
+      text: "redirect",
+      request_id: crypto.randomUUID(),
+    }).catch(controlFailureResponse);
+    if (!(response instanceof Response)) throw Error("Expected a steer refusal");
+    const body = publishedFailure().parse(await response.json());
+    await server.connect(a);
+    await client.connect(b);
+    const mcp = await client.callTool({
+      name: "send",
+      arguments: { id, steer: true, prompt: "redirect", request_id: crypto.randomUUID() },
+    });
+    const guidance = expect.stringMatching(/no .*conversation.*check status and history.*use send only for new work/i);
+    expect(response.status).toBe(409);
+    expect(body).toEqual({ error: { code: "no_running_turn", message: guidance } });
+    expect(mcp.isError).toBe(true);
+    expect(mcp.content).toEqual([
+      { type: "text", text: guidance },
+      { type: "text", text: "error code: no_running_turn" },
+    ]);
+    expect((await f.sql.query("select 1 from runtime_commands where sandbox_id=$1", [id])).rows).toEqual([]);
+    expect(f.starts).toHaveLength(0);
+  } finally {
+    await client.close();
+    await server.close();
+    await f.close();
+  }
 });
 
 // SQL is the owner of immutable routing and stopped archive authority.
 // This protects Modal admission (previously Boat/Docker only), not provider inference.
 test("Modal OpenCode dial-out persists routing and retains enrolled authority through launch but not stop", async () => {
-  const fixture = await prepared;
-  if (!fixture) throw Error("Modal runtime database is not open");
-  const { db, people } = fixture;
+  const { db, people } = await database();
   const sql: Sql = {
     query: (q, v) => db.query(q, v),
     transaction: (work) => db.transaction((tx) => work({ query: (q, v) => tx.query(q, v) })),
@@ -114,9 +147,7 @@ test("Modal OpenCode dial-out persists routing and retains enrolled authority th
 });
 
 test("enrolled Modal scoped parent cleanup requires a lifecycle fence and reaches compute without a native runner", async () => {
-  const fixture = await prepared;
-  if (!fixture) throw Error("Modal runtime database is not open");
-  const { db, people } = fixture;
+  const { db, people } = await database();
   const sql: Sql = {
     query: (q, v) => db.query(q, v),
     transaction: (work) => db.transaction((tx) => work({ query: (q, v) => tx.query(q, v) })),

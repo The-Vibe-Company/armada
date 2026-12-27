@@ -12,6 +12,7 @@ import { apiFailureCode } from "./api-failure.ts";
 import { INTERNAL_FAILURE_MESSAGE } from "./control-response.ts";
 import { DataError } from "./data-error.ts";
 import { recordOperatorFailure } from "./request-observability.ts";
+import { MissingSteerConversation } from "./sandbox-conversation.ts";
 import { ToolError } from "./tool-error.ts";
 
 export function errorResult(error: unknown, tool: string, logError: (line: string) => void) {
@@ -85,7 +86,7 @@ export function describeToolFailure(error: unknown) {
   if (error instanceof ProviderRoutingError)
     return { code: error.code, message: launchFailureHelp(error.code, undefined, error.message) ?? error.message };
   if (error instanceof ProviderError) {
-    if (error.code === "no_running_turn") {
+    if (error.code === "no_running_turn" && !(error instanceof MissingSteerConversation)) {
       return { code: error.code, message: "No turn is running. Use send to start one." };
     }
     return {

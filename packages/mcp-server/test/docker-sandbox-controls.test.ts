@@ -20,6 +20,7 @@ import { sandboxListText } from "../../cli/src/sandbox-list.ts";
 import { createAccountTurnQueue } from "../src/account-turn-queue.ts";
 import type { Caller } from "../src/caller.ts";
 import { type ControlOptions, handleControlRequest } from "../src/control.ts";
+import { controlFailureResponse } from "../src/control-errors.ts";
 import { createSqlData } from "../src/data.ts";
 import { createDockerBootstrapService } from "../src/docker-bootstrap-service.ts";
 import { createDockerHostStore } from "../src/docker-host-store.ts";
@@ -35,6 +36,7 @@ import { createRuntimeEnrolments } from "../src/runtime-enrolment.ts";
 import { createRuntimeEvents } from "../src/runtime-events.ts";
 import { createSandboxBillingAccount } from "../src/sandbox-billing-account.ts";
 import { callSharedTool } from "../src/tool-api.ts";
+import { describeToolFailure } from "../src/tool-failure.ts";
 import type { ToolContext } from "../src/tools.ts";
 import {
   fixtureMachineId,
@@ -44,7 +46,7 @@ import {
 } from "./docker-create.fixture.ts";
 import { bindDockerStopFixture, queueMailboxStop, runDockerStop, stopFixtureMachineId } from "./docker-stop.fixture.ts";
 import { useMigratedDatabase } from "./migrated-database.ts";
-import { publishedResponse } from "./published-response.ts";
+import { publishedFailure, publishedResponse } from "./published-response.ts";
 
 const database = useMigratedDatabase();
 const sql: Sql = {
@@ -1015,6 +1017,54 @@ test("a transient lock timeout in a queued Docker send stays retryable instead o
     handled: true,
     result: { id: f.sandbox.id, promptId },
   });
+});
+
+test("Docker steer distinguishes invalid text from a missing conversation before enqueueing", async () => {
+  const f = await fixture();
+  const session = await ready(f);
+  const steer = (text: string) =>
+    invoke(caller(f.actor), "steer", { id: f.sandbox.id, request_id: randomUUID(), text });
+  await rejected(steer(" "), "invalid_request");
+  await rejected(steer("redirect"), "no_running_turn");
+  expect((await commands.next(session.runtimeToken, session.epoch)).command).toBeNull();
+});
+
+test("an admitted steer stays uncertain until the runtime reports that the recorded turn ended", async () => {
+  const f = await fixture();
+  const session = await ready(f);
+  const id = f.sandbox.id,
+    requestId = randomUUID(),
+    conversationId = randomUUID();
+  await sql.query("update sandboxes set conversation_ids=array[$2]::text[] where id=$1", [id, conversationId]);
+  let now = 0;
+  const controller = createDockerSandboxControls(sql, key, {
+    clock: {
+      now: () => now,
+      async wait() {
+        now += 60_000;
+      },
+    },
+  });
+  const steer = () => invoke(caller(f.actor), "steer", { id, request_id: requestId, text: "redirect" }, controller);
+  const lost = await steer().then((result) => Response.json(result), controlFailureResponse);
+  expect(lost.status).toBe(503);
+  expect(publishedFailure().parse(await lost.json())).toMatchObject({ error: { code: "outcome_unknown" } });
+  expect((await commands.next(session.runtimeToken, session.epoch)).command).toMatchObject({
+    op: "steer",
+    requestId,
+    conversationId,
+  });
+  await commands.complete(session.runtimeToken, session.epoch, {
+    epoch: session.epoch,
+    requestId,
+    status: 400,
+    body: { version: 1, requestId, error: "no_running_turn" },
+  });
+  expect(await steer().catch(describeToolFailure)).toEqual({
+    code: "no_running_turn",
+    message: "No turn is running. Use send to start one.",
+  });
+  expect((await commands.next(session.runtimeToken, session.epoch)).command).toBeNull();
 });
 
 test("Docker mutations reuse the fenced runtime mailbox and reconcile identical request IDs", async () => {
