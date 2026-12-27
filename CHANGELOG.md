@@ -1,5 +1,69 @@
 # Changelog
 
+## [14.29.0](https://github.com/The-Vibe-Company/armada/compare/v14.28.1...v14.29.0) (2026-12-27)
+
+
+### Features
+
+* **db:** pin durable agents to one Docker installation ([#4844](https://github.com/The-Vibe-Company/armada/issues/4844)) ([c417172](https://github.com/The-Vibe-Company/armada/commit/c4171721865e66b2e645c93f1afd279d369288f6))
+* **docker-host:** reconcile durable actor volumes across restarts ([#4853](https://github.com/The-Vibe-Company/armada/issues/4853)) ([c1fccd0](https://github.com/The-Vibe-Company/armada/commit/c1fccd03d999925a844727b83e2c64d0e36b04a5))
+* **docker:** admit private durable actor launches ([#4848](https://github.com/The-Vibe-Company/armada/issues/4848)) ([782e338](https://github.com/The-Vibe-Company/armada/commit/782e33886e83f2131471a16dae2b724cabe483d0))
+* **docker:** bind durable volumes to authorized host mailbox work ([#4854](https://github.com/The-Vibe-Company/armada/issues/4854)) ([1709477](https://github.com/The-Vibe-Company/armada/commit/1709477a8e5a0f2c25414de868115459d5e0bc32))
+* **docker:** isolate durable actor volumes across wakes ([#4845](https://github.com/The-Vibe-Company/armada/issues/4845)) ([3000062](https://github.com/The-Vibe-Company/armada/commit/300006288f423162cbca429c12768d45ebb29442))
+* **docker:** launch durable actors through the machine mailbox ([#4864](https://github.com/The-Vibe-Company/armada/issues/4864)) ([24deebb](https://github.com/The-Vibe-Company/armada/commit/24deebb9dec156236984126cf2b58c3a21429e00))
+* **docker:** reconcile archived actor volumes through the host mailbox ([#4870](https://github.com/The-Vibe-Company/armada/issues/4870)) ([33b1ea3](https://github.com/The-Vibe-Company/armada/commit/33b1ea348c5a20f9c636e48b7e02d4e22efb37bd))
+* **durable:** admit host launches under the current wake claim ([#4874](https://github.com/The-Vibe-Company/armada/issues/4874)) ([7984dfd](https://github.com/The-Vibe-Company/armada/commit/7984dfdff19d9a7e3e09fcc6d6d3eea215995d66))
+* **durable:** enable Docker templates across the public contract ([#4899](https://github.com/The-Vibe-Company/armada/issues/4899)) ([67cf519](https://github.com/The-Vibe-Company/armada/commit/67cf519de166a096bf4547a7a5d1a3378946e733))
+* **durable:** pin authorized Docker template revisions to one installation ([#4847](https://github.com/The-Vibe-Company/armada/issues/4847)) ([fcbeb59](https://github.com/The-Vibe-Company/armada/commit/fcbeb59be433f36ff45a634ab790f7d7e17134d1))
+
+
+### Bug Fixes
+
+* **docker-host:** finish preparing pristine actor mounts on replay ([#4888](https://github.com/The-Vibe-Company/armada/issues/4888)) ([2581d61](https://github.com/The-Vibe-Company/armada/commit/2581d6102963d03a0d3d2044a5a5615358808202))
+* **docker-host:** preserve durable receipts across legacy compaction ([#4908](https://github.com/The-Vibe-Company/armada/issues/4908)) ([5092919](https://github.com/The-Vibe-Company/armada/commit/50929199b393f241427227d8a2a23e7c62d25175))
+* **docker-host:** preserve first mount preparation after a failed read ([#4893](https://github.com/The-Vibe-Company/armada/issues/4893)) ([1b24f59](https://github.com/The-Vibe-Company/armada/commit/1b24f596332e7dca73b5d5af462ad46d2e074884))
+* **docker-host:** preserve first mount preparation through failed recovery ([#4907](https://github.com/The-Vibe-Company/armada/issues/4907)) ([b2ff758](https://github.com/The-Vibe-Company/armada/commit/b2ff758f4bee863e0f0d0ab4c21d59bc1029323e))
+* **docker-host:** preserve managed installs with durable actor state ([#4868](https://github.com/The-Vibe-Company/armada/issues/4868)) ([82556c4](https://github.com/The-Vibe-Company/armada/commit/82556c498a7be3313b6dde568ff12ef59c10b234))
+* **docker-host:** preserve volume ownership across initial delivery and cleanup ([#4911](https://github.com/The-Vibe-Company/armada/issues/4911)) ([5bea3b6](https://github.com/The-Vibe-Company/armada/commit/5bea3b636a9ef8af4c7917c422b89a822924e85e))
+* **docker-host:** recover confirmed failures before ownership transfer ([#4914](https://github.com/The-Vibe-Company/armada/issues/4914)) ([aee8c29](https://github.com/The-Vibe-Company/armada/commit/aee8c2983185926c5cf64f89fc4970db5f47556b))
+* **docker-host:** require physical cleanup before actor archive ([#4859](https://github.com/The-Vibe-Company/armada/issues/4859)) ([66f43db](https://github.com/The-Vibe-Company/armada/commit/66f43dbec7f2e47d5294f343367ddae264cd6e55))
+* **docker-host:** restore managed installations after interrupted uninstall ([#4875](https://github.com/The-Vibe-Company/armada/issues/4875)) ([3a7cddc](https://github.com/The-Vibe-Company/armada/commit/3a7cddc0325651e616d122044e0d967517302191))
+* **docker-host:** verify startup files during uninstall rollback ([#4883](https://github.com/The-Vibe-Company/armada/issues/4883)) ([899b4af](https://github.com/The-Vibe-Company/armada/commit/899b4af03feb199ff19a48594c7a123d1e108156))
+* **docker:** count pending launches in host capacity ([#4856](https://github.com/The-Vibe-Company/armada/issues/4856)) ([2d4c679](https://github.com/The-Vibe-Company/armada/commit/2d4c6796cd2921cd6990f3becbf81ce051c210c3))
+* **docker:** fence manual actor stops before create acknowledgement ([#4882](https://github.com/The-Vibe-Company/armada/issues/4882)) ([e8dab85](https://github.com/The-Vibe-Company/armada/commit/e8dab85a0ecc918d87b6b2b8253d416b47b99bcb))
+* **docker:** honor confirmed exceptional backing removals ([#4895](https://github.com/The-Vibe-Company/armada/issues/4895)) ([d7dad16](https://github.com/The-Vibe-Company/armada/commit/d7dad16c479071a02001bb6d4437efb44d56e744))
+* **docker:** keep managed hosts registered until durable cleanup settles ([#4878](https://github.com/The-Vibe-Company/armada/issues/4878)) ([7aa285c](https://github.com/The-Vibe-Company/armada/commit/7aa285ce4917064c77e3e51084ffef7ae363ca54))
+* **docker:** let unrelated work pass deferred volume archives ([#4876](https://github.com/The-Vibe-Company/armada/issues/4876)) ([41c3d83](https://github.com/The-Vibe-Company/armada/commit/41c3d83fb96aad361ce2dc8174ea050c97ca1d34))
+* **docker:** preserve cleanup evidence for attached actors ([#4877](https://github.com/The-Vibe-Company/armada/issues/4877)) ([00b5141](https://github.com/The-Vibe-Company/armada/commit/00b51411b9cf013dfb78a832e9522b69ba5ef10e))
+* **docker:** preserve cleanup receipts across durable actor sleeps ([#4858](https://github.com/The-Vibe-Company/armada/issues/4858)) ([1cd1baf](https://github.com/The-Vibe-Company/armada/commit/1cd1bafdd1d421ee346c0ec8d2118af042e23b74))
+* **docker:** preserve enrolled launches through expiry and SQL outages ([#4884](https://github.com/The-Vibe-Company/armada/issues/4884)) ([32a4735](https://github.com/The-Vibe-Company/armada/commit/32a473533c16cf99c7d1f87be2985dd19466d5b9))
+* **docker:** preserve known job results and usage in sandbox status ([#4904](https://github.com/The-Vibe-Company/armada/issues/4904)) ([8e7a60f](https://github.com/The-Vibe-Company/armada/commit/8e7a60f8d8bdbd287dcc86b01ca3a484e821553b))
+* **docker:** preserve snapshot cleanup receipts through maintenance ([#4869](https://github.com/The-Vibe-Company/armada/issues/4869)) ([85ce23b](https://github.com/The-Vibe-Company/armada/commit/85ce23bd7f2fbcdfdac5841489c96b5492ad40c5))
+* **docker:** preserve snapshot identity and deadlines during allocation ([#4849](https://github.com/The-Vibe-Company/armada/issues/4849)) ([904a842](https://github.com/The-Vibe-Company/armada/commit/904a84200c7cf2e4b603accb8a05769baeb8b9a3))
+* **docker:** preserve the admitted official image across releases ([#4906](https://github.com/The-Vibe-Company/armada/issues/4906)) ([60e63d1](https://github.com/The-Vibe-Company/armada/commit/60e63d151986d3dc0e0ad5e946a1d4dbb51bca70))
+* **docker:** recheck exec expiry and durable state before handoff ([#4862](https://github.com/The-Vibe-Company/armada/issues/4862)) ([6c67faa](https://github.com/The-Vibe-Company/armada/commit/6c67faa6184330c8d68161f693af3b993491b190))
+* **docker:** reconcile ambiguous first launch commits ([#4892](https://github.com/The-Vibe-Company/armada/issues/4892)) ([bd097b6](https://github.com/The-Vibe-Company/armada/commit/bd097b64a085e40395d032cd4ea29641f2ee1c3b))
+* **docker:** reconcile cancelled durable stops and manual removal ([#4871](https://github.com/The-Vibe-Company/armada/issues/4871)) ([325c2c0](https://github.com/The-Vibe-Company/armada/commit/325c2c0f5d42a9a42c866a97401e0e0501c7ed1a))
+* **docker:** reconcile confirmed deletion of attached actor backings ([#4890](https://github.com/The-Vibe-Company/armada/issues/4890)) ([69ca549](https://github.com/The-Vibe-Company/armada/commit/69ca549345329b3fa045e314c0b5a806161cd2c9))
+* **docker:** reconcile durable backing machine stops ([#4857](https://github.com/The-Vibe-Company/armada/issues/4857)) ([d507635](https://github.com/The-Vibe-Company/armada/commit/d507635789061773afaeaae152475167e634378e))
+* **docker:** reconcile enrolled actors after launch expiry ([#4872](https://github.com/The-Vibe-Company/armada/issues/4872)) ([6c7f81a](https://github.com/The-Vibe-Company/armada/commit/6c7f81acdae1ba479bf2b95d1486399f7ca760b7))
+* **docker:** reconcile incomplete durable creates before release ([#4863](https://github.com/The-Vibe-Company/armada/issues/4863)) ([7ad995f](https://github.com/The-Vibe-Company/armada/commit/7ad995fc47717399a2ae7378873a898b46f18d32))
+* **docker:** reconcile partial creates after authenticated cleanup ([#4880](https://github.com/The-Vibe-Company/armada/issues/4880)) ([cafa6b3](https://github.com/The-Vibe-Company/armada/commit/cafa6b3aa17093d88220fb71cf0cbb0570126f02))
+* **docker:** reconcile partial deletes after late machine identity ([#4887](https://github.com/The-Vibe-Company/armada/issues/4887)) ([a3d1bc2](https://github.com/The-Vibe-Company/armada/commit/a3d1bc28f709867fd65e549eaf30b321b8f6acd0))
+* **docker:** seal cancelled durable launches and recheck held polls ([#4860](https://github.com/The-Vibe-Company/armada/issues/4860)) ([f54cd45](https://github.com/The-Vibe-Company/armada/commit/f54cd45b953d942a813c60a8c02d620d31b63ee7))
+* **docker:** settle expired manual stops before actor detach ([#4886](https://github.com/The-Vibe-Company/armada/issues/4886)) ([a9b4a6f](https://github.com/The-Vibe-Company/armada/commit/a9b4a6f672b4da6794247caef9c5f0499dff23f4))
+* **durable:** honor Docker idle deadlines after clock corrections ([#4898](https://github.com/The-Vibe-Company/armada/issues/4898)) ([4c58421](https://github.com/The-Vibe-Company/armada/commit/4c584212de38df3a0ff589452eb1e135feb6d5a4))
+* **durable:** isolate host wake admission attempts across ordered events ([#4889](https://github.com/The-Vibe-Company/armada/issues/4889)) ([ece8c0d](https://github.com/The-Vibe-Company/armada/commit/ece8c0de3437133016bacf132df9890e68adfdc8))
+* **durable:** keep a bounded cause for failed event deliveries ([#4901](https://github.com/The-Vibe-Company/armada/issues/4901)) ([31c7078](https://github.com/The-Vibe-Company/armada/commit/31c707834483a2b7b93e46a402f0454014c743e3))
+* **durable:** reconcile attached host wakes and archives ([#4881](https://github.com/The-Vibe-Company/armada/issues/4881)) ([7f4a324](https://github.com/The-Vibe-Company/armada/commit/7f4a324d6f6651034bcbf5daf34c3cee93695ac1))
+* **durable:** serialize host events under the actor lock ([#4896](https://github.com/The-Vibe-Company/armada/issues/4896)) ([6e79fb0](https://github.com/The-Vibe-Company/armada/commit/6e79fb010d0a4f64f89a61a2243c7fea8b7121f4))
+* **server:** bound authorized status observations and response enrichment ([#4910](https://github.com/The-Vibe-Company/armada/issues/4910)) ([8e6e657](https://github.com/The-Vibe-Company/armada/commit/8e6e657a41f64aee36096f2d7c28d2a816819f76))
+* **server:** clear expired initial-turn payloads only after work settles ([#4900](https://github.com/The-Vibe-Company/armada/issues/4900)) ([faf43cc](https://github.com/The-Vibe-Company/armada/commit/faf43cc62e61ac865c754250fcc37cbf7cdb23d9))
+* **server:** discard rejected status before reloading a lifecycle winner ([#4915](https://github.com/The-Vibe-Company/armada/issues/4915)) ([7eec45f](https://github.com/The-Vibe-Company/armada/commit/7eec45fcccd91f633631d64cccb672fa3a449238))
+* **server:** enforce the original deadline for sandbox status and waits ([#4905](https://github.com/The-Vibe-Company/armada/issues/4905)) ([239f5c1](https://github.com/The-Vibe-Company/armada/commit/239f5c10d8ba1d8962eda8de15c2e32738494c49))
+* **server:** keep current turn evidence when the status deadline expires ([#4912](https://github.com/The-Vibe-Company/armada/issues/4912)) ([9fd5a54](https://github.com/The-Vibe-Company/armada/commit/9fd5a5490b43a4afab472300c7008fc7c12f252b))
+* **server:** reconcile uncertain turn receipts and narrow status reads ([#4902](https://github.com/The-Vibe-Company/armada/issues/4902)) ([2cc68ee](https://github.com/The-Vibe-Company/armada/commit/2cc68ee014d1e19f37f21adf6c0500fe3ad23009))
+
 ## [14.28.1](https://github.com/The-Vibe-Company/armada/compare/v14.28.0...v14.28.1) (2026-12-25)
 
 
