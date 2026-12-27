@@ -519,6 +519,7 @@ export function createDockerHostRoutes(
         const supportsPhysicalDelete = request.headers.get("x-armada-docker-host-delete-physical") === "1";
         const supportsRestore = supportsRestoreRecovery && request.headers.get("x-armada-docker-host-restore") === "1";
         const supportsMachineBootstrap = request.headers.get(DOCKER_HOST_MACHINE_BOOTSTRAP_HEADER) === "1";
+        const supportsDurableVolume = request.headers.get("x-armada-durable-volume") === "1";
         const preferStartup = request.headers.get(DOCKER_HOST_PREFER_STARTUP_HEADER) === "1";
         const runningIds = (running as string[] | undefined) ?? [];
         let wake: ReturnType<typeof runtimeWakes.watch> | undefined;
@@ -543,6 +544,8 @@ export function createDockerHostRoutes(
             supportsRestoreRecovery,
             {
               createBootstrap: request.headers.get(DOCKER_HOST_CREATE_BOOTSTRAP_HEADER) === "1",
+              supportsDurableVolume,
+              heldRetry: !initial,
               retention: initial ? retention : undefined,
               offer: request.signal.aborted ? undefined : offerRequest,
               onHost: (hostId) => {
@@ -579,6 +582,7 @@ export function createDockerHostRoutes(
                   supportsRestore,
                   supportsMachineBootstrap,
                   hasLimits,
+                  supportsDurableVolume,
                 )) &&
                 !idle.aborted
               )

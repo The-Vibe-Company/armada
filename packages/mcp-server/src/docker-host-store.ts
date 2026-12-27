@@ -64,6 +64,7 @@ import { createDockerMachineGenerationBindings, projectDockerMachineInventory } 
 import { type DockerInventoryContainer, dockerInventoryDeploymentId } from "./docker-machine-inventory.ts";
 import { authorizeSnapshotBuild, resolveDockerSnapshot } from "./docker-snapshot-data.ts";
 import { durableChildCompleted } from "./durable-agents-children.ts";
+import { durableDockerVolume, lockDockerActor, markDockerVolumeInitialized } from "./durable-agents-docker-volume.ts";
 import { resumeDispatchAuthority } from "./jobs/resume-authority.ts";
 import type { Job as RunnerJob } from "./jobs/runner.ts";
 import type { DockerStopIntent } from "./jobs/stop.ts";
@@ -162,12 +163,13 @@ type Sandbox = {
   docker_generation: string;
   docker_image: string;
   docker_snapshot_id?: string | null;
+  durable_actor_id?: string | null;
   effective_ttl_seconds: number;
   expires_at: Date | string;
   status: string;
   lifecycle_generation: string | number;
-  credential_id: string;
-  credential_version: number;
+  credential_id: string | null;
+  credential_version: number | null;
   harness: import("@armada/core").Harness;
   status_reason?: string | null;
   stop_requested_at: unknown;
@@ -231,8 +233,10 @@ function eligibleMachineLaunch(capability: number) {
           j.bound_operation='create' and ${dockerStopPending("launch.sandbox_id", "launch.generation", true)}
         ))))`;
 }
-function eligibleJob(physical: number, restore: number, bootstrap: number) {
+function eligibleJob(physical: number, restore: number, bootstrap: number, durable: number) {
   return `($${physical}::boolean or j.bound_operation is distinct from 'deletePhysical')
+    and ($${durable}::boolean or (j.bound_operation is distinct from 'deleteDurableVolume'
+      and not exists(select 1 from public.durable_agent_sandboxes d where d.sandbox_id=j.bound_sandbox_id)))
     and ($${restore}::boolean or j.bound_operation is distinct from 'restore')
     and ($${bootstrap}::boolean or j.bound_operation is distinct from 'bootstrap' or not exists(
       select 1 from public.docker_machine_bindings b
@@ -265,9 +269,13 @@ export async function pruneCompletedDockerHostJobs(sql: Sql, cutoff: Date, batch
   const { rows } = await sql.query<{ count: number }>(
     `with batch as (
        select ctid
-       from public.docker_host_jobs
+       from public.docker_host_jobs j
        where outcome is not null
          and coalesce(completed_at, created_at) < $1::timestamptz
+         and not exists (select 1 from public.durable_agent_sandboxes d
+           where d.sandbox_id=j.bound_sandbox_id and j.bound_operation in ('create','stop','delete','deletePhysical')
+             and not exists (select 1 from public.durable_agent_sandboxes newer
+               where newer.actor_id=d.actor_id and newer.generation>d.generation))
        limit $2
        for update skip locked
      ), deleted as (
@@ -296,6 +304,9 @@ function input(job: Job): string {
   } catch {
     return deny();
   }
+}
+function pickedUpEnvelope(job: Job) {
+  return JSON.stringify({ bound: 1, job: JSON.parse(input(job)), durablePickedUp: true });
 }
 
 /** Internal service-role store, deliberately not mounted as a route or wired into placement.
@@ -442,9 +453,11 @@ export function createDockerHostStore(sql: Sql, key: string) {
     const existing =
       (await tx.query<StoredJob>(`select * from public.docker_host_jobs where request_id=$1`, [job.requestId]))
         .rows[0] ?? deny();
+    const saved = await decryptSecret(existing.input_enc, key);
     if (
       existing.host_id !== hostId ||
-      (await decryptSecret(existing.input_enc, key)) !== serialized ||
+      (saved !== serialized &&
+        !(job.operation === "create" && job.request.durableVolume && saved === pickedUpEnvelope(job))) ||
       Object.keys(metadata).some(
         (field) => String(existing[field as keyof Bound]) !== String(metadata[field as keyof Bound]),
       )
@@ -464,6 +477,7 @@ export function createDockerHostStore(sql: Sql, key: string) {
   }
 
   async function readStoredJob(row: StoredJob, expectedGeneration?: Sandbox["lifecycle_generation"]) {
+    let durablePickedUp = false;
     let runnerJobId: string | undefined;
     let lifecycleGeneration: string | undefined;
     let machineRetain: boolean | undefined;
@@ -486,10 +500,12 @@ export function createDockerHostStore(sql: Sql, key: string) {
         generationFenced(row.bound_operation) ||
         (isCleanupOperation(row.bound_operation) && "lifecycleGeneration" in stored);
       const machineStop = fenced && row.bound_operation === "stop";
+      durablePickedUp = row.bound_operation === "create" && "durablePickedUp" in stored;
       machinePhysicalDelete = row.bound_operation === "deletePhysical" && "machinePhysicalDelete" in stored;
       exact(stored, [
         "bound",
         "job",
+        ...(durablePickedUp ? ["durablePickedUp"] : []),
         ...(fenced ? ["lifecycleGeneration"] : []),
         ...(machineStop ? ["machineRetain"] : []),
         ...(machineStop && "retryAfter" in stored ? ["retryAfter"] : []),
@@ -501,6 +517,7 @@ export function createDockerHostStore(sql: Sql, key: string) {
         runnerJobId = stored.runnerJobId;
       }
       if (stored.bound !== 1 || (machinePhysicalDelete && stored.machinePhysicalDelete !== true)) deny();
+      if (durablePickedUp && stored.durablePickedUp !== true) deny();
       if (machineStop) {
         if (typeof stored.machineRetain !== "boolean") deny();
         machineRetain = stored.machineRetain;
@@ -529,7 +546,8 @@ export function createDockerHostStore(sql: Sql, key: string) {
       if (row.bound_operation === "restore") deny();
       throw error;
     }
-    if (generationFenced(job.operation) && row.bound_sandbox_id === null) deny();
+    if ((generationFenced(job.operation) || job.request.durableVolume) && row.bound_sandbox_id === null) deny();
+    if (durablePickedUp && !job.request.durableVolume) deny();
     if (
       row.bound_sandbox_id !== null &&
       (job.request.sandboxId !== row.bound_sandbox_id || job.operation !== row.bound_operation)
@@ -549,10 +567,27 @@ export function createDockerHostStore(sql: Sql, key: string) {
       job.requestId !== dockerMachineJobId(retryAfter ?? job.request.generation, job.operation)
     )
       deny();
-    return { job, runnerJobId, lifecycleGeneration, machineCleanup, machineRetain, machinePhysicalDelete };
+    return {
+      job,
+      runnerJobId,
+      lifecycleGeneration,
+      machineCleanup,
+      machineRetain,
+      machinePhysicalDelete,
+      durablePickedUp,
+    };
   }
   async function sandbox(tx: Sql, sandboxId: string, host: Host, installationId: string) {
-    const row = (await tx.query<Sandbox>(`select * from public.sandboxes where id=$1 for update`, [sandboxId])).rows[0];
+    const row = (
+      await tx.query<Sandbox>(
+        `select s.*,d.actor_id as durable_actor_id from public.sandboxes s
+         left join public.durable_agent_sandboxes d on d.sandbox_id=s.id where s.id=$1
+           and (d.actor_id is not null or not exists(select 1 from public.jobs j
+             where j.kind='launch' and j.sandbox_id=s.id and j.outcome ? 'docker_issuer_fence'))
+         for update of s`,
+        [sandboxId],
+      )
+    ).rows[0];
     if (
       !row ||
       row.org_id !== host.org_id ||
@@ -583,6 +618,7 @@ export function createDockerHostStore(sql: Sql, key: string) {
         )
       ).rows[0] ?? deny();
     if (scope && (scope.hostId !== hint.docker_host_id || scope.installationId !== hint.docker_installation_id)) deny();
+    if (operation === "create" || operation === "bootstrap") await lockDockerActor(tx, sandboxId);
     const members = await tx.query<{ user_id: string }>(
       `select user_id from public.members where org_id=$1 and user_id in ($2,$3,$4) order by user_id for update`,
       [actor.orgId, actor.userId, hint.issuer_id, hint.owner_id],
@@ -599,7 +635,7 @@ export function createDockerHostStore(sql: Sql, key: string) {
         )
       ).rows[0] ?? deny();
     const row = await sandbox(tx, sandboxId, host, hint.docker_installation_id);
-    if (row.owner_id !== hint.owner_id) deny();
+    if (row.owner_id !== hint.owner_id || (row.durable_actor_id && (scope?.startup || operation === "restore"))) deny();
     return { host, row };
   }
   async function permission(tx: Sql, actor: Actor, row: Sandbox, operation: string, epoch?: string | null) {
@@ -679,9 +715,14 @@ export function createDockerHostStore(sql: Sql, key: string) {
     return proof.rows[0] ?? deny();
   }
   async function machine(tx: Sql, row: Sandbox, operation: string) {
+    const durableVolume =
+      row.durable_actor_id && (operation === "create" || operation === "bootstrap")
+        ? ((await durableDockerVolume(tx, row.id)) ?? deny())
+        : undefined;
     const original = (
-      await tx.query<StoredJob>(
-        `select * from public.docker_host_jobs where bound_sandbox_id=$1
+      await tx.query<StoredJob & { actor_id: string | null }>(
+        `select j.*,d.actor_id from public.docker_host_jobs j
+         left join public.durable_agent_sandboxes d on d.sandbox_id=j.bound_sandbox_id where j.bound_sandbox_id=$1
          and (bound_operation='create' or (bound_operation='restore' and request_id=$2 and outcome='completed'
            and cancelled_at is null))
          order by (bound_operation='restore') desc limit 1`,
@@ -689,6 +730,7 @@ export function createDockerHostStore(sql: Sql, key: string) {
       )
     ).rows[0];
     if (!original) {
+      if (row.durable_actor_id && !durableVolume) deny();
       if (operation !== "create" && (!isCleanupOperation(operation) || !(await currentMachineCleanup(tx, row)))) deny();
       // Cleanup and replay validate an existing sandbox's identity; a drain must not hide its source.
       const source =
@@ -705,6 +747,7 @@ export function createDockerHostStore(sql: Sql, key: string) {
       )
         deny();
       return {
+        ...(durableVolume && { durableVolume }),
         ...(source ? { snapshot: { id: source.id, ownerId: source.owner_id, visibility: source.visibility } } : {}),
         sandboxId: row.id,
         generation: row.docker_generation,
@@ -716,6 +759,10 @@ export function createDockerHostStore(sql: Sql, key: string) {
     const saved = await readJob(original);
     if (
       original.host_id !== row.docker_host_id ||
+      (saved.request.durableVolume?.actorId ?? null) !== original.actor_id ||
+      (original.actor_id &&
+        (original.bound_actor_id !== row.owner_id || original.request_id !== row.docker_generation)) ||
+      (durableVolume && saved.request.durableVolume?.mountPath !== durableVolume.mountPath) ||
       (saved.operation !== "create" && saved.operation !== "restore") ||
       saved.request.sandboxId !== row.id ||
       saved.request.generation !== row.docker_generation ||
@@ -805,6 +852,7 @@ export function createDockerHostStore(sql: Sql, key: string) {
 
   async function validateRestoreTarget(tx: Sql, logical: Sandbox, job: RestoreJob) {
     if (
+      logical.durable_actor_id ||
       job.request.sandboxId !== logical.id ||
       logical.status !== "starting" ||
       logical.docker_generation !== job.predecessor.request.generation ||
@@ -1750,12 +1798,13 @@ export function createDockerHostStore(sql: Sql, key: string) {
       supportsRestore = false,
       supportsMachineBootstrap = false,
       supportsLimits = false,
+      supportsDurableVolume = false,
     ): Promise<boolean> {
       try {
         const result = await sql.query<{ found: boolean }>(
           `select exists(select 1 from public.docker_host_jobs j join public.docker_hosts h on h.id=j.host_id
              where h.hash=$1 and h.installation_id=$2 and h.revoked_at is null and j.outcome is null
-               and (not $3::boolean or j.snapshot_id is null) and ${notRunning(4)} and ${eligibleJob(5, 6, 7)}
+               and (not $3::boolean or j.snapshot_id is null) and ${notRunning(4)} and ${eligibleJob(5, 6, 7, 9)}
                and ($8::boolean or j.bound_operation in ('stop','delete')
                  or (h.sandbox_cpus is null and h.sandbox_memory_bytes is null and h.max_sandboxes is null))) as found`,
           [
@@ -1767,6 +1816,7 @@ export function createDockerHostStore(sql: Sql, key: string) {
             supportsRestore,
             supportsMachineBootstrap,
             supportsLimits,
+            supportsDurableVolume,
           ],
         );
         return result.rows[0]?.found === true;
@@ -2292,6 +2342,36 @@ export function createDockerHostStore(sql: Sql, key: string) {
         },
       } satisfies Pick<Machine, "stop" | "observe">;
     },
+    // WARNING: Fence new creates and cancel the mailbox under the same sandbox lock before detaching.
+    async durableCreateEvidence(tx: Sql, sandboxId: string, generation: string) {
+      const {
+        rows: [row],
+      } = await tx.query<Sandbox>(
+        `select s.*,d.actor_id as durable_actor_id from public.sandboxes s
+         join public.durable_agent_sandboxes d on d.sandbox_id=s.id and d.org_id=s.org_id
+         join public.durable_agents a on a.id=d.actor_id and a.org_id=s.org_id and a.owner_id=s.owner_id
+           and a.docker_host_id=s.docker_host_id and a.docker_installation_id=s.docker_installation_id
+         join public.docker_hosts h on h.id=s.docker_host_id and h.installation_id=s.docker_installation_id and h.org_id=s.org_id
+         where s.id=$1 and s.provider_sandbox_id=concat('armada-',h.installation_id,'-',h.id,'-',s.id,'-',s.docker_generation)
+           and not exists(select 1 from public.durable_agent_sandboxes newer
+           where newer.actor_id=d.actor_id and newer.generation>d.generation) for update of s`,
+        [sandboxId],
+      );
+      if (!row || (await currentMachineCleanup(tx, row)) !== generation) return "uncertain" as const;
+      const {
+        rows: [receipt],
+      } = await tx.query<StoredJob>(
+        "select * from public.docker_host_jobs where bound_sandbox_id=$1 and bound_operation='create' for update",
+        [sandboxId],
+      );
+      if (!receipt) return "undispatched" as const;
+      const { job, durablePickedUp } = await readStoredJob(receipt);
+      await requireCurrentMachine(tx, row, job);
+      if (!durablePickedUp && receipt.cancelled_at && !receipt.result_machine_id) return "undispatched" as const;
+      if (durablePickedUp && receipt.outcome === "completed" && !receipt.cancelled_at && receipt.result_machine_id)
+        return { machineId: receipt.result_machine_id };
+      return "uncertain" as const;
+    },
     async submitMachineCreate(actor: Actor, request: Parameters<Machine["create"]>[0], scope?: MachineHost) {
       const { sandboxId, generation, source, computeTtlSeconds, signal } = request;
       signal?.throwIfAborted();
@@ -2661,16 +2741,24 @@ export function createDockerHostStore(sql: Sql, key: string) {
       supportsRestoreRecovery?: boolean,
       details?: {
         createBootstrap?: boolean;
+        supportsDurableVolume?: boolean;
+        heldRetry?: boolean;
         retention?: RetentionReport | undefined;
         offer?: { target: string; report: UpdateReport } | undefined;
         onHost?: ((hostId: string) => void) | undefined;
         deferIdleResponse?: boolean;
       },
     ) {
+      const durable = details?.supportsDurableVolume === true;
       const priority = preferStartup
         ? `case when j.bound_operation in ('create','bootstrap') then 0 else 1 end,${dispatchPriority}`
         : dispatchPriority;
-      async function pickup(tx: Sql, host: Host, hint: StoredJob | undefined, startup: StartupPreparation | undefined) {
+      async function pickup(
+        tx: Sql,
+        host: Host & { supports_durable_volume: boolean },
+        hint: StoredJob | undefined,
+        startup: StartupPreparation | undefined,
+      ) {
         await tx.query(
           `update public.docker_hosts set last_seen_at=now(),daemon_version=$2,resource_policy_version=$3,available_cpus=$10,available_memory_bytes=$11,disk_free_bytes=$4,stopped_sandbox_bytes=$5,daemon_protocol=coalesce($6::integer,daemon_protocol),
              restore_recovery_supported=coalesce($7::boolean,restore_recovery_supported),
@@ -2722,8 +2810,16 @@ export function createDockerHostStore(sql: Sql, key: string) {
         const row = (
           await tx.query<StoredJob>(
             `select j.*
-            from public.docker_host_jobs j where j.host_id=$1 and j.outcome is null and (not $2::boolean or j.snapshot_id is null) and ${notRunning(3)} and ${eligibleJob(4, 5, 6)} order by ${priority} limit 1`,
-            [host.id, skipSnapshots, running, supportsPhysicalDelete, supportsRestore, supportsMachineBootstrap],
+            from public.docker_host_jobs j where j.host_id=$1 and j.outcome is null and (not $2::boolean or j.snapshot_id is null) and ${notRunning(3)} and ${eligibleJob(4, 5, 6, 7)} order by ${priority} limit 1`,
+            [
+              host.id,
+              skipSnapshots,
+              running,
+              supportsPhysicalDelete,
+              supportsRestore,
+              supportsMachineBootstrap,
+              durable && (!details?.heldRetry || host.supports_durable_volume),
+            ],
           )
         ).rows[0];
         if (!row || row.request_id !== hint?.request_id) return null;
@@ -2820,19 +2916,28 @@ export function createDockerHostStore(sql: Sql, key: string) {
               `update public.docker_host_jobs set outcome='failed',completed_at=now(),
                cancelled_at=case when $2 or bound_operation in ('stop','deletePhysical','restore') then now() else cancelled_at end
                where request_id=$1 and outcome is null`,
-              [row.request_id, supersededPlacement],
+              [row.request_id, supersededPlacement || !!verified?.durable_actor_id],
             );
             return null;
           }
         }
-        const job = await readJob(row);
+        const { job, durablePickedUp } = await readStoredJob(row);
+        if (job.request.durableVolume && (!durable || !verified)) return null;
         if ((job.operation === "deletePhysical" && !supportsPhysicalDelete) || job.operation === "restore") return null;
         if (job.operation === "create" || job.operation === "bootstrap") {
           const eligible = await tx.query(
-            `select 1 from public.docker_host_jobs j where j.request_id=$1 and ${eligibleMachineLaunch(2)}`,
+            `select 1 from public.docker_host_jobs j where j.request_id=$1 and j.outcome is null and ${eligibleMachineLaunch(2)} for update`,
             [job.requestId, supportsMachineBootstrap],
           );
           if (!eligible.rows.length) return null;
+        }
+        if (job.operation === "create" && job.request.durableVolume) {
+          if (!durablePickedUp)
+            await tx.query("update public.docker_host_jobs set input_enc=$2 where request_id=$1", [
+              row.request_id,
+              await encryptSecret(pickedUpEnvelope(job), key),
+            ]);
+          return { job };
         }
         return verified && job.operation === "create" ? deliverAllocation(tx, row, verified, job, startup) : { job };
       }
@@ -2856,7 +2961,7 @@ export function createDockerHostStore(sql: Sql, key: string) {
         const hint = (
           await tx.query<StoredJob>(
             `select j.* from public.docker_host_jobs j join public.docker_hosts h on h.id=j.host_id
-           where h.hash=$1 and h.installation_id=$2 and j.outcome is null and (not $3::boolean or j.snapshot_id is null) and ${notRunning(4)} and ${eligibleJob(5, 6, 7)}
+           where h.hash=$1 and h.installation_id=$2 and j.outcome is null and (not $3::boolean or j.snapshot_id is null) and ${notRunning(4)} and ${eligibleJob(5, 6, 7, 8)}
              and (j.bound_operation in ('stop','delete') or
                (h.revoked_at is null and exists(select 1 from public.members m where m.org_id=h.org_id and m.user_id=h.owner_id)))
            order by ${priority} limit 1`,
@@ -2868,9 +2973,12 @@ export function createDockerHostStore(sql: Sql, key: string) {
               supportsPhysicalDelete,
               supportsRestore,
               supportsMachineBootstrap,
+              durable,
             ],
           )
         ).rows[0];
+        if (hint?.bound_sandbox_id && (hint.bound_operation === "create" || hint.bound_operation === "bootstrap"))
+          await lockDockerActor(tx, hint.bound_sandbox_id);
         const startup =
           details?.createBootstrap && hint && (hint.bound_operation === "create" || hint.bound_operation === "restore")
             ? (
@@ -2879,7 +2987,8 @@ export function createDockerHostStore(sql: Sql, key: string) {
                     s.id,s.org_id as "orgId",s.harness,s.credential_id as "credentialId",s.credential_version as "credentialVersion"
                    from public.docker_machine_bindings b join public.jobs w on w.sandbox_id=b.sandbox_id
                    join public.sandboxes s on s.id=b.sandbox_id and s.owner_id=$4
-                   where b.daemon_generation=$1 and b.host_id=$3 and w.generation=b.machine_generation and w.kind=$2`,
+                   where b.daemon_generation=$1 and b.host_id=$3 and w.generation=b.machine_generation and w.kind=$2
+                     and not exists(select 1 from public.durable_agent_sandboxes d where d.sandbox_id=s.id)`,
                   [
                     hint.request_id,
                     hint.bound_operation === "restore" ? "resume" : "launch",
@@ -2924,12 +3033,16 @@ export function createDockerHostStore(sql: Sql, key: string) {
         }
         const host =
           (
-            await tx.query<Host & { revoked_at: unknown }>(
-              "select id,org_id,owner_id,revoked_at from public.docker_hosts where hash=$1 and installation_id=$2 and id=$3 for update",
+            await tx.query<Host & { revoked_at: unknown; supports_durable_volume: boolean }>(
+              "select id,org_id,owner_id,revoked_at,supports_durable_volume from public.docker_hosts where hash=$1 and installation_id=$2 and id=$3 for update",
               [...credential, identified.id],
             )
           ).rows[0] ?? deny();
         const active = host.revoked_at === null && members.rows.some(({ user_id }) => user_id === host.owner_id);
+        if (active && !details?.heldRetry && host.supports_durable_volume !== durable) {
+          await tx.query("update public.docker_hosts set supports_durable_volume=$2 where id=$1", [host.id, durable]);
+          host.supports_durable_volume = durable;
+        }
         // A revoked host or a removed owner can no longer pick up new startup work.
         // Retire jobs under the host lock, keeping stop/delete dispatchable for
         // retained credentials and preserving already delivered restore recovery.
@@ -3263,6 +3376,8 @@ export function createDockerHostStore(sql: Sql, key: string) {
             [result.requestId, hash(hostToken), installationId],
           )
         ).rows[0];
+        if (peek?.bound_sandbox_id && peek.bound_operation === "create")
+          await lockDockerActor(tx, peek.bound_sandbox_id);
         const host = peek?.bound_sandbox_id
           ? await reconcileHost(
               tx,
@@ -3302,6 +3417,21 @@ export function createDockerHostStore(sql: Sql, key: string) {
         );
         const job = jobs.rows[0] ?? deny();
         const operation = job.bound_operation;
+        if (operation === "create" && logical?.durable_actor_id) {
+          if (
+            !(await readStoredJob(job)).durablePickedUp ||
+            !(await currentMachineCleanup(tx, logical)) ||
+            (result.outcome === "completed" && !result.machineId) ||
+            result.bootstrapOutcome !== undefined
+          )
+            deny();
+          if (
+            result.outcome === "completed" &&
+            job.outcome !== "completed" &&
+            !(await markDockerVolumeInitialized(tx, logical.id, logical.durable_actor_id))
+          )
+            deny();
+        }
         const allocation = operation === "create" || operation === "restore";
         const bootstrapOperation = operation === "bootstrap" || operation === "resume";
         const telemetry = result.telemetry;
