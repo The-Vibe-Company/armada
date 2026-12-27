@@ -64,7 +64,11 @@ async function fixture({
   };
   const runtimeCommands = { call: call ?? unexpected };
   const runtimeMcp = { async bindLaunch() {} };
-  const workers = durableWorkers({ sql, jobs, config, modal, runtimeCommands, runtimeMcp }, now, connect);
+  const workers = durableWorkers(
+    { sql, jobs, config, modal, runtimeCommands, runtimeMcp, dockerEnabled: false },
+    now,
+    connect,
+  );
   const owner = crypto.randomUUID();
   const claim = (kind: string) => jobs.claim(kind, owner, 30, 1);
   const run = (job: NonNullable<Awaited<ReturnType<typeof claim>>>) =>

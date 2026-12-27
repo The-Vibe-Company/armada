@@ -28,6 +28,7 @@ test("durable actor handlers scope membership, queue idempotently, and reuse sig
   const jobs = createJobsStore(sql, key);
   const templates = createTemplateService(sql, key);
   const route = durableRoutes({
+    dockerEnabled: false,
     sql,
     jobs,
     config: { encryptionKey: key },

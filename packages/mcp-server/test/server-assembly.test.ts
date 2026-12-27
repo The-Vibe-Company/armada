@@ -1,7 +1,14 @@
 import { expect, test } from "bun:test";
+import { createProviderRegistry } from "@armada/core";
+import { createLangfuse } from "../src/langfuse.ts";
+import { createMcpSandboxProviderResolver } from "../src/mcp-sandbox-provider.ts";
 import { assembleServer } from "../src/modules.ts";
+import { createOutboundWebhooks } from "../src/outbound-webhooks.ts";
+import { createSandboxOutputs } from "../src/sandbox-outputs.ts";
 import type { ServerServices } from "../src/server-services.ts";
 import { jobsModule, type LaneFactory } from "../src/server-worker-modules.ts";
+import { dockerWakeFixture } from "./docker-wake.fixture.ts";
+import { rowOnlyDatabase } from "./row-only-database.ts";
 
 const resumeJob = {
   concurrency: 1,
@@ -91,13 +98,48 @@ test("server assembly preserves worker lane order and isolation", () => {
   expect(minimal.isolated.map(({ name }) => name)).not.toContain("docker-inventory:host-1");
 });
 
+function registeredJobs() {
+  const managed = new Map<string, LaneFactory>();
+  jobsModule({ workers: { managed } } as Parameters<typeof jobsModule>[0]);
+  return managed.get("jobs")!;
+}
+
+const seeded = rowOnlyDatabase();
+test.each(["enabled", "disabled"])(
+  "the registered jobs lane uses %s host placement at wake admission",
+  async (placement) => {
+    const dockerEnabled = placement === "enabled";
+    const f = await dockerWakeFixture(await seeded());
+    await f.enqueue();
+    await f.step();
+    await f.db.query("update jobs set run_after='-infinity' where kind='durable_wake'");
+    const { sql, config, services } = f;
+    const { encryptionKey: key, publicUrl } = config;
+    const providers = createProviderRegistry({});
+    const lane = registeredJobs()({
+      ...services,
+      dockerEnabled,
+      control: {},
+      options: {},
+      providers,
+      resumeJob,
+      outputs: createSandboxOutputs(sql, key, createMcpSandboxProviderResolver(sql, providers)),
+      langfuse: createLangfuse(sql, key),
+      webhooks: createOutboundWebhooks(sql, key, publicUrl),
+    } as unknown as Parameters<LaneFactory>[0])!;
+    expect(await lane.reconcileOne(new AbortController().signal)).toBe(true);
+    await lane.drain();
+    const current = await f.read();
+    expect(current.status).toBe(dockerEnabled ? "waking" : "error");
+    expect(current.activeSandboxId !== null).toBe(dockerEnabled);
+  },
+);
+
 test("the shared jobs lane claims only configured job kinds", async () => {
   const neverCalled = async () => {
     throw new Error("An empty claim must not run a job.");
   };
-  const managed = new Map<string, LaneFactory>();
-  jobsModule({ workers: { managed } } as Parameters<typeof jobsModule>[0]);
-  const createLane = managed.get("jobs")!;
+  const createLane = registeredJobs();
   for (const { githubApp, encryptionKey, modalRuntime, expected } of [
     {
       githubApp: null,

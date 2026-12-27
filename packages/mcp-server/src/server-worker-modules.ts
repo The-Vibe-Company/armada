@@ -49,6 +49,7 @@ const jobsLane: LaneFactory = ({
   runtimeCheckpoint,
   relayHub,
   dockerBootstrap,
+  dockerEnabled,
   runtimeGitHub,
   runtimeMcp,
   webhooks,
@@ -91,7 +92,7 @@ const jobsLane: LaneFactory = ({
     : undefined;
   const { stop: wrapStop, ...durable } =
     sql?.transaction && config.encryptionKey
-      ? durableWorkers({ sql, jobs, config, modal, runtimeCommands, runtimeMcp })
+      ? durableWorkers({ sql, jobs, config, modal, runtimeCommands, runtimeMcp, dockerEnabled })
       : {};
   const createWorkerStop: typeof createStopJob = (...args) => {
     const job = createStopJob(...args);
