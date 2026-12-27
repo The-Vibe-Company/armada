@@ -127,6 +127,7 @@ test("Modal event timestamps retain transaction time even when prior history is 
 test("wake recovery launches once after the waking intent commits and fences stale generations", async () => {
   const f = await fixture();
   expect(await f.store.read(f.sql, { ...f.actor, orgId: f.people.otherOrg })).toBeUndefined();
+  // @ts-expect-error An untyped caller must still hit the runtime guard for an unsupported provider.
   await expect(durableSource(f.sql, f.actor.orgId, f.people.owner, { provider: "boat" })).rejects.toMatchObject({
     code: "invalid",
   });

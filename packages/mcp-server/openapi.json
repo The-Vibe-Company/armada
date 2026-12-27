@@ -15722,7 +15722,7 @@
     "/api/v1/durable-agents": {
       "post": {
         "operationId": "durable_agents",
-        "description": "Create an organization-private durable agent from a golden or launch template.",
+        "description": "Create a sleeping durable agent from a Modal golden or a Modal or Docker launch template. Docker requires an online, capable host installation and returns 503 unavailable when placement is disabled.",
         "security": [
           {
             "serviceToken": []
@@ -15785,14 +15785,6 @@
                         "maxLength": 200,
                         "pattern": "^[^\\x00-\\x1f\\x7f-\\x9f]+(?![\\s\\S])"
                       },
-                      "provider": {
-                        "type": "string",
-                        "enum": [
-                          "boat",
-                          "modal",
-                          "docker"
-                        ]
-                      },
                       "entrypoint": {
                         "type": "array",
                         "items": [
@@ -15805,12 +15797,6 @@
                           "type": "string"
                         },
                         "minItems": 1
-                      },
-                      "stateDir": {
-                        "default": "/var/lib/armada-state",
-                        "type": "string",
-                        "maxLength": 4095,
-                        "pattern": "^(?:\\/[A-Za-z0-9._-]{1,255})+$"
                       },
                       "allowedChildTemplates": {
                         "default": [],
@@ -15827,6 +15813,31 @@
                         "exclusiveMinimum": 0,
                         "maximum": 2147483647
                       },
+                      "provider": {
+                        "type": "string",
+                        "enum": [
+                          "modal"
+                        ]
+                      },
+                      "stateDir": {
+                        "default": "/var/lib/armada-state",
+                        "type": "string",
+                        "maxLength": 4095,
+                        "allOf": [
+                          {
+                            "type": "string",
+                            "pattern": "^(?:\\/[A-Za-z0-9._-]{1,255})+$"
+                          },
+                          {
+                            "type": "string",
+                            "pattern": "^(?!.*\\/\\.{1,2}(?:\\/|$))"
+                          },
+                          {
+                            "type": "string",
+                            "pattern": "^(?!\\/bin(?:\\/|$)|\\/dev(?:\\/|$)|\\/etc(?:\\/|$)|\\/home\\/user(?:\\/|$)|\\/home$|\\/lib(?:\\/|$)|\\/lib64(?:\\/|$)|\\/opt\\/armada(?:\\/|$)|\\/opt$|\\/proc(?:\\/|$)|\\/run(?:\\/|$)|\\/sbin(?:\\/|$)|\\/sys(?:\\/|$)|\\/usr(?:\\/|$))"
+                          }
+                        ]
+                      },
                       "goldenId": {
                         "type": "string",
                         "format": "uuid",
@@ -15835,8 +15846,8 @@
                     },
                     "required": [
                       "externalRef",
-                      "provider",
                       "entrypoint",
+                      "provider",
                       "goldenId"
                     ],
                     "additionalProperties": false
@@ -15864,14 +15875,6 @@
                         "maxLength": 200,
                         "pattern": "^[^\\x00-\\x1f\\x7f-\\x9f]+(?![\\s\\S])"
                       },
-                      "provider": {
-                        "type": "string",
-                        "enum": [
-                          "boat",
-                          "modal",
-                          "docker"
-                        ]
-                      },
                       "entrypoint": {
                         "type": "array",
                         "items": [
@@ -15884,12 +15887,6 @@
                           "type": "string"
                         },
                         "minItems": 1
-                      },
-                      "stateDir": {
-                        "default": "/var/lib/armada-state",
-                        "type": "string",
-                        "maxLength": 4095,
-                        "pattern": "^(?:\\/[A-Za-z0-9._-]{1,255})+$"
                       },
                       "allowedChildTemplates": {
                         "default": [],
@@ -15906,6 +15903,31 @@
                         "exclusiveMinimum": 0,
                         "maximum": 2147483647
                       },
+                      "provider": {
+                        "type": "string",
+                        "enum": [
+                          "modal"
+                        ]
+                      },
+                      "stateDir": {
+                        "default": "/var/lib/armada-state",
+                        "type": "string",
+                        "maxLength": 4095,
+                        "allOf": [
+                          {
+                            "type": "string",
+                            "pattern": "^(?:\\/[A-Za-z0-9._-]{1,255})+$"
+                          },
+                          {
+                            "type": "string",
+                            "pattern": "^(?!.*\\/\\.{1,2}(?:\\/|$))"
+                          },
+                          {
+                            "type": "string",
+                            "pattern": "^(?!\\/bin(?:\\/|$)|\\/dev(?:\\/|$)|\\/etc(?:\\/|$)|\\/home\\/user(?:\\/|$)|\\/home$|\\/lib(?:\\/|$)|\\/lib64(?:\\/|$)|\\/opt\\/armada(?:\\/|$)|\\/opt$|\\/proc(?:\\/|$)|\\/run(?:\\/|$)|\\/sbin(?:\\/|$)|\\/sys(?:\\/|$)|\\/usr(?:\\/|$))"
+                          }
+                        ]
+                      },
                       "templateId": {
                         "type": "string",
                         "format": "uuid",
@@ -15919,8 +15941,108 @@
                     },
                     "required": [
                       "externalRef",
-                      "provider",
                       "entrypoint",
+                      "provider",
+                      "templateId"
+                    ],
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "orgSubscriptionAccess": {
+                        "default": false,
+                        "type": "boolean"
+                      },
+                      "modelAccountIds": {
+                        "default": [],
+                        "maxItems": 8,
+                        "type": "array",
+                        "items": {
+                          "type": "string",
+                          "format": "uuid",
+                          "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+                        }
+                      },
+                      "externalRef": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 200,
+                        "pattern": "^[^\\x00-\\x1f\\x7f-\\x9f]+(?![\\s\\S])"
+                      },
+                      "entrypoint": {
+                        "type": "array",
+                        "items": [
+                          {
+                            "type": "string",
+                            "pattern": "\\S"
+                          }
+                        ],
+                        "additionalItems": {
+                          "type": "string"
+                        },
+                        "minItems": 1
+                      },
+                      "allowedChildTemplates": {
+                        "default": [],
+                        "type": "array",
+                        "items": {
+                          "type": "string",
+                          "format": "uuid",
+                          "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+                        }
+                      },
+                      "idleTimeoutSeconds": {
+                        "default": 45,
+                        "type": "integer",
+                        "exclusiveMinimum": 0,
+                        "maximum": 2147483647
+                      },
+                      "provider": {
+                        "type": "string",
+                        "enum": [
+                          "docker"
+                        ]
+                      },
+                      "stateDir": {
+                        "default": "/var/lib/armada-state",
+                        "type": "string",
+                        "maxLength": 4095,
+                        "allOf": [
+                          {
+                            "type": "string",
+                            "pattern": "^(?:\\/[A-Za-z0-9._-]{1,255})+$"
+                          },
+                          {
+                            "type": "string",
+                            "pattern": "^(?!.*\\/\\.{1,2}(?:\\/|$))"
+                          },
+                          {
+                            "type": "string",
+                            "pattern": "^(?!\\/bin(?:\\/|$)|\\/dev(?:\\/|$)|\\/etc(?:\\/|$)|\\/home\\/user(?:\\/|$)|\\/home$|\\/lib(?:\\/|$)|\\/lib64(?:\\/|$)|\\/opt\\/armada(?:\\/|$)|\\/opt$|\\/proc(?:\\/|$)|\\/run(?:\\/|$)|\\/sbin(?:\\/|$)|\\/sys(?:\\/|$)|\\/usr(?:\\/|$))"
+                          },
+                          {
+                            "type": "string",
+                            "pattern": "^(?!\\/tmp(?:\\/|$)|\\/var\\/tmp(?:\\/|$)|\\/var$|\\/var\\/run(?:\\/|$)|\\/var\\/lock(?:\\/|$)|\\/root(?:\\/|$)|\\/\\.dockerenv(?:\\/|$))"
+                          }
+                        ],
+                        "description": "Normalized absolute path. Avoid overlap with /bin, /dev, /etc, /home/user, /lib, /lib64, /opt/armada, /proc, /run, /sbin, /sys, /usr, /tmp, /var/tmp, /var/run, /var/lock, /root, /.dockerenv."
+                      },
+                      "templateId": {
+                        "type": "string",
+                        "format": "uuid",
+                        "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+                      },
+                      "templateRevision": {
+                        "type": "integer",
+                        "exclusiveMinimum": 0,
+                        "maximum": 2147483647
+                      }
+                    },
+                    "required": [
+                      "externalRef",
+                      "entrypoint",
+                      "provider",
                       "templateId"
                     ],
                     "additionalProperties": false
@@ -15937,192 +16059,388 @@
               "application/json": {
                 "schema": {
                   "$schema": "http://json-schema.org/draft-07/schema#",
-                  "type": "object",
-                  "properties": {
-                    "orgSubscriptionAccess": {
-                      "default": false,
-                      "type": "boolean"
-                    },
-                    "modelAccountIds": {
-                      "default": [],
-                      "maxItems": 8,
-                      "type": "array",
-                      "items": {
-                        "type": "string",
-                        "format": "uuid",
-                        "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
-                      }
-                    },
-                    "id": {
-                      "type": "string",
-                      "format": "uuid",
-                      "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
-                    },
-                    "orgId": {
-                      "type": "string",
-                      "format": "uuid",
-                      "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
-                    },
-                    "ownerId": {
-                      "type": "string",
-                      "format": "uuid",
-                      "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
-                    },
-                    "externalRef": {
-                      "type": "string",
-                      "minLength": 1,
-                      "maxLength": 200,
-                      "pattern": "^[^\\x00-\\x1f\\x7f-\\x9f]+(?![\\s\\S])"
-                    },
-                    "provider": {
-                      "type": "string",
-                      "enum": [
-                        "boat",
-                        "modal",
-                        "docker"
-                      ]
-                    },
-                    "goldenId": {
-                      "anyOf": [
-                        {
+                  "oneOf": [
+                    {
+                      "type": "object",
+                      "properties": {
+                        "orgSubscriptionAccess": {
+                          "default": false,
+                          "type": "boolean"
+                        },
+                        "modelAccountIds": {
+                          "default": [],
+                          "maxItems": 8,
+                          "type": "array",
+                          "items": {
+                            "type": "string",
+                            "format": "uuid",
+                            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+                          }
+                        },
+                        "id": {
                           "type": "string",
                           "format": "uuid",
                           "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
                         },
-                        {
-                          "type": "null"
-                        }
-                      ]
-                    },
-                    "templateId": {
-                      "anyOf": [
-                        {
+                        "orgId": {
                           "type": "string",
                           "format": "uuid",
                           "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
                         },
-                        {
-                          "type": "null"
-                        }
-                      ]
-                    },
-                    "templateRevision": {
-                      "anyOf": [
-                        {
+                        "ownerId": {
+                          "type": "string",
+                          "format": "uuid",
+                          "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+                        },
+                        "externalRef": {
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 200,
+                          "pattern": "^[^\\x00-\\x1f\\x7f-\\x9f]+(?![\\s\\S])"
+                        },
+                        "entrypoint": {
+                          "type": "array",
+                          "items": [
+                            {
+                              "type": "string",
+                              "pattern": "\\S"
+                            }
+                          ],
+                          "additionalItems": {
+                            "type": "string"
+                          },
+                          "minItems": 1
+                        },
+                        "allowedChildTemplates": {
+                          "type": "array",
+                          "items": {
+                            "type": "string",
+                            "format": "uuid",
+                            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+                          }
+                        },
+                        "idleTimeoutSeconds": {
                           "type": "integer",
                           "exclusiveMinimum": 0,
                           "maximum": 2147483647
                         },
-                        {
-                          "type": "null"
-                        }
-                      ]
-                    },
-                    "entrypoint": {
-                      "type": "array",
-                      "items": [
-                        {
+                        "status": {
                           "type": "string",
-                          "pattern": "\\S"
-                        }
-                      ],
-                      "additionalItems": {
-                        "type": "string"
-                      },
-                      "minItems": 1
-                    },
-                    "stateDir": {
-                      "type": "string",
-                      "maxLength": 4095,
-                      "pattern": "^(?:\\/[A-Za-z0-9._-]{1,255})+$"
-                    },
-                    "allowedChildTemplates": {
-                      "type": "array",
-                      "items": {
-                        "type": "string",
-                        "format": "uuid",
-                        "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
-                      }
-                    },
-                    "idleTimeoutSeconds": {
-                      "type": "integer",
-                      "exclusiveMinimum": 0,
-                      "maximum": 2147483647
-                    },
-                    "status": {
-                      "type": "string",
-                      "enum": [
-                        "sleeping",
-                        "waking",
-                        "running",
-                        "draining",
-                        "error",
-                        "archived"
-                      ]
-                    },
-                    "activeSandboxId": {
-                      "anyOf": [
-                        {
-                          "type": "string",
-                          "format": "uuid",
-                          "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+                          "enum": [
+                            "sleeping",
+                            "waking",
+                            "running",
+                            "draining",
+                            "error",
+                            "archived"
+                          ]
                         },
-                        {
-                          "type": "null"
-                        }
-                      ]
-                    },
-                    "generation": {
-                      "type": "integer",
-                      "minimum": 0,
-                      "maximum": 2147483647
-                    },
-                    "lastEventAt": {
-                      "anyOf": [
-                        {
+                        "activeSandboxId": {
+                          "anyOf": [
+                            {
+                              "type": "string",
+                              "format": "uuid",
+                              "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
+                        "generation": {
+                          "type": "integer",
+                          "minimum": 0,
+                          "maximum": 2147483647
+                        },
+                        "lastEventAt": {
+                          "anyOf": [
+                            {
+                              "type": "string",
+                              "format": "date-time",
+                              "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
+                        "createdAt": {
                           "type": "string",
                           "format": "date-time",
                           "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$"
                         },
-                        {
-                          "type": "null"
+                        "updatedAt": {
+                          "type": "string",
+                          "format": "date-time",
+                          "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$"
+                        },
+                        "provider": {
+                          "type": "string",
+                          "enum": [
+                            "modal"
+                          ]
+                        },
+                        "goldenId": {
+                          "anyOf": [
+                            {
+                              "type": "string",
+                              "format": "uuid",
+                              "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
+                        "templateId": {
+                          "anyOf": [
+                            {
+                              "type": "string",
+                              "format": "uuid",
+                              "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
+                        "templateRevision": {
+                          "anyOf": [
+                            {
+                              "type": "integer",
+                              "exclusiveMinimum": 0,
+                              "maximum": 2147483647
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
+                        "stateDir": {
+                          "type": "string",
+                          "maxLength": 4095,
+                          "allOf": [
+                            {
+                              "type": "string",
+                              "pattern": "^(?:\\/[A-Za-z0-9._-]{1,255})+$"
+                            },
+                            {
+                              "type": "string",
+                              "pattern": "^(?!.*\\/\\.{1,2}(?:\\/|$))"
+                            },
+                            {
+                              "type": "string",
+                              "pattern": "^(?!\\/bin(?:\\/|$)|\\/dev(?:\\/|$)|\\/etc(?:\\/|$)|\\/home\\/user(?:\\/|$)|\\/home$|\\/lib(?:\\/|$)|\\/lib64(?:\\/|$)|\\/opt\\/armada(?:\\/|$)|\\/opt$|\\/proc(?:\\/|$)|\\/run(?:\\/|$)|\\/sbin(?:\\/|$)|\\/sys(?:\\/|$)|\\/usr(?:\\/|$))"
+                            }
+                          ]
                         }
-                      ]
+                      },
+                      "required": [
+                        "orgSubscriptionAccess",
+                        "modelAccountIds",
+                        "id",
+                        "orgId",
+                        "ownerId",
+                        "externalRef",
+                        "entrypoint",
+                        "allowedChildTemplates",
+                        "idleTimeoutSeconds",
+                        "status",
+                        "activeSandboxId",
+                        "generation",
+                        "lastEventAt",
+                        "createdAt",
+                        "updatedAt",
+                        "provider",
+                        "goldenId",
+                        "templateId",
+                        "templateRevision",
+                        "stateDir"
+                      ],
+                      "additionalProperties": false
                     },
-                    "createdAt": {
-                      "type": "string",
-                      "format": "date-time",
-                      "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$"
-                    },
-                    "updatedAt": {
-                      "type": "string",
-                      "format": "date-time",
-                      "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$"
+                    {
+                      "type": "object",
+                      "properties": {
+                        "orgSubscriptionAccess": {
+                          "default": false,
+                          "type": "boolean"
+                        },
+                        "modelAccountIds": {
+                          "default": [],
+                          "maxItems": 8,
+                          "type": "array",
+                          "items": {
+                            "type": "string",
+                            "format": "uuid",
+                            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+                          }
+                        },
+                        "id": {
+                          "type": "string",
+                          "format": "uuid",
+                          "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+                        },
+                        "orgId": {
+                          "type": "string",
+                          "format": "uuid",
+                          "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+                        },
+                        "ownerId": {
+                          "type": "string",
+                          "format": "uuid",
+                          "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+                        },
+                        "externalRef": {
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 200,
+                          "pattern": "^[^\\x00-\\x1f\\x7f-\\x9f]+(?![\\s\\S])"
+                        },
+                        "entrypoint": {
+                          "type": "array",
+                          "items": [
+                            {
+                              "type": "string",
+                              "pattern": "\\S"
+                            }
+                          ],
+                          "additionalItems": {
+                            "type": "string"
+                          },
+                          "minItems": 1
+                        },
+                        "allowedChildTemplates": {
+                          "type": "array",
+                          "items": {
+                            "type": "string",
+                            "format": "uuid",
+                            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+                          }
+                        },
+                        "idleTimeoutSeconds": {
+                          "type": "integer",
+                          "exclusiveMinimum": 0,
+                          "maximum": 2147483647
+                        },
+                        "status": {
+                          "type": "string",
+                          "enum": [
+                            "sleeping",
+                            "waking",
+                            "running",
+                            "draining",
+                            "error",
+                            "archived"
+                          ]
+                        },
+                        "activeSandboxId": {
+                          "anyOf": [
+                            {
+                              "type": "string",
+                              "format": "uuid",
+                              "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
+                        "generation": {
+                          "type": "integer",
+                          "minimum": 0,
+                          "maximum": 2147483647
+                        },
+                        "lastEventAt": {
+                          "anyOf": [
+                            {
+                              "type": "string",
+                              "format": "date-time",
+                              "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
+                        "createdAt": {
+                          "type": "string",
+                          "format": "date-time",
+                          "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$"
+                        },
+                        "updatedAt": {
+                          "type": "string",
+                          "format": "date-time",
+                          "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$"
+                        },
+                        "provider": {
+                          "type": "string",
+                          "enum": [
+                            "docker"
+                          ]
+                        },
+                        "goldenId": {
+                          "type": "null"
+                        },
+                        "templateId": {
+                          "type": "string",
+                          "format": "uuid",
+                          "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+                        },
+                        "templateRevision": {
+                          "type": "integer",
+                          "exclusiveMinimum": 0,
+                          "maximum": 2147483647
+                        },
+                        "stateDir": {
+                          "type": "string",
+                          "maxLength": 4095,
+                          "allOf": [
+                            {
+                              "type": "string",
+                              "pattern": "^(?:\\/[A-Za-z0-9._-]{1,255})+$"
+                            },
+                            {
+                              "type": "string",
+                              "pattern": "^(?!.*\\/\\.{1,2}(?:\\/|$))"
+                            },
+                            {
+                              "type": "string",
+                              "pattern": "^(?!\\/bin(?:\\/|$)|\\/dev(?:\\/|$)|\\/etc(?:\\/|$)|\\/home\\/user(?:\\/|$)|\\/home$|\\/lib(?:\\/|$)|\\/lib64(?:\\/|$)|\\/opt\\/armada(?:\\/|$)|\\/opt$|\\/proc(?:\\/|$)|\\/run(?:\\/|$)|\\/sbin(?:\\/|$)|\\/sys(?:\\/|$)|\\/usr(?:\\/|$))"
+                            },
+                            {
+                              "type": "string",
+                              "pattern": "^(?!\\/tmp(?:\\/|$)|\\/var\\/tmp(?:\\/|$)|\\/var$|\\/var\\/run(?:\\/|$)|\\/var\\/lock(?:\\/|$)|\\/root(?:\\/|$)|\\/\\.dockerenv(?:\\/|$))"
+                            }
+                          ],
+                          "description": "Normalized absolute path. Avoid overlap with /bin, /dev, /etc, /home/user, /lib, /lib64, /opt/armada, /proc, /run, /sbin, /sys, /usr, /tmp, /var/tmp, /var/run, /var/lock, /root, /.dockerenv."
+                        }
+                      },
+                      "required": [
+                        "orgSubscriptionAccess",
+                        "modelAccountIds",
+                        "id",
+                        "orgId",
+                        "ownerId",
+                        "externalRef",
+                        "entrypoint",
+                        "allowedChildTemplates",
+                        "idleTimeoutSeconds",
+                        "status",
+                        "activeSandboxId",
+                        "generation",
+                        "lastEventAt",
+                        "createdAt",
+                        "updatedAt",
+                        "provider",
+                        "goldenId",
+                        "templateId",
+                        "templateRevision",
+                        "stateDir"
+                      ],
+                      "additionalProperties": false
                     }
-                  },
-                  "required": [
-                    "orgSubscriptionAccess",
-                    "modelAccountIds",
-                    "id",
-                    "orgId",
-                    "ownerId",
-                    "externalRef",
-                    "provider",
-                    "goldenId",
-                    "templateId",
-                    "templateRevision",
-                    "entrypoint",
-                    "stateDir",
-                    "allowedChildTemplates",
-                    "idleTimeoutSeconds",
-                    "status",
-                    "activeSandboxId",
-                    "generation",
-                    "lastEventAt",
-                    "createdAt",
-                    "updatedAt"
-                  ],
-                  "additionalProperties": false
+                  ]
                 }
               }
             }
@@ -16219,192 +16537,388 @@
                     "agents": {
                       "type": "array",
                       "items": {
-                        "type": "object",
-                        "properties": {
-                          "orgSubscriptionAccess": {
-                            "default": false,
-                            "type": "boolean"
-                          },
-                          "modelAccountIds": {
-                            "default": [],
-                            "maxItems": 8,
-                            "type": "array",
-                            "items": {
-                              "type": "string",
-                              "format": "uuid",
-                              "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
-                            }
-                          },
-                          "id": {
-                            "type": "string",
-                            "format": "uuid",
-                            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
-                          },
-                          "orgId": {
-                            "type": "string",
-                            "format": "uuid",
-                            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
-                          },
-                          "ownerId": {
-                            "type": "string",
-                            "format": "uuid",
-                            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
-                          },
-                          "externalRef": {
-                            "type": "string",
-                            "minLength": 1,
-                            "maxLength": 200,
-                            "pattern": "^[^\\x00-\\x1f\\x7f-\\x9f]+(?![\\s\\S])"
-                          },
-                          "provider": {
-                            "type": "string",
-                            "enum": [
-                              "boat",
-                              "modal",
-                              "docker"
-                            ]
-                          },
-                          "goldenId": {
-                            "anyOf": [
-                              {
+                        "oneOf": [
+                          {
+                            "type": "object",
+                            "properties": {
+                              "orgSubscriptionAccess": {
+                                "default": false,
+                                "type": "boolean"
+                              },
+                              "modelAccountIds": {
+                                "default": [],
+                                "maxItems": 8,
+                                "type": "array",
+                                "items": {
+                                  "type": "string",
+                                  "format": "uuid",
+                                  "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+                                }
+                              },
+                              "id": {
                                 "type": "string",
                                 "format": "uuid",
                                 "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
                               },
-                              {
-                                "type": "null"
-                              }
-                            ]
-                          },
-                          "templateId": {
-                            "anyOf": [
-                              {
+                              "orgId": {
                                 "type": "string",
                                 "format": "uuid",
                                 "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
                               },
-                              {
-                                "type": "null"
-                              }
-                            ]
-                          },
-                          "templateRevision": {
-                            "anyOf": [
-                              {
+                              "ownerId": {
+                                "type": "string",
+                                "format": "uuid",
+                                "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+                              },
+                              "externalRef": {
+                                "type": "string",
+                                "minLength": 1,
+                                "maxLength": 200,
+                                "pattern": "^[^\\x00-\\x1f\\x7f-\\x9f]+(?![\\s\\S])"
+                              },
+                              "entrypoint": {
+                                "type": "array",
+                                "items": [
+                                  {
+                                    "type": "string",
+                                    "pattern": "\\S"
+                                  }
+                                ],
+                                "additionalItems": {
+                                  "type": "string"
+                                },
+                                "minItems": 1
+                              },
+                              "allowedChildTemplates": {
+                                "type": "array",
+                                "items": {
+                                  "type": "string",
+                                  "format": "uuid",
+                                  "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+                                }
+                              },
+                              "idleTimeoutSeconds": {
                                 "type": "integer",
                                 "exclusiveMinimum": 0,
                                 "maximum": 2147483647
                               },
-                              {
-                                "type": "null"
-                              }
-                            ]
-                          },
-                          "entrypoint": {
-                            "type": "array",
-                            "items": [
-                              {
+                              "status": {
                                 "type": "string",
-                                "pattern": "\\S"
-                              }
-                            ],
-                            "additionalItems": {
-                              "type": "string"
-                            },
-                            "minItems": 1
-                          },
-                          "stateDir": {
-                            "type": "string",
-                            "maxLength": 4095,
-                            "pattern": "^(?:\\/[A-Za-z0-9._-]{1,255})+$"
-                          },
-                          "allowedChildTemplates": {
-                            "type": "array",
-                            "items": {
-                              "type": "string",
-                              "format": "uuid",
-                              "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
-                            }
-                          },
-                          "idleTimeoutSeconds": {
-                            "type": "integer",
-                            "exclusiveMinimum": 0,
-                            "maximum": 2147483647
-                          },
-                          "status": {
-                            "type": "string",
-                            "enum": [
-                              "sleeping",
-                              "waking",
-                              "running",
-                              "draining",
-                              "error",
-                              "archived"
-                            ]
-                          },
-                          "activeSandboxId": {
-                            "anyOf": [
-                              {
-                                "type": "string",
-                                "format": "uuid",
-                                "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+                                "enum": [
+                                  "sleeping",
+                                  "waking",
+                                  "running",
+                                  "draining",
+                                  "error",
+                                  "archived"
+                                ]
                               },
-                              {
-                                "type": "null"
-                              }
-                            ]
-                          },
-                          "generation": {
-                            "type": "integer",
-                            "minimum": 0,
-                            "maximum": 2147483647
-                          },
-                          "lastEventAt": {
-                            "anyOf": [
-                              {
+                              "activeSandboxId": {
+                                "anyOf": [
+                                  {
+                                    "type": "string",
+                                    "format": "uuid",
+                                    "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+                                  },
+                                  {
+                                    "type": "null"
+                                  }
+                                ]
+                              },
+                              "generation": {
+                                "type": "integer",
+                                "minimum": 0,
+                                "maximum": 2147483647
+                              },
+                              "lastEventAt": {
+                                "anyOf": [
+                                  {
+                                    "type": "string",
+                                    "format": "date-time",
+                                    "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$"
+                                  },
+                                  {
+                                    "type": "null"
+                                  }
+                                ]
+                              },
+                              "createdAt": {
                                 "type": "string",
                                 "format": "date-time",
                                 "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$"
                               },
-                              {
-                                "type": "null"
+                              "updatedAt": {
+                                "type": "string",
+                                "format": "date-time",
+                                "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$"
+                              },
+                              "provider": {
+                                "type": "string",
+                                "enum": [
+                                  "modal"
+                                ]
+                              },
+                              "goldenId": {
+                                "anyOf": [
+                                  {
+                                    "type": "string",
+                                    "format": "uuid",
+                                    "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+                                  },
+                                  {
+                                    "type": "null"
+                                  }
+                                ]
+                              },
+                              "templateId": {
+                                "anyOf": [
+                                  {
+                                    "type": "string",
+                                    "format": "uuid",
+                                    "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+                                  },
+                                  {
+                                    "type": "null"
+                                  }
+                                ]
+                              },
+                              "templateRevision": {
+                                "anyOf": [
+                                  {
+                                    "type": "integer",
+                                    "exclusiveMinimum": 0,
+                                    "maximum": 2147483647
+                                  },
+                                  {
+                                    "type": "null"
+                                  }
+                                ]
+                              },
+                              "stateDir": {
+                                "type": "string",
+                                "maxLength": 4095,
+                                "allOf": [
+                                  {
+                                    "type": "string",
+                                    "pattern": "^(?:\\/[A-Za-z0-9._-]{1,255})+$"
+                                  },
+                                  {
+                                    "type": "string",
+                                    "pattern": "^(?!.*\\/\\.{1,2}(?:\\/|$))"
+                                  },
+                                  {
+                                    "type": "string",
+                                    "pattern": "^(?!\\/bin(?:\\/|$)|\\/dev(?:\\/|$)|\\/etc(?:\\/|$)|\\/home\\/user(?:\\/|$)|\\/home$|\\/lib(?:\\/|$)|\\/lib64(?:\\/|$)|\\/opt\\/armada(?:\\/|$)|\\/opt$|\\/proc(?:\\/|$)|\\/run(?:\\/|$)|\\/sbin(?:\\/|$)|\\/sys(?:\\/|$)|\\/usr(?:\\/|$))"
+                                  }
+                                ]
                               }
-                            ]
+                            },
+                            "required": [
+                              "orgSubscriptionAccess",
+                              "modelAccountIds",
+                              "id",
+                              "orgId",
+                              "ownerId",
+                              "externalRef",
+                              "entrypoint",
+                              "allowedChildTemplates",
+                              "idleTimeoutSeconds",
+                              "status",
+                              "activeSandboxId",
+                              "generation",
+                              "lastEventAt",
+                              "createdAt",
+                              "updatedAt",
+                              "provider",
+                              "goldenId",
+                              "templateId",
+                              "templateRevision",
+                              "stateDir"
+                            ],
+                            "additionalProperties": false
                           },
-                          "createdAt": {
-                            "type": "string",
-                            "format": "date-time",
-                            "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$"
-                          },
-                          "updatedAt": {
-                            "type": "string",
-                            "format": "date-time",
-                            "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$"
+                          {
+                            "type": "object",
+                            "properties": {
+                              "orgSubscriptionAccess": {
+                                "default": false,
+                                "type": "boolean"
+                              },
+                              "modelAccountIds": {
+                                "default": [],
+                                "maxItems": 8,
+                                "type": "array",
+                                "items": {
+                                  "type": "string",
+                                  "format": "uuid",
+                                  "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+                                }
+                              },
+                              "id": {
+                                "type": "string",
+                                "format": "uuid",
+                                "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+                              },
+                              "orgId": {
+                                "type": "string",
+                                "format": "uuid",
+                                "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+                              },
+                              "ownerId": {
+                                "type": "string",
+                                "format": "uuid",
+                                "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+                              },
+                              "externalRef": {
+                                "type": "string",
+                                "minLength": 1,
+                                "maxLength": 200,
+                                "pattern": "^[^\\x00-\\x1f\\x7f-\\x9f]+(?![\\s\\S])"
+                              },
+                              "entrypoint": {
+                                "type": "array",
+                                "items": [
+                                  {
+                                    "type": "string",
+                                    "pattern": "\\S"
+                                  }
+                                ],
+                                "additionalItems": {
+                                  "type": "string"
+                                },
+                                "minItems": 1
+                              },
+                              "allowedChildTemplates": {
+                                "type": "array",
+                                "items": {
+                                  "type": "string",
+                                  "format": "uuid",
+                                  "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+                                }
+                              },
+                              "idleTimeoutSeconds": {
+                                "type": "integer",
+                                "exclusiveMinimum": 0,
+                                "maximum": 2147483647
+                              },
+                              "status": {
+                                "type": "string",
+                                "enum": [
+                                  "sleeping",
+                                  "waking",
+                                  "running",
+                                  "draining",
+                                  "error",
+                                  "archived"
+                                ]
+                              },
+                              "activeSandboxId": {
+                                "anyOf": [
+                                  {
+                                    "type": "string",
+                                    "format": "uuid",
+                                    "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+                                  },
+                                  {
+                                    "type": "null"
+                                  }
+                                ]
+                              },
+                              "generation": {
+                                "type": "integer",
+                                "minimum": 0,
+                                "maximum": 2147483647
+                              },
+                              "lastEventAt": {
+                                "anyOf": [
+                                  {
+                                    "type": "string",
+                                    "format": "date-time",
+                                    "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$"
+                                  },
+                                  {
+                                    "type": "null"
+                                  }
+                                ]
+                              },
+                              "createdAt": {
+                                "type": "string",
+                                "format": "date-time",
+                                "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$"
+                              },
+                              "updatedAt": {
+                                "type": "string",
+                                "format": "date-time",
+                                "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$"
+                              },
+                              "provider": {
+                                "type": "string",
+                                "enum": [
+                                  "docker"
+                                ]
+                              },
+                              "goldenId": {
+                                "type": "null"
+                              },
+                              "templateId": {
+                                "type": "string",
+                                "format": "uuid",
+                                "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+                              },
+                              "templateRevision": {
+                                "type": "integer",
+                                "exclusiveMinimum": 0,
+                                "maximum": 2147483647
+                              },
+                              "stateDir": {
+                                "type": "string",
+                                "maxLength": 4095,
+                                "allOf": [
+                                  {
+                                    "type": "string",
+                                    "pattern": "^(?:\\/[A-Za-z0-9._-]{1,255})+$"
+                                  },
+                                  {
+                                    "type": "string",
+                                    "pattern": "^(?!.*\\/\\.{1,2}(?:\\/|$))"
+                                  },
+                                  {
+                                    "type": "string",
+                                    "pattern": "^(?!\\/bin(?:\\/|$)|\\/dev(?:\\/|$)|\\/etc(?:\\/|$)|\\/home\\/user(?:\\/|$)|\\/home$|\\/lib(?:\\/|$)|\\/lib64(?:\\/|$)|\\/opt\\/armada(?:\\/|$)|\\/opt$|\\/proc(?:\\/|$)|\\/run(?:\\/|$)|\\/sbin(?:\\/|$)|\\/sys(?:\\/|$)|\\/usr(?:\\/|$))"
+                                  },
+                                  {
+                                    "type": "string",
+                                    "pattern": "^(?!\\/tmp(?:\\/|$)|\\/var\\/tmp(?:\\/|$)|\\/var$|\\/var\\/run(?:\\/|$)|\\/var\\/lock(?:\\/|$)|\\/root(?:\\/|$)|\\/\\.dockerenv(?:\\/|$))"
+                                  }
+                                ],
+                                "description": "Normalized absolute path. Avoid overlap with /bin, /dev, /etc, /home/user, /lib, /lib64, /opt/armada, /proc, /run, /sbin, /sys, /usr, /tmp, /var/tmp, /var/run, /var/lock, /root, /.dockerenv."
+                              }
+                            },
+                            "required": [
+                              "orgSubscriptionAccess",
+                              "modelAccountIds",
+                              "id",
+                              "orgId",
+                              "ownerId",
+                              "externalRef",
+                              "entrypoint",
+                              "allowedChildTemplates",
+                              "idleTimeoutSeconds",
+                              "status",
+                              "activeSandboxId",
+                              "generation",
+                              "lastEventAt",
+                              "createdAt",
+                              "updatedAt",
+                              "provider",
+                              "goldenId",
+                              "templateId",
+                              "templateRevision",
+                              "stateDir"
+                            ],
+                            "additionalProperties": false
                           }
-                        },
-                        "required": [
-                          "orgSubscriptionAccess",
-                          "modelAccountIds",
-                          "id",
-                          "orgId",
-                          "ownerId",
-                          "externalRef",
-                          "provider",
-                          "goldenId",
-                          "templateId",
-                          "templateRevision",
-                          "entrypoint",
-                          "stateDir",
-                          "allowedChildTemplates",
-                          "idleTimeoutSeconds",
-                          "status",
-                          "activeSandboxId",
-                          "generation",
-                          "lastEventAt",
-                          "createdAt",
-                          "updatedAt"
-                        ],
-                        "additionalProperties": false
+                        ]
                       }
                     }
                   },
@@ -16506,192 +17020,388 @@
               "application/json": {
                 "schema": {
                   "$schema": "http://json-schema.org/draft-07/schema#",
-                  "type": "object",
-                  "properties": {
-                    "orgSubscriptionAccess": {
-                      "default": false,
-                      "type": "boolean"
-                    },
-                    "modelAccountIds": {
-                      "default": [],
-                      "maxItems": 8,
-                      "type": "array",
-                      "items": {
-                        "type": "string",
-                        "format": "uuid",
-                        "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
-                      }
-                    },
-                    "id": {
-                      "type": "string",
-                      "format": "uuid",
-                      "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
-                    },
-                    "orgId": {
-                      "type": "string",
-                      "format": "uuid",
-                      "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
-                    },
-                    "ownerId": {
-                      "type": "string",
-                      "format": "uuid",
-                      "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
-                    },
-                    "externalRef": {
-                      "type": "string",
-                      "minLength": 1,
-                      "maxLength": 200,
-                      "pattern": "^[^\\x00-\\x1f\\x7f-\\x9f]+(?![\\s\\S])"
-                    },
-                    "provider": {
-                      "type": "string",
-                      "enum": [
-                        "boat",
-                        "modal",
-                        "docker"
-                      ]
-                    },
-                    "goldenId": {
-                      "anyOf": [
-                        {
+                  "oneOf": [
+                    {
+                      "type": "object",
+                      "properties": {
+                        "orgSubscriptionAccess": {
+                          "default": false,
+                          "type": "boolean"
+                        },
+                        "modelAccountIds": {
+                          "default": [],
+                          "maxItems": 8,
+                          "type": "array",
+                          "items": {
+                            "type": "string",
+                            "format": "uuid",
+                            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+                          }
+                        },
+                        "id": {
                           "type": "string",
                           "format": "uuid",
                           "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
                         },
-                        {
-                          "type": "null"
-                        }
-                      ]
-                    },
-                    "templateId": {
-                      "anyOf": [
-                        {
+                        "orgId": {
                           "type": "string",
                           "format": "uuid",
                           "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
                         },
-                        {
-                          "type": "null"
-                        }
-                      ]
-                    },
-                    "templateRevision": {
-                      "anyOf": [
-                        {
+                        "ownerId": {
+                          "type": "string",
+                          "format": "uuid",
+                          "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+                        },
+                        "externalRef": {
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 200,
+                          "pattern": "^[^\\x00-\\x1f\\x7f-\\x9f]+(?![\\s\\S])"
+                        },
+                        "entrypoint": {
+                          "type": "array",
+                          "items": [
+                            {
+                              "type": "string",
+                              "pattern": "\\S"
+                            }
+                          ],
+                          "additionalItems": {
+                            "type": "string"
+                          },
+                          "minItems": 1
+                        },
+                        "allowedChildTemplates": {
+                          "type": "array",
+                          "items": {
+                            "type": "string",
+                            "format": "uuid",
+                            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+                          }
+                        },
+                        "idleTimeoutSeconds": {
                           "type": "integer",
                           "exclusiveMinimum": 0,
                           "maximum": 2147483647
                         },
-                        {
-                          "type": "null"
-                        }
-                      ]
-                    },
-                    "entrypoint": {
-                      "type": "array",
-                      "items": [
-                        {
+                        "status": {
                           "type": "string",
-                          "pattern": "\\S"
-                        }
-                      ],
-                      "additionalItems": {
-                        "type": "string"
-                      },
-                      "minItems": 1
-                    },
-                    "stateDir": {
-                      "type": "string",
-                      "maxLength": 4095,
-                      "pattern": "^(?:\\/[A-Za-z0-9._-]{1,255})+$"
-                    },
-                    "allowedChildTemplates": {
-                      "type": "array",
-                      "items": {
-                        "type": "string",
-                        "format": "uuid",
-                        "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
-                      }
-                    },
-                    "idleTimeoutSeconds": {
-                      "type": "integer",
-                      "exclusiveMinimum": 0,
-                      "maximum": 2147483647
-                    },
-                    "status": {
-                      "type": "string",
-                      "enum": [
-                        "sleeping",
-                        "waking",
-                        "running",
-                        "draining",
-                        "error",
-                        "archived"
-                      ]
-                    },
-                    "activeSandboxId": {
-                      "anyOf": [
-                        {
-                          "type": "string",
-                          "format": "uuid",
-                          "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+                          "enum": [
+                            "sleeping",
+                            "waking",
+                            "running",
+                            "draining",
+                            "error",
+                            "archived"
+                          ]
                         },
-                        {
-                          "type": "null"
-                        }
-                      ]
-                    },
-                    "generation": {
-                      "type": "integer",
-                      "minimum": 0,
-                      "maximum": 2147483647
-                    },
-                    "lastEventAt": {
-                      "anyOf": [
-                        {
+                        "activeSandboxId": {
+                          "anyOf": [
+                            {
+                              "type": "string",
+                              "format": "uuid",
+                              "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
+                        "generation": {
+                          "type": "integer",
+                          "minimum": 0,
+                          "maximum": 2147483647
+                        },
+                        "lastEventAt": {
+                          "anyOf": [
+                            {
+                              "type": "string",
+                              "format": "date-time",
+                              "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
+                        "createdAt": {
                           "type": "string",
                           "format": "date-time",
                           "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$"
                         },
-                        {
-                          "type": "null"
+                        "updatedAt": {
+                          "type": "string",
+                          "format": "date-time",
+                          "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$"
+                        },
+                        "provider": {
+                          "type": "string",
+                          "enum": [
+                            "modal"
+                          ]
+                        },
+                        "goldenId": {
+                          "anyOf": [
+                            {
+                              "type": "string",
+                              "format": "uuid",
+                              "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
+                        "templateId": {
+                          "anyOf": [
+                            {
+                              "type": "string",
+                              "format": "uuid",
+                              "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
+                        "templateRevision": {
+                          "anyOf": [
+                            {
+                              "type": "integer",
+                              "exclusiveMinimum": 0,
+                              "maximum": 2147483647
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
+                        "stateDir": {
+                          "type": "string",
+                          "maxLength": 4095,
+                          "allOf": [
+                            {
+                              "type": "string",
+                              "pattern": "^(?:\\/[A-Za-z0-9._-]{1,255})+$"
+                            },
+                            {
+                              "type": "string",
+                              "pattern": "^(?!.*\\/\\.{1,2}(?:\\/|$))"
+                            },
+                            {
+                              "type": "string",
+                              "pattern": "^(?!\\/bin(?:\\/|$)|\\/dev(?:\\/|$)|\\/etc(?:\\/|$)|\\/home\\/user(?:\\/|$)|\\/home$|\\/lib(?:\\/|$)|\\/lib64(?:\\/|$)|\\/opt\\/armada(?:\\/|$)|\\/opt$|\\/proc(?:\\/|$)|\\/run(?:\\/|$)|\\/sbin(?:\\/|$)|\\/sys(?:\\/|$)|\\/usr(?:\\/|$))"
+                            }
+                          ]
                         }
-                      ]
+                      },
+                      "required": [
+                        "orgSubscriptionAccess",
+                        "modelAccountIds",
+                        "id",
+                        "orgId",
+                        "ownerId",
+                        "externalRef",
+                        "entrypoint",
+                        "allowedChildTemplates",
+                        "idleTimeoutSeconds",
+                        "status",
+                        "activeSandboxId",
+                        "generation",
+                        "lastEventAt",
+                        "createdAt",
+                        "updatedAt",
+                        "provider",
+                        "goldenId",
+                        "templateId",
+                        "templateRevision",
+                        "stateDir"
+                      ],
+                      "additionalProperties": false
                     },
-                    "createdAt": {
-                      "type": "string",
-                      "format": "date-time",
-                      "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$"
-                    },
-                    "updatedAt": {
-                      "type": "string",
-                      "format": "date-time",
-                      "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$"
+                    {
+                      "type": "object",
+                      "properties": {
+                        "orgSubscriptionAccess": {
+                          "default": false,
+                          "type": "boolean"
+                        },
+                        "modelAccountIds": {
+                          "default": [],
+                          "maxItems": 8,
+                          "type": "array",
+                          "items": {
+                            "type": "string",
+                            "format": "uuid",
+                            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+                          }
+                        },
+                        "id": {
+                          "type": "string",
+                          "format": "uuid",
+                          "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+                        },
+                        "orgId": {
+                          "type": "string",
+                          "format": "uuid",
+                          "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+                        },
+                        "ownerId": {
+                          "type": "string",
+                          "format": "uuid",
+                          "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+                        },
+                        "externalRef": {
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 200,
+                          "pattern": "^[^\\x00-\\x1f\\x7f-\\x9f]+(?![\\s\\S])"
+                        },
+                        "entrypoint": {
+                          "type": "array",
+                          "items": [
+                            {
+                              "type": "string",
+                              "pattern": "\\S"
+                            }
+                          ],
+                          "additionalItems": {
+                            "type": "string"
+                          },
+                          "minItems": 1
+                        },
+                        "allowedChildTemplates": {
+                          "type": "array",
+                          "items": {
+                            "type": "string",
+                            "format": "uuid",
+                            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+                          }
+                        },
+                        "idleTimeoutSeconds": {
+                          "type": "integer",
+                          "exclusiveMinimum": 0,
+                          "maximum": 2147483647
+                        },
+                        "status": {
+                          "type": "string",
+                          "enum": [
+                            "sleeping",
+                            "waking",
+                            "running",
+                            "draining",
+                            "error",
+                            "archived"
+                          ]
+                        },
+                        "activeSandboxId": {
+                          "anyOf": [
+                            {
+                              "type": "string",
+                              "format": "uuid",
+                              "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
+                        "generation": {
+                          "type": "integer",
+                          "minimum": 0,
+                          "maximum": 2147483647
+                        },
+                        "lastEventAt": {
+                          "anyOf": [
+                            {
+                              "type": "string",
+                              "format": "date-time",
+                              "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
+                        "createdAt": {
+                          "type": "string",
+                          "format": "date-time",
+                          "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$"
+                        },
+                        "updatedAt": {
+                          "type": "string",
+                          "format": "date-time",
+                          "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$"
+                        },
+                        "provider": {
+                          "type": "string",
+                          "enum": [
+                            "docker"
+                          ]
+                        },
+                        "goldenId": {
+                          "type": "null"
+                        },
+                        "templateId": {
+                          "type": "string",
+                          "format": "uuid",
+                          "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+                        },
+                        "templateRevision": {
+                          "type": "integer",
+                          "exclusiveMinimum": 0,
+                          "maximum": 2147483647
+                        },
+                        "stateDir": {
+                          "type": "string",
+                          "maxLength": 4095,
+                          "allOf": [
+                            {
+                              "type": "string",
+                              "pattern": "^(?:\\/[A-Za-z0-9._-]{1,255})+$"
+                            },
+                            {
+                              "type": "string",
+                              "pattern": "^(?!.*\\/\\.{1,2}(?:\\/|$))"
+                            },
+                            {
+                              "type": "string",
+                              "pattern": "^(?!\\/bin(?:\\/|$)|\\/dev(?:\\/|$)|\\/etc(?:\\/|$)|\\/home\\/user(?:\\/|$)|\\/home$|\\/lib(?:\\/|$)|\\/lib64(?:\\/|$)|\\/opt\\/armada(?:\\/|$)|\\/opt$|\\/proc(?:\\/|$)|\\/run(?:\\/|$)|\\/sbin(?:\\/|$)|\\/sys(?:\\/|$)|\\/usr(?:\\/|$))"
+                            },
+                            {
+                              "type": "string",
+                              "pattern": "^(?!\\/tmp(?:\\/|$)|\\/var\\/tmp(?:\\/|$)|\\/var$|\\/var\\/run(?:\\/|$)|\\/var\\/lock(?:\\/|$)|\\/root(?:\\/|$)|\\/\\.dockerenv(?:\\/|$))"
+                            }
+                          ],
+                          "description": "Normalized absolute path. Avoid overlap with /bin, /dev, /etc, /home/user, /lib, /lib64, /opt/armada, /proc, /run, /sbin, /sys, /usr, /tmp, /var/tmp, /var/run, /var/lock, /root, /.dockerenv."
+                        }
+                      },
+                      "required": [
+                        "orgSubscriptionAccess",
+                        "modelAccountIds",
+                        "id",
+                        "orgId",
+                        "ownerId",
+                        "externalRef",
+                        "entrypoint",
+                        "allowedChildTemplates",
+                        "idleTimeoutSeconds",
+                        "status",
+                        "activeSandboxId",
+                        "generation",
+                        "lastEventAt",
+                        "createdAt",
+                        "updatedAt",
+                        "provider",
+                        "goldenId",
+                        "templateId",
+                        "templateRevision",
+                        "stateDir"
+                      ],
+                      "additionalProperties": false
                     }
-                  },
-                  "required": [
-                    "orgSubscriptionAccess",
-                    "modelAccountIds",
-                    "id",
-                    "orgId",
-                    "ownerId",
-                    "externalRef",
-                    "provider",
-                    "goldenId",
-                    "templateId",
-                    "templateRevision",
-                    "entrypoint",
-                    "stateDir",
-                    "allowedChildTemplates",
-                    "idleTimeoutSeconds",
-                    "status",
-                    "activeSandboxId",
-                    "generation",
-                    "lastEventAt",
-                    "createdAt",
-                    "updatedAt"
-                  ],
-                  "additionalProperties": false
+                  ]
                 }
               }
             }
@@ -16815,192 +17525,388 @@
               "application/json": {
                 "schema": {
                   "$schema": "http://json-schema.org/draft-07/schema#",
-                  "type": "object",
-                  "properties": {
-                    "orgSubscriptionAccess": {
-                      "default": false,
-                      "type": "boolean"
-                    },
-                    "modelAccountIds": {
-                      "default": [],
-                      "maxItems": 8,
-                      "type": "array",
-                      "items": {
-                        "type": "string",
-                        "format": "uuid",
-                        "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
-                      }
-                    },
-                    "id": {
-                      "type": "string",
-                      "format": "uuid",
-                      "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
-                    },
-                    "orgId": {
-                      "type": "string",
-                      "format": "uuid",
-                      "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
-                    },
-                    "ownerId": {
-                      "type": "string",
-                      "format": "uuid",
-                      "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
-                    },
-                    "externalRef": {
-                      "type": "string",
-                      "minLength": 1,
-                      "maxLength": 200,
-                      "pattern": "^[^\\x00-\\x1f\\x7f-\\x9f]+(?![\\s\\S])"
-                    },
-                    "provider": {
-                      "type": "string",
-                      "enum": [
-                        "boat",
-                        "modal",
-                        "docker"
-                      ]
-                    },
-                    "goldenId": {
-                      "anyOf": [
-                        {
+                  "oneOf": [
+                    {
+                      "type": "object",
+                      "properties": {
+                        "orgSubscriptionAccess": {
+                          "default": false,
+                          "type": "boolean"
+                        },
+                        "modelAccountIds": {
+                          "default": [],
+                          "maxItems": 8,
+                          "type": "array",
+                          "items": {
+                            "type": "string",
+                            "format": "uuid",
+                            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+                          }
+                        },
+                        "id": {
                           "type": "string",
                           "format": "uuid",
                           "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
                         },
-                        {
-                          "type": "null"
-                        }
-                      ]
-                    },
-                    "templateId": {
-                      "anyOf": [
-                        {
+                        "orgId": {
                           "type": "string",
                           "format": "uuid",
                           "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
                         },
-                        {
-                          "type": "null"
-                        }
-                      ]
-                    },
-                    "templateRevision": {
-                      "anyOf": [
-                        {
+                        "ownerId": {
+                          "type": "string",
+                          "format": "uuid",
+                          "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+                        },
+                        "externalRef": {
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 200,
+                          "pattern": "^[^\\x00-\\x1f\\x7f-\\x9f]+(?![\\s\\S])"
+                        },
+                        "entrypoint": {
+                          "type": "array",
+                          "items": [
+                            {
+                              "type": "string",
+                              "pattern": "\\S"
+                            }
+                          ],
+                          "additionalItems": {
+                            "type": "string"
+                          },
+                          "minItems": 1
+                        },
+                        "allowedChildTemplates": {
+                          "type": "array",
+                          "items": {
+                            "type": "string",
+                            "format": "uuid",
+                            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+                          }
+                        },
+                        "idleTimeoutSeconds": {
                           "type": "integer",
                           "exclusiveMinimum": 0,
                           "maximum": 2147483647
                         },
-                        {
-                          "type": "null"
-                        }
-                      ]
-                    },
-                    "entrypoint": {
-                      "type": "array",
-                      "items": [
-                        {
+                        "status": {
                           "type": "string",
-                          "pattern": "\\S"
-                        }
-                      ],
-                      "additionalItems": {
-                        "type": "string"
-                      },
-                      "minItems": 1
-                    },
-                    "stateDir": {
-                      "type": "string",
-                      "maxLength": 4095,
-                      "pattern": "^(?:\\/[A-Za-z0-9._-]{1,255})+$"
-                    },
-                    "allowedChildTemplates": {
-                      "type": "array",
-                      "items": {
-                        "type": "string",
-                        "format": "uuid",
-                        "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
-                      }
-                    },
-                    "idleTimeoutSeconds": {
-                      "type": "integer",
-                      "exclusiveMinimum": 0,
-                      "maximum": 2147483647
-                    },
-                    "status": {
-                      "type": "string",
-                      "enum": [
-                        "sleeping",
-                        "waking",
-                        "running",
-                        "draining",
-                        "error",
-                        "archived"
-                      ]
-                    },
-                    "activeSandboxId": {
-                      "anyOf": [
-                        {
-                          "type": "string",
-                          "format": "uuid",
-                          "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+                          "enum": [
+                            "sleeping",
+                            "waking",
+                            "running",
+                            "draining",
+                            "error",
+                            "archived"
+                          ]
                         },
-                        {
-                          "type": "null"
-                        }
-                      ]
-                    },
-                    "generation": {
-                      "type": "integer",
-                      "minimum": 0,
-                      "maximum": 2147483647
-                    },
-                    "lastEventAt": {
-                      "anyOf": [
-                        {
+                        "activeSandboxId": {
+                          "anyOf": [
+                            {
+                              "type": "string",
+                              "format": "uuid",
+                              "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
+                        "generation": {
+                          "type": "integer",
+                          "minimum": 0,
+                          "maximum": 2147483647
+                        },
+                        "lastEventAt": {
+                          "anyOf": [
+                            {
+                              "type": "string",
+                              "format": "date-time",
+                              "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
+                        "createdAt": {
                           "type": "string",
                           "format": "date-time",
                           "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$"
                         },
-                        {
-                          "type": "null"
+                        "updatedAt": {
+                          "type": "string",
+                          "format": "date-time",
+                          "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$"
+                        },
+                        "provider": {
+                          "type": "string",
+                          "enum": [
+                            "modal"
+                          ]
+                        },
+                        "goldenId": {
+                          "anyOf": [
+                            {
+                              "type": "string",
+                              "format": "uuid",
+                              "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
+                        "templateId": {
+                          "anyOf": [
+                            {
+                              "type": "string",
+                              "format": "uuid",
+                              "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
+                        "templateRevision": {
+                          "anyOf": [
+                            {
+                              "type": "integer",
+                              "exclusiveMinimum": 0,
+                              "maximum": 2147483647
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
+                        "stateDir": {
+                          "type": "string",
+                          "maxLength": 4095,
+                          "allOf": [
+                            {
+                              "type": "string",
+                              "pattern": "^(?:\\/[A-Za-z0-9._-]{1,255})+$"
+                            },
+                            {
+                              "type": "string",
+                              "pattern": "^(?!.*\\/\\.{1,2}(?:\\/|$))"
+                            },
+                            {
+                              "type": "string",
+                              "pattern": "^(?!\\/bin(?:\\/|$)|\\/dev(?:\\/|$)|\\/etc(?:\\/|$)|\\/home\\/user(?:\\/|$)|\\/home$|\\/lib(?:\\/|$)|\\/lib64(?:\\/|$)|\\/opt\\/armada(?:\\/|$)|\\/opt$|\\/proc(?:\\/|$)|\\/run(?:\\/|$)|\\/sbin(?:\\/|$)|\\/sys(?:\\/|$)|\\/usr(?:\\/|$))"
+                            }
+                          ]
                         }
-                      ]
+                      },
+                      "required": [
+                        "orgSubscriptionAccess",
+                        "modelAccountIds",
+                        "id",
+                        "orgId",
+                        "ownerId",
+                        "externalRef",
+                        "entrypoint",
+                        "allowedChildTemplates",
+                        "idleTimeoutSeconds",
+                        "status",
+                        "activeSandboxId",
+                        "generation",
+                        "lastEventAt",
+                        "createdAt",
+                        "updatedAt",
+                        "provider",
+                        "goldenId",
+                        "templateId",
+                        "templateRevision",
+                        "stateDir"
+                      ],
+                      "additionalProperties": false
                     },
-                    "createdAt": {
-                      "type": "string",
-                      "format": "date-time",
-                      "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$"
-                    },
-                    "updatedAt": {
-                      "type": "string",
-                      "format": "date-time",
-                      "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$"
+                    {
+                      "type": "object",
+                      "properties": {
+                        "orgSubscriptionAccess": {
+                          "default": false,
+                          "type": "boolean"
+                        },
+                        "modelAccountIds": {
+                          "default": [],
+                          "maxItems": 8,
+                          "type": "array",
+                          "items": {
+                            "type": "string",
+                            "format": "uuid",
+                            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+                          }
+                        },
+                        "id": {
+                          "type": "string",
+                          "format": "uuid",
+                          "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+                        },
+                        "orgId": {
+                          "type": "string",
+                          "format": "uuid",
+                          "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+                        },
+                        "ownerId": {
+                          "type": "string",
+                          "format": "uuid",
+                          "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+                        },
+                        "externalRef": {
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 200,
+                          "pattern": "^[^\\x00-\\x1f\\x7f-\\x9f]+(?![\\s\\S])"
+                        },
+                        "entrypoint": {
+                          "type": "array",
+                          "items": [
+                            {
+                              "type": "string",
+                              "pattern": "\\S"
+                            }
+                          ],
+                          "additionalItems": {
+                            "type": "string"
+                          },
+                          "minItems": 1
+                        },
+                        "allowedChildTemplates": {
+                          "type": "array",
+                          "items": {
+                            "type": "string",
+                            "format": "uuid",
+                            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+                          }
+                        },
+                        "idleTimeoutSeconds": {
+                          "type": "integer",
+                          "exclusiveMinimum": 0,
+                          "maximum": 2147483647
+                        },
+                        "status": {
+                          "type": "string",
+                          "enum": [
+                            "sleeping",
+                            "waking",
+                            "running",
+                            "draining",
+                            "error",
+                            "archived"
+                          ]
+                        },
+                        "activeSandboxId": {
+                          "anyOf": [
+                            {
+                              "type": "string",
+                              "format": "uuid",
+                              "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
+                        "generation": {
+                          "type": "integer",
+                          "minimum": 0,
+                          "maximum": 2147483647
+                        },
+                        "lastEventAt": {
+                          "anyOf": [
+                            {
+                              "type": "string",
+                              "format": "date-time",
+                              "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
+                        "createdAt": {
+                          "type": "string",
+                          "format": "date-time",
+                          "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$"
+                        },
+                        "updatedAt": {
+                          "type": "string",
+                          "format": "date-time",
+                          "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$"
+                        },
+                        "provider": {
+                          "type": "string",
+                          "enum": [
+                            "docker"
+                          ]
+                        },
+                        "goldenId": {
+                          "type": "null"
+                        },
+                        "templateId": {
+                          "type": "string",
+                          "format": "uuid",
+                          "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+                        },
+                        "templateRevision": {
+                          "type": "integer",
+                          "exclusiveMinimum": 0,
+                          "maximum": 2147483647
+                        },
+                        "stateDir": {
+                          "type": "string",
+                          "maxLength": 4095,
+                          "allOf": [
+                            {
+                              "type": "string",
+                              "pattern": "^(?:\\/[A-Za-z0-9._-]{1,255})+$"
+                            },
+                            {
+                              "type": "string",
+                              "pattern": "^(?!.*\\/\\.{1,2}(?:\\/|$))"
+                            },
+                            {
+                              "type": "string",
+                              "pattern": "^(?!\\/bin(?:\\/|$)|\\/dev(?:\\/|$)|\\/etc(?:\\/|$)|\\/home\\/user(?:\\/|$)|\\/home$|\\/lib(?:\\/|$)|\\/lib64(?:\\/|$)|\\/opt\\/armada(?:\\/|$)|\\/opt$|\\/proc(?:\\/|$)|\\/run(?:\\/|$)|\\/sbin(?:\\/|$)|\\/sys(?:\\/|$)|\\/usr(?:\\/|$))"
+                            },
+                            {
+                              "type": "string",
+                              "pattern": "^(?!\\/tmp(?:\\/|$)|\\/var\\/tmp(?:\\/|$)|\\/var$|\\/var\\/run(?:\\/|$)|\\/var\\/lock(?:\\/|$)|\\/root(?:\\/|$)|\\/\\.dockerenv(?:\\/|$))"
+                            }
+                          ],
+                          "description": "Normalized absolute path. Avoid overlap with /bin, /dev, /etc, /home/user, /lib, /lib64, /opt/armada, /proc, /run, /sbin, /sys, /usr, /tmp, /var/tmp, /var/run, /var/lock, /root, /.dockerenv."
+                        }
+                      },
+                      "required": [
+                        "orgSubscriptionAccess",
+                        "modelAccountIds",
+                        "id",
+                        "orgId",
+                        "ownerId",
+                        "externalRef",
+                        "entrypoint",
+                        "allowedChildTemplates",
+                        "idleTimeoutSeconds",
+                        "status",
+                        "activeSandboxId",
+                        "generation",
+                        "lastEventAt",
+                        "createdAt",
+                        "updatedAt",
+                        "provider",
+                        "goldenId",
+                        "templateId",
+                        "templateRevision",
+                        "stateDir"
+                      ],
+                      "additionalProperties": false
                     }
-                  },
-                  "required": [
-                    "orgSubscriptionAccess",
-                    "modelAccountIds",
-                    "id",
-                    "orgId",
-                    "ownerId",
-                    "externalRef",
-                    "provider",
-                    "goldenId",
-                    "templateId",
-                    "templateRevision",
-                    "entrypoint",
-                    "stateDir",
-                    "allowedChildTemplates",
-                    "idleTimeoutSeconds",
-                    "status",
-                    "activeSandboxId",
-                    "generation",
-                    "lastEventAt",
-                    "createdAt",
-                    "updatedAt"
-                  ],
-                  "additionalProperties": false
+                  ]
                 }
               }
             }
@@ -17057,7 +17963,7 @@
     "/api/v1/durable-agents/{id}/image": {
       "post": {
         "operationId": "durable_agents_{id}_image",
-        "description": "Owner only: move a detached, idle durable agent that is sleeping, or in error after a failed start, to another revision of its template or another golden in the same Modal workspace, app and environment. Status, state volume, identity and settings are kept; the next event wakes it from the new image. Set allowDefinitionChange to accept a revision whose secrets, variables, model or reasoning effort differ; the owner must be able to use the target's secrets and variables. Swap expected and target to roll back.",
+        "description": "The owner can move an idle, detached agent in sleeping or error to another revision of its template, or change a Modal golden. Keep the same Docker host installation or Modal workspace, app and environment. The next wake uses the new image with the same state and identity. Set allowDefinitionChange to accept changes to secrets, variables, model or reasoning effort. The owner needs access to target secrets and variables. Swap expected and target to roll back.",
         "security": [
           {
             "serviceToken": []
@@ -17212,192 +18118,388 @@
               "application/json": {
                 "schema": {
                   "$schema": "http://json-schema.org/draft-07/schema#",
-                  "type": "object",
-                  "properties": {
-                    "orgSubscriptionAccess": {
-                      "default": false,
-                      "type": "boolean"
-                    },
-                    "modelAccountIds": {
-                      "default": [],
-                      "maxItems": 8,
-                      "type": "array",
-                      "items": {
-                        "type": "string",
-                        "format": "uuid",
-                        "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
-                      }
-                    },
-                    "id": {
-                      "type": "string",
-                      "format": "uuid",
-                      "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
-                    },
-                    "orgId": {
-                      "type": "string",
-                      "format": "uuid",
-                      "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
-                    },
-                    "ownerId": {
-                      "type": "string",
-                      "format": "uuid",
-                      "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
-                    },
-                    "externalRef": {
-                      "type": "string",
-                      "minLength": 1,
-                      "maxLength": 200,
-                      "pattern": "^[^\\x00-\\x1f\\x7f-\\x9f]+(?![\\s\\S])"
-                    },
-                    "provider": {
-                      "type": "string",
-                      "enum": [
-                        "boat",
-                        "modal",
-                        "docker"
-                      ]
-                    },
-                    "goldenId": {
-                      "anyOf": [
-                        {
+                  "oneOf": [
+                    {
+                      "type": "object",
+                      "properties": {
+                        "orgSubscriptionAccess": {
+                          "default": false,
+                          "type": "boolean"
+                        },
+                        "modelAccountIds": {
+                          "default": [],
+                          "maxItems": 8,
+                          "type": "array",
+                          "items": {
+                            "type": "string",
+                            "format": "uuid",
+                            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+                          }
+                        },
+                        "id": {
                           "type": "string",
                           "format": "uuid",
                           "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
                         },
-                        {
-                          "type": "null"
-                        }
-                      ]
-                    },
-                    "templateId": {
-                      "anyOf": [
-                        {
+                        "orgId": {
                           "type": "string",
                           "format": "uuid",
                           "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
                         },
-                        {
-                          "type": "null"
-                        }
-                      ]
-                    },
-                    "templateRevision": {
-                      "anyOf": [
-                        {
+                        "ownerId": {
+                          "type": "string",
+                          "format": "uuid",
+                          "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+                        },
+                        "externalRef": {
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 200,
+                          "pattern": "^[^\\x00-\\x1f\\x7f-\\x9f]+(?![\\s\\S])"
+                        },
+                        "entrypoint": {
+                          "type": "array",
+                          "items": [
+                            {
+                              "type": "string",
+                              "pattern": "\\S"
+                            }
+                          ],
+                          "additionalItems": {
+                            "type": "string"
+                          },
+                          "minItems": 1
+                        },
+                        "allowedChildTemplates": {
+                          "type": "array",
+                          "items": {
+                            "type": "string",
+                            "format": "uuid",
+                            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+                          }
+                        },
+                        "idleTimeoutSeconds": {
                           "type": "integer",
                           "exclusiveMinimum": 0,
                           "maximum": 2147483647
                         },
-                        {
-                          "type": "null"
-                        }
-                      ]
-                    },
-                    "entrypoint": {
-                      "type": "array",
-                      "items": [
-                        {
+                        "status": {
                           "type": "string",
-                          "pattern": "\\S"
-                        }
-                      ],
-                      "additionalItems": {
-                        "type": "string"
-                      },
-                      "minItems": 1
-                    },
-                    "stateDir": {
-                      "type": "string",
-                      "maxLength": 4095,
-                      "pattern": "^(?:\\/[A-Za-z0-9._-]{1,255})+$"
-                    },
-                    "allowedChildTemplates": {
-                      "type": "array",
-                      "items": {
-                        "type": "string",
-                        "format": "uuid",
-                        "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
-                      }
-                    },
-                    "idleTimeoutSeconds": {
-                      "type": "integer",
-                      "exclusiveMinimum": 0,
-                      "maximum": 2147483647
-                    },
-                    "status": {
-                      "type": "string",
-                      "enum": [
-                        "sleeping",
-                        "waking",
-                        "running",
-                        "draining",
-                        "error",
-                        "archived"
-                      ]
-                    },
-                    "activeSandboxId": {
-                      "anyOf": [
-                        {
-                          "type": "string",
-                          "format": "uuid",
-                          "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+                          "enum": [
+                            "sleeping",
+                            "waking",
+                            "running",
+                            "draining",
+                            "error",
+                            "archived"
+                          ]
                         },
-                        {
-                          "type": "null"
-                        }
-                      ]
-                    },
-                    "generation": {
-                      "type": "integer",
-                      "minimum": 0,
-                      "maximum": 2147483647
-                    },
-                    "lastEventAt": {
-                      "anyOf": [
-                        {
+                        "activeSandboxId": {
+                          "anyOf": [
+                            {
+                              "type": "string",
+                              "format": "uuid",
+                              "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
+                        "generation": {
+                          "type": "integer",
+                          "minimum": 0,
+                          "maximum": 2147483647
+                        },
+                        "lastEventAt": {
+                          "anyOf": [
+                            {
+                              "type": "string",
+                              "format": "date-time",
+                              "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
+                        "createdAt": {
                           "type": "string",
                           "format": "date-time",
                           "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$"
                         },
-                        {
-                          "type": "null"
+                        "updatedAt": {
+                          "type": "string",
+                          "format": "date-time",
+                          "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$"
+                        },
+                        "provider": {
+                          "type": "string",
+                          "enum": [
+                            "modal"
+                          ]
+                        },
+                        "goldenId": {
+                          "anyOf": [
+                            {
+                              "type": "string",
+                              "format": "uuid",
+                              "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
+                        "templateId": {
+                          "anyOf": [
+                            {
+                              "type": "string",
+                              "format": "uuid",
+                              "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
+                        "templateRevision": {
+                          "anyOf": [
+                            {
+                              "type": "integer",
+                              "exclusiveMinimum": 0,
+                              "maximum": 2147483647
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
+                        "stateDir": {
+                          "type": "string",
+                          "maxLength": 4095,
+                          "allOf": [
+                            {
+                              "type": "string",
+                              "pattern": "^(?:\\/[A-Za-z0-9._-]{1,255})+$"
+                            },
+                            {
+                              "type": "string",
+                              "pattern": "^(?!.*\\/\\.{1,2}(?:\\/|$))"
+                            },
+                            {
+                              "type": "string",
+                              "pattern": "^(?!\\/bin(?:\\/|$)|\\/dev(?:\\/|$)|\\/etc(?:\\/|$)|\\/home\\/user(?:\\/|$)|\\/home$|\\/lib(?:\\/|$)|\\/lib64(?:\\/|$)|\\/opt\\/armada(?:\\/|$)|\\/opt$|\\/proc(?:\\/|$)|\\/run(?:\\/|$)|\\/sbin(?:\\/|$)|\\/sys(?:\\/|$)|\\/usr(?:\\/|$))"
+                            }
+                          ]
                         }
-                      ]
+                      },
+                      "required": [
+                        "orgSubscriptionAccess",
+                        "modelAccountIds",
+                        "id",
+                        "orgId",
+                        "ownerId",
+                        "externalRef",
+                        "entrypoint",
+                        "allowedChildTemplates",
+                        "idleTimeoutSeconds",
+                        "status",
+                        "activeSandboxId",
+                        "generation",
+                        "lastEventAt",
+                        "createdAt",
+                        "updatedAt",
+                        "provider",
+                        "goldenId",
+                        "templateId",
+                        "templateRevision",
+                        "stateDir"
+                      ],
+                      "additionalProperties": false
                     },
-                    "createdAt": {
-                      "type": "string",
-                      "format": "date-time",
-                      "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$"
-                    },
-                    "updatedAt": {
-                      "type": "string",
-                      "format": "date-time",
-                      "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$"
+                    {
+                      "type": "object",
+                      "properties": {
+                        "orgSubscriptionAccess": {
+                          "default": false,
+                          "type": "boolean"
+                        },
+                        "modelAccountIds": {
+                          "default": [],
+                          "maxItems": 8,
+                          "type": "array",
+                          "items": {
+                            "type": "string",
+                            "format": "uuid",
+                            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+                          }
+                        },
+                        "id": {
+                          "type": "string",
+                          "format": "uuid",
+                          "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+                        },
+                        "orgId": {
+                          "type": "string",
+                          "format": "uuid",
+                          "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+                        },
+                        "ownerId": {
+                          "type": "string",
+                          "format": "uuid",
+                          "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+                        },
+                        "externalRef": {
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 200,
+                          "pattern": "^[^\\x00-\\x1f\\x7f-\\x9f]+(?![\\s\\S])"
+                        },
+                        "entrypoint": {
+                          "type": "array",
+                          "items": [
+                            {
+                              "type": "string",
+                              "pattern": "\\S"
+                            }
+                          ],
+                          "additionalItems": {
+                            "type": "string"
+                          },
+                          "minItems": 1
+                        },
+                        "allowedChildTemplates": {
+                          "type": "array",
+                          "items": {
+                            "type": "string",
+                            "format": "uuid",
+                            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+                          }
+                        },
+                        "idleTimeoutSeconds": {
+                          "type": "integer",
+                          "exclusiveMinimum": 0,
+                          "maximum": 2147483647
+                        },
+                        "status": {
+                          "type": "string",
+                          "enum": [
+                            "sleeping",
+                            "waking",
+                            "running",
+                            "draining",
+                            "error",
+                            "archived"
+                          ]
+                        },
+                        "activeSandboxId": {
+                          "anyOf": [
+                            {
+                              "type": "string",
+                              "format": "uuid",
+                              "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
+                        "generation": {
+                          "type": "integer",
+                          "minimum": 0,
+                          "maximum": 2147483647
+                        },
+                        "lastEventAt": {
+                          "anyOf": [
+                            {
+                              "type": "string",
+                              "format": "date-time",
+                              "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
+                        "createdAt": {
+                          "type": "string",
+                          "format": "date-time",
+                          "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$"
+                        },
+                        "updatedAt": {
+                          "type": "string",
+                          "format": "date-time",
+                          "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$"
+                        },
+                        "provider": {
+                          "type": "string",
+                          "enum": [
+                            "docker"
+                          ]
+                        },
+                        "goldenId": {
+                          "type": "null"
+                        },
+                        "templateId": {
+                          "type": "string",
+                          "format": "uuid",
+                          "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+                        },
+                        "templateRevision": {
+                          "type": "integer",
+                          "exclusiveMinimum": 0,
+                          "maximum": 2147483647
+                        },
+                        "stateDir": {
+                          "type": "string",
+                          "maxLength": 4095,
+                          "allOf": [
+                            {
+                              "type": "string",
+                              "pattern": "^(?:\\/[A-Za-z0-9._-]{1,255})+$"
+                            },
+                            {
+                              "type": "string",
+                              "pattern": "^(?!.*\\/\\.{1,2}(?:\\/|$))"
+                            },
+                            {
+                              "type": "string",
+                              "pattern": "^(?!\\/bin(?:\\/|$)|\\/dev(?:\\/|$)|\\/etc(?:\\/|$)|\\/home\\/user(?:\\/|$)|\\/home$|\\/lib(?:\\/|$)|\\/lib64(?:\\/|$)|\\/opt\\/armada(?:\\/|$)|\\/opt$|\\/proc(?:\\/|$)|\\/run(?:\\/|$)|\\/sbin(?:\\/|$)|\\/sys(?:\\/|$)|\\/usr(?:\\/|$))"
+                            },
+                            {
+                              "type": "string",
+                              "pattern": "^(?!\\/tmp(?:\\/|$)|\\/var\\/tmp(?:\\/|$)|\\/var$|\\/var\\/run(?:\\/|$)|\\/var\\/lock(?:\\/|$)|\\/root(?:\\/|$)|\\/\\.dockerenv(?:\\/|$))"
+                            }
+                          ],
+                          "description": "Normalized absolute path. Avoid overlap with /bin, /dev, /etc, /home/user, /lib, /lib64, /opt/armada, /proc, /run, /sbin, /sys, /usr, /tmp, /var/tmp, /var/run, /var/lock, /root, /.dockerenv."
+                        }
+                      },
+                      "required": [
+                        "orgSubscriptionAccess",
+                        "modelAccountIds",
+                        "id",
+                        "orgId",
+                        "ownerId",
+                        "externalRef",
+                        "entrypoint",
+                        "allowedChildTemplates",
+                        "idleTimeoutSeconds",
+                        "status",
+                        "activeSandboxId",
+                        "generation",
+                        "lastEventAt",
+                        "createdAt",
+                        "updatedAt",
+                        "provider",
+                        "goldenId",
+                        "templateId",
+                        "templateRevision",
+                        "stateDir"
+                      ],
+                      "additionalProperties": false
                     }
-                  },
-                  "required": [
-                    "orgSubscriptionAccess",
-                    "modelAccountIds",
-                    "id",
-                    "orgId",
-                    "ownerId",
-                    "externalRef",
-                    "provider",
-                    "goldenId",
-                    "templateId",
-                    "templateRevision",
-                    "entrypoint",
-                    "stateDir",
-                    "allowedChildTemplates",
-                    "idleTimeoutSeconds",
-                    "status",
-                    "activeSandboxId",
-                    "generation",
-                    "lastEventAt",
-                    "createdAt",
-                    "updatedAt"
-                  ],
-                  "additionalProperties": false
+                  ]
                 }
               }
             }
@@ -17657,7 +18759,7 @@
     "/api/v1/durable-agents/{id}/archive": {
       "post": {
         "operationId": "durable_agents_{id}_archive",
-        "description": "Archive a durable agent in the selected organization and remove its state volume.",
+        "description": "Archive a durable agent and schedule permanent removal of its state volume.",
         "security": [
           {
             "serviceToken": []

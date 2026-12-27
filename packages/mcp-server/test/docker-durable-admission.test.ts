@@ -1,6 +1,5 @@
-import { describe, expect, onTestFinished, spyOn, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import { type DockerHostListResponse, MODEL_CATALOG, officialSandboxImage, type Sql } from "@armada/core";
-import * as registry from "@armada/core/machine-capabilities";
 import { encryptSecret } from "@armada/core/server";
 import { dockerMachineJobId } from "../../core/src/docker-host-job.ts";
 import { type Api, type Executor, type State, type Store, tick } from "../../docker-host/src/daemon.ts";
@@ -721,13 +720,6 @@ test("ordinary Docker reservations still require a native credential and version
 });
 
 async function launchFixture(snapshot = true, generation = 7) {
-  const capabilities = registry.capabilities;
-  // oxlint-disable-next-line landmines-testing/no-test-doubles -- Exercise real launch and enrolment before the Docker durableVolume cutover.
-  const stub = spyOn(registry, "capabilities").mockImplementation((provider) => {
-    const current = capabilities(provider);
-    return current.launchSource === "host" ? { ...current, durableVolume: true } : current;
-  });
-  onTestFinished(() => stub.mockRestore());
   const f = await capacityFixture(1, snapshot, generation);
   const { db, sql, jobs, actor, store, host, hosts, hostToken, poll } = f;
   const worker = crypto.randomUUID();

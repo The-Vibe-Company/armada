@@ -143,11 +143,21 @@ one-shot or secret-bearing sandboxes once their turn settles instead of holding 
 ## Durable agents
 
 Use the direct Armada server origin with a login bound to that server or with
-`ARMADA_URL` and a scoped token. Create a sleeping agent from a snapshot UUID or
-a launch template UUID on a provider with durable volumes (currently Modal).
+`ARMADA_URL` and a scoped token. Modal accepts a golden UUID or template UUID.
+Docker requires a template pinned to a trusted host installation. Follow the
+[counter quickstart](https://github.com/The-Vibe-Company/armada/blob/main/docs/durable-docker-quickstart.md)
+or [create a Docker template](https://github.com/The-Vibe-Company/armada/blob/main/docs/api/README.md#docker-templates-for-durable-agents)
+with `armada api templates/create -`. Put `hostId` and the optional ready local
+`snapshotId` in its definition. The [coordinator smoke](https://github.com/The-Vibe-Company/armada/blob/main/scripts/durable-docker-smoke/README.md)
+uses synthetic images. For a real snapshot, use the repository's `/home/user/<dir>` path.
+
+Check `armada host ls --org ORG_UUID --json` for placement and free capacity.
+An older daemon without volume support refuses creation. Upgrade it in place.
+The host operator can read state and runtime secrets. Keep credentials out of
+snapshots, arguments and logs. In this example both revisions include the actor.
 
 ```sh
-armada durable create --external-ref triage --provider modal --template-id TEMPLATE_UUID --entrypoint /usr/bin/node --entrypoint-arg /app/actor.mjs --org ORG_UUID --json
+armada durable create --external-ref triage --provider docker --template-id TEMPLATE_UUID --template-revision 1 --entrypoint node --entrypoint-arg /home/user/triage/actor.mjs --org ORG_UUID --json
 armada durable ls --org ORG_UUID --json
 armada durable get AGENT_UUID --org ORG_UUID --json
 armada durable image AGENT_UUID --template-revision 2 --expected-generation 0 --org ORG_UUID --json
@@ -166,9 +176,9 @@ locally. Template agents only move to an explicit revision of the same template
 with identical non-snapshot fields (add `--allow-definition-change`, API
 `allowDefinitionChange: true`, to accept a revision whose secrets, variables,
 model or reasoning effort changed; the owner must be able to use the target's
-secrets and variables, and other changed fields are refused by name), and golden agents only move golden-to-golden;
-the target snapshot must be ready, visible to the owner and in the same provider,
-Modal workspace, app and environment. No provider call or volume operation
+secrets and variables). Golden agents only move golden-to-golden.
+The target snapshot must be ready and visible to the owner. Keep the same Docker
+host installation or Modal workspace, app and environment. No provider call or volume operation
 happens — status and state stay intact, and the next wake boots the new image
 with the same state volume. Replaying when the agent already matches the target
 at the same generation is idempotent (HTTP 200); roll back by targeting the
@@ -180,7 +190,9 @@ same agent, organization, event body and saved key. Use `--payload -` with redir
 stdin for payloads that should stay out of arguments. A queue receipt gives the
 event ID and delivery status. With explicit authorization,
 `armada durable archive AGENT_UUID --yes --org ORG_UUID --json` archives the
-agent and schedules permanent deletion of its state volume.
+agent and schedules permanent deletion of its state volume. Keep the original
+Docker installation online until cleanup finishes. A missing initialized volume
+fails the wake. Rolling back the image cannot recover the lost state.
 
 ## Scheduled routines
 

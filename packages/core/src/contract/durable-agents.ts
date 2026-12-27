@@ -1,8 +1,8 @@
 import { z } from "zod";
 import { DEFAULT_DURABLE_IDLE_TIMEOUT_SECONDS, DEFAULT_DURABLE_STATE_DIR } from "../durable-agents.ts";
-import { assertDurableVolumeSupported, capabilities } from "../machine-capabilities.ts";
+import { durableStateDir, hostDurableStateDir } from "../durable-state-dir.ts";
+import { assertDurableVolumeSupported, durableProviders } from "../machine-capabilities.ts";
 import { CONTROL_BODY_MAX_BYTES } from "../public-control-routes.ts";
-import { SANDBOX_PLACEMENT_PROVIDERS } from "../sandbox-provider.ts";
 import { SANDBOX_STATUSES } from "../sandbox-statuses.ts";
 import { sandboxStatusErrors, stopSandboxErrors } from "./failures.ts";
 import type { Operation } from "./index.ts";
@@ -10,43 +10,17 @@ import { launchExternalRef } from "./launch.ts";
 import { modelRateLimitOutput } from "./sandbox.ts";
 
 export * from "../durable-agents.ts";
-export { assertDurableVolumeSupported };
+export { assertDurableVolumeSupported, durableStateDir };
 
 const id = z.uuid();
 const timestamp = z.iso.datetime({ offset: true });
-const provider = z
-  .enum(SANDBOX_PLACEMENT_PROVIDERS)
-  .refine((value) => capabilities(value).durableVolume, "Provider does not support durable volumes.");
+const goldenProvider = z.enum(durableProviders("golden"));
+const hostProvider = z.enum(durableProviders("host"));
 const externalRef = launchExternalRef.unwrap();
 const org = externalRef.regex(/\S/).describe("Organization slug or UUID.").optional();
 const idempotencyKey = z.string().regex(/^[A-Za-z0-9_-]{16,128}$/);
 const eventLabel = externalRef.max(128).regex(/\S/);
 const positiveInt = z.int32().positive();
-
-const reservedMounts = [
-  "/bin",
-  "/dev",
-  "/etc",
-  "/home/user",
-  "/lib",
-  "/lib64",
-  "/opt/armada",
-  "/proc",
-  "/run",
-  "/sbin",
-  "/sys",
-  "/usr",
-];
-export const durableStateDir = z
-  .string()
-  .max(4095)
-  .regex(/^(?:\/[A-Za-z0-9._-]{1,255})+$/, "Use an absolute POSIX path with nonempty components.")
-  .refine((path) => !path.split("/").some((part) => part === "." || part === ".."), "Use a normalized path.")
-  .refine(
-    (path) =>
-      !reservedMounts.some((root) => path === root || path.startsWith(`${root}/`) || root.startsWith(`${path}/`)),
-    "Choose a mount path outside system and Armada runtime directories.",
-  );
 
 const argument = z.string().refine((value) => !value.includes("\0"), "Arguments cannot contain NUL bytes.");
 const entrypoint = z.tuple([argument.regex(/\S/, "An executable is required.")], argument);
@@ -90,29 +64,26 @@ export type UpdateDurableAgentImageRequest = z.input<typeof updateDurableAgentIm
 const createFields = {
   ...accountFields,
   externalRef,
-  provider,
   entrypoint,
-  stateDir: durableStateDir.default(DEFAULT_DURABLE_STATE_DIR),
   allowedChildTemplates: z.array(id).default([]),
   idleTimeoutSeconds: positiveInt.default(DEFAULT_DURABLE_IDLE_TIMEOUT_SECONDS),
 };
+const goldenPlacement = { provider: goldenProvider, stateDir: durableStateDir.default(DEFAULT_DURABLE_STATE_DIR) };
+const hostPlacement = { provider: hostProvider, stateDir: hostDurableStateDir.default(DEFAULT_DURABLE_STATE_DIR) };
+const template = { templateId: id, templateRevision: positiveInt.optional() };
 export const createDurableAgentRequest = z.union([
-  z.strictObject({ ...createFields, goldenId: id }),
-  z.strictObject({ ...createFields, templateId: id, templateRevision: positiveInt.optional() }),
+  z.strictObject({ ...createFields, ...goldenPlacement, goldenId: id }),
+  z.strictObject({ ...createFields, ...goldenPlacement, ...template }),
+  z.strictObject({ ...createFields, ...hostPlacement, ...template }),
 ]);
 
-export const durableAgent = z.strictObject({
+const metadata = {
   ...accountFields,
   id,
   orgId: id,
   ownerId: id,
   externalRef,
-  provider,
-  goldenId: id.nullable(),
-  templateId: id.nullable(),
-  templateRevision: positiveInt.nullable(),
   entrypoint,
-  stateDir: durableStateDir,
   allowedChildTemplates: z.array(id),
   idleTimeoutSeconds: positiveInt,
   status: z.enum(["sleeping", "waking", "running", "draining", "error", "archived"]),
@@ -121,7 +92,25 @@ export const durableAgent = z.strictObject({
   lastEventAt: timestamp.nullable(),
   createdAt: timestamp,
   updatedAt: timestamp,
-});
+};
+export const durableAgent = z.discriminatedUnion("provider", [
+  z.strictObject({
+    ...metadata,
+    provider: goldenProvider,
+    goldenId: id.nullable(),
+    templateId: id.nullable(),
+    templateRevision: positiveInt.nullable(),
+    stateDir: durableStateDir,
+  }),
+  z.strictObject({
+    ...metadata,
+    provider: hostProvider,
+    goldenId: z.null(),
+    templateId: id,
+    templateRevision: positiveInt,
+    stateDir: hostDurableStateDir,
+  }),
+]);
 export type DurableAgent = z.infer<typeof durableAgent>;
 
 export const listDurableAgentsResponse = z.strictObject({ agents: z.array(durableAgent) });
@@ -190,7 +179,8 @@ export const durableAgentOperations = {
     output: durableAgent,
     successStatus: 201,
     readOnly: false,
-    description: "Create an organization-private durable agent from a golden or launch template.",
+    description:
+      "Create a sleeping durable agent from a Modal golden or a Modal or Docker launch template. Docker requires an online, capable host installation and returns 503 unavailable when placement is disabled.",
   },
   list: {
     ...orgOperation,
@@ -227,7 +217,7 @@ export const durableAgentOperations = {
     output: durableAgent,
     readOnly: false,
     description:
-      "Owner only: move a detached, idle durable agent that is sleeping, or in error after a failed start, to another revision of its template or another golden in the same Modal workspace, app and environment. Status, state volume, identity and settings are kept; the next event wakes it from the new image. Set allowDefinitionChange to accept a revision whose secrets, variables, model or reasoning effort differ; the owner must be able to use the target's secrets and variables. Swap expected and target to roll back.",
+      "The owner can move an idle, detached agent in sleeping or error to another revision of its template, or change a Modal golden. Keep the same Docker host installation or Modal workspace, app and environment. The next wake uses the new image with the same state and identity. Set allowDefinitionChange to accept changes to secrets, variables, model or reasoning effort. The owner needs access to target secrets and variables. Swap expected and target to roll back.",
   },
   enqueueEvent: {
     ...orgOperation,
@@ -246,7 +236,7 @@ export const durableAgentOperations = {
     output: archiveDurableAgentResponse,
     readOnly: false,
     destructive: true,
-    description: "Archive a durable agent in the selected organization and remove its state volume.",
+    description: "Archive a durable agent and schedule permanent removal of its state volume.",
   },
   selfAlarm: {
     ...selfOperation,

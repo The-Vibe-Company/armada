@@ -22,5 +22,5 @@ export async function archiveDurableAgent(_previous: ActionResult | null, data: 
   }
   revalidatePath("/durable-agents");
   revalidatePath(`/durable-agents/${id}`);
-  return done("Durable agent archived. Its sandbox stops and its state volume is removed.");
+  return done("Durable agent archived. Sandbox shutdown and permanent volume deletion are scheduled.");
 }

@@ -31,13 +31,13 @@ const agent: DurableAgent = {
   updatedAt: timestamp,
 };
 
-const templateAgent: DurableAgent = {
+const templateAgent = {
   ...agent,
   goldenId: null,
   templateId: source,
   templateRevision: 2,
   generation: 4,
-};
+} satisfies DurableAgent;
 
 type RequestRecord = {
   url: string;
@@ -84,6 +84,14 @@ async function runDurable(
 }
 
 const create = ["create", "--external-ref", "triage", "--provider", "modal", "--entrypoint", "/usr/bin/node"];
+const dockerCreate = ["create", "--external-ref", "counter", "--provider", "docker", "--entrypoint", "node"];
+const dockerAgent = {
+  ...templateAgent,
+  provider: "docker",
+  externalRef: "counter",
+  entrypoint: ["node", "/home/user/counter/actor.mjs"],
+  generation: 0,
+} satisfies DurableAgent;
 const key = "saved-event-key-0001";
 const send = ["send", id, "--type", "task", "--idempotency-key", key];
 
@@ -145,7 +153,33 @@ test.each([
       entrypoint: ["/usr/bin/node", "--worker", ""],
     },
   ],
-  [["ls"], "GET", "", undefined, { agents: [agent] }],
+  [
+    [
+      ...dockerCreate,
+      "--template-id",
+      source,
+      "--template-revision",
+      "2",
+      "--entrypoint-arg",
+      dockerAgent.entrypoint[1],
+    ],
+    "POST",
+    "",
+    {
+      externalRef: "counter",
+      provider: "docker",
+      templateId: source,
+      templateRevision: 2,
+      entrypoint: dockerAgent.entrypoint,
+      stateDir: agent.stateDir,
+      idleTimeoutSeconds: 45,
+      allowedChildTemplates: [],
+      orgSubscriptionAccess: false,
+      modelAccountIds: [],
+    },
+    dockerAgent,
+  ],
+  [["ls"], "GET", "", undefined, { agents: [agent, dockerAgent] }],
   [["get", id], "GET", `/${id}`, undefined, agent],
   [
     [...send, "--payload", "-"],
@@ -325,6 +359,9 @@ test.each([
   ["image", id, "--golden", nextSource, "--expected-generation", "0", "--yes"],
   [...send, "--payload", "not-json"],
   [...create, "--golden-id", source, "--template-id", source],
+  [...dockerCreate, "--golden-id", source],
+  [...dockerCreate, "--template-id", source, "--state-dir", "/root/data"],
+  [...dockerCreate, "--template-id", source, "--state-dir", "/tmp/state"],
 ])("rejects invalid arguments %j without making a request", async (...args) => {
   const result = await runDurable([...args, "--json"]);
   expect(result.code).toBe(2);

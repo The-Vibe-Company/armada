@@ -1,7 +1,7 @@
 # Docker hosts and placement
 
 Docker hosts support normal dashboard/API/CLI launch, follow-up and retained
-stop/resume, plus host-local snapshot builds. See the
+stop/resume, host-local snapshot builds and [durable agents](#durable-agents-on-one-installation). See the
 [user quickstart](own-machine-quickstart.md) for the current path.
 Machine lifecycle is the dial-out host daemon; enrolment, health, prompt and
 journal use the existing Armada runtime channel. No inbound host port, Docker
@@ -87,7 +87,46 @@ Host-only opt-in retains normal list/status/logs/stop/delete without admitting n
 placement. A request field cannot enable placement. Docker launches use a
 host-bound source.
 
-### Normal dashboard/API/CLI launch
+## Durable agents on one installation
+
+Start with the [counter quickstart](durable-docker-quickstart.md) or
+[create a template with a ready local snapshot](api/README.md#docker-templates-for-durable-agents).
+Check `placement: true` and `resources.capacity > running` in `armada host ls --json`.
+Both the daemon and the sandbox need trusted HTTPS access to the direct server.
+The host template selects the official image when `snapshotId` is omitted.
+The entrypoint must exist in the image or run self-contained code. A repository
+file lives under `/home/user/<dir>`. The actor needs no native conversation account.
+
+**Trust the machine operator and the actor code.** Anyone controlling Docker
+can inspect the process, its environment and the local state volume. Use
+reviewed templates, grant only the needed accounts and bind secrets by reference.
+The runtime receives the actor token and authorized secrets at enrolment.
+Keep credentials out of snapshots, entrypoint arguments, labels, state files
+and logs. The public agent receipt omits host pins, volume names and credentials.
+
+The daemon advertises `x-armada-durable-volume: 1` on authenticated polls.
+Protocol compatibility alone does not establish support. An older daemon
+without this capability receives no durable volume jobs, including deletion.
+Agent creation returns `400 invalid` in that case, or `503 unavailable` if
+server placement is disabled. Upgrade the existing installation in place.
+
+Each wake gets a disposable sandbox and home directory. A separate local
+volume belongs to the installation, host and agent. The daemon checks ownership
+and mounts it with `volume-nocopy` for UID/GID 1000 at `ARMADA_STATE_DIR`
+(default `/var/lib/armada-state`). Never mount over system paths or HOME.
+Only one backing sandbox may write at a time. Sleep, expiry and ordinary
+cleanup preserve this volume. Snapshots, outputs and recovery archives provide
+no state backup. Missing initialized state fails the wake. A replacement
+installation cannot adopt the volume or receive the agent through an image update.
+
+For an [update or rollback](api/README.md#change-a-durable-agents-image), use a
+revision of the same template on the same installation. Before uninstalling,
+archive agents with authorization and let the original daemon confirm removal
+of each backing sandbox and volume. An archive receipt confirms scheduling only.
+Keep the registration and journal intact through outages. For isolated verification,
+see the [coordinator smoke](../scripts/durable-docker-smoke/README.md).
+
+## Normal dashboard/API/CLI launch
 
 `POST /api/v1/sandbox/launch` accepts the existing dashboard body:
 

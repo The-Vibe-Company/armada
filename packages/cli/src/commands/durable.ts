@@ -15,7 +15,7 @@ import type { Command } from "./command.ts";
 
 const commonUsage = "[--org NAME|UUID] [--json]";
 const usage = {
-  create: `armada durable create --external-ref REF --provider modal (--golden-id UUID | --template-id UUID [--template-revision N]) --entrypoint EXECUTABLE [--entrypoint-arg ARG] [--state-dir PATH] [--idle-timeout-seconds N] [--allow-child-template UUID] ${commonUsage}`,
+  create: `armada durable create --external-ref REF (--provider modal --golden-id UUID | --provider modal|docker --template-id UUID [--template-revision N]) --entrypoint EXECUTABLE [--entrypoint-arg ARG] [--state-dir PATH] [--idle-timeout-seconds N] [--allow-child-template UUID] ${commonUsage}`,
   ls: `armada durable ls ${commonUsage}`,
   get: `armada durable get ID ${commonUsage}`,
   image: `armada durable image ID (--template-revision N [--allow-definition-change] | --golden GOLDEN_ID) --expected-generation G ${commonUsage}`,
@@ -185,20 +185,22 @@ export default {
   help: `Usage: armada durable <command> [arguments]
 Manage durable agents on the direct Armada server.
 
-  create   Register an agent from a snapshot or launch template.
+  create   Register an agent from a Modal snapshot or a Modal or Docker template.
   ls       List agents in the selected organization.
   get      Read an agent by UUID.
   image    Change a sleeping or failed agent's template revision or snapshot.
   send     Queue an event for an agent.
-  archive  Archive an agent and remove its state volume.
+  archive  Archive an agent and schedule deletion of its state volume.
 
 Run armada durable <command> --help for options.
 `,
   subcommandHelp: {
     "durable create": `Usage: ${usage.create}
-Create a sleeping agent on a provider with durable volumes (currently Modal).
+Create a sleeping agent. Docker requires a template pinned to a trusted host
+with durable volume support. Only Modal accepts --golden-id.
 Use --entrypoint for the executable and repeat --entrypoint-arg for each
-argument in order. For an empty argument, use --entrypoint-arg=''.
+argument in order. For a Docker snapshot, a repository file is under
+/home/user/<dir>. Keep secrets out of arguments. Use --entrypoint-arg='' for an empty argument.
 You may repeat --allow-child-template.
 Omit --template-revision to use the current published revision.
 `,
@@ -210,9 +212,9 @@ Read metadata for the given durable agent UUID. Use --json for all fields.
 `,
     "durable image": `Usage: ${usage.image}
 Move a fully detached, idle durable agent (sleeping, or in error after a failed
-startup to enable rollback) to another revision of its template
-(--template-revision) or another snapshot (--golden) in the same Modal
-workspace, app and environment, preserving its status, state volume and
+startup) to another revision of its template (--template-revision) or another
+Modal snapshot (--golden). Keep the original Docker host installation or Modal
+workspace, app and environment. The agent keeps its status, state volume and
 identity. Owner-only. --expected-generation is required for compare-and-set.
 Pass --allow-definition-change to accept a template revision whose secrets,
 variables, model or reasoning effort differ; the next wake applies them. The

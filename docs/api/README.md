@@ -392,13 +392,60 @@ Durable agent routes run on the direct Armada server origin and accept an option
 
 | Route | Purpose |
 | --- | --- |
-| `POST /api/v1/durable-agents` | Create a sleeping durable agent from a snapshot (`goldenId`) or launch template (`templateId`, optional `templateRevision`). |
+| `POST /api/v1/durable-agents` | Create a sleeping agent from a Modal golden (`goldenId`) or a Modal or Docker template (`templateId`, optional `templateRevision`). |
 | `GET /api/v1/durable-agents` | List durable agents in the selected organization. |
 | `GET /api/v1/durable-agents/{id}` | Read durable agent metadata. |
 | `POST /api/v1/durable-agents/{id}/accounts` | Update `orgSubscriptionAccess` or `modelAccountIds` for the next wake (owner or org admin). |
 | `POST /api/v1/durable-agents/{id}/image` | Move a fully detached, idle agent (sleeping, or in `error` after a failed startup) to another template revision or snapshot without losing its status, volume, identity or state (owner only). |
 | `POST /api/v1/durable-agents/{id}/events` | Queue an idempotent event (`type`, `payload`, `idempotencyKey`). |
 | `POST /api/v1/durable-agents/{id}/archive` | Archive an agent and schedule permanent deletion of its state volume. |
+
+### Docker templates for durable agents
+
+Follow the [counter quickstart](../durable-docker-quickstart.md) for a self-contained
+actor on the official image. For repository code, choose a [trusted Docker installation](../docker-host-daemon.md#durable-agents-on-one-installation)
+with placement enabled, a current daemon, free capacity and outbound HTTPS to Armada.
+Build a [host-local snapshot](../docker-snapshots.md) with the actor and its dependencies.
+Wait for `ready`. The repository checkout is `/home/user/<dir>`.
+
+For a checkout named `counter`, send this body to `POST /api/v1/templates/create`
+(or `armada api templates/create -` on stdin), substituting the three UUIDs.
+
+```json
+{
+  "org": "ORG_UUID", "name": "counter", "scope": "personal",
+  "definition": { "provider": "docker", "hostId": "HOST_UUID", "snapshotId": "SNAPSHOT_UUID", "harness": "codex" }
+}
+```
+
+Use the returned `item.id` and `item.currentRevision` in `POST /api/v1/durable-agents?org=ORG_UUID`.
+Omitting `templateRevision` pins the current published revision at creation.
+
+```json
+{
+  "externalRef": "counter", "provider": "docker", "templateId": "TEMPLATE_UUID",
+  "templateRevision": 1, "entrypoint": ["node", "/home/user/counter/actor.mjs"]
+}
+```
+
+HTTP 201 returns sleeping metadata with `goldenId: null`. The executable must
+run as UID 1000. Listen on `127.0.0.1` at `ARMADA_ACTOR_PORT`, serve `GET /health`,
+`POST /events` and `POST /drain`, and persist changes under `ARMADA_STATE_DIR`
+before acknowledging events with 2xx. No native model account is required.
+Organization members can read the entrypoint. Keep credentials out of arguments,
+snapshots, state and logs. The host operator can inspect the process and volume.
+
+Boat, Docker goldens, direct host or snapshot fields on the agent, an old daemon
+without volume support, and unsafe `stateDir` values such as `/tmp/state` or
+`/root/data` return `400 invalid`. A missing, inaccessible or offline source
+returns `404 not_found`, a draining host `409 conflict`, and disabled placement
+`503 unavailable`. The server inserts no agent on these refusals.
+
+The state volume stays on this installation. A missing initialized volume fails
+the wake. Armada provides no automatic replacement, backup or migration.
+Archiving schedules permanent deletion. Keep the installation online through
+cleanup. The [coordinator smoke](../../scripts/durable-docker-smoke/README.md)
+uses synthetic images to exercise revision changes and isolation.
 
 ### Child completion event
 
@@ -433,23 +480,24 @@ Send `POST /api/v1/durable-agents/{id}/image?org=<org>` with `expectedGeneration
 }
 ```
 
-For a snapshot-backed agent, pass `{"goldenId":"<current UUID>"}` in `expected` and `{"goldenId":"<target UUID>"}` in `target`. The response returns the updated `DurableAgent` metadata (the actor token hash and volume name are never returned).
+For a Modal golden-backed agent, pass `{"goldenId":"<current UUID>"}` in `expected` and `{"goldenId":"<target UUID>"}` in `target`. The response returns the updated `DurableAgent` metadata (the actor token hash and volume name are never returned).
 
 - **Owner only**: only the agent owner (`ownerId`) can change the image. Organization admins who do not own the agent receive HTTP 403 `forbidden`.
 - **Sleeping (or error) and detached**: the agent must have `status: "sleeping"` (or `status: "error"` after a failed start, allowing rollback), `activeSandboxId: null`, and no queued/dispatched event or active sandbox job.
 - **Compare-and-set (CAS)**: `expectedGeneration` must equal the agent's current `generation` and `expected` must equal its current source.
-- **Compatible source**: template agents may only move to another explicit revision of the same template (no floating latest, no switching templates, and the target revision must keep the same definition except `goldenId`/`goldenBinding` snapshot identity, unless `allowDefinitionChange` is `true`; see below). Snapshot agents may only move golden-to-golden. The target snapshot must be active, visible to the owner, ready, and in the same provider, Modal workspace, app and environment as the current snapshot (where the agent's durable volume lives).
+- **Compatible source.** Keep the same template and supply an explicit revision. To change the Docker snapshot, publish the complete definition with the new `snapshotId` through `POST /api/v1/templates/publish` using `org`, `id` and `expectedRevision`. The new snapshot must be ready and visible on the original host installation. A different host or replacement installation is refused even with `allowDefinitionChange`. For Modal, keep the workspace, app and environment and change only `goldenId` and `goldenBinding`. Golden-backed agents can only move between ready, visible Modal goldens.
 - **State preserved**: the agent's ID, organization, owner, external reference, provider, status, durable volume, state directory, entrypoint, allowed child templates, idle timeout, account access, generation, token hash, events and alarms remain unchanged. No provider call, archive/recreate or volume operation occurs; the next normal wake launches from the new image with the same volume.
 - **Definition change (`allowDefinitionChange: true`)**: optional, default `false`. Accepts a target revision of the same template whose `secrets`, `variables`, `model` or `reasoningEffort` differ from the current revision. Every other guard above still applies. The target's secrets and variables are checked with the owner's access before the write; an inaccessible or changed reference returns `409 conflict` with `Template launch refused: secret_unavailable.` (or `secret_version_changed`, `variable_unavailable`, `variable_version_changed`) and nothing is written. The next wake launches with the target's snapshot, secrets, readable variables, model and reasoning effort. The agent keeps its entrypoint, state directory, idle timeout, allowed child templates, model account access (`orgSubscriptionAccess`, `modelAccountIds`), durable volume and identity. A target that changes any other definition field (`harness`, `connections`, `skills`, `modelAccount`, `accountSteps`, `provider` or Docker placement) returns `400 invalid` naming the fields: the harness binds the agent's model accounts and state, and the other fields are not applied to durable agents. Roll back by swapping `expected` and `target` with the same field.
 - **Idempotent replay**: if the agent already equals `target` and `generation === expectedGeneration`, the server returns HTTP 200 with the current metadata without writing.
-- **Failed startup**: if the runtime fails after the machine is allocated (for example an unreadable entrypoint), Armada first stops the machine, then marks the event `failed` and the agent `error` with `activeSandboxId: null`. Until that stop completes, the agent stays `waking` and attached, and image changes return `409 conflict`. The stop job has a 15-minute deadline. If the agent is still `waking` with a `failed` sandbox after that, stop the sandbox in `activeSandboxId`. The agent then detaches the same way, and the image change can roll it back from `error`.
+- **Failed startup on Docker.** The agent can show `error` while cleanup is pending. Wait for `activeSandboxId: null` and idle jobs before rolling back. Restore connectivity to the original installation if physical removal is unconfirmed. Image rollback cannot recover lost state.
+- **Failed startup on Modal.** If the runtime fails after the machine is allocated (for example an unreadable entrypoint), Armada first stops the machine, then marks the event `failed` and the agent `error` with `activeSandboxId: null`. Until that stop completes, the agent stays `waking` and attached, and image changes return `409 conflict`. The stop job has a 15-minute deadline. If the agent is still `waking` with a `failed` sandbox after that, stop the sandbox in `activeSandboxId`. The agent then detaches the same way, and the image change can roll it back from `error`.
 - **Retrying a 409 conflict**: after a wake or drain, background jobs for the last sandbox (for example output capture) can keep returning `409` for a short time after the agent already shows `sleeping` with `activeSandboxId: null` and its events `acked`. Retry only while `GET /api/v1/durable-agents/{id}` still shows all of these: the same `generation` as `expectedGeneration`, the same source as `expected`, `status` `sleeping` or `error`, and `activeSandboxId: null`. Send the same body again, at most about 5 times over about 2 minutes with increasing delays. Stop retrying as soon as `GET` shows any change: someone else changed the agent, so read its state again and decide. Never raise `expectedGeneration` just to make a retry succeed. If the conflict lasts past that limit, report it rather than retrying without end.
 - **Rollback**: read the actor's current `generation` after any wake (or failed startup), then send the same request with `expected` and `target` swapped back to the previous revision or snapshot using that current `expectedGeneration`.
-- **Errors**:
-  - `400 invalid`: mismatched source kind or template ID, unready snapshot, different provider or Modal workspace/app/environment, a template revision that changes non-snapshot fields without `allowDefinitionChange`, or one that changes a field a durable agent keeps.
-  - `403 forbidden`: caller is not the agent owner (including non-owner organization admins).
-  - `404 not_found`: agent or target template, revision or snapshot does not exist or is not visible to the owner.
-  - `409 conflict`: agent is not sleeping/failed, detached and idle (or has queued/dispatched events or active sandbox jobs), `expectedGeneration` / `expected` no longer matches current state, or (with `allowDefinitionChange`) a target secret or variable is not usable by the owner.
+- **Errors**
+  - `400 invalid` covers a different source kind, template ID or provider, an unready Modal snapshot, a different Modal workspace, app or environment, or a change to fields the agent keeps. Other non-image changes require `allowDefinitionChange`. For Docker, this error also covers a different host, a replacement host installation, a daemon without durable volume support or a resolved image that is not local to the pinned installation.
+  - `403 forbidden` means the caller is not the agent owner (including non-owner organization admins).
+  - `404 not_found` means the agent or target template, revision or snapshot is missing or inaccessible to the owner. This includes a missing, revoked or offline Docker host and a Docker snapshot that is not ready or belongs to an earlier installation of its host.
+  - `409 conflict` applies if the agent is not detached and idle in `sleeping` or `error`, has queued or dispatched events or active sandbox jobs, or no longer matches `expectedGeneration` or `expected`. A target secret or variable the owner cannot use causes `409` only when `allowDefinitionChange` is `true` and the template definition changes beyond the image. A draining Docker host causes `409` even while offline. Revoking the host changes the response to `404 not_found`.
 
 #### Manual verification recipe (disposable synthetic actor only)
 

@@ -23,8 +23,9 @@ import type { ServerServices } from "./server-services.ts";
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 const invalid = () => new VaultError("invalid", "Invalid durable agent request.");
 const absent = () => new VaultError("not_found", "Durable agent or launch source not found.");
+const publicFields = new Set(ops.get.output.options.flatMap((variant) => Object.keys(variant.shape)));
 const metadata = (actor: Actor) =>
-  Object.fromEntries(Object.entries(actor).filter(([field]) => Object.hasOwn(ops.get.output.shape, field)));
+  Object.fromEntries(Object.entries(actor).filter(([field]) => publicFields.has(field)));
 
 function validate<T>(schema: ZodType<T>, input: unknown) {
   const parsed = schema.safeParse(input);
@@ -148,7 +149,8 @@ export function durableRoutes({ sql, config, jobs, handlerOptions, control, temp
       }
       if (url.pathname === base && request.method === "POST") {
         const input = validate(ops.create.input.body, await readBody(request, ops.create.input.maxBodyBytes));
-        if (usesHostLaunch(input.provider) && !dockerEnabled) throw unavailable();
+        if (usesHostLaunch(input.provider) && !dockerEnabled)
+          return failure("unavailable", VAULT_STATUS.unavailable, "Docker placement is disabled on this server.");
         const id = crypto.randomUUID();
         return await store.transaction(async (tx) => {
           const actor = await store.create(tx, { id, orgId }, caller.userId, input);
