@@ -211,7 +211,7 @@ test("partial pruner failure is isolated, logs non-secret message, and still res
   const failingSql: Sql = {
     ...sql,
     query: (text, params) =>
-      text.includes("docker_host_jobs")
+      text.includes("delete from public.docker_host_jobs")
         ? Promise.reject(new Error("sensitive-internal-host-error"))
         : sql.query(text, params),
   };

@@ -267,18 +267,110 @@ export async function cancelDockerLaunchMailbox(tx: Sql, sandboxId: string, gene
 export async function pruneCompletedDockerHostJobs(sql: Sql, cutoff: Date, batchLimit = 5000) {
   if (!Number.isFinite(cutoff.getTime())) throw new Error("Invalid retention cutoff.");
   if (!Number.isInteger(batchLimit) || batchLimit <= 0) throw new Error("Invalid retention batch limit.");
+  const machineJobIdSql = (generation: string, operation: string) =>
+    `left(encode(sha256(convert_to('docker-machine:'||${generation}::text||':'||${operation},'UTF8')),'hex'),32)::uuid`;
+  const machineCleanupChainSql = (binding: "b" | "p", operation: string) => {
+    const scope = `x.bound_sandbox_id=${binding}.sandbox_id and x.host_id=${binding}.host_id
+      and x.bound_actor_id=${binding === "b" ? "s" : "p"}.owner_id and x.bound_operation=${operation}`;
+    return `with recursive chain as (
+      select x.request_id,x.position,x.outcome,x.cancelled_at from public.docker_host_jobs x
+      where x.request_id=${machineJobIdSql(`${binding}.daemon_generation`, operation)} and ${scope}
+      union all
+      select x.request_id,x.position,x.outcome,x.cancelled_at from chain prev
+      join public.docker_host_jobs x on x.request_id=${machineJobIdSql("prev.request_id", operation)}
+      where x.position>prev.position and prev.outcome='failed' and prev.cancelled_at is null and ${scope}
+    )`;
+  };
+  const archiveSettled = `a.status='archived' and a.active_sandbox_id is null and not exists (
+    select 1 from public.jobs w where w.kind='durable_wake' and w.durable_actor_id=a.id
+      and w.idem_key=format('["internal","%s","durable_wake",null,null,"archive:%s"]',a.org_id,a.id)
+      and w.state in ('queued','leased')
+  )`;
+  const createRemains = `exists (
+    select 1 from public.docker_host_jobs c
+    join public.durable_agent_sandboxes h on h.sandbox_id=c.bound_sandbox_id and h.actor_id=d.actor_id
+    where c.host_id=p.host_id and c.bound_actor_id=p.owner_id and c.bound_operation='create'
+      and c.outcome is not null
+  )`;
   const { rows } = await sql.query<{ count: number }>(
-    `with batch as (
-       select ctid
+    `with placement as not materialized (
+       select b.sandbox_id,b.host_id,b.installation_id,b.daemon_generation,s.org_id,s.owner_id,
+              s.docker_snapshot_id,s.status,s.deleted_at,
+              -- A known machine (2) supersedes both kinds of evidence. A compensated
+              -- create (1) supersedes only an earlier compensation, never a known machine.
+              (select case
+                 when c.outcome='completed' and c.cancelled_at is null and c.result_machine_id is not null then 2
+                 when c.outcome='failed' and exists (
+                   ${machineCleanupChainSql("b", "'delete'")}
+                   select 1 from chain where outcome='completed' and cancelled_at is null and position>c.position
+                 ) then 1 end
+               from public.docker_host_jobs c
+               where c.request_id=b.daemon_generation and c.host_id=b.host_id and c.bound_sandbox_id=s.id
+                 and c.bound_actor_id=s.owner_id and c.bound_operation='create') as evidence,
+              (select v.request_id from public.docker_host_jobs v
+               where v.request_id=${machineJobIdSql("b.daemon_generation", "'deleteDurableVolume'")}
+                 and v.host_id=b.host_id and v.bound_sandbox_id=s.id and v.bound_actor_id=s.owner_id
+                 and v.bound_operation='deleteDurableVolume' and v.outcome='completed'
+                 and v.cancelled_at is null) as volume_removal
+       from public.sandboxes s
+       join public.docker_machine_bindings b on b.sandbox_id=s.id and b.host_id=s.docker_host_id
+         and b.installation_id=s.docker_installation_id and b.daemon_generation=s.docker_generation
+     ), batch as (
+       select j.ctid
        from public.docker_host_jobs j
-       where outcome is not null
-         and coalesce(completed_at, created_at) < $1::timestamptz
-         and not exists (select 1 from public.durable_agent_sandboxes d
-           where d.sandbox_id=j.bound_sandbox_id and j.bound_operation in ('create','stop','delete','deletePhysical')
-             and not exists (select 1 from public.durable_agent_sandboxes newer
-               where newer.actor_id=d.actor_id and newer.generation>d.generation))
+       where j.outcome is not null
+         and coalesce(j.completed_at, j.created_at) < $1::timestamptz
+         and (j.bound_sandbox_id is null or j.bound_operation not in ('create','restore','stop','delete','deleteDurableVolume')
+           or not exists (
+             select 1 from placement p
+             left join public.durable_agent_sandboxes d on d.sandbox_id=p.sandbox_id
+             left join lateral (
+               select id,org_id,status,active_sandbox_id,generation from public.durable_agents
+               where id=d.actor_id and org_id=d.org_id and org_id=p.org_id and owner_id=p.owner_id
+                 and docker_host_id=p.host_id and docker_installation_id=p.installation_id and generation>=d.generation
+               limit 1
+             ) a on true
+             where p.sandbox_id=j.bound_sandbox_id and p.host_id=j.host_id and p.owner_id=j.bound_actor_id
+               and case
+                 when j.bound_operation in ('create','restore') then j.request_id=p.daemon_generation
+                 when j.request_id=${machineJobIdSql("p.daemon_generation", "j.bound_operation")} then true
+                 else j.bound_operation in ('stop','delete') and exists (
+                   ${machineCleanupChainSql("p", "j.bound_operation")}
+                   select 1 from chain where request_id=j.request_id
+                 )
+               end
+               and case
+                 -- Snapshot labels are frozen in the current allocation, including after a restore.
+                 when d.sandbox_id is null then p.docker_snapshot_id is not null and p.status<>'deleted'
+                   and p.deleted_at is null and (j.bound_operation='stop'
+                     or j.bound_operation='create' and j.cancelled_at is not null
+                     or j.bound_operation in ('create','restore') and j.outcome='completed' and j.cancelled_at is null)
+                 when a.id is null or j.bound_operation='restore'
+                   or (j.bound_operation='deleteDurableVolume' and a.status<>'archived') then false
+                 -- A cancellation can still receive a late authenticated ACK while attached.
+                 when a.active_sandbox_id=p.sandbox_id then true
+                 when j.bound_operation<>'deleteDurableVolume' and p.evidence is null then false
+                 when j.bound_operation='stop' and p.evidence=1 then false
+                 else not exists (
+                   select 1 from public.durable_agent_sandboxes n
+                   join public.docker_host_jobs e on e.bound_sandbox_id=n.sandbox_id
+                     and e.host_id=p.host_id and e.bound_actor_id=p.owner_id
+                     and (e.bound_operation='create' or (a.status='archived' and e.bound_operation='deleteDurableVolume'))
+                   where n.actor_id=d.actor_id and n.generation between d.generation and a.generation
+                     and exists (
+                       select 1 from placement next
+                       where next.sandbox_id=n.sandbox_id and next.org_id=p.org_id and next.owner_id=p.owner_id
+                         and next.host_id=p.host_id and next.installation_id=p.installation_id
+                         and ((n.generation>d.generation and next.evidence>=coalesce(p.evidence,0))
+                           or (${archiveSettled} and next.volume_removal is not null
+                             and (j.bound_operation<>'deleteDurableVolume' or not ${createRemains})))
+                       offset 0
+                     )
+                 )
+               end
+         ))
        limit $2
-       for update skip locked
+       for update of j skip locked
      ), deleted as (
        delete from public.docker_host_jobs j
        using batch
