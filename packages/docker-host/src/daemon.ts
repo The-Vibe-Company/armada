@@ -41,6 +41,7 @@ export type Receipt = {
   requestId: string;
   request: DockerMachineRequest;
   outcome?: "completed" | "failed";
+  actorRefused?: true;
   reason?: LegacyFailureReason;
   retentionProofPending?: true;
   expired?: true;
@@ -89,7 +90,7 @@ export type State = {
     bootstrapOutcome?: Receipt["bootstrapOutcome"],
     telemetry?: Receipt["telemetry"],
     legacyBootstrapFailure?: true,
-    actor?: { actorId: string; cleaned?: true; stateRequired?: true },
+    actor?: { actorId: string; cleaned?: true; stateRequired?: true; actorRefused?: true },
   ][];
   cleanupLimit?: number;
   retention?: {
@@ -273,6 +274,8 @@ export function validateLedger(state: State) {
   const identities = new Set<string>();
   const bindings = new Map<string, string>();
   const flag = (value: unknown) => value === undefined || value === true;
+  const failedStartup = (operation: Receipt["operation"], outcome: Receipt["outcome"]) =>
+    (operation === "create" || operation === "bootstrap") && outcome === "failed";
   function bind(key: string, hash: string, actorId?: string) {
     const binding = hash + (actorId ?? "");
     if (bindings.has(key) && bindings.get(key) !== binding) invalid();
@@ -292,7 +295,13 @@ export function validateLedger(state: State) {
       !flag(record[16]?.cleaned) ||
       !flag(record[16]?.stateRequired) ||
       (record[16]?.stateRequired && record[4] !== "create") ||
-      (record[16] && Object.keys(record[16]).some((key) => !["actorId", "cleaned", "stateRequired"].includes(key))) ||
+      !flag(record[16]?.actorRefused) ||
+      (record[16]?.actorRefused &&
+        (!failedStartup(record[4], record[5]) || record[11] != null || record[16].stateRequired)) ||
+      (record[16] &&
+        Object.keys(record[16]).some(
+          (key) => !["actorId", "cleaned", "stateRequired", "actorRefused"].includes(key),
+        )) ||
       (record[16] && ["resume", "restore", "buildSnapshot"].includes(record[4])) ||
       (record[12] != null && (record[4] !== "stop" || !validToken(record[12]))) ||
       !validId(record[0]) ||
@@ -315,6 +324,12 @@ export function validateLedger(state: State) {
       identities.has(requestId) ||
       !flag(receipt.cleaned) ||
       !flag(receipt.expired) ||
+      !flag(receipt.actorRefused) ||
+      (receipt.actorRefused &&
+        (!receipt.request.durableVolume ||
+          !failedStartup(operation, outcome) ||
+          "machineId" in receipt ||
+          "stateRequired" in receipt)) ||
       ("absentMachineId" in receipt && (operation !== "stop" || !validToken(receipt.absentMachineId))) ||
       ("stateRequired" in receipt &&
         (operation !== "create" || !receipt.request.durableVolume || !flag(receipt.stateRequired))) ||
@@ -336,7 +351,7 @@ export function validateLedger(state: State) {
 
 function updateActiveTtl(state: State, receipt: Receipt): void {
   const active = state.activeTtl;
-  if (!active) return;
+  if (!active || receipt.actorRefused) return;
   const same = (id: string) => {
     const other = state.receipts.find((item) => item.requestId === id);
     return (
@@ -423,7 +438,7 @@ export function createPhysicalExpirySweep(store: Store, executor: Executor, now 
       const deadlines = verifiedPhysicalDeadlines(state);
       const time = now();
       for (const receipt of state.receipts) {
-        if (active && !active.has(receipt.requestId)) continue;
+        if (receipt.actorRefused || (active && !active.has(receipt.requestId))) continue;
         if (
           !receipt.expired &&
           (receipt.operation === "create" ||
@@ -453,7 +468,7 @@ function verifiedPhysicalDeadlines(state: State) {
   return deadlines;
 }
 
-export type TickOutcome = "worked" | "held" | "busy" | "idle";
+export type TickOutcome = "worked" | "held" | "busy" | "idle" | { deferredArchive: string };
 type IterationPhase = "admission" | "poll" | "resume_claim" | "job_decode" | "job";
 export type TickOptions = {
   stopping?: () => boolean;
@@ -554,7 +569,7 @@ export async function runJobs(
     if (job.request.durableVolume) live.actors.delete(job.request.durableVolume.actorId);
   };
   let finished = 0;
-  const deferUncertain = new Map<string, boolean>();
+  const deferUncertain = new Map<string, "cleanup" | "restore" | "archive">();
   const restoreConflicts = new Map<string, string>();
   const settled = () => Promise.race(running.values());
   try {
@@ -565,8 +580,8 @@ export async function runJobs(
       const excluded = new Set(deferUncertain.keys());
       const preferStartup =
         deferUncertain.size >= MAX_POLL_EXCLUSIONS - running.size &&
-        [...deferUncertain.values()].some((isCleanup) => isCleanup);
-      for (const [id, isCleanup] of deferUncertain) if (preferStartup || !isCleanup) deferUncertain.delete(id);
+        [...deferUncertain.values()].some((kind) => kind !== "restore");
+      for (const [id, kind] of deferUncertain) if (preferStartup || kind === "restore") deferUncertain.delete(id);
       let outcome: TickOutcome;
       let phase: IterationPhase = "admission";
       try {
@@ -588,7 +603,7 @@ export async function runJobs(
             const done = work
               .catch((error) => {
                 if (isUncertainDockerFailure(job.operation, error) && deferUncertain.size < MAX_POLL_EXCLUSIONS)
-                  deferUncertain.set(job.requestId, job.operation !== "restore");
+                  deferUncertain.set(job.requestId, job.operation === "restore" ? "restore" : "cleanup");
                 loop.failed?.("job", "job", error);
               })
               .finally(() => {
@@ -611,7 +626,16 @@ export async function runJobs(
         outcome = "idle";
       }
       if (loop.stopping()) break;
+      if (typeof outcome === "object") {
+        if (!preferStartup && deferUncertain.size < MAX_POLL_EXCLUSIONS) {
+          deferUncertain.set(outcome.deferredArchive, "archive");
+          continue;
+        }
+        outcome = "busy";
+      }
       if (outcome === "held" || outcome === "idle") deferUncertain.clear();
+      if (outcome === "worked")
+        for (const [id, kind] of deferUncertain) if (kind === "archive") deferUncertain.delete(id);
       if (outcome === "busy" && finished !== finishedBefore) continue;
       if (outcome === "busy" && running.size) await Promise.race([settled(), loop.sleep(DOCKER_HOST_IDLE_MS)]);
       else if (outcome === "busy" || outcome === "idle") await loop.sleep(DOCKER_HOST_IDLE_MS);
@@ -686,6 +710,7 @@ async function admitLocked(
     const deleted = deletedGenerations(state);
     for (const receipt of state.receipts) {
       if (
+        receipt.actorRefused ||
         receipt.cleaned ||
         legacyCleanupGenerations.has(generationKey(receipt.request)) ||
         deleted.has(generationKey(receipt.request)) ||
@@ -946,6 +971,7 @@ async function admitLocked(
       state.receipts.filter((r) => r.operation === "resume").map((r) => generationKey(r.request)),
     );
     for (const retired of state.retired ?? []) {
+      if (retired[16]?.actorRefused) continue;
       if ((retired[4] === "stop" || retired[4] === "delete") && retired[5] !== "completed") continue;
       if (retired[4] === "stop") stopped.add(retired[2]);
       else if (
@@ -1004,7 +1030,11 @@ async function admitLocked(
   if (await pressure()) {
     const latest = new Map<string, Receipt>();
     for (const receipt of state.receipts)
-      if (receipt.operation !== "deletePhysical" && receipt.operation !== "deleteDurableVolume")
+      if (
+        !receipt.actorRefused &&
+        receipt.operation !== "deletePhysical" &&
+        receipt.operation !== "deleteDurableVolume"
+      )
         latest.set(generationKey(receipt.request), receipt);
     for (const [key, receipt] of latest) {
       if (
@@ -1271,6 +1301,7 @@ async function admitLocked(
       }
       return undefined;
     } catch (error) {
+      if (receipt.operation === "delete" && receipt.request.durableVolume) throw error;
       return error;
     }
   }
@@ -1527,7 +1558,7 @@ function actorHistory(state: State, job: Job, key: string) {
     (job.operation !== "create" && job.operation !== "bootstrap" && job.operation !== "deleteDurableVolume")
   )
     return;
-  let creation: Receipt["outcome"] | "pending";
+  let creation: Receipt["outcome"];
   let initialized = false;
   let closed = state.cleanupGenerations?.includes(key) ?? false;
   const writers = new Set<string>();
@@ -1537,11 +1568,12 @@ function actorHistory(state: State, job: Job, key: string) {
       if (outcome !== "failed") closed = true;
       return;
     }
-    if (generation === key && operation === "create") creation = outcome ?? "pending";
-    if (operation === "create" && outcome !== "failed") {
-      initialized = true;
+    if (operation === "create") {
+      if (generation === key) creation = outcome;
+      if (outcome !== "failed") initialized = true;
       writers.add(generation);
     }
+    if (operation === "delete" && outcome !== "completed") writers.add(generation);
     if (outcome === "completed" && (operation === "delete" || operation === "deletePhysical" || absent))
       removed.add(generation);
     if (
@@ -1553,7 +1585,7 @@ function actorHistory(state: State, job: Job, key: string) {
   for (const r of state.receipts) {
     if (r.request.durableVolume?.actorId !== actorId) continue;
     const generation = generationKey(r.request);
-    if (r.requestId !== job.requestId)
+    if (r.requestId !== job.requestId && !r.actorRefused)
       observe(generation, r.operation, r.outcome, r.operation === "stop" && !!r.absentMachineId);
     if (r.operation === "create" && r.stateRequired) initialized = true;
     if (r.cleaned) removed.add(generation);
@@ -1561,7 +1593,7 @@ function actorHistory(state: State, job: Job, key: string) {
   }
   for (const r of state.retired ?? []) {
     if (r[16]?.actorId !== actorId || r[0] === job.requestId) continue;
-    observe(r[2], r[4], r[5], !!r[12]);
+    if (!r[16].actorRefused) observe(r[2], r[4], r[5], !!r[12]);
     if (r[16].stateRequired) initialized = true;
     if (r[16].cleaned) removed.add(r[2]);
   }
@@ -1569,13 +1601,9 @@ function actorHistory(state: State, job: Job, key: string) {
     if (entry.deleted && entry.request.durableVolume?.actorId === actorId) removed.add(generationKey(entry.request));
   for (const generation of removed) writers.delete(generation);
   if (job.operation === "deleteDurableVolume") {
-    if (
-      (!creation && !removed.has(key)) ||
-      writers.size ||
-      job.requestId !== dockerMachineJobId(job.request.generation, job.operation)
-    )
+    if (job.requestId !== dockerMachineJobId(job.request.generation, job.operation))
       throw Error("Unverified actor volume deletion");
-    return;
+    return { awaitingRemoval: !removed.has(key) || writers.size > 0 };
   }
   if (job.operation === "bootstrap") {
     if (creation !== "completed") closed = true;
@@ -1661,6 +1689,10 @@ async function admitJob({
     await saveIfChanged();
     return "held";
   }
+  const archiveConflict =
+    job.operation === "deleteDurableVolume" && polled.held && !excludedRequestIds.includes(job.requestId)
+      ? { deferredArchive: job.requestId }
+      : undefined;
   if (
     (options.running?.size ?? 0) >= DOCKER_HOST_CONCURRENT_JOBS ||
     pendingOwner !== undefined ||
@@ -1672,7 +1704,7 @@ async function admitJob({
     ((options.snapshots ? options.snapshots.size > 0 : skipSnapshots) && job.operation === "buildSnapshot")
   ) {
     await saveIfChanged();
-    return "busy";
+    return archiveConflict ?? "busy";
   }
   const inputHash =
     job.operation === "bootstrap" ||
@@ -1694,7 +1726,6 @@ async function admitJob({
   )
     throw new Error("Changed host job");
   const old = !receipt && state.retired?.find((r) => r[0] === job.requestId);
-  const actor = !receipt?.outcome && !old ? actorHistory(state, job, machineKey) : undefined;
   if (!receipt) {
     const retired = state.retired ?? [];
     if (old) {
@@ -1733,6 +1764,14 @@ async function admitJob({
       )
     )
       throw new Error("Changed machine generation");
+  }
+  const actor = !receipt?.outcome ? actorHistory(state, job, machineKey) : undefined;
+  if (actor?.awaitingRemoval) {
+    if (!archiveConflict) throw Error("Unverified actor volume deletion");
+    await saveIfChanged();
+    return archiveConflict;
+  }
+  if (!receipt) {
     const base = { requestId: job.requestId, request: { ...job.request } };
     const created: Receipt =
       job.operation === "restore"
@@ -1749,13 +1788,16 @@ async function admitJob({
             : { ...base, operation: job.operation };
     receipt = created;
     state.receipts.push(created);
-    if (!actor?.unavailable) updateActiveTtl(state, created);
+    if (actor?.unavailable) {
+      created.outcome = "failed";
+      created.actorRefused = true;
+    } else updateActiveTtl(state, created);
     await store.save(state);
     admitted = true;
   }
   const accepted = { ...receipt };
   let refusal = accepted.outcome ? undefined : await prepare(accepted);
-  if (actor?.unavailable) refusal = new Error("Actor machine unavailable");
+  if (actor?.unavailable && !accepted.outcome) refusal = new Error("Actor machine unavailable");
   if (job.operation === "restore" && !accepted.outcome) {
     const predecessorKey = generationKey(job.predecessor.request);
     const deleted = deletedGenerations(state);
@@ -1810,6 +1852,7 @@ function replayRetired(job: Job, inputHash: string | undefined, old: NonNullable
     ...(old[14] ? { telemetry: old[14] } : {}),
     ...(old[16]?.cleaned ? { cleaned: true } : {}),
     ...(old[16]?.stateRequired ? { stateRequired: true } : {}),
+    ...(old[16]?.actorRefused ? { actorRefused: true } : {}),
     ...(job.operation === "restore" ? { predecessorKey: generationKey(job.predecessor.request) } : {}),
     ...(old[15] ? { legacyBootstrapFailure: "acknowledged" as const, cleaned: true as const } : {}),
   } as Receipt;
@@ -1874,6 +1917,7 @@ export function compactReceipts(state: State, bytes = Buffer.byteLength(JSON.str
     )
       return true;
     const closed =
+      receipt.actorRefused ||
       receipt.cleaned ||
       (deleted.has(generationKey(receipt.request)) &&
         !(receipt.expired && (!receipt.expiryReported || receipt.expiryOutputsPending))) ||
@@ -1885,6 +1929,7 @@ export function compactReceipts(state: State, bytes = Buffer.byteLength(JSON.str
       (receipt.expired && receipt.expiryReported && !receipt.expiryOutputsPending);
     if (!closed) return true;
     if (
+      !receipt.actorRefused &&
       receipt.operation !== "delete" &&
       receipt.operation !== "deletePhysical" &&
       receipt.operation !== "deleteDurableVolume" &&
@@ -1925,6 +1970,7 @@ export function compactReceipts(state: State, bytes = Buffer.byteLength(JSON.str
     if (receipt.request.durableVolume) {
       compacted[16] = { actorId: receipt.request.durableVolume.actorId };
       if (receipt.cleaned) compacted[16].cleaned = true;
+      if (receipt.actorRefused) compacted[16].actorRefused = true;
       if (receipt.operation === "create" && receipt.stateRequired) compacted[16].stateRequired = true;
     }
     retired.push(compacted);
