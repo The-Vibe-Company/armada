@@ -5169,7 +5169,7 @@ test("durable compensation retries only an acknowledged failure on the retired i
   await denied(a.create());
 });
 
-test("durable compensation keeps the attachment after exhausting the existing stop attempt limit", async () => {
+test("durable compensation and a late Machine.stop share the delete attempt limit", async () => {
   const a = await partialFixture();
   await a.fence();
   await a.reconcile();
@@ -5195,6 +5195,21 @@ test("durable compensation keeps the attachment after exhausting the existing st
   expect(await a.reconcile()).toBe("unknown");
   expect(await a.poll()).toBeNull();
   expect((await lifecycle(a.sandboxId))?.stopped_at).toBeNull();
+
+  await a.complete();
+  await sql.query("update jobs set state='failed' where id=$1", [a.launch]);
+  const jobs = createJobsStore(sql, key);
+  expect(await sql.transaction!((tx) => requestDurableDockerStop(tx, jobs, a.current, 2))).toBe("pending");
+  const run = () => runDockerStop(sql, key, a.sandboxId);
+  expect((await run()).status).toBe("retry");
+  const stop = await a.poll();
+  expect(stop?.operation).toBe("stop");
+  expect(await a.report(stop!.requestId)).toBe(200);
+  expect((await run()).status).toBe("fail");
+  expect(
+    (await sql.query("select 1 from docker_host_jobs where request_id=$1", [dockerMachineJobId(retryAfter, "delete")]))
+      .rows,
+  ).toEqual([]);
 });
 
 test("durable compensation runs only in the current wake claim's commit", async () => {
