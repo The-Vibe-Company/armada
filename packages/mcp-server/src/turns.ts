@@ -183,18 +183,9 @@ export async function readStatus(
     : sandbox.taskPromptId
       ? { promptId: sandbox.taskPromptId, conversationId: null }
       : await latestPrompt(provider, sandbox.providerSandboxId, false, signal);
-  const observed = (outcome?: PromptOutcome) => {
+  const observed = (prompt: PromptReport | null) => {
     if (!options.onState || signal?.aborted) return;
-    const prompt =
-      target && outcome
-        ? {
-            ...target,
-            state: outcome.state,
-            reason: "reason" in outcome ? (outcome.reason ?? null) : null,
-          }
-        : null;
-    const status = info && !runtimeBridgeTarget(sandbox) ? nextStatus(sandbox.status, info, prompt) : sandbox.status;
-    options.onState(report(sandbox, status, info ?? null, prompt, info?.expiresAt ?? null));
+    options.onState(projectStatus(sandbox, info, prompt).report);
   };
   let prompt: PromptReport | null = null;
   let ended = false;
@@ -230,7 +221,6 @@ export async function readStatus(
     // Terminal observations survive provider history retention. Never substitute the sandbox default.
     signal?.throwIfAborted();
     if (cached?.terminalOutcome) {
-      observed(cached.terminalOutcome);
       ended = true;
       outcome = cached.terminalOutcome;
       rateLimit = cached.rateLimit ?? null;
@@ -243,13 +233,16 @@ export async function readStatus(
     } else {
       const state = await provider.getPrompt(request);
       signal?.throwIfAborted();
-      observed(
+      outcome =
         state.status === "running" || state.status === "queued"
           ? unfinishedTurnOutcome(sandbox, info)
-          : observedPromptOutcome(state.status, target.promptId, []),
-      );
+          : observedPromptOutcome(state.status, target.promptId, []);
+      observed({
+        ...target,
+        state: outcome.state,
+        reason: "reason" in outcome ? (outcome.reason ?? null) : null,
+      });
       if (state.status === "running" || state.status === "queued") {
-        outcome = unfinishedTurnOutcome(sandbox, info);
         let events: AgentEvent[] = [];
         try {
           events = provider.journal
@@ -292,6 +285,23 @@ export async function readStatus(
         cacheOutcome = !!recorded && complete && final;
       }
     }
+    const selectionFailed =
+      outcome.state === "finished" &&
+      recorded?.requestedModel != null &&
+      evidence.modelSelectionReason === "model_selection_mismatch";
+    prompt = {
+      ...evidence,
+      rateLimit,
+      ...(!selectionFailed && outcome.state === "failed" && outcome.limit ? { limit: outcome.limit } : {}),
+      ...target,
+      state: selectionFailed ? "failed" : outcome.state,
+      reason: selectionFailed
+        ? evidence.modelSelectionReason
+        : outcome.state === "failed" || outcome.state === "interrupted"
+          ? (outcome.reason ?? null)
+          : null,
+    };
+    observed(prompt);
     signal?.throwIfAborted();
     try {
       if (cacheOutcome) {
@@ -317,24 +327,7 @@ export async function readStatus(
     } catch {
       /* A telemetry write cannot change turn status. Existing retry evidence expires on its own. */
     }
-    const selectionFailed =
-      outcome.state === "finished" &&
-      recorded?.requestedModel != null &&
-      evidence.modelSelectionReason === "model_selection_mismatch";
-    prompt = {
-      ...evidence,
-      rateLimit,
-      ...(!selectionFailed && outcome.state === "failed" && outcome.limit ? { limit: outcome.limit } : {}),
-      promptId: target.promptId,
-      conversationId: target.conversationId,
-      state: selectionFailed ? "failed" : outcome.state,
-      reason: selectionFailed
-        ? evidence.modelSelectionReason
-        : outcome.state === "failed" || outcome.state === "interrupted"
-          ? (outcome.reason ?? null)
-          : null,
-    };
-  } else observed();
+  } else observed(null);
 
   // Stored Modal history already contains native counters; project it without waking compute.
   if (provider.journal) sandbox = { ...sandbox, usage: provider.journal.usage };
@@ -352,26 +345,14 @@ export async function readStatus(
   }
 
   signal?.throwIfAborted();
-  if (!info) return report(sandbox, sandbox.status, null, prompt, null);
-
-  const runtime = runtimeBridgeTarget(sandbox);
-  const liveRuntime = runtime && (sandbox.status === "ready" || sandbox.status === "running");
-  if (runtime && !(liveRuntime && (info.state === "failed" || info.state === "stopped"))) {
-    const status = liveRuntime && info.state === "stopping" ? "stopping" : sandbox.status;
-    return report(sandbox, status, info, prompt, info.expiresAt ?? null);
-  }
-
-  const next = nextStatus(sandbox.status, info, prompt);
-  const reason =
-    next === "failed"
-      ? (failureReason(info) ?? sandbox.statusReason)
-      : (next === "stopped" || next === "stopping") &&
-          ["expired", "idle_paused", "agent_finished", "work_merged"].includes(sandbox.statusReason ?? "")
-        ? sandbox.statusReason
-        : null;
+  const projected = projectStatus(sandbox, info, prompt);
   // Stored projections never acquire activity/lifecycle leases or publish over a
   // concurrent admission. The existing lifecycle worker refreshes physical state.
-  if (stored) return report({ ...sandbox, statusReason: reason }, next, info, prompt, info.expiresAt ?? null);
+  if (!info || stored || !projected.record) return projected.report;
+  const {
+    reason,
+    report: { status: next },
+  } = projected;
   if (next !== sandbox.status || reason !== sandbox.statusReason) {
     const patch: ServerSandboxPatch = {
       status: next,
@@ -403,13 +384,31 @@ export async function readStatus(
     }
   }
   const refreshed = store.recordUsage ? await store.get(sandbox.id) : null;
-  return report(
-    { ...sandbox, usage: refreshed?.usage ?? sandbox.usage ?? null, statusReason: reason },
-    next,
-    info,
-    prompt,
-    info.expiresAt ?? null,
-  );
+  return refreshed?.usage
+    ? projectStatus({ ...sandbox, usage: refreshed.usage }, info, prompt).report
+    : projected.report;
+}
+
+function projectStatus(sandbox: SandboxView, info: SandboxInfo | undefined, prompt: PromptReport | null) {
+  const runtime = runtimeBridgeTarget(sandbox);
+  const liveRuntime = runtime && (sandbox.status === "ready" || sandbox.status === "running");
+  if (!info || (runtime && !(liveRuntime && (info.state === "failed" || info.state === "stopped")))) {
+    const status = liveRuntime && info?.state === "stopping" ? "stopping" : sandbox.status;
+    return { record: false as const, report: report(sandbox, status, info ?? null, prompt, info?.expiresAt ?? null) };
+  }
+  const next = nextStatus(sandbox.status, info, prompt);
+  const reason =
+    next === "failed"
+      ? (failureReason(info) ?? sandbox.statusReason)
+      : (next === "stopped" || next === "stopping") &&
+          ["expired", "idle_paused", "agent_finished", "work_merged"].includes(sandbox.statusReason ?? "")
+        ? sandbox.statusReason
+        : null;
+  return {
+    record: true as const,
+    reason,
+    report: report({ ...sandbox, statusReason: reason }, next, info, prompt, info.expiresAt ?? null),
+  };
 }
 
 function failureReason(info: SandboxInfo): string | null {

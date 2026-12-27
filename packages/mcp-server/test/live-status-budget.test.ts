@@ -21,6 +21,142 @@ const recordedRow = {
   expiresAt: null,
 };
 
+async function observe(method: "status" | "zero wait" | "positive wait", context: ToolContext) {
+  const id = recordedRow.id;
+  if (method === "status")
+    return operations.sandboxStatus.output.parse(await callSharedTool(context, "status", { id }));
+  return operations.waitSandbox.output.parse(
+    await callSharedTool(context, "wait", { id, timeout_seconds: method === "zero wait" ? 0 : 1 }),
+  );
+}
+
+test.each([
+  ["status", "stopping", "archiving"],
+  ["zero wait", "stopping", "archiving"],
+  ["positive wait", "stopping", "archiving"],
+  ["zero wait", "stopped", "archived"],
+  ["status", "failed", "error"],
+] as const)("%s preserves runtime %s evidence while usage is stalled", async (method, state, providerState) => {
+  const budget = new AbortController();
+  const row = { ...recordedRow, boatRuntime: true, lifecycleGeneration: 3 };
+  const update = mock(async () => {});
+  const recordUsage = mock(async () => {});
+  let pages = 0;
+  const context = {
+    caller: { userId: "owner", orgs: [], via: "service" },
+    data: { sandboxes: { get: async () => row, update, recordUsage } },
+    now: () => new Date(0),
+    liveStatusBudget: () => budget.signal,
+    provider: async () => ({
+      id: "boat",
+      get: async () => ({ state, providerState, retainedSnapshot: "usable", error: "Machine failed" }),
+      events: async () => {
+        if (++pages === 1) return { events: [], hasMore: false };
+        budget.abort();
+        return Promise.withResolvers<never>().promise;
+      },
+    }),
+  } as unknown as ToolContext;
+  const result = await observe(method, context);
+  expect(pages).toBe(2);
+  expect(result).toMatchObject({
+    status: state,
+    providerState,
+    statusReason: state === "failed" ? "Machine failed" : null,
+    prompt: null,
+    settled: state !== "stopping",
+    ...(method !== "status" && { timedOut: method === "positive wait" || state === "stopping" }),
+  });
+  expect(recordUsage).not.toHaveBeenCalled();
+  expect(update).not.toHaveBeenCalled();
+});
+
+test.each([
+  ["status", "usage limit", "usage"],
+  ["zero wait", "usage limit", "rate limit"],
+  ["positive wait", "usage limit", "usage"],
+  ["status", "model mismatch", "model evidence"],
+  ["positive wait", "cached mismatch", "rate limit"],
+] as const)("%s retains a known %s when %s stalls", async (method, failure, phase) => {
+  const budget = new AbortController();
+  const stall = async () => {
+    budget.abort();
+    return Promise.withResolvers<never>().promise;
+  };
+  const limited = failure === "usage limit";
+  const cached = failure === "cached mismatch";
+  const row = { ...recordedRow, boatRuntime: true, taskPromptId: "native" };
+  const mismatch = {
+    requestedModel: "requested",
+    observedModel: "observed",
+    modelSelectionReason: "model_selection_mismatch",
+  };
+  const events = limited
+    ? [{ id: "limit", kind: "other", type: "usage_limit", data: { code: "usage_limit_exceeded" } }]
+    : [
+        { id: "start", kind: "prompt", status: "running" },
+        { id: "response", kind: "message", model: mismatch.observedModel },
+      ];
+  const getPrompt = mock(async () => ({ status: "finished" }));
+  const recordUsage = mock(async () => {});
+  const update = mock(async () => {});
+  let pages = 0;
+  const context = {
+    caller: { userId: "owner", orgs: [], via: "service" },
+    data: {
+      sandboxes: {
+        get: async () => row,
+        update,
+        recordUsage,
+        readTurnModel: async () =>
+          limited
+            ? null
+            : {
+                requestedModel: mismatch.requestedModel,
+                evidence: cached
+                  ? { ...mismatch, modelSelectionMessage: "Different model", terminalOutcome: { state: "finished" } }
+                  : null,
+              },
+        ...(phase === "rate limit" && { recordAccountRateLimit: stall }),
+        ...(phase === "model evidence" && { recordTurnModelEvidence: stall }),
+      },
+    },
+    accountTurns: {
+      status: async () => ({ nativePromptId: "native", publicPromptId: "public" }),
+    },
+    now: () => new Date(0),
+    liveStatusBudget: () => budget.signal,
+    provider: async () => ({
+      id: "boat",
+      get: async () => ({ state: "ready", providerState: "active" }),
+      getPrompt,
+      events: async () => {
+        if (++pages === 2 && phase === "usage") return stall();
+        return { events: events.map((event) => ({ ...event, at: 1, promptId: "native" })), hasMore: false };
+      },
+    }),
+  } as unknown as ToolContext;
+  const result = await observe(method, context);
+  expect(budget.signal.aborted).toBe(true);
+  expect(pages).toBe(phase === "usage" ? 2 : cached ? 0 : 1);
+  expect(getPrompt).toHaveBeenCalledTimes(cached ? 0 : 1);
+  expect(update).not.toHaveBeenCalled();
+  expect(recordUsage).not.toHaveBeenCalled();
+  expect(JSON.stringify(result)).not.toContain("native");
+  expect(result).toMatchObject({
+    status: "ready",
+    providerState: "active",
+    settled: true,
+    ...(method !== "status" && { timedOut: method === "positive wait" }),
+    prompt: {
+      promptId: "public",
+      state: "failed",
+      reason: limited ? "Plan limit reached. Try again after the limit resets." : "model_selection_mismatch",
+      ...(!limited && mismatch),
+    },
+  });
+});
+
 test.each([
   { seconds: 1, duration: 5000, expectedReads: 1, timedOut: true },
   { seconds: 2, duration: 5000, expectedReads: 2, timedOut: true },
