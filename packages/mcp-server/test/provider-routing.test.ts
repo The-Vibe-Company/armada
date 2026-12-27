@@ -4,7 +4,7 @@ import { modalLaunchReceipt } from "@armada/core/contract";
 import { createSqlVaultStore } from "@armada/core/server";
 import { handleControlRequest } from "../src/control.ts";
 import { createSqlData } from "../src/data.ts";
-import { MODAL_INITIAL_TURN } from "../src/jobs/modal-launch.ts";
+import { MODAL_INITIAL_TURN } from "../src/jobs/runner.ts";
 import { createJobsStore } from "../src/jobs/store.ts";
 import { createModalIntegration } from "../src/modal-integration.ts";
 import type { AdmitModalLaunch } from "../src/modal-launch-admission.ts";

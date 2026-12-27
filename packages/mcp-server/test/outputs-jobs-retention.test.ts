@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { OUTPUT_MAX_ORG_BYTES, type Sql } from "@armada/core";
 import { pruneCompletedDockerHostJobs } from "../src/docker-host-store.ts";
+import { MODAL_INITIAL_TURN } from "../src/jobs/runner.ts";
 import { pruneCompletedJobs } from "../src/jobs/store.ts";
 import { pruneCompletedWebhookDeliveries } from "../src/outbound-webhooks.ts";
 import { pruneExpiredSandboxOutputs, remainingOutputOrgBytes } from "../src/output-transfers.ts";
@@ -33,7 +34,7 @@ async function setupOrg() {
   );
 
   async function sandbox(
-    status: "ready" | "stopped" | "failed" | "deleted",
+    status: "starting" | "ready" | "running" | "stopping" | "stopped" | "failed" | "deleted",
     opts: { createdAt?: Date; stoppedAt?: Date | null; deletedAt?: Date | null; expiresAt?: Date } = {},
   ) {
     const id = crypto.randomUUID();
@@ -61,7 +62,7 @@ async function setupOrg() {
     kind: string,
     state: "queued" | "leased" | "done" | "failed",
     createdAt: Date,
-    opts: { sandboxId?: string | null; payloadEnc?: Buffer | null } = {},
+    opts: { sandboxId?: string | null; generation?: number; payloadEnc?: Buffer | null } = {},
   ) {
     const id = crypto.randomUUID();
     const lifecycle = ["launch", "stop", "resume", "delete"].includes(kind);
@@ -76,7 +77,7 @@ async function setupOrg() {
         kind,
         opts.sandboxId ?? null,
         orgId,
-        lifecycle ? 1 : null,
+        opts.generation ?? (lifecycle || (kind === MODAL_INITIAL_TURN && opts.sandboxId) ? 1 : null),
         idemKey,
         kind === "launch" ? userId : null,
         kind === "launch" ? `digest-${id}` : null,
@@ -206,12 +207,13 @@ test("pruneCompletedJobs prunes terminal jobs, preserves protected/maintenance/t
   const queuedWebhook = await job("webhook", "queued", old);
 
   const terminalLaunch = await job("launch", "done", old, { sandboxId: terminalStopped, payloadEnc: BYTES });
+  const orphanedLaunch = await job("launch", "done", old, { sandboxId: crypto.randomUUID(), payloadEnc: BYTES });
   const resumableLaunch = await job("launch", "done", old, { sandboxId: resumableStopped, payloadEnc: BYTES });
   const blockedExportLaunch = await job("launch", "done", old, { sandboxId: pendingExportSbx, payloadEnc: BYTES });
   const blockedExportStop = await job("stop", "done", old, { sandboxId: pendingExportSbx });
   await job("langfuse_export", "queued", old, { sandboxId: pendingExportSbx });
 
-  expect(await pruneCompletedJobs(sql, cutoff, NOW)).toEqual({ jobsDeleted: 4, launchPayloadsCleared: 1 });
+  expect(await pruneCompletedJobs(sql, cutoff, NOW)).toEqual({ jobsDeleted: 4, launchPayloadsCleared: 2 });
 
   const { rows } = await sql.query<{ id: string; idem_key: string; has_payload: boolean }>(
     "select id, idem_key, payload_enc is not null as has_payload from public.jobs where org_id = $1",
@@ -230,13 +232,79 @@ test("pruneCompletedJobs prunes terminal jobs, preserves protected/maintenance/t
   ]) {
     expect(byId.has(kept.id)).toBe(true);
   }
-  expect(byId.get(terminalLaunch.id)).toEqual({
-    id: terminalLaunch.id,
-    idem_key: terminalLaunch.idemKey,
-    has_payload: false,
-  });
+  for (const { id, idemKey } of [terminalLaunch, orphanedLaunch])
+    expect(byId.get(id)).toEqual({ id, idem_key: idemKey, has_payload: false });
   expect(byId.get(resumableLaunch.id)?.has_payload).toBe(true);
   expect(byId.get(blockedExportLaunch.id)?.has_payload).toBe(true);
+});
+
+test("initial turn retention drains only confirmed terminal payloads in bounded batches and preserves receipts", async () => {
+  const { orgId, sandbox, job } = await setupOrg();
+  const other = await setupOrg();
+  const cutoff = at(-14 * DAY);
+  const old = at(-20 * DAY);
+  const removed = await sandbox("deleted", { deletedAt: old });
+  const expired = await sandbox("stopped", { stoppedAt: old, expiresAt: NOW });
+  const initial = (sandboxId: string | null, state: "done" | "failed" | "queued" = "done", created = old) =>
+    job(MODAL_INITIAL_TURN, state, created, { sandboxId, payloadEnc: BYTES });
+  const receipts = [await initial(removed), await initial(expired, "failed")];
+  const protectedJobs = [
+    await initial(null),
+    await initial(crypto.randomUUID()),
+    await initial(await other.sandbox("deleted", { deletedAt: old })),
+    await initial(await sandbox("starting", { expiresAt: old })),
+    await initial(await sandbox("ready", { expiresAt: old })),
+    await initial(await sandbox("running", { expiresAt: old })),
+    await initial(await sandbox("stopping", { expiresAt: old })),
+    await initial(await sandbox("stopped", { stoppedAt: old, expiresAt: at(HOUR) })),
+    await initial(await sandbox("failed", { expiresAt: old })),
+    await initial(await sandbox("deleted", { deletedAt: old }), "queued"),
+    await initial(removed, "done", cutoff),
+  ];
+  for (const launchPayloadsCleared of [1, 1, 0, 0])
+    expect(await pruneCompletedJobs(sql, cutoff, NOW, 1)).toEqual({ jobsDeleted: 0, launchPayloadsCleared });
+  const { rows } = await sql.query<{ id: string; idem_key: string; has_payload: boolean }>(
+    "select id, idem_key, payload_enc is not null as has_payload from public.jobs where org_id=$1 and kind=$2",
+    [orgId, MODAL_INITIAL_TURN],
+  );
+  const byId = new Map(rows.map((r) => [r.id, r]));
+  for (const { id, idemKey } of receipts) expect(byId.get(id)).toEqual({ id, idem_key: idemKey, has_payload: false });
+  for (const { id } of protectedJobs) expect(byId.get(id)?.has_payload).toBe(true);
+});
+
+test("queued and leased jobs protect launch payloads and stop evidence across generations until settled", async () => {
+  const { orgId, sandbox, job } = await setupOrg();
+  const cutoff = at(-14 * DAY);
+  const old = at(-20 * DAY);
+  const kinds = [
+    "launch",
+    "resume",
+    "stop",
+    "delete",
+    "outputs_capture",
+    "langfuse_export",
+    MODAL_INITIAL_TURN,
+    "turn_dispatch",
+  ];
+  const states = ["queued", "leased"] as const;
+  for (const kind of kinds) {
+    for (const state of states) {
+      const sandboxId = await sandbox("failed", { stoppedAt: old });
+      await job(kind, state, NOW, { sandboxId, generation: 2 });
+      await job("launch", "done", old, { sandboxId, payloadEnc: BYTES });
+      await job(MODAL_INITIAL_TURN, "done", old, { sandboxId, payloadEnc: BYTES });
+      await job("stop", "done", old, { sandboxId });
+    }
+  }
+  const prune = () => pruneCompletedJobs(sql, cutoff, NOW);
+  expect(await prune()).toEqual({ jobsDeleted: 0, launchPayloadsCleared: 0 });
+  await sql.query(
+    "update public.jobs set state='done',lease_owner=null,lease_until=null where org_id=$1 and state in ('queued','leased')",
+    [orgId],
+  );
+  const settled = kinds.length * states.length;
+  expect(await prune()).toEqual({ jobsDeleted: settled, launchPayloadsCleared: settled * 2 });
+  expect(await prune()).toEqual({ jobsDeleted: 0, launchPayloadsCleared: 0 });
 });
 
 test("pruneCompletedDockerHostJobs and pruneCompletedWebhookDeliveries prune terminal rows past cutoff", async () => {

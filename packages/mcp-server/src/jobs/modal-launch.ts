@@ -99,7 +99,7 @@ import { publicSandboxStatusSql } from "../sandbox-readiness.ts";
 import { MODAL_LAUNCH_FAILURE } from "../turns.ts";
 import { enqueueLaunch } from "./launch.ts";
 import { modalLaunchSetupTimer, parseModalLaunchWorkspace } from "./modal-launch-setup.ts";
-import type { Job, JobContext, JobKind, JobResult } from "./runner.ts";
+import { type Job, type JobContext, type JobKind, type JobResult, MODAL_INITIAL_TURN } from "./runner.ts";
 import {
   adoptObservedModalAllocation,
   ConflictingJobRequest,
@@ -213,8 +213,6 @@ export async function replayModalLaunch(
     throw new GoldenError("conflict", "Launch key conflicts with an existing receipt.");
   return replayLaunchReceipt(receipt, goldenId);
 }
-
-export const MODAL_INITIAL_TURN = "launch_initial_turn";
 
 async function lockPinnedModalReservation(sql: Sql, orgId: string, ownerId: string, receiptId: string) {
   const {

@@ -154,18 +154,34 @@ test("single retention maintenance tick runs all pruners with configured cutoffs
   const { id: maintId, job: maintJob, owner, store } = await claimMaintenance();
   let vaultPurges = 0;
   const logs: string[] = [];
+  const reports: string[] = [];
   const handler = retentionMaintenanceJob(
     sql,
     { purgeExpired: async () => void vaultPurges++ },
     (line) => logs.push(line),
     () => NOW,
-    { eventRetentionHours: 24, jobRetentionDays: 3 },
+    { eventRetentionHours: 24, jobRetentionDays: 3, report: (line) => reports.push(line) },
   );
 
   const result = await handler.run(maintJob);
   const expectedAfter = new Date(NOW.getTime() + TEN_MIN);
   expect(vaultPurges).toBe(1);
   expect(logs).toEqual([]);
+  expect(reports.map((line) => JSON.parse(line))).toEqual([
+    {
+      event: "retention_maintenance",
+      durationMs: 0,
+      failures: 0,
+      history: {
+        candidates: 1,
+        runtimeEventsDeleted: 1,
+        runtimeCommandsDeleted: 1,
+        eventLogDeleted: 1,
+        sandboxesMarkedPruned: 1,
+      },
+      jobs: { jobsDeleted: 1, launchPayloadsCleared: 1 },
+    },
+  ]);
   expect(result).toMatchObject({ status: "retry", after: expectedAfter });
   expect(await store.complete(maintJob, owner, result)).toBe(true);
 

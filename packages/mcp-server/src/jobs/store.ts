@@ -17,7 +17,7 @@ import type { ModalLaunchHandoff } from "../modal-launch-handoff.ts";
 import { unresolvedResume } from "../modal-launch-handoff.ts";
 import { PERIODIC_OUTPUT_CANDIDATE } from "../output-transfers.ts";
 import { deferTransactionWake, runtimeWakes } from "../wake-bus.ts";
-import { DURABLE_WAKE, type Job, type JobStore } from "./runner.ts";
+import { DURABLE_WAKE, type Job, type JobStore, MODAL_INITIAL_TURN } from "./runner.ts";
 
 export const JOBS_WAKE = "jobs";
 export const OUTPUTS_CAPTURE = "outputs_capture";
@@ -443,10 +443,9 @@ const PERMANENTLY_TERMINAL_SANDBOX_SQL = `(
   or (s.status = 'failed' and s.stopped_at is not null)
   or (s.status = 'stopped' and s.expires_at <= $2::timestamptz)
 ) and not exists (
-  select 1 from public.jobs le
-  where le.sandbox_id = j.sandbox_id
-    and le.kind = 'langfuse_export'
-    and le.state in ('queued', 'leased')
+  select 1 from public.jobs pending
+  where pending.sandbox_id = j.sandbox_id
+    and pending.state in ('queued', 'leased')
 )`;
 
 export async function pruneCompletedJobs(sql: Sql, cutoff: Date, now: Date = new Date(), batchLimit = 5000) {
@@ -498,7 +497,7 @@ export async function pruneCompletedJobs(sql: Sql, cutoff: Date, now: Date = new
              and not exists (select 1 from public.trigger_deliveries td where td.job_id = j.id)
            )
            or (
-             j.kind in ('stop', 'resume', 'modal_initial_turn', 'langfuse_export')
+             j.kind in ('stop', 'resume', 'langfuse_export')
              and (j.sandbox_id is null or (${PERMANENTLY_TERMINAL_SANDBOX_SQL}))
              and not (${durableRemoval})
            )
@@ -514,12 +513,13 @@ export async function pruneCompletedJobs(sql: Sql, cutoff: Date, now: Date = new
      select count(*)::int as count from removed`,
     [cutoffIso, nowIso, batchLimit],
   );
+  // WARNING: Deleting an initial turn receipt breaks routine reconciliation by job ID.
   const { rows: scrubbed } = await sql.query<{ count: number }>(
     `with batch as (
        select j.ctid
        from public.jobs j
        left join public.sandboxes s on s.id = j.sandbox_id
-       where (j.kind = 'launch' or (${durableRemoval}))
+       where (j.kind = 'launch' or (j.kind = $4 and s.org_id = j.org_id) or (${durableRemoval}))
          and j.state in ('done', 'failed')
          and j.payload_enc is not null
          and j.created_at < $1::timestamptz
@@ -534,8 +534,8 @@ export async function pruneCompletedJobs(sql: Sql, cutoff: Date, now: Date = new
          and j.payload_enc is not null
        returning j.kind
      )
-     select count(*) filter (where kind='launch')::int as count from cleared`,
-    [cutoffIso, nowIso, batchLimit],
+     select count(*) filter (where kind in ('launch', $4))::int as count from cleared`,
+    [cutoffIso, nowIso, batchLimit, MODAL_INITIAL_TURN],
   );
   return {
     jobsDeleted: deleted[0]?.count ?? 0,

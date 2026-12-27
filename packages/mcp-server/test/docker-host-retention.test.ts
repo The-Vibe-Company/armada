@@ -690,6 +690,36 @@ test("archive on a later unallocated binding releases prior evidence without res
   expect((await db.query("select 1 from docker_host_jobs")).rows).toEqual([]);
 });
 
+test("launch payload counters exclude a durable Docker removal proof in the same batch", async () => {
+  const { db, sql, backing, actor } = await fixture();
+  const b = await backing();
+  await b.receipt("create");
+  await db.query("update sandboxes set status='failed',stopped_at=$2,lifecycle_generation=2 where id=$1", [
+    b.sandboxId,
+    old,
+  ]);
+  await db.query(
+    `insert into jobs(kind,sandbox_id,org_id,generation,idem_key,state,deadline_at,max_attempts,created_at,
+         request_owner_id,request_digest,outcome,payload_enc)
+     select kind,$1,$2,generation,kind,'done',$3,1,$3,
+       case when kind='launch' then $6::uuid end,case when kind='launch' then 'digest' end,
+       case when kind='stop' then jsonb_build_object('docker_removed',$4::text) end,$5
+     from (values ('launch',1),('launch_initial_turn',1),('stop',2)) as evidence(kind,generation)`,
+    [b.sandboxId, actor.orgId, old, b.daemon, Buffer.alloc(40, 1), actor.ownerId],
+  );
+  expect(await pruneCompletedJobs(sql, cutoff, now)).toEqual({ jobsDeleted: 0, launchPayloadsCleared: 2 });
+  const { rows } = await db.query(
+    "select idem_key,outcome->>'docker_removed' as proof from jobs where sandbox_id=$1 and payload_enc is null order by kind",
+    [b.sandboxId],
+  );
+  expect(rows).toEqual([
+    { idem_key: "launch", proof: null },
+    { idem_key: "launch_initial_turn", proof: null },
+    { idem_key: "stop", proof: b.daemon },
+  ]);
+  expect(await pruneCompletedJobs(sql, cutoff, now)).toEqual({ jobsDeleted: 0, launchPayloadsCleared: 0 });
+});
+
 test("the exact stop proof survives owner withdrawal and archive until its allocation is pruned", async () => {
   const { db, sql, owner, backing, actor, actors, detach, prune: pruneHost } = await fixture();
   const b = await backing();
