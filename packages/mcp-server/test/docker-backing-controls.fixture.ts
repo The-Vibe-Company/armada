@@ -9,7 +9,7 @@ import { createDockerSandboxControls } from "../src/docker-sandbox-controls.ts";
 import { pruneCompletedJobs } from "../src/jobs/store.ts";
 import type { dockerWakeFixture } from "./docker-wake.fixture.ts";
 
-export async function stoppedBackingControls(
+export function backingControls(
   {
     sql,
     config,
@@ -17,7 +17,7 @@ export async function stoppedBackingControls(
     read,
   }: Pick<Awaited<ReturnType<typeof dockerWakeFixture>>, "sql" | "config" | "actor" | "read">,
   sandbox: string,
-  remove: () => Promise<void>,
+  remove?: () => Promise<void>,
 ) {
   const authStore = createSqlAuthStore(sql);
   const { stopSandbox } = sandboxOperations;
@@ -26,6 +26,7 @@ export async function stoppedBackingControls(
   const clock = {
     now: () => now,
     async wait(ms: number) {
+      if (!remove) throw Error("Unexpected cleanup dispatch.");
       now += ms;
       await remove();
     },
@@ -56,9 +57,11 @@ export async function stoppedBackingControls(
     if (!response) throw Error("Missing control route.");
     return response;
   };
-  const stop = await control("stop");
-  expect(stop.status).toBe(200);
-  expect(stopSandbox.output.parse(await stop.json())).toEqual({ id: sandbox, status: "stopped" });
+  const stopBacking = async () => {
+    const stop = await control("stop");
+    expect(stop.status).toBe(200);
+    expect(stopSandbox.output.parse(await stop.json())).toEqual({ id: sandbox, status: "stopped" });
+  };
   const removeBacking = async (userId = actor.ownerId) => {
     const response = await control("delete", userId);
     expect(response.status).toBe(200);
@@ -70,5 +73,5 @@ export async function stoppedBackingControls(
     await pruneCompletedJobs(sql, cutoff, cutoff);
     await pruneCompletedDockerHostJobs(sql, cutoff);
   };
-  return { removeBacking, control, prune };
+  return { stopBacking, removeBacking, control, prune };
 }
