@@ -1,5 +1,6 @@
 import { expect, mock, test } from "bun:test";
 import { operations } from "@armada/core/contract";
+import { DataError } from "../src/data-error.ts";
 import { callSharedTool } from "../src/tool-api.ts";
 import type { ToolContext } from "../src/tools.ts";
 import { fakeBoat } from "./support.ts";
@@ -29,6 +30,140 @@ async function observe(method: "status" | "zero wait" | "positive wait", context
     await callSharedTool(context, "wait", { id, timeout_seconds: method === "zero wait" ? 0 : 1 }),
   );
 }
+
+function rejectedObservation(
+  status: "running" | "ready",
+  state: "stopped" | "failed",
+  reload: "stalled" | "hidden" | "running" | "stopped" | "failed",
+) {
+  const budget = new AbortController();
+  const stall = async () => {
+    budget.abort();
+    return Promise.withResolvers<never>().promise;
+  };
+  const row = { ...recordedRow, status, boatRuntime: true, lifecycleGeneration: 3 };
+  const usage = {
+    computeSeconds: 30,
+    turnCount: 1,
+    turns: [{ promptId: "native-usage", model: null, inputTokens: 1, outputTokens: 2, cachedTokens: 0 }],
+  };
+  let rejected = false;
+  let collected = false;
+  const update = mock(async () => {
+    rejected = true;
+    throw new DataError("stale", "sandbox_not_ready");
+  });
+  const recover = mock(async () => {
+    if (reload === "stalled") return stall();
+    if (reload === "hidden") return null;
+    return {
+      ...row,
+      lifecycleGeneration: 4,
+      status: reload,
+      statusReason: reload === "failed" ? "Confirmed failure" : null,
+      stoppedAt: reload === "running" ? null : new Date(0).toISOString(),
+      usage,
+    };
+  });
+  const aliases = mock(stall);
+  const context = {
+    caller: { userId: "owner", orgs: [], via: "service" },
+    data: {
+      sandboxes: {
+        get: async () => (rejected ? recover() : collected ? { ...row, usage } : row),
+        update,
+        recordUsage: async () => {
+          collected = true;
+        },
+      },
+    },
+    accountTurns: {
+      status: async () => (state === "failed" ? { nativePromptId: "native", publicPromptId: "public" } : null),
+      publicPromptIds: aliases,
+    },
+    now: () => new Date(0),
+    liveStatusBudget: () => budget.signal,
+    provider: async () => ({
+      id: "boat",
+      get: async () => ({ state, providerState: "rejected", retainedSnapshot: "usable", error: "Rejected failure" }),
+      getPrompt: async () => ({ status: "finished" }),
+      events: async () => ({ events: [], hasMore: false }),
+    }),
+  } as unknown as ToolContext;
+  return { context, update, recover, aliases, budget };
+}
+
+test.each([
+  ["status", "running", "stopped"],
+  ["zero wait", "ready", "stopped"],
+  ["positive wait", "running", "stopped"],
+  ["status", "ready", "failed"],
+  ["zero wait", "running", "failed"],
+  ["positive wait", "ready", "failed"],
+] as const)("%s discards a rejected %s to %s projection before the scoped reload", async (method, status, state) => {
+  const { context, update, recover, aliases } = rejectedObservation(status, state, "stalled");
+  const result = await observe(method, context);
+  expect(update).toHaveBeenCalledWith(
+    recordedRow.id,
+    expect.objectContaining({ expectedGeneration: 3, providerObservation: { fromState: status }, status: state }),
+  );
+  expect(recover).toHaveBeenCalledTimes(1);
+  expect(aliases).not.toHaveBeenCalled();
+  expect(result).toMatchObject({
+    status,
+    statusReason: null,
+    providerState: null,
+    prompt: null,
+    usage: null,
+    settled: false,
+    ...(method !== "status" && { timedOut: true }),
+  });
+});
+
+test("a completed scoped reload wins if the deadline expires as the observation returns", async () => {
+  const { context, budget } = rejectedObservation("ready", "failed", "stopped");
+  context.measure = async (phase, work) => {
+    const result = await work();
+    if (phase === "state") budget.abort();
+    return result;
+  };
+  expect(await observe("zero wait", context)).toMatchObject({
+    status: "stopped",
+    statusReason: null,
+    providerState: null,
+    prompt: null,
+    settled: true,
+    timedOut: false,
+    usage: { computeSeconds: 30, turns: [] },
+  });
+});
+
+test.each([
+  ["zero wait", "running"],
+  ["positive wait", "stopped"],
+  ["status", "failed"],
+] as const)("%s keeps the scoped %s reload when alias lookup stalls", async (method, reload) => {
+  const { context, recover, aliases } = rejectedObservation("ready", "failed", reload);
+  const result = await observe(method, context);
+  expect(recover).toHaveBeenCalledTimes(1);
+  expect(aliases).toHaveBeenCalledTimes(1);
+  expect(JSON.stringify(result)).not.toContain("native");
+  expect(result).toMatchObject({
+    status: reload,
+    statusReason: reload === "failed" ? "Confirmed failure" : null,
+    providerState: null,
+    prompt: null,
+    settled: reload !== "running",
+    usage: { computeSeconds: 30, turns: [] },
+    ...(method !== "status" && { timedOut: reload === "running" }),
+  });
+});
+
+test("a missing scoped reload keeps the lifecycle refusal", async () => {
+  const { context, aliases } = rejectedObservation("running", "failed", "hidden");
+  await expect(observe("status", context)).rejects.toMatchObject({ code: "sandbox_not_ready" });
+  expect(aliases).not.toHaveBeenCalled();
+});
 
 test.each([
   ["status", "stopping", "archiving"],
