@@ -10,8 +10,10 @@ import {
   type Sql,
 } from "@armada/core/server";
 import { GitHubBroker } from "../../agent-runtime/src/github-broker.ts";
+import { createTurnDispatchJob, UNCERTAIN_DISPATCH_MESSAGE } from "../src/account-turn-dispatch.ts";
 import { createAccountTurnQueue } from "../src/account-turn-queue.ts";
 import { createSqlData } from "../src/data.ts";
+import { createJobsRunner } from "../src/jobs/runner.ts";
 import { createJobsStore } from "../src/jobs/store.ts";
 import { createRuntimeFollowup, RuntimeFollowupConflict } from "../src/runtime-followup.ts";
 import { createRuntimeGitHub } from "../src/runtime-github.ts";
@@ -783,6 +785,75 @@ describe.each([
     expect(f.starts).toEqual([undefined, "native-thread"]);
     expect((await createSqlData(f.sql)(f.caller).sandboxes.get(f.row.id))?.taskPromptId).toBe(next.promptId);
   });
+});
+
+test("an explicit send after an uncertain Modal launch opens one conversation without replaying the launch prompt", async () => {
+  const f = await fixture(await sharedDatabase(), "modal", "codex", true);
+  try {
+    const { id, lifecycleGeneration, orgId } = f.row;
+    const queue = createAccountTurnQueue(f.sql, ENCRYPTION_KEY);
+    const jobs = createJobsStore(f.sql, ENCRYPTION_KEY);
+    const runner = createJobsRunner(jobs, {
+      turn_dispatch: createTurnDispatchJob(f.sql, ENCRYPTION_KEY, (caller, input, claim) =>
+        f.send(caller, input, claim, { fromQueue: true }),
+      ),
+    });
+    const dispatch = async () => {
+      const claimed = await runner.reconcileOne(new AbortController().signal);
+      await runner.drain();
+      return claimed;
+    };
+    const setupId = await jobs.enqueue(
+      "launch_initial_turn",
+      id,
+      lifecycleGeneration!,
+      id,
+      {},
+      { orgId, maxAttempts: 1 },
+    );
+    const initial = { id, request_id: setupId, prompt: "initial launch prompt" };
+    expect(await queue.acceptInitialLaunch(f.caller, initial, String(lifecycleGeneration), async () => true)).toBe(
+      true,
+    );
+    await f.db.query("update jobs set state='done' where id=$1", [setupId]);
+    await f.db.query(
+      "update account_turn_queue set state='dispatching', dispatch_generation=queued_generation, dispatch_until='infinity' where sandbox_id=$1",
+      [id],
+    );
+    await f.db.query("update jobs set attempts=max_attempts where sandbox_id=$1 and kind='turn_dispatch'", [id]);
+    expect(await dispatch()).toBe(true);
+    const uncertain = await queue.status(f.caller, id, setupId);
+    expect(uncertain).toMatchObject({ failed: true, message: UNCERTAIN_DISPATCH_MESSAGE });
+    expect(await f.context.data.sandboxes.get(id)).toMatchObject({ conversationIds: [], taskPromptId: null });
+    const commands = async () =>
+      (await f.db.query("select request_id,accepted_prompt_id from runtime_commands where sandbox_id=$1", [id])).rows;
+    expect(await commands()).toEqual([]);
+
+    const context = { ...f.context, accountTurns: queue };
+    const next = f.input("explicit replacement");
+    await expect(callSharedTool(context, "send", initial)).rejects.toMatchObject({ code: "conflict" });
+    expect(await callSharedTool(context, "send", next)).toMatchObject({ status: "queued", requestId: next.request_id });
+    expect(await dispatch()).toBe(true);
+    const conversationId = `first_${next.request_id}`;
+    const prompts = f.journal.prompts();
+    expect(prompts).toMatchObject([{ conversationId, request: { text: next.prompt } }]);
+    const { promptId } = prompts[0]!;
+    expect(await callSharedTool(context, "send", next)).toMatchObject({
+      requestId: next.request_id,
+      conversationId,
+      promptId,
+    });
+    expect(await dispatch()).toBe(false);
+    expect(f.starts).toEqual([undefined]);
+    expect(await commands()).toEqual([{ request_id: `follow_${next.request_id}`, accepted_prompt_id: promptId }]);
+    expect(await f.context.data.sandboxes.get(id)).toMatchObject({
+      conversationIds: [conversationId],
+      taskPromptId: promptId,
+    });
+    expect(await queue.status(f.caller, id, setupId)).toEqual(uncertain);
+  } finally {
+    await f.close();
+  }
 });
 
 test.each([

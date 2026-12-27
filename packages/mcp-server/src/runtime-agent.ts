@@ -29,6 +29,7 @@ import { UUID } from "./control-input.ts";
 import { authorityExtensionRequestId } from "./runtime-authority-extension.ts";
 import { type createRuntimeCommands, RuntimeCommandRefused, readRuntimeCommandSuccess } from "./runtime-commands.ts";
 import { type RuntimeRestore, runtimeHealthMatches } from "./runtime-health.ts";
+import { MissingSteerConversation } from "./sandbox-conversation.ts";
 
 const errors: Record<string, ProviderErrorCode> = {
   not_found: "not_found",
@@ -116,9 +117,8 @@ export function createRuntimeAgent(
     defaults: ModelChoice;
   },
 ) {
-  const { ownerId, sandboxId, providerSandboxId, cwd } = binding;
-  const refusal = (code: ProviderErrorCode, requestId?: string) =>
-    runtimeRefusal(binding.provider ?? "boat", code, requestId);
+  const { ownerId, sandboxId, providerSandboxId, cwd, provider = "boat" } = binding;
+  const refusal = (code: ProviderErrorCode, requestId?: string) => runtimeRefusal(provider, code, requestId);
   const defaults = { ...binding.defaults };
   function target(id: string) {
     if (id !== providerSandboxId) throw refusal("invalid_request");
@@ -484,8 +484,8 @@ export function createRuntimeAgent(
     },
     async steer(request: SteerRequest, requestId: string = randomUUID()): Promise<SteerReceipt> {
       target(request.sandboxId);
-      if (!request.conversationId || !request.text.trim() || Buffer.byteLength(request.text) > 262144)
-        throw refusal("invalid_request");
+      if (!request.text.trim() || Buffer.byteLength(request.text) > 262144) throw refusal("invalid_request");
+      if (!request.conversationId) throw new MissingSteerConversation(provider);
       const receipt = await invoke<SteerReceipt>(
         { ...identity(requestId), op: "steer", conversationId: request.conversationId, text: request.text },
         undefined,
