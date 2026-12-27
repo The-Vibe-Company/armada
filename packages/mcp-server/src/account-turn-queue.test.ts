@@ -82,6 +82,11 @@ beforeAll(async () => {
   );
   await database().exec(
     await Bun.file(
+      new URL("../../../supabase/migrations/20261118223848_runtime_accepted_prompt_id.sql", import.meta.url),
+    ).text(),
+  );
+  await database().exec(
+    await Bun.file(
       new URL("../../../supabase/migrations/20261116060000_repair_account_turn_queue.sql", import.meta.url),
     ).text(),
   );
@@ -213,6 +218,17 @@ function sharedDispatcher(send: DispatchTurn) {
     await runner.drain();
   };
 }
+
+test("a short sandbox id cannot cancel, resolve or enqueue a turn", async () => {
+  const id = ids[0]!;
+  const prefix = id.slice(0, 8);
+  const input = { id, request_id: requests[0]!, prompt: "work" };
+  await queue.accept(caller, input);
+  await queue.cancelQueued(caller, prefix);
+  expect(await queue.status(caller, id)).toMatchObject({ failed: false });
+  expect(await queue.publicPromptIds(caller, prefix, ["native"])).toEqual(new Map());
+  await expect(queue.accept(caller, { ...input, id: prefix })).rejects.toMatchObject({ code: "not_found" });
+});
 
 test.each(["boat", "modal"] as const)("%s initial turn precedes follow-ups", async (provider) => {
   const id = ids[0]!;
@@ -1122,6 +1138,24 @@ test("native invalid model settings are rejected before a durable prompt is queu
   expect((await database().query("select * from account_turn_queue")).rows).toEqual([]);
 });
 
+test("recovering a runtime receipt clears uncertainty and replays the original response", async () => {
+  const input = { id: ids[1]!, request_id: requests[0]!, prompt: "work" };
+  await sql.query("update sandboxes set provider='modal',runtime_transport='dialout' where id=$1", [input.id]);
+  await queue.accept(caller, input);
+  const receipt = { promptId: "native", conversationId: "history", status: "running" };
+  await sharedDispatcher(async () => {
+    await recordFollowupCommand(input);
+    throw Error("reply lost");
+  })();
+  const state = async () => (await sql.query("select state,failure_reason from account_turn_queue")).rows[0];
+  expect(await state()).toMatchObject({ state: "dispatching", failure_reason: expect.stringContaining("uncertain") });
+  await sql.query("update jobs set run_after='-infinity' where sandbox_id=$1", [input.id]);
+  await sharedDispatcher(async () => receipt)();
+  expect(await state()).toEqual({ state: "admitted", failure_reason: null });
+  expect(await queue.accept(caller, input)).toEqual(receipt);
+  expect((await sql.query("select request_id from runtime_commands")).rows).toHaveLength(1);
+});
+
 test("a native request with its own durable mutating command stays uncertain rather than replaying", async () => {
   const input = { id: ids[1]!, request_id: requests[0]!, prompt: "possibly accepted instruction" };
   await sql.query("update sandboxes set provider='boat' where id=$1", [input.id]);
@@ -1144,6 +1178,26 @@ test("a native request with its own durable mutating command stays uncertain rat
   expect((await sql.query("select sandbox_id from account_agent_reservations")).rows).toEqual([
     { sandbox_id: input.id },
   ]);
+});
+
+test("only a matching late runtime acceptance resolves an uncertain public turn without resending", async () => {
+  const id = ids[1]!,
+    request_id = requests[0]!,
+    native = crypto.randomUUID();
+  const input = { id, request_id, prompt: "work" };
+  await queue.accept(caller, input);
+  await recordFollowupCommand(input);
+  await sql.query("update account_turn_queue set state='failed',failure_reason=$1,native_prompt_id=$2", [
+    "Dispatch outcome uncertain; inspect sandbox history before resending.",
+    native,
+  ]);
+  expect(await queue.status(caller, id, request_id)).toMatchObject({ failed: true });
+  expect(await queue.publicPromptIds(caller, id, [native])).toEqual(new Map());
+  await sql.query("update runtime_commands set accepted_prompt_id=$1", [native]);
+  expect(await queue.status(caller, id, request_id)).toEqual({ nativePromptId: native });
+  expect(await queue.publicPromptIds(caller, id.toUpperCase(), [native])).toEqual(new Map([[native, request_id]]));
+  await expect(queue.accept(caller, input)).rejects.toThrow("uncertain");
+  expect((await sql.query("select request_id from runtime_commands")).rows).toHaveLength(1);
 });
 
 test("cutover waits for a live native dispatch window before settling uncertainty", async () => {

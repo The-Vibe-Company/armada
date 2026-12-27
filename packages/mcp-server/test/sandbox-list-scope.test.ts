@@ -3,6 +3,7 @@ import { createMemoryAuthStore, generateToken, sha256Hex } from "@armada/auth";
 import { operations } from "@armada/core/contract";
 import { createSqlVaultStore, resolveOrg, type Sql } from "@armada/core/server";
 import { insertSandboxFixture } from "../../core/test/sandbox.fixture.ts";
+import { createAccountTurnQueue } from "../src/account-turn-queue.ts";
 import { type ControlOptions, handleControlRequest } from "../src/control.ts";
 import { createScopedSandboxData, createSqlData } from "../src/data.ts";
 import { rowOnlyDatabase } from "./row-only-database.ts";
@@ -60,6 +61,7 @@ async function fixture() {
     authStore,
     store: createSqlVaultStore(sql),
     data: createSqlData(sql),
+    accountTurns: createAccountTurnQueue(sql, "placeholder"),
     scopedSandboxData: createScopedSandboxData(sql, createSqlVaultStore(sql)),
     providers: {
       resolve: async () => {
@@ -72,10 +74,10 @@ async function fixture() {
       fetch: async () => Response.json({ id: people.member }),
     },
   } as unknown as ControlOptions;
-  const call = async (body: Record<string, unknown>, bearer = "header.payload.signature") => {
+  const call = async (body: Record<string, unknown>, bearer = "header.payload.signature", operation = "list") => {
     queries = 0;
     const response = await handleControlRequest(
-      new Request("https://armada.test/api/v1/sandbox/list", {
+      new Request(`https://armada.test/api/v1/sandbox/${operation}`, {
         method: "POST",
         headers: { authorization: `Bearer ${bearer}`, "content-type": "application/json" },
         body: JSON.stringify(body),
@@ -93,6 +95,17 @@ async function fixture() {
   };
   return { db, people, ids, call, service, authStore };
 }
+
+test("status and wait return not_found for unresolved prefixes even with a SQL turn queue", async () => {
+  const { ids, call, service } = await fixture();
+  for (const id of [ids[1].slice(0, 8), "bad-id", crypto.randomUUID()]) {
+    for (const operation of ["status", "wait"]) {
+      const body = operation === "status" ? { id, recorded: true } : { id, timeout_seconds: 1 };
+      const result = await call(body, service, operation);
+      expect([result.status, result.body.error?.code]).toEqual([404, "not_found"]);
+    }
+  }
+});
 
 test("sandbox UUID prefixes narrow visible rows before pagination and keep metadata boundaries", async () => {
   const { people, ids, call, service } = await fixture();
