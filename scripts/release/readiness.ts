@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
+import { isDeepStrictEqual } from "node:util";
 
 const repo = "The-Vibe-Company/armada";
 const sha = /^[a-f0-9]{40}$/;
@@ -116,35 +117,44 @@ function sameExecution(a: ReleaseJob, b: ReleaseJob) {
 
 function resolveExecution(attempts: Map<number, ReleaseJob>, current: number, message: string) {
   const latest = attempts.get(current);
-  if (!latest) throw new Error(message);
-  for (let attempt = latest.run_attempt; attempt > 0; attempt--) {
-    const job = attempts.get(attempt);
+  if (
+    !latest ||
+    !positiveId(latest.runner_id) ||
+    typeof latest.runner_name !== "string" ||
+    !latest.runner_name.trim() ||
+    !(executionTime(latest.started_at) <= executionTime(latest.completed_at))
+  )
+    throw new Error(message);
+
+  const chain = [...attempts.values()]
+    .filter((job) => sameExecution(latest, job))
+    .sort((a, b) => b.run_attempt - a.run_attempt);
+  const original = chain.at(-1);
+  if (
+    !original ||
+    !Array.isArray(original.steps) ||
+    !original.steps.every(
+      (step) =>
+        typeof step?.name === "string" &&
+        step.name.trim() &&
+        step.status === "completed" &&
+        (step.conclusion === "success" || step.conclusion === "skipped"),
+    ) ||
+    !original.steps.some((step) => step.conclusion === "success")
+  )
+    throw new Error(message);
+
+  for (const [offset, job] of chain.entries()) {
     if (
-      !job ||
+      job.run_attempt !== current - offset ||
       job.status !== "completed" ||
       job.conclusion !== "success" ||
       !Array.isArray(job.steps) ||
-      !sameExecution(latest, job)
-    )
-      throw new Error(message);
-    if (job.steps.length) {
-      if (
-        job.steps.some((step) => typeof step?.name !== "string" || !step.name.trim()) ||
-        !job.steps.some((step) => step.status === "completed" && step.conclusion === "success") ||
-        [...attempts.values()].some((other) => other.run_attempt < attempt && sameExecution(job, other))
-      )
-        throw new Error(message);
-      return job;
-    }
-    if (
-      !positiveId(job.runner_id) ||
-      typeof job.runner_name !== "string" ||
-      !job.runner_name.trim() ||
-      !(executionTime(job.started_at) <= executionTime(job.completed_at))
+      (job.steps.length > 0 && !isDeepStrictEqual(job.steps, original.steps))
     )
       throw new Error(message);
   }
-  throw new Error(message);
+  return original;
 }
 
 function releaseJobs(id: string, read: typeof github) {

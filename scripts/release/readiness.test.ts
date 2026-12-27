@@ -40,6 +40,10 @@ function copy(job: typeof metadata, attempt: number) {
   return { ...job, id: job.id + 100 * attempt, run_attempt: attempt, steps: [] };
 }
 
+function populatedCopy(job: typeof metadata, attempt: number) {
+  return { ...copy(job, attempt), steps: job.steps };
+}
+
 const historyPath = "actions/runs/12/jobs?filter=all&per_page=100";
 const jobs = {
   "commits/main": source,
@@ -127,6 +131,98 @@ test("multiple carried copies preserve staging pins and the original candidate",
   expect(coordinator(["image", "12"], rerun(3, ...history))).toBe(`ghcr.io/the-vibe-company/armada-sandbox@${digest}`);
 });
 
+test("a copied build can retain all eleven steps while metadata loses its steps", () => {
+  const build = {
+    ...image,
+    steps: Array.from({ length: 11 }, (_, index) => ({
+      number: index + 1,
+      name: `Build step ${index + 1}`,
+      status: "completed",
+      conclusion: index === 1 ? "skipped" : "success",
+    })),
+  };
+  const history = [metadata, copy(metadata, 2), build, populatedCopy(build, 2), staging, copy(staging, 2)];
+  expect(coordinator(["image", "12"], rerun(2, ...history))).toBe(`ghcr.io/the-vibe-company/armada-sandbox@${digest}`);
+});
+
+test("populated metadata copies still use the original log across empty and populated copies", () => {
+  const history = [copy(metadata, 3), populatedCopy(metadata, 2), metadata, populatedCopy(metadata, 4)];
+  expect(coordinator(["candidate", "12"], rerun(4, ...history))).toBe(source);
+});
+
+test("populated staging copies preserve the original pin", () => {
+  const history = [metadata, copy(metadata, 2), image, copy(image, 2), staging, populatedCopy(staging, 2)];
+  expect(coordinator(["image", "12"], rerun(2, ...history))).toBe(`ghcr.io/the-vibe-company/armada-sandbox@${digest}`);
+});
+
+test("a successful setup cannot mask an invalid validation step", () => {
+  const setup = { name: "Setup", status: "completed", conclusion: "success" };
+  for (const change of [
+    { status: "in_progress" },
+    { status: undefined },
+    { conclusion: "failure" },
+    { conclusion: "cancelled" },
+    { conclusion: null },
+    { conclusion: undefined },
+    { name: "" },
+  ]) {
+    const steps = [setup, { ...metadata.steps[0], ...change }];
+    expect(() => coordinator(["candidate", "12"], rerun(1, { ...metadata, steps }))).toThrow("metadata");
+  }
+  const skipped = [{ ...setup, conclusion: "skipped" }];
+  expect(() => coordinator(["candidate", "12"], rerun(1, { ...metadata, steps: skipped }))).toThrow("metadata");
+});
+
+test("a populated execution needs a valid runner and ordered timestamps", () => {
+  for (const change of [
+    { runner_id: 0 },
+    { runner_id: undefined },
+    { runner_name: " " },
+    { runner_name: null },
+    { started_at: "invalid" },
+    { completed_at: undefined },
+    { completed_at: "2026-12-15T07:00:00Z" },
+  ]) {
+    expect(() => coordinator(["candidate", "12"], rerun(1, { ...metadata, ...change }))).toThrow("metadata");
+  }
+});
+
+test("empty copies cannot hide a different populated step sequence", () => {
+  const setup = { name: "Setup", number: 1, status: "completed", conclusion: "success" };
+  const validate = { ...setup, name: "Validate", number: 2, started_at: metadata.started_at };
+  const original = { ...metadata, steps: [setup, validate] };
+  for (const steps of [
+    [setup],
+    [validate, setup],
+    [setup, { ...validate, number: 3 }],
+    [setup, { ...validate, name: "Other" }],
+    [setup, { ...validate, conclusion: "skipped" }],
+    [setup, { ...validate, started_at: metadata.completed_at }],
+  ]) {
+    const middle = { ...copy(metadata, 2), steps };
+    expect(() => coordinator(["candidate", "12"], rerun(3, original, middle, copy(metadata, 3)))).toThrow("metadata");
+  }
+});
+
+test("a populated staging copy cannot substitute another valid digest", () => {
+  const changed = {
+    ...copy(staging, 2),
+    steps: [{ ...staging.steps[0], name: step.replace("f".repeat(64), "e".repeat(64)) }],
+  };
+  const history = [metadata, copy(metadata, 2), image, copy(image, 2), staging, changed];
+  expect(() => coordinator(["image", "12"], rerun(2, ...history))).toThrow("pinned staging");
+});
+
+test("a populated copy cannot supply missing original steps or bridge a break in identity", () => {
+  for (const history of [
+    [{ ...metadata, steps: [] }, populatedCopy(metadata, 2)],
+    [metadata, populatedCopy(metadata, 3)],
+    [metadata, { ...populatedCopy(metadata, 2), runner_id: 88 }, populatedCopy(metadata, 3)],
+  ]) {
+    expect(() => coordinator(["candidate", "12"], rerun(history.at(-1)!.run_attempt, ...history))).toThrow("metadata");
+  }
+});
+
 test("a genuine rerun must supply its own log and steps", () => {
   const fresh = { ...metadata, id: 44, run_attempt: 2, runner_id: 78 };
   expect(() => coordinator(["candidate", "12"], rerun(2, metadata, fresh))).toThrow("Missing job log");
@@ -198,7 +294,7 @@ test("copies cannot skip missing, conflicting or ambiguous attempts", () => {
     [{ ...copy(metadata, 2), id: metadata.id }],
     [copy(metadata, 2), copy(metadata, 2)],
     [{ ...copy(metadata, 2), runner_id: 88 }],
-    [{ ...metadata, id: 44, run_attempt: 2 }],
+    [populatedCopy(metadata, 2), { ...metadata, id: 44, run_attempt: 2 }],
     [{ ...copy(metadata, 2), conclusion: "failure" }],
   ]) {
     expect(() => coordinator(["candidate", "12"], rerun(3, last, ...middle, metadata))).toThrow("metadata");
@@ -237,6 +333,9 @@ test("the staging host only receives the exact official image of the validated c
   expect(() => resolve(image, { ...staging, conclusion: "failure" })).toThrow("pinned staging");
   expect(() =>
     resolve(image, { ...staging, steps: [...metadata.steps, { ...staging.steps[0], conclusion: "failure" }] }),
+  ).toThrow("pinned staging");
+  expect(() =>
+    resolve(image, { ...staging, steps: [...metadata.steps, { ...staging.steps[0], conclusion: "skipped" }] }),
   ).toThrow("image digest");
   for (const name of [step.replace(source, other), step.replace(digest, "none"), step + "latest"]) {
     expect(() => resolve(image, { ...staging, steps: [{ ...staging.steps[0], name }] })).toThrow("image digest");
