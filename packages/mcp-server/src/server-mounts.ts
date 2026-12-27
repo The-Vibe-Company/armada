@@ -71,7 +71,7 @@ export const runtimeMounts: MountFactory = (services, configureRequestTimeout) =
   return [
     createRuntimeArtifactRoute(env.ARMADA_RUNTIME_ARTIFACT_DIR, configureRequestTimeout),
     ...(dockerArtifactSet ? [dockerArtifactSet] : []),
-    runtimeEnrolments.route,
+    (request) => runtimeEnrolments.route(request, configureRequestTimeout),
     createRuntimeProgress(runtimeEnrolments, config.encryptionKey),
     createRuntimeModelAccess(sql, config.encryptionKey, modelAuth.broker),
     runtimeEvents.route,

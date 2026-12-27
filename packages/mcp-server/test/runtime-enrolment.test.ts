@@ -1,7 +1,9 @@
 import { expect, test } from "bun:test";
 import { PROTOCOL_VERSION } from "@armada/agent-runtime";
 import { DelegatedAuthority, encryptSecret, type Sql } from "@armada/core/server";
+import { ingressRequest, withRequestBodyCeiling } from "../src/request-body-ceiling.ts";
 import { createRuntimeEnrolments } from "../src/runtime-enrolment.ts";
+import type { ServerServices } from "../src/server-services.ts";
 import { rowOnlyConnection } from "./row-only-database.ts";
 import { ENCRYPTION_KEY } from "./support.ts";
 
@@ -384,4 +386,115 @@ test("a session check waits for the runtime slot before it takes a connection", 
   gate.resolve();
   expect((await response)?.status).toBe(200);
   expect(queries).toHaveLength(1);
+});
+
+test("enrol POST configures a 20 s idle timeout synchronously before async work while exclusions keep defaults", async () => {
+  const f = await fixture();
+  const service = f.service();
+  const configured: [Request, number][] = [];
+  const configure = (request: Request, seconds: number) => {
+    configured.push([request, seconds]);
+  };
+  const { enrolmentToken } = await f.issue();
+  const enrolRequest = new Request("https://armada.example/api/runtime/enrol", {
+    method: "POST",
+    headers: { authorization: `Bearer ${enrolmentToken}`, "x-armada-runtime-protocol": String(PROTOCOL_VERSION) },
+  });
+
+  const pending = service.route(enrolRequest, configure);
+  expect(configured.map(([seen, seconds]) => [seen === enrolRequest, seconds])).toEqual([[true, 20]]);
+  const enrolled = (await pending)!;
+  expect([enrolled.status, enrolled.headers.get("cache-control")]).toEqual([200, "no-store"]);
+  const { runtimeToken, epoch } = (await enrolled.json()) as { runtimeToken: string; epoch: string };
+
+  configured.length = 0;
+  const sessionCheck = await service.route(
+    new Request("https://armada.example/api/runtime/session", {
+      method: "POST",
+      headers: { authorization: `Bearer ${runtimeToken}`, "x-armada-runtime-epoch": epoch },
+    }),
+    configure,
+  );
+  expect(sessionCheck?.status).toBe(200);
+  for (const method of ["GET", "HEAD"]) {
+    const wrongMethod = await service.route(
+      new Request("https://armada.example/api/runtime/enrol", { method }),
+      configure,
+    );
+    expect([wrongMethod?.status, wrongMethod?.headers.get("allow"), wrongMethod?.headers.get("cache-control")]).toEqual(
+      [405, "POST", "no-store"],
+    );
+  }
+  for (const bearer of [undefined, "not-a-runtime-token", runtimeToken]) {
+    const refused = await service.route(
+      new Request("https://armada.example/api/runtime/enrol", {
+        method: "POST",
+        headers: bearer ? { authorization: `Bearer ${bearer}` } : {},
+      }),
+      configure,
+    );
+    expect([refused?.status, refused?.headers.get("cache-control"), await refused?.json()]).toEqual([
+      401,
+      "no-store",
+      { error: "runtime_enrolment_denied" },
+    ]);
+  }
+  expect(
+    await service.route(new Request("https://armada.example/api/runtime/enrol/extra", { method: "POST" }), configure),
+  ).toBeNull();
+  expect(configured.map(([, seconds]) => seconds)).toEqual([]);
+});
+
+test("mounted enrol route configures the unwrapped ingress request through the body ceiling and skips 413 refusals", async () => {
+  const f = await fixture();
+  const noop = async () => null;
+  const configured: [Request, number][] = [];
+  await import("../src/modules.ts");
+  const { runtimeMounts } = await import("../src/server-mounts.ts");
+  const routes = runtimeMounts(
+    {
+      env: {},
+      sql: f.sql,
+      config: { encryptionKey: ENCRYPTION_KEY },
+      runtimeEnrolments: f.service(),
+      modelAuth: {},
+      runtimeEvents: { route: noop },
+      langfuse: { route: () => noop },
+      runtimeCommands: { route: noop },
+      delegatedAccess: { scopedToolsRoute: noop },
+      relayPreview: { route: noop },
+    } as unknown as ServerServices,
+    (request, seconds) => {
+      configured.push([ingressRequest(request), seconds]);
+    },
+  );
+  const runMounted = async (request: Request) => {
+    for (const route of routes) {
+      const answer = await route(request);
+      if (answer) return answer;
+    }
+    throw Error("missing_runtime_route");
+  };
+
+  const { enrolmentToken } = await f.issue();
+  const chunked = new Request("https://armada.example/api/runtime/enrol", {
+    method: "POST",
+    headers: { authorization: `Bearer ${enrolmentToken}`, "x-armada-runtime-protocol": String(PROTOCOL_VERSION) },
+    body: new ReadableStream<Uint8Array>({ start: (controller) => controller.close() }),
+    duplex: "half",
+  } as RequestInit);
+  const response = await withRequestBodyCeiling(chunked, 1024, (bounded) => {
+    expect(bounded === chunked).toBe(false);
+    return runMounted(bounded);
+  });
+  expect(response.status).toBe(200);
+  expect(configured.map(([seen, seconds]) => [seen === chunked, seconds])).toEqual([[true, 20]]);
+
+  configured.length = 0;
+  const oversized = new Request("https://armada.example/api/runtime/enrol", {
+    method: "POST",
+    headers: { authorization: `Bearer ${enrolmentToken}`, "content-length": "2048" },
+  });
+  expect((await withRequestBodyCeiling(oversized, 1024, runMounted)).status).toBe(413);
+  expect(configured.map(([, seconds]) => seconds)).toEqual([]);
 });
