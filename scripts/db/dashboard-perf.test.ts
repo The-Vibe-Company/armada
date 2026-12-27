@@ -46,6 +46,11 @@ beforeAll(async () => {
     select 'launch', md5('terminal-' || i)::uuid, '${org}',1,'terminal-' || i,'done',now(),
       '${owner}','fixture',1,'{"docker_actor_epoch":1,"docker_receipt":"00"}'
     from generate_series(1,2048) i;
+    insert into public.jobs(kind,sandbox_id,org_id,generation,idem_key,state,max_attempts)
+    select 'turn_dispatch',
+      case when i % 128 = 0 then '${pending}'::uuid else md5('sibling-' || (i % 128))::uuid end,
+      '${org}',1,'sibling-' || i,'done',1
+    from generate_series(1,2048) i;
     insert into public.jobs(kind,sandbox_id,org_id,generation,idem_key,deadline_at,
       request_owner_id,request_digest,max_attempts,outcome)
     values
@@ -145,6 +150,37 @@ test("the projected status function uses the partial jobs index with default pla
       expect(plan).toMatch(/Index (Only )?Scan using jobs_docker_launch_pending_sandbox_idx/);
     } finally {
       await tx.exec("deallocate dashboard_status");
+    }
+  });
+});
+
+test("completed launch lookups by sandbox, kind, and org use the sandbox hash index under custom and generic plans", async () => {
+  await database.get().transaction(async (tx) => {
+    const {
+      rows: [target],
+    } = await tx.query<{ sandbox_id: string }>(
+      "select sandbox_id from public.jobs where idem_key='terminal-1' and state='done'",
+    );
+    if (!target) throw new Error("Missing completed launch fixture");
+    await tx.exec(
+      "prepare completed_launch_lookup(uuid,uuid) as select idem_key,state from public.jobs where sandbox_id=$1 and kind='launch' and org_id=$2",
+    );
+    try {
+      for (const mode of ["force_custom_plan", "force_generic_plan"] as const) {
+        await tx.exec(`set local plan_cache_mode = '${mode}'`);
+        const plan = await explain(tx, `execute completed_launch_lookup('${target.sandbox_id}','${org}')`);
+        expect(plan).toMatch(/(?:Index(?: Only)? Scan using|Bitmap Index Scan on) jobs_sandbox_hash_idx/);
+        const matched = await tx.query<{ idem_key: string; state: string }>(
+          `execute completed_launch_lookup('${target.sandbox_id}','${org}')`,
+        );
+        expect(matched.rows).toEqual([{ idem_key: "terminal-1", state: "done" }]);
+        const isolated = await tx.query<{ idem_key: string; state: string }>(
+          `execute completed_launch_lookup('${target.sandbox_id}','${otherOrg}')`,
+        );
+        expect(isolated.rows).toEqual([]);
+      }
+    } finally {
+      await tx.exec("deallocate completed_launch_lookup");
     }
   });
 });
