@@ -11,6 +11,10 @@ export const OFFICIAL_SANDBOX_IMAGE = pin as { version: string; image: string } 
 export const SOURCE_SANDBOX_IMAGE =
   "ghcr.io/the-vibe-company/armada-sandbox@sha256:30455768ce82cdd61a4575b2d4ad0787a6a69f0c89d622c764b83cd371500ed9";
 
+export function isOfficialSandboxImageReference(image: unknown): image is string {
+  return typeof image === "string" && /^ghcr\.io\/the-vibe-company\/armada-sandbox@sha256:[a-f0-9]{64}$/.test(image);
+}
+
 /** Source deploys retain an immutable product-owned image with the runtime's required tools. */
 export function resolveDockerLaunchImage(releasePin: unknown, version: string): string {
   if (releasePin === null) return SOURCE_SANDBOX_IMAGE;
@@ -21,8 +25,7 @@ export function resolveDockerLaunchImage(releasePin: unknown, version: string): 
     !("version" in releasePin) ||
     releasePin.version !== version ||
     !("image" in releasePin) ||
-    typeof releasePin.image !== "string" ||
-    !/^ghcr\.io\/the-vibe-company\/armada-sandbox@sha256:[a-f0-9]{64}$/.test(releasePin.image)
+    !isOfficialSandboxImageReference(releasePin.image)
   )
     throw new Error("This build has an invalid official sandbox image pin. Deploy a matching release pin.");
   return releasePin.image;
