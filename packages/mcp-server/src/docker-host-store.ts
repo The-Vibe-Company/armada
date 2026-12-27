@@ -202,6 +202,11 @@ export class DockerHostUnavailable extends Error {
     this.name = "DockerHostUnavailable";
   }
 }
+export class DockerHostPinned extends VaultError {
+  constructor() {
+    super("conflict", "Archive any actors pinned to this host, wait for cleanup, then retry uninstall.");
+  }
+}
 function deny(): never {
   throw new DockerHostDenied();
 }
@@ -263,6 +268,9 @@ function eligibleJob(physical: number, restore: number, bootstrap: number, durab
 
 export { cancelDockerLaunchMailbox };
 
+const archiveWakeSql = `w.kind='durable_wake' and w.durable_actor_id=a.id
+  and w.idem_key=format('["internal","%s","durable_wake",null,null,"archive:%s"]',a.org_id,a.id)`;
+
 export async function pruneCompletedDockerHostJobs(sql: Sql, cutoff: Date, batchLimit = 5000) {
   if (!Number.isFinite(cutoff.getTime())) throw new Error("Invalid retention cutoff.");
   if (!Number.isInteger(batchLimit) || batchLimit <= 0) throw new Error("Invalid retention batch limit.");
@@ -285,9 +293,7 @@ export async function pruneCompletedDockerHostJobs(sql: Sql, cutoff: Date, batch
     )`;
   };
   const archiveSettled = `a.status='archived' and a.active_sandbox_id is null and not exists (
-    select 1 from public.jobs w where w.kind='durable_wake' and w.durable_actor_id=a.id
-      and w.idem_key=format('["internal","%s","durable_wake",null,null,"archive:%s"]',a.org_id,a.id)
-      and w.state in ('queued','leased')
+    select 1 from public.jobs w where ${archiveWakeSql} and w.state in ('queued','leased')
   )`;
   const createRemains = `exists (
     select 1 from public.docker_host_jobs c
@@ -3292,6 +3298,16 @@ export function createDockerHostStore(sql: Sql, key: string) {
       const drain = await transaction(async (tx) => {
         id(installationId);
         const host = await reconcileHost(tx, hostToken, installationId);
+        // WARNING: Admission takes this host lock. Locking actors here would reverse the wake's lock order.
+        const pinned = await tx.query(
+          `select 1 from public.durable_agents a
+           where a.docker_host_id=$1 and a.docker_installation_id=$2 and a.org_id=$3
+             and (a.status<>'archived' or a.active_sandbox_id is not null or not exists (
+               select 1 from public.jobs w where ${archiveWakeSql} and w.org_id=a.org_id and w.state='done'
+             )) limit 1`,
+          [host.id, installationId, host.org_id],
+        );
+        if (pinned.rows.length) throw new DockerHostPinned();
         const members = await tx.query("select 1 from public.members where org_id=$1 and user_id=$2", [
           host.org_id,
           host.owner_id,
@@ -3304,9 +3320,17 @@ export function createDockerHostStore(sql: Sql, key: string) {
            where host_id=$1 and outcome is null and bound_operation in ('deletePhysical','restore')`,
           [host.id],
         );
+        // WARNING: Archived backings outlive their receipts. Never enqueue ordinary stops for that history.
         const retained = await tx.query<{ id: string; status: string }>(
-          `select id,status from public.sandboxes where docker_host_id=$1 and status<>'deleted' order by id`,
-          [host.id],
+          `select s.id,s.status from public.sandboxes s where s.docker_host_id=$1 and s.status<>'deleted'
+           and not exists (
+             select 1 from public.durable_agent_sandboxes d
+             join public.durable_agents a on a.id=d.actor_id and a.org_id=d.org_id
+             where d.sandbox_id=s.id and d.org_id=s.org_id and a.owner_id=s.owner_id and d.generation<=a.generation
+               and a.docker_host_id=s.docker_host_id and a.docker_installation_id=s.docker_installation_id
+               and a.docker_installation_id=$2
+           ) order by s.id`,
+          [host.id, installationId],
         );
         // Retirement must not wait forever on launch work that can no longer be
         // dispatched. This is cancellation, never evidence of physical cleanup.
