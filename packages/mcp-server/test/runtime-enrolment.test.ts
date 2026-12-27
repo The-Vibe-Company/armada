@@ -402,7 +402,7 @@ test("enrol POST configures a 20 s idle timeout synchronously before async work 
   });
 
   const pending = service.route(enrolRequest, configure);
-  expect(configured).toEqual([[enrolRequest, 20]]);
+  expect(configured.map(([seen, seconds]) => [seen === enrolRequest, seconds])).toEqual([[true, 20]]);
   const enrolled = (await pending)!;
   expect([enrolled.status, enrolled.headers.get("cache-control")]).toEqual([200, "no-store"]);
   const { runtimeToken, epoch } = (await enrolled.json()) as { runtimeToken: string; epoch: string };
@@ -442,7 +442,7 @@ test("enrol POST configures a 20 s idle timeout synchronously before async work 
   expect(
     await service.route(new Request("https://armada.example/api/runtime/enrol/extra", { method: "POST" }), configure),
   ).toBeNull();
-  expect(configured).toEqual([]);
+  expect(configured.map(([, seconds]) => seconds)).toEqual([]);
 });
 
 test("mounted enrol route configures the unwrapped ingress request through the body ceiling and skips 413 refusals", async () => {
@@ -484,11 +484,11 @@ test("mounted enrol route configures the unwrapped ingress request through the b
     duplex: "half",
   } as RequestInit);
   const response = await withRequestBodyCeiling(chunked, 1024, (bounded) => {
-    expect(bounded).not.toBe(chunked);
+    expect(bounded === chunked).toBe(false);
     return runMounted(bounded);
   });
   expect(response.status).toBe(200);
-  expect(configured).toEqual([[chunked, 20]]);
+  expect(configured.map(([seen, seconds]) => [seen === chunked, seconds])).toEqual([[true, 20]]);
 
   configured.length = 0;
   const oversized = new Request("https://armada.example/api/runtime/enrol", {
@@ -496,5 +496,5 @@ test("mounted enrol route configures the unwrapped ingress request through the b
     headers: { authorization: `Bearer ${enrolmentToken}`, "content-length": "2048" },
   });
   expect((await withRequestBodyCeiling(oversized, 1024, runMounted)).status).toBe(413);
-  expect(configured).toEqual([]);
+  expect(configured.map(([, seconds]) => seconds)).toEqual([]);
 });
