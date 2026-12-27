@@ -9,6 +9,8 @@ import {
   tick,
   validateLedger,
 } from "../../docker-host/src/daemon.ts";
+import { withDiskFloor } from "../../docker-host/src/disk.ts";
+import { DOCKER_DISK_FLOOR_BYTES } from "../src/docker-disk-policy.ts";
 import { createDockerEngineClient } from "../src/docker-engine-client.ts";
 import { dockerMachineJobId } from "../src/docker-host-job.ts";
 import { createDockerMachineExecutor } from "../src/docker-machine.ts";
@@ -52,7 +54,8 @@ function actorEngineFixture(expireDuring?: ExpiryPoint) {
     refuseBind: expireDuring === "bind fallback",
     duplicateMount: false,
     writerDuringProbe: false,
-    failAttachmentRead: false,
+    failAt: "",
+    pulls: 0,
     populated: false,
     losePreparationReply: false,
     running: false,
@@ -83,6 +86,7 @@ function actorEngineFixture(expireDuring?: ExpiryPoint) {
         disks.set(`/volumes/${body.Name}`, { ...body, Options: {}, Scope: "local", Mountpoint: `/data/${body.Name}` });
         if (body.Name === disk && state.interruptAt === "volume") return reply(500);
       } else if (path.startsWith("/volumes/")) {
+        if (path === `/volumes/${disk}` && state.failAt === "volume inspection") return reply(500);
         if (path === `/volumes/${disk}` && state.expireDuring === "volume inspection") state.time = actor.expiresAt;
         if (init.method !== "DELETE") return disks.has(path) ? Response.json(disks.get(path)) : reply(404);
         disks.delete(path);
@@ -100,7 +104,7 @@ function actorEngineFixture(expireDuring?: ExpiryPoint) {
         if (state.expireDuring === "replay" && config) state.time = actor.expiresAt;
         if (state.execStarts && state.running && !state.writable) {
           if (state.expireDuring === "preparation attachment") state.time = actor.expiresAt;
-          if (state.failAttachmentRead) return reply(500);
+          if (state.failAt === "preparation attachment") return reply(500);
           if (state.writerDuringProbe) return Response.json([{ Id: machineId }, { Id: "d".repeat(64) }]);
         }
         return Response.json(config ? [{ Id: machineId }] : []);
@@ -122,7 +126,7 @@ function actorEngineFixture(expireDuring?: ExpiryPoint) {
           Mounts: state.duplicateMount ? [...mounts, mounts[1]] : mounts,
           State: { Status: state.running ? "running" : "created", Running: state.running },
         });
-      } else if (path.startsWith("/images/")) return Response.json({ Id: id });
+      } else if (path.startsWith("/images/")) return state.failAt === "pull" ? reply(404) : Response.json({ Id: id });
       else if (path === "/containers/create") {
         state.creates++;
         if (state.refuseBind && state.creates === 1) {
@@ -147,6 +151,7 @@ function actorEngineFixture(expireDuring?: ExpiryPoint) {
         state.writable = true;
         if (state.losePreparationReply) return reply(500);
       } else if (path === `/containers/${machineId}/exec` && init.method === "POST") {
+        if (state.failAt === "mount probe") return reply(500);
         expect(body.User).toBe("1000:1000");
         state.time += state.execDelayMs;
         return Response.json({ Id: execId });
@@ -162,7 +167,13 @@ function actorEngineFixture(expireDuring?: ExpiryPoint) {
     installationId,
     hostId,
     engine,
-    cli: unexpectedCli,
+    cli: {
+      async run(argv) {
+        if (state.failAt !== "pull" || argv[1] !== "pull" || argv.at(-1) !== actor.image) return unexpectedCli.run();
+        state.pulls++;
+        return { exitCode: 1, stdout: "" };
+      },
+    },
     now: () => state.time,
     sharedArtifacts: { dir: "/cache", ensure: async () => state.refuseBind },
     proxyEnv: async () => {
@@ -197,12 +208,20 @@ function actorDaemonFixture() {
       results.push(receipt.outcome ?? "pending");
     },
   };
+  const free = async () => (state.failAt === "disk floor" ? 0 : DOCKER_DISK_FLOOR_BYTES);
+  const guarded = withDiskFloor({ ...machine, diskFreeBytes: free }, free);
   const run = (next: Job = job) =>
-    tick(store, { ...api, poll: async () => ({ job: next }) }, machine, false, () => state.time);
+    tick(store, { ...api, poll: async () => ({ job: next }) }, guarded, false, () => state.time);
   const wake = (initialize = true) => {
     const generation = crypto.randomUUID();
     const durableVolume = { ...actor.durableVolume, initialize };
-    const request = { ...actor, generation, sandboxId: crypto.randomUUID(), durableVolume };
+    const request = {
+      ...actor,
+      generation,
+      sandboxId: crypto.randomUUID(),
+      durableVolume,
+      expiresAt: state.time + 1000,
+    };
     return { ...job, requestId: generation, request };
   };
   const cleanup = (request = actor) =>
@@ -234,23 +253,32 @@ test.each(["volume", "before start", "after start", "ready"])(
   },
 );
 
-async function compensatedFirstMount(compact: boolean) {
+async function compensatedFirstMount(compact: boolean, failure: string) {
   const f = actorDaemonFixture();
   const { disk, disks, state, run, results, ledger } = f;
-  state.interruptAt = "after start";
+  const started = failure !== "pull";
+  state.interruptAt = started ? "after start" : "volume";
   await expect(run()).rejects.toThrow("interrupted");
   const path = `/volumes/${disk}`;
   const original = disks.get(path);
   expect(original).toBeDefined();
   state.interruptAt = "";
-  state.failAttachmentRead = true;
+  state.failAt = failure;
+  if (failure === "deadline check") state.expireDuring = "preparation attachment";
   await run();
   expect(results).toEqual(["failed"]);
-  expect(state).toMatchObject({ execStarts: 1, preparations: 0, writable: false, running: true });
-  state.failAttachmentRead = false;
+  if (failure === "pull") {
+    expect(state.pulls).toBe(1);
+    expect(ledger().receipts[0]?.reason).toBe("image_unavailable");
+  }
+  if (failure === "disk floor") expect(ledger().receipts[0]?.reason).toBe("disk_full");
+  if (failure === "deadline check") expect(state.time).toBe(f.job.request.expiresAt);
+  expect(state).toMatchObject({ preparations: 0, writable: false, running: started });
+  state.failAt = "";
+  state.expireDuring = undefined;
   await run(f.wake());
   expect(ledger().receipts.at(-1)).toMatchObject({ outcome: "failed", actorRefused: true });
-  expect(state.creates).toBe(1);
+  expect(state.creates).toBe(Number(started));
   await f.cleanup();
   expect([...disks.keys()]).toEqual([path]);
   if (compact) {
@@ -262,9 +290,9 @@ async function compensatedFirstMount(compact: boolean) {
 
 test("a pristine mount observed on the initial delivery also cannot be replaced after a failed read", async () => {
   const { disk, disks, state, run, wake, cleanup, results } = actorDaemonFixture();
-  state.failAttachmentRead = true;
+  state.failAt = "preparation attachment";
   await run();
-  state.failAttachmentRead = false;
+  state.failAt = "";
   await cleanup();
   expect(disks.delete(`/volumes/${disk}`)).toBe(true);
   await run(wake());
@@ -273,27 +301,44 @@ test("a pristine mount observed on the initial delivery also cannot be replaced 
   expect(state).toMatchObject({ creates: 1, preparations: 0 });
 });
 
-test.each([false, true])(
-  "a failed attachment read on replay permits first preparation only after compensation (compact %s)",
-  async (compact) => {
-    const { path, original, disks, state, run, wake, results, ledger } = await compensatedFirstMount(compact);
+test.each([
+  ["pull", false],
+  ["pull", true],
+  ["disk floor", true],
+  ["volume inspection", true],
+  ["mount probe", false],
+  ["deadline check", false],
+  ["preparation attachment", false],
+  ["preparation attachment", true],
+] as const)(
+  "an interrupted first create and failed %s permit preparation only after compensation (compact %j)",
+  async (failure, compact) => {
+    const { path, original, disks, state, run, wake, results, ledger } = await compensatedFirstMount(compact, failure);
+    const { creates, execStarts } = state;
     await run();
     expect(results).toEqual(["failed", "failed", "completed", "failed"]);
-    expect(state.execStarts).toBe(1);
+    expect(state.execStarts).toBe(execStarts);
     const next = wake();
     await run(next);
     expect(results.at(-1)).toBe("completed");
     expect(disks.get(path)).toBe(original);
-    expect(state).toMatchObject({ creates: 2, starts: 2, preparations: 1, writable: true, removals: 0 });
+    expect(state).toMatchObject({
+      creates: creates + 1,
+      starts: creates + 1,
+      preparations: 1,
+      writable: true,
+      removals: 0,
+    });
     expect(ledger().receipts.at(-1)).toMatchObject({ ...next, machineId: "e".repeat(64) });
   },
 );
 
-test.each(["missing", "populated", "server denial", "another writer"])(
+test.each(["missing", "changed labels", "populated", "server denial", "another writer"])(
   "a new wake rechecks the compensated mount and fails closed on %s",
   async (barrier) => {
-    const { path, original, disks, state, run, wake, results, ledger } = await compensatedFirstMount(true);
+    const { path, original, disks, state, run, wake, results, ledger } = await compensatedFirstMount(true, "pull");
     if (barrier === "missing") disks.delete(path);
+    if (barrier === "changed labels") Object.assign(original!, { Labels: {} });
     if (barrier === "populated") state.populated = true;
     if (barrier === "another writer") state.writerDuringProbe = true;
     await run(wake(barrier !== "server denial"));
@@ -323,6 +368,28 @@ test.each(["writer", "uncertain ownership transfer"])(
     await run(wake());
     expect(results.at(-1)).toBe("failed");
     expect(state.preparations).toBe(preparations);
+  },
+);
+
+test.each(["pull", "disk floor"])(
+  "a recovered %s failure preserves earlier initialization evidence",
+  async (failure) => {
+    const { state, run, ledger, cleanup, wake, results } = actorDaemonFixture();
+    await run();
+    await cleanup();
+    compactReceipts(ledger(), COMPACTION_BYTES);
+    const pending = wake();
+    ledger().receipts.push(pending);
+    state.failAt = failure;
+    await run(pending);
+    expect(ledger().receipts[0]).toMatchObject({ outcome: "failed", stateRequired: true });
+    expect(ledger().receipts[0]).not.toHaveProperty("preparationPending");
+    state.failAt = "";
+    await cleanup(pending.request);
+    state.writable = false;
+    await run(wake());
+    expect(results.at(-1)).toBe("failed");
+    expect(state.preparations).toBe(1);
   },
 );
 

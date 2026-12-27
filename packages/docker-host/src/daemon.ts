@@ -1487,6 +1487,8 @@ async function admitLocked(
           await perform(receipt, job, recoverOnly, refusal, false);
           return;
         }
+        if (receipt.operation === "create" && request.requireExistingDurableVolume && request.durableVolume?.initialize)
+          receipt.preparationPending = true;
         receipt.reason = "disk_full";
       } else if (receipt.operation === "buildSnapshot") {
         receipt.reason = "snapshot_build_failed";
