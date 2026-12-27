@@ -16,7 +16,7 @@ import { rowOnlyDatabase } from "./row-only-database.ts";
 
 const seeded = rowOnlyDatabase();
 
-async function fixture() {
+async function fixture(delivery: "acked" | "failed" = "acked") {
   const f = await dockerWakeFixture(await seeded());
   const { db, sql, actor, hosts, hostToken, installationId, jobs, worker, store } = f;
   const owner = { orgId: actor.orgId, userId: actor.ownerId };
@@ -29,7 +29,7 @@ async function fixture() {
       request.op === "health"
         ? { ready: true, durableActor: { actorId: actor.id } }
         : request.op === "deliverDurableEvent"
-          ? { id: request.event.id, status: "acked" }
+          ? { id: request.event.id, status: delivery }
           : { drained: true };
     return { epoch: options!.expectedEpoch!, requestId, status: 200, body: { version: 1, requestId, result } };
   };
@@ -74,8 +74,7 @@ async function fixture() {
       computeTtlSeconds: 3600,
       source: { kind: "image", ref: officialSandboxImage() },
     });
-  const launch = async (event: string, state: "ready" | "running") => {
-    const sandboxId = await attach(event);
+  const enrol = async (sandboxId: string) => {
     await create(sandboxId);
     await ack(await poll("create"), hash(sandboxId));
     await db.query(
@@ -93,6 +92,10 @@ async function fixture() {
       effects: [],
     });
     await db.query("update jobs set state='done' where kind='launch' and sandbox_id=$1", [sandboxId]);
+  };
+  const launch = async (event: string, state: "ready" | "running") => {
+    const sandboxId = await attach(event);
+    await enrol(sandboxId);
     if (state === "running") await step(event);
     return sandboxId;
   };
@@ -110,7 +113,7 @@ async function fixture() {
     await db.query("update launch_templates set status='deleted'");
     return `archive:${actor.id}`;
   };
-  return { ...f, owner, claim, step, pickup, poll, ack, attach, create, launch, remove, archive, calls, call };
+  return { ...f, owner, claim, step, pickup, poll, ack, attach, create, enrol, launch, remove, archive, calls, call };
 }
 
 test("lost ACK replays the same command, idle drains and a queued event waits for removal", async () => {
@@ -211,6 +214,112 @@ test.each(["reserved", "no pickup", "picked up", "allocated"])("launch interrupt
   expect((await f.read()).activeSandboxId).toBeNull();
   expect(f.calls).toEqual([]);
 });
+
+type Fixture = Awaited<ReturnType<typeof fixture>>;
+
+async function loseClaim(f: Fixture, receipt: string, after: "claim" | "handler") {
+  const job = await f.claim(receipt);
+  expect(job.payload).toMatchObject({ eventId: receipt });
+  const result = after === "handler" ? await f.run(job, true, f.call) : undefined;
+  await f.db.query("update jobs set lease_until='-infinity' where id=$1 and lease_epoch=$2", [job.id, job.lease_epoch]);
+  if (result) {
+    expect(result.status).toBe("retry");
+    expect(await f.jobs.complete(job, f.worker, result)).toBe(false);
+  }
+  return job.attempts;
+}
+
+async function loseNewerClaims(f: Fixture, older: string, after: "claim" | "handler", count = 3) {
+  await f.db.query("update durable_agent_events set created_at='-infinity' where id=$1", [older]);
+  const newer = await f.enqueue("next");
+  for (let attempt = 1; attempt <= count; attempt++) expect(await loseClaim(f, newer.id, after)).toBe(attempt);
+  return newer;
+}
+
+test.each(["reserved", "picked up", "handoff after polling"])(
+  "an expired launch leaves the newer job its full admission budget (%s)",
+  async (stage) => {
+    const f = await fixture();
+    const { id } = await f.enqueue("first");
+    const sandbox = await f.attach(id);
+    if (stage === "picked up") {
+      await f.create(sandbox);
+      await f.poll("create");
+    }
+    const newer = await loseNewerClaims(f, id, "handler");
+    if (stage === "handoff after polling") {
+      const poll = await f.claim(newer.id);
+      expect(await f.finish(poll, await f.run(poll))).toBe("retry");
+      expect((await f.db.query("select attempts from jobs where id=$1", [poll.id])).rows).toEqual([{ attempts: 3 }]);
+      expect((await f.enqueue("first")).status).toBe("queued");
+    }
+    await f.db.query("update jobs set deadline_at=now() where kind='launch' and sandbox_id=$1", [sandbox]);
+    await f.step(stage === "handoff after polling" ? id : newer.id);
+    expect((await f.enqueue("first")).status).toBe("failed");
+    expect(await f.enqueue("next")).toEqual(newer);
+    if (stage === "picked up") {
+      expect(await f.step(newer.id)).toBe("retry");
+      expect((await f.read()).activeSandboxId).toBe(sandbox);
+      await f.ack(await f.poll("delete"));
+      await f.step(newer.id);
+    }
+    expect(await f.read()).toMatchObject({ status: "error", generation: 1, activeSandboxId: null });
+    await f.step(newer.id);
+    const admission = await f.claim(newer.id);
+    await f.finish(admission, await f.run(admission));
+    expect((await f.enqueue("next")).status).toBe("queued");
+    expect(admission.attempts).toBe(1);
+    const current = await f.read();
+    expect(current.generation).toBe(2);
+    expect(current.activeSandboxId).not.toBeNull();
+    expect((await f.db.query("select id from sandboxes where status='starting'")).rows).toEqual([
+      { id: current.activeSandboxId },
+    ]);
+    expect(f.calls).toEqual([]);
+  },
+);
+
+test.each(["acked", "failed"] as const)(
+  "a runtime result of %s for an older event resets only later event jobs",
+  async (status) => {
+    const f = await fixture(status);
+    const { id } = await f.enqueue("first");
+    await f.launch(id, "running");
+    const idle = await f.store.transaction((tx) =>
+      f.store.schedule(tx, DURABLE_WAKE, f.actor, "idle:previous", { idleGeneration: 0 }),
+    );
+    await f.db.query("update jobs set attempts=2 where kind='durable_wake'");
+    const newer = await loseNewerClaims(f, id, "claim");
+    if (status === "acked") {
+      const job = await f.claim(newer.id);
+      const result = await f.run(job, true, f.call);
+      const interruption = new Error("interrupted");
+      await expect(
+        f.jobs.complete(job, f.worker, {
+          ...result,
+          async commit(tx) {
+            await result.commit!(tx);
+            throw interruption;
+          },
+        }),
+      ).rejects.toBe(interruption);
+      expect((await f.enqueue("first")).status).toBe("dispatched");
+      expect((await f.db.query("select attempts from jobs where id=$1", [job.id])).rows).toEqual([{ attempts: 4 }]);
+      await f.db.query("update jobs set lease_until='-infinity' where id=$1", [job.id]);
+    }
+    await f.step(newer.id);
+    expect((await f.enqueue("first")).status).toBe(status);
+    expect(await f.enqueue("next")).toEqual(newer);
+    expect(
+      (await f.db.query("select attempts from jobs where id=$1 or idem_key::jsonb->>5=$2", [idle, id])).rows,
+    ).toEqual([{ attempts: 2 }, { attempts: 2 }]);
+    const own = await f.claim(newer.id);
+    expect(own.attempts).toBe(1);
+    await f.finish(own, await f.run(own, true, f.call));
+    expect((await f.enqueue("next")).status).toBe(status);
+    expect(f.calls.slice(-2)).toEqual([`actor-event-${id}`, `actor-event-${newer.id}`]);
+  },
+);
 
 test("a late create after cancellation cannot deliver or lose a later event", async () => {
   const f = await fixture();
@@ -701,15 +810,60 @@ test("delivery failures stop at the current budget and keep the attachment until
   const f = await fixture();
   const { id } = await f.enqueue("lost");
   const sandbox = await f.launch(id, "running");
-  for (let attempt = 0; attempt <= MAX_EVENT_DELIVERIES; attempt++)
+  for (let attempt = 0; attempt < MAX_EVENT_DELIVERIES; attempt++)
     await f.step(id, async (...args) => {
       await f.call(...args);
       throw Error("Unavailable");
     });
+  const newer = await loseNewerClaims(f, id, "claim");
+  await f.step(newer.id);
   expect((await f.enqueue("lost")).status).toBe("failed");
   expect(f.calls).toHaveLength(MAX_EVENT_DELIVERIES + 1);
   expect((await f.read()).activeSandboxId).toBe(sandbox);
+  expect((await f.claim(newer.id)).attempts).toBe(1);
 });
+
+test.each(["newer", "original"])(
+  "the %s job keeps the same event's admission budget through machine replacement",
+  async (claimant) => {
+    const f = await fixture();
+    const first = await f.enqueue("first");
+    await f.step(first.id);
+    const newer = await loseNewerClaims(f, first.id, "handler", 2);
+    const third = await f.claim(newer.id);
+    expect(third.attempts).toBe(3);
+    await f.finish(third, await f.run(third));
+    const sandbox = (await f.read()).activeSandboxId!;
+    await f.enrol(sandbox);
+    await f.step(newer.id, async () => {
+      throw Error("Unavailable");
+    });
+    await f.step(newer.id);
+    await f.remove(sandbox);
+    await f.step(newer.id);
+    expect(await f.read()).toMatchObject({ generation: 1, status: "sleeping", activeSandboxId: null });
+    expect(await f.enqueue("first")).toEqual(first);
+    const replacement = claimant === "newer" ? newer.id : first.id;
+    await f.step(replacement);
+    await loseClaim(f, replacement, "handler");
+    const exhausted = await f.claim(replacement);
+    await f.finish(exhausted, await f.run(exhausted));
+    expect(exhausted.attempts).toBe(claimant === "newer" ? 4 : 2);
+    expect((await f.enqueue("first")).status).toBe("failed");
+    expect(await f.read()).toMatchObject({ generation: 2, status: "error", activeSandboxId: null });
+    expect((await f.db.query("select id from sandboxes")).rows).toEqual([{ id: sandbox }]);
+    expect(await f.enqueue("next")).toEqual(newer);
+    const idle = await f.store.transaction((tx) =>
+      f.store.schedule(tx, DURABLE_WAKE, f.actor, "idle:previous", { idleGeneration: 1 }),
+    );
+    await f.db.query("update jobs set attempts=3 where id=$1", [idle]);
+    const admitted = await f.attach(newer.id);
+    expect(admitted).not.toBeNull();
+    expect(admitted).not.toBe(sandbox);
+    expect(await f.read()).toMatchObject({ generation: 3, status: "waking", activeSandboxId: admitted });
+    expect(await f.enqueue("next")).toEqual(newer);
+  },
+);
 
 test.each([1, MAX_UNHEALTHY_WAKES])("unhealthy wake %i respects the machine budget", async (attempt) => {
   const f = await fixture();
@@ -733,6 +887,8 @@ test.each([1, MAX_UNHEALTHY_WAKES])("unhealthy wake %i respects the machine budg
     );
   await f.step(id);
   await f.remove(sandbox);
-  await f.step(id);
+  const newer = await loseNewerClaims(f, id, "claim");
+  await f.step(newer.id);
   expect((await f.enqueue("unhealthy")).status).toBe(attempt === 1 ? "queued" : "failed");
+  expect((await f.claim(newer.id)).attempts).toBe(attempt === 1 ? 4 : 1);
 });
