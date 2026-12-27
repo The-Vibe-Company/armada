@@ -107,6 +107,8 @@ type DurableCreateOwner = Pick<
   "id" | "orgId" | "ownerId" | "generation" | "status" | "activeSandboxId" | "dockerHostId" | "dockerInstallationId"
 >;
 type DurableCreateOutcome = "undispatched" | "pending" | "removed" | "unknown" | { machineId: string };
+type ArchiveScope = Pick<DurableActor, "id" | "orgId" | "generation">;
+type ArchiveJob = Extract<DockerHostJob, { operation: "deleteDurableVolume" }>;
 type Job = DockerHostJob;
 type StartupPreparation = Omit<BootstrapDescriptor, "enrolmentToken"> & {
   configuration: Record<string, unknown>;
@@ -571,7 +573,7 @@ export function createDockerHostStore(sql: Sql, key: string) {
     machineRetain?: boolean,
     machinePhysicalDelete?: true,
     retryAfter?: string,
-    durable?: { id: string; partialCreateGeneration?: number },
+    durable?: { id: string; partialCreateGeneration?: number; archiveGeneration?: number },
   ) {
     const durableId = durable?.id;
     const canonical = input(job);
@@ -594,6 +596,7 @@ export function createDockerHostStore(sql: Sql, key: string) {
       retryAfter,
       durableId,
       partialCreateGeneration: durable?.partialCreateGeneration,
+      archiveGeneration: durable?.archiveGeneration,
     });
     const metadata: Bound = { snapshot_id: null, ...bound };
     const inserted = await tx.query(
@@ -638,6 +641,7 @@ export function createDockerHostStore(sql: Sql, key: string) {
 
   async function readStoredJob(row: StoredJob, expectedGeneration?: Sandbox["lifecycle_generation"]) {
     let durablePickedUp = false;
+    let archiveGeneration: number | undefined;
     let partialCreateGeneration: number | undefined;
     let pickup: string | undefined;
     let runnerJobId: string | undefined;
@@ -672,17 +676,28 @@ export function createDockerHostStore(sql: Sql, key: string) {
         if (typeof generation !== "number" || !Number.isSafeInteger(generation) || generation < 1) deny();
         partialCreateGeneration = generation;
       }
-      durablePickedUp = (row.bound_operation === "create" || !!partialCreateGeneration) && "durablePickedUp" in stored;
+      if (row.bound_operation === "deleteDurableVolume") {
+        if (!("durableId" in stored) || !("archiveGeneration" in stored)) deny();
+        id(stored.durableId);
+        durableId = stored.durableId;
+        const generation = stored.archiveGeneration;
+        if (typeof generation !== "number" || !Number.isSafeInteger(generation) || generation < 1) deny();
+        archiveGeneration = generation;
+      }
+      durablePickedUp =
+        (row.bound_operation === "create" || !!partialCreateGeneration || !!archiveGeneration) &&
+        "durablePickedUp" in stored;
       machinePhysicalDelete = row.bound_operation === "deletePhysical" && "machinePhysicalDelete" in stored;
       exact(stored, [
         "bound",
         "job",
         ...(durablePickedUp ? ["durablePickedUp"] : []),
         ...(partialCreateGeneration ? ["partialCreateGeneration"] : []),
+        ...(archiveGeneration ? ["archiveGeneration"] : []),
         ...(fenced ? ["lifecycleGeneration"] : []),
         ...(machineStop ? ["machineRetain"] : []),
         ...(durableId ? ["durableId"] : []),
-        ...((machineStop || durableId) && "retryAfter" in stored ? ["retryAfter"] : []),
+        ...((machineStop || (durableId && !archiveGeneration)) && "retryAfter" in stored ? ["retryAfter"] : []),
         ...(machinePhysicalDelete ? ["machinePhysicalDelete"] : []),
         ...(row.bound_operation === "restore" ? ["runnerJobId"] : []),
       ]);
@@ -692,7 +707,8 @@ export function createDockerHostStore(sql: Sql, key: string) {
       }
       if (stored.bound !== 1 || (machinePhysicalDelete && stored.machinePhysicalDelete !== true)) deny();
       if (durablePickedUp && stored.durablePickedUp !== true) deny();
-      if (partialCreateGeneration && !durablePickedUp) pickup = JSON.stringify({ ...stored, durablePickedUp: true });
+      if ((partialCreateGeneration || archiveGeneration) && !durablePickedUp)
+        pickup = JSON.stringify({ ...stored, durablePickedUp: true });
       if (machineStop) {
         if (typeof stored.machineRetain !== "boolean") deny();
         machineRetain = stored.machineRetain;
@@ -754,6 +770,7 @@ export function createDockerHostStore(sql: Sql, key: string) {
       durablePickedUp,
       durableId,
       partialCreateGeneration,
+      archiveGeneration,
       pickup,
       retryAfter,
     };
@@ -1305,7 +1322,7 @@ export function createDockerHostStore(sql: Sql, key: string) {
       )
     ).rows[0]?.result_machine_id;
   }
-  async function durableCreateJournal(tx: Sql, sandboxId: string, replayReceipt = false) {
+  async function durableCreateJournal(tx: Sql, sandboxId: string, replayReceipt = false, archive?: ArchiveScope) {
     const {
       rows: [row],
     } = await tx.query<
@@ -1334,16 +1351,30 @@ export function createDockerHostStore(sql: Sql, key: string) {
        join public.docker_machine_bindings b on b.sandbox_id=s.id and b.host_id=h.id
          and b.installation_id=h.installation_id and b.daemon_generation=s.docker_generation
        where s.id=$1 and s.provider='docker' and s.provider_sandbox_id=concat('armada-',h.installation_id,'-',h.id,'-',s.id,'-',s.docker_generation)
-         and not exists(select 1 from public.durable_agent_sandboxes newer
+         and (case when $3::uuid is null then not exists(select 1 from public.durable_agent_sandboxes newer
            where newer.actor_id=d.actor_id and newer.generation>d.generation)
+           else a.id=$3 and a.org_id=$4 and a.status='archived' and a.generation=$5 and d.generation<=a.generation
+             and not exists(select 1 from public.docker_host_jobs p where p.bound_sandbox_id=s.id
+               and p.outcome is null and p.bound_operation<>'deleteDurableVolume') end)
          and not exists(select 1 from public.docker_machine_bindings later where later.sandbox_id=s.id
            and later.machine_generation>b.machine_generation)
          and not exists(select 1 from public.docker_host_jobs r where r.bound_sandbox_id=s.id and r.bound_operation='restore')
          and not exists(select 1 from public.jobs j where j.sandbox_id=s.id and j.kind='resume' and j.state in ('queued','leased'))
        for update of s`,
-      [sandboxId, replayReceipt],
+      [sandboxId, replayReceipt, archive?.id ?? null, archive?.orgId ?? null, archive?.generation ?? null],
     );
-    if (!row || (await currentMachineCleanup(tx, row)) !== row.machineGeneration) return;
+    if (!row) return;
+    if (archive && row.status === "deleted") {
+      const advance = BigInt(row.lifecycle_generation) - BigInt(row.machineGeneration);
+      if (!row.deleted_at || !row.stopped_at || advance < 1n || advance > 2n) return;
+      const cleanup = await tx.query(
+        `select 1 from public.sandbox_transitions where sandbox_id=$1 and generation=$2 and to_status='deleted'
+         and ((actor='docker_host' and code in ('retention_elapsed','disk_pressure'))
+           or (actor='delete_job' and code='docker_delete_completed'))`,
+        [row.id, row.lifecycle_generation],
+      );
+      if (!cleanup.rows.length) return;
+    } else if ((await currentMachineCleanup(tx, row)) !== row.machineGeneration) return;
     const { rows } = await tx.query<StoredJob>(
       `select * from public.docker_host_jobs where request_id=$2
        or (bound_sandbox_id=$1 and bound_operation='create') for update`,
@@ -1382,13 +1413,13 @@ export function createDockerHostStore(sql: Sql, key: string) {
     tx: Sql,
     row: Sandbox,
     operation: MachineCleanupOperation,
-    partial?: { actorGeneration: number; create: StoredJob; through?: string },
+    partial?: { actorGeneration: number; create: StoredJob; through?: string; removedGeneration?: string },
   ) {
     let requestId = dockerMachineJobId(row.docker_generation, operation);
     let latest:
       | (StoredJob & { retain: boolean | undefined; durableId: string | undefined; attempts: number })
       | undefined;
-    const generation = await currentMachineCleanup(tx, row);
+    const generation = partial?.removedGeneration ?? (await currentMachineCleanup(tx, row));
     if (!generation) return undefined;
     for (let attempts = 1; ; attempts++) {
       const receipt = await machineJob(tx, row, requestId, operation);
@@ -1697,7 +1728,7 @@ export function createDockerHostStore(sql: Sql, key: string) {
     await tx.query(
       `update public.docker_host_jobs set outcome='failed',completed_at=now(),cancelled_at=now()
        where host_id=$1 and outcome is null
-         and (bound_operation is null or bound_operation not in ('stop','delete'))`,
+         and (bound_operation is null or bound_operation not in ('stop','delete','deleteDurableVolume'))`,
       [hostId],
     );
   }
@@ -1923,7 +1954,157 @@ export function createDockerHostStore(sql: Sql, key: string) {
     return "pending";
   };
 
+  async function archiveRemovalConfirmed(
+    tx: Sql,
+    row: NonNullable<Awaited<ReturnType<typeof durableCreateJournal>>>["row"],
+    create: StoredJob,
+  ) {
+    const allocated = create.outcome === "completed";
+    if (
+      allocated ? create.cancelled_at || !tokenPattern.test(create.result_machine_id ?? "") : create.result_machine_id
+    )
+      return false;
+    const machine = allocated ? await dockerBacking(tx, row.id, row.lifecycle_generation, true) : undefined;
+    if (machine?.pending) return false;
+    if (machine?.removed && row.status === "deleted") return true;
+    const partial = {
+      actorGeneration: row.backingGeneration,
+      create,
+      ...(row.status === "deleted" && { removedGeneration: row.machineGeneration }),
+    };
+    const deletion = await machineCleanupReceipt(tx, row, "delete", allocated ? undefined : partial);
+    if (
+      deletion?.outcome !== "completed" ||
+      deletion.cancelled_at ||
+      deletion.bound_actor_id !== row.owner_id ||
+      String(deletion.bound_actor_epoch) !== String(create.bound_actor_epoch) ||
+      BigInt(deletion.position) <= BigInt(create.position)
+    )
+      return false;
+    if (!allocated) return true;
+    if ((await readStoredJob(deletion)).partialCreateGeneration)
+      return (await machineCleanupReceipt(tx, row, "delete", partial))?.request_id === deletion.request_id;
+    if (!machine?.removed) return false;
+    const stop = await machineCleanupReceipt(tx, row, "stop");
+    return (
+      stop?.outcome === "completed" &&
+      !stop.cancelled_at &&
+      stop.bound_actor_id === row.owner_id &&
+      (!stop.durableId || String(stop.bound_actor_epoch) === String(create.bound_actor_epoch)) &&
+      (!stop.result_machine_id || stop.result_machine_id === machine.machineId) &&
+      (!stop.absent_machine_id || stop.absent_machine_id === machine.machineId) &&
+      BigInt(stop.position) > BigInt(create.position) &&
+      BigInt(stop.position) < BigInt(deletion.position)
+    );
+  }
+
+  // WARNING: Lock the actor before the host, including when replaying a detached archive.
+  async function archiveTarget(tx: Sql, scope: ArchiveScope, hostId?: string) {
+    const {
+      rows: [actor],
+    } = await tx.query<{ active_sandbox_id: string | null; docker_volume_initialized: boolean }>(
+      `select a.active_sandbox_id,a.docker_volume_initialized from public.durable_agents a
+       join public.docker_hosts h on h.id=a.docker_host_id and h.installation_id=a.docker_installation_id
+         and h.org_id=a.org_id and h.hash is not null and h.registration_hash is null
+       where a.id=$1 and a.org_id=$2 and a.generation=$3 and a.status='archived' and a.provider='docker'
+         and ($4::uuid is null or h.id=$4) for update of h`,
+      [scope.id, scope.orgId, scope.generation, hostId ?? null],
+    );
+    if (!actor) return;
+    const { rows } = await tx.query<{ sandbox_id: string; generation: number }>(
+      `select sandbox_id,generation from public.durable_agent_sandboxes
+       where actor_id=$1 and org_id=$2 order by generation desc`,
+      [scope.id, scope.orgId],
+    );
+    if (actor.active_sandbox_id && actor.active_sandbox_id !== rows[0]?.sandbox_id) return;
+    for (const [index, backing] of rows.entries()) {
+      if (backing.generation === rows[index + 1]?.generation) return;
+      const journal = await durableCreateJournal(tx, backing.sandbox_id, false, scope);
+      if (!journal || !["failed", "stopped", "deleted"].includes(journal.row.status)) return;
+      const { row, create } = journal;
+      if (!create || !create.durablePickedUp) {
+        if (row.stopped_at || (create && (!create.cancelled_at || create.result_machine_id))) return;
+        continue;
+      }
+      if (
+        !create.request.durableVolume ||
+        !create.outcome ||
+        (create.outcome === "completed" && !actor.docker_volume_initialized) ||
+        !(await archiveRemovalConfirmed(tx, row, create))
+      )
+        return;
+      const job: ArchiveJob = {
+        requestId: dockerMachineJobId(row.docker_generation, "deleteDurableVolume"),
+        operation: "deleteDurableVolume",
+        request: { ...create.request, durableVolume: create.request.durableVolume },
+      };
+      return { kind: "bound" as const, row, job, epoch: create.bound_actor_epoch, generation: scope.generation };
+    }
+    if (!actor.docker_volume_initialized) return { kind: "unallocated" as const };
+  }
+
+  function matchesArchive(
+    target: Extract<Awaited<ReturnType<typeof archiveTarget>>, { kind: "bound" }>,
+    receipt: StoredJob,
+    saved: Awaited<ReturnType<typeof readStoredJob>>,
+  ) {
+    return (
+      !receipt.cancelled_at &&
+      receipt.host_id === target.row.docker_host_id &&
+      receipt.bound_actor_id === target.row.owner_id &&
+      String(receipt.bound_actor_epoch) === String(target.epoch) &&
+      receipt.request_id === target.job.requestId &&
+      saved.archiveGeneration === target.generation &&
+      input(saved.job) === input(target.job)
+    );
+  }
+
+  async function archiveDelivery(tx: Sql, receipt: StoredJob, host: Host) {
+    const saved = await readStoredJob(receipt);
+    if (!saved.archiveGeneration || !saved.durableId) return;
+    const scope = { id: saved.durableId, orgId: host.org_id, generation: saved.archiveGeneration };
+    const target = await archiveTarget(tx, scope, host.id);
+    if (target?.kind === "bound" && matchesArchive(target, receipt, saved)) return saved;
+  }
+
   const store = {
+    deleteDurableVolume(scope: ArchiveScope, canDispatch: (tx: Sql) => Promise<boolean>) {
+      return transaction(async (tx) => {
+        if (!Number.isSafeInteger(scope.generation) || scope.generation < 1) return false;
+        const locked = await tx.query(
+          "select id from public.durable_agents where id=$1 and org_id=$2 and generation=$3 and status='archived' for update",
+          [scope.id, scope.orgId, scope.generation],
+        );
+        if (!locked.rows.length) return false;
+        const target = await archiveTarget(tx, scope);
+        if (target === undefined || !(await canDispatch(tx))) return false;
+        if (target.kind === "unallocated") return true;
+        const { job, row, epoch } = target;
+        const receipt = await machineJob(tx, row, job.requestId, job.operation);
+        if (receipt) {
+          const saved = await readStoredJob(receipt);
+          return matchesArchive(target, receipt, saved) && saved.durablePickedUp && receipt.outcome === "completed";
+        }
+        await insert(
+          tx,
+          row.docker_host_id,
+          job,
+          {
+            bound_sandbox_id: row.id,
+            bound_actor_id: row.owner_id,
+            bound_actor_epoch: epoch,
+            bound_operation: job.operation,
+          },
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          { id: scope.id, archiveGeneration: scope.generation },
+        );
+        return false;
+      });
+    },
     list(actor: Actor): Promise<DockerHostSummary[]> {
       return transaction(async (tx) => {
         exact(actor, ["userId", "orgId"]);
@@ -2167,9 +2348,10 @@ export function createDockerHostStore(sql: Sql, key: string) {
       try {
         const result = await sql.query<{ found: boolean }>(
           `select exists(select 1 from public.docker_host_jobs j join public.docker_hosts h on h.id=j.host_id
-             where h.hash=$1 and h.installation_id=$2 and h.revoked_at is null and j.outcome is null
+             where h.hash=$1 and h.installation_id=$2 and (h.revoked_at is null or j.bound_operation='deleteDurableVolume')
+               and j.outcome is null
                and (not $3::boolean or j.snapshot_id is null) and ${notRunning(4)} and ${eligibleJob(5, 6, 7, 9, true)}
-               and ($8::boolean or j.bound_operation in ('stop','delete')
+               and ($8::boolean or j.bound_operation in ('stop','delete','deleteDurableVolume')
                  or (h.sandbox_cpus is null and h.sandbox_memory_bytes is null and h.max_sandboxes is null))) as found`,
           [
             hash(hostToken),
@@ -3226,6 +3408,17 @@ export function createDockerHostStore(sql: Sql, key: string) {
           )
         ).rows[0];
         if (!row || row.request_id !== hint?.request_id) return null;
+        if (row.bound_operation === "deleteDurableVolume") {
+          if (!supportsVolume || !row.bound_sandbox_id || row.bound_sandbox_id !== hint.bound_sandbox_id) return null;
+          const archive = await archiveDelivery(tx, row, host);
+          if (!archive) return null;
+          if (archive.pickup)
+            await tx.query("update public.docker_host_jobs set input_enc=$2 where request_id=$1", [
+              row.request_id,
+              await encryptSecret(archive.pickup, key),
+            ]);
+          return { job: archive.job };
+        }
         if (!["stop", "delete"].includes(row.bound_operation ?? "")) {
           const policyRow = (
             await tx.query<DockerPolicyRow>(
@@ -3374,7 +3567,7 @@ export function createDockerHostStore(sql: Sql, key: string) {
           await tx.query<StoredJob>(
             `select j.* from public.docker_host_jobs j join public.docker_hosts h on h.id=j.host_id
            where h.hash=$1 and h.installation_id=$2 and j.outcome is null and (not $3::boolean or j.snapshot_id is null) and ${notRunning(4)} and ${eligibleJob(5, 6, 7, 8, details?.heldRetry)}
-             and (j.bound_operation in ('stop','delete') or
+             and (j.bound_operation in ('stop','delete','deleteDurableVolume') or
                (h.revoked_at is null and exists(select 1 from public.members m where m.org_id=h.org_id and m.user_id=h.owner_id)))
            order by ${priority} limit 1`,
             [
@@ -3389,7 +3582,10 @@ export function createDockerHostStore(sql: Sql, key: string) {
             ],
           )
         ).rows[0];
-        if (hint?.bound_sandbox_id && ["create", "bootstrap", "delete"].includes(hint.bound_operation ?? ""))
+        if (
+          hint?.bound_sandbox_id &&
+          ["create", "bootstrap", "delete", "deleteDurableVolume"].includes(hint.bound_operation ?? "")
+        )
           await lockDockerActor(tx, hint.bound_sandbox_id);
         const startup =
           details?.createBootstrap && hint && (hint.bound_operation === "create" || hint.bound_operation === "restore")
@@ -3451,7 +3647,7 @@ export function createDockerHostStore(sql: Sql, key: string) {
             )
           ).rows[0] ?? deny();
         const active = host.revoked_at === null && members.rows.some(({ user_id }) => user_id === host.owner_id);
-        if (active && !details?.heldRetry && host.supports_durable_volume !== durable) {
+        if ((active || !durable) && !details?.heldRetry && host.supports_durable_volume !== durable) {
           await tx.query("update public.docker_hosts set supports_durable_volume=$2 where id=$1", [host.id, durable]);
           host.supports_durable_volume = durable;
         }
@@ -3464,7 +3660,8 @@ export function createDockerHostStore(sql: Sql, key: string) {
             snapshot: DOCKER_SNAPSHOT_FAILURE_MESSAGES.retired,
           });
         const canDispatch =
-          active || (hint?.bound_sandbox_id && ["stop", "delete"].includes(hint.bound_operation ?? ""));
+          active ||
+          (hint?.bound_sandbox_id && ["stop", "delete", "deleteDurableVolume"].includes(hint.bound_operation ?? ""));
         const retention = details
           ? await retentionForHost(tx, host, details.retention)
           : { hostId: host.id, retentionSeconds: undefined };
@@ -3794,7 +3991,7 @@ export function createDockerHostStore(sql: Sql, key: string) {
             [result.requestId, hash(hostToken), installationId],
           )
         ).rows[0];
-        if (peek?.bound_sandbox_id && (peek.bound_operation === "create" || peek.bound_operation === "delete"))
+        if (peek?.bound_sandbox_id && ["create", "delete", "deleteDurableVolume"].includes(peek.bound_operation ?? ""))
           await lockDockerActor(tx, peek.bound_sandbox_id);
         const host = peek?.bound_sandbox_id
           ? await reconcileHost(
@@ -3822,7 +4019,7 @@ export function createDockerHostStore(sql: Sql, key: string) {
         let logical: Sandbox | undefined;
         let restore: Awaited<ReturnType<typeof readStoredJob>> | undefined;
         let supersededPlacement = false;
-        if (hint.bound_sandbox_id) {
+        if (hint.bound_sandbox_id && hint.bound_operation !== "deleteDurableVolume") {
           if (generationFenced(hint.bound_operation)) restore = await readStoredJob(hint);
           else {
             logical = await currentOrSupersededMachine(tx, hint, host, installationId);
@@ -3835,6 +4032,13 @@ export function createDockerHostStore(sql: Sql, key: string) {
         );
         const job = jobs.rows[0] ?? deny();
         const operation = job.bound_operation;
+        if (
+          operation === "deleteDurableVolume" &&
+          (result.retained ||
+            peek?.bound_sandbox_id !== job.bound_sandbox_id ||
+            !(await archiveDelivery(tx, job, host))?.durablePickedUp)
+        )
+          deny();
         if (operation === "create" && logical?.durable_actor_id) {
           if (
             !(await readStoredJob(job)).durablePickedUp ||
