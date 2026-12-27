@@ -7,6 +7,7 @@ import { transitionSandbox } from "./sandbox-lifecycle.ts";
 const actorFence = ["id", "orgId", "ownerId", "generation", "status"] as const;
 type Owner = Pick<Actor, (typeof actorFence)[number] | "activeSandboxId">;
 type Jobs = Pick<ReturnType<typeof createJobsStore>, "enqueue">;
+export const DURABLE_DOCKER_STOP_ATTEMPTS = 30;
 
 type Backing = Owner & {
   activeSandboxId: string;
@@ -31,7 +32,7 @@ export type DurableDockerStop = Pick<
 > & { durableDocker: string; expired: boolean; removeOnly?: true };
 
 export function durableStopOptions(orgId: string, now: () => number) {
-  return { orgId, maxAttempts: 30, deadline: new Date(now() + 120_000) };
+  return { orgId, maxAttempts: DURABLE_DOCKER_STOP_ATTEMPTS, deadline: new Date(now() + 120_000) };
 }
 
 export async function dockerBacking(tx: Sql, sandboxId: string, generation: number | string, includeRemoved = false) {
