@@ -115,9 +115,17 @@ test.each([
 });
 
 test("a deleted sandbox is settled even when the budget is already spent", async () => {
+  let reads = 0;
   const context = {
     caller: { userId: "owner", orgs: [], via: "service" },
-    data: { sandboxes: { get: async () => ({ ...recordedRow, status: "deleted" }) } },
+    data: {
+      sandboxes: {
+        get: async () => {
+          reads++;
+          return Promise.resolve({ ...recordedRow, status: "deleted" });
+        },
+      },
+    },
     now: () => new Date(2000),
     liveStatusBudget: () => AbortSignal.abort(),
   } as unknown as ToolContext;
@@ -126,4 +134,112 @@ test("a deleted sandbox is settled even when the budget is already spent", async
     status: "deleted",
     settled: true,
   });
+  expect(reads).toBe(1);
 });
+
+test.each(["setup", "open", "different", "stopped"])(
+  "Modal journal expiry respects scoped %s evidence",
+  async (phase) => {
+    const budget = new AbortController();
+    const stalled = () => {
+      budget.abort();
+      return Promise.withResolvers<never>().promise;
+    };
+    const row = {
+      ...recordedRow,
+      provider: "modal",
+      ...(phase === "stopped" && { status: "stopped", stoppedAt: new Date(0).toISOString() }),
+    };
+    const context = {
+      caller: { userId: "owner", orgs: [], via: "service" },
+      data: { sandboxes: { get: async () => row } },
+      now: () => new Date(0),
+      liveStatusBudget: () => budget.signal,
+      modalJobReader: async () =>
+        phase === "setup" || phase === "stopped"
+          ? stalled()
+          : {
+              journal: { promptId: "current", unfinished: true },
+              getPrompt: stalled,
+              stopConfirmed: () => false,
+            },
+    } as unknown as ToolContext;
+    const result = await callSharedTool(context, "status", {
+      id: row.id,
+      prompt_id: phase === "different" ? "past" : "current",
+    });
+    expect(operations.sandboxStatus.output.parse(result)).toMatchObject({
+      status: row.status,
+      prompt: phase === "open" ? { promptId: "current", state: "running" } : null,
+      settled: phase === "stopped",
+      statusMessage: expect.stringContaining("showing recorded state"),
+    });
+  },
+);
+
+test.each(["timing", "billing", "aliases", "known alias"])(
+  "a stalled %s read cannot extend a completed observation",
+  async (phase) => {
+    const budget = new AbortController();
+    const durations: number[] = [];
+    const stalled = () => {
+      budget.abort();
+      return Promise.withResolvers<never>().promise;
+    };
+    const usage = {
+      computeSeconds: 30,
+      turnCount: 2,
+      turns: ["native", "other"].map((promptId) => ({
+        promptId,
+        model: null,
+        inputTokens: 1,
+        outputTokens: 2,
+        cachedTokens: 0,
+      })),
+    };
+    const known = phase === "known alias";
+    const context = {
+      caller: { userId: "owner", orgs: [], via: "service" },
+      data: {
+        sandboxes: {
+          get: async () => ({ ...recordedRow, taskPromptId: "native", usage }),
+          ...(phase === "timing" && { launchTiming: stalled }),
+        },
+      },
+      now: () => new Date(0),
+      liveStatusBudget: (ms: number) => {
+        durations.push(ms);
+        return budget.signal;
+      },
+      provider: async () => ({
+        id: "boat",
+        getPrompt: async () => ({ status: "finished" }),
+        events: async () => ({ events: [], hasMore: false }),
+      }),
+      ...(phase === "billing" && { sandboxBillingAccount: stalled }),
+      ...(phase !== "timing" &&
+        phase !== "billing" && {
+          accountTurns: {
+            status: async () => (known ? { nativePromptId: "native", publicPromptId: "public" } : null),
+            publicPromptIds: stalled,
+          },
+        }),
+    } as unknown as ToolContext;
+    const wait = phase === "billing" || known;
+    const result = wait
+      ? operations.waitSandbox.output.parse(
+          await callSharedTool(context, "wait", { id: recordedRow.id, timeout_seconds: 1 }),
+        )
+      : operations.sandboxStatus.output.parse(await callSharedTool(context, "status", { id: recordedRow.id }));
+    expect(durations).toEqual([wait ? 1000 : 2000]);
+    expect(budget.signal.aborted).toBe(true);
+    expect(result).toMatchObject({ status: "ready", settled: true, usage: { computeSeconds: 30 } });
+    expect(result.billingAccount).toBeUndefined();
+    expect(result.launch).toBeUndefined();
+    if (known || phase === "aliases") {
+      expect(result.prompt?.promptId).toBe(known ? "public" : undefined);
+      expect(result.usage?.turns.map((turn) => turn.promptId)).toEqual(known ? ["public"] : []);
+      expect(JSON.stringify(result)).not.toContain("native");
+    }
+  },
+);

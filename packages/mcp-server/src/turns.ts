@@ -82,7 +82,7 @@ export interface StatusReport {
   credentialVersion?: number | null;
   id: string;
   provider: SandboxPlacementProviderId;
-  golden: string;
+  golden: string | null;
   visibility: SandboxView["visibility"];
   harness: SandboxView["harness"];
   /** Persisted native repository directory; not an access boundary. */
@@ -157,7 +157,13 @@ export async function readStatus(
   provider: StatusReader | null,
   store: ServerSandboxStore,
   sandbox: SandboxView,
-  options: { promptId?: string; now: Date; stored?: boolean; onState?: () => void; signal?: AbortSignal },
+  options: {
+    promptId?: string;
+    now: Date;
+    stored?: boolean;
+    onState?: (value: StatusReport) => void;
+    signal?: AbortSignal;
+  },
 ): Promise<StatusReport> {
   if (isStatusReadFenced(sandbox)) return report(sandbox, sandbox.status, null, null, null);
 
@@ -177,6 +183,19 @@ export async function readStatus(
     : sandbox.taskPromptId
       ? { promptId: sandbox.taskPromptId, conversationId: null }
       : await latestPrompt(provider, sandbox.providerSandboxId, false, signal);
+  const observed = (outcome?: PromptOutcome) => {
+    if (!options.onState || signal?.aborted) return;
+    const prompt =
+      target && outcome
+        ? {
+            ...target,
+            state: outcome.state,
+            reason: "reason" in outcome ? (outcome.reason ?? null) : null,
+          }
+        : null;
+    const status = info && !runtimeBridgeTarget(sandbox) ? nextStatus(sandbox.status, info, prompt) : sandbox.status;
+    options.onState(report(sandbox, status, info ?? null, prompt, info?.expiresAt ?? null));
+  };
   let prompt: PromptReport | null = null;
   let ended = false;
   const history: StatusReader = provider.journal
@@ -211,7 +230,7 @@ export async function readStatus(
     // Terminal observations survive provider history retention. Never substitute the sandbox default.
     signal?.throwIfAborted();
     if (cached?.terminalOutcome) {
-      options.onState?.();
+      observed(cached.terminalOutcome);
       ended = true;
       outcome = cached.terminalOutcome;
       rateLimit = cached.rateLimit ?? null;
@@ -224,7 +243,11 @@ export async function readStatus(
     } else {
       const state = await provider.getPrompt(request);
       signal?.throwIfAborted();
-      options.onState?.();
+      observed(
+        state.status === "running" || state.status === "queued"
+          ? unfinishedTurnOutcome(sandbox, info)
+          : observedPromptOutcome(state.status, target.promptId, []),
+      );
       if (state.status === "running" || state.status === "queued") {
         outcome = unfinishedTurnOutcome(sandbox, info);
         let events: AgentEvent[] = [];
@@ -311,7 +334,7 @@ export async function readStatus(
           ? (outcome.reason ?? null)
           : null,
     };
-  } else options.onState?.();
+  } else observed();
 
   // Stored Modal history already contains native counters; project it without waking compute.
   if (provider.journal) sandbox = { ...sandbox, usage: provider.journal.usage };
@@ -531,16 +554,15 @@ async function allEvents(
   return dedupeEvents(all);
 }
 
-export async function withinBudget<T>(signal: AbortSignal, work: (lift: () => void) => Promise<T>) {
+export async function withinBudget<T>(signal: AbortSignal, work: () => Promise<T>) {
   if (signal.aborted) return undefined;
   const spent = Promise.withResolvers<undefined>();
   const expire = () => spent.resolve(undefined);
-  const lift = () => signal.removeEventListener("abort", expire);
   signal.addEventListener("abort", expire, { once: true });
   try {
-    return await Promise.race([spent.promise, work(lift)]);
+    return await Promise.race([spent.promise, work()]);
   } finally {
-    lift();
+    signal.removeEventListener("abort", expire);
   }
 }
 
@@ -572,7 +594,7 @@ export async function waitSettled<T extends StatusReport>(
     }
     if (status.settled) return { ...status, timedOut: false };
     last = status;
-    await options.sleep(Math.min(WAIT_POLL_MS, left));
+    await withinBudget(budget, () => options.sleep(Math.min(WAIT_POLL_MS, left)));
     if (budget.aborted || options.now().getTime() >= deadline) return { ...last, timedOut: true };
   }
 }

@@ -68,6 +68,7 @@ type Row = {
   skills: SandboxRecord["skills"];
   pull_requests: NonNullable<SandboxRecord["pullRequests"]>;
   stopped_at: string | Date | null;
+  stop_requested_at: string | Date | null;
   model: string | null;
   reasoning_effort: string | null;
   conversation_ids: string[];
@@ -138,7 +139,7 @@ export function createDockerSandboxControls(
         `select s.id,s.org_id,s.owner_id,s.provider,s.docker_host_id,s.docker_image,s.docker_snapshot_id,s.harness,
         ${publicSandboxStatusSql} as status,
         s.status_reason,s.external_ref,s.skills,s.pull_requests,s.task_prompt_id,s.lifecycle_generation,
-        s.stopped_at,s.model,s.reasoning_effort,s.conversation_ids,s.expires_at,s.task_outcome,
+        s.stopped_at,s.stop_requested_at,s.model,s.reasoning_effort,s.conversation_ids,s.expires_at,s.task_outcome,
         ${includeUsage ? SANDBOX_USAGE : "null"} as usage,m.role,e.prompt_projection_sequence::text,e.latest_prompt_enc,
        (select coalesce(max(c.sequence),0)::text from public.runtime_commands c where c.sandbox_id=s.id and starts_with(c.request_id,'docker_prompt_')) as prompt_sequence,
        (select coalesce(max(e.sequence),0)::text from public.runtime_events e where e.sandbox_id=s.id) as journal_sequence
@@ -171,7 +172,7 @@ export function createDockerSandboxControls(
       },
     })(caller, id, request);
   }
-  async function admission(sandboxId: string) {
+  async function admission(sandboxId: string, signal?: AbortSignal) {
     const commands = (
       await sql.query<{
         sequence: string;
@@ -187,6 +188,7 @@ export function createDockerSandboxControls(
     const sequence = commands[0]?.sequence ?? "0";
     const object = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
     for (const command of commands) {
+      signal?.throwIfAborted();
       if (!command.result_enc) return { sequence, known: false };
       const reply: unknown = JSON.parse(await decryptSecret(command.result_enc, key));
       if (
@@ -231,7 +233,8 @@ export function createDockerSandboxControls(
     signal?: AbortSignal,
   ): Promise<DockerSandboxStatus & Pick<SandboxRecord, "taskOutcome">> {
     signal?.throwIfAborted();
-    const admitted = await admission(initial.id);
+    const admitted = await admission(initial.id, signal);
+    signal?.throwIfAborted();
     const selectedPrompt = promptId ?? admitted.receipt?.promptId;
     // Latest status uses ingest's durable projection. Missing/stale evidence is
     // reported explicitly; reads never rebuild it by decrypting output history.
@@ -255,6 +258,7 @@ export function createDockerSandboxControls(
       const page = await nativeHistory(caller, initial.id, {
         direction: "backward",
         limit: 500,
+        ...(signal ? { signal } : {}),
         ...(cursor ? { cursor } : {}),
       });
       if (count === 0) newestCursor = page.cursor;
@@ -271,6 +275,7 @@ export function createDockerSandboxControls(
     }
     signal?.throwIfAborted();
     const row = await visible(caller, initial.id, true);
+    signal?.throwIfAborted();
     if (!historical && newestCursor !== `ar1_${row.id}_${row.journal_sequence}`) complete = false;
     const conversations = new Set(row.conversation_ids ?? []);
     for (const event of events) if (event.conversationId) conversations.add(event.conversationId);
@@ -325,8 +330,21 @@ export function createDockerSandboxControls(
           )
         ).rows[0]
       : undefined;
+    signal?.throwIfAborted();
     const manifest = launch ? JSON.parse(await decryptSecret(launch.request_enc, key)) : null;
     const repositoryDir = (manifest?.request?.repos ?? manifest?.snapshotConfig?.repos)?.[0]?.dir ?? null;
+    const stored = recorded(row);
+    return {
+      ...stored,
+      repositoryDir,
+      statusMessage:
+        stored.statusMessage ?? (!complete ? "Stored prompt state is incomplete; live data may be stale." : null),
+      conversationIds: [...conversations],
+      prompt,
+      settled: nativeSettled,
+    };
+  }
+  function recorded(row: Row) {
     return {
       provider: "docker",
       hostId: row.docker_host_id,
@@ -337,7 +355,7 @@ export function createDockerSandboxControls(
       visibility: "private",
       ...(row.external_ref ? { externalRef: row.external_ref } : {}),
       harness: row.harness,
-      repositoryDir,
+      repositoryDir: null,
       machineSize: null,
       model: row.model,
       reasoningEffort: row.reasoning_effort,
@@ -355,8 +373,7 @@ export function createDockerSandboxControls(
             expiresAt: row.expires_at === null ? null : new Date(row.expires_at).toISOString(),
           },
           new Date(clock.now()),
-        ) ??
-        (!complete ? "Stored prompt state is incomplete; live data may be stale." : null),
+        ),
       providerState:
         row.status === "deleted"
           ? null
@@ -365,12 +382,12 @@ export function createDockerSandboxControls(
             : ["ready", "running"].includes(row.status)
               ? "running"
               : null,
-      conversationIds: [...conversations],
+      conversationIds: row.conversation_ids ?? [],
       expiresAt: row.expires_at === null ? null : new Date(row.expires_at).toISOString(),
       usage: withServerCost(withUsageTotals(row.usage), row.harness),
-      prompt,
-      settled: nativeSettled,
-    };
+      prompt: null,
+      settled: row.status === "deleted" || (terminal(row) && !!row.stopped_at && !row.stop_requested_at),
+    } satisfies DockerSandboxStatus & Pick<SandboxRecord, "taskOutcome">;
   }
   async function logs(caller: Caller, row: Row, args: Record<string, unknown>) {
     const parsed = dockerLogsInput.safeParse(args);
@@ -703,7 +720,7 @@ export function createDockerSandboxControls(
       caller: Caller,
       name: string,
       args: Record<string, unknown>,
-      queued?: { claim?: RuntimeTurnClaim; signal?: AbortSignal },
+      queued?: { claim?: RuntimeTurnClaim; signal?: AbortSignal; onVisible?: (status: DockerSandboxStatus) => void },
     ): Promise<{ handled: false } | { handled: true; result: object }> {
       if (
         ![
@@ -730,8 +747,9 @@ export function createDockerSandboxControls(
           throw invalid();
         if (args.request_id !== undefined && (typeof args.request_id !== "string" || !UUID.test(args.request_id)))
           throw invalid();
-        const row = await visible(caller, args.id);
+        const row = await visible(caller, args.id, name === "status" && !!queued?.onVisible);
         if (!usesHostLaunch(row.provider)) return { handled: false };
+        if (name === "status") queued?.onVisible?.(recorded(row));
         const dispatch = async () => {
           if (name === "report") {
             if (!row.task_prompt_id || args.prompt_id !== row.task_prompt_id)
