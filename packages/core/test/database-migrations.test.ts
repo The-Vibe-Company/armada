@@ -280,7 +280,7 @@ describe("durable agents", () => {
     await expect(db.query(insertAlarm, [agent, otherOrg, "wrong-org"])).rejects.toMatchObject({ code: "23503" });
   });
 
-  test("durable agents require Modal", async () => {
+  test("durable agents reject Boat", async () => {
     await expect(
       migrationDatabase.get().query(insertAgent, [org, owner, "wrong-provider", "volume-c", "boat", '["run"]']),
     ).rejects.toMatchObject({ code: "23514", constraint: "durable_agents_provider_check" });
