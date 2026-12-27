@@ -2,7 +2,7 @@ import { DOCKER_LAUNCH_FAILURE_MESSAGES, ProviderError, type Sql, VaultError } f
 import type { ServerConfig } from "./config.ts";
 import { admitDockerCapacity, admitDockerDisk } from "./docker-capacity.ts";
 import type { DockerDurableLaunchPayload } from "./docker-durable-admission.ts";
-import { lockDockerDurableLaunch } from "./docker-durable-authority.ts";
+import { dockerEnrolmentReceipt, lockDockerDurableLaunch } from "./docker-durable-authority.ts";
 import { cancelDockerLaunchMailbox, createDockerHostStore, DockerHostDenied } from "./docker-host-store.ts";
 import { DockerMachinePending } from "./docker-machine-adapter.ts";
 import { durableActorAccountPinsCurrent } from "./durable-agents-accounts.ts";
@@ -34,24 +34,82 @@ export function createDockerDurableLaunch(
         await cancelDockerLaunchMailbox(tx, sandboxId, generation);
       },
     };
-    if (!manifest || !sql.transaction || !sandboxId || !generation || !(await canDispatch())) return failure;
+    if (!sql.transaction || !sandboxId || !generation) return failure;
+    signal.throwIfAborted();
     const assertClaim = async (tx: Sql) => {
       if (!(await canDispatch(tx))) throw unavailable();
       signal.throwIfAborted();
     };
     try {
-      return await sql.transaction<JobResult>(async (tx) => {
-        const payload = job.payload as DockerDurableLaunchPayload;
-        const { orgId, ownerId, host, durableActor: program } = payload;
-        if (program.controlUrl !== publicUrl) throw unavailable();
-        const target = await lockDockerDurableLaunch(tx, job, payload, "dispatch");
-        await assertClaim(tx);
+      const payload = job.payload as DockerDurableLaunchPayload;
+      const { orgId, ownerId, host, durableActor: program } = payload;
+      if (program.controlUrl !== publicUrl) throw unavailable();
+      const { hostId, installationId, snapshotId, image } = host;
+      const scope = { actor: { orgId, userId: ownerId }, hostId, installationId, canDispatch };
+      const incarnation = { sandboxId, generation: requireGenerationHeadroom(generation, 1), signal };
+      const observe = async (tx: Sql, hosts: ReturnType<typeof createDockerHostStore>) => {
+        const observed = await hosts.machine(scope).observe(incarnation);
+        if (observed.kind === "unknown") return;
+        const receipt = await hosts.durableCreateEvidence(tx, sandboxId, generation);
+        if (
+          observed.kind !== "present" ||
+          typeof receipt === "string" ||
+          observed.machine.machineId !== receipt.machineId
+        )
+          throw unavailable();
+        return observed;
+      };
+      // WARNING: Repeat this read-only check inside settlement. Never dispatch from a reconciliation claim.
+      const inspect = async (tx: Sql) => {
+        const target = await lockDockerDurableLaunch(tx, job, payload);
         const local = scopedRuntimeSql(tx);
         const hosts = createDockerHostStore(local, key);
-        const { hostId, installationId, snapshotId, image } = host;
-        const scope = { actor: { orgId, userId: ownerId }, hostId, installationId, canDispatch };
+        if (target.status === "starting") return { state: "starting", target, local, hosts } as const;
+        if (target.allocation !== "allocated") throw unavailable();
+        const observed = await observe(tx, hosts);
+        if (observed?.phase !== "running" || observed.receipt?.operation !== "bootstrap") throw unavailable();
+        const runtime = await first(
+          tx.query<{ epoch: string; runtime_hash: string; receipt: string }>(
+            `select r.epoch::text,r.runtime_hash,j.outcome->>'docker_enrolment' as receipt
+             from public.runtime_enrolments r join public.sandboxes s on s.id=r.sandbox_id
+             join public.jobs j on j.sandbox_id=s.id and j.generation=s.lifecycle_generation
+             where s.id=$1 and r.docker_issuer_fence=$2 and s.expires_at>clock_timestamp() and ${liveRuntime("r", "s")}
+               and j.id=$3 and j.lease_owner=$4 and j.lease_epoch=$5 and j.lease_until>clock_timestamp()
+             for update of r`,
+            [sandboxId, payload.issuerFence, job.id, job.lease_owner ?? null, job.lease_epoch],
+          ),
+        );
+        signal.throwIfAborted();
+        if (!runtime) throw unavailable();
+        const { machine, receipt } = observed;
+        const expected = dockerEnrolmentReceipt(
+          job,
+          machine.machineId,
+          receipt.bindingRef,
+          runtime.epoch,
+          runtime.runtime_hash,
+        );
+        if (runtime.receipt !== expected) throw unavailable();
+        return { state: "enrolled" } as const;
+      };
+      return await sql.transaction<JobResult>(async (tx) => {
+        const current = await inspect(tx);
+        if (current.state === "enrolled")
+          return {
+            status: "done",
+            async confirmLaunch(tx) {
+              try {
+                return (await inspect(tx)).state === "enrolled";
+              } catch (error) {
+                if (error instanceof VaultError || error instanceof DockerHostDenied) return false;
+                throw error;
+              }
+            },
+          };
+        if (!manifest) throw unavailable();
+        await assertClaim(tx);
+        const { target, local, hosts } = current;
         const machine = hosts.machine(scope);
-        const incarnation = { sandboxId, generation: requireGenerationHeadroom(generation, 1), signal };
         const pending = async () => {
           await assertClaim(tx);
           return { ...retry(), unattempted: true as const };
@@ -74,32 +132,18 @@ export function createDockerDurableLaunch(
           return pending();
         }
 
-        const observed = await machine.observe(incarnation);
-        if (observed.kind === "unknown") return pending();
-        const receipt = await hosts.durableCreateEvidence(tx, sandboxId, generation);
-        if (
-          observed.kind !== "present" ||
-          typeof receipt === "string" ||
-          observed.machine.machineId !== receipt.machineId ||
-          !["starting", "running"].includes(observed.phase)
-        )
-          throw unavailable();
+        const observed = await observe(tx, hosts);
+        if (!observed) return pending();
+        if (observed.phase !== "starting") throw unavailable();
 
         const runtime = await first(
-          tx.query<{ enrolled: boolean; binding: string | null }>(
-            `select ${liveRuntime("r", "s")} as enrolled,
-               case when r.lifecycle_generation=s.lifecycle_generation and r.docker_issuer_fence=$2
-                 and r.enrolment_expires_at>clock_timestamp() then r.enrolment_hash end as binding
-             from public.runtime_enrolments r join public.sandboxes s on s.id=r.sandbox_id
-             where s.id=$1 for update of r`,
-            [sandboxId, payload.issuerFence],
+          tx.query<{ binding: string | null }>(
+            `select case when lifecycle_generation=$3 and docker_issuer_fence=$2
+               and enrolment_expires_at>clock_timestamp() then enrolment_hash end as binding
+             from public.runtime_enrolments where sandbox_id=$1 for update`,
+            [sandboxId, payload.issuerFence, generation],
           ),
         );
-        if (runtime?.enrolled && observed.receipt?.operation === "bootstrap" && observed.phase === "running") {
-          await assertClaim(tx);
-          return { status: "done" };
-        }
-        if (target.status !== "starting") throw unavailable();
         let adapter = machine;
         let bindingRef = runtime?.binding;
         if (!runtime) {

@@ -11,11 +11,16 @@ import {
   resolveBoatKey,
   type Sql,
 } from "@armada/core/server";
-import { type DockerDurableTicket, enrolmentTicket, lockDockerDurableTicket } from "./docker-durable-authority.ts";
+import {
+  type DockerDurableTicket,
+  dockerEnrolmentReceipt,
+  enrolmentTicket,
+  lockDockerDurableTicket,
+} from "./docker-durable-authority.ts";
 import { type DurableActorAccountPin, durableActorAccountPinsCurrent } from "./durable-agents-accounts.ts";
 import type { Route } from "./http.ts";
 import { resumeDispatchBlocked } from "./jobs/resume-authority.ts";
-import { dockerLaunchDispatchAllowed } from "./jobs/store.ts";
+import { dockerLaunchDispatchAllowed, recordDockerEnrolment } from "./jobs/store.ts";
 import { recordLaunchStage } from "./launch-stage-record.ts";
 import { usesHostLaunch } from "./provider-runtime-admission.ts";
 import { runtimeHealthMatches } from "./runtime-health.ts";
@@ -161,7 +166,7 @@ export function createRuntimeEnrolments(
   type Source = Awaited<ReturnType<typeof lockSourceMembers>>;
   async function lockSandbox(tx: Sql, target: Selector, ownerId?: string, source?: Source) {
     const candidate = source ?? (await lockMemberRows(tx, target, ownerId));
-    const actorId =
+    const durable =
       candidate.durable &&
       (await lockDockerDurableTicket(tx, candidate.durable, encryptionKey).catch(() => {
         throw new RuntimeEnrolmentDenied();
@@ -217,7 +222,7 @@ export function createRuntimeEnrolments(
       )
     ).rows[0];
     if (!row) throw new RuntimeEnrolmentDenied();
-    return { ...row, provider: candidate.provider, org_id: candidate.org_id, docker_issuer_fence, actorId };
+    return { ...row, provider: candidate.provider, org_id: candidate.org_id, docker_issuer_fence, durable };
   }
   async function issue(input: {
     sandboxId: string;
@@ -344,12 +349,13 @@ export function createRuntimeEnrolments(
     const runtimeHash = await sha256Hex(runtimeToken);
     const result = await transaction(async (tx) => {
       const sandbox = await lockSandbox(tx, { enrolmentHash: hash, exchange: true });
-      const { actorId } = sandbox;
+      const { durable } = sandbox;
+      const actorId = durable?.actorId;
       const row = (
-        await tx.query<{ configuration_enc: Uint8Array<ArrayBuffer> | null; lifecycle_generation: string }>(
-          `select case when $5::boolean then configuration_enc end as configuration_enc,lifecycle_generation::text
+        await tx.query<{ configuration_enc: Uint8Array<ArrayBuffer> | null; ticket_expiry: string }>(
+          `select case when $5::boolean then configuration_enc end as configuration_enc,enrolment_expires_at::text as ticket_expiry
          from public.runtime_enrolments where sandbox_id=$1 and enrolment_hash=$2
-         and lifecycle_generation=$3::bigint and enrolment_expires_at>now()
+         and lifecycle_generation=$3::bigint and enrolment_expires_at>clock_timestamp()
          and ${dockerLaunchDispatchAllowed("$1", "$3")}
          and not ${resumeDispatchBlocked("$1", true)}
          and docker_issuer_fence is not distinct from $4::text for update`,
@@ -418,17 +424,24 @@ export function createRuntimeEnrolments(
         await tx.query<{ epoch: string }>(
           `update public.runtime_enrolments set epoch=epoch+1,runtime_hash=$2,enrolment_hash=null,
          enrolment_expires_at=null,configuration_enc=null,runtime_protocol_version=$3
-         where sandbox_id=$1 returning epoch::text`,
-          [sandbox.id, runtimeHash, version],
+         where sandbox_id=$1 and enrolment_hash=$4 and lifecycle_generation=$5
+           and enrolment_expires_at>clock_timestamp() and ${dockerLaunchDispatchAllowed("$1", "$5", "durable")}
+         returning epoch::text`,
+          [sandbox.id, runtimeHash, version, hash, sandbox.lifecycle_generation],
         )
       ).rows[0];
       if (!updated) throw new RuntimeEnrolmentDenied();
       await recordLaunchStage(tx, sandbox.id, "enrolled");
-      if (
-        sandbox.status === "starting" &&
-        (await publishRuntimeReadiness(tx, sandbox.id, sandbox.lifecycle_generation, "bootstrap")) === "conflict"
-      )
-        throw new RuntimeEnrolmentDenied();
+      const generation = sandbox.lifecycle_generation;
+      const publication =
+        sandbox.status === "starting" && (await publishRuntimeReadiness(tx, sandbox.id, generation, "bootstrap"));
+      // WARNING: Ordinary Docker can enrol before its allocation ACK. Durable exchange must commit readiness now.
+      if (publication === "conflict" || (durable && publication !== "applied")) throw new RuntimeEnrolmentDenied();
+      if (durable) {
+        const receipt = dockerEnrolmentReceipt(durable.job, durable.machineId, hash, updated.epoch, runtimeHash);
+        if (!(await recordDockerEnrolment(tx, durable.job.id, sandbox.id, generation, row.ticket_expiry, receipt)))
+          throw new RuntimeEnrolmentDenied();
+      }
       return {
         sandboxId: sandbox.id,
         epoch: updated.epoch,
@@ -453,7 +466,7 @@ export function createRuntimeEnrolments(
       const row = (
         await tx.query<{ epoch: string }>(
           `select epoch::text from public.runtime_enrolments where sandbox_id=$1 and enrolment_hash=$2
-         and lifecycle_generation=$3 and enrolment_expires_at>now() and configuration_enc is not null
+         and lifecycle_generation=$3 and enrolment_expires_at>clock_timestamp() and configuration_enc is not null
          and ${dockerLaunchDispatchAllowed("$1", "$3", "durable")}
          and docker_issuer_fence is not distinct from $4::text for update`,
           [sandbox.id, hash, sandbox.lifecycle_generation, sandbox.docker_issuer_fence],

@@ -2,12 +2,13 @@ import { isDeepStrictEqual } from "node:util";
 import { parseApplicationSecretBindings, parseReadableVariableBindings } from "@armada/core";
 import { capabilities } from "@armada/core/machine-capabilities";
 import { assertLaunchSecretBindings, decryptSecret, resolveLaunchVariables, type Sql } from "@armada/core/server";
-import type { DockerDurableLaunchPayload as Payload } from "./docker-durable-admission.ts";
+import { dockerDurableRequest, type DockerDurableLaunchPayload as Payload } from "./docker-durable-admission.ts";
 import { assertDurableAgentModelAccountIds } from "./durable-agents-accounts.ts";
-import { durableDockerVolume } from "./durable-agents-docker-volume.ts";
+import { currentDockerBacking } from "./durable-agents-docker-volume.ts";
 import { durableSource } from "./durable-agents-source.ts";
 import { type Actor, actorColumns, first, hash, unavailable } from "./durable-agents-store.ts";
 import type { Job } from "./jobs/runner.ts";
+import { jobRequestKey } from "./jobs/store.ts";
 import { runtimeHarnessSupported, usesHostLaunch } from "./provider-runtime-admission.ts";
 import type { RuntimeConfigurationTarget } from "./runtime-configuration.ts";
 
@@ -17,10 +18,21 @@ type Target = RuntimeConfigurationTarget & {
   ttl: number;
   deadline: Date;
   allocation: "new" | "pending" | "allocated" | null;
+  machineId: string | null;
 };
 
+export function dockerEnrolmentReceipt(
+  job: Launch,
+  machineId: string,
+  bindingRef: string,
+  epoch: string,
+  runtimeHash: string,
+) {
+  return hash(JSON.stringify([job.id, job.sandbox_id, job.generation, machineId, bindingRef, epoch, runtimeHash]));
+}
+
 // WARNING: Take the actor lock before members, host, sandbox and job on dispatch and ticket exchange.
-export async function lockDockerDurableLaunch(tx: Sql, job: Launch, payload: Payload, action: "dispatch" | "enrol") {
+export async function lockDockerDurableLaunch(tx: Sql, job: Job | DockerDurableTicket, payload: Payload) {
   const { orgId, ownerId, host, durableActor: program, durableActorOrgSubscriptions: subscriptions } = payload;
   const actor = await first(
     tx.query<Actor>(
@@ -42,7 +54,8 @@ export async function lockDockerDurableLaunch(tx: Sql, job: Launch, payload: Pay
     throw unavailable();
 
   // WARNING: Machine dispatch needs FOR UPDATE before the host. Enrolment already holds FOR SHARE and must not upgrade.
-  if (action === "dispatch")
+  const worker = "lease_epoch" in job;
+  if (worker)
     await tx.query(
       `select m.user_id from public.members m join public.docker_hosts h on h.org_id=m.org_id
        where h.id=$1 and h.org_id=$2 and m.user_id in ($3,h.owner_id) order by m.user_id for update of m`,
@@ -53,12 +66,14 @@ export async function lockDockerDurableLaunch(tx: Sql, job: Launch, payload: Pay
   if (!("host" in source) || !isDeepStrictEqual(source.host, host)) throw unavailable();
   const { hostId, installationId, image, snapshotId } = host;
   const identity = [job.sandbox_id, job.generation, job.id, orgId, ownerId];
+  const { key, digest } = dockerDurableRequest(actor, source);
+  const placement = [actor.templateId, payload.issuerFence, hostId, installationId, image, snapshotId ?? null];
   const sandbox = await first(
     tx.query<Target>(
       `select s.id,s.org_id as "orgId",s.owner_id as "ownerId",s.provider,s.harness,s.status,s.visibility,
        s.deleted_at as "deletedAt",s.stop_requested_at as "stopRequestedAt",s.expires_at as "expiresAt",
        s.credential_id as "credentialId",s.credential_version as "credentialVersion",s.repository_dir as "repositoryDir",
-       s.effective_ttl_seconds as ttl,t.scope='org' as shared,j.deadline_at as deadline,
+       s.effective_ttl_seconds as ttl,t.scope='org' as shared,j.deadline_at as deadline,c.result_machine_id as "machineId",
        case when c.request_id is null and s.status='starting' and not exists(
          select 1 from public.runtime_enrolments r where r.sandbox_id=s.id) then 'new'
        when c.request_id is not null and c.outcome is null then 'pending'
@@ -71,11 +86,12 @@ export async function lockDockerDurableLaunch(tx: Sql, job: Launch, payload: Pay
      where s.id=$1 and s.lifecycle_generation=$2 and j.id=$3 and s.org_id=$4 and s.owner_id=$5
        and j.outcome->>'docker_issuer_fence'=$7 and s.docker_host_id=$8 and s.docker_installation_id=$9
        and s.docker_image=$10 and s.docker_snapshot_id is not distinct from $11::uuid
+       and j.idem_key=$12 and j.request_digest=$13
        and s.status in ('starting','ready','running') and s.stopped_at is null and s.repository_dir is null
        and c.cancelled_at is null and (c.request_id is null or
          (c.bound_actor_id=s.owner_id and c.bound_actor_epoch::text=j.outcome->>'docker_actor_epoch'))
      for update of s`,
-      [...identity, actor.templateId, payload.issuerFence, hostId, installationId, image, snapshotId ?? null],
+      [...identity, ...placement, jobRequestKey(orgId, "launch", ownerId, key), digest],
     ),
   );
   if (
@@ -84,7 +100,8 @@ export async function lockDockerDurableLaunch(tx: Sql, job: Launch, payload: Pay
     sandbox.provider !== actor.provider ||
     sandbox.harness !== source.definition.harness ||
     !runtimeHarnessSupported(actor.provider, sandbox.harness) ||
-    (await durableDockerVolume(tx, sandbox.id))?.actorId !== actor.id
+    (await currentDockerBacking(tx, sandbox.id, job.id, worker && sandbox.status !== "starting" ? job : undefined)) !==
+      actor.id
   )
     throw unavailable();
 
@@ -114,7 +131,7 @@ export type DockerDurableTicket = Launch & { encoded: string };
 export async function lockDockerDurableTicket(tx: Sql, job: DockerDurableTicket, key: string) {
   const bytes = Uint8Array.from(Buffer.from(job.encoded, "hex"));
   const payload: Payload = JSON.parse(await decryptSecret(bytes, key));
-  const target = await lockDockerDurableLaunch(tx, job, payload, "enrol");
-  if (target.allocation !== "allocated" || target.status !== "starting") throw unavailable();
-  return payload.durableActor.actorId;
+  const target = await lockDockerDurableLaunch(tx, job, payload);
+  if (target.allocation !== "allocated" || !target.machineId || target.status !== "starting") throw unavailable();
+  return { actorId: payload.durableActor.actorId, machineId: target.machineId, job };
 }

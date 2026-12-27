@@ -50,9 +50,33 @@ export function dockerLaunchDispatchAllowed(sandboxId: string, generation: strin
                and e.epoch::text=j.outcome->>'docker_actor_epoch')))`;
 }
 
+export const durableDockerDispatchBudget = `j.state in ('queued','leased') and j.deadline_at>clock_timestamp()
+  and (j.attempts<j.max_attempts or (j.attempts=j.max_attempts and j.state='leased' and j.lease_until>clock_timestamp()))`;
+
+export async function recordDockerEnrolment(
+  tx: Sql,
+  launchId: string,
+  sandboxId: string,
+  generation: string,
+  ticketExpiry: string,
+  receipt: string,
+) {
+  const { rows } = await tx.query(
+    `update public.jobs j set outcome=j.outcome||jsonb_build_object('docker_enrolment',$5::text)
+     from public.sandboxes s where j.id=$1 and j.kind='launch' and j.sandbox_id=$2 and j.generation=$3
+       and s.id=j.sandbox_id and s.lifecycle_generation=j.generation and s.status='ready'
+       and s.expires_at>clock_timestamp() and $4::timestamptz>clock_timestamp()
+       and ${durableDockerDispatchBudget} and not ${dockerStopPending("s.id", "s.lifecycle_generation")}
+     returning j.id`,
+    [launchId, sandboxId, generation, ticketExpiry, receipt],
+  );
+  return rows.length === 1;
+}
+
 export async function expireDurableDockerLaunch(tx: Sql, sandboxId: string, generation: string) {
+  // WARNING: Cancellation also revokes observation, even if both mailbox requests have already completed.
   await tx.query(
-    `update public.jobs j set deadline_at=least(j.deadline_at,clock_timestamp())
+    `update public.jobs j set deadline_at=least(j.deadline_at,clock_timestamp()),outcome=j.outcome-'docker_enrolment'
      where j.kind='launch' and j.sandbox_id=$1 and j.generation=$2 and j.state in ('queued','leased')
        and j.outcome ? 'docker_issuer_fence'
        and exists(select 1 from public.sandboxes s where s.id=j.sandbox_id for update of s)`,
@@ -661,7 +685,7 @@ export function createJobsStore(sql: Sql, encryptionKey?: string) {
     const { rows } = await tx.query(
       `update public.jobs j set state = 'failed', lease_owner = null, lease_until = null,
          outcome = coalesce(case when kind in ('launch','resume') and jsonb_typeof(outcome)='object'
-                                 then outcome - 'bootstrap_ticket_enc' - 'modal_handoff' - 'boat_authority_sha256' - 'docker_startup_enc' else outcome end, '{}'::jsonb) || jsonb_build_object('reason', $6::text)
+                                 then outcome - 'bootstrap_ticket_enc' - 'modal_handoff' - 'boat_authority_sha256' - 'docker_startup_enc' - 'docker_enrolment' else outcome end, '{}'::jsonb) || jsonb_build_object('reason', $6::text)
        where ${fence} and (j.kind = 'turn_dispatch' or j.generation = $4)
          and (j.generation is distinct from $5 or $6 <> 'stale_generation') returning j.id`,
       [...claimKey(job, owner), generation, reason],
@@ -1077,7 +1101,7 @@ export function createJobsStore(sql: Sql, encryptionKey?: string) {
                              case when outcome->'modal_machine' is null then '{}'::jsonb
                                   else jsonb_build_object('modal_machine', outcome->'modal_machine') end
                          when kind = 'launch' and $5 <> 'queued' and jsonb_typeof(outcome) = 'object'
-                           then outcome - 'bootstrap_ticket_enc' - 'modal_handoff' - 'boat_authority_sha256' - 'docker_startup_enc'
+                           then outcome - 'bootstrap_ticket_enc' - 'modal_handoff' - 'boat_authority_sha256' - 'docker_startup_enc' - 'docker_enrolment'
                          when kind = 'resume' and outcome ? 'restoreDelivered' then
                            coalesce($6::jsonb, case when $5='queued' then outcome else outcome - 'docker_startup_enc' end)
                              || jsonb_build_object('restoreDelivered', true)
@@ -1101,10 +1125,19 @@ export function createJobsStore(sql: Sql, encryptionKey?: string) {
       };
       if (job.kind === "turn_dispatch" || job.kind === "resume" || job.kind === "stop")
         return (await withLockedJobGeneration(job, owner, complete)) ?? false;
-      if (result.commit || refundAttempt) {
+      const confirmLaunch = job.kind === "launch" && result.status === "done" && result.confirmLaunch;
+      // WARNING: Lock the sandbox before reading evidence or a retry can overwrite a concurrent enrolment.
+      const durableRetry =
+        job.kind === "launch" &&
+        result.status === "retry" &&
+        typeof job.outcome === "object" &&
+        job.outcome !== null &&
+        "docker_issuer_fence" in job.outcome;
+      if (result.commit || refundAttempt || confirmLaunch || durableRetry) {
         if (!sql.transaction) throw new Error("Job completion requires a transaction.");
         return sql.transaction(async (tx) => {
-          if (job.kind === "launch" && job.sandbox_id && result.commit) {
+          if (confirmLaunch && !(await confirmLaunch(tx))) return false;
+          if (job.kind === "launch" && job.sandbox_id && (result.commit || durableRetry)) {
             await tx.query("select id from public.sandboxes where id = $1 for update", [job.sandbox_id]);
           }
           return complete(tx, job.generation);
