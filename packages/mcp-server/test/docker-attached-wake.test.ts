@@ -452,6 +452,14 @@ test.each(["reserved", "no pickup", "picked up", "allocated"])("launch interrupt
 
 type Fixture = Awaited<ReturnType<typeof fixture>>;
 
+async function failureOf(f: Fixture, id: string) {
+  const { rows } = await f.db.query<{ last_error: string | null }>(
+    "select last_error from durable_agent_events where id=$1",
+    [id],
+  );
+  return rows[0]!.last_error;
+}
+
 async function loseClaim(f: Fixture, receipt: string, after: "claim" | "handler") {
   const job = await f.claim(receipt);
   expect(job.payload).toMatchObject({ eventId: receipt });
@@ -544,6 +552,7 @@ test.each(["acked", "failed"] as const)(
     }
     await f.step(newer.id);
     expect((await f.enqueue("first")).status).toBe(status);
+    expect(await failureOf(f, id)).toBe(status === "acked" ? null : "actor_event_failed");
     expect(await f.enqueue("next")).toEqual(newer);
     expect(
       (await f.db.query("select attempts from jobs where id=$1 or idem_key::jsonb->>5=$2", [idle, id])).rows,
@@ -1053,6 +1062,7 @@ test("delivery failures stop at the current budget and keep the attachment until
   const newer = await loseNewerClaims(f, id, "claim");
   await f.step(newer.id);
   expect((await f.enqueue("lost")).status).toBe("failed");
+  expect(await failureOf(f, id)).toBe("actor_delivery_exhausted");
   expect(f.calls).toHaveLength(MAX_EVENT_DELIVERIES + 1);
   expect((await f.read()).activeSandboxId).toBe(sandbox);
   expect((await f.claim(newer.id)).attempts).toBe(1);
@@ -1085,6 +1095,7 @@ test.each(["newer", "original"])(
     await f.finish(exhausted, await f.run(exhausted));
     expect(exhausted.attempts).toBe(claimant === "newer" ? 4 : 2);
     expect((await f.enqueue("first")).status).toBe("failed");
+    expect(await failureOf(f, first.id)).toBe("actor_wake_unavailable");
     expect(await f.read()).toMatchObject({ generation: 2, status: "error", activeSandboxId: null });
     expect((await f.db.query("select id from sandboxes")).rows).toEqual([{ id: sandbox }]);
     expect(await f.enqueue("next")).toEqual(newer);
@@ -1125,6 +1136,7 @@ test.each([1, MAX_UNHEALTHY_WAKES])("unhealthy wake %i respects the machine budg
   const newer = await loseNewerClaims(f, id, "claim");
   await f.step(newer.id);
   expect((await f.enqueue("unhealthy")).status).toBe(attempt === 1 ? "queued" : "failed");
+  expect(await failureOf(f, id)).toBe(attempt === 1 ? null : "actor_unhealthy");
   expect((await f.claim(newer.id)).attempts).toBe(attempt === 1 ? 4 : 1);
 });
 

@@ -22,6 +22,20 @@ export type Actor = DurableAgent & {
   dockerVolumeInitialized: boolean;
 };
 export type Scope = Pick<Actor, "id" | "orgId">;
+export type EventFailure =
+  | "actor_unhealthy"
+  | "actor_wake_unavailable"
+  | "actor_launch_failed"
+  | "actor_stopped"
+  | "actor_delivery_exhausted"
+  | "actor_draining"
+  | "actor_not_ready"
+  | "actor_event_timeout"
+  | "actor_event_aborted"
+  | "actor_unreachable"
+  | "actor_http_4xx"
+  | "actor_http_5xx"
+  | "actor_event_failed";
 export type Wake = Scope & {
   eventId?: string;
   idleGeneration?: number;
@@ -256,12 +270,18 @@ export function durableStore(sql: Sql, key: string, jobs = createJobsStore(sql, 
     event,
     seal,
     unseal,
-    eventStatus: (tx: Sql, actor: Scope, id: string, status: "dispatched" | "acked" | "failed") =>
+    eventStatus: (tx: Sql, actor: Scope, id: string, result: "dispatched" | "acked" | { failed: EventFailure }) =>
       tx.query(
-        `update public.durable_agent_events set status=$4,attempts=attempts+($4='dispatched')::int,
+        `update public.durable_agent_events set status=$4,last_error=$5,attempts=attempts+($4='dispatched')::int,
        dispatched_at=case when $4='dispatched' then now() else dispatched_at end,
        acked_at=case when $4='acked' then now() else acked_at end where actor_id=$1 and org_id=$2 and id=$3`,
-        [actor.id, actor.orgId, id, status],
+        [
+          actor.id,
+          actor.orgId,
+          id,
+          typeof result === "string" ? result : "failed",
+          typeof result === "string" ? null : result.failed,
+        ],
       ),
   };
 }
