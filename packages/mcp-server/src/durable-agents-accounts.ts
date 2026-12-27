@@ -48,15 +48,29 @@ export async function assertDurableAgentModelAccountIds(tx: Sql, orgId: string, 
     throw new VaultError("invalid", "Durable agents require active organization model accounts.");
 }
 
-export async function durableActorAccountPinsCurrent(tx: Sql, orgId: string, pins: readonly DurableActorAccountPin[]) {
-  const { rows } = await lockAccounts(
-    tx,
-    orgId,
-    pins.map(({ id }) => id),
-    true,
+// WARNING: A per-row lock_timeout alone would multiply the wait across contended accounts.
+export async function lockEnrolmentAccounts(tx: Sql, orgId: string, ids: readonly string[]) {
+  if (!ids.length) return;
+  const { rows } = await tx.query<{ setting: string }>(
+    `select setting, set_config('statement_timeout','750ms',true) from pg_settings
+     where name='statement_timeout' and (setting='0' or setting::int>750)`,
   );
+  await assertDurableAgentModelAccountIds(tx, orgId, ids);
+  if (rows[0]) await tx.query("select set_config('statement_timeout',$1,true)", [rows[0].setting]);
+}
+
+export async function durableActorAccountPinsCurrent(
+  tx: Sql,
+  orgId: string,
+  pins: readonly DurableActorAccountPin[],
+  explicit: readonly string[] = [],
+) {
+  const { rows } = await lockAccounts(tx, orgId, [...explicit, ...pins.map(({ id }) => id)], true);
   const current = new Map(rows.map(({ id, version }) => [id, version]));
-  return pins.every(({ id, version }) => current.get(id) === version);
+  return (
+    explicit.every((id) => current.has(id.toLowerCase())) &&
+    pins.every(({ id, version }) => current.get(id) === version)
+  );
 }
 
 function accountEnvironment(kind: Account["kind"], value: string) {

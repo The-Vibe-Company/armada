@@ -118,8 +118,18 @@ test("runtime sessions share an owner's membership fence and conflict with role 
   }
 });
 
-for (const change of ["unchanged", "rotated", "revoked"] as const) {
-  test(`durable enrolment waits before locking the sandbox when the org account is ${change}`, async () => {
+for (const change of [
+  "unchanged",
+  "rotated",
+  "revoked",
+  "expired",
+  "ticket expired",
+  "sandbox expired",
+  "generation changed",
+  "configuration replaced",
+  "stop requested",
+] as const) {
+  test(`durable enrolment waits before locking the sandbox during reservation (${change})`, async () => {
     const writer = new SQL(url, { max: 1 });
     const runtime = new SQL(url, { max: 1 });
     const service = authority(runtime);
@@ -190,18 +200,45 @@ for (const change of ["unchanged", "rotated", "revoked"] as const) {
           blocked = (await tx.unsafe("select pg_backend_pid()=any(pg_blocking_pids($1)) as blocked", [pid]))[0].blocked;
         }
         await tx.unsafe("select id from sandboxes where id=$1 for update nowait", [sandbox]);
-        if (change === "rotated") await tx.unsafe("update credentials set version=version+1 where id=$1", [account]);
+        if (change === "rotated") {
+          const [updated] = await tx.unsafe("update credentials set value_enc=$2 where id=$1 returning version", [
+            account,
+            await encryptSecret("rotated", key),
+          ]);
+          expect(updated.version).toBe(2);
+        }
         if (change === "revoked") await tx.unsafe("update credentials set status='revoked' where id=$1", [account]);
+        if (change === "expired")
+          await tx.unsafe("update credentials set expires_at=clock_timestamp() where id=$1", [account]);
+        if (change === "generation changed")
+          await tx.unsafe("update sandboxes set lifecycle_generation=lifecycle_generation+1 where id=$1", [sandbox]);
+        if (change === "sandbox expired")
+          await tx.unsafe("update sandboxes set expires_at=clock_timestamp() where id=$1", [sandbox]);
+        if (change === "ticket expired")
+          await tx.unsafe("update runtime_enrolments set enrolment_expires_at=clock_timestamp() where sandbox_id=$1", [
+            sandbox,
+          ]);
+        if (change === "configuration replaced")
+          await tx.unsafe("update runtime_enrolments set configuration_enc=$2 where sandbox_id=$1", [
+            sandbox,
+            await encryptSecret("{}", key),
+          ]);
+        if (change === "stop requested")
+          await tx.unsafe("update sandboxes set stop_requested_at=clock_timestamp() where id=$1", [sandbox]);
       });
       const success = change === "unchanged";
       expect({ status: await exchange, blocked }).toEqual({ status: success ? 200 : 401, blocked: true });
-      expect(await enrol()).toBe(401);
+      if (success) expect(await enrol()).toBe(401);
       const [result] = await writer.unsafe(
         `select epoch::int, runtime_hash is not null as enrolled,
          enrolment_hash=$2 and configuration_enc is not null as pending from runtime_enrolments where sandbox_id=$1`,
         [sandbox, await sha256Hex(ticket.enrolmentToken)],
       );
-      expect(result).toMatchObject({ epoch: success ? 1 : 0, enrolled: success, pending: !success });
+      expect(result).toMatchObject({
+        epoch: success ? 1 : 0,
+        enrolled: success,
+        pending: !success && change !== "stop requested" && change !== "generation changed",
+      });
     } finally {
       await Promise.allSettled([exchange]);
       await writer.unsafe("delete from durable_agents where org_id=$1", [org]);

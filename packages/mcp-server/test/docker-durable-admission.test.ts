@@ -724,11 +724,24 @@ test("ordinary Docker reservations still require a native credential and version
   await f.empty();
 });
 
-async function launchFixture(snapshot = true, generation = 7) {
+async function launchFixture(snapshot = true, generation = 7, extraAccount?: string) {
   const f = await capacityFixture(1, snapshot, generation);
   const { db, sql, jobs, actor, store, host, hosts, hostToken, poll } = f;
   const worker = crypto.randomUUID();
-  await store.transaction((tx) => store.updateAccounts(tx, actor, { orgSubscriptionAccess: false }));
+  if (extraAccount)
+    await db.query(
+      "insert into credentials(id,scope,owner_id,kind,name,value_enc) values($1,'org',$2,'openai','secondary',$3)",
+      [extraAccount, actor.orgId, await encryptSecret("secondary", ENCRYPTION_KEY)],
+    );
+  await store.transaction((tx) =>
+    store.updateAccounts(
+      tx,
+      actor,
+      extraAccount
+        ? { orgSubscriptionAccess: true, modelAccountIds: [f.openaiCredentialId, extraAccount] }
+        : { orgSubscriptionAccess: false },
+    ),
+  );
   const { id } = await f.admit();
   const authority = createRuntimeEnrolments(sql, ENCRYPTION_KEY);
   const manifest = { runtime: { sha256: "b".repeat(64), bytes: 42 }, harnesses: {} };
@@ -1100,6 +1113,50 @@ describe("durable Docker launch", () => {
     const rotated = await encryptSecret("rotated", ENCRYPTION_KEY);
     await f.db.query("update credentials set value_enc=$1 where kind='openai'", [rotated]);
     await expect(f.authority.enrol(replay.bootstrap.enrolmentToken)).rejects.toThrow("runtime_enrolment_denied");
+  });
+
+  test("exchange locks explicit and automatic accounts together before host placement", async () => {
+    const extra = crypto.randomUUID();
+    const f = await launchFixture(true, 7, extra);
+    const boot = await f.bootstrap();
+    await f.ack(boot);
+    const expected = (
+      await f.db.query<{ id: string }>(
+        "select id from credentials where scope='org' and kind in ('openai','claude_oauth') order by id",
+      )
+    ).rows;
+    expect(expected).toHaveLength(3);
+    const locks: string[] = [];
+    const authority = createRuntimeEnrolments(
+      {
+        ...f.sql,
+        transaction: (work) =>
+          f.store.transaction((tx) =>
+            work(
+              shareTransactionWakes(tx, {
+                async query<T>(query: string, params?: unknown[]) {
+                  const result = await tx.query<T>(query, params);
+                  if (query.includes("for update of a") && query.includes("for share of m"))
+                    locks.push("actor and members");
+                  if (query.includes("select id,version from public.credentials")) {
+                    const timeout = await tx.query("select current_setting('statement_timeout') as budget");
+                    expect(timeout.rows).toEqual([{ budget: query.endsWith("nowait") ? "0" : "750ms" }]);
+                    expect(result.rows.map((row) => ({ id: (row as { id: string }).id }))).toEqual(expected);
+                    locks.push(query.endsWith("for share nowait") ? "recheck" : "accounts");
+                  }
+                  if (query.includes("for update of h")) locks.push("host");
+                  if (query.includes("for update of s") && !locks.includes("sandbox")) locks.push("sandbox");
+                  if (query.includes("as ticket_expiry")) locks.push("ticket");
+                  return result;
+                },
+              }),
+            ),
+          ),
+      },
+      ENCRYPTION_KEY,
+    );
+    await authority.enrol(boot.bootstrap.enrolmentToken);
+    expect(locks).toEqual(["actor and members", "accounts", "host", "sandbox", "ticket", "recheck"]);
   });
 
   test("only enrolment releases the restricted program and publishes readiness", async () => {

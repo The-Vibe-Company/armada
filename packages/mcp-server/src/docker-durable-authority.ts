@@ -3,7 +3,7 @@ import { parseApplicationSecretBindings, parseReadableVariableBindings } from "@
 import { capabilities } from "@armada/core/machine-capabilities";
 import { assertLaunchSecretBindings, decryptSecret, resolveLaunchVariables, type Sql } from "@armada/core/server";
 import { dockerDurableRequest, type DockerDurableLaunchPayload as Payload } from "./docker-durable-admission.ts";
-import { assertDurableAgentModelAccountIds } from "./durable-agents-accounts.ts";
+import { assertDurableAgentModelAccountIds, lockEnrolmentAccounts } from "./durable-agents-accounts.ts";
 import { currentDockerBacking } from "./durable-agents-docker-volume.ts";
 import { durableSource } from "./durable-agents-source.ts";
 import { type Actor, actorColumns, first, hash, unavailable } from "./durable-agents-store.ts";
@@ -32,7 +32,11 @@ export function dockerEnrolmentReceipt(
 }
 
 // WARNING: Take the actor lock before members, host, sandbox and job on dispatch and ticket exchange.
-export async function lockDockerDurableLaunch(tx: Sql, job: Job | DockerDurableTicket, payload: Payload) {
+export async function lockDockerDurableLaunch(
+  tx: Sql,
+  job: Job | (DockerDurableTicket & { pinIds: string[] }),
+  payload: Payload,
+) {
   const { orgId, ownerId, host, durableActor: program, durableActorOrgSubscriptions: subscriptions } = payload;
   const actor = await first(
     tx.query<Actor>(
@@ -55,13 +59,17 @@ export async function lockDockerDurableLaunch(tx: Sql, job: Job | DockerDurableT
 
   // WARNING: Machine dispatch needs FOR UPDATE before the host. Enrolment already holds FOR SHARE and must not upgrade.
   const worker = "lease_epoch" in job;
-  if (worker)
+  if (worker) {
     await tx.query(
       `select m.user_id from public.members m join public.docker_hosts h on h.org_id=m.org_id
        where h.id=$1 and h.org_id=$2 and m.user_id in ($3,h.owner_id) order by m.user_id for update of m`,
       [host.hostId, orgId, ownerId],
     );
-  await assertDurableAgentModelAccountIds(tx, orgId, subscriptions.accountIds);
+    await assertDurableAgentModelAccountIds(tx, orgId, subscriptions.accountIds);
+  } else {
+    // WARNING: Lock explicit and automatic accounts in one ordered query to avoid inversions with reservations.
+    await lockEnrolmentAccounts(tx, orgId, [...subscriptions.accountIds, ...job.pinIds]);
+  }
   const source = await durableSource(tx, orgId, ownerId, actor, false, host);
   if (!("host" in source) || !isDeepStrictEqual(source.host, host)) throw unavailable();
   const { hostId, installationId, image, snapshotId } = host;
@@ -119,7 +127,9 @@ export async function lockDockerDurableLaunch(tx: Sql, job: Job | DockerDurableT
 
 // WARNING: Materialize the actor lock before the shared membership lookup, including on an enrolment replay.
 export const enrolmentTicket = `with ticket as materialized (
-  select r.sandbox_id,(select json_build_object('id',j.id,'sandbox_id',j.sandbox_id,
+  select r.sandbox_id,case when $3::boolean and exists (
+    select 1 from public.durable_agent_sandboxes d where d.sandbox_id=r.sandbox_id
+  ) then r.configuration_enc end as hint,(select json_build_object('id',j.id,'sandbox_id',j.sandbox_id,
       'generation',j.generation::text,'encoded',encode(j.payload_enc,'hex'))
     from public.jobs j join public.durable_agent_sandboxes d on d.sandbox_id=j.sandbox_id
     join public.durable_agents a on a.id=d.actor_id
@@ -128,10 +138,15 @@ export const enrolmentTicket = `with ticket as materialized (
   from public.runtime_enrolments r where r.enrolment_hash=$1)`;
 
 export type DockerDurableTicket = Launch & { encoded: string };
-export async function lockDockerDurableTicket(tx: Sql, job: DockerDurableTicket, key: string) {
+export async function lockDockerDurableTicket(tx: Sql, job: DockerDurableTicket, key: string, pinIds: string[]) {
   const bytes = Uint8Array.from(Buffer.from(job.encoded, "hex"));
   const payload: Payload = JSON.parse(await decryptSecret(bytes, key));
-  const target = await lockDockerDurableLaunch(tx, job, payload);
+  const target = await lockDockerDurableLaunch(tx, { ...job, pinIds }, payload);
   if (target.allocation !== "allocated" || !target.machineId || target.status !== "starting") throw unavailable();
-  return { actorId: payload.durableActor.actorId, machineId: target.machineId, job };
+  return {
+    actorId: payload.durableActor.actorId,
+    machineId: target.machineId,
+    job,
+    explicit: payload.durableActorOrgSubscriptions.accountIds,
+  };
 }
