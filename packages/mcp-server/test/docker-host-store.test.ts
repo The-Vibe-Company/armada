@@ -4834,6 +4834,217 @@ test("durable compensation cleans up a failed picked-up create without a machine
   ]);
 });
 
+test.each([
+  ["disk_pressure", "before"],
+  ["retention_elapsed", "before"],
+  ["retention_elapsed", "after"],
+] as const)(
+  "durable compensation reuses the failed create when the daemon reports %s %s delete pickup",
+  async (reason, timing) => {
+    const a = await partialFixture("queued", true);
+    const { hostId, hostToken, installationId } = a;
+    let state: State = { hostId, hostToken, installationId, server: "https://armada.example", receipts: [] };
+    const ledger: Store = {
+      load: async () => structuredClone(state),
+      async save(next) {
+        state = structuredClone(next);
+      },
+    };
+    const route = createDockerHostRoutes(store, async () => ({ ok: false }));
+    const http = httpApi((async (url, init) => route(new Request(String(url), init))) as typeof fetch);
+    const reports: string[] = [];
+    const api: typeof http = {
+      ...http,
+      async poll(...args) {
+        const reply = await http.poll(...args);
+        if (reply.job?.operation === "delete") reports.push("pickup");
+        return reply;
+      },
+      async cleaned(...args) {
+        await http.cleaned!(...args);
+        reports.push("cleaned");
+      },
+      async result(...args) {
+        if (args[1].operation === "delete") reports.push("ack");
+        return http.result(...args);
+      },
+    };
+    const calls: string[] = [];
+    const executor: Executor = {
+      async create() {
+        calls.push("create");
+        throw new DockerMachineError("image_unavailable");
+      },
+      async stop() {
+        calls.push("stop");
+      },
+      async delete(request) {
+        calls.push(request.generation);
+      },
+      async deleteStopped() {
+        calls.push("pressure");
+      },
+      stopIfExpired: async () => false,
+      isAbsent: async () => reason === "retention_elapsed",
+      isStopped: async () => true,
+      diskFreeBytes: async () => (reason === "disk_pressure" ? 0 : null),
+    };
+    const run = () => tick(ledger, api, executor, false, () => Date.UTC(2026, 0, 1));
+    expect(await run()).toBe("worked");
+    expect(await lifecycle(a.sandboxId)).toMatchObject({ status: "failed", lifecycle_generation: "2" });
+    if (timing === "after") expect(await a.reconcile()).toBe("pending");
+    expect(await run()).toBe(timing === "after" ? "worked" : "idle");
+    expect(await dockerJournal(a.sandboxId, reason)).toEqual([
+      { from_status: "failed", to_status: "deleted", generation: "3" },
+    ]);
+    expect(await a.reconcile()).toBe("unknown");
+    if (timing === "before") {
+      expect(await a.reconcile(a.current, 3)).toBe("pending");
+      expect(await a.report()).toBe(401);
+      expect(await run()).toBe("worked");
+    }
+    expect(reports).toEqual(timing === "before" ? ["cleaned", "pickup", "ack"] : ["pickup", "cleaned", "ack"]);
+    expect(calls).toEqual(["create", ...(reason === "disk_pressure" ? ["pressure"] : []), a.generation]);
+    expect(await a.reconcile(a.current, 3)).toBe("removed");
+    expect(await a.volume()).toBe(true);
+    expect(await a.poll()).toBeNull();
+  },
+);
+
+test("durable compensation keeps the original delete after cleanup between pickup and a lost ACK", async () => {
+  const a = await partialFixture();
+  await a.fence();
+  expect(await a.reconcile()).toBe("pending");
+  const deletion = await a.poll();
+  expect(deletion?.requestId).toBe(a.deletion);
+  await sql.query("delete from members where user_id=$1", [a.owner.userId]);
+  await store.revoke(a.actor, a.hostId);
+  const cleaned = { requestId: a.generation, cleanupReason: "disk_pressure" as const };
+  await store.cleaned(a.hostToken, a.installationId, cleaned);
+  await store.cleaned(a.hostToken, a.installationId, cleaned);
+  expect(await a.report(a.deletion, "completed", failDockerJobCommit(a.deletion, "completed").faultingStore)).toBe(503);
+  expect(await a.reconcile(a.current, 3)).toBe("pending");
+  expect(await a.poll()).toEqual(deletion);
+  expect(await a.report()).toBe(200);
+  expect(await a.report()).toBe(200);
+  expect(await a.reconcile(a.current, 3)).toBe("removed");
+  await sql.query("update durable_agents set active_sandbox_id=null,status='error' where id=$1", [a.actorId]);
+  await sql.query("update docker_host_jobs set completed_at='1999-01-01' where bound_sandbox_id=$1", [a.sandboxId]);
+  await pruneCompletedDockerHostJobs(sql, new Date(Date.UTC(2000, 0, 1)));
+  expect(await a.report()).toBe(200);
+  await store.cleaned(a.hostToken, a.installationId, cleaned);
+  expect(await a.reconcile(a.current, 3)).toBe("unknown");
+  await denied(a.create());
+  const { remove, ack } = await archiveMailbox(a);
+  expect(await remove()).toBe(false);
+  const removal = await a.poll();
+  expect(removal).toMatchObject({ operation: "deleteDurableVolume", requestId: ack.requestId });
+  expect(removal?.request).toEqual(a.creation!.request);
+  expect(await a.reportAllocation(ack)).toBe(200);
+  expect(await remove()).toBe(true);
+});
+
+test("durable compensation keeps the pending delete attached when a late machine ID precedes cleanup", async () => {
+  const a = await partialFixture();
+  await a.fence();
+  expect(await a.reconcile()).toBe("pending");
+  expect(await a.reportAllocation()).toBe(200);
+  const clean = () => store.cleaned(a.hostToken, a.installationId, { requestId: a.generation });
+  await sql.query("update durable_agents set generation=4 where id=$1", [a.actorId]);
+  await denied(clean());
+  await sql.query("update durable_agents set generation=3 where id=$1", [a.actorId]);
+  await clean();
+  expect(await a.reconcile(a.current, 3)).toBe("pending");
+  expect((await a.poll())?.requestId).toBe(a.deletion);
+  expect(await a.report()).toBe(200);
+  expect(await a.reconcile(a.current, 3)).toEqual({ machineId: a.receipt.machineId });
+  const jobs = createJobsStore(sql, key);
+  expect(await sql.transaction!((tx) => requestDurableDockerStop(tx, jobs, a.current, 3))).toBe("removed");
+  expect(await a.poll()).toBeNull();
+});
+
+test("durable compensation preserves the archive anchor across cleanup and a late successful create ACK", async () => {
+  const a = await partialFixture();
+  await a.fence();
+  expect(await a.reconcile()).toBe("pending");
+  expect((await a.poll())?.requestId).toBe(a.deletion);
+  await store.cleaned(a.hostToken, a.installationId, { requestId: a.generation });
+  expect(await a.reportAllocation()).toBe(401);
+  expect(await a.volume()).toBe(false);
+  expect(await a.report()).toBe(200);
+  const { remove, ack } = await archiveMailbox(a);
+  expect(await remove()).toBe(false);
+  expect((await a.poll())?.requestId).toBe(ack.requestId);
+  expect(await a.reportAllocation()).toBe(200);
+  expect(await a.reportAllocation()).toBe(200);
+  expect(await a.volume()).toBe(true);
+  expect(await a.evidence()).toBe("uncertain");
+  expect(await a.reportAllocation(ack)).toBe(200);
+  expect(await remove()).toBe(true);
+});
+
+test("durable compensation requires the current authenticated cleanup transition even before a create result", async () => {
+  const a = await partialFixture();
+  await store.cleaned(a.hostToken, a.installationId, { requestId: a.generation });
+  expect(await lifecycle(a.sandboxId)).toMatchObject({ status: "deleted", lifecycle_generation: "2" });
+  expect(await a.reconcile()).toBe("pending");
+  expect((await a.poll())?.requestId).toBe(a.deletion);
+  await sql.query(
+    "update sandbox_transitions set actor='delete_job',code='docker_delete_completed' where sandbox_id=$1 and to_status='deleted'",
+    [a.sandboxId],
+  );
+  expect(await a.reconcile()).toBe("unknown");
+  expect(await a.report()).toBe(401);
+  await sql.query("delete from sandbox_transitions where sandbox_id=$1 and to_status='deleted'", [a.sandboxId]);
+  expect(await a.report()).toBe(401);
+  expect(await a.reconcile()).toBe("unknown");
+  expect(await a.poll()).toBeNull();
+});
+
+test("durable compensation refuses cleanup of an unpicked or superseded creation", async () => {
+  const a = await partialFixture("queued");
+  const clean = () => store.cleaned(a.hostToken, a.installationId, { requestId: a.generation });
+  await denied(clean());
+  expect((await a.poll())?.requestId).toBe(a.generation);
+  await a.fence();
+  await sql.query("update durable_agents set generation=4 where id=$1", [a.actorId]);
+  await denied(clean());
+  await sql.query("update durable_agents set generation=3 where id=$1", [a.actorId]);
+  await createDockerMachineGenerationBindings(sql, a).bind({ sandboxId: a.sandboxId, generation: 2 });
+  await denied(clean());
+  expect(await lifecycle(a.sandboxId)).toMatchObject({ status: "failed", lifecycle_generation: "2", deleted_at: null });
+});
+
+test.each(["actor", "machine", "binding"] as const)(
+  "a superseded %s blocks its own partial delete without hiding another sandbox on the same host",
+  async (generation) => {
+    const a = await partialFixture();
+    await a.fence();
+    expect(await a.reconcile()).toBe("pending");
+    expect((await a.poll())?.requestId).toBe(a.deletion);
+    await store.cleaned(a.hostToken, a.installationId, { requestId: a.generation });
+    if (generation === "actor") await sql.query("update durable_agents set generation=4 where id=$1", [a.actorId]);
+    else if (generation === "binding")
+      await sql.query("delete from durable_agent_sandboxes where sandbox_id=$1", [a.sandboxId]);
+    else await createDockerMachineGenerationBindings(sql, a).bind({ sandboxId: a.sandboxId, generation: 2 });
+    expect(await a.report()).toBe(401);
+    expect(await a.reportAllocation()).toBe(401);
+    expect(await a.reconcile(a.current, 3)).toBe("unknown");
+    const available = () => store.mayHaveWork(a.hostToken, a.installationId, false, [], true, false, true, false, true);
+    expect(await available()).toBe(false);
+    const other = await machineCreateFixture({ ...a, memberId: a.backupAdmin });
+    const enqueue = () => store.submitMachineCreate(other.owner, other.request);
+    if (generation !== "machine") await enqueue();
+    expect((await a.poll("1", generation === "machine" ? enqueue : undefined))?.requestId).toBe(other.generation);
+    await store.complete(a.hostToken, a.installationId, { requestId: other.generation, outcome: "completed" });
+    expect(await a.poll()).toBeNull();
+    expect(await a.report()).toBe(401);
+    expect((await sql.query("select outcome from docker_host_jobs where request_id=$1", [a.deletion])).rows).toEqual([
+      { outcome: null },
+    ]);
+  },
+);
+
 test.each(["reserved", "queued"] as const)("durable compensation proves no delivery for a %s create", async (stage) => {
   const a = await partialFixture(stage);
   expect(await a.reconcile(a.current, 1)).toBe("unknown");
