@@ -172,6 +172,7 @@ export async function readStatus(
   }
 
   const { signal } = options;
+  const authorized = sandbox;
   signal?.throwIfAborted();
   const info = await provider.get?.(sandbox.providerSandboxId, signal ? { signal } : undefined);
   signal?.throwIfAborted();
@@ -371,16 +372,19 @@ export async function readStatus(
       if (!(error instanceof DataError && error.code === "sandbox_not_ready")) throw error;
       // Observation is not an activity: a concurrent lifecycle owner wins, but
       // must not turn an authorized read into a lease conflict or stale publish.
+      if (!signal?.aborted) options.onState?.({ ...recordedStatus(authorized), settled: false });
       const current = await store.get(sandbox.id);
       if (!current) throw error;
-      return {
-        ...report(current, current.status, null, null, null),
+      const recovered = {
+        ...recordedStatus(current),
         settled:
           !current.stopRequestedAt &&
           (current.status === "stopped" ||
             current.status === "deleted" ||
             (current.status === "failed" && current.stoppedAt !== null)),
       };
+      if (!signal?.aborted) options.onState?.(recovered);
+      return recovered;
     }
   }
   const refreshed = store.recordUsage ? await store.get(sandbox.id) : null;
