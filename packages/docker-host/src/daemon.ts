@@ -23,6 +23,7 @@ import {
   type DockerMachineRequest,
   type DockerMachineState,
   DockerMountPreparationInterrupted,
+  DockerMountRecheckInterrupted,
   dockerPhaseMs,
 } from "../../core/src/docker-machine.ts";
 import type { DockerSandboxLimits } from "../../core/src/docker-resource-policy.ts";
@@ -1013,6 +1014,7 @@ async function admitLocked(
   const rotateTtl = state.activeTtl.length > 1;
   const dispatched = Boolean(options.dispatch && polled?.held);
   let activeJob: Job | undefined;
+  let interruptedIntent: Receipt | undefined;
   function inUse(request: DockerMachineRequest) {
     const actor = request.durableVolume?.actorId;
     return (
@@ -1536,13 +1538,12 @@ async function admitLocked(
           receipt.operation === "resume" ||
           receipt.operation === "bootstrap")
       ) {
-        if (
-          receipt.operation === "create" &&
-          request.durableVolume?.initialize &&
-          error instanceof DockerMountPreparationInterrupted
-        ) {
-          if (error.code === "ownership_mismatch") receipt.stateRequired = true;
-          else receipt.preparationPending = true;
+        if (receipt.operation === "create" && request.durableVolume?.initialize) {
+          if (error instanceof DockerMountRecheckInterrupted && receipt.stateRequired) interruptedIntent = receipt;
+          if (error instanceof DockerMountPreparationInterrupted) {
+            if (error.code === "ownership_mismatch") receipt.stateRequired = true;
+            else receipt.preparationPending = true;
+          }
         }
         if (error instanceof DockerMachineError && error.code === "image_unavailable") receipt.reason = error.code;
         else await diagnoseStartupFailure(receipt);
@@ -1556,6 +1557,21 @@ async function admitLocked(
     const latest = await store.load();
     const saved = latest.receipts.find((item) => item.requestId === receipt.requestId);
     if (!saved) throw Error("Missing durable receipt");
+    if (receipt === interruptedIntent && receipt.operation === "create" && receipt.outcome === "failed") {
+      if (
+        saved.operation !== "create" ||
+        !saved.stateRequired ||
+        saved.outcome ||
+        fingerprint(saved) !== fingerprint(receipt)
+      )
+        throw Error("Changed actor mount intent");
+      const actor = actorHistory(latest, receipt, generationKey(receipt.request), saved);
+      if (actor && !actor.unavailable && !actor.requireReadyMount && !retentionRemoved(latest, saved)) {
+        delete saved.stateRequired;
+        delete receipt.stateRequired;
+        receipt.preparationPending = true;
+      }
+    }
     Object.assign(saved, receipt);
     for (const claim of latest.resumeClaims ?? [])
       if (
@@ -1620,7 +1636,7 @@ async function admitLocked(
   }
 }
 
-function actorHistory(state: State, job: Job, key: string) {
+function actorHistory(state: State, job: Job, key: string, provisionalIntent?: Receipt) {
   const actorId = job.request.durableVolume?.actorId;
   if (
     !actorId ||
@@ -1658,7 +1674,10 @@ function actorHistory(state: State, job: Job, key: string) {
     const generation = generationKey(r.request);
     if (r.requestId !== job.requestId && !r.actorRefused)
       observe(generation, r.operation, r.outcome, r.operation === "stop" && !!r.absentMachineId);
-    if (r.operation === "create" && (r.stateRequired || (!r.actorRefused && !r.request.durableVolume.initialize)))
+    if (
+      r.operation === "create" &&
+      ((r.stateRequired && r !== provisionalIntent) || (!r.actorRefused && !r.request.durableVolume.initialize))
+    )
       requireReadyMount = true;
     if (r.operation === "create" && r.preparationPending) requireExistingVolume = true;
     if (r.cleaned) removed.add(generation);
