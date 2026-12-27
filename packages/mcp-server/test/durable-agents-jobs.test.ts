@@ -102,6 +102,28 @@ async function recover(f: Awaited<ReturnType<typeof fixture>>) {
   expect(await f.jobs.complete(recovered, f.owner, await f.run(recovered))).toBe(true);
 }
 
+test("Modal event timestamps retain transaction time even when prior history is ahead", async () => {
+  const { store, actor } = await fixture();
+  await store.transaction(async (tx) => {
+    const current = (await store.read(tx, actor, true))!;
+    await store.event(tx, current, "first", "wake", null);
+    await tx.query(
+      `with prior as (
+         update durable_agents set last_event_at=now()+interval '1 hour' where id=$1 returning id,last_event_at
+       )
+       update durable_agent_events e set created_at=prior.last_event_at from prior where e.actor_id=prior.id`,
+      [current.id],
+    );
+    const next = await store.event(tx, current, "next", "wake", null);
+    const { rows } = await tx.query(
+      `select e.created_at=now() and a.last_event_at=e.created_at as unchanged
+       from durable_agent_events e join durable_agents a on a.id=e.actor_id where e.id=$1`,
+      [next.id],
+    );
+    expect(rows).toEqual([{ unchanged: true }]);
+  });
+});
+
 test("wake recovery launches once after the waking intent commits and fences stale generations", async () => {
   const f = await fixture();
   expect(await f.store.read(f.sql, { ...f.actor, orgId: f.people.otherOrg })).toBeUndefined();
