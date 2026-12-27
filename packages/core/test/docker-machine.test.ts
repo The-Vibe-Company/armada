@@ -30,6 +30,7 @@ const durableVolume = {
   initialize: true,
 };
 const actor = { ...request, durableVolume };
+const replay = { ...actor, requireExistingDurableVolume: true } as const;
 const nextWake = {
   ...request,
   sandboxId: "55555555-5555-5555-5555-555555555555",
@@ -212,7 +213,8 @@ function fixture(
         const container = [...containers.values()].find((c) => c.Id === argv[6]);
         const mount = container?.Mounts.find((m: { Destination: string }) => m.Destination === last);
         if (!mount || !container.State.Running || value("--user") !== "1000:1000") return { exitCode: 1, stdout: "" };
-        return { exitCode: 0, stdout: writableRoots.has(mount.Name) ? "ready" : "init" };
+        if (writableRoots.has(mount.Name)) return { exitCode: 0, stdout: "ready" };
+        return { exitCode: 0, stdout: workspaces.has(mount.Name) ? "" : "0:0:755" };
       } else if (action !== "exec") throw new Error("Unexpected fake Docker operation");
       return { exitCode: 0, stdout: "" };
     },
@@ -274,6 +276,7 @@ describe("Docker machine executor", () => {
     );
     expect(() => parseDockerHostJob({ ...job, request })).toThrow();
     expect(() => parseDockerHostJob({ ...job, machineId: "a".repeat(64) })).toThrow();
+    expect(() => parseDockerHostJob({ ...job, operation: "create", request: replay })).toThrow();
   });
 
   test("durable volume admission rejects unsafe descriptors before any Docker access", async () => {
@@ -302,6 +305,7 @@ describe("Docker machine executor", () => {
   test("a missing durable volume never becomes an empty wake or an interrupted create replay", async () => {
     const f = fixture();
     await expect(f.executor.create(nextWake)).rejects.toThrow("ownership_mismatch");
+    await expect(f.executor.create(replay)).rejects.toThrow("ownership_mismatch");
     expect(f.volumes.size).toBe(0);
     f.fail("container create");
     await expect(f.executor.create(actor)).rejects.toThrow("docker_failed");
@@ -312,6 +316,55 @@ describe("Docker machine executor", () => {
     expect(f.volumes.has(name)).toBe(false);
     expect(f.containers.size).toBe(0);
   });
+
+  test.each(["container start", "container exec"])(
+    "CLI replay after interrupted %s prepares the exact mount once and keeps it across wakes",
+    async (interrupted) => {
+      const f = fixture();
+      f.fail(interrupted);
+      await expect(f.executor.create(actor)).rejects.toThrow("docker_failed");
+      const original = [...f.containers.values()][0];
+      const disk = original.Mounts[1].Name;
+      const volume = f.volumes.get(disk);
+      f.fail("");
+      f.calls.length = 0;
+      expect((await f.executor.create(replay)).machineId).toBe(original.Id);
+      expect(f.calls.some(({ argv }) => argv[1] === "create")).toBe(false);
+      const probe = f.calls.find(({ argv }) => argv.at(-2) === "armada-state")!.argv;
+      expect(probe.at(-3)).toContain('find "$1" -maxdepth 0 -type d -empty -printf "%U:%G:%m"');
+      f.workspaces.set(disk, "persist");
+      await f.executor.delete(actor);
+      await f.executor.create(nextWake);
+      expect(f.volumes.get(disk)).toBe(volume);
+      expect(f.workspaces.get(disk)).toBe("persist");
+      expect(f.calls.filter(({ argv }) => argv[0] === "cp")).toHaveLength(1);
+    },
+  );
+
+  test("CLI refuses to change ownership of a nonempty first mount on either admission or replay", async () => {
+    const f = fixture();
+    f.fail("container exec");
+    await expect(f.executor.create(actor)).rejects.toThrow("docker_failed");
+    const disk = [...f.containers.values()][0].Mounts[1].Name;
+    f.workspaces.set(disk, "existing");
+    f.fail("");
+    for (const input of [actor, replay]) await expect(f.executor.create(input)).rejects.toThrow("ownership_mismatch");
+    expect(f.workspaces.get(disk)).toBe("existing");
+    expect(f.calls.some(({ argv }) => argv[0] === "cp" || argv[1] === "rm")).toBe(false);
+  });
+
+  test.each(["init", "0:0:700", "0:0:2755", "0:0:777", "0:1000:755", "1000:0:755", "0:0:755\n"])(
+    "CLI rejects an ambiguous or changed first mount probe (%j)",
+    async (status) => {
+      const f = fixture();
+      const run = f.cli.run;
+      f.cli.run = async (...args) =>
+        args[0].at(-2) === "armada-state" ? { exitCode: 0, stdout: status } : run(...args);
+      await expect(f.executor.create(actor)).rejects.toThrow("ownership_mismatch");
+      await expect(f.executor.create(replay)).rejects.toThrow("ownership_mismatch");
+      expect(f.copies.size).toBe(0);
+    },
+  );
 
   test.each([
     ["attachment check", 2000, 2000],
@@ -475,8 +528,9 @@ describe("Docker machine executor", () => {
     f.fail("container exec");
     await expect(f.executor.create(actor)).rejects.toThrow("docker_failed");
     f.fail("");
-    const replay = { ...actor, durableVolume: nextWake.durableVolume };
-    await expect(f.executor.create(replay)).rejects.toThrow("ownership_mismatch");
+    await expect(f.executor.create({ ...replay, durableVolume: nextWake.durableVolume })).rejects.toThrow(
+      "ownership_mismatch",
+    );
     expect(f.copies.size).toBe(0);
   });
 
