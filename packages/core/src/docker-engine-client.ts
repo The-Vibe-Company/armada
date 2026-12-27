@@ -140,7 +140,7 @@ export function createDockerEngineClient(
         }),
       });
     },
-    async exec(id: string, cmd: readonly string[], stdin?: string, workingDir?: string) {
+    async exec(id: string, cmd: readonly string[], beforeStart: () => void, stdin?: string, workingDir?: string) {
       const created = await json<{ Id: string }>(
         `${dockerContainerPath(id)}/exec`,
         post({
@@ -154,6 +154,7 @@ export function createDockerEngineClient(
       );
       if (!/^[a-f0-9]{64}$/.test(created.Id)) throw Error("Invalid Docker exec ID");
       const exec = `/exec/${created.Id}`;
+      beforeStart();
       const stdout = await (transport.attach ?? attachExec)(unix, `${exec}/start`, stdin, AbortSignal.timeout(30_000));
       const state = await json<{ Running: boolean; ExitCode: number }>(`${exec}/json`);
       if (state.Running !== false || state.ExitCode !== 0) throw Error("Docker exec failed");

@@ -342,6 +342,29 @@ describe("Docker machine executor", () => {
     expect(f.containers.size).toBe(0);
   });
 
+  test.each([1, 2])(
+    "CLI refuses create attempt %i if actor state disappears during the attachment query",
+    async (attempt) => {
+      const f = fixture(undefined, { dir: "/cache", ensure: async () => true });
+      const first = await f.executor.create(actor);
+      const disk = f.containers.get(first.containerName).Mounts[1].Name;
+      await f.executor.delete(actor);
+      f.calls.length = 0;
+      if (attempt === 2) f.refuseBinds();
+      let checks = 0;
+      const run = f.cli.run;
+      f.cli.run = async (...args) => {
+        const result = await run(...args);
+        if (f.volumes.size === 2 && args[0].includes(`volume=${disk}`) && ++checks === attempt) f.volumes.delete(disk);
+        return result;
+      };
+      await expect(f.executor.create(nextWake)).rejects.toMatchObject({ code: "ownership_mismatch" });
+      expect(f.calls.filter(({ argv }) => argv[0] === "container" && argv[1] === "create")).toHaveLength(attempt - 1);
+      expect(f.volumes.has(disk)).toBe(false);
+      expect(f.calls.some(({ argv }) => argv[1] === "rm")).toBe(false);
+    },
+  );
+
   test.each([1, 2])("CLI expiry in the final attachment check blocks container create attempt %i", async (attempt) => {
     const f = fixture(undefined, { dir: "/cache", ensure: async () => true });
     if (attempt === 2) f.refuseBinds();
