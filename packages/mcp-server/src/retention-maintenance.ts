@@ -16,6 +16,7 @@ const DAY_MS = 86_400_000;
 export interface RetentionMaintenanceOptions {
   eventRetentionHours?: number;
   jobRetentionDays?: number;
+  report?: (line: string) => void;
 }
 
 // This service-wide job has no owning organization or sandbox.
@@ -56,10 +57,21 @@ export function retentionMaintenanceJob(
         Promise.resolve().then(() => pruneCompletedDockerHostJobs(sql, jobCutoff)),
         Promise.resolve().then(() => pruneCompletedWebhookDeliveries(sql, jobCutoff)),
       ]);
-      if (results.some((result) => result.status === "rejected"))
-        log("armada: retention maintenance unavailable; retrying.");
-
-      const after = new Date(now().getTime() + INTERVAL_MS);
+      const failures = results.filter((result) => result.status === "rejected").length;
+      if (failures) log("armada: retention maintenance unavailable; retrying.");
+      const [, , , history, , jobs] = results;
+      const finished = now().getTime();
+      const report = {
+        event: "retention_maintenance",
+        durationMs: finished - cutoff.getTime(),
+        failures,
+        history: history.status === "fulfilled" ? history.value : null,
+        jobs: jobs.status === "fulfilled" ? jobs.value : null,
+      };
+      try {
+        (options?.report ?? console.info)(JSON.stringify(report));
+      } catch {}
+      const after = new Date(finished + INTERVAL_MS);
       return { status: "retry", after, commit: (tx) => rescheduleRecurringJob(tx, job, after) };
     },
   };

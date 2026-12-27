@@ -82,12 +82,46 @@ mode rather than collapsing them into a synthetic partial snapshot.
 
 ## Retention
 
-The shared 10-minute `maintenance` job prunes expired Postgres history, outputs, and completed job rows in `ctid`-bounded batches with partial-failure isolation:
+The shared `maintenance` job runs again ten minutes after each sweep. Each cleanup
+runs independently in bounded batches.
 
-- `ARMADA_EVENT_RETENTION_HOURS` (positive integer `1..8760`, default `72`): retains terminal sandbox runtime history (`runtime_events`, `runtime_commands`, and `event_log` rows with `kind = 'runtime_event'`) and terminal sandbox outputs (`sandbox_outputs`, `sandbox_output_transfers`, cascading `sandbox_output_chunks`). Lifecycle `transition` rows in `event_log` and `sandboxes` rows remain intact; `sandboxes.events_pruned_at` is stamped only after all three history tables are drained for that sandbox.
-- `ARMADA_JOB_RETENTION_DAYS` (positive integer `1..365`, default `7`): prunes terminal rows in `jobs` (excluding `maintenance` and `launch` rows, and keeping `trigger` jobs referenced by `trigger_deliveries`), scrubs `launch.payload_enc` to `NULL` on old terminal sandboxes while preserving `idem_key`, and prunes completed `docker_host_jobs` and delivered/exhausted `outbound_webhook_deliveries`.
-- **Resumability and Langfuse export safety**: active sandboxes, resumable `stopped` sandboxes (`expires_at > now`), unstopped `failed` sandboxes (`stopped_at IS NULL`), and any sandbox with a queued or leased lifecycle (`launch`, `stop`, `resume`, `delete`), `outputs_capture`, or `langfuse_export` job are never pruned.
-- **Deleted sandboxes**: `sandbox_outputs` and `sandbox_output_transfers` (with cascading chunks) for `deleted` sandboxes are purged on the next maintenance sweep without waiting for `ARMADA_EVENT_RETENTION_HOURS`, reclaiming the org output reservation quota once no lifecycle or `outputs_capture` job is in flight.
+A sandbox is terminal for retention when it is `deleted`, `failed` with a recorded
+`stopped_at`, or `stopped` with `expires_at` at or before the sweep time. Active
+sandboxes and resumable stops keep their history, outputs and launch payloads.
+
+### History and outputs
+
+`ARMADA_EVENT_RETENTION_HOURS` sets the retention window (1–8760 hours, default 72).
+Queued or leased lifecycle jobs (`launch`, `stop`, `resume`, `delete`) protect both
+history and outputs.
+
+- Pending `langfuse_export` jobs also protect history. The sweep stamps
+  `sandboxes.events_pruned_at` after draining `runtime_events`, `runtime_commands`
+  and `event_log` rows of kind `runtime_event`. Sandbox rows and lifecycle
+  transitions remain intact.
+- Pending `outputs_capture` jobs also protect outputs. Deleted sandboxes skip the
+  retention window for `sandbox_outputs` and `sandbox_output_transfers`. Removing
+  transfers cascades to `sandbox_output_chunks` and releases the output quota.
+
+### Jobs and launch receipts
+
+`ARMADA_JOB_RETENTION_DAYS` sets the job window (1–365 days, default 7). The sweep
+prunes eligible completed jobs, Docker host jobs and delivered or exhausted
+webhook deliveries. It keeps `maintenance` jobs, trigger jobs referenced by
+`trigger_deliveries` and durable Docker stop receipts needed to prove removal.
+
+For `launch` and `launch_initial_turn`, the sweep sets only `payload_enc` to
+`NULL` and preserves the job ID, `idem_key`, state and outcome for replay and
+reconciliation. The job must be `done` or `failed` with `created_at` strictly
+before the cutoff. Any queued or leased job for that sandbox, across all
+generations, postpones clearing until a later sweep. It also delays deletion
+of completed `stop`, `resume` and `langfuse_export` jobs for that sandbox.
+
+Initial turns require a terminal sandbox in the same organization. Missing,
+null or mismatched sandbox references keep the initial-turn payload. Launch
+receipts also qualify when the sandbox row has been removed. The sweep clears
+up to 5,000 payloads per batch. Its `launchPayloadsCleared` count includes both
+launch kinds and excludes Docker stop receipts.
 
 ## Reclaiming Physical Disk Space (Postgres / Neon)
 

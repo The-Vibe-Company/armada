@@ -58,6 +58,7 @@ export interface JobKind {
 
 export const DURABLE_WAKE = "durable_wake";
 export const DURABLE_ALARM = "durable_alarm";
+export const MODAL_INITIAL_TURN = "launch_initial_turn";
 
 export type DurableJobHandlers = Record<typeof DURABLE_WAKE | typeof DURABLE_ALARM, JobKind>;
 
