@@ -59,6 +59,7 @@ export async function recordDockerLaunchEvidence(
   evidence:
     | {
         docker_actor_epoch: string;
+        docker_issuer_fence?: string;
         docker_launch_repositories?: import("@armada/core/contract").DockerLaunchRepositories;
       }
     | { docker_receipt: string },
