@@ -1506,7 +1506,8 @@ test("SandboxListTabs renders Button pagination range and actionable empty tab s
 for (const shortcut of [false, true]) {
   test(`${shortcut ? "Sidebar" : "Page and toolbar"} launch is disabled until the first click can open the dialog`, async () => {
     const action = <SandboxLaunchAction shortcut={shortcut} />;
-    const trigger = renderToString(action).match(/<button[^>]*aria-label="Launch a sandbox"[^>]*>/)?.[0];
+    const html = await new Response(await renderToReadableStream(action)).text();
+    const trigger = html.match(/<button[^>]*aria-label="Launch a sandbox"[^>]*>/)?.[0];
     // oxlint-disable-next-line landmines-testing/no-test-doubles -- Isolate the server read and prove a failed request still opens the dialog.
     const read = spyOn(sandboxActions, "readLaunchDialogOptions").mockRejectedValue(new Error("Unavailable"));
     installDom(async () => {

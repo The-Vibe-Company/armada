@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { AppRouterContext, type AppRouterInstance } from "next/dist/shared/lib/app-router-context.shared-runtime";
-import { renderToString } from "react-dom/server";
+import { renderToReadableStream } from "react-dom/server";
 import { act, create, type ReactTestRenderer } from "react-test-renderer";
 import { ModelsOverview } from "./model-accounts";
 
@@ -34,7 +34,8 @@ test("Account search is disabled until the first change can filter the list", as
       />
     </AppRouterContext.Provider>
   );
-  const search = renderToString(overview).match(/<input[^>]*aria-label="Search accounts"[^>]*>/)?.[0];
+  const html = await new Response(await renderToReadableStream(overview)).text();
+  const search = html.match(/<input[^>]*aria-label="Search accounts"[^>]*>/)?.[0];
   let renderer!: ReactTestRenderer;
   await act(async () => {
     renderer = create(overview);
