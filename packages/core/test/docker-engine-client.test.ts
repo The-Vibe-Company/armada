@@ -4,10 +4,11 @@ import {
   COMPACTION_BYTES,
   compactReceipts,
   type Job,
+  parseLedger,
   type State,
   type Store,
+  serializeLedger,
   tick,
-  validateLedger,
 } from "../../docker-host/src/daemon.ts";
 import { withDiskFloor } from "../../docker-host/src/disk.ts";
 import { DOCKER_DISK_FLOOR_BYTES } from "../src/docker-disk-policy.ts";
@@ -61,6 +62,7 @@ function actorEngineFixture(expireDuring?: ExpiryPoint) {
     running: false,
     writable: false,
     interruptAt: "",
+    beforeArchive: undefined as (() => Promise<void>) | undefined,
     preparations: 0,
     starts: 0,
     removals: 0,
@@ -84,7 +86,8 @@ function actorEngineFixture(expireDuring?: ExpiryPoint) {
       if (path === "/volumes/create") {
         expect(body.Driver).toBe("local");
         disks.set(`/volumes/${body.Name}`, { ...body, Options: {}, Scope: "local", Mountpoint: `/data/${body.Name}` });
-        if (body.Name === disk && state.interruptAt === "volume") return reply(500);
+        if (body.Name === disk && (state.interruptAt === "volume" || state.failAt === "volume reply"))
+          return reply(500);
       } else if (path.startsWith("/volumes/")) {
         if (path === `/volumes/${disk}` && state.failAt === "volume inspection") return reply(500);
         if (path === `/volumes/${disk}` && state.expireDuring === "volume inspection") state.time = actor.expiresAt;
@@ -144,6 +147,7 @@ function actorEngineFixture(expireDuring?: ExpiryPoint) {
         if (state.interruptAt === "after start") return reply(500);
       } else if (path === `/containers/${machineId}/update`) state.updates++;
       else if (path === `/containers/${machineId}/archive`) {
+        await state.beforeArchive?.();
         expect(searchParams.get("path")).toBe("/data");
         expect(searchParams.get("copyUIDGID")).toBe("1");
         expect((await new Response(init.body).text()).startsWith("state\0")).toBe(true);
@@ -191,13 +195,22 @@ function actorDaemonFixture() {
   const results: string[] = [];
   const store: Store = {
     async load() {
-      const ledger: State = JSON.parse(JSON.stringify(saved));
-      validateLedger(ledger);
-      return ledger;
+      return parseLedger(serializeLedger(saved));
     },
     async save(ledger) {
       if (state.interruptAt && ledger.receipts[0]?.outcome) throw Error("interrupted");
+      const first = ledger.receipts[0];
+      const preparing = first?.operation === "create" && !first.outcome && first.stateRequired;
+      if (preparing && state.failAt === "journal") throw Error("journal failed");
       saved = structuredClone(ledger);
+      if (preparing) {
+        if (state.interruptAt === "before transfer") throw Error("interrupted");
+        if (state.failAt === "expired after save") state.time = actor.expiresAt;
+        if (state.failAt === "writer after save") state.writerDuringProbe = true;
+        if (state.failAt === "lost after save") disks.delete(`/volumes/${disk}`);
+        if (state.failAt === "relabelled after save") Object.assign(disks.get(`/volumes/${disk}`)!, { Labels: {} });
+        if (state.failAt === "data after save") state.populated = true;
+      }
     },
   };
   const api: Omit<Api, "poll"> = {
@@ -228,6 +241,209 @@ function actorDaemonFixture() {
     run({ request, operation: "delete", requestId: dockerMachineJobId(request.generation, "delete") });
   return { job, disk, disks, state, run, wake, cleanup, results, ledger: () => saved };
 }
+
+const cases = [
+  [false, false],
+  [false, true],
+  [true, false],
+  [true, true],
+] as const;
+
+test.each(cases)(
+  "a first cold pull failure preserves the original volume requirement (compact %j, missing %j)",
+  async (compact, missing) => {
+    const { disk, disks, state, run, wake, cleanup, results, ledger } = actorDaemonFixture();
+    const path = `/volumes/${disk}`;
+    state.failAt = "pull";
+    await run();
+    const original = disks.get(path);
+    expect(original).toBeDefined();
+    expect(ledger().receipts[0]?.reason).toBe("image_unavailable");
+    state.failAt = "";
+    await cleanup();
+    if (compact) compactReceipts(ledger(), COMPACTION_BYTES);
+    if (missing) disks.delete(path);
+    await run(wake());
+    expect(results).toEqual(["failed", "completed", missing ? "failed" : "completed"]);
+    expect(disks.get(path)).toBe(missing ? undefined : original);
+    expect(state).toMatchObject({ pulls: 1, preparations: Number(!missing), removals: 0 });
+  },
+);
+
+test("a first disk floor refusal still allows fresh allocation after cleanup", async () => {
+  const { disks, state, run, wake, cleanup, results, ledger } = actorDaemonFixture();
+  state.failAt = "disk floor";
+  await run();
+  expect(ledger().receipts[0]?.reason).toBe("disk_full");
+  expect(disks.size).toBe(0);
+  state.failAt = "";
+  await cleanup();
+  compactReceipts(ledger(), COMPACTION_BYTES);
+  await run(wake());
+  expect(results).toEqual(["failed", "completed", "completed"]);
+  expect(state.preparations).toBe(1);
+});
+
+test.each(cases)(
+  "a lost first transfer reply requires ready storage (compact %j, reset %j)",
+  async (compact, reset) => {
+    const { state, run, wake, cleanup, results, ledger } = actorDaemonFixture();
+    state.losePreparationReply = true;
+    await run();
+    expect(state).toMatchObject({ preparations: 1, writable: true });
+    state.losePreparationReply = false;
+    await cleanup();
+    if (compact) compactReceipts(ledger(), COMPACTION_BYTES);
+    if (reset) state.writable = false;
+    await run(wake());
+    expect(results).toEqual(["failed", "completed", reset ? "failed" : "completed"]);
+    expect(state.preparations).toBe(1);
+  },
+);
+
+test.each(["populated", "writer"])(
+  "a first ownership refusal for %s storage prevents later preparation",
+  async (failure) => {
+    const { state, run, wake, cleanup, results, ledger } = actorDaemonFixture();
+    state.populated = failure === "populated";
+    state.writerDuringProbe = failure === "writer";
+    await run();
+    await cleanup();
+    compactReceipts(ledger(), COMPACTION_BYTES);
+    state.populated = state.writerDuringProbe = false;
+    await run(wake());
+    expect(results).toEqual(["failed", "completed", "failed"]);
+    expect(state.preparations).toBe(0);
+  },
+);
+
+test.each(["before transfer", "ready"])(
+  "a crash at %s leaves a durable ownership fence before cleanup",
+  async (point) => {
+    const { state, run, wake, cleanup, results, ledger } = actorDaemonFixture();
+    state.interruptAt = point;
+    await expect(run()).rejects.toThrow("interrupted");
+    const preparations = Number(point === "ready");
+    expect(state.preparations).toBe(preparations);
+    expect(ledger().receipts[0]).toHaveProperty("stateRequired", true);
+    state.interruptAt = "";
+    await cleanup();
+    compactReceipts(ledger(), COMPACTION_BYTES);
+    state.writable = false;
+    await run(wake());
+    expect(results).toEqual(["completed", "failed"]);
+    expect(state.preparations).toBe(preparations);
+  },
+);
+
+test("a rejected ownership journal write leaves the original pending intent safe to replay", async () => {
+  const { state, run, ledger, results } = actorDaemonFixture();
+  state.failAt = "journal";
+  await expect(run()).rejects.toThrow("journal failed");
+  expect(results).toEqual([]);
+  expect(ledger().receipts[0]).not.toHaveProperty("outcome");
+  expect(ledger().receipts[0]).not.toHaveProperty("stateRequired");
+  expect(state.preparations).toBe(0);
+  state.failAt = "";
+  await run();
+  expect(results).toEqual(["completed"]);
+  expect(state.preparations).toBe(1);
+});
+
+test("the persisted ownership intent fences another writer while Docker runs outside the ledger lock", async () => {
+  const { state, run, wake, ledger, results } = actorDaemonFixture();
+  let observed: State["receipts"][number] | undefined;
+  state.beforeArchive = async () => {
+    observed = ledger().receipts[0];
+    await run(wake());
+  };
+  await run();
+  expect(observed).toHaveProperty("stateRequired", true);
+  expect(observed).not.toHaveProperty("outcome");
+  expect(results).toEqual(["failed", "completed"]);
+  expect(ledger().receipts[1]).toHaveProperty("actorRefused", true);
+  expect(state.preparations).toBe(1);
+});
+
+test.each(["expired after save", "writer after save", "lost after save", "relabelled after save", "data after save"])(
+  "first preparation refuses ownership change on %s",
+  async (failure) => {
+    const { state, run, results } = actorDaemonFixture();
+    state.failAt = failure;
+    await run();
+    expect(results).toEqual(["failed"]);
+    expect(state).toMatchObject({ preparations: 0, writable: false });
+  },
+);
+
+async function compensatePending(compact: boolean) {
+  const f = actorDaemonFixture();
+  f.state.interruptAt = "volume";
+  await expect(f.run()).rejects.toThrow("interrupted");
+  f.state.interruptAt = "";
+  const path = `/volumes/${f.disk}`;
+  const original = f.disks.get(path);
+  expect(original).toBeDefined();
+  await f.run(f.wake(false));
+  expect(f.ledger().receipts.at(-1)).toMatchObject({ actorRefused: true });
+  await f.cleanup();
+  if (compact) compactReceipts(f.ledger(), COMPACTION_BYTES);
+  return { ...f, path, original };
+}
+
+test.each(cases)(
+  "compensation before replay lets a new wake finish the original mount (compact %j, stale first %j)",
+  async (compact, staleFirst) => {
+    const { path, original, disks, state, run, wake, results, ledger } = await compensatePending(compact);
+    if (staleFirst) {
+      await run();
+      expect(results.at(-1)).toBe("failed");
+      expect(ledger().receipts[0]).toMatchObject({ preparationPending: true });
+      if (compact) compactReceipts(ledger(), COMPACTION_BYTES);
+    }
+    await run(wake());
+    expect(results.at(-1)).toBe("completed");
+    await run();
+    expect(results.at(-1)).toBe("failed");
+    if (!staleFirst) expect(ledger().receipts[0]).toMatchObject({ preparationPending: true });
+    expect(disks.get(path)).toBe(original);
+    expect(state).toMatchObject({ creates: 1, starts: 1, preparations: 1, removals: 0 });
+  },
+);
+
+test("an accepted denial still forbids preparation when cleanup precedes its outcome", async () => {
+  const { state, wake, ledger, cleanup, run, results } = await compensatePending(true);
+  const denied = wake(false);
+  ledger().receipts.push(denied);
+  await cleanup(denied.request);
+  compactReceipts(ledger(), COMPACTION_BYTES);
+  await run(wake());
+  expect(results.at(-1)).toBe("failed");
+  expect(state.preparations).toBe(0);
+});
+
+test.each(["missing", "malformed", "populated", "writer", "denied", "archive"])(
+  "a compensated pending create cannot authorize preparation after %s",
+  async (barrier) => {
+    const { path, original, job, disks, state, run, wake, results, ledger } = await compensatePending(true);
+    if (barrier === "missing") disks.delete(path);
+    if (barrier === "malformed") Object.assign(original!, { Labels: {} });
+    if (barrier === "populated") state.populated = true;
+    if (barrier === "writer") state.writerDuringProbe = true;
+    if (barrier === "archive") {
+      const operation = "deleteDurableVolume";
+      const archive = { ...job, operation, requestId: dockerMachineJobId(job.request.generation, operation) } as const;
+      await expect(run(archive)).rejects.toThrow("docker_failed");
+      await run(archive);
+      expect(results.at(-1)).toBe("completed");
+      compactReceipts(ledger(), COMPACTION_BYTES);
+    }
+    await run(wake(barrier !== "denied"));
+    expect(results.at(-1)).toBe("failed");
+    expect(disks.get(path)).toBe(barrier === "missing" || barrier === "archive" ? undefined : original);
+    expect(state).toMatchObject({ preparations: 0, removals: Number(barrier === "archive") });
+  },
+);
 
 test.each(["volume", "before start", "after start", "ready"])(
   "daemon replay completes the same first Engine mount after interruption at %s",
@@ -288,18 +504,21 @@ async function compensatedFirstMount(compact: boolean, failure: string) {
   return { ...f, path, original };
 }
 
-test("a pristine mount observed on the initial delivery also cannot be replaced after a failed read", async () => {
-  const { disk, disks, state, run, wake, cleanup, results } = actorDaemonFixture();
-  state.failAt = "preparation attachment";
-  await run();
-  state.failAt = "";
-  await cleanup();
-  expect(disks.delete(`/volumes/${disk}`)).toBe(true);
-  await run(wake());
-  expect(results).toEqual(["failed", "completed", "failed"]);
-  expect(disks.size).toBe(0);
-  expect(state).toMatchObject({ creates: 1, preparations: 0 });
-});
+test.each(["volume reply", "preparation attachment"])(
+  "the first volume cannot be replaced after a failed %s",
+  async (failure) => {
+    const { disk, disks, state, run, wake, cleanup, results } = actorDaemonFixture();
+    state.failAt = failure;
+    await run();
+    state.failAt = "";
+    await cleanup();
+    expect(disks.delete(`/volumes/${disk}`)).toBe(true);
+    await run(wake());
+    expect(results).toEqual(["failed", "completed", "failed"]);
+    expect(disks.size).toBe(0);
+    expect(state).toMatchObject({ creates: Number(failure !== "volume reply"), preparations: 0 });
+  },
+);
 
 test.each([
   ["pull", false],

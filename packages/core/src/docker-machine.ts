@@ -61,6 +61,7 @@ export interface DockerMachineState {
 export type DockerMachineExecutionRequest = DockerMachineRequest & {
   timings?: Omit<DockerHostTimings, "bootstrapMs">;
   requireExistingDurableVolume?: true;
+  requireDurableState?: () => Promise<void>;
 };
 
 export function dockerPhaseMs(start: number, end: number) {
@@ -83,7 +84,7 @@ export class DockerMachineError extends Error {
 }
 
 export class DockerMountPreparationInterrupted extends DockerMachineError {
-  constructor(code: "docker_failed" | "image_unavailable" | "expired") {
+  constructor(code: "docker_failed" | "image_unavailable" | "expired" | "ownership_mismatch") {
     super(code);
   }
 }
@@ -211,6 +212,7 @@ export function createDockerMachineExecutor(options: {
     };
   }
   type Durable = ReturnType<typeof durableContext>;
+  type DurableAllocation = { checked: boolean; required: boolean };
 
   function context(request: DockerMachineRequest) {
     if (
@@ -293,8 +295,10 @@ export function createDockerMachineExecutor(options: {
     }
   }
 
-  async function createVolume(name: string, labels: Row, expiresAt: number | undefined) {
+  async function createVolume(name: string, labels: Row, expiresAt: number | undefined, storage?: DurableAllocation) {
     if (expiresAt !== undefined) requireUnexpired(expiresAt);
+    // WARNING: A lost create reply can leave an allocated volume. Do not replace it on another wake.
+    if (storage) storage.required = true;
     if (engine) await engineCall(engine.post("/volumes/create", { Name: name, Driver: "local", Labels: labels }));
     else await checked(["volume", "create", "--driver", "local", ...labelArgs(labels), name]);
   }
@@ -354,7 +358,7 @@ export function createDockerMachineExecutor(options: {
       fail("ownership_mismatch");
   }
 
-  function probeDirectory(id: string, command: string[], expiresAt: number) {
+  async function probeDirectory(id: string, command: string[], expiresAt: number) {
     requireUnexpired(expiresAt);
     return engine
       ? engineCall(engine.exec(id, command, () => requireUnexpired(expiresAt), undefined, "/"))
@@ -364,13 +368,21 @@ export function createDockerMachineExecutor(options: {
   function interruptedPreparation(error: unknown): never {
     if (
       error instanceof DockerMachineError &&
-      (error.code === "docker_failed" || error.code === "image_unavailable" || error.code === "expired")
+      (error.code === "docker_failed" ||
+        error.code === "image_unavailable" ||
+        error.code === "expired" ||
+        error.code === "ownership_mismatch")
     )
       throw new DockerMountPreparationInterrupted(error.code);
     throw error;
   }
 
-  async function prepareDurableMount(id: string, durable: Durable, expiresAt: number) {
+  async function prepareDurableMount(
+    id: string,
+    durable: Durable,
+    expiresAt: number,
+    requireState?: () => Promise<void>,
+  ) {
     const { mountPath, initialize } = durable;
     const command = [
       "/bin/sh",
@@ -382,10 +394,13 @@ export function createDockerMachineExecutor(options: {
       "armada-state",
       mountPath,
     ];
+    const status = await probeDirectory(id, command, expiresAt).catch(interruptedPreparation);
+    if (status === "ready") {
+      if (initialize) await requireState?.();
+      return;
+    }
     let bytes: Buffer;
     try {
-      const status = await probeDirectory(id, command, expiresAt);
-      if (status === "ready") return;
       if (!initialize || status !== "0:0:755") fail("ownership_mismatch");
       const archive = pack();
       const name = basename(mountPath);
@@ -399,6 +414,13 @@ export function createDockerMachineExecutor(options: {
       interruptedPreparation(error);
     }
     // WARNING: A lost archive response may hide a completed ownership change. Never mark it pending.
+    if (requireState) {
+      await requireState();
+      if ((await probeDirectory(id, command, expiresAt)) !== "0:0:755") fail("ownership_mismatch");
+      if (!(await inspectDurable(durable))) fail("ownership_mismatch");
+      await requireAttachment(durable.name, id);
+      requireUnexpired(expiresAt);
+    }
     if (engine) await engineCall(engine.archive(id, [bytes], dirname(mountPath)));
     else await checked(["cp", "--archive", "-", `${id}:${dirname(mountPath)}`], bytes);
     if ((await probeDirectory(id, command, expiresAt)) !== "ready") fail("ownership_mismatch");
@@ -532,7 +554,11 @@ export function createDockerMachineExecutor(options: {
     }
   }
 
-  async function allocateContainer(request: DockerMachineExecutionRequest, predecessor?: DockerRetainedPredecessor) {
+  async function allocateContainer(
+    request: DockerMachineExecutionRequest,
+    storage: DurableAllocation,
+    predecessor?: DockerRetainedPredecessor,
+  ) {
     const { timings } = request;
     const restoreIdentity = predecessor && `${predecessor.request.generation}/${predecessor.machineId}`;
     async function target(known?: Parameters<typeof owned>[1]) {
@@ -555,6 +581,7 @@ export function createDockerMachineExecutor(options: {
     }
 
     let state = await target();
+    if (state.durable && (state.container || state.volume)) storage.required = true;
     const frozen = request.expiresAt === undefined ? undefined : allocationTimes();
     if (frozen && frozen.expiresAt <= frozen.created) fail("expired");
     // An immutable local ID alone is not authorization to consume another host's cache.
@@ -562,12 +589,13 @@ export function createDockerMachineExecutor(options: {
     if (!state.container) await approveLocalImage(request.image, request.snapshot);
     const { durable } = state;
     if (durable && !state.container) {
+      storage.checked = true;
       await requireAttachment(durable.name);
       if (!(await inspectDurable(durable))) {
         if (!durable.initialize || request.requireExistingDurableVolume || state.volume) fail("ownership_mismatch");
-        await createVolume(durable.name, durable.labels, frozen?.expiresAt);
+        await createVolume(durable.name, durable.labels, frozen?.expiresAt, storage);
         if (!(await inspectDurable(durable))) fail("docker_failed");
-      }
+      } else storage.required = true;
     }
     let copySource: { id: string; image: string } | undefined;
     if (predecessor && !state.container) {
@@ -737,12 +765,18 @@ export function createDockerMachineExecutor(options: {
   }
 
   async function allocate(request: DockerMachineExecutionRequest, predecessor?: DockerRetainedPredecessor) {
-    const { durable, ...machine } = await allocateContainer(request, predecessor).catch((error: unknown) => {
-      if (request.durableVolume?.initialize && request.requireExistingDurableVolume) interruptedPreparation(error);
+    const storage = { checked: false, required: !!request.requireExistingDurableVolume };
+    const { durable, ...machine } = await allocateContainer(request, storage, predecessor).catch((error: unknown) => {
+      if (
+        request.durableVolume?.initialize &&
+        (storage.required ||
+          (storage.checked && error instanceof DockerMachineError && error.code === "ownership_mismatch"))
+      )
+        interruptedPreparation(error);
       throw error;
     });
     if (durable) {
-      await prepareDurableMount(machine.machineId, durable, machine.expiresAt);
+      await prepareDurableMount(machine.machineId, durable, machine.expiresAt, request.requireDurableState);
       requireUnexpired(machine.expiresAt);
     }
     return machine;
