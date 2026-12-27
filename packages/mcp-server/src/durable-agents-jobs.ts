@@ -1,18 +1,27 @@
 import type { RunnerRequest } from "@armada/agent-runtime";
-import { type GoldenRecord, LaunchError, ProviderError, resolveModelChoice } from "@armada/core";
+import {
+  DOCKER_LAUNCH_FAILURE_MESSAGES,
+  type GoldenRecord,
+  LaunchError,
+  ProviderError,
+  resolveModelChoice,
+} from "@armada/core";
 import { resolveLaunchVariables, type Sql, VaultError } from "@armada/core/server";
 import { createModalMachine, type ModalMachineJournal, modalDeploymentId } from "@armada/provider-modal";
 import { ModalClient } from "modal";
 import { admitDockerDurableLaunch } from "./docker-durable-admission.ts";
+import { requestDurableDockerStop } from "./docker-durable-stop.ts";
+import { createDockerHostStore } from "./docker-host-store.ts";
 import { durableSource } from "./durable-agents-source.ts";
 import { type Actor, durableStore, first, token, unavailable, type Wake } from "./durable-agents-store.ts";
 import { admitModalLaunch, type ModalLaunchAdmission } from "./jobs/modal-launch.ts";
 import { DURABLE_ALARM, DURABLE_WAKE, type Job, type JobContext, type JobKind, type JobResult } from "./jobs/runner.ts";
+import { dockerStopPending, durableDockerDispatchBudget } from "./jobs/store.ts";
 import { usesHostLaunch } from "./provider-runtime-admission.ts";
 import { readRuntimeCommandSuccess } from "./runtime-commands.ts";
 import { liveRuntime, scopedRuntimeSql } from "./runtime-enrolment.ts";
 import { requireGenerationHeadroom } from "./sandbox-activity.ts";
-import { requestFailedModalStop, settleModalStop, transitionSandbox } from "./sandbox-lifecycle.ts";
+import { failDockerStartup, requestFailedModalStop, settleModalStop, transitionSandbox } from "./sandbox-lifecycle.ts";
 import type { ServerServices } from "./server-services.ts";
 
 const done = { status: "done" } as const;
@@ -34,24 +43,79 @@ type Sandbox = {
   launch_failed: boolean;
   ready_at: Date | null;
   unhealthy: boolean;
+  expired: boolean;
+  launching: boolean;
+  pending_stop: boolean;
+  manual_at: number | null;
+  online: boolean;
+  stop_exhausted: boolean;
 };
-async function sandboxRow(tx: Sql, actor: Actor) {
+function hostReady(sandbox: Sandbox) {
+  return (
+    sandbox.allocation &&
+    sandbox.launch_generation === sandbox.generation &&
+    sandbox.epoch &&
+    !sandbox.expired &&
+    !sandbox.stopped_at &&
+    !sandbox.pending_stop &&
+    (sandbox.status === "ready" || sandbox.status === "running")
+  );
+}
+async function sandboxRow(tx: Sql, actor: Actor, lock = false) {
   if (!actor.activeSandboxId) return;
-  const enrolled = usesHostLaunch(actor.provider)
-    ? liveRuntime("r", "s")
+  const host = usesHostLaunch(actor.provider);
+  const enrolled = host
+    ? `${liveRuntime("r", "s")} and r.docker_issuer_fence=j.outcome->>'docker_issuer_fence'
+       and j.request_owner_id=s.owner_id and exists(select 1 from public.mcp_actor_epochs e
+         where e.org_id=s.org_id and e.user_id=s.owner_id and e.epoch::text=j.outcome->>'docker_actor_epoch')
+       and exists(select 1 from public.docker_host_jobs c where c.request_id=s.docker_generation
+         and c.host_id=s.docker_host_id and c.bound_sandbox_id=s.id and c.bound_actor_id=s.owner_id
+         and c.bound_operation='create' and c.bound_actor_epoch::text=j.outcome->>'docker_actor_epoch'
+         and c.outcome='completed' and c.cancelled_at is null and c.result_machine_id ~ '^[0-9a-f]{64}$')`
     : "r.lifecycle_generation=s.lifecycle_generation and r.runtime_hash is not null";
+  const binding = host
+    ? `and s.docker_host_id=$5 and s.docker_installation_id=$6 and exists(
+     select 1 from public.durable_agent_sandboxes d join public.docker_machine_bindings b on b.sandbox_id=d.sandbox_id
+     where d.sandbox_id=s.id and d.org_id=s.org_id and d.actor_id=$7 and d.generation=$8
+       and b.host_id=s.docker_host_id and b.installation_id=s.docker_installation_id and b.daemon_generation=s.docker_generation
+       and not exists(select 1 from public.docker_machine_bindings newer where newer.sandbox_id=s.id
+         and newer.machine_generation>b.machine_generation)
+       and (j.id is null or b.machine_generation=j.generation)
+       and (s.status not in ('starting','ready','running') or b.machine_generation=s.lifecycle_generation))`
+    : "";
+  const placement = host
+    ? [actor.dockerHostId, actor.dockerInstallationId, actor.id, actor.generation - Number(actor.status === "archived")]
+    : [];
+  const observation = host
+    ? `s.expires_at<=clock_timestamp() as expired,
+      (${durableDockerDispatchBudget} or (j.state in ('queued','leased') and r.epoch is not null
+        and j.outcome ? 'docker_enrolment')) as launching,
+      exists(select 1 from public.docker_hosts h where h.id=$5 and h.installation_id=$6 and h.org_id=s.org_id
+        and h.revoked_at is null and h.last_seen_at>now()-interval '90 seconds') as online,
+      ${dockerStopPending("s.id", "s.lifecycle_generation")} as pending_stop,
+      not ${dockerStopPending("s.id", "s.lifecycle_generation", true)} as stop_exhausted,
+      (select extract(epoch from min(stop.created_at))::float8 from public.jobs stop where stop.sandbox_id=s.id and stop.kind='stop'
+        and (stop.request_owner_id is not null or stop.idem_key::jsonb->>5=concat('durable:',$7::uuid,':',$8::int,':manual'))) as manual_at,`
+    : "";
+  if (lock)
+    await tx.query("select id from public.docker_hosts where id=$1 and org_id=$2 and installation_id=$3 for update", [
+      actor.dockerHostId,
+      actor.orgId,
+      actor.dockerInstallationId,
+    ]);
   const { rows } = await tx.query<Sandbox>(
     `select s.id,s.status,s.provider_sandbox_id as machine,s.lifecycle_generation::text as generation,s.stopped_at,
       case when s.status in ('starting','ready','running') and s.stop_requested_at is null and s.deleted_at is null
         and s.expires_at>now() then r.epoch::text end as epoch,case when j.state='done' then j.id end as allocation,j.state='failed' as launch_failed,
       j.generation::text as launch_generation,
+      ${observation}
       case when s.status in ('ready','running') then (select max(t.at) from public.sandbox_transitions t
         where t.sandbox_id=s.id and t.to_status='ready' and t.generation=s.lifecycle_generation) end as ready_at,
       exists(select 1 from public.sandbox_transitions t where t.sandbox_id=s.id and t.code=$4) as unhealthy
      from public.sandboxes s left join public.jobs j on j.org_id=s.org_id and j.sandbox_id=s.id and j.kind='launch'
      left join public.runtime_enrolments r on r.sandbox_id=s.id and ${enrolled}
-     where s.id=$1 and s.org_id=$2 and s.owner_id=$3`,
-    [actor.activeSandboxId, actor.orgId, actor.ownerId, UNHEALTHY],
+     where s.id=$1 and s.org_id=$2 and s.owner_id=$3 ${binding} ${lock ? "for update of s" : ""}`,
+    [actor.activeSandboxId, actor.orgId, actor.ownerId, UNHEALTHY, ...placement],
   );
   return rows[0];
 }
@@ -78,12 +142,13 @@ type HostWake = {
   scope: Wake;
   job: Job;
   context: JobContext;
-  commit: (result: JobResult, work: (tx: Sql, current: Actor) => Promise<void>) => JobResult;
+  isCurrent: (current: Actor | undefined) => boolean;
+  commit: (result: JobResult, work: (tx: Sql, current: Actor) => Promise<void>, generation?: string) => JobResult;
   call: (
     requestId: string,
     request: { op: "health" | "drainDurableActor" },
   ) => Promise<Record<string, unknown> | undefined>;
-  event: { id: string; attempts: number } | undefined;
+  event: { id: string; attempts: number; queued_at: number } | undefined;
   settled: JobResult;
   unhealthyStreak: () => Promise<number>;
 };
@@ -104,8 +169,9 @@ async function wakeEvent(sql: Sql, actor: Actor, scope: Wake) {
       event_type: string;
       payload_enc: Uint8Array<ArrayBuffer>;
       attempts: number;
+      queued_at: number;
     }>(
-      `select id,idempotency_key,event_type,payload_enc,attempts ${pending}
+      `select id,idempotency_key,event_type,payload_enc,attempts,extract(epoch from created_at)::float8 as queued_at ${pending}
        and exists(select 1 ${pending} and id=$3) order by created_at,id limit 1`,
       [actor.id, actor.orgId, scope.eventId],
     ),
@@ -122,23 +188,108 @@ export function durableWorkers(
   const key = config.encryptionKey;
   const store = durableStore(sql, key, jobs);
   const retry = () => ({ status: "retry", after: new Date(now() + 1000), unattempted: true }) satisfies JobResult;
-  function hostWake({ actor, sandbox, scope, job, commit, event, settled }: HostWake) {
-    // WARNING: A planned host name cannot establish a physical allocation or a safe detach.
-    if (actor.status === "archived") return actor.generation === 1 && !actor.activeSandboxId ? undefined : retry();
-    if (actor.status === "draining") return retry();
-    if (scope.idleGeneration !== undefined || !event) return;
-    if (actor.activeSandboxId) {
+  const hosts = createDockerHostStore(sql, key);
+  async function reconcileHost(tx: Sql, current: Actor, locked: Sandbox) {
+    if (locked.pending_stop) return "pending";
+    const stop = (generation: string) => requestDurableDockerStop(tx, jobs, current, generation, now);
+    let generation = locked.generation;
+    if (["starting", "ready", "running"].includes(locked.status)) {
+      if (hostReady(locked) || (locked.allocation && locked.expired)) return stop(generation);
+      const message = DOCKER_LAUNCH_FAILURE_MESSAGES.startup;
+      if (!(await failDockerStartup(tx, locked.id, generation, "docker_startup_failed", message))) return;
+      generation = (await sandboxRow(tx, current))!.generation;
+    }
+    // WARNING: A cancelled create can still have reached the host. A late machine ID must use non-retaining stop.
+    const proof = await hosts.reconcileDurableCreate(tx, current, generation);
+    if (typeof proof !== "string") return stop(generation);
+    return proof;
+  }
+  async function releaseHost({ actor, sandbox, context, isCurrent }: HostWake) {
+    if (!sandbox) return;
+    return store.transaction(async (tx) => {
+      const current = await store.read(tx, actor, true);
+      if (!current || !isCurrent(current)) return;
+      const locked = await sandboxRow(tx, current, true);
       if (
-        (actor.status === "waking" || actor.status === "running") &&
-        sandbox?.allocation &&
-        sandbox.launch_generation === sandbox.generation &&
-        sandbox.epoch &&
-        !sandbox.stopped_at &&
-        (sandbox.status === "ready" || sandbox.status === "running")
+        !locked ||
+        locked.generation !== sandbox.generation ||
+        locked.status !== sandbox.status ||
+        locked.online !== sandbox.online ||
+        locked.launching !== sandbox.launching ||
+        locked.pending_stop !== sandbox.pending_stop ||
+        locked.epoch !== sandbox.epoch ||
+        locked.allocation !== sandbox.allocation ||
+        !(await context.canDispatch(tx))
       )
         return;
-      return retry();
+      const proof = await reconcileHost(tx, current, locked);
+      const generation = (await sandboxRow(tx, current))?.generation;
+      if (!generation || !(await context.canDispatch(tx))) throw unavailable();
+      return { proof, generation };
+    });
+  }
+  async function hostWake(input: HostWake) {
+    const { actor, sandbox, scope, job, context, commit, call, event, settled } = input;
+    const archived = actor.status === "archived";
+    const draining = actor.status === "draining";
+    const archive = async (generation?: string) => {
+      const removed = await hosts.deleteDurableVolume(actor, context.canDispatch);
+      if (!removed) return retry();
+      return commit(done, (tx, current) => store.set(tx, current, "archived", null), generation);
+    };
+    if (scope.idleGeneration !== undefined && scope.idleGeneration !== actor.generation) return done;
+    if (actor.activeSandboxId) {
+      const active = actor.status === "waking" || actor.status === "running";
+      if (!event && active && (await first(sql.query(`select 1 ${pending} limit 1`, [actor.id, actor.orgId]))))
+        return done;
+      const exhausted = event && event.attempts >= MAX_EVENT_DELIVERIES;
+      if (sandbox && active && !exhausted) {
+        if (hostReady(sandbox)) return;
+        if (
+          sandbox.launching &&
+          sandbox.online &&
+          !sandbox.expired &&
+          !sandbox.pending_stop &&
+          ["starting", "ready", "running"].includes(sandbox.status)
+        )
+          return retry();
+      }
+      if (sandbox && (archived || draining) && hostReady(sandbox)) {
+        await call(`actor-drain-${actor.generation}`, { op: "drainDurableActor" }).catch(() =>
+          context.signal.throwIfAborted(),
+        );
+      }
+      const release = await releaseHost(input);
+      if (!release?.proof) return retry();
+      const { proof, generation } = release;
+      const removed = proof === "undispatched" || proof === "removed";
+      if (archived) return removed ? archive(generation) : retry();
+      const later = sandbox?.manual_at && event && event.queued_at > sandbox.manual_at;
+      if (draining || actor.status === "error" || later) {
+        if (!removed) return retry();
+        return commit(
+          scope.eventId ? retry() : done,
+          (tx, current) => store.set(tx, current, draining || later ? "sleeping" : "error", null),
+          generation,
+        );
+      }
+      if (!sandbox?.manual_at && !exhausted && (sandbox?.unhealthy || actor.status === "running")) {
+        if (removed && sandbox?.stopped_at && event) return;
+        if (removed && !sandbox?.unhealthy)
+          return commit(event ? retry() : done, (tx, current) => store.set(tx, current, "sleeping", null), generation);
+        if (proof === "pending" && sandbox?.online && !(sandbox.pending_stop && sandbox.stop_exhausted)) return retry();
+      }
+      return commit(
+        removed ? settled : retry(),
+        async (tx, current) => {
+          await store.set(tx, current, "error", removed ? null : current.activeSandboxId);
+          if (event) await store.eventStatus(tx, current, event.id, "failed");
+        },
+        generation,
+      );
     }
+    if (archived) return archive();
+    if (scope.idleGeneration !== undefined || !event) return;
     if (actor.status === "sleeping" || actor.status === "error") return;
     const refuse = async (tx: Sql, current: Actor) => {
       await store.set(tx, current, "error", null);
@@ -207,16 +358,40 @@ export function durableWorkers(
       const archiving = actor.status === "archived";
       if (archiving && scope.archiveGeneration !== actor.generation) return done;
       const ids = [actor.id, actor.orgId];
+      const host = usesHostLaunch(actor.provider);
+      if (host) {
+        const claim = await sql.query(
+          "select 1 from public.jobs where id=$1 and kind='durable_wake' and durable_actor_id=$2 and org_id=$3",
+          [job.id, ...ids],
+        );
+        if (!claim.rows.length) return done;
+      }
       const sandbox = await sandboxRow(sql, actor);
+      const assertBacking = async (tx: Sql, lock = false, generation = sandbox?.generation) => {
+        if (!host || !sandbox) return;
+        const row = await sandboxRow(tx, actor, lock);
+        if (!row || row.generation !== generation) throw unavailable();
+        if (
+          generation === sandbox.generation &&
+          hostReady(sandbox) &&
+          (!hostReady(row) || row.epoch !== sandbox.epoch || row.allocation !== sandbox.allocation)
+        )
+          throw unavailable();
+      };
       const isCurrent = (current: Actor | undefined) =>
         current?.status === actor.status &&
+        current.ownerId === actor.ownerId &&
+        current.dockerHostId === actor.dockerHostId &&
+        current.dockerInstallationId === actor.dockerInstallationId &&
         current.generation === actor.generation &&
         current.activeSandboxId === actor.activeSandboxId;
-      const commit = (result: JobResult, work: (tx: Sql, current: Actor) => Promise<void>) => ({
+      const commit: HostWake["commit"] = (result, work, generation = sandbox?.generation) => ({
         ...result,
         async commit(tx: Sql) {
           const current = await store.read(tx, actor, true);
-          if (current && isCurrent(current)) await work(tx, current);
+          if (!current || !isCurrent(current)) return;
+          await assertBacking(tx, true, generation);
+          await work(tx, current);
         },
       });
       const call = async (
@@ -229,6 +404,7 @@ export function durableWorkers(
         const epoch = sandbox.epoch;
         const assertClaim = async (tx: Sql) => {
           if (!(await context.canDispatch(tx)) || !isCurrent(await store.read(tx, actor))) throw unavailable();
+          await assertBacking(tx);
         };
         const timeoutMs = request.op === "deliverDurableEvent" ? 65_000 : 15_000;
         const command = { version: 1 as const, sandboxId: sandbox.id, requestId, ...request };
@@ -268,13 +444,14 @@ export function durableWorkers(
       try {
         const event = await wakeEvent(sql, actor, scope);
         const settled = event && event.id !== scope.eventId ? retry() : done;
-        if (usesHostLaunch(actor.provider)) {
-          const result = hostWake({
+        if (host) {
+          const result = await hostWake({
             actor,
             sandbox,
             scope,
             job,
             context,
+            isCurrent,
             commit,
             call,
             event,
@@ -440,7 +617,9 @@ export function durableWorkers(
         }
         if (!sandbox.epoch) return retry();
         await store.transaction(async (tx) => {
-          if (!(await context.canDispatch(tx)) || !isCurrent(await store.read(tx, actor, true))) throw unavailable();
+          if (!isCurrent(await store.read(tx, actor, true))) throw unavailable();
+          await assertBacking(tx, true);
+          if (!(await context.canDispatch(tx))) throw unavailable();
           await store.eventStatus(tx, actor, event.id, "dispatched");
         });
         const receipt = await call(`actor-event-${event.id}`, {
@@ -453,6 +632,7 @@ export function durableWorkers(
           },
         });
         if (receipt?.id !== event.id || !["acked", "failed"].includes(String(receipt.status))) return retry();
+        await assertBacking(sql);
         return commit(settled, async (tx) => {
           await store.eventStatus(tx, actor, event.id, receipt.status === "acked" ? "acked" : "failed");
           const idleAt = new Date(now() + actor.idleTimeoutSeconds * 1000);
