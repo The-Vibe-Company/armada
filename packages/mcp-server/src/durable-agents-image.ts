@@ -1,9 +1,10 @@
 import { isDeepStrictEqual } from "node:util";
-import type { TemplateDefinition } from "@armada/core";
+import type { GoldenRecord, TemplateDefinition } from "@armada/core";
 import type { DurableAgentImageSource, updateDurableAgentImageRequest } from "@armada/core/contract";
 import { assertLaunchSecretBindings, resolveLaunchVariables, type Sql, VaultError } from "@armada/core/server";
 import type { output } from "zod";
-import { durableSource, pending } from "./durable-agents-jobs.ts";
+import { pending } from "./durable-agents-jobs.ts";
+import { durableImageBase, durableSource } from "./durable-agents-source.ts";
 import { type Actor, type durableStore, first } from "./durable-agents-store.ts";
 
 const invalid = (message: string) => new VaultError("invalid", message);
@@ -21,16 +22,25 @@ function sourceOf({ goldenId, templateId, templateRevision }: Actor) {
     templateId && templateRevision ? { templateId, templateRevision } : { goldenId: goldenId! };
   return source;
 }
-function launchShapeWithoutGolden(definition: TemplateDefinition) {
+function launchShapeWithoutImage(definition: TemplateDefinition) {
+  if ("hostId" in definition) {
+    const { snapshotId: _, ...shape } = definition;
+    return shape;
+  }
   const { goldenId: _, goldenBinding: __, ...shape } = definition;
   return shape;
 }
-const wakeApplied = new Set(["goldenId", "goldenBinding", "secrets", "variables", "model", "reasoningEffort"]);
+const wakeApplied = new Set(["secrets", "variables", "model", "reasoningEffort"]);
 function definitionChanged(from: TemplateDefinition, to: TemplateDefinition | null, allowed: boolean) {
-  if (to && isDeepStrictEqual(launchShapeWithoutGolden(from), launchShapeWithoutGolden(to))) return false;
-  if (!to || !allowed) throw invalid("The target revision may differ from the current revision only in its golden.");
-  const fields = (Object.keys({ ...from, ...to }) as (keyof TemplateDefinition)[])
-    .filter((field) => !wakeApplied.has(field) && !isDeepStrictEqual(from[field], to[field]))
+  const before = launchShapeWithoutImage(from);
+  const after = to && launchShapeWithoutImage(to);
+  if (isDeepStrictEqual(before, after)) return false;
+  if (!after || !allowed) {
+    const image = "hostId" in from ? "snapshot" : "golden";
+    throw invalid(`The target revision may differ from the current revision only in its ${image}.`);
+  }
+  const fields = (Object.keys({ ...before, ...after }) as (keyof typeof before)[])
+    .filter((field) => !wakeApplied.has(field) && !isDeepStrictEqual(before[field], after[field]))
     .sort();
   if (fields.length)
     throw invalid(`The target revision cannot change ${fields.join(", ")}: a durable agent keeps these fields.`);
@@ -66,13 +76,21 @@ export async function changeDurableImage(
   )
     throw new VaultError("conflict", "Durable agent must be asleep or failed, detached and idle.");
   if (actor.generation !== input.expectedGeneration || !isDeepStrictEqual(source, expected)) throw changed();
-  const from = await durableSource(tx, actor.orgId, actor.ownerId, actor, true);
-  const to = await durableSource(tx, actor.orgId, actor.ownerId, { provider: actor.provider, ...target });
-  const volumeBinding = ({ golden }: typeof from) => {
+  const from = await durableImageBase(tx, actor);
+  const to = await durableSource(tx, actor.orgId, actor.ownerId, {
+    provider: actor.provider,
+    dockerHostId: actor.dockerHostId,
+    dockerInstallationId: actor.dockerInstallationId,
+    ...target,
+  });
+  const volumeBinding = (golden: GoldenRecord) => {
     const { workspace, appId, environment } = golden.modal ?? {};
     return { provider: golden.provider, workspace, appId, environment };
   };
-  if (!isDeepStrictEqual(volumeBinding(to), volumeBinding(from)))
+  if (
+    "golden" in from &&
+    (!("golden" in to) || !isDeepStrictEqual(volumeBinding(to.golden), volumeBinding(from.golden)))
+  )
     throw invalid("The target golden must use the agent's provider, Modal workspace, app and environment.");
   if (from.definition && definitionChanged(from.definition, to.definition, input.allowDefinitionChange === true)) {
     const owner = { orgId: actor.orgId, userId: actor.ownerId };

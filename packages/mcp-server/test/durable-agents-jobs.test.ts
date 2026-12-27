@@ -3,12 +3,12 @@ import { decryptSecret, encryptSecret } from "@armada/core/server";
 import { scopeKey } from "@armada/provider-modal";
 import { NotFoundError } from "modal";
 import {
-  durableSource,
   durableWorkers,
   MAX_EVENT_DELIVERIES,
   requestDurableIdle,
   WAKE_HEALTH_DEADLINE_MS,
 } from "../src/durable-agents-jobs.ts";
+import { durableSource } from "../src/durable-agents-source.ts";
 import { durableStore, first, hash } from "../src/durable-agents-store.ts";
 import { DURABLE_ALARM, DURABLE_WAKE } from "../src/jobs/runner.ts";
 import { createJobsStore } from "../src/jobs/store.ts";

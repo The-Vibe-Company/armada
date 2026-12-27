@@ -9,13 +9,21 @@ import type {
 import { decryptSecret, encryptSecret, type Sql, toBytea, VaultError } from "@armada/core/server";
 import type { output } from "zod";
 import { assertDurableAgentModelAccountIds } from "./durable-agents-accounts.ts";
+import { durableSource } from "./durable-agents-source.ts";
 import { DURABLE_ALARM, DURABLE_WAKE } from "./jobs/runner.ts";
 import { createJobsStore } from "./jobs/store.ts";
 
-export type Actor = DurableAgent & { volumeName: string; tokenHash: string };
+export type Actor = DurableAgent & {
+  volumeName: string;
+  tokenHash: string;
+  dockerHostId: string | null;
+  dockerInstallationId: string | null;
+  dockerVolumeInitialized: boolean;
+};
 export type Scope = Pick<Actor, "id" | "orgId">;
 export type Wake = Scope & { eventId?: string; idleGeneration?: number; archiveGeneration?: number };
 export const actorColumns = `id,org_id as "orgId",owner_id as "ownerId",external_ref as "externalRef",provider,
+ docker_host_id as "dockerHostId",docker_installation_id as "dockerInstallationId",docker_volume_initialized as "dockerVolumeInitialized",
  golden_id as "goldenId",template_id as "templateId",template_revision as "templateRevision",entrypoint,
  state_dir as "stateDir",coalesce(to_json(allowed_child_templates), '[]'::json) as "allowedChildTemplates",
  idle_timeout_seconds as "idleTimeoutSeconds",org_subscription_access as "orgSubscriptionAccess",
@@ -86,21 +94,17 @@ export function durableStore(sql: Sql, key: string, jobs = createJobsStore(sql, 
     await schedule(tx, DURABLE_WAKE, actor, saved!.id, { eventId: saved!.id });
     return saved!;
   }
-  async function create(
-    tx: Sql,
-    scope: Scope,
-    ownerId: string,
-    input: output<typeof createDurableAgentRequest>,
-    revision: number | null,
-  ) {
+  async function create(tx: Sql, scope: Scope, ownerId: string, input: output<typeof createDurableAgentRequest>) {
     const { id, orgId } = scope;
+    const source = await durableSource(tx, orgId, ownerId, input);
+    const host = "host" in source ? source.host : null;
     await assertDurableAgentModelAccountIds(tx, orgId, input.modelAccountIds);
     const actor = await first(
       tx.query<Actor>(
         `insert into public.durable_agents(id,org_id,owner_id,external_ref,provider,golden_id,template_id,template_revision,
         entrypoint,state_dir,volume_name,allowed_child_templates,idle_timeout_seconds,actor_token_hash,
-        org_subscription_access,model_account_ids)
-       values($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10,$11,$12,$13,$14,$15,$16::uuid[])
+        org_subscription_access,model_account_ids,docker_host_id,docker_installation_id)
+       values($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10,$11,$12,$13,$14,$15,$16::uuid[],$17,$18)
        on conflict(org_id,external_ref) do nothing returning ${actorColumns}`,
         [
           id,
@@ -110,7 +114,7 @@ export function durableStore(sql: Sql, key: string, jobs = createJobsStore(sql, 
           input.provider,
           "goldenId" in input ? input.goldenId : null,
           "templateId" in input ? input.templateId : null,
-          revision,
+          source.revision,
           JSON.stringify(input.entrypoint),
           input.stateDir,
           `armada-actor-${id}`,
@@ -119,6 +123,8 @@ export function durableStore(sql: Sql, key: string, jobs = createJobsStore(sql, 
           hash(token(key, scope, 0)),
           input.orgSubscriptionAccess,
           input.modelAccountIds,
+          host?.hostId ?? null,
+          host?.installationId ?? null,
         ],
       ),
     );

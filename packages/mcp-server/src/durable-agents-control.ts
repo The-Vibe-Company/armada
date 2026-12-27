@@ -12,7 +12,7 @@ import { VAULT_STATUS } from "./control-response.ts";
 import { childControl, childRoute } from "./durable-agents-child-control.ts";
 import { childKey } from "./durable-agents-children.ts";
 import { changeDurableImage } from "./durable-agents-image.ts";
-import { durableSource, requestDurableIdle } from "./durable-agents-jobs.ts";
+import { requestDurableIdle } from "./durable-agents-jobs.ts";
 import { type Actor, durableStore, unavailable } from "./durable-agents-store.ts";
 import type { Route } from "./http.ts";
 import { templateRuntime } from "./launch-control.ts";
@@ -22,7 +22,8 @@ import type { ServerServices } from "./server-services.ts";
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 const invalid = () => new VaultError("invalid", "Invalid durable agent request.");
 const absent = () => new VaultError("not_found", "Durable agent or launch source not found.");
-const metadata = ({ tokenHash: _, volumeName: __, ...actor }: Actor) => actor;
+const metadata = (actor: Actor) =>
+  Object.fromEntries(Object.entries(actor).filter(([field]) => Object.hasOwn(ops.get.output.shape, field)));
 
 function validate<T>(schema: ZodType<T>, input: unknown) {
   const parsed = schema.safeParse(input);
@@ -148,8 +149,7 @@ export function durableRoutes({ sql, config, jobs, handlerOptions, control, temp
         const input = validate(ops.create.input.body, await readBody(request, ops.create.input.maxBodyBytes));
         const id = crypto.randomUUID();
         return await store.transaction(async (tx) => {
-          const source = await durableSource(tx, orgId, caller.userId, input);
-          const actor = await store.create(tx, { id, orgId }, caller.userId, input, source.revision);
+          const actor = await store.create(tx, { id, orgId }, caller.userId, input);
           return result(metadata(actor), 201);
         });
       }
