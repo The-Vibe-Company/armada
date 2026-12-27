@@ -31,6 +31,7 @@ export function chatCacheKey(orgId: string, sandboxId: string) {
 export function createChatCache(limit = CHAT_CACHE_LIMIT) {
   const entries = new Map<string, ChatCacheEntry>();
   const drafts = new Map<string, string>();
+  const pendingDrafts = new Map<string, symbol>();
   const inFlight = new Map<string, AbortController>();
   let epoch = 0;
 
@@ -64,6 +65,7 @@ export function createChatCache(limit = CHAT_CACHE_LIMIT) {
 
   function setDraft(orgId: string, sandboxId: string, draft: string) {
     const key = chatCacheKey(orgId, sandboxId);
+    pendingDrafts.delete(key);
     drafts.delete(key);
     if (!draft) return;
     drafts.set(key, draft);
@@ -73,12 +75,20 @@ export function createChatCache(limit = CHAT_CACHE_LIMIT) {
     }
   }
 
+  function trackDraftSubmission(orgId: string, sandboxId: string) {
+    const key = chatCacheKey(orgId, sandboxId);
+    const submission = Symbol();
+    pendingDrafts.set(key, submission);
+    return () => pendingDrafts.get(key) === submission && pendingDrafts.delete(key);
+  }
+
   function remove(orgId: string, sandboxId: string) {
     const key = chatCacheKey(orgId, sandboxId);
     inFlight.get(key)?.abort();
     inFlight.delete(key);
     entries.delete(key);
     drafts.delete(key);
+    pendingDrafts.delete(key);
   }
 
   function clear() {
@@ -87,6 +97,7 @@ export function createChatCache(limit = CHAT_CACHE_LIMIT) {
     inFlight.clear();
     entries.clear();
     drafts.clear();
+    pendingDrafts.clear();
   }
 
   async function warm(orgId: string, sandboxId: string, options?: { fetchImpl?: typeof fetch; now?: () => number }) {
@@ -136,6 +147,7 @@ export function createChatCache(limit = CHAT_CACHE_LIMIT) {
     set,
     getDraft,
     setDraft,
+    trackDraftSubmission,
     delete: remove,
     clear,
     warm,
@@ -150,6 +162,7 @@ export const getChatCache = defaultCache.get;
 export const setChatCache = defaultCache.set;
 export const getChatDraft = defaultCache.getDraft;
 export const setChatDraft = defaultCache.setDraft;
+export const trackChatDraftSubmission = defaultCache.trackDraftSubmission;
 export const deleteChatCache = defaultCache.delete;
 export const clearChatCache = defaultCache.clear;
 export const warmChatCache = defaultCache.warm;
