@@ -62,7 +62,7 @@ export async function lockDockerDurableLaunch(tx: Sql, job: Job | DockerDurableT
       [host.hostId, orgId, ownerId],
     );
   await assertDurableAgentModelAccountIds(tx, orgId, subscriptions.accountIds);
-  const source = await durableSource(tx, orgId, ownerId, actor);
+  const source = await durableSource(tx, orgId, ownerId, actor, false, host);
   if (!("host" in source) || !isDeepStrictEqual(source.host, host)) throw unavailable();
   const { hostId, installationId, image, snapshotId } = host;
   const identity = [job.sandbox_id, job.generation, job.id, orgId, ownerId];

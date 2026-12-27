@@ -6,6 +6,7 @@ import {
   officialSandboxImage,
   type TemplateDefinition,
 } from "@armada/core";
+import { isOfficialSandboxImageReference } from "@armada/core/docker";
 import { capabilities } from "@armada/core/machine-capabilities";
 import { type Sql, VaultError } from "@armada/core/server";
 import { UUID } from "./control-input.ts";
@@ -104,7 +105,14 @@ export async function durableImageBase(tx: Sql, actor: Actor) {
     : goldenSource(tx, actor.orgId, actor.ownerId, actor, true);
 }
 
-async function hostSource(tx: Sql, orgId: string, userId: string, source: Source, archived: boolean) {
+async function hostSource(
+  tx: Sql,
+  orgId: string,
+  userId: string,
+  source: Source,
+  archived: boolean,
+  admittedHost?: DurableHostSource["host"],
+) {
   const { definition, revision, scope } = await hostRevision(tx, orgId, userId, source, archived);
   const { hostId } = definition;
   // WARNING: Lock members in UUID order before the host, which also serializes snapshot retirement.
@@ -140,7 +148,10 @@ async function hostSource(tx: Sql, orgId: string, userId: string, source: Source
   const installationId = row.installation_id;
   let host: DurableHostSource["host"];
   if (definition.snapshotId === undefined) {
-    host = { hostId, installationId, image: officialSandboxImage() };
+    // WARNING: Re-resolving a sealed wake against a newer release would revoke its original admission.
+    if (admittedHost && !isOfficialSandboxImageReference(admittedHost.image))
+      throw invalid("The admitted image must be an official sandbox digest.");
+    host = { hostId, installationId, image: admittedHost?.image ?? officialSandboxImage() };
   } else {
     const snapshot = await resolveDockerSnapshot(tx, { userId, orgId }, definition.snapshotId).catch(
       (error: unknown) => {
@@ -161,9 +172,16 @@ async function hostSource(tx: Sql, orgId: string, userId: string, source: Source
   return { definition, revision, host } satisfies DurableHostSource;
 }
 
-export async function durableSource(tx: Sql, orgId: string, userId: string, source: Source, archived = false) {
+export async function durableSource(
+  tx: Sql,
+  orgId: string,
+  userId: string,
+  source: Source,
+  archived = false,
+  admittedHost?: DurableHostSource["host"],
+) {
   if ((source.orgId && source.orgId !== orgId) || (source.ownerId && source.ownerId !== userId)) throw absent();
-  if (usesHostLaunch(source.provider)) return hostSource(tx, orgId, userId, source, archived);
+  if (usesHostLaunch(source.provider)) return hostSource(tx, orgId, userId, source, archived, admittedHost);
   if (
     source.dockerHostId ||
     source.dockerInstallationId ||

@@ -15,6 +15,7 @@ import type { PromptOutcome } from "./outcome.ts";
 import type { SandboxRecord } from "./sandbox.ts";
 import type { SandboxUsage } from "./sandbox-usage.ts";
 
+export { isOfficialSandboxImageReference } from "./official-sandbox-image.ts";
 /** Placement is wider than golden identity: Docker plain images are not goldens. */
 export type { SandboxPlacementProviderId } from "./sandbox-provider.ts";
 

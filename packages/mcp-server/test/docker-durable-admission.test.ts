@@ -1,11 +1,15 @@
 import { describe, expect, test } from "bun:test";
 import { type DockerHostListResponse, MODEL_CATALOG, officialSandboxImage, type Sql } from "@armada/core";
-import { encryptSecret } from "@armada/core/server";
+import { decryptSecret, encryptSecret } from "@armada/core/server";
 import { dockerMachineJobId } from "../../core/src/docker-host-job.ts";
 import { type Api, type Executor, type State, type Store, tick } from "../../docker-host/src/daemon.ts";
 import { httpApi } from "../../docker-host/src/host.ts";
 import { admitDockerCapacity } from "../src/docker-capacity.ts";
-import { admitDockerDurableLaunch, type DockerDurableLaunchPayload } from "../src/docker-durable-admission.ts";
+import {
+  admitDockerDurableLaunch,
+  type DockerDurableLaunchPayload,
+  dockerDurableRequest,
+} from "../src/docker-durable-admission.ts";
 import { createDockerDurableLaunch } from "../src/docker-durable-launch.ts";
 import { createDockerHostRoutes } from "../src/docker-host-routes.ts";
 import {
@@ -16,6 +20,7 @@ import {
 } from "../src/docker-host-store.ts";
 import { createDockerSandboxControls } from "../src/docker-sandbox-controls.ts";
 import { createDockerSandboxService } from "../src/docker-sandbox-service.ts";
+import { durableSource } from "../src/durable-agents-source.ts";
 import { type Actor, durableStore, hash } from "../src/durable-agents-store.ts";
 import { createLaunchJob, enqueueLaunch } from "../src/jobs/launch.ts";
 import { createJobsRunner, type Job, type JobResult } from "../src/jobs/runner.ts";
@@ -1010,6 +1015,61 @@ describe("early manual Docker stop", () => {
 
 describe("durable Docker launch", () => {
   const receiptRead = "j.outcome->>'docker_enrolment' as receipt";
+
+  async function historicalLaunch(image: string) {
+    const f = await launchFixture(false);
+    await f.store.transaction(async (tx) => {
+      const { rows } = await tx.query<{ payload_enc: Uint8Array<ArrayBuffer> }>(
+        "select payload_enc from jobs where sandbox_id=$1 and kind='launch'",
+        [f.id],
+      );
+      const payload: DockerDurableLaunchPayload = JSON.parse(await decryptSecret(rows[0]!.payload_enc, ENCRYPTION_KEY));
+      const source = await durableSource(tx, f.actor.orgId, f.actor.ownerId, f.actor);
+      if (!("host" in source)) throw Error("Missing host source");
+      payload.host.image = image;
+      const { digest } = dockerDurableRequest(f.actor, { ...source, host: payload.host });
+      await tx.query("update jobs set payload_enc=$2,request_digest=$3 where sandbox_id=$1 and kind='launch'", [
+        f.id,
+        await encryptSecret(JSON.stringify(payload), ENCRYPTION_KEY),
+        digest,
+      ]);
+      // WARNING: Restore the immutable admission row only inside this fixture transaction.
+      await tx.query("set local session_replication_role=replica");
+      await tx.query("update sandboxes set docker_image=$2 where id=$1", [f.id, image]);
+    });
+    return f;
+  }
+
+  test("a release pin change preserves the admitted image through enrolment and applies to the next wake", async () => {
+    const admitted = `ghcr.io/the-vibe-company/armada-sandbox@sha256:${"a".repeat(64)}`;
+    const next = officialSandboxImage();
+    expect(next).not.toBe(admitted);
+    const f = await historicalLaunch(admitted);
+    const boot = await f.bootstrap();
+    expect(boot.create.request.image).toBe(admitted);
+    await f.ack(boot);
+    await f.authority.enrol(boot.bootstrap.enrolmentToken);
+    await f.step("done");
+
+    await f.hosts.cleaned(f.hostToken, f.host.installationId, { requestId: boot.requestId });
+    await f.store.transaction(async (tx) => {
+      const current = (await f.store.read(tx, f.actor, true))!;
+      await f.store.set(tx, current, "waking", null, current.generation + 1);
+    });
+    const wake = await f.admit();
+    expect((await f.db.query("select docker_image from sandboxes where id=$1", [wake.id])).rows).toEqual([
+      { docker_image: next },
+    ]);
+  });
+
+  test.each([`ghcr.io/other/armada-sandbox@sha256:${"a".repeat(64)}`, `sha256:${"a".repeat(64)}`])(
+    "matching sealed and stored images cannot authorize a snapshot-free wake on %s",
+    async (image) => {
+      const f = await historicalLaunch(image);
+      await f.step("fail");
+      expect((await f.db.query("select 1 from docker_host_jobs")).rows).toBeEmpty();
+    },
+  );
 
   test("a lost job commit replays the original create until the host ACK", async () => {
     const f = await launchFixture();
