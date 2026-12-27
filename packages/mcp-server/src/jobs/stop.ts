@@ -1,7 +1,7 @@
 import { type MachineIdentity, type Provider, ProviderError, type Sql, VaultError } from "@armada/core/server";
 import type { ModalProvider } from "@armada/provider-modal";
 import { carryPausedTurns } from "../account-template-pause.ts";
-import { type DurableDockerStop, durableStopOptions } from "../docker-durable-stop.ts";
+import { type DurableDockerStop, durableStopOptions, lockCancelledDockerLaunch } from "../docker-durable-stop.ts";
 import { createDockerHostStore, DockerHostDenied } from "../docker-host-store.ts";
 import { DockerMachinePending } from "../docker-machine-adapter.ts";
 import { createDockerOutputReader } from "../docker-outputs.ts";
@@ -15,7 +15,7 @@ import { preserveBeforeStop } from "../work-preservation.ts";
 import { createBoatStop } from "./boat-stop.ts";
 import { CREATE_ABSENCE_GRACE_MS } from "./modal-launch.ts";
 import type { Job, JobContext, JobKind, JobResult } from "./runner.ts";
-import { createJobsStore, mergeStopOutcome, withJobLease } from "./store.ts";
+import { createJobsStore, mergeStopOutcome, recordDockerLaunchEvidence, withJobLease } from "./store.ts";
 export interface DockerStopIntent {
   actor: { userId: string; orgId: string };
   actorEpoch: string;
@@ -48,10 +48,11 @@ export function createStopJob(
   const runDurable: DurableStopHandler = async (job, context, intent) => {
     const sandboxId = job.sandbox_id!;
     const generation = job.generation!;
-    const { hostId, installationId, orgId, machineId, daemonGeneration } = intent;
+    const { hostId, installationId, orgId, daemonGeneration } = intent;
     const actor = { userId: intent.ownerId, orgId };
     let dispatched: boolean | undefined;
     let handoff = false;
+    let undispatched = false;
     const machine = hosts.machineCleanup(actor, {
       hostId,
       installationId,
@@ -69,9 +70,21 @@ export function createStopJob(
       },
     });
     try {
-      const target = { sandboxId, generation: Number(intent.machineGeneration), machineId };
-      if (await machine.stop({ ...target, retain: false, signal: context.signal }))
-        return { status: "fail", reason: "stop_retention_unexpected" };
+      const allocation =
+        "machineId" in intent
+          ? intent
+          : await hosts.reconcilePendingStop(job, intent, async (tx) => {
+              dispatched = await context.canDispatch(tx);
+              return dispatched;
+            });
+      if (!allocation || allocation === "unknown") throw new DockerHostDenied();
+      if (allocation === "pending") throw new DockerMachinePending("pending");
+      if (typeof allocation === "string") undispatched = allocation === "undispatched";
+      else {
+        const target = { sandboxId, generation: Number(intent.machineGeneration), machineId: allocation.machineId };
+        if (await machine.stop({ ...target, retain: false, signal: context.signal }))
+          return { status: "fail", reason: "stop_retention_unexpected" };
+      }
     } catch (error) {
       context.signal.throwIfAborted();
       if (error instanceof DockerHostDenied) return { status: "fail", reason: "stop_authority_changed" };
@@ -96,10 +109,17 @@ export function createStopJob(
     }
     return {
       status: "done",
-      outcome: { docker_removed: daemonGeneration },
+      outcome: undispatched ? { docker_undispatched: daemonGeneration } : { docker_removed: daemonGeneration },
       async commit(tx) {
         const result = await recordDockerCleanupReceipt(tx, sandboxId, Number(generation), "stop");
         if (result.kind === "conflict") throw new Error("Docker backing stop target changed.");
+        if (undispatched && "pendingCreate" in intent) {
+          if (!(await lockCancelledDockerLaunch(tx, sandboxId, intent)))
+            throw new Error("Docker backing stop target changed.");
+          await recordDockerLaunchEvidence(tx, intent.pendingCreate.launchId, {
+            docker_undispatched: daemonGeneration,
+          });
+        }
         if (intent.expired)
           await transitionSandbox(tx, {
             sandboxId,

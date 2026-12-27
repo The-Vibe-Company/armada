@@ -97,7 +97,8 @@ export async function recordDockerLaunchEvidence(
         docker_issuer_fence?: string;
         docker_launch_repositories?: import("@armada/core/contract").DockerLaunchRepositories;
       }
-    | { docker_receipt: string },
+    | { docker_receipt: string }
+    | { docker_undispatched: string },
 ) {
   await tx.query(
     "update public.jobs set outcome=coalesce(outcome,'{}'::jsonb)||$2::jsonb where id=$1 and kind='launch'",

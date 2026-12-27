@@ -27,13 +27,49 @@ type Backing = Owner & {
   pending: string | null;
 };
 
+type Allocation =
+  | { machineId: string }
+  | {
+      pendingCreate: {
+        launchId: string;
+        actorGeneration: number;
+        ownerEpoch: string;
+        issuerFence: string;
+        pickedUp: boolean | null;
+      };
+    };
+
 export type DurableDockerStop = Pick<
   Backing,
-  "hostId" | "installationId" | "ownerId" | "orgId" | "machineGeneration" | "daemonGeneration" | "machineId"
-> & { durableDocker: string; expired: boolean; removeOnly?: true };
+  "hostId" | "installationId" | "ownerId" | "orgId" | "machineGeneration" | "daemonGeneration"
+> & { durableDocker: string; expired: boolean; removeOnly?: true } & Allocation;
 
 export function durableStopOptions(orgId: string, now: () => number) {
   return { orgId, maxAttempts: DURABLE_DOCKER_STOP_ATTEMPTS, deadline: new Date(now() + 120_000) };
+}
+
+export async function lockCancelledDockerLaunch(
+  tx: Sql,
+  sandboxId: string,
+  intent: Extract<DurableDockerStop, { pendingCreate: unknown }>,
+) {
+  const { pendingCreate } = intent;
+  const { rows } = await tx.query(
+    `select 1 from public.jobs where id=$1 and kind='launch' and sandbox_id=$2 and generation=$3
+       and org_id=$4 and request_owner_id=$5 and outcome->>'docker_actor_epoch'=$6
+       and outcome->>'docker_issuer_fence'=$7 and not (outcome ? 'docker_enrolment')
+       and deadline_at<=clock_timestamp() for share`,
+    [
+      pendingCreate.launchId,
+      sandboxId,
+      intent.machineGeneration,
+      intent.orgId,
+      intent.ownerId,
+      pendingCreate.ownerEpoch,
+      pendingCreate.issuerFence,
+    ],
+  );
+  return rows.length === 1;
 }
 
 export async function dockerBacking(tx: Sql, sandboxId: string, generation: number | string, includeRemoved = false) {
@@ -82,7 +118,7 @@ export async function dockerBacking(tx: Sql, sandboxId: string, generation: numb
 export async function enqueueBackingStop(
   tx: Sql,
   jobs: Jobs,
-  target: Backing,
+  target: Omit<Backing, "status" | "issuerId" | "revoked" | "actorEpoch" | "machineId"> & Allocation,
   trigger: "wake" | "manual" | "expiry",
   now = Date.now,
   request?: { id: string; ownerId: string; digest: string },
@@ -105,7 +141,7 @@ export async function enqueueBackingStop(
     if (moved.kind === "conflict") return null;
     generation = moved.generation;
   }
-  const { hostId, installationId, ownerId, orgId, machineGeneration, daemonGeneration, machineId } = target;
+  const { hostId, installationId, ownerId, orgId, machineGeneration, daemonGeneration } = target;
   await cancelDockerLaunchMailbox(tx, sandboxId, machineGeneration);
   const payload: DurableDockerStop = {
     durableDocker: target.id,
@@ -115,7 +151,7 @@ export async function enqueueBackingStop(
     orgId,
     machineGeneration,
     daemonGeneration,
-    machineId,
+    ...("machineId" in target ? { machineId: target.machineId } : { pendingCreate: target.pendingCreate }),
     expired: trigger === "expiry",
   };
   const requestId = request?.id ?? `durable:${target.id}:${target.generation}:${trigger}`;

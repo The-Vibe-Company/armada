@@ -12,8 +12,10 @@ import { createDockerHostRoutes } from "../src/docker-host-routes.ts";
 import {
   cancelDockerLaunchMailbox,
   createDockerHostStore,
+  DockerHostDenied,
   pruneCompletedDockerHostJobs,
 } from "../src/docker-host-store.ts";
+import { createDockerSandboxControls } from "../src/docker-sandbox-controls.ts";
 import { createDockerSandboxService } from "../src/docker-sandbox-service.ts";
 import { type Actor, durableStore, hash } from "../src/durable-agents-store.ts";
 import { createLaunchJob, enqueueLaunch } from "../src/jobs/launch.ts";
@@ -22,6 +24,7 @@ import {
   createJobsStore,
   dockerLaunchDispatchAllowed,
   JOBS_WAKE,
+  pruneCompletedJobs,
   recordDockerLaunchEvidence,
   recordResumeAuthority,
 } from "../src/jobs/store.ts";
@@ -29,6 +32,7 @@ import { retentionMaintenanceJob, seedRetentionMaintenance } from "../src/retent
 import { createRuntimeEnrolments, scopedRuntimeSql } from "../src/runtime-enrolment.ts";
 import { failDockerStartup, recordDockerCleanupReceipt, transitionSandbox } from "../src/sandbox-lifecycle.ts";
 import { runtimeWakes, shareTransactionWakes } from "../src/wake-bus.ts";
+import { runDockerStop } from "./docker-stop.fixture.ts";
 import { rowOnlyDatabase } from "./row-only-database.ts";
 import { bunLikeSql, ENCRYPTION_KEY, PUBLIC_URL, SECRETS } from "./support.ts";
 
@@ -37,7 +41,7 @@ const config = { encryptionKey: ENCRYPTION_KEY, publicUrl: PUBLIC_URL };
 const now = () => Date.UTC(2099, 0, 1);
 const { defaultModel, defaultReasoningEffort } = MODEL_CATALOG.codex;
 
-async function fixture(snapshot = true) {
+async function fixture(snapshot = true, generation = 7) {
   const { db, people, openaiCredentialId } = await seeded();
   const sql = bunLikeSql(db);
   const jobs = createJobsStore(sql, ENCRYPTION_KEY);
@@ -111,7 +115,7 @@ async function fixture(snapshot = true) {
         orgSubscriptionAccess: snapshot,
         modelAccountIds: snapshot ? [openaiCredentialId] : [],
       });
-      await store.set(tx, actor, "waking", null, 7);
+      await store.set(tx, actor, "waking", null, generation);
       return (await store.read(tx, scope))!;
     });
   const actor = await create();
@@ -137,8 +141,8 @@ async function fixture(snapshot = true) {
   return { db, sql, jobs, store, actor, create, admit, empty, host, binding, issuer, people, openaiCredentialId };
 }
 
-async function capacityFixture(capacity = 1, snapshot = false) {
-  const f = await fixture(snapshot);
+async function capacityFixture(capacity = 1, snapshot = false, generation = 7) {
+  const f = await fixture(snapshot, generation);
   const { hostId } = f.host;
   const { ownerId, orgId } = f.actor;
   const owner = { userId: ownerId, orgId };
@@ -716,7 +720,7 @@ test("ordinary Docker reservations still require a native credential and version
   await f.empty();
 });
 
-async function launchFixture(snapshot = true) {
+async function launchFixture(snapshot = true, generation = 7) {
   const capabilities = registry.capabilities;
   // oxlint-disable-next-line landmines-testing/no-test-doubles -- Exercise real launch and enrolment before the Docker durableVolume cutover.
   const stub = spyOn(registry, "capabilities").mockImplementation((provider) => {
@@ -724,7 +728,7 @@ async function launchFixture(snapshot = true) {
     return current.launchSource === "host" ? { ...current, durableVolume: true } : current;
   });
   onTestFinished(() => stub.mockRestore());
-  const f = await capacityFixture(1, snapshot);
+  const f = await capacityFixture(1, snapshot, generation);
   const { db, sql, jobs, actor, store, host, hosts, hostToken, poll } = f;
   const worker = crypto.randomUUID();
   await store.transaction((tx) => store.updateAccounts(tx, actor, { orgSubscriptionAccess: false }));
@@ -769,6 +773,248 @@ async function launchFixture(snapshot = true) {
   const outcome = { docker_actor_epoch: "1", docker_issuer_fence: `${f.issuer.userId}:1` };
   return { ...f, id, worker, run, claim, step, poll, ack, proof, machineId, authority, bootstrap, outcome };
 }
+
+async function earlyStopFixture() {
+  const f = await launchFixture(true, 1);
+  const { id, actor, sql, hosts, store } = f;
+  const owner = { orgId: actor.orgId, userId: actor.ownerId };
+  const caller = { ...owner, orgs: [{ orgId: owner.orgId, role: "member" }], via: "service" } as const;
+  const request = crypto.randomUUID();
+  const controls = createDockerSandboxControls(sql, ENCRYPTION_KEY, { timeoutMs: 0 });
+  const stop = () => controls.invoke(caller, "stop", { id, request_id: request });
+  const runStop = () => runDockerStop(sql, ENCRYPTION_KEY, id);
+  const archive = async () => {
+    await store.transaction(async (tx) => store.archive(tx, (await store.read(tx, actor, true))!));
+    return () => hosts.deleteDurableVolume({ id: actor.id, orgId: actor.orgId, generation: 2 }, async () => true);
+  };
+  const state = async () =>
+    (
+      await sql.query(
+        `select s.status,s.lifecycle_generation::text as generation,s.stopped_at is not null as settled,
+       a.active_sandbox_id=s.id as attached,j.deadline_at<=clock_timestamp() as expired,
+       (select count(*)::int from jobs where kind='stop') as stops,
+       (select count(*)::int from runtime_enrolments) as tickets,
+       (select count(*)::int from runtime_commands) as commands
+     from sandboxes s join jobs j on j.sandbox_id=s.id and j.kind='launch'
+     join durable_agent_sandboxes d on d.sandbox_id=s.id join durable_agents a on a.id=d.actor_id where s.id=$1`,
+        [id],
+      )
+    ).rows[0];
+  return { ...f, owner, request, stop, runStop, archive, state };
+}
+
+describe("early manual Docker stop", () => {
+  const pending = { code: "conflict", message: "Docker sandbox cleanup is pending. Retry the same request." };
+  const fenced = {
+    status: "stopping",
+    generation: "2",
+    settled: false,
+    attached: true,
+    expired: true,
+    stops: 1,
+    tickets: 0,
+    commands: 0,
+  };
+  test.each(["reserved", "queued"])(
+    "proves non-delivery for a %s first wake without deleting a volume",
+    async (phase) => {
+      const f = await earlyStopFixture();
+      if (phase === "queued") await f.step();
+      const launch = await f.claim();
+      await expect(f.stop()).rejects.toMatchObject(pending);
+      expect(await f.state()).toEqual(fenced);
+      expect(await f.jobs.inspect(launch, f.worker)).toBe("stale");
+      await f.jobs.retireStale(launch, f.worker, "no_dispatch");
+      expect(await f.proof()).toBe("undispatched");
+      expect(await f.poll()).toBeNull();
+      expect((await f.runStop()).status).toBe("done");
+      expect(await f.stop()).toEqual({ handled: true, result: { id: f.id, status: "stopped" } });
+      expect(await f.state()).toEqual({ ...fenced, status: "stopped", settled: true });
+      expect(await f.running()).toBe(0);
+      if (phase === "queued") {
+        const { rows } = await f.db.query<{ request_id: string }>("select request_id from docker_host_jobs");
+        await expect(f.ack({ requestId: rows[0]!.request_id, operation: "create" })).rejects.toBeInstanceOf(
+          DockerHostDenied,
+        );
+        await f.store.transaction((tx) => f.store.set(tx, f.actor, "error", null));
+        const cutoff = new Date(now());
+        expect(await pruneCompletedDockerHostJobs(f.sql, cutoff)).toBe(1);
+        expect((await pruneCompletedJobs(f.sql, cutoff, cutoff)).jobsDeleted).toBe(1);
+      }
+      const remove = await f.archive();
+      expect(await remove()).toBe(true);
+      await f.db.query("update jobs set outcome=outcome-'docker_undispatched' where kind='launch'");
+      expect(await remove()).toBe(false);
+      expect(await f.poll()).toBeNull();
+    },
+  );
+
+  test("keeps a picked-up create fenced through replay, archive and exact compensation", async () => {
+    const f = await earlyStopFixture();
+    await f.step();
+    const create = (await f.poll())!;
+    expect(create.operation).toBe("create");
+    await expect(f.stop()).rejects.toMatchObject(pending);
+    await expect(f.stop()).rejects.toMatchObject(pending);
+    expect(await f.state()).toEqual(fenced);
+    expect(await f.running()).toBe(1);
+    expect(await f.poll()).toBeNull();
+    await expect(f.hosts.enqueueStop(f.issuer, f.id, f.request)).rejects.toBeInstanceOf(DockerHostDenied);
+    await expect(f.hosts.enqueueStop(f.owner, f.id, crypto.randomUUID())).rejects.toBeInstanceOf(DockerHostDenied);
+    await expect(f.hosts.enqueueStop(f.owner, f.id, f.request, { idleSequence: "0" })).rejects.toBeInstanceOf(
+      DockerHostDenied,
+    );
+    const remove = await f.archive();
+    expect(await remove()).toBe(false);
+    expect((await f.runStop()).status).toBe("retry");
+    const deletion = (await f.poll())!;
+    expect(deletion).toEqual({
+      operation: "delete",
+      requestId: dockerMachineJobId(create.requestId, "delete"),
+      request: create.request,
+    });
+    await f.ack(deletion);
+    await expect(f.stop()).rejects.toMatchObject(pending);
+    expect(await f.state()).toEqual(fenced);
+    expect((await f.runStop()).status).toBe("done");
+    expect(await f.state()).toEqual({ ...fenced, status: "stopped", settled: true });
+    expect(await remove()).toBe(false);
+    const volume = (await f.poll())!;
+    expect(volume.operation).toBe("deleteDurableVolume");
+    expect(volume.request).toEqual(create.request);
+    await f.ack(volume);
+    expect(await remove()).toBe(true);
+  });
+
+  test.each(["before", "after"])("a late create ACK %s compensation authorizes removal only", async (when) => {
+    const f = await earlyStopFixture();
+    await f.step();
+    const create = (await f.poll())!;
+    const launch = await f.claim();
+    await expect(f.stop()).rejects.toMatchObject(pending);
+    expect(await f.jobs.inspect(launch, f.worker)).toBe("stale");
+    await f.jobs.retireStale(launch, f.worker, "no_dispatch");
+    if (when === "after") expect((await f.runStop()).status).toBe("retry");
+    await f.ack(create);
+    await f.ack(create);
+    expect(await f.proof()).toEqual({ machineId: f.machineId });
+    expect((await f.store.read(f.sql, f.actor))?.dockerVolumeInitialized).toBe(true);
+    const stale = await f.run(launch);
+    expect(stale.status).toBe("fail");
+    expect(await f.jobs.complete(launch, f.worker, stale)).toBe(false);
+    expect(await f.state()).toEqual(fenced);
+    if (when === "before") {
+      expect((await f.runStop()).status).toBe("retry");
+      const stop = (await f.poll())!;
+      expect(stop).toEqual({
+        operation: "stop",
+        requestId: dockerMachineJobId(create.requestId, "stop"),
+        request: create.request,
+      });
+      await f.ack(stop);
+    }
+    expect((await f.runStop()).status).toBe("retry");
+    const deletion = (await f.poll())!;
+    expect(deletion).toEqual({
+      operation: "delete",
+      requestId: dockerMachineJobId(create.requestId, "delete"),
+      request: create.request,
+    });
+    await f.ack(deletion);
+    expect((await f.runStop()).status).toBe("done");
+    expect(await f.stop()).toEqual({ handled: true, result: { id: f.id, status: "stopped" } });
+    expect(await f.state()).toEqual({ ...fenced, status: "stopped", settled: true });
+    expect(await f.poll()).toBeNull();
+  });
+
+  test.each([
+    "update mcp_actor_epochs set epoch=epoch+1 where user_id=(select owner_id from durable_agents)",
+    "update mcp_actor_epochs set epoch=epoch+1 where user_id=(select owner_id from docker_hosts)",
+    "update durable_agents set active_sandbox_id=null",
+    "update durable_agents set generation=generation+1",
+    "update docker_host_jobs set bound_actor_epoch=bound_actor_epoch+1",
+  ])("refuses admission after %s", async (change) => {
+    const f = await earlyStopFixture();
+    await f.step();
+    await f.poll();
+    await f.db.query(change);
+    await expect(f.hosts.enqueueStop(f.owner, f.id, f.request)).rejects.toBeInstanceOf(DockerHostDenied);
+    expect(await f.state()).toMatchObject({ status: "starting", generation: "1", expired: false, stops: 0 });
+  });
+
+  test("membership loss refuses replay while the original installation can still compensate", async () => {
+    const f = await earlyStopFixture();
+    await f.step();
+    const create = (await f.poll())!;
+    await expect(f.stop()).rejects.toMatchObject(pending);
+    await f.db.query("delete from members where user_id=$1", [f.owner.userId]);
+    await expect(f.stop()).rejects.toMatchObject({ code: "not_found" });
+    await f.hosts.revoke(f.issuer, f.host.hostId);
+    expect((await f.runStop()).status).toBe("retry");
+    const deletion = (await f.poll())!;
+    expect(deletion.request).toEqual(create.request);
+    await f.ack(deletion);
+    expect((await f.runStop()).status).toBe("done");
+    expect(await f.state()).toEqual({ ...fenced, status: "stopped", settled: true });
+  });
+
+  test("reusing a request on another backing cannot cancel its launch", async () => {
+    const f = await earlyStopFixture();
+    await expect(f.stop()).rejects.toMatchObject(pending);
+    const second = await f.admit(await f.create());
+    await expect(f.hosts.enqueueStop(f.owner, second.id, f.request)).rejects.toBeInstanceOf(DockerHostDenied);
+    expect(
+      (
+        await f.db.query(
+          `select s.status,j.deadline_at>clock_timestamp() as live from sandboxes s join jobs j on j.sandbox_id=s.id
+       where s.id=$1 and j.kind='launch' and j.generation=s.lifecycle_generation`,
+          [second.id],
+        )
+      ).rows,
+    ).toEqual([{ status: "starting", live: true }]);
+  });
+
+  test.each(["deadline_at='-infinity'", "attempts=max_attempts"])(
+    "does not grant compensation after %s",
+    async (limit) => {
+      const f = await earlyStopFixture();
+      await f.step();
+      await f.poll();
+      await expect(f.stop()).rejects.toMatchObject(pending);
+      await f.db.query(`update jobs set ${limit} where kind='stop'`);
+      expect(await f.runStop()).toMatchObject({ status: "fail", reason: "stop_dispatch_deadline" });
+      await expect(f.stop()).rejects.toMatchObject({
+        code: "conflict",
+        message: "Docker sandbox cleanup failed. Use a new request ID to retry.",
+      });
+      expect(await f.state()).toEqual(fenced);
+      expect(await f.poll()).toBeNull();
+      await f.hosts.enqueueStop(f.owner, f.id, crypto.randomUUID());
+      expect((await f.runStop()).status).toBe("retry");
+      expect((await f.poll())?.operation).toBe("delete");
+    },
+  );
+
+  test.each([
+    "delete from docker_host_jobs where bound_operation='create'",
+    "update docker_host_jobs set bound_actor_epoch=bound_actor_epoch+1",
+    "update jobs set id=gen_random_uuid() where kind='launch'",
+    "update jobs set deadline_at='infinity' where kind='launch'",
+    "update jobs set outcome=outcome||jsonb_build_object('docker_issuer_fence','changed') where kind='launch'",
+    "update durable_agents set active_sandbox_id=null",
+    "update durable_agents set generation=generation+1",
+    "update docker_hosts set installation_id=gen_random_uuid()",
+  ])("cannot dispatch or claim removal with changed evidence after admission (%s)", async (change) => {
+    const f = await earlyStopFixture();
+    await f.step();
+    await f.poll();
+    await expect(f.stop()).rejects.toMatchObject(pending);
+    await f.db.query(change);
+    expect(await f.runStop()).toMatchObject({ status: "fail", reason: "stop_authority_changed" });
+    expect(await f.state()).toMatchObject({ status: "stopping", settled: false });
+    expect((await f.db.query("select 1 from docker_host_jobs where bound_operation='delete'")).rows).toBeEmpty();
+  });
+});
 
 describe("durable Docker launch", () => {
   test("a lost job commit replays the original create until the host ACK", async () => {
