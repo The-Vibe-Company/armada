@@ -26,7 +26,8 @@ import { readLogsOperation } from "@armada/core/contract";
 import { createSqlVaultStore, decryptSecret, redact, type Sql, VaultError } from "@armada/core/server";
 import { z } from "zod";
 import type { Caller } from "./caller.ts";
-import { createSqlData } from "./data.ts";
+import { UUID } from "./control-input.ts";
+import { createSqlData, SANDBOX_USAGE } from "./data.ts";
 import { createDockerHostStore, DockerHostDenied } from "./docker-host-store.ts";
 import { DockerHostUpgradeRequired } from "./docker-host-version.ts";
 import { createDockerLaunchEnvironment } from "./docker-launch-environment.ts";
@@ -51,7 +52,6 @@ import { ResumeTurnDeferred } from "./tool-error.ts";
 import { withServerCost } from "./turn-pricing.ts";
 import { eventFeedWakeKey, remoteReplyKey, runtimeWakes, waitForTimeout } from "./wake-bus.ts";
 
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 type Row = {
   id: string;
   org_id: string;
@@ -72,7 +72,8 @@ type Row = {
   reasoning_effort: string | null;
   conversation_ids: string[];
   expires_at: string | Date | null;
-  usage_turns: unknown;
+  task_outcome: TaskOutcome | null;
+  usage: SandboxUsage | null;
   prompt_sequence: string;
   task_prompt_id: string | null;
   lifecycle_generation: number | string;
@@ -110,25 +111,6 @@ function reason(row: Row) {
   if (row.status !== "failed") return null;
   return dockerSandboxFailureReason(row.status_reason);
 }
-function usage(value: unknown): SandboxUsage | null {
-  if (!value || typeof value !== "object" || !("turnCount" in value) || !("turns" in value)) return null;
-  const { turnCount, turns } = value;
-  if (!Number.isSafeInteger(turnCount) || (turnCount as number) < 0 || !Array.isArray(turns)) return null;
-  if (
-    !turns.every(
-      (turn) =>
-        turn &&
-        typeof turn === "object" &&
-        typeof turn.promptId === "string" &&
-        (typeof turn.model === "string" || turn.model === null) &&
-        ["inputTokens", "outputTokens", "cachedTokens"].every(
-          (field) => turn[field] === null || (Number.isSafeInteger(turn[field]) && turn[field] >= 0),
-        ),
-    )
-  )
-    return null;
-  return withUsageTotals({ computeSeconds: null, turnCount: turnCount as number, turns });
-}
 
 /** Retained reads and bound host cleanup only: never opens a model or provider connection. */
 export function createDockerSandboxControls(
@@ -149,14 +131,15 @@ export function createDockerSandboxControls(
   const waitSignal = new AbortController().signal;
   const waitForControl = (wake: ReturnType<typeof runtimeWakes.watch>, ms: number) =>
     options.clock ? clock.wait(ms) : wake.wait(waitSignal, ms, waitForTimeout);
-  async function visible(caller: Caller, id: string): Promise<Row> {
+  async function visible(caller: Caller, id: string, includeUsage = false): Promise<Row> {
     if (!UUID.test(id) || !UUID.test(caller.userId) || caller.orgs.some((org) => !UUID.test(org.orgId))) throw denied();
     const row = (
       await sql.query<Row>(
         `select s.id,s.org_id,s.owner_id,s.provider,s.docker_host_id,s.docker_image,s.docker_snapshot_id,s.harness,
         ${publicSandboxStatusSql} as status,
         s.status_reason,s.external_ref,s.skills,s.pull_requests,s.task_prompt_id,s.lifecycle_generation,
-        s.stopped_at,s.model,s.reasoning_effort,s.conversation_ids,s.expires_at,s.usage_turns,m.role,e.prompt_projection_sequence::text,e.latest_prompt_enc,
+        s.stopped_at,s.model,s.reasoning_effort,s.conversation_ids,s.expires_at,s.task_outcome,
+        ${includeUsage ? SANDBOX_USAGE : "null"} as usage,m.role,e.prompt_projection_sequence::text,e.latest_prompt_enc,
        (select coalesce(max(c.sequence),0)::text from public.runtime_commands c where c.sandbox_id=s.id and starts_with(c.request_id,'docker_prompt_')) as prompt_sequence,
        (select coalesce(max(e.sequence),0)::text from public.runtime_events e where e.sandbox_id=s.id) as journal_sequence
        from public.sandboxes s join public.members m on m.org_id=s.org_id and m.user_id=$2
@@ -245,7 +228,9 @@ export function createDockerSandboxControls(
     initial: Row,
     promptId?: string,
     includeRepository = true,
-  ): Promise<DockerSandboxStatus> {
+    signal?: AbortSignal,
+  ): Promise<DockerSandboxStatus & Pick<SandboxRecord, "taskOutcome">> {
+    signal?.throwIfAborted();
     const admitted = await admission(initial.id);
     const selectedPrompt = promptId ?? admitted.receipt?.promptId;
     // Latest status uses ingest's durable projection. Missing/stale evidence is
@@ -266,6 +251,7 @@ export function createDockerSandboxControls(
       }
     }
     for (let count = 0; count < pageBudget; count++) {
+      signal?.throwIfAborted();
       const page = await nativeHistory(caller, initial.id, {
         direction: "backward",
         limit: 500,
@@ -283,7 +269,8 @@ export function createDockerSandboxControls(
       if (!page.olderCursor || page.olderCursor === cursor) break;
       cursor = page.olderCursor;
     }
-    const row = await visible(caller, initial.id);
+    signal?.throwIfAborted();
+    const row = await visible(caller, initial.id, true);
     if (!historical && newestCursor !== `ar1_${row.id}_${row.journal_sequence}`) complete = false;
     const conversations = new Set(row.conversation_ids ?? []);
     for (const event of events) if (event.conversationId) conversations.add(event.conversationId);
@@ -329,6 +316,7 @@ export function createDockerSandboxControls(
         admitted.sequence === row.prompt_sequence &&
         (!admitted.receipt || latest?.promptId === admitted.receipt.promptId) &&
         (newestCursor ?? `ar1_${row.id}_0`) === `ar1_${row.id}_${row.journal_sequence}`);
+    signal?.throwIfAborted();
     const launch = includeRepository
       ? (
           await sql.query<{ request_enc: Uint8Array<ArrayBuffer> }>(
@@ -355,6 +343,7 @@ export function createDockerSandboxControls(
       reasoningEffort: row.reasoning_effort,
       status: row.status,
       statusReason: reason(row),
+      taskOutcome: row.task_outcome ?? null,
       pullRequests: row.pull_requests ?? [],
       skills: row.skills ?? [],
       statusMessage:
@@ -378,7 +367,7 @@ export function createDockerSandboxControls(
               : null,
       conversationIds: [...conversations],
       expiresAt: row.expires_at === null ? null : new Date(row.expires_at).toISOString(),
-      usage: withServerCost(usage(row.usage_turns), row.harness),
+      usage: withServerCost(withUsageTotals(row.usage), row.harness),
       prompt,
       settled: nativeSettled,
     };
@@ -714,7 +703,7 @@ export function createDockerSandboxControls(
       caller: Caller,
       name: string,
       args: Record<string, unknown>,
-      queued?: { claim?: RuntimeTurnClaim },
+      queued?: { claim?: RuntimeTurnClaim; signal?: AbortSignal },
     ): Promise<{ handled: false } | { handled: true; result: object }> {
       if (
         ![
@@ -778,7 +767,7 @@ export function createDockerSandboxControls(
           }
           const result =
             name === "status"
-              ? await status(caller, row, args.prompt_id as string | undefined)
+              ? await status(caller, row, args.prompt_id as string | undefined, true, queued?.signal)
               : name === "logs"
                 ? await logs(caller, row, args)
                 : await cleanup(

@@ -40,6 +40,7 @@ import { beginGoldenOperation, reconcileGoldenOperations } from "../../core/src/
 import { publishAccountSpend, unmeasuredUsage } from "./account-spend.ts";
 import type { Caller } from "./caller.ts";
 import { scopedOrg } from "./control-caller.ts";
+import { UUID } from "./control-input.ts";
 import { DataError } from "./data-error.ts";
 import { createScopedGoldenWrites, GOLDEN_VISIBLE } from "./golden-store.ts";
 import { unresolvedModalLaunch } from "./modal-launch-handoff.ts";
@@ -159,8 +160,6 @@ export interface ScopedData {
 }
 
 export type DataSource = (caller: Caller) => ScopedData;
-
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 const GOLDEN_COLUMNS = `g.id, g.org_id, g.name, g.visibility::text as visibility, g.owner_id,
   g.provider::text as provider, g.provider_sandbox_id, g.provider_snapshot_id, g.modal_workspace,

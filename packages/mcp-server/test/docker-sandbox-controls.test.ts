@@ -249,7 +249,7 @@ test("normal Docker reads authorize owner/admin with live membership, preserve n
     settled: true,
     prompt: { promptId, conversationId, state: "finished", reason: null },
     usage: {
-      computeSeconds: null,
+      computeSeconds: expect.any(Number),
       turnCount: 1,
       turns: [{ promptId, inputTokens: 50, outputTokens: 8, cachedTokens: 5 }],
       tokenTotals: { inputTokens: 50, outputTokens: 8 },
@@ -756,10 +756,12 @@ test("normal API and MCP accept Docker list/status/logs rows and acknowledge cle
       throw Error("Unexpected legacy wait");
     },
   };
+  const taskOutcome = { state: "ready" };
+  await invoke(who, "report", { id: f.sandbox.id, prompt_id: promptId, outcome: taskOutcome });
   const listed = (await callSharedTool(context, "list", {})) as { sandboxes: SandboxListMetadata[] };
   expect(listed.sandboxes).toHaveLength(1);
   expect(isSandboxPlacementProvider(listed.sandboxes[0]?.provider)).toBe(true);
-  expect(listed.sandboxes[0]).toMatchObject({ id: f.sandbox.id, provider: "docker" });
+  expect(listed.sandboxes[0]).toMatchObject({ id: f.sandbox.id, provider: "docker", taskOutcome });
   const parsed = parseSandboxListMetadata(listed.sandboxes);
   expect(parsed.skipped).toEqual([]);
   expect(parsed.rows[0]?.provider).toBe("docker");
@@ -805,10 +807,15 @@ test("normal API and MCP accept Docker list/status/logs rows and acknowledge cle
   expect(status).toMatchObject({
     provider: "docker",
     golden: null,
+    taskOutcome,
+    usage: { computeSeconds: expect.any(Number) },
     settled: true,
     prompt: { promptId, state: "finished" },
   });
-  expect(await callSharedTool(context, "status", { id: f.sandbox.id })).toEqual(status);
+  expect(await callSharedTool(context, "status", { id: f.sandbox.id })).toEqual({
+    ...status,
+    usage: { ...status.usage, computeSeconds: expect.any(Number) },
+  });
   const logs = (await post("logs/read", { id: f.sandbox.id, follow: true, conversationId: randomUUID() })) as {
     events: AgentEvent[];
     cursor: string;

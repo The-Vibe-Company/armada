@@ -214,7 +214,7 @@ cat > "$HOME/runner-stdin"
     for (const tool of ["sha256sum", "flock", "loginctl", "systemctl", "base64", "npm", "npx"])
       await rm(join(tools, tool));
     await writeFile(join(tools, "base64"), '#!/bin/sh\n[ "$1" = -D ] && exec /usr/bin/base64 -d\n', { mode: 0o700 });
-    await symlink("/usr/bin/shasum", join(tools, "shasum"));
+    await symlink(Bun.which("shasum")!, join(tools, "shasum"));
     await writeFile(join(tools, "uname"), '#!/bin/sh\ncase "$1" in -s) echo Darwin ;; -m) echo arm64 ;; esac\n', {
       mode: 0o700,
     });
