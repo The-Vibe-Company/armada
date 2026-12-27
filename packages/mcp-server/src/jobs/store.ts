@@ -41,17 +41,25 @@ export function dockerStopPending(sandboxId: string, generation: string, require
       and stop.kind='stop' and stop.state in ('queued','leased') ${budget})`;
 }
 
+export function durableDockerDispatchBudget(job: "j" | "launch") {
+  return `${job}.state in ('queued','leased') and ${job}.deadline_at>clock_timestamp()
+    and (${job}.attempts<${job}.max_attempts or
+      (${job}.attempts=${job}.max_attempts and ${job}.state='leased' and ${job}.lease_until>clock_timestamp()))`;
+}
+
+export function dockerLaunchBudgetSpent(job: "j" | "launch") {
+  return `(case when ${job}.outcome ? 'docker_issuer_fence' then not (${durableDockerDispatchBudget(job)})
+    else ${job}.deadline_at<=clock_timestamp() or ${job}.attempts>${job}.max_attempts end)`;
+}
+
 export function dockerLaunchDispatchAllowed(sandboxId: string, generation: string, scope: "all" | "durable" = "all") {
   const grant = scope === "durable" ? "docker_issuer_fence" : "docker_actor_epoch";
   return `not exists(select 1 from public.jobs j where j.kind='launch' and j.sandbox_id=${sandboxId}
            and j.generation=${generation} and j.outcome ? '${grant}'
-           and (j.deadline_at<=clock_timestamp() or j.attempts>j.max_attempts or j.state in ('failed','done') or not exists(
+           and (${dockerLaunchBudgetSpent("j")} or j.state in ('failed','done') or not exists(
              select 1 from public.mcp_actor_epochs e where e.org_id=j.org_id and e.user_id=j.request_owner_id
                and e.epoch::text=j.outcome->>'docker_actor_epoch')))`;
 }
-
-export const durableDockerDispatchBudget = `j.state in ('queued','leased') and j.deadline_at>clock_timestamp()
-  and (j.attempts<j.max_attempts or (j.attempts=j.max_attempts and j.state='leased' and j.lease_until>clock_timestamp()))`;
 
 export async function recordDockerEnrolment(
   tx: Sql,
@@ -66,7 +74,7 @@ export async function recordDockerEnrolment(
      from public.sandboxes s where j.id=$1 and j.kind='launch' and j.sandbox_id=$2 and j.generation=$3
        and s.id=j.sandbox_id and s.lifecycle_generation=j.generation and s.status='ready'
        and s.expires_at>clock_timestamp() and $4::timestamptz>clock_timestamp()
-       and ${durableDockerDispatchBudget} and not ${dockerStopPending("s.id", "s.lifecycle_generation")}
+       and ${durableDockerDispatchBudget("j")} and not ${dockerStopPending("s.id", "s.lifecycle_generation")}
      returning j.id`,
     [launchId, sandboxId, generation, ticketExpiry, receipt],
   );

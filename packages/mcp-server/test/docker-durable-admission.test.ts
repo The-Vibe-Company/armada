@@ -190,12 +190,12 @@ async function capacityFixture(capacity = 1, snapshot = false, generation = 7) {
       await tx.query("select 1 from docker_hosts where id=$1 for update", [hostId]);
       await admitDockerCapacity(tx, hostId, id);
     });
-  const poll = async () => {
+  const poll = async (mailbox = hosts) => {
     const hostScope = [hostToken, f.host.installationId, "4.0.0", false, undefined, 1] as const;
     const telemetry = [undefined, undefined, [], undefined] as const;
     const features = [false, false, false, true, undefined] as const;
     const support = { supportsDurableVolume: true, createBootstrap: true };
-    const reply = await hosts.pollHost(...hostScope, ...telemetry, ...features, support);
+    const reply = await mailbox.pollHost(...hostScope, ...telemetry, ...features, support);
     expect(reply.allocationBootstrap === undefined).toBe(true);
     return reply.job;
   };
@@ -1017,6 +1017,8 @@ describe("early manual Docker stop", () => {
 });
 
 describe("durable Docker launch", () => {
+  const receiptRead = "j.outcome->>'docker_enrolment' as receipt";
+
   test("a lost job commit replays the original create until the host ACK", async () => {
     const f = await launchFixture();
     await f.step("retry", true);
@@ -1079,6 +1081,198 @@ describe("durable Docker launch", () => {
     await f.step("done");
     await f.ack(intent);
     expect(await f.proof()).toEqual({ machineId: f.machineId });
+  });
+
+  test.each(["before poll", "before volume check", "after volume check"])(
+    "a final lease expiring %s fences delivery and preserves the unacknowledged enrolment",
+    async (when) => {
+      const f = await launchFixture(false);
+      const intent = await f.bootstrap();
+      await f.db.query("update jobs set attempts=max_attempts-1");
+      const last = await f.claim();
+      expect(last.attempts).toBe(last.max_attempts);
+      const offered = () =>
+        f.hosts.mayHaveWork(f.hostToken, f.host.installationId, false, [], false, false, true, true, true);
+      expect(await offered()).toBe(true);
+      const session = await f.authority.enrol(intent.bootstrap.enrolmentToken);
+      const expire = "update jobs set lease_until='-infinity' where state='leased'";
+      let checkedVolume = false;
+      const racing = createDockerHostStore(
+        {
+          ...f.sql,
+          transaction: (work) =>
+            f.store.transaction((tx) =>
+              work({
+                async query<T>(query: string, params?: unknown[]) {
+                  if (!query.includes("for share of j,issuer,owner")) return tx.query<T>(query, params);
+                  if (when === "before volume check") await tx.query(expire);
+                  const result = await tx.query<T>(query, params);
+                  if (when === "after volume check") await tx.query(expire);
+                  checkedVolume = true;
+                  return result;
+                },
+              }),
+            ),
+        },
+        ENCRYPTION_KEY,
+      );
+      if (when === "before poll") await f.db.query(expire);
+      expect((await f.poll(racing))?.operation).toBeUndefined();
+      expect(checkedVolume).toBe(when !== "before poll");
+      expect(await offered()).toBe(false);
+      const { rows } = await f.db.query(`select j.outcome ? 'docker_enrolment' as enrolled,
+        j.deadline_at>clock_timestamp() as live, b.outcome, b.cancelled_at
+        from jobs j join docker_host_jobs b on b.bound_sandbox_id=j.sandbox_id where b.bound_operation='bootstrap'`);
+      expect(rows).toEqual([{ enrolled: true, live: true, outcome: null, cancelled_at: null }]);
+      expect(await f.jobs.inspect(last, f.worker)).toBe("lost");
+      await f.step("done");
+      expect((await f.authority.checkSession(session.runtimeToken, session.epoch)).scope.sandboxId).toBe(f.id);
+      await f.ack(intent);
+    },
+  );
+
+  test("a queued durable create at the attempt limit yields to an ordinary create at the same limit", async () => {
+    const f = await launchFixture(false);
+    await f.step();
+    await f.db.query("update docker_hosts set max_sandboxes=2");
+    const ordinary = await f.ordinary();
+    await f.handoff(ordinary.id);
+    await f.db.query("update jobs set attempts=max_attempts");
+    expect((await f.poll())?.request.sandboxId).toBe(ordinary.id);
+    const { rows } = await f.db.query("select outcome,cancelled_at from docker_host_jobs where bound_sandbox_id=$1", [
+      f.id,
+    ]);
+    expect(rows).toEqual([{ outcome: null, cancelled_at: null }]);
+  });
+
+  type LaunchFixture = Awaited<ReturnType<typeof launchFixture>>;
+  async function interruptObservation(f: LaunchFixture, job: Job, read: string, occurrence = 1) {
+    let interrupted = false;
+    const interrupt = () => {
+      interrupted = true;
+      throw new Error("interrupted");
+    };
+    const database = bunLikeSql(f.db, (query) => {
+      if (read !== "begin" && read !== "commit" && query.includes(read) && --occurrence === 0) interrupt();
+    });
+    const result = await f.run(job, {
+      ...database,
+      async transaction(work) {
+        if (read === "begin") interrupt();
+        const result = await database.transaction!(work);
+        if (read === "commit") interrupt();
+        return result;
+      },
+    });
+    expect(interrupted).toBe(true);
+    return result;
+  }
+
+  async function reconcileObservation(f: LaunchFixture, job: Job, result: JobResult) {
+    expect(await f.jobs.complete(job, f.worker, result)).toBe(true);
+    const queued = await f.db.query(`select s.status,j.state,j.attempts,j.outcome ? 'docker_enrolment' as enrolled
+      from sandboxes s join jobs j on j.sandbox_id=s.id`);
+    expect(queued.rows).toEqual([{ status: "ready", state: "queued", attempts: job.attempts, enrolled: true }]);
+    expect(result.status).toBe("retry");
+    expect((await f.poll())?.operation).toBeUndefined();
+    const next = await f.claim();
+    expect(next.id).toBe(job.id);
+    expect(await f.jobs.inspect(next, f.worker)).toBe("reconcile");
+    const recovered = await f.run(next);
+    expect(recovered.status).toBe("done");
+    expect(await f.jobs.complete(next, f.worker, recovered)).toBe(true);
+    const { rows } = await f.db.query(`select s.status,j.state,
+      (select count(*)::int from docker_host_jobs where cancelled_at is null) as intents,
+      (select count(*)::int from sandbox_transitions where to_status='ready') as publications
+      from sandboxes s join jobs j on j.sandbox_id=s.id`);
+    expect(rows).toEqual([{ status: "ready", state: "done", intents: 2, publications: 1 }]);
+  }
+
+  test.each([
+    ["transaction admission", "attempts", "begin"],
+    ["actor lookup", "last attempt", "from public.durable_agents where id=$1"],
+    ["machine lookup", "attempts", "select daemon_generation from public.docker_machine_bindings"],
+    ["receipt lookup", "deadline", receiptRead],
+    ["read-only commit", "deadline", "commit"],
+  ] as const)("an unavailable %s recovers without dispatch", async (_, bound, read) => {
+    const f = await launchFixture(false);
+    const boot = await f.bootstrap();
+    const session = await f.authority.enrol(boot.bootstrap.enrolmentToken);
+    if (bound === "deadline") await f.db.query("update jobs set deadline_at='-infinity'");
+    else await f.db.query("update jobs set attempts=max_attempts-$1", [bound === "last attempt" ? 1 : 0]);
+    const job = await f.claim();
+    expect(await f.jobs.inspect(job, f.worker)).toBe(bound === "last attempt" ? "dispatch" : "reconcile");
+    await reconcileObservation(f, job, await interruptObservation(f, job, read));
+    expect((await f.authority.checkSession(session.runtimeToken, session.epoch)).scope.sandboxId).toBe(f.id);
+  });
+
+  const claimRead = "select case when j.generation is not null";
+  test.each([
+    ["initial claim check", claimRead, 1],
+    ["machine lookup", "select daemon_generation from public.docker_machine_bindings", 1],
+    ["create evidence lookup", 'd.generation as "backingGeneration"', 1],
+    ["existing ticket lookup", "then enrolment_hash end as binding", 1],
+    ["bootstrap authority", "for share of j,issuer,owner", 2],
+    ["pending claim check", claimRead, 3],
+    ["read-only commit", "commit", 1],
+  ] as const)("enrolment after an interrupted %s survives final settlement", async (_, read, occurrence) => {
+    const f = await launchFixture(false);
+    const boot = await f.bootstrap(true);
+    await f.step("retry", true);
+    const job = await f.claim();
+    expect(job.attempts).toBe(job.max_attempts);
+    const result = await interruptObservation(f, job, read, occurrence);
+    const session = await f.authority.enrol(boot.bootstrap.enrolmentToken);
+    await reconcileObservation(f, job, result);
+    expect((await f.authority.checkSession(session.runtimeToken, session.epoch)).scope.sandboxId).toBe(f.id);
+  });
+
+  test("an observation retry cannot restore a receipt cancelled before requeue", async () => {
+    const f = await launchFixture(false);
+    const boot = await f.bootstrap();
+    await f.authority.enrol(boot.bootstrap.enrolmentToken);
+    await f.db.query("update jobs set attempts=max_attempts");
+    const job = await f.claim();
+    const interrupted = bunLikeSql(f.db, (query) => {
+      if (query.includes(receiptRead)) throw new Error("interrupted");
+    });
+    const result = await f.run(job, interrupted);
+    expect(result.status).toBe("retry");
+    await f.store.transaction((tx) => cancelDockerLaunchMailbox(tx, f.id, "1"));
+    expect(await f.jobs.complete(job, f.worker, result)).toBe(true);
+    await f.ack(boot);
+    await f.step("fail");
+    expect((await f.db.query("select status from sandboxes")).rows).toEqual([{ status: "failed" }]);
+  });
+
+  test("an interrupted confirmation leaves the original job recoverable after lease loss", async () => {
+    const f = await launchFixture(false);
+    await f.authority.enrol((await f.bootstrap()).bootstrap.enrolmentToken);
+    await f.db.query("update jobs set deadline_at='-infinity'");
+    const job = await f.claim();
+    const observed = await f.run(job);
+    expect(observed.status).toBe("done");
+    const failure = new Error("interrupted");
+    const interrupted = bunLikeSql(f.db, (query) => {
+      if (query.includes(receiptRead)) throw failure;
+    });
+    const jobs = createJobsStore(interrupted, ENCRYPTION_KEY);
+    await expect(jobs.complete(job, f.worker, observed)).rejects.toBe(failure);
+    expect(await f.jobs.inspect(job, f.worker)).toBe("reconcile");
+    await f.db.query("update jobs set lease_until='-infinity'");
+    expect((await f.poll())?.operation).toBeUndefined();
+    await f.step("done");
+    expect((await f.db.query("select status from sandboxes")).rows).toEqual([{ status: "ready" }]);
+  });
+
+  test("a queued launch with no attempts left denies bootstrap reporting and enrolment", async () => {
+    const f = await launchFixture(false);
+    const ticket = (await f.bootstrap()).bootstrap.enrolmentToken;
+    await f.db.query("update jobs set attempts=max_attempts");
+    await expect(f.authority.withBootstrap(ticket, async () => true)).rejects.toThrow("runtime_enrolment_denied");
+    await expect(f.authority.enrol(ticket).then(() => undefined)).rejects.toThrow("runtime_enrolment_denied");
+    await f.step("fail");
+    expect((await f.db.query("select status from sandboxes")).rows).toEqual([{ status: "failed" }]);
   });
 
   test.each([
