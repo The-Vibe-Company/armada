@@ -13,6 +13,7 @@ import { isUuid } from "@/lib/action";
 import type { BillingAccountMetadata } from "@/lib/billing-account";
 import { boundedEnrichment } from "@/lib/bounded-enrichment";
 import { ControlError, createControlClient } from "@/lib/control";
+import { classifyDurableBacking, type DurableBackingState } from "@/lib/durable-backing";
 import { mcpUrl } from "@/lib/env";
 import { parseSandboxListMetadata, type SandboxListMetadata, type SkippedSandboxRow } from "@/lib/sandbox-access";
 import { costOfRow } from "@/lib/sandbox-cost";
@@ -24,6 +25,13 @@ import { requireViewer, type Viewer } from "./viewer";
 // Explicit JWT projection: schema additions must be reviewed before becoming dashboard data.
 const SANDBOXES_COLUMNS =
   "id,golden_id,org_id,owner_id,harness,status,conversation_ids,created_at,stopped_at,deleted_at,status_reason,model,reasoning_effort,provider,provider_sandbox_id,visibility,source_golden_visibility,access_owner_id,mcp_generation,repository_dir,requested_ttl_seconds,effective_ttl_seconds,expires_at,lifecycle_generation,last_observed_at,lifecycle_error,reconcile_after,stop_requested_at,activity_lease_id,activity_until,reconcile_lease,reconcile_lease_until,credential_id,credential_version,machine_size,resource_project,resource_sampling_claim_id,resource_sampling_after,resource_sampling_generation,orchestrator_native_generation,task_outcome,pull_requests,task_prompt_id,preservation_note,usage_runtime_seconds,usage_running_since,usage_turns,skills,stop_generation,preservation_stop_generation,application_secret_tainted,boat_runtime,docker_host_id,docker_installation_id,docker_generation,docker_image,runtime_transport,docker_snapshot_id";
+const SANDBOX_DETAIL_PROJECTION = `${SANDBOXES_COLUMNS},durable_agent_sandboxes(sandbox_id)`;
+
+function isDurableEmbedError(error: { code?: string | null; message?: string | null; details?: string | null }) {
+  return (
+    error.code === "PGRST200" || `${error.message ?? ""} ${error.details ?? ""}`.includes("durable_agent_sandboxes")
+  );
+}
 
 /** The listed metadata of one sandbox of the selected organization, or null when the server lists no such sandbox. */
 export async function getSandboxMetadata(supabase: Supabase, id: string): Promise<SandboxListMetadata | null> {
@@ -70,21 +78,40 @@ export type SandboxDetail = Omit<
   | "stop_when_work_merged"
   | "idle_stop_seconds"
   | "transition_context"
-> & { harness: Harness; publicStatus: Sandbox["status"] };
+> & { harness: Harness; publicStatus: Sandbox["status"]; durableBacking: DurableBackingState };
 
 /** The interior row. Row level security returns it only to its owner or a current organization admin. */
 export async function getSandbox(supabase: Supabase, id: string): Promise<SandboxDetail | null> {
   const selected = await selectedOrganization();
   if (!selected) return null;
   const orgId = selected.org.id;
-  const [{ data, error }, readiness] = await Promise.all([
-    supabase.from("sandboxes").select(SANDBOXES_COLUMNS).eq("id", id).eq("org_id", orgId).maybeSingle(),
+  const [interior, readiness] = await Promise.all([
+    supabase.from("sandboxes").select(SANDBOX_DETAIL_PROJECTION).eq("id", id).eq("org_id", orgId).maybeSingle(),
     supabase.rpc("sandbox_detail_status", { target_id: id, target_org: orgId }),
   ]);
-  if (error) throw new Error(error.message);
   if (readiness.error) throw new Error(readiness.error.message);
-  if (!data || !isHarness(data.harness) || readiness.data === null) return null;
-  return { ...data, harness: data.harness, publicStatus: readiness.data };
+  let row: Omit<SandboxDetail, "harness" | "publicStatus" | "durableBacking"> & { harness: string };
+  let durableBacking: DurableBackingState;
+  if (interior.error) {
+    if (!isDurableEmbedError(interior.error)) throw new Error(interior.error.message);
+    const fallback = await supabase
+      .from("sandboxes")
+      .select(SANDBOXES_COLUMNS)
+      .eq("id", id)
+      .eq("org_id", orgId)
+      .maybeSingle();
+    if (fallback.error) throw new Error(fallback.error.message);
+    if (!fallback.data) return null;
+    row = fallback.data;
+    durableBacking = "unknown";
+  } else {
+    if (!interior.data) return null;
+    durableBacking = classifyDurableBacking(interior.data.id, interior.data as Record<string, unknown>);
+    const { durable_agent_sandboxes: _, ...stripped } = interior.data;
+    row = stripped;
+  }
+  if (!isHarness(row.harness) || readiness.data === null) return null;
+  return { ...row, harness: row.harness, publicStatus: readiness.data, durableBacking };
 }
 
 export async function getDockerSandboxDetail(viewer: Viewer, sandbox: SandboxDetail) {

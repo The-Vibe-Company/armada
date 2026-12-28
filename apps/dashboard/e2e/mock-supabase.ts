@@ -76,6 +76,7 @@ type State = {
   goldens: Row[];
   hiddenSnapshot: string;
   sandboxes: Row[];
+  durable_agent_sandboxes: Row[];
   hideSandboxInventory: boolean;
   credentials: Row[];
   github_connections: Row[];
@@ -189,7 +190,18 @@ function seed(): State {
         ...sandbox(id(32), "bx_bob_secret", id(22), BOB, "claude", "ready", "2026-11-08T10:03:00.000Z"),
         visibility: "private",
       },
+      {
+        ...sandbox(id(33), "docker_durable_backing", "", ALICE, "codex", "ready", "2026-11-08T10:02:00.000Z"),
+        provider: "docker",
+        boat_id: null,
+        golden_id: null,
+        credential_id: null,
+        application_secret_tainted: true,
+        docker_host_id: LARGE_HOST,
+        runtime_transport: "dialout",
+      },
     ],
+    durable_agent_sandboxes: [{ sandbox_id: id(33), actor_id: id(3300), org_id: ACME, generation: 1, created_at: now }],
     credentials: [
       {
         id: id(40),
@@ -835,6 +847,8 @@ function visibleRows(table: string, userId: string): Row[] {
       // As in the #680 contract: the raw row is the interior, read only by its owner or a current admin. Legacy
       // visibility and the source golden take no part.
       return state.sandboxes.filter((row) => canOpenSandbox(row, userId));
+    case "durable_agent_sandboxes":
+      return state.durable_agent_sandboxes.filter((row) => isMember(row.org_id, userId));
     case "credentials":
       return state.credentials.filter((row) =>
         row.scope === "user" ? row.owner_id === userId : isMember(row.owner_id, userId),
@@ -854,13 +868,17 @@ function canOpenSandbox(row: Row, userId: string): boolean {
  * `public.sandbox_list_metadata()` of the #680 contract: every sandbox of the caller's current organizations, as the
  * exact `SandboxListMetadata` allowlist, whoever owns it and whatever its legacy visibility or golden.
  */
-function sandboxListMetadata(userId: string, orgId?: string): Row[] {
+function sandboxListMetadata(userId: string, orgId?: string, includeDurable = false): Row[] {
   if (state.hideSandboxInventory) return [];
   // As PostgREST serializes timestamptz.
   const at = (value: unknown) =>
     typeof value === "string" ? new Date(value).toISOString().replace(/(?:\.000)?Z$/, "+00:00") : null;
+  const durableIds = includeDurable ? null : new Set(state.durable_agent_sandboxes.map((row) => row.sandbox_id));
   return state.sandboxes
-    .filter((row) => (orgId === undefined || row.org_id === orgId) && isMember(row.org_id, userId))
+    .filter(
+      (row) =>
+        (orgId === undefined || row.org_id === orgId) && isMember(row.org_id, userId) && !durableIds?.has(row.id),
+    )
     .map((row) => {
       const open = canOpenSandbox(row, userId);
       const effective = (row.machine_size as { effective?: unknown } | null | undefined)?.effective;
@@ -1198,7 +1216,7 @@ async function rest(request: Request, url: URL): Promise<Response> {
     if (limit !== undefined && (!Number.isInteger(limit) || limit < 0)) {
       return pgError({ status: 400, code: "2201W", message: "LIMIT must be a nonnegative integer" });
     }
-    const rows = sandboxListMetadata(userId)
+    const rows = sandboxListMetadata(userId, undefined, target_id != null)
       .filter(
         (row) =>
           row.orgId === target_org &&
@@ -1237,14 +1255,17 @@ async function rest(request: Request, url: URL): Promise<Response> {
       }
     }
     const goldenEmbed = "goldens!sandboxes_golden_id_fkey(name)";
-    const embedGolden = table === "sandboxes" && select?.split(",").includes(goldenEmbed);
+    const durableEmbed = "durable_agent_sandboxes(sandbox_id)";
+    const selectedCols = select?.split(",").map((column) => column.trim()) ?? [];
+    const embedGolden = table === "sandboxes" && selectedCols.includes(goldenEmbed);
+    const embedDurable = table === "sandboxes" && selectedCols.includes(durableEmbed);
     const filters = new URLSearchParams(url.searchParams);
     const goldenOrg = embedGolden ? filters.get("goldens.org_id") : null;
     if (embedGolden) filters.delete("goldens.org_id");
     const membersEmbed = "members!inner(role)";
     const memberUser = filters.get("members.user_id");
     const membersByOrg =
-      table === "orgs" && select?.split(",").includes(membersEmbed)
+      table === "orgs" && selectedCols.includes(membersEmbed)
         ? new Map(
             visibleRows("members", userId)
               .filter((row) => memberUser === null || memberUser === `eq.${row.user_id}`)
@@ -1265,14 +1286,12 @@ async function rest(request: Request, url: URL): Promise<Response> {
     const offset = Number(url.searchParams.get("offset") ?? 0);
     const limit = url.searchParams.get("limit");
     rows = rows.slice(offset, limit ? offset + Number(limit) : undefined);
-    const embed = membersByOrg ? membersEmbed : embedGolden ? goldenEmbed : null;
-    const columns =
-      embed && select
-        ? select
-            .split(",")
-            .filter((column) => column !== embed)
-            .join(",")
-        : select;
+    const embeds = new Set([
+      ...(membersByOrg ? [membersEmbed] : []),
+      ...(embedGolden ? [goldenEmbed] : []),
+      ...(embedDurable ? [durableEmbed] : []),
+    ]);
+    const columns = embeds.size > 0 && select ? selectedCols.filter((column) => !embeds.has(column)).join(",") : select;
     const goldens = new Map(
       embedGolden
         ? visibleRows("goldens", userId)
@@ -1280,10 +1299,20 @@ async function rest(request: Request, url: URL): Promise<Response> {
             .map((row) => [row.id, { name: row.name }])
         : [],
     );
+    const durableLinks = new Map(
+      embedDurable
+        ? visibleRows("durable_agent_sandboxes", userId).map((row) => [row.sandbox_id, { sandbox_id: row.sandbox_id }])
+        : [],
+    );
     const projected = rows.map((row) => {
       const result = project(table, row, columns);
+      if ("status" in result && "code" in result && "message" in result) return result;
       if (membersByOrg) return { ...result, members: [membersByOrg.get(row.id)] };
-      return embedGolden ? { ...result, goldens: goldens.get(row.golden_id) ?? null } : result;
+      return {
+        ...result,
+        ...(embedGolden ? { goldens: goldens.get(row.golden_id) ?? null } : {}),
+        ...(embedDurable ? { durable_agent_sandboxes: durableLinks.get(row.id) ?? null } : {}),
+      };
     });
     const failure = projected.find((row) => "status" in row && "code" in row && "message" in row) as Fail | undefined;
     if (failure) return pgError(failure);
