@@ -1833,6 +1833,88 @@ test("workspace execution timestamps are logged only for freshly committed event
       },
     ]);
     expect(JSON.stringify(allLines)).not.toContain("not-for-logs");
+
+    await f.db.query("update sandboxes set status='running',task_prompt_id='prompt-a' where id=$1", [f.id]);
+    const lifecycle = async () => ({
+      status: (await f.db.query<{ status: string }>("select status from sandboxes where id=$1", [f.id])).rows[0]
+        ?.status,
+      transitions: (
+        await f.db.query<{ count: number }>(
+          "select count(*)::int as count from sandbox_transitions where sandbox_id=$1",
+          [f.id],
+        )
+      ).rows[0]?.count,
+    });
+    const lifecycleBefore = await lifecycle();
+    const postRollbackTiming = { prepareMs: 6, startMs: 7, runMs: 8, drainMs: 9, finalizeMs: 10 };
+    const postInsertBatch = [
+      {
+        sequence: 5,
+        event: {
+          id: "terminal-after-insert",
+          kind: "prompt",
+          status: "finished",
+          promptId: "prompt-a",
+          text: "",
+          at: 49_000,
+        },
+      },
+      {
+        sequence: 6,
+        event: {
+          ...f.other(`workspace_workspace_${active.epoch}_repository_1_1_finished`),
+          at: 50_000,
+          type: "armada/workspaceStep",
+          data: {
+            phase: "repository",
+            index: 1,
+            attempt: 1,
+            status: "finished",
+            extra: "not-for-logs",
+            timing: postRollbackTiming,
+          },
+        },
+      },
+    ] satisfies { sequence: number; event: AgentEvent }[];
+    await f.db.exec(`create function fail_runtime_usage() returns trigger language plpgsql as $$
+      begin
+        if (select count(*) from public.runtime_events where sandbox_id = new.id) = 6 then
+          raise exception 'synthetic storage failure';
+        end if;
+        return new;
+      end $$;
+      create trigger fail_runtime_usage before update of usage_turns on sandboxes for each row execute function fail_runtime_usage();`);
+    expect((await f.publish(active, postInsertBatch)).status).toBe(503);
+    expect(await f.rows()).toHaveLength(4);
+    expect(await lifecycle()).toEqual(lifecycleBefore);
+    expect(logged()).toEqual(allLines);
+
+    await f.db.exec("drop trigger fail_runtime_usage on sandboxes; drop function fail_runtime_usage()");
+    const committed = await f.publish(active, postInsertBatch);
+    expect(committed.status).toBe(200);
+    expect(await committed.json()).toEqual({ acknowledgedSequence: 6 });
+    expect(await f.rows()).toHaveLength(6);
+    expect(await lifecycle()).toEqual({ status: "ready", transitions: (lifecycleBefore.transitions ?? 0) + 1 });
+    const committedLines = [
+      ...allLines,
+      {
+        event: "runtime_workspace_execution",
+        sandboxId: f.id,
+        epoch: active.epoch,
+        commandId: `workspace_${active.epoch}_repository_1_1`,
+        stage: "finished",
+        runtimeAtMs: 50_000,
+        timing: postRollbackTiming,
+      },
+    ];
+    expect(logged()).toEqual(committedLines);
+    expect(JSON.stringify(logged())).not.toContain("not-for-logs");
+
+    const duplicate = await f.publish(active, postInsertBatch);
+    expect(duplicate.status).toBe(200);
+    expect(await duplicate.json()).toEqual({ acknowledgedSequence: 6 });
+    expect(await f.rows()).toHaveLength(6);
+    expect(logged()).toEqual(committedLines);
   } finally {
     info.mockRestore();
     await f.close();
