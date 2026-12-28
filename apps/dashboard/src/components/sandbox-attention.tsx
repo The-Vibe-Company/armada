@@ -14,6 +14,7 @@ import { Button } from "@/components/ui/button";
 import { viewerGateway } from "@/lib/data/gateway";
 import type { SandboxDetail } from "@/lib/data/sandboxes";
 import { listMemberships, type Viewer } from "@/lib/data/viewer";
+import { hostDrivingRefusal } from "@/lib/durable-backing";
 import { parseEventPage } from "@/lib/events";
 import { GatewayError } from "@/lib/gateway";
 import { preservationView } from "@/lib/outcome";
@@ -117,6 +118,7 @@ export async function SandboxAttention({
         dismissed={false}
       />
     );
+    if (hostDrivingRefusal(sandbox)) action = null;
   } else if (view.attention === "expiring") {
     title = `${view.expiry?.text ?? "Little time left"} and the agent is still working.`;
     const { extendLifetime } = capabilities(sandbox.provider);

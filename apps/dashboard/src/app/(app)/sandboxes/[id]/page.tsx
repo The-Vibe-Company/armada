@@ -52,6 +52,7 @@ import { selectedOrganization } from "@/lib/data/selected-org";
 import { displayUser, memberDirectory, requireViewer, type Viewer } from "@/lib/data/viewer";
 import { sandboxHostLabel } from "@/lib/docker-hosts";
 import { type DockerSandboxControls, dockerImageLabel, dockerSandboxControls } from "@/lib/docker-launch";
+import { hostDrivingRefusal } from "@/lib/durable-backing";
 import { mcpUrl } from "@/lib/env";
 import { isActiveStatus } from "@/lib/events";
 import { DOCKER_HOST_LABEL, HARNESS_LABELS, sandboxProviderLabel } from "@/lib/labels";
@@ -518,7 +519,13 @@ async function DockerConversationSection({
       </Alert>
     );
   }
-  return <ThreadConversation sandbox={sandbox} configured={configured} composerUnavailable={reasons.followupPrompts} />;
+  return (
+    <ThreadConversation
+      sandbox={sandbox}
+      configured={configured}
+      composerUnavailable={hostDrivingRefusal(sandbox) ?? reasons.followupPrompts}
+    />
+  );
 }
 
 function DockerSandbox({
@@ -537,11 +544,12 @@ function DockerSandbox({
   ownerCanChange: boolean;
 }) {
   const configured = mcpUrl() !== null;
+  const drivingRefusal = hostDrivingRefusal(sandbox);
   const lifecycle = readLifecycle(sandbox);
   const life = lifecycleView(sandbox.status, lifecycle, new Date());
   const controls = readDockerLaunchOption().then(dockerSandboxControls);
   const dockerDetail = getDockerSandboxDetail(viewer, sandbox);
-  const relayEligible = configured && isSandboxRelayEligible(sandbox);
+  const relayEligible = configured && !drivingRefusal && isSandboxRelayEligible(sandbox);
   const relayInitialStatus = sandbox.stop_requested_at ? "stopping" : sandbox.publicStatus;
   return (
     <ThreadLayout
@@ -584,11 +592,13 @@ function DockerSandbox({
             <SandboxCostSection sandbox={sandbox} accounts={accounts} />
           </Suspense>
           <SandboxSkillsAndTools sandbox={sandbox} />
-          {configured && (sandbox.publicStatus === "ready" || sandbox.publicStatus === "running") && (
-            <Suspense fallback={null}>
-              <DockerCommandSection sandbox={sandbox} controls={controls} />
-            </Suspense>
-          )}
+          {configured &&
+            !drivingRefusal &&
+            (sandbox.publicStatus === "ready" || sandbox.publicStatus === "running") && (
+              <Suspense fallback={null}>
+                <DockerCommandSection sandbox={sandbox} controls={controls} />
+              </Suspense>
+            )}
         </>
       }
     >

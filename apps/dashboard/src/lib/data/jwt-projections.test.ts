@@ -27,8 +27,14 @@ function database(row: Record<string, unknown>) {
     maybeSingle: async () => ({ data: project(), error: null }),
   };
   function project() {
+    const selected = columns.split(",").map((column) => column.trim());
     return Object.fromEntries(
-      Object.entries(row).filter(([key]) => columns === "*" || columns.split(",").includes(key)),
+      Object.entries(row).filter(
+        ([key]) =>
+          columns === "*" ||
+          selected.includes(key) ||
+          (key === "durable_agent_sandboxes" && selected.includes("durable_agent_sandboxes(sandbox_id)")),
+      ),
     );
   }
   return {
@@ -48,7 +54,8 @@ describe("dashboard JWT projections", () => {
     ["sandbox interior", (db: Supabase) => getSandbox(db, "sandbox_id"), true],
   ] as const) {
     test(`${name} preserves readable data without implicitly fetching new columns`, async () => {
-      const details = name === "sandbox interior" ? { harness: "antigravity", status: "ready" } : {};
+      const details =
+        name === "sandbox interior" ? { harness: "antigravity", status: "ready", durable_agent_sandboxes: null } : {};
       const db = database({
         id: "row_id",
         org_id: "selected_org",
@@ -62,12 +69,28 @@ describe("dashboard JWT projections", () => {
         id: "row_id",
         org_id: "selected_org",
         created_at: "created_time",
-        ...details,
-        ...(name === "sandbox interior" ? { publicStatus: "failed" } : {}),
+        ...(name === "sandbox interior"
+          ? { harness: "antigravity", status: "ready", publicStatus: "failed", durableBacking: "ordinary" }
+          : {}),
       });
+      expect(row).not.toHaveProperty("durable_agent_sandboxes");
       expect(db.filters).toContainEqual(["org_id", "selected_org"]);
     });
   }
+
+  test("sandbox interior classifies durable, ordinary and unknown embeds without exposing the raw join", async () => {
+    const base = { id: "sandbox_id", org_id: "selected_org", harness: "codex", status: "ready" };
+    for (const [extra, expected] of [
+      [{ durable_agent_sandboxes: { sandbox_id: "sandbox_id" } }, "durable"],
+      [{}, "unknown"],
+      [{ durable_agent_sandboxes: { sandbox_id: "other_id" } }, "unknown"],
+      [{ durable_agent_sandboxes: [{ sandbox_id: "sandbox_id" }] }, "unknown"],
+    ] as const) {
+      const result = await getSandbox(database({ ...base, ...extra }).client, "sandbox_id");
+      expect(result?.durableBacking).toBe(expected);
+      expect(result).not.toHaveProperty("durable_agent_sandboxes");
+    }
+  });
 
   test("sandbox interior omits rows with an unknown harness", async () => {
     const db = database({ id: "sandbox_id", org_id: "selected_org", harness: "unknown-harness" });

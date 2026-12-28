@@ -41,6 +41,7 @@ import { listSelectedVault } from "@/lib/data/variables";
 import { requireViewer } from "@/lib/data/viewer";
 import { dockerHarnesses, dockerLaunchBlocker, dockerUnavailable } from "@/lib/docker-launch";
 import { snapshotLaunchEnabled } from "@/lib/docker-snapshots";
+import { hostDrivingRefusal } from "@/lib/durable-backing";
 import { mcpUrl } from "@/lib/env";
 import { GatewayError } from "@/lib/gateway";
 import { goldenLaunchReadiness, goldenRowState, providerCapacity } from "@/lib/golden-form";
@@ -93,6 +94,8 @@ export async function execSandbox(_previous: ActionResult | null, data: FormData
   if (!isUuid(id) || !command) return fail("Enter a command.");
   const target = await gatewayFor(id);
   if (target.error) return target.error;
+  const refusal = hostDrivingRefusal(target.sandbox);
+  if (refusal) return fail(refusal);
   try {
     const result = await target.gateway.exec(id, command, 30);
     if (!result || typeof result !== "object")
@@ -123,6 +126,8 @@ export async function mintRelayTicket(sandboxId: string, input: RelayTicketReque
       error: "Application-secret exposed sandboxes do not allow relay.",
       code: "forbidden" as const,
     };
+  const refusal = hostDrivingRefusal(target.sandbox);
+  if (refusal) return { ok: false as const, error: refusal, code: "forbidden" as const };
   try {
     const ticket = await target.gateway.relayTicket(sandboxId, { ...parsed.data, org: target.sandbox.org_id });
     return { ok: true as const, ticket };
@@ -207,6 +212,8 @@ export async function sendToSandbox(_previous: ActionResult | null, data: FormDa
   if (modelChange(modelFields(data)) === "incomplete") return fail(INCOMPLETE_MODEL);
   const target = await gatewayFor(id);
   if (target.error) return target.error;
+  const refusal = hostDrivingRefusal(target.sandbox);
+  if (refusal) return fail(refusal);
   let override: SendArgs = {};
   const requestId = formString(data, SEND_KEY_FIELD);
   if (!isUuid(requestId)) return fail("That request is not valid. Reload the page and send it again.");
@@ -242,6 +249,8 @@ export async function steerSandbox(_previous: ActionResult | null, data: FormDat
   if (modelChange(modelFields(data)) !== "none") return fail(STEER_KEEPS_MODEL);
   const target = await gatewayFor(id);
   if (target.error) return target.error;
+  const refusal = hostDrivingRefusal(target.sandbox);
+  if (refusal) return fail(refusal);
   let receipt: unknown;
   try {
     receipt = await target.gateway.steer(id, text);
@@ -260,6 +269,8 @@ export async function interruptSandbox(_previous: ActionResult | null, data: For
   if (!isUuid(id)) return fail("That request is not valid.");
   const target = await gatewayFor(id);
   if (target.error) return target.error;
+  const refusal = hostDrivingRefusal(target.sandbox);
+  if (refusal) return fail(refusal);
   try {
     await target.gateway.interrupt(id);
   } catch (error) {
