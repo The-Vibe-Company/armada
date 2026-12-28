@@ -10,12 +10,14 @@ export const UNKNOWN_HOST_DRIVING_REFUSAL =
   "This sandbox's durable agent backing could not be verified. Commands, direct messages, and relay access are disabled here.";
 
 export function classifyDurableBacking(sandboxId: string, row: Record<string, unknown>) {
-  if (!sandboxId || !Object.hasOwn(row, "durable_agent_sandboxes")) return "unknown" as DurableBackingState;
+  let state: DurableBackingState = "unknown";
+  if (!sandboxId || !Object.hasOwn(row, "durable_agent_sandboxes")) return state;
   const link = row.durable_agent_sandboxes;
-  if (link === null) return "ordinary" as DurableBackingState;
-  if (typeof link !== "object" || Array.isArray(link) || !Object.hasOwn(link, "sandbox_id"))
-    return "unknown" as DurableBackingState;
-  return ((link as Record<string, unknown>).sandbox_id === sandboxId ? "durable" : "unknown") as DurableBackingState;
+  if (link === null) state = "ordinary";
+  else if (typeof link === "object" && !Array.isArray(link) && Object.hasOwn(link, "sandbox_id")) {
+    if ((link as Record<string, unknown>).sandbox_id === sandboxId) state = "durable";
+  }
+  return state;
 }
 
 export function hostDrivingRefusal(sandbox: {

@@ -1,4 +1,4 @@
-import { afterAll, afterEach, expect, mock, spyOn, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, expect, mock, spyOn, test } from "bun:test";
 import { type ComponentType, lazy, Suspense, useContext } from "react";
 import { act, create, type ReactTestRenderer } from "react-test-renderer";
 import { SandboxPorts } from "./sandbox-ports";
@@ -9,7 +9,18 @@ Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
 type MintResult =
   | { ok: true; ticket: { ticket: string; wsUrl: string; expiresAt: string; bootstrapUrl?: string } }
   | { ok: false; error: string };
-let mintImpl: (sandboxId: string, input: unknown) => Promise<MintResult> = async () => ({ ok: false, error: "unset" });
+type MintFn = (sandboxId: string, input: unknown) => Promise<MintResult>;
+const realDynamic = (await import("next/dynamic")).default;
+const realMint = (await import("@/app/actions/sandboxes")).mintRelayTicket as MintFn;
+let mintImpl: MintFn = realMint;
+let useStubDynamic = false;
+beforeAll(() => {
+  mintImpl = async () => ({ ok: false, error: "unset" });
+});
+afterAll(() => {
+  mintImpl = realMint;
+  useStubDynamic = false;
+});
 
 const xtermLog = { constructed: 0, fitCalls: 0, focusCalls: 0, disposeCalls: 0 };
 const webgl = { supported: true, disposed: 0, loseContext: undefined as (() => void) | undefined };
@@ -21,6 +32,8 @@ mock.module("next/dynamic", () => ({
     loader: () => Promise<ComponentType<P> | { default: ComponentType<P> }>,
     opts?: { loading?: () => unknown },
   ) => {
+    if (!useStubDynamic)
+      return (realDynamic as unknown as (l: typeof loader, o?: typeof opts) => ComponentType<P>)(loader, opts);
     const Lazy = lazy(() =>
       loader().then((mod) => ({ default: ("default" in mod ? mod.default : mod) as ComponentType<P> })),
     );
@@ -82,16 +95,16 @@ mock.module("@xterm/xterm", () => ({
     };
   },
 }));
-const realMintRelayTicket = (await import("@/app/actions/sandboxes")).mintRelayTicket;
 mock.module("@/app/actions/sandboxes", () => ({
   mintRelayTicket: (sandboxId: string, input: unknown) => mintImpl(sandboxId, input),
 }));
-afterAll(() => {
-  mintImpl = realMintRelayTicket as typeof mintImpl;
-});
 /* oxlint-enable landmines-testing/no-test-doubles */
 
-const { SandboxDetailsPanel } = await import("./sandbox-details-panel");
+useStubDynamic = true;
+const isolatedPanel = "./sandbox-details-panel?sandbox-ports-isolated";
+const { SandboxDetailsPanel } = (await import(isolatedPanel).finally(() => {
+  useStubDynamic = false;
+})) as typeof import("./sandbox-details-panel");
 
 const orig = {
   window: globalThis.window,

@@ -126,18 +126,12 @@ test("inventory includes safe private metadata and masks interiors for members",
 test("fixture models durable_agent_sandboxes LEFT 1:1 embed with matching object, explicit null, and list exclusion", async () => {
   const [alice, bob, carol] = await Promise.all([fixtureClient("alice"), fixtureClient("bob"), fixtureClient("carol")]);
   const durableId = id(33);
-  const read = (c: typeof alice.client, sid: string, org: string) =>
-    c
-      .from("sandboxes")
-      .select("id,provider,visibility,access_owner_id,docker_host_id,durable_agent_sandboxes(sandbox_id)")
-      .eq("id", sid)
-      .eq("org_id", org)
-      .maybeSingle()
-      .then((r) => r.data);
-  const byId = (c: typeof alice.client) =>
-    scopedSandboxMetadata(c, { target_org: acme, include_deleted: true, target_id: durableId, row_limit: 1 }).then(
-      (r) => r.data,
-    );
+  const cols = "id,provider,visibility,access_owner_id,docker_host_id,durable_agent_sandboxes(sandbox_id)";
+  const read = async (c: typeof alice.client, sid: string, org: string) =>
+    (await c.from("sandboxes").select(cols).eq("id", sid).eq("org_id", org).maybeSingle()).data;
+  const byId = async (c: typeof alice.client) =>
+    (await scopedSandboxMetadata(c, { target_org: acme, include_deleted: true, target_id: durableId, row_limit: 1 }))
+      .data;
 
   expect(await read(alice.client, durableId, acme)).toEqual({
     id: durableId,

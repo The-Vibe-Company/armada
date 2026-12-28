@@ -26,11 +26,10 @@ import { requireViewer, type Viewer } from "./viewer";
 const SANDBOXES_COLUMNS =
   "id,golden_id,org_id,owner_id,harness,status,conversation_ids,created_at,stopped_at,deleted_at,status_reason,model,reasoning_effort,provider,provider_sandbox_id,visibility,source_golden_visibility,access_owner_id,mcp_generation,repository_dir,requested_ttl_seconds,effective_ttl_seconds,expires_at,lifecycle_generation,last_observed_at,lifecycle_error,reconcile_after,stop_requested_at,activity_lease_id,activity_until,reconcile_lease,reconcile_lease_until,credential_id,credential_version,machine_size,resource_project,resource_sampling_claim_id,resource_sampling_after,resource_sampling_generation,orchestrator_native_generation,task_outcome,pull_requests,task_prompt_id,preservation_note,usage_runtime_seconds,usage_running_since,usage_turns,skills,stop_generation,preservation_stop_generation,application_secret_tainted,boat_runtime,docker_host_id,docker_installation_id,docker_generation,docker_image,runtime_transport,docker_snapshot_id";
 const SANDBOX_DETAIL_PROJECTION = `${SANDBOXES_COLUMNS},durable_agent_sandboxes(sandbox_id)`;
+const DURABLE_EMBED_RELATION = /\bdurable_agent_sandboxes\b/;
 
 function isDurableEmbedError(error: { code?: string | null; message?: string | null; details?: string | null }) {
-  return (
-    error.code === "PGRST200" && `${error.message ?? ""} ${error.details ?? ""}`.includes("durable_agent_sandboxes")
-  );
+  return error.code === "PGRST200" && DURABLE_EMBED_RELATION.test(`${error.message ?? ""} ${error.details ?? ""}`);
 }
 
 /** The listed metadata of one sandbox of the selected organization, or null when the server lists no such sandbox. */
@@ -94,15 +93,15 @@ export async function getSandbox(supabase: Supabase, id: string): Promise<Sandbo
   let durableBacking: DurableBackingState = "unknown";
   if (interior.error) {
     if (!isDurableEmbedError(interior.error)) throw new Error(interior.error.message);
-    const fb = await supabase
+    const fallback = await supabase
       .from("sandboxes")
       .select(SANDBOXES_COLUMNS)
       .eq("id", id)
       .eq("org_id", orgId)
       .maybeSingle();
-    if (fb.error) throw new Error(fb.error.message);
-    if (!fb.data) return null;
-    row = fb.data;
+    if (fallback.error) throw new Error(fallback.error.message);
+    if (!fallback.data) return null;
+    row = fallback.data;
   } else {
     if (!interior.data) return null;
     durableBacking = classifyDurableBacking(interior.data.id, interior.data as Record<string, unknown>);
