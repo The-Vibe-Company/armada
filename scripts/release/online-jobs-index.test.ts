@@ -133,7 +133,13 @@ COMMENT ON INDEX jobs_sandbox_hash_idx IS 'x'|COMMENT ON INDEX jobs_sandbox_hash
       await expect(db.exec(recordSql)).rejects.toThrow(code!);
       await db.exec(undo!);
     }
-    await db.exec(recordSql);
+    const locks = "SELECT string_agg(mode, ',' ORDER BY mode) AS held FROM pg_locks WHERE relation = to_regclass($1)";
+    await db.exec(`BEGIN; ${preSql}`);
+    expect((await db.query(locks, [sm])).rows).toEqual([{ held: "AccessShareLock,ShareLock" }]);
+    await db.exec(`COMMIT; BEGIN; ${recordSql}`);
+    const index = await db.query<{ held: string }>(locks, ["public.jobs_sandbox_hash_idx"]);
+    expect(index.rows[0]?.held).toContain("ShareUpdateExclusiveLock");
+    await db.exec("COMMIT;");
     const sel = `SELECT version, name, statements, created_by FROM ${sm} WHERE version = '20261227121109'`;
     expect((await db.query(sel)).rows).toEqual([
       { version: PIN.migrationVersion, name: PIN.migrationName, statements: [...PIN.statements], created_by: null },
