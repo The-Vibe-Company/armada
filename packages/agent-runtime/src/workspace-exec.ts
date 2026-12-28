@@ -11,7 +11,18 @@ export interface WorkspaceExecutionHost {
   kill: typeof process.kill;
   setTimeout: typeof setTimeout;
   clearTimeout: typeof clearTimeout;
+  now?: () => number;
 }
+export interface RepositoryTiming {
+  prepareMs: number;
+  startMs: number;
+  runMs: number;
+  drainMs: number;
+  finalizeMs: number;
+}
+type RepositoryTimingMark = "running" | "prepared" | "send" | "exit" | "close";
+const MAX_REPOSITORY_TIMING_MS = 3_600_000;
+const REPOSITORY_TIMING_MARKS: readonly RepositoryTimingMark[] = ["running", "prepared", "send", "exit", "close"];
 const defaultHost: WorkspaceExecutionHost = {
   spawn,
   processIdentity,
@@ -19,7 +30,71 @@ const defaultHost: WorkspaceExecutionHost = {
   kill: process.kill,
   setTimeout,
   clearTimeout,
+  now: () => performance.now(),
 };
+export function createRepositoryTiming(host: WorkspaceExecutionHost = defaultHost) {
+  let next = 0,
+    invalid = false,
+    finished = false,
+    previousRaw: number | undefined,
+    clock: (() => number) | undefined;
+  const rounded: number[] = [];
+  try {
+    const candidate = host?.now;
+    if (candidate === undefined) clock = () => performance.now();
+    else if (typeof candidate === "function") clock = () => candidate.call(host);
+    else invalid = true;
+  } catch {
+    invalid = true;
+  }
+  const capture = () => {
+    if (!clock) return false;
+    let raw: unknown;
+    try {
+      raw = clock();
+    } catch {
+      invalid = true;
+      return false;
+    }
+    const instant =
+      typeof raw === "number" &&
+      Number.isFinite(raw) &&
+      raw >= 0 &&
+      raw <= Number.MAX_SAFE_INTEGER &&
+      (previousRaw === undefined || raw >= previousRaw)
+        ? Math.round(raw)
+        : -1;
+    if (!Number.isSafeInteger(instant) || instant < 0) {
+      invalid = true;
+      return false;
+    }
+    previousRaw = raw as number;
+    rounded.push(instant === 0 ? 0 : instant);
+    return true;
+  };
+  return {
+    mark(stage: RepositoryTimingMark) {
+      if (invalid || finished) return;
+      if (REPOSITORY_TIMING_MARKS[next] !== stage) {
+        invalid = true;
+        return;
+      }
+      next++;
+      capture();
+    },
+    finish() {
+      if (finished) return undefined;
+      finished = true;
+      if (invalid || next !== REPOSITORY_TIMING_MARKS.length || !capture()) return undefined;
+      const durations = rounded.slice(1).map((value, index) => value - rounded[index]!);
+      if (durations.some((value) => !Number.isSafeInteger(value) || value < 0 || value > MAX_REPOSITORY_TIMING_MS))
+        return undefined;
+      const [prepareMs, startMs, runMs, drainMs, finalizeMs] = durations as [number, number, number, number, number];
+      if (prepareMs + startMs + runMs + drainMs + finalizeMs > MAX_REPOSITORY_TIMING_MS) return undefined;
+      return { prepareMs, startMs, runMs, drainMs, finalizeMs } satisfies RepositoryTiming;
+    },
+  };
+}
 export interface WorkspaceExec {
   command: string;
   cwd: string;
@@ -56,6 +131,7 @@ export async function executeWorkspace(
   env: Readonly<Record<string, string>>,
   signal: AbortSignal,
   host: WorkspaceExecutionHost = defaultHost,
+  timing?: ReturnType<typeof createRepositoryTiming>,
 ) {
   const { cwd } = validateWorkspaceExec(input);
   signal.throwIfAborted();
@@ -69,8 +145,12 @@ export async function executeWorkspace(
   const stdout = captureCommandOutput(child.stdout);
   const stderr = captureCommandOutput(child.stderr);
   let timedOut = false;
+  if (timing) child.once("exit", () => timing.mark("exit"));
   const closed = new Promise<number | null>((resolve) => {
-    child.once("close", resolve);
+    child.once("close", (code) => {
+      timing?.mark("close");
+      resolve(code);
+    });
     child.once("error", () => resolve(null));
   });
   let identity: ReturnType<typeof processIdentity>, timer: ReturnType<typeof setTimeout> | undefined;
@@ -100,7 +180,10 @@ export async function executeWorkspace(
     signal.addEventListener("abort", stop, { once: true });
     timer = host.setTimeout(stop, input.timeoutSeconds * 1000);
     if (signal.aborted) stop();
-    else child.stdin.end(`set +x\n${input.command}\n`);
+    else {
+      timing?.mark("send");
+      child.stdin.end(`set +x\n${input.command}\n`);
+    }
     const exitCode = await closed;
     if (host.groupState(child.pid!, identity) !== "gone") {
       stop();

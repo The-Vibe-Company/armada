@@ -36,7 +36,12 @@ import { readRuntimeJson } from "./request-framing.ts";
 import { type EventSelection, executeWithReceipt } from "./request-receipts.ts";
 import { sampleVmResources } from "./resource-sampler.ts";
 import { installRuntimeSkills, skillInstallResult } from "./skills.ts";
-import { executeWorkspace, validateWorkspaceExec } from "./workspace-exec.ts";
+import {
+  createRepositoryTiming,
+  executeWorkspace,
+  type RepositoryTiming,
+  validateWorkspaceExec,
+} from "./workspace-exec.ts";
 
 function driverFailureReason(error: unknown, fallback: string) {
   if (error instanceof HarnessError) return error.reason;
@@ -626,11 +631,15 @@ export class Runner {
         throw new RequestRefused("workspace_launch_only");
       const input = validateWorkspaceExec(r.input);
       this.preparingWorkspace = true;
-      const workspaceEvent = (status: "running" | "finished" | "failed", exitCode?: number | null) =>
-        this.journal.append({
+      const workspaceEvent = (
+        status: "running" | "finished" | "failed",
+        exitCode?: number | null,
+        timing?: RepositoryTiming,
+      ) => {
+        const base = {
           id: `workspace_${r.requestId}_${status}`,
           at: Date.now(),
-          kind: "other",
+          kind: "other" as const,
           type: "armada/workspaceStep",
           data: {
             phase: input.phase,
@@ -639,20 +648,54 @@ export class Runner {
             status,
             ...(exitCode !== undefined ? { exitCode } : {}),
           },
-        });
+        };
+        let selected: Parameters<Journal["append"]>[0] = base;
+        if (timing) {
+          const candidate = { ...base, data: { ...base.data, timing } };
+          try {
+            const redacted = this.journal.redactEvent(candidate);
+            const actual =
+              redacted.kind === "other" &&
+              redacted.data &&
+              typeof redacted.data === "object" &&
+              Object.hasOwn(redacted.data, "timing")
+                ? (redacted.data as { timing?: unknown }).timing
+                : undefined;
+            const keys = ["prepareMs", "startMs", "runMs", "drainMs", "finalizeMs"] as const;
+            if (
+              actual &&
+              typeof actual === "object" &&
+              !Array.isArray(actual) &&
+              Reflect.ownKeys(actual).length === keys.length &&
+              keys.every(
+                (key) => Object.hasOwn(actual, key) && (actual as Record<string, unknown>)[key] === timing[key],
+              )
+            )
+              selected = candidate;
+          } catch {}
+        }
+        return this.journal.append(selected);
+      };
       workspaceEvent("running");
+      const timing = input.phase === "repository" ? createRepositoryTiming(this.execution.workspaceHost) : undefined;
+      timing?.mark("running");
       const work = (async () => {
         await this.execution.prepareWorkspace?.();
+        timing?.mark("prepared");
         const env = input.phase === "repository" ? this.execEnvironment : this.workspaceEnvironment;
-        return executeWorkspace(input, this.journal, env, signal, this.execution.workspaceHost);
+        return executeWorkspace(input, this.journal, env, signal, this.execution.workspaceHost, timing);
       })();
       this.commands.add(work);
       try {
         const result = await work;
-        workspaceEvent(!result.timedOut && result.exitCode === 0 ? "finished" : "failed", result.exitCode);
+        workspaceEvent(
+          !result.timedOut && result.exitCode === 0 ? "finished" : "failed",
+          result.exitCode,
+          timing?.finish(),
+        );
         return result;
       } catch (error) {
-        workspaceEvent("failed");
+        workspaceEvent("failed", undefined, timing?.finish());
         throw error;
       } finally {
         this.commands.delete(work);
