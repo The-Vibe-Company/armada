@@ -10,7 +10,6 @@ import {
   onlineJobsIndexSql,
   ONLINE_INDEX_PIN as PIN,
   parseLinkedPoolerUrl,
-  splitMigrationStatements,
   validateHistoryBefore,
   validateSourceInventory,
 } from "./online-jobs-index";
@@ -76,7 +75,7 @@ test("source inventory, history-before validation, and psql classification fail 
       writeFileSync(join(dir, "supabase/migrations", f), f === PIN.migrationFile ? targetSql : "");
     const inv = validateSourceInventory(dir);
     expect(inv.predecessors).toEqual(predecessors);
-    expect(splitMigrationStatements(targetSql.toString("utf8"))).toEqual([...PIN.statements]);
+    expect(targetSql.toString("utf8").split(/;\s*/).filter(Boolean)).toEqual([...PIN.statements]);
     const render = (rem: readonly string[]) =>
       `Local | Remote | Time (UTC)\n------+--------+-----------\n${allVersions.map((v) => `${v} | ${rem.includes(v) ? v : ""} | 0`).join("\n")}`;
     expect(validateHistoryBefore(render(predecessors), inv.predecessors)).toEqual({ targetRecordedInList: false });
@@ -101,7 +100,7 @@ test("SQL script and PostgreSQL 17.5 verification blocks enforce catalog, owners
   expect(sql).toContain(
     "CREATE INDEX CONCURRENTLY jobs_sandbox_hash_idx ON public.jobs USING hash (sandbox_id) WHERE sandbox_id IS NOT NULL;",
   );
-  expect(sql).toContain("LOCK TABLE public.jobs IN SHARE UPDATE EXCLUSIVE MODE NOWAIT;");
+  expect(sql.match(/LOCK TABLE public\.jobs IN SHARE UPDATE EXCLUSIVE MODE;/g)).toHaveLength(2);
   expect(sql).toContain("LOCK TABLE supabase_migrations.schema_migrations IN EXCLUSIVE MODE NOWAIT;");
   expect(sql).not.toMatch(/CREATE\s+INDEX[^\n;]*IF\s+NOT\s+EXISTS|ON\s+CONFLICT|DROP\s+INDEX/i);
   const block = (tag: string) => sql.match(new RegExp(`DO \\$${tag}\\$[\\s\\S]*?\\$${tag}\\$;`))![0];
@@ -124,6 +123,16 @@ test("SQL script and PostgreSQL 17.5 verification blocks enforce catalog, owners
       `CREATE INDEX jobs_sandbox_hash_idx ON public.jobs USING hash (sandbox_id) WHERE sandbox_id IS NOT NULL; ${preSql}`,
     );
     expect(await state()).toEqual({ nb: "off", nr: "on", st: "ADOPTED_AND_RECORDED" });
+    const drifts = `ALTER TABLE ${sm} ALTER name TYPE char(60)|ALTER TABLE ${sm} ALTER name TYPE text|HISTORY_TABLE_INVALID
+CREATE RULE r AS ON INSERT TO ${sm} DO INSTEAD NOTHING|DROP RULE r ON ${sm}|HISTORY_TABLE_INVALID
+CREATE TRIGGER t BEFORE UPDATE ON ${sm} FOR EACH ROW EXECUTE FUNCTION suppress_redundant_updates_trigger()|DROP TRIGGER t ON ${sm}|HISTORY_TABLE_INVALID
+ALTER INDEX jobs_sandbox_hash_idx RENAME TO x|ALTER INDEX x RENAME TO jobs_sandbox_hash_idx|BUILD_VERIFICATION_FAILED
+COMMENT ON INDEX jobs_sandbox_hash_idx IS 'x'|COMMENT ON INDEX jobs_sandbox_hash_idx IS NULL|INDEX_DEFINITION_MISMATCH`;
+    for (const [drift, undo, code] of drifts.split("\n").map((line) => line.split("|"))) {
+      await db.exec(drift!);
+      await expect(db.exec(recordSql)).rejects.toThrow(code!);
+      await db.exec(undo!);
+    }
     await db.exec(recordSql);
     const sel = `SELECT version, name, statements, created_by FROM ${sm} WHERE version = '20261227121109'`;
     expect((await db.query(sel)).rows).toEqual([

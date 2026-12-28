@@ -68,12 +68,6 @@ export function isOnlineJobsIndexEligible(env: Record<string, string | undefined
   return { eligible: true as const };
 }
 
-export const splitMigrationStatements = (sql: string) =>
-  sql
-    .split(";")
-    .map((s) => s.trim())
-    .filter(Boolean);
-
 function assertPredecessors(versions: readonly string[], label: string) {
   const ok =
     versions.length === p.predecessorCount &&
@@ -98,10 +92,7 @@ export function validateSourceInventory(sourceDir: string) {
     const file = join(dir, name);
     readRegular(file, "migration file", false);
     if (name === p.migrationFile) {
-      const raw = readFileSync(file);
-      const stmts = splitMigrationStatements(raw.toString("utf8"));
-      if (sha256(raw) !== p.migrationSha256 || stmts.join("\0") !== p.statements.join("\0"))
-        throw new Error("Target migration content mismatch");
+      if (sha256(readFileSync(file)) !== p.migrationSha256) throw new Error("Target migration content mismatch");
       sawTarget = true;
     }
     versions.push(ver);
@@ -127,14 +118,9 @@ export function parseLinkedPoolerUrl(rawUrl: string, rawRef: string, expectedId:
   if (!refRe.test(expectedId)) throw new Error("Invalid SUPABASE_PROJECT_ID format");
   if (!/^[a-z0-9]{6,32}\r?\n?$/.test(rawRef) || rawRef.trim() !== expectedId) throw new Error("Project-ref mismatch");
   if (!/^[^\r\n]+\r?\n?$/.test(rawUrl)) throw new Error("Invalid pooler-url format");
-  const trimmed = rawUrl.replace(/\r?\n$/, "");
-  const m = trimmed.match(uriRe);
+  const m = rawUrl.replace(/\r?\n$/, "").match(uriRe);
   if (!m?.[1] || !m[2] || m[1] !== `postgres.${expectedId}`) throw new Error("Linked pooler URI validation failed");
-  const u = new URL(trimmed);
-  const ok = (u.protocol === "postgresql:" || u.protocol === "postgres:") && u.username === m[1] && !u.password;
-  if (!ok || u.hostname !== m[2] || u.port !== "5432" || u.pathname !== "/postgres" || u.search || u.hash)
-    throw new Error("Linked pooler URI component validation failed");
-  return { host: u.hostname, port: "5432", database: "postgres", user: u.username };
+  return { host: m[2], port: "5432", database: "postgres", user: m[1] };
 }
 
 export function buildPsqlEnv(

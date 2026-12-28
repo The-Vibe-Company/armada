@@ -12,11 +12,14 @@ DO $pre$ DECLARE
   v_jobs record; v_hist record; v_pred record; v_target record; v_has_history boolean; v_obj record; v_idx record;
 BEGIN
   IF pg_catalog.pg_is_in_recovery() THEN RAISE EXCEPTION 'ARMADA_ONLINE_INDEX_ERR:NOT_PRIMARY'; END IF;
-  IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'supabase_migrations' AND c.relname = 'schema_migrations' AND c.relkind = 'r' AND c.relpersistence = 'p' AND (SELECT count(*) FROM pg_catalog.pg_attribute a WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped AND ((a.attname = 'version' AND a.atttypid = 'pg_catalog.text'::regtype) OR (a.attname = 'name' AND a.atttypid = 'pg_catalog.text'::regtype) OR (a.attname = 'statements' AND a.atttypid = 'pg_catalog.text[]'::regtype))) = 3) THEN RAISE EXCEPTION 'ARMADA_ONLINE_INDEX_ERR:HISTORY_TABLE_INVALID'; END IF;
+  IF pg_catalog.to_regclass('supabase_migrations.schema_migrations') IS NULL THEN RAISE EXCEPTION 'ARMADA_ONLINE_INDEX_ERR:HISTORY_TABLE_INVALID'; END IF;
+  -- Exclude an uncommitted history edit, including on the verify-only path.
+  LOCK TABLE supabase_migrations.schema_migrations IN SHARE MODE NOWAIT;
+  IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'supabase_migrations' AND c.relname = 'schema_migrations' AND c.relkind = 'r' AND c.relpersistence = 'p' AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_rewrite r WHERE r.ev_class = c.oid) AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_trigger t WHERE t.tgrelid = c.oid AND NOT t.tgisinternal) AND (SELECT count(*) FROM pg_catalog.pg_attribute a WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped AND ((a.attname = 'version' AND a.atttypid = 'pg_catalog.text'::regtype) OR (a.attname = 'name' AND a.atttypid = 'pg_catalog.text'::regtype) OR (a.attname = 'statements' AND a.atttypid = 'pg_catalog.text[]'::regtype))) = 3) THEN RAISE EXCEPTION 'ARMADA_ONLINE_INDEX_ERR:HISTORY_TABLE_INVALID'; END IF;
   SELECT c.oid, c.relkind, c.relpersistence, c.relispartition, c.relowner INTO v_jobs FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'public' AND c.relname = 'jobs';
   IF NOT FOUND OR v_jobs.relkind <> 'r' OR v_jobs.relpersistence <> 'p' OR v_jobs.relispartition THEN RAISE EXCEPTION 'ARMADA_ONLINE_INDEX_ERR:JOBS_TABLE_INVALID'; END IF;
   IF pg_catalog.pg_get_userbyid(v_jobs.relowner) <> current_user THEN RAISE EXCEPTION 'ARMADA_ONLINE_INDEX_ERR:UNEXPECTED_OWNERSHIP'; END IF;
-  LOCK TABLE public.jobs IN SHARE UPDATE EXCLUSIVE MODE NOWAIT;
+  LOCK TABLE public.jobs IN SHARE UPDATE EXCLUSIVE MODE;
   SELECT c.oid, c.relkind, c.relpersistence, c.relispartition, c.relowner, c.reltablespace, a.attnum, a.atttypid INTO v_jobs FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace LEFT JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid AND a.attname = 'sandbox_id' AND a.attnum > 0 AND NOT a.attisdropped WHERE n.nspname = 'public' AND c.relname = 'jobs';
   IF NOT FOUND OR v_jobs.relkind <> 'r' OR v_jobs.relpersistence <> 'p' OR v_jobs.relispartition OR v_jobs.attnum IS NULL OR v_jobs.atttypid <> 'pg_catalog.uuid'::regtype THEN RAISE EXCEPTION 'ARMADA_ONLINE_INDEX_ERR:JOBS_TABLE_INVALID'; END IF;
   IF pg_catalog.pg_get_userbyid(v_jobs.relowner) <> current_user THEN RAISE EXCEPTION 'ARMADA_ONLINE_INDEX_ERR:UNEXPECTED_OWNERSHIP'; END IF;
@@ -47,13 +50,18 @@ SET SESSION lock_timeout = '5s'; SET SESSION statement_timeout = '30s';
 \endif
 \if :need_record
 BEGIN TRANSACTION ISOLATION LEVEL READ COMMITTED; SET LOCAL lock_timeout = '5s'; SET LOCAL statement_timeout = '15s';
-LOCK TABLE public.jobs IN SHARE UPDATE EXCLUSIVE MODE NOWAIT; LOCK TABLE supabase_migrations.schema_migrations IN EXCLUSIVE MODE NOWAIT;
+LOCK TABLE public.jobs IN SHARE UPDATE EXCLUSIVE MODE; LOCK TABLE supabase_migrations.schema_migrations IN EXCLUSIVE MODE NOWAIT;
 DO $record$ DECLARE
   v_stmts text[] := ARRAY['begin', 'set local lock_timeout = ''150ms''', 'set local statement_timeout = ''500ms''', E'create index jobs_sandbox_hash_idx\n  on public.jobs using hash (sandbox_id)\n  where sandbox_id is not null', 'commit']::text[];
   v_def text := 'CREATE INDEX jobs_sandbox_hash_idx ON public.jobs USING hash (sandbox_id) WHERE (sandbox_id IS NOT NULL)';
   v_jobs record; v_hist record; v_pred record; v_obj record; v_idx record;
 BEGIN
   IF pg_catalog.pg_is_in_recovery() THEN RAISE EXCEPTION 'ARMADA_ONLINE_INDEX_ERR:NOT_PRIMARY'; END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'supabase_migrations' AND c.relname = 'schema_migrations' AND c.relkind = 'r' AND c.relpersistence = 'p' AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_rewrite r WHERE r.ev_class = c.oid) AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_trigger t WHERE t.tgrelid = c.oid AND NOT t.tgisinternal) AND (SELECT count(*) FROM pg_catalog.pg_attribute a WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped AND ((a.attname = 'version' AND a.atttypid = 'pg_catalog.text'::regtype) OR (a.attname = 'name' AND a.atttypid = 'pg_catalog.text'::regtype) OR (a.attname = 'statements' AND a.atttypid = 'pg_catalog.text[]'::regtype))) = 3) THEN RAISE EXCEPTION 'ARMADA_ONLINE_INDEX_ERR:HISTORY_TABLE_INVALID'; END IF;
+  IF (SELECT c.relkind FROM pg_catalog.pg_class c WHERE c.oid = pg_catalog.to_regclass('public.jobs_sandbox_hash_idx')) IS DISTINCT FROM 'i' THEN RAISE EXCEPTION 'ARMADA_ONLINE_INDEX_ERR:BUILD_VERIFICATION_FAILED'; END IF;
+  IF pg_catalog.obj_description(pg_catalog.to_regclass('public.jobs_sandbox_hash_idx'), 'pg_class') IS NOT NULL THEN RAISE EXCEPTION 'ARMADA_ONLINE_INDEX_ERR:INDEX_DEFINITION_MISMATCH'; END IF;
+  -- LOCK TABLE rejects indexes. This no-op holds SHARE UPDATE EXCLUSIVE on the index until COMMIT, so it blocks a rename but not job writers.
+  COMMENT ON INDEX public.jobs_sandbox_hash_idx IS NULL;
   SELECT c.oid, c.relkind, c.relpersistence, c.relispartition, c.relowner, c.reltablespace, a.attnum, a.atttypid INTO v_jobs FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace LEFT JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid AND a.attname = 'sandbox_id' AND a.attnum > 0 AND NOT a.attisdropped WHERE n.nspname = 'public' AND c.relname = 'jobs';
   IF NOT FOUND OR v_jobs.relkind <> 'r' OR v_jobs.relpersistence <> 'p' OR v_jobs.relispartition OR v_jobs.attnum IS NULL OR v_jobs.atttypid <> 'pg_catalog.uuid'::regtype THEN RAISE EXCEPTION 'ARMADA_ONLINE_INDEX_ERR:JOBS_TABLE_INVALID'; END IF;
   IF pg_catalog.pg_get_userbyid(v_jobs.relowner) <> current_user THEN RAISE EXCEPTION 'ARMADA_ONLINE_INDEX_ERR:UNEXPECTED_OWNERSHIP'; END IF;
@@ -71,6 +79,7 @@ BEGIN
   SELECT count(*) AS cnt, max(version) AS mx, pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to(COALESCE(pg_catalog.string_agg(version, ',' ORDER BY version COLLATE "C"), ''), 'UTF8')), 'hex') AS digest INTO v_pred FROM supabase_migrations.schema_migrations WHERE version <> '20261227121109';
   IF v_pred.cnt <> 325 OR v_pred.mx <> '20261226174111' OR v_pred.digest <> 'af679c1219720ee9aff1c2e481e8c4f766e92d4c1bd4bb51b1278aa5c6c1dc2b' THEN RAISE EXCEPTION 'ARMADA_ONLINE_INDEX_ERR:HISTORY_DRIFT'; END IF;
   INSERT INTO supabase_migrations.schema_migrations (version, name, statements) VALUES ('20261227121109', 'jobs_sandbox_hash_idx', v_stmts);
+  IF (SELECT count(*) FROM supabase_migrations.schema_migrations) <> 326 OR NOT EXISTS (SELECT 1 FROM supabase_migrations.schema_migrations WHERE version = '20261227121109' AND name = 'jobs_sandbox_hash_idx' AND statements = v_stmts) THEN RAISE EXCEPTION 'ARMADA_ONLINE_INDEX_ERR:HISTORY_WRITE_CONFLICT'; END IF;
 END; $record$; COMMIT;
 \endif
 SELECT 'ARMADA_ONLINE_INDEX_OK:' || pg_catalog.current_setting('armada_online_index.ok_status');
