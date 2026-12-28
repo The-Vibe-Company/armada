@@ -48,7 +48,11 @@ beforeAll(async () => {
     from generate_series(1,2048) i;
     insert into public.jobs(kind,sandbox_id,org_id,generation,idem_key,state,max_attempts)
     select 'turn_dispatch',
-      case when i % 128 = 0 then '${pending}'::uuid else md5('sibling-' || (i % 128))::uuid end,
+      case
+        when i = 1 then md5('terminal-1')::uuid
+        when i % 128 = 0 then '${pending}'::uuid
+        else md5('sibling-' || (i % 128))::uuid
+      end,
       '${org}',1,'sibling-' || i,'done',1
     from generate_series(1,2048) i;
     insert into public.jobs(kind,sandbox_id,org_id,generation,idem_key,deadline_at,
