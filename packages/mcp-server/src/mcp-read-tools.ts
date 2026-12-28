@@ -103,7 +103,9 @@ export function registerStatusTools(
     const currentTurn = promptId === undefined;
     const [queued, row] = await Promise.all([
       context.accountTurns?.status(caller, sandboxId, promptId),
-      options.row !== undefined ? options.row : measure("sandbox_read", () => data.sandboxes.get(sandboxId)),
+      options.row !== undefined
+        ? options.row
+        : measure("sandbox_read", () => data.sandboxes.get(sandboxId, { publicStatus: true })),
     ]);
     signal?.throwIfAborted();
     if (queued && "nativePromptId" in queued) {
@@ -157,16 +159,28 @@ export function registerStatusTools(
         ? await context.modalJobReader?.(found)
         : null;
     signal?.throwIfAborted();
-    const enrolledStatus = enrolled ? jobReader?.enrolledStatus : undefined;
+    const enrolledStatus = enrolled
+      ? jobReader
+        ? jobReader.enrolledStatus
+        : fenced || usesHostLaunch(found.provider)
+          ? undefined
+          : publicSandboxStatusOf(found)
+      : undefined;
     const setupPending = enrolledStatus === "starting";
     if (setupPending || enrolledStatus === "failed")
       return {
         ...recordedStatus(found),
         ...logicalExpiry(found.expiresAt, context.now()),
         status: enrolledStatus,
-        statusReason: setupPending ? null : jobReader!.setupFailure,
+        statusReason: setupPending ? null : (jobReader?.setupFailure ?? null),
         settled: !setupPending,
-        statusMessage: setupPending ? "Modal launch setup is still in progress." : "Modal launch setup failed.",
+        statusMessage: jobReader
+          ? setupPending
+            ? "Modal launch setup is still in progress."
+            : "Modal launch setup failed."
+          : setupPending
+            ? "Launch setup is still in progress."
+            : "Launch setup failed.",
         ...(currentTurn ? {} : queuePatch),
       };
     const stopEvidence = (status: SandboxStatus) =>

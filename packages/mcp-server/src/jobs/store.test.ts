@@ -4620,6 +4620,473 @@ test.each([
   },
 );
 
+test.each([
+  { setup: "queued", expectedStatus: "starting" },
+  { setup: "leased", expectedStatus: "starting" },
+  { setup: "failed", expectedStatus: "failed" },
+  { setup: "done", expectedStatus: "ready" },
+] as const)(
+  "absent runtime job reader respects projected $setup setup status as $expectedStatus across status and wait",
+  async ({ setup, expectedStatus }) => {
+    const f = await fixture();
+    const id = await sandbox(f, true);
+    await f.db.query("update sandboxes set expires_at='2026-11-22T00:00:00Z' where id=$1", [id]);
+    await f.store.enqueue(MODAL_INITIAL_TURN, id, 2, id, null, {
+      orgId: f.people.org,
+      maxAttempts: 1,
+      deadline: new Date("2030-01-01T00:00:00Z"),
+    });
+
+    if (setup === "leased") {
+      const leased = await createJobsStore(f.sql, launchEncryptionKey).claim(
+        MODAL_INITIAL_TURN,
+        crypto.randomUUID(),
+        60,
+        1,
+      );
+      expect(leased?.sandbox_id).toBe(id);
+    } else if (setup === "failed") {
+      await f.db.query(
+        "update jobs set state='failed',outcome=jsonb_build_object('reason','private_setup_detail') where sandbox_id=$1 and kind=$2",
+        [id, MODAL_INITIAL_TURN],
+      );
+    } else if (setup === "done") {
+      await f.db.query("update jobs set state='done' where sandbox_id=$1 and kind=$2", [id, MODAL_INITIAL_TURN]);
+    }
+
+    const statements: string[] = [];
+    const counted: Sql = {
+      query: (text, params) => {
+        statements.push(text);
+        return f.sql.query(text, params);
+      },
+    };
+    const caller: Caller = {
+      via: "service",
+      userId: f.people.owner,
+      orgs: [{ orgId: f.people.org, role: "member" }],
+    };
+    const data = createSqlData(counted)(caller);
+
+    statements.length = 0;
+    expect((await data.sandboxes.get(id))?.status).toBe("ready");
+    expect(statements).toHaveLength(1);
+    statements.length = 0;
+    expect((await data.sandboxes.getForStop!(id))?.sandbox.status).toBe("ready");
+    expect(statements).toHaveLength(1);
+
+    let providerCalls = 0;
+    const readyStub = {
+      id: "boat" as const,
+      get: async () => ({ state: "ready" as const, providerState: "active" }),
+      getPrompt: async () => ({ promptId: "unused", status: "finished" as const, done: true }),
+      events: async () => ({ events: [], hasMore: false, cursor: "" }),
+    } as unknown as Awaited<ReturnType<Parameters<typeof callSharedTool>[0]["provider"]>>;
+    const providerSentinel = async () => {
+      providerCalls++;
+      if (setup !== "done") throw new Error("Incomplete setup without a job reader must not invoke a provider.");
+      return readyStub;
+    };
+    const modalJobReader = createModalJobReader(counted, launchEncryptionKey);
+    let nowMs = Date.parse("2026-11-21T00:00:00Z");
+    let sleepCalls = 0;
+    const baseContext = {
+      caller,
+      data,
+      accountTurns: createAccountTurnQueue(counted, launchEncryptionKey),
+      launchCredentials: launchCredentials(createSqlVaultStore(f.sql), launchEncryptionKey),
+      exposedSecrets: async () => [],
+      provider: providerSentinel,
+      storedProviders: { boat: providerSentinel },
+      modalJobReader: (target) => modalJobReader(target, caller),
+      now: () => new Date(nowMs),
+      sleep: async (ms: number) => {
+        sleepCalls++;
+        nowMs += ms;
+      },
+    } satisfies Parameters<typeof callSharedTool>[0];
+
+    const runStatus = async (
+      args: Record<string, unknown>,
+      overrides: Partial<Parameters<typeof callSharedTool>[0]> = {},
+    ) => {
+      statements.length = 0;
+      const report = sandboxOperations.sandboxStatus.output.parse(
+        await callSharedTool({ ...baseContext, ...overrides }, "status", args),
+      );
+      expect(JSON.stringify(report)).not.toContain("private_setup_detail");
+      return {
+        report,
+        statements: statements.length,
+        sandboxLookups: statements.filter((text) => text.includes("from public.sandboxes")).length,
+        jobLookups: statements.filter((text) => text.includes("from public.jobs")).length,
+      };
+    };
+
+    const recordedTrue = await runStatus({ id, recorded: true });
+    if (setup !== "done") {
+      const expectedMessage = setup === "failed" ? "Launch setup failed." : "Launch setup is still in progress.";
+      const expectedSettled = setup === "failed";
+      expect(recordedTrue).toMatchObject({ statements: 3, sandboxLookups: 1, jobLookups: 0 });
+      expect(recordedTrue.report).toMatchObject({
+        status: expectedStatus,
+        statusReason: null,
+        prompt: null,
+        settled: expectedSettled,
+        statusMessage: expectedMessage,
+      });
+      expect(recordedTrue.report.statusMessage ?? "").not.toMatch(/modal/i);
+    }
+
+    const omitted = await runStatus({ id });
+    const recordedFalse = await runStatus({ id, recorded: false });
+
+    if (setup === "done") {
+      expect(providerCalls).toBe(2);
+      expect(omitted.report).toMatchObject({ status: "ready", statusReason: null, settled: true });
+      expect(recordedFalse.report).toMatchObject({ status: "ready", statusReason: null, settled: true });
+      expect(recordedTrue.report).toMatchObject({ status: "ready", statusReason: null, settled: true });
+      expect(recordedTrue).toMatchObject({ statements: 3, sandboxLookups: 1, jobLookups: 0 });
+    } else {
+      const expectedMessage = setup === "failed" ? "Launch setup failed." : "Launch setup is still in progress.";
+      const expectedSettled = setup === "failed";
+      expect(providerCalls).toBe(0);
+      for (const sample of [omitted, recordedFalse]) {
+        expect(sample).toMatchObject({ statements: 3, sandboxLookups: 1, jobLookups: 0 });
+        expect(sample.report).toMatchObject({
+          status: expectedStatus,
+          statusReason: null,
+          prompt: null,
+          settled: expectedSettled,
+          statusMessage: expectedMessage,
+        });
+        expect(sample.report.statusMessage ?? "").not.toMatch(/modal/i);
+      }
+    }
+
+    const interruptedStatus = await runStatus({ id }, { liveStatusBudget: () => AbortSignal.abort() });
+    expect(interruptedStatus).toMatchObject({ statements: 1, sandboxLookups: 1, jobLookups: 0 });
+    expect(interruptedStatus.report).toMatchObject({
+      status: expectedStatus,
+      statusReason: null,
+      prompt: null,
+      settled: false,
+      statusMessage: "Live details did not answer within 2 seconds; showing recorded state.",
+    });
+
+    const waitBudget = new AbortController();
+    statements.length = 0;
+    const interruptedWait = sandboxOperations.waitSandbox.output.parse(
+      await callSharedTool(
+        {
+          ...baseContext,
+          liveStatusBudget: () => waitBudget.signal,
+          modalJobReader: () => {
+            waitBudget.abort();
+            return Promise.withResolvers<never>().promise;
+          },
+        },
+        "wait",
+        { id, timeout_seconds: 5 },
+      ),
+    );
+    expect(statements).toHaveLength(2);
+    expect(JSON.stringify(interruptedWait)).not.toContain("private_setup_detail");
+    expect(interruptedWait).toMatchObject({
+      status: expectedStatus,
+      statusReason: null,
+      prompt: null,
+      settled: false,
+      timedOut: true,
+      statusMessage: "Wait deadline reached before live details were available. Showing recorded state.",
+    });
+
+    sleepCalls = 0;
+    const waited = sandboxOperations.waitSandbox.output.parse(
+      await callSharedTool(baseContext, "wait", { id, timeout_seconds: 2 }),
+    );
+    expect(JSON.stringify(waited)).not.toContain("private_setup_detail");
+    if (setup === "queued" || setup === "leased") {
+      expect(providerCalls).toBe(0);
+      expect(sleepCalls).toBeGreaterThan(0);
+      expect(waited).toMatchObject({
+        status: "starting",
+        statusReason: null,
+        prompt: null,
+        settled: false,
+        timedOut: true,
+        statusMessage: "Launch setup is still in progress.",
+      });
+      expect(waited.statusMessage ?? "").not.toMatch(/modal/i);
+    } else if (setup === "failed") {
+      expect(providerCalls).toBe(0);
+      expect(sleepCalls).toBe(0);
+      expect(waited).toMatchObject({
+        status: "failed",
+        statusReason: null,
+        prompt: null,
+        settled: true,
+        timedOut: false,
+        statusMessage: "Launch setup failed.",
+      });
+      expect(waited.statusMessage ?? "").not.toMatch(/modal/i);
+    } else {
+      expect(sleepCalls).toBe(0);
+      expect(waited).toMatchObject({
+        status: "ready",
+        statusReason: null,
+        settled: true,
+        timedOut: false,
+      });
+    }
+  },
+);
+
+test("projected setup reads preserve visibility, queued prompts, fencing, host forwarding, and active reader precedence", async () => {
+  const f = await fixture();
+  const id = await sandbox(f, true);
+  await f.db.query("update sandboxes set expires_at='2026-11-22T00:00:00Z' where id=$1", [id]);
+  const caller: Caller = {
+    via: "service",
+    userId: f.people.owner,
+    orgs: [{ orgId: f.people.org, role: "member" }],
+  };
+  let providerCalls = 0;
+  const readyStub = {
+    id: "boat" as const,
+    get: async () => ({ state: "ready" as const, providerState: "active" }),
+    getPrompt: async () => ({ promptId: "unused", status: "finished" as const, done: true }),
+    events: async () => ({ events: [], hasMore: false, cursor: "" }),
+  } as unknown as Awaited<ReturnType<Parameters<typeof callSharedTool>[0]["provider"]>>;
+  const readyProvider = async () => {
+    providerCalls++;
+    return readyStub;
+  };
+  const modalJobReader = createModalJobReader(f.sql, launchEncryptionKey);
+  let nowMs = Date.parse("2026-11-21T00:00:00Z");
+  const baseContext = {
+    caller,
+    data: createSqlData(f.sql)(caller),
+    accountTurns: createAccountTurnQueue(f.sql, launchEncryptionKey),
+    launchCredentials: launchCredentials(createSqlVaultStore(f.sql), launchEncryptionKey),
+    exposedSecrets: async () => [],
+    provider: readyProvider,
+    storedProviders: { boat: readyProvider },
+    modalJobReader: (target) => modalJobReader(target, caller),
+    now: () => new Date(nowMs),
+    sleep: async (ms: number) => {
+      nowMs += ms;
+    },
+  } satisfies Parameters<typeof callSharedTool>[0];
+
+  expect(
+    sandboxOperations.sandboxStatus.output.parse(await callSharedTool(baseContext, "status", { id, recorded: true })),
+  ).toMatchObject({ status: "ready", settled: true });
+
+  await f.store.enqueue(MODAL_INITIAL_TURN, id, 2, id, null, {
+    orgId: f.people.org,
+    maxAttempts: 1,
+    deadline: new Date("2030-01-01T00:00:00Z"),
+  });
+  const requestId = crypto.randomUUID();
+  await seedTurn(f, id, requestId);
+
+  const throwingProvider = async () => {
+    throw new Error("Incomplete setup must not invoke provider.");
+  };
+  const guardedContext = {
+    ...baseContext,
+    provider: throwingProvider,
+    storedProviders: { boat: throwingProvider },
+  } as Parameters<typeof callSharedTool>[0];
+
+  expect(
+    sandboxOperations.sandboxStatus.output.parse(await callSharedTool(guardedContext, "status", { id })),
+  ).toMatchObject({
+    status: "starting",
+    statusReason: null,
+    prompt: null,
+    settled: false,
+    statusMessage: "Launch setup is still in progress.",
+  });
+  expect(
+    sandboxOperations.sandboxStatus.output.parse(
+      await callSharedTool(guardedContext, "status", { id, prompt_id: requestId }),
+    ),
+  ).toMatchObject({
+    status: "starting",
+    statusReason: null,
+    settled: false,
+    prompt: { promptId: requestId, state: "running" },
+  });
+  await expect(callSharedTool(guardedContext, "stop", { id, only_if_idle: true })).rejects.toMatchObject({
+    code: "credential_binding_unsafe",
+  });
+
+  await f.db.query("update sandboxes set visibility='private' where id=$1", [id]);
+  const otherMember: Caller = {
+    via: "service",
+    userId: f.people.member,
+    orgs: [{ orgId: f.people.org, role: "member" }],
+  };
+  const otherContext = {
+    ...guardedContext,
+    caller: otherMember,
+    data: createSqlData(f.sql)(otherMember),
+  } as Parameters<typeof callSharedTool>[0];
+  await expect(callSharedTool(otherContext, "status", { id })).rejects.toMatchObject({ code: "not_found" });
+  await expect(callSharedTool(otherContext, "wait", { id, timeout_seconds: 5 })).rejects.toMatchObject({
+    code: "not_found",
+  });
+
+  await f.db.query("delete from account_turn_queue where sandbox_id=$1", [id]);
+  const activeReady = sandboxOperations.sandboxStatus.output.parse(
+    await callSharedTool(
+      {
+        ...guardedContext,
+        modalJobReader: async () => ({
+          id: "modal" as const,
+          enrolledStatus: "ready" as const,
+          setupFailure: "modal_initial_turn_unclassified",
+          settled: true,
+          stopConfirmed: () => false,
+          verify: async () => (await baseContext.data.sandboxes.get(id))!,
+          events: async () => ({ events: [], hasMore: false, cursor: "" }),
+          getPrompt: async () => ({ promptId: "unused", status: "finished" as const, done: true }),
+          journal: { promptId: null, unfinished: false, turnModel: null, usage: null },
+        }),
+      },
+      "status",
+      { id, recorded: true },
+    ),
+  );
+  expect(activeReady).toMatchObject({ status: "ready", settled: true });
+
+  const activeFailed = sandboxOperations.sandboxStatus.output.parse(
+    await callSharedTool(
+      {
+        ...guardedContext,
+        modalJobReader: async () => ({
+          id: "modal" as const,
+          enrolledStatus: "failed" as const,
+          setupFailure: "modal_initial_turn_workspace_refused",
+          settled: true,
+          stopConfirmed: () => false,
+          verify: async () => (await baseContext.data.sandboxes.get(id))!,
+          events: async () => ({ events: [], hasMore: false, cursor: "" }),
+          getPrompt: async () => ({ promptId: "unused", status: "finished" as const, done: true }),
+          journal: { promptId: null, unfinished: false, turnModel: null, usage: null },
+        }),
+      },
+      "status",
+      { id },
+    ),
+  );
+  expect(activeFailed).toMatchObject({
+    status: "failed",
+    statusReason: "modal_initial_turn_workspace_refused",
+    settled: true,
+    statusMessage: "Modal launch setup failed.",
+  });
+
+  providerCalls = 0;
+  let waitedPolls = 0;
+  const completedWait = sandboxOperations.waitSandbox.output.parse(
+    await callSharedTool(
+      {
+        ...baseContext,
+        sleep: async (ms: number) => {
+          waitedPolls++;
+          nowMs += ms;
+          await f.db.query("update jobs set state='done' where sandbox_id=$1 and kind=$2", [id, MODAL_INITIAL_TURN]);
+        },
+      },
+      "wait",
+      { id, timeout_seconds: 5 },
+    ),
+  );
+  expect(waitedPolls).toBe(1);
+  expect(providerCalls).toBe(1);
+  expect(completedWait).toMatchObject({ status: "ready", settled: true, timedOut: false });
+
+  await f.db.query(
+    "update jobs set state='failed',outcome=jsonb_build_object('reason','private_setup_detail') where sandbox_id=$1 and kind=$2",
+    [id, MODAL_INITIAL_TURN],
+  );
+  await f.db.query("update sandboxes set stop_requested_at='2026-11-21T00:00:00Z' where id=$1", [id]);
+  expect(
+    sandboxOperations.sandboxStatus.output.parse(await callSharedTool(guardedContext, "status", { id })),
+  ).toMatchObject({ status: "ready", statusReason: null, settled: false });
+  expect(
+    sandboxOperations.sandboxStatus.output.parse(
+      await callSharedTool(guardedContext, "status", { id, recorded: true }),
+    ),
+  ).toMatchObject({ status: "ready", statusReason: null, settled: false });
+
+  await f.db.query(
+    "update sandboxes set status='stopped',stop_requested_at=null,stopped_at='2026-11-21T00:01:00Z' where id=$1",
+    [id],
+  );
+  expect(
+    sandboxOperations.sandboxStatus.output.parse(
+      await callSharedTool(guardedContext, "status", { id, recorded: true }),
+    ),
+  ).toMatchObject({ status: "stopped", statusReason: null, settled: true });
+  await f.db.query("update sandboxes set status='deleted',deleted_at='2026-11-21T00:02:00Z' where id=$1", [id]);
+  expect(
+    sandboxOperations.sandboxStatus.output.parse(await callSharedTool(guardedContext, "status", { id })),
+  ).toMatchObject({ status: "deleted", statusReason: null, settled: true });
+
+  const dockerRow = {
+    ...(await baseContext.data.sandboxes.get(id))!,
+    provider: "docker",
+    status: "ready" as const,
+    stopRequestedAt: null,
+  } as unknown as NonNullable<Awaited<ReturnType<typeof baseContext.data.sandboxes.get>>>;
+  const redirected = sandboxOperations.sandboxStatus.output.parse(
+    await callSharedTool(
+      {
+        ...guardedContext,
+        data: {
+          ...baseContext.data,
+          sandboxes: {
+            ...baseContext.data.sandboxes,
+            get: async () => dockerRow,
+          },
+        },
+        dockerControls: {
+          invoke: async () => ({
+            handled: true,
+            result: {
+              id,
+              provider: "docker",
+              golden: null,
+              visibility: "private",
+              harness: "codex",
+              repositoryDir: null,
+              machineSize: null,
+              model: null,
+              reasoningEffort: null,
+              status: "ready",
+              statusReason: null,
+              providerState: "running",
+              conversationIds: [],
+              expiresAt: "2026-11-22T00:00:00Z",
+              providerExpiresAt: null,
+              prompt: null,
+              settled: true,
+              statusMessage: null,
+            },
+          }),
+        },
+      },
+      "status",
+      { id },
+    ),
+  );
+  expect(redirected).toMatchObject({ provider: "docker", status: "ready", settled: true });
+});
+
 test("a Modal turn that ends after the sandbox row was read still reports its usage", async () => {
   const { append, context, prompt, promptId, status } = await journaledTurnFixture();
   await append([prompt("running")]);
