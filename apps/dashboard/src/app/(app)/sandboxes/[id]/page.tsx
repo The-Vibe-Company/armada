@@ -495,7 +495,6 @@ async function DockerCommandSection({
   sandbox: SandboxDetail;
   controls: DockerControlsPromise;
 }) {
-  if (hostDrivingRefusal(sandbox)) return null;
   const { reasons } = await controls;
   if (reasons.exec) return null;
   return <SandboxCommand sandboxId={sandbox.id} />;
@@ -505,12 +504,10 @@ async function DockerConversationSection({
   sandbox,
   configured,
   controls,
-  drivingRefusal,
 }: {
   sandbox: SandboxDetail;
   configured: boolean;
   controls: DockerControlsPromise;
-  drivingRefusal: string | null;
 }) {
   const { reasons } = await controls;
   if (reasons.logs) {
@@ -526,7 +523,7 @@ async function DockerConversationSection({
     <ThreadConversation
       sandbox={sandbox}
       configured={configured}
-      composerUnavailable={drivingRefusal ?? reasons.followupPrompts}
+      composerUnavailable={hostDrivingRefusal(sandbox) ?? reasons.followupPrompts}
     />
   );
 }
@@ -613,12 +610,7 @@ function DockerSandbox({
         </Suspense>
       )}
       <Suspense fallback={<ConversationSkeleton />}>
-        <DockerConversationSection
-          sandbox={sandbox}
-          configured={configured}
-          controls={controls}
-          drivingRefusal={drivingRefusal}
-        />
+        <DockerConversationSection sandbox={sandbox} configured={configured} controls={controls} />
       </Suspense>
     </ThreadLayout>
   );

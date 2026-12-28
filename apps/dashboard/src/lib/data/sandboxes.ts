@@ -29,7 +29,7 @@ const SANDBOX_DETAIL_PROJECTION = `${SANDBOXES_COLUMNS},durable_agent_sandboxes(
 
 function isDurableEmbedError(error: { code?: string | null; message?: string | null; details?: string | null }) {
   return (
-    error.code === "PGRST200" || `${error.message ?? ""} ${error.details ?? ""}`.includes("durable_agent_sandboxes")
+    error.code === "PGRST200" && `${error.message ?? ""} ${error.details ?? ""}`.includes("durable_agent_sandboxes")
   );
 }
 
@@ -91,19 +91,18 @@ export async function getSandbox(supabase: Supabase, id: string): Promise<Sandbo
   ]);
   if (readiness.error) throw new Error(readiness.error.message);
   let row: Omit<SandboxDetail, "harness" | "publicStatus" | "durableBacking"> & { harness: string };
-  let durableBacking: DurableBackingState;
+  let durableBacking: DurableBackingState = "unknown";
   if (interior.error) {
     if (!isDurableEmbedError(interior.error)) throw new Error(interior.error.message);
-    const fallback = await supabase
+    const fb = await supabase
       .from("sandboxes")
       .select(SANDBOXES_COLUMNS)
       .eq("id", id)
       .eq("org_id", orgId)
       .maybeSingle();
-    if (fallback.error) throw new Error(fallback.error.message);
-    if (!fallback.data) return null;
-    row = fallback.data;
-    durableBacking = "unknown";
+    if (fb.error) throw new Error(fb.error.message);
+    if (!fb.data) return null;
+    row = fb.data;
   } else {
     if (!interior.data) return null;
     durableBacking = classifyDurableBacking(interior.data.id, interior.data as Record<string, unknown>);

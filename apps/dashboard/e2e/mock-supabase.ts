@@ -56,6 +56,7 @@ const id = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, "0")
 const ALICE = id(1);
 const BOB = id(2);
 const ACME = id(10);
+const ACME_HOST = id(19);
 const LARGE = id(14);
 const LARGE_HOST = id(9000);
 // Conservative 8 KiB request-target budget (Kong/Nginx buffer default); not a verified hosted gateway setting.
@@ -195,9 +196,11 @@ function seed(): State {
         provider: "docker",
         boat_id: null,
         golden_id: null,
+        visibility: "private",
+        access_owner_id: ALICE,
         credential_id: null,
         application_secret_tainted: true,
-        docker_host_id: LARGE_HOST,
+        docker_host_id: ACME_HOST,
         runtime_transport: "dialout",
       },
     ],

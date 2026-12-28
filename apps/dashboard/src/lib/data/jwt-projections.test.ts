@@ -80,21 +80,15 @@ describe("dashboard JWT projections", () => {
 
   test("sandbox interior classifies durable, ordinary and unknown embeds without exposing the raw join", async () => {
     const base = { id: "sandbox_id", org_id: "selected_org", harness: "codex", status: "ready" };
-    const durable = await getSandbox(
-      database({ ...base, durable_agent_sandboxes: { sandbox_id: "sandbox_id" } }).client,
-      "sandbox_id",
-    );
-    expect(durable?.durableBacking).toBe("durable");
-    expect(durable).not.toHaveProperty("durable_agent_sandboxes");
-
-    for (const extra of [
-      {},
-      { durable_agent_sandboxes: { sandbox_id: "other_id" } },
-      { durable_agent_sandboxes: [{ sandbox_id: "sandbox_id" }] },
-    ]) {
-      const unknown = await getSandbox(database({ ...base, ...extra }).client, "sandbox_id");
-      expect(unknown?.durableBacking).toBe("unknown");
-      expect(unknown).not.toHaveProperty("durable_agent_sandboxes");
+    for (const [extra, expected] of [
+      [{ durable_agent_sandboxes: { sandbox_id: "sandbox_id" } }, "durable"],
+      [{}, "unknown"],
+      [{ durable_agent_sandboxes: { sandbox_id: "other_id" } }, "unknown"],
+      [{ durable_agent_sandboxes: [{ sandbox_id: "sandbox_id" }] }, "unknown"],
+    ] as const) {
+      const result = await getSandbox(database({ ...base, ...extra }).client, "sandbox_id");
+      expect(result?.durableBacking).toBe(expected);
+      expect(result).not.toHaveProperty("durable_agent_sandboxes");
     }
   });
 

@@ -126,6 +126,8 @@ export async function mintRelayTicket(sandboxId: string, input: RelayTicketReque
       error: "Application-secret exposed sandboxes do not allow relay.",
       code: "forbidden" as const,
     };
+  const refusal = hostDrivingRefusal(target.sandbox);
+  if (refusal) return { ok: false as const, error: refusal, code: "forbidden" as const };
   try {
     const ticket = await target.gateway.relayTicket(sandboxId, { ...parsed.data, org: target.sandbox.org_id });
     return { ok: true as const, ticket };

@@ -126,37 +126,39 @@ test("inventory includes safe private metadata and masks interiors for members",
 test("fixture models durable_agent_sandboxes LEFT 1:1 embed with matching object, explicit null, and list exclusion", async () => {
   const [alice, bob, carol] = await Promise.all([fixtureClient("alice"), fixtureClient("bob"), fixtureClient("carol")]);
   const durableId = id(33);
-  const readEmbed = (client: typeof alice.client, sid: string, org: string) =>
-    client
+  const read = (c: typeof alice.client, sid: string, org: string) =>
+    c
       .from("sandboxes")
-      .select("id,provider,durable_agent_sandboxes(sandbox_id)")
+      .select("id,provider,visibility,access_owner_id,docker_host_id,durable_agent_sandboxes(sandbox_id)")
       .eq("id", sid)
       .eq("org_id", org)
-      .maybeSingle();
-  const readById = (client: typeof alice.client) =>
-    scopedSandboxMetadata(client, { target_org: acme, include_deleted: true, target_id: durableId, row_limit: 1 });
+      .maybeSingle()
+      .then((r) => r.data);
+  const byId = (c: typeof alice.client) =>
+    scopedSandboxMetadata(c, { target_org: acme, include_deleted: true, target_id: durableId, row_limit: 1 }).then(
+      (r) => r.data,
+    );
 
-  expect(await readEmbed(alice.client, durableId, acme)).toMatchObject({
-    error: null,
-    data: { id: durableId, provider: "docker", durable_agent_sandboxes: { sandbox_id: durableId } },
-  });
-  expect((await readEmbed(alice.client, id(30), acme)).data).toEqual({
-    id: id(30),
-    provider: "boat",
-    durable_agent_sandboxes: null,
-  });
-  expect((await readEmbed(alice.client, id(11002), large)).data).toEqual({
-    id: id(11002),
+  expect(await read(alice.client, durableId, acme)).toEqual({
+    id: durableId,
     provider: "docker",
-    durable_agent_sandboxes: null,
+    visibility: "private",
+    access_owner_id: alice.viewerId,
+    docker_host_id: id(19),
+    durable_agent_sandboxes: { sandbox_id: durableId },
   });
-  expect((await readEmbed(bob.client, durableId, acme)).data).toBeNull();
-  expect((await readById(bob.client)).data).toEqual([
+  for (const [sid, org, provider] of [
+    [id(30), acme, "boat"],
+    [id(11002), large, "docker"],
+  ] as const)
+    expect(await read(alice.client, sid, org)).toMatchObject({ id: sid, provider, durable_agent_sandboxes: null });
+  expect(await read(bob.client, durableId, acme)).toBeNull();
+  expect(await byId(bob.client)).toEqual([
     expect.objectContaining({ id: durableId, canOpen: false, canManage: false }),
   ]);
   expect(
     (await alice.client.rpc("sandbox_list_metadata_page", { target_org: acme })).data?.map((r) => r.id),
   ).not.toContain(durableId);
-  expect((await readEmbed(carol.client, durableId, acme)).data).toBeNull();
-  expect((await readById(carol.client)).data).toEqual([]);
+  expect(await read(carol.client, durableId, acme)).toBeNull();
+  expect(await byId(carol.client)).toEqual([]);
 });

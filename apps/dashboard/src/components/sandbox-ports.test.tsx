@@ -1,4 +1,4 @@
-import { afterEach, expect, mock, spyOn, test } from "bun:test";
+import { afterAll, afterEach, expect, mock, spyOn, test } from "bun:test";
 import { type ComponentType, lazy, Suspense, useContext } from "react";
 import { act, create, type ReactTestRenderer } from "react-test-renderer";
 import { SandboxPorts } from "./sandbox-ports";
@@ -82,9 +82,13 @@ mock.module("@xterm/xterm", () => ({
     };
   },
 }));
+const realMintRelayTicket = (await import("@/app/actions/sandboxes")).mintRelayTicket;
 mock.module("@/app/actions/sandboxes", () => ({
   mintRelayTicket: (sandboxId: string, input: unknown) => mintImpl(sandboxId, input),
 }));
+afterAll(() => {
+  mintImpl = realMintRelayTicket as typeof mintImpl;
+});
 /* oxlint-enable landmines-testing/no-test-doubles */
 
 const { SandboxDetailsPanel } = await import("./sandbox-details-panel");

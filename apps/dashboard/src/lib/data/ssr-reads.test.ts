@@ -11,6 +11,7 @@ import {
   deleteSandbox,
   execSandbox,
   interruptSandbox,
+  mintRelayTicket,
   sendToSandbox,
   steerSandbox,
   stopSandbox,
@@ -33,15 +34,11 @@ const viewer = { id: "owner", email: "owner@example.test", token: "viewer" };
 let activeViewer: typeof viewer | null = viewer;
 const selected = { org: { id: "00000000-0000-4000-8000-000000000010", name: "Org" }, role: "admin" };
 let activeSelected = selected;
-const testRouter = {
-  bfcacheId: "",
-  back: () => {},
-  forward: () => {},
-  refresh: () => {},
-  push: () => {},
-  replace: () => {},
-  prefetch: () => {},
-} satisfies AppRouterInstance;
+const noop = () => {};
+const testRouter = Object.assign(
+  { bfcacheId: "" },
+  Object.fromEntries("back,forward,refresh,push,replace,prefetch".split(",").map((k) => [k, noop])),
+) as unknown as AppRouterInstance;
 const origin = "https://dashboard.test";
 const timestamp = "2026-11-01T00:00:00Z";
 const firstId = "00000000-0000-4000-8000-000000000001";
@@ -811,159 +808,176 @@ test("sandbox enrichment starts a scoped credential read before sandbox rows arr
   expect(requests.size).toBe(0);
 });
 
-const dockerRow = (overrides: Record<string, unknown> = {}) =>
-  sandboxRow({ provider: "docker", golden_id: null, status: "ready", ...overrides });
+const dockerRow = (o: Record<string, unknown> = {}) =>
+  sandboxRow({ provider: "docker", golden_id: null, status: "ready", ...o });
 const durableLink = { sandbox_id: firstId };
 const fullCaps = Object.fromEntries(
-  ["logs", "followupPrompts", "steer", "interrupt", "stop", "delete", "exec"].map((k) => [k, true]),
+  "logs,followupPrompts,steer,interrupt,stop,delete,exec".split(",").map((k) => [k, true]),
 );
-const dockerCaps = (overrides: Record<string, unknown> = {}) => ({
+const dockerCaps = (o: Record<string, unknown> = {}) => ({
   providers: [
-    {
-      id: "docker",
-      enabled: true,
-      launchSources: ["image"],
-      harnesses: ["codex"],
-      capabilities: fullCaps,
-      ...overrides,
-    },
+    { id: "docker", enabled: true, launchSources: ["image"], harnesses: ["codex"], capabilities: fullCaps, ...o },
   ],
 });
-
 const renderHtml = (node: unknown) =>
   renderToString(createElement(AppRouterContext.Provider, { value: testRouter }, node as React.ReactNode));
+const baseEvent = { id: "e1", at: 1, kind: "prompt" as const, promptId: "p1", conversationId: "c1" };
+const [SB_URL, RPC_URL, DETAIL_URL, OPTS_URL] = [
+  "/rest/v1/sandboxes",
+  "/rest/v1/rpc/sandbox_detail_status",
+  "/api/v1/sandbox/docker-detail",
+  "/api/v1/launch/options",
+];
 
-async function renderDocker(
+function mockSandboxRead(
   rowOrReply: Record<string, unknown> | ((select: string) => Response),
-  publicStatus: string,
-  launchOptions = dockerCaps(),
+  publicStatus: string | null,
+  extra?: (url: URL, init?: RequestInit) => Response,
 ) {
   const selects: string[] = [];
-  const requests = recordFetch((url) => {
+  const paths: string[] = [];
+  recordFetch((url, init) => {
+    paths.push(url.pathname);
     if (url.pathname === "/rest/v1/sandboxes") {
       const select = url.searchParams.get("select") ?? "";
       selects.push(select);
       return typeof rowOrReply === "function" ? rowOrReply(select) : Response.json([rowOrReply]);
     }
     if (url.pathname === "/rest/v1/rpc/sandbox_detail_status") return Response.json(publicStatus);
-    if (url.pathname === "/api/v1/sandbox/docker-detail")
-      return Response.json({ startupFailure: null, repositories: [] });
-    if (url.pathname === "/api/v1/launch/options") return Response.json(launchOptions);
+    if (extra) return extra(url, init);
     throw new Error(`Unexpected request ${url.pathname}`);
   });
+  return { selects, paths };
+}
+
+async function renderDocker(
+  rowOrReply: Record<string, unknown> | ((select: string) => Response),
+  publicStatus: string,
+  launchOptions = dockerCaps(),
+) {
+  const { selects, paths } = mockSandboxRead(rowOrReply, publicStatus, (url) => {
+    if (url.pathname === DETAIL_URL) return Response.json({ startupFailure: null, repositories: [] });
+    if (url.pathname === OPTS_URL) return Response.json(launchOptions);
+    throw new Error(`Unexpected request ${url.pathname}`);
+  });
+  const el = (root: unknown, name: string) => findElementsByTypeName(root, name)[0];
   const tree = await SandboxPage({ params: Promise.resolve({ id: firstId }) });
-  const docker = findElementsByTypeName(tree, "DockerSandbox")[0]!;
-  const dockerTree = docker.type(docker.props);
-  const layout = findElementsByTypeName(dockerTree, "ThreadLayout")[0]!;
-  const cmd = findElementsByTypeName(dockerTree, "DockerCommandSection")[0];
-  const convNode = findElementsByTypeName(dockerTree, "DockerConversationSection")[0]!;
-  const convTree = await convNode.type(convNode.props);
-  const thread = findElementsByTypeName(convTree, "ThreadConversation")[0];
-  const chat = thread ? findElementsByTypeName(thread.type(thread.props), "SandboxChat")[0] : undefined;
-  const header = findElementsByTypeName(dockerTree, "DockerHeaderActions")[0]!;
+  const dockerTree = el(tree, "DockerSandbox")!.type(el(tree, "DockerSandbox")!.props);
+  const cmd = el(dockerTree, "DockerCommandSection");
+  const convTree = await el(dockerTree, "DockerConversationSection")!.type(
+    el(dockerTree, "DockerConversationSection")!.props,
+  );
+  const thread = el(convTree, "ThreadConversation");
+  const chat = thread ? el(thread.type(thread.props), "SandboxChat") : undefined;
+  const header = await el(dockerTree, "DockerHeaderActions")!.type(el(dockerTree, "DockerHeaderActions")!.props);
   return {
-    paths: requests.mock.calls.map(([input]) => new URL(String(input)).pathname),
+    paths,
     selects,
     commandHtml: cmd ? renderHtml(await cmd.type(cmd.props)) : "",
     convHtml: renderHtml(convTree),
     chatProps: (chat?.props ?? null) as Record<string, unknown> | null,
-    headerProps: ((await header.type(header.props)) as { props: Record<string, unknown> }).props,
+    headerProps: (header as { props: Record<string, unknown> }).props,
     portsCount: findElementsByTypeName(dockerTree, "SandboxPorts").length,
-    terminalSandboxId: (layout.props as Record<string, unknown>).terminalSandboxId,
+    terminalSandboxId: (el(dockerTree, "ThreadLayout")!.props as Record<string, unknown>).terminalSandboxId,
     accountChoiceCount: findElementsByTypeName(dockerTree, "SandboxAccountChoiceSection").length,
   };
+}
+
+function expectReadOnlyDocker(view: Awaited<ReturnType<typeof renderDocker>>, reason: string) {
+  expect(view.commandHtml).not.toContain("Run a command");
+  expect(view.convHtml).not.toContain("data-chat-composer");
+  expect(view.convHtml).toContain("data-composer-unavailable");
+  expect(view.convHtml).toContain(reason);
+  expect(view.convHtml).not.toContain("manual stop");
+  expect(view.portsCount).toBe(0);
+  expect(view.terminalSandboxId).toBeUndefined();
 }
 
 test.each(["starting", "ready", "running"] as const)(
   "durable Docker backing stays read-only for commands and messages when projected %s",
   async (publicStatus) => {
     const view = await renderDocker(
-      dockerRow({
-        application_secret_tainted: true,
-        credential_id: null,
-        durable_agent_sandboxes: { sandbox_id: firstId },
-      }),
+      dockerRow({ application_secret_tainted: true, credential_id: null, durable_agent_sandboxes: durableLink }),
       publicStatus,
     );
     expect(view.selects[0]).toContain("durable_agent_sandboxes(sandbox_id)");
-    expect(view.paths).toEqual([
-      "/rest/v1/sandboxes",
-      "/rest/v1/rpc/sandbox_detail_status",
-      "/api/v1/sandbox/docker-detail",
-      "/api/v1/launch/options",
-    ]);
-    expect(view.commandHtml).not.toContain("Run a command");
-    expect(view.convHtml).not.toContain("data-chat-composer");
-    expect(view.convHtml).toContain("data-composer-unavailable");
-    expect(view.convHtml).toContain("durable agent");
+    expect(view.paths).toEqual([SB_URL, RPC_URL, DETAIL_URL, OPTS_URL]);
+    expectReadOnlyDocker(view, "durable agent");
     expect(view.chatProps).toBeTruthy();
     expect(view.chatProps).not.toHaveProperty("durable_agent_sandboxes");
     expect(view.chatProps).not.toHaveProperty("durableBacking");
     expect(view.convHtml).not.toContain("durable_agent_sandboxes");
     expect(view.headerProps).toMatchObject({ canStop: true, canDelete: true });
-    expect(view.portsCount).toBe(0);
-    expect(view.terminalSandboxId).toBeUndefined();
   },
 );
 
-test("durable Docker chat keeps composer disabled on live starting -> ready/running refresh and unknown linkage fails closed", async () => {
+test("durable Docker live refresh, terminal states, stop-disabled logs and narrow embed-error fallback behave fail-closed", async () => {
+  const liveMeta = { hasLiveStatus: true, idlePaused: false, updatedAt: 1 };
+  const hMeta = { loaded: true, cursor: "1", olderCursor: null };
   for (const liveStatus of ["ready", "running"] as const) {
     const running = liveStatus === "running";
+    const ev = { ...baseEvent, text: `Log ${liveStatus}`, status: "running" as const };
     setChatCache(selected.org.id, firstId, {
+      ...liveMeta,
       status: liveStatus,
       statusMessage: running ? "Working" : null,
-      hasLiveStatus: true,
-      idlePaused: false,
       turnModel: running ? { state: "running" } : null,
-      updatedAt: 1,
-      history: {
-        loaded: true,
-        cursor: "1",
-        olderCursor: null,
-        events: [
-          {
-            id: "e1",
-            at: 1,
-            kind: "prompt",
-            text: `Log ${liveStatus}`,
-            status: "running",
-            promptId: "p1",
-            conversationId: "c1",
-          },
-        ],
-      },
+      history: { ...hMeta, events: [ev] },
     });
     const view = await renderDocker(
       dockerRow({ application_secret_tainted: true, durable_agent_sandboxes: durableLink }),
       "starting",
     );
     expect(view.convHtml).toContain(`Log ${liveStatus}`);
-    expect(view.convHtml).toContain("data-composer-unavailable");
-    expect(view.convHtml).not.toContain("data-chat-composer");
+    expectReadOnlyDocker(view, "durable agent");
   }
 
-  const embedErr = (select: string) =>
-    select.includes("durable_agent_sandboxes")
-      ? Response.json({ code: "PGRST200", message: "missing durable_agent_sandboxes" }, { status: 400 })
-      : Response.json([dockerRow()]);
-  for (const item of [
-    dockerRow(),
-    dockerRow({ durable_agent_sandboxes: { sandbox_id: secondId } }),
-    dockerRow({ durable_agent_sandboxes: [] }),
-    dockerRow({ durable_agent_sandboxes: {} }),
-    dockerRow({ durable_agent_sandboxes: "bad" }),
-    embedErr,
-  ]) {
-    const view = await renderDocker(item, "ready");
-    expect(view.commandHtml).not.toContain("Run a command");
-    expect(view.convHtml).not.toContain("data-chat-composer");
-    expect(view.convHtml).toContain("could not be verified");
-    expect(view.portsCount).toBe(0);
-    expect(view.terminalSandboxId).toBeUndefined();
+  for (const status of ["stopping", "stopped", "failed", "deleted"] as const) {
+    const view = await renderDocker(
+      dockerRow({ status, durable_agent_sandboxes: durableLink }),
+      status,
+      dockerCaps({ capabilities: { ...fullCaps, stop: false, delete: false } }),
+    );
+    expectReadOnlyDocker(view, "durable agent");
+    expect(view.headerProps).toMatchObject({ canStop: false, canDelete: false });
   }
-  await expect(renderDocker(() => Response.json({ message: "db down" }, { status: 500 }), "ready")).rejects.toThrow(
-    "db down",
-  );
+
+  for (const extra of [{}, ...[{ sandbox_id: secondId }, [], {}, "bad"].map((v) => ({ durable_agent_sandboxes: v }))])
+    expectReadOnlyDocker(await renderDocker(dockerRow(extra), "ready"), "could not be verified");
+
+  for (const payload of [
+    { code: "PGRST200", message: "missing durable_agent_sandboxes" },
+    { code: "PGRST200", message: "rel missing", details: "durable_agent_sandboxes" },
+  ]) {
+    const view = await renderDocker(
+      (select) =>
+        select.includes("durable_agent_sandboxes")
+          ? Response.json(payload, { status: 400 })
+          : Response.json([dockerRow()]),
+      "ready",
+    );
+    expect(view.paths).toEqual([SB_URL, RPC_URL, SB_URL, DETAIL_URL, OPTS_URL]);
+    expectReadOnlyDocker(view, "could not be verified");
+  }
+
+  for (const [label, status, body, expectedCalls] of [
+    ["fallback failed", 400, { code: "PGRST200", message: "missing durable_agent_sandboxes" }, 3],
+    ["42501", 403, { code: "42501", message: "permission denied for durable_agent_sandboxes" }, 2],
+    ["unrelated PGRST200", 400, { code: "PGRST200", message: "unrelated relation" }, 2],
+    ["db down", 500, { message: "db down" }, 2],
+  ] as const) {
+    const { paths } = mockSandboxRead(
+      (select) =>
+        label === "fallback failed" && !select.includes("durable_agent_sandboxes")
+          ? Response.json({ message: "fallback failed" }, { status: 500 })
+          : Response.json(body, { status }),
+      "ready",
+    );
+    await expect(SandboxPage({ params: Promise.resolve({ id: firstId }) })).rejects.toThrow(
+      label === "fallback failed" ? "fallback failed" : body.message,
+    );
+    expect(paths).toHaveLength(expectedCalls);
+  }
 });
 
 test("ordinary Docker (untainted/tainted), disabled capabilities, roles and non-host machines keep existing semantics", async () => {
@@ -995,46 +1009,35 @@ test("ordinary Docker (untainted/tainted), disabled capabilities, roles and non-
     ["admin", secondId, 0],
   ] as const) {
     activeSelected = { ...selected, role };
-    const view = await renderDocker(dockerRow({ owner_id, durable_agent_sandboxes: { sandbox_id: firstId } }), "ready");
-    expect(view.commandHtml).not.toContain("Run a command");
-    expect(view.convHtml).toContain("data-composer-unavailable");
+    const view = await renderDocker(dockerRow({ owner_id, durable_agent_sandboxes: durableLink }), "ready");
+    expectReadOnlyDocker(view, "durable agent");
     expect(view.accountChoiceCount).toBe(expectedAccountChoices);
   }
 
-  const nulls =
+  const mNulls =
     "model,reasoningEffort,stoppedAt,expiresAt,effectiveTtlSeconds,machineSize,taskOutcome,preservationNote,pullRequests,providerSandboxId,boatId";
-  const meta = Object.assign(Object.fromEntries(nulls.split(",").map((k) => [k, null])), {
-    id: firstId,
-    orgId: selected.org.id,
-    ownerId: secondId,
-    provider: "docker",
-    harness: "codex",
-    status: "ready",
-    createdAt: timestamp,
-    displayLabel: `Sandbox ${firstId}`,
-    canOpen: false,
+  const mA = { id: firstId, orgId: selected.org.id, ownerId: secondId, provider: "docker", harness: "codex" };
+  const mB = { status: "ready", createdAt: timestamp, displayLabel: `Sandbox ${firstId}`, canOpen: false };
+  const restrictedMeta = {
+    ...Object.fromEntries(mNulls.split(",").map((k) => [k, null])),
+    ...mA,
+    ...mB,
     canManage: false,
     idlePaused: false,
-  });
-  for (const listed of [[meta], []]) {
-    recordFetch((url) => {
-      if (url.pathname === "/rest/v1/sandboxes") return Response.json([]);
-      if (url.pathname === "/rest/v1/rpc/sandbox_detail_status") return Response.json(null);
-      if (url.pathname === "/rest/v1/rpc/sandbox_list_metadata_scoped") return Response.json(listed);
-      if (url.pathname === "/rest/v1/rpc/org_members") return Response.json([]);
-      throw new Error(`Unexpected request ${url.pathname}`);
-    });
+  };
+  for (const listed of [[restrictedMeta], []]) {
+    mockSandboxRead(
+      () => Response.json([]),
+      null,
+      (url) => Response.json(url.pathname === "/rest/v1/rpc/sandbox_list_metadata_scoped" ? listed : []),
+    );
     const render = SandboxPage({ params: Promise.resolve({ id: firstId }) });
     if (listed.length) expect(renderHtml(await render)).toContain("data-restricted");
     else await expect(render).rejects.toThrow("NEXT_HTTP_ERROR_FALLBACK;404");
   }
 
   for (const provider of ["modal", "boat"] as const) {
-    recordFetch((url) => {
-      if (url.pathname === "/rest/v1/sandboxes") return Response.json([sandboxRow({ provider, status: "ready" })]);
-      if (url.pathname === "/rest/v1/rpc/sandbox_detail_status") return Response.json("ready");
-      throw new Error(`Unexpected request ${url.pathname}`);
-    });
+    mockSandboxRead(sandboxRow({ provider, status: "ready" }), "ready");
     const cloudTree = await SandboxPage({ params: Promise.resolve({ id: firstId }) });
     expect(findElementsByTypeName(cloudTree, "SandboxCommand")).toHaveLength(1);
     expect(
@@ -1044,11 +1047,11 @@ test("ordinary Docker (untainted/tainted), disabled capabilities, roles and non-
   }
 });
 
-test("direct server actions refuse driving durable/unverified hosts while preserving stop, delete and ordinary/non-host actions", async () => {
+test("direct server actions, relay tickets and SandboxAttention refuse durable/unverified hosts while preserving lifecycle and ordinary/non-host paths", async () => {
   const form = (entries: Record<string, string>) => {
-    const data = new FormData();
-    for (const [k, v] of Object.entries(entries)) data.set(k, v);
-    return data;
+    const d = new FormData();
+    for (const [k, v] of Object.entries(entries)) d.set(k, v);
+    return d;
   };
   const invokeAll = () =>
     Promise.all([
@@ -1057,67 +1060,75 @@ test("direct server actions refuse driving durable/unverified hosts while preser
       steerSandbox(null, form({ sandbox: firstId, prompt: "steer" })),
       interruptSandbox(null, form({ sandbox: firstId })),
     ]);
+  const relayInputs = [{ mode: "pty" }, { mode: "tcp", port: 3000 }, { mode: "preview", port: 3000 }] as const;
 
-  for (const extra of [
-    { durable_agent_sandboxes: { sandbox_id: firstId } },
+  const rowFor = (extra: Record<string, unknown> | "embedError", gwCount: number) =>
+    dockerRow({
+      status: gwCount ? "stopped" : "running",
+      application_secret_tainted: false,
+      ...(extra === "embedError" ? {} : extra),
+    });
+  const extraCases = [
+    { durable_agent_sandboxes: durableLink },
     {},
     { durable_agent_sandboxes: { sandbox_id: secondId } },
     "embedError" as const,
-  ]) {
-    const gatewayPaths: string[] = [];
-    recordFetch((url, init) => {
-      if (url.pathname === "/rest/v1/sandboxes") {
-        if (extra === "embedError" && url.searchParams.get("select")?.includes("durable_agent_sandboxes"))
-          return Response.json({ code: "PGRST200", message: "missing durable_agent_sandboxes" }, { status: 400 });
-        return Response.json([
-          dockerRow({ status: gatewayPaths.length ? "stopped" : "running", ...(extra === "embedError" ? {} : extra) }),
-        ]);
-      }
-      if (url.pathname === "/rest/v1/rpc/sandbox_detail_status") return Response.json("running");
-      gatewayPaths.push(url.pathname);
-      if (url.pathname === "/api/v1/sandbox/stop") return Response.json({ id: firstId, status: "stopping" });
-      if (url.pathname === `/api/v1/sandboxes/${firstId}` && init?.method === "DELETE")
-        return Response.json({ id: firstId, status: "deleted" });
-      throw new Error(`Unexpected gateway call ${url.pathname}`);
-    });
-    for (const res of await invokeAll()) {
-      expect(res.ok).toBe(false);
-      expect(isDefiniteComposerRefusal(res)).toBe(true);
-    }
-    expect(gatewayPaths).toEqual([]);
+  ];
+  for (const extra of extraCases) {
+    const gw: string[] = [];
+    mockSandboxRead(
+      (select) =>
+        extra === "embedError" && select.includes("durable_agent_sandboxes")
+          ? Response.json({ code: "PGRST200", message: "missing durable_agent_sandboxes" }, { status: 400 })
+          : Response.json([rowFor(extra, gw.length)]),
+      "running",
+      (url, init) => {
+        gw.push(url.pathname);
+        if (url.pathname === "/api/v1/sandbox/stop") return Response.json({ id: firstId, status: "stopping" });
+        if (url.pathname === `/api/v1/sandboxes/${firstId}` && init?.method === "DELETE")
+          return Response.json({ id: firstId, status: "deleted" });
+        throw new Error(`Unexpected gateway call ${url.pathname}`);
+      },
+    );
+    for (const res of await invokeAll()) expect(isDefiniteComposerRefusal(res)).toBe(true);
+    for (const input of relayInputs)
+      expect(await mintRelayTicket(firstId, input)).toMatchObject({ ok: false, code: "forbidden" });
+    expect(gw).toEqual([]);
     expect((await stopSandbox(null, form({ sandbox: firstId, stay: "1" }))).ok).toBe(true);
     expect((await deleteSandbox(null, form({ sandbox: firstId, stay: "1" }))).ok).toBe(true);
-    expect(gatewayPaths).toEqual(["/api/v1/sandbox/stop", `/api/v1/sandboxes/${firstId}`]);
+    expect(gw).toEqual(["/api/v1/sandbox/stop", `/api/v1/sandboxes/${firstId}`]);
   }
 
-  for (const row of [
-    dockerRow({ status: "running", application_secret_tainted: true, durable_agent_sandboxes: null }),
-    sandboxRow({ provider: "modal", status: "running" }),
-  ]) {
-    recordFetch((url) => {
-      if (url.pathname === "/rest/v1/sandboxes") return Response.json([row]);
-      if (url.pathname === "/rest/v1/rpc/sandbox_detail_status") return Response.json("running");
-      if (url.pathname === "/api/v1/sandbox/exec")
-        return Response.json({ id: firstId, stdout: "ok", stderr: "", exitCode: 0, timedOut: false, truncated: false });
-      if (url.pathname === "/api/v1/sandbox/send") return Response.json({ id: firstId, promptId: "p-2" });
-      if (url.pathname === "/api/v1/sandbox/steer") return Response.json({ id: firstId, delivery: "in-place" });
-      if (url.pathname === "/api/v1/sandbox/interrupt") return Response.json({ id: firstId, interrupted: true });
-      throw new Error(`Unexpected request ${url.pathname}`);
-    });
-    for (const res of await invokeAll()) expect(res.ok).toBe(true);
-  }
-  recordFetch((url) => {
-    if (url.pathname === "/api/v1/logs/read")
-      return Response.json({
-        events: [{ id: "e1", promptId: "p1", at: 1, kind: "prompt", text: "hi", status: "interrupted" }],
-        cursor: "1",
-        hasMore: false,
-      });
-    throw new Error(`Unexpected request ${url.pathname}`);
+  mockSandboxRead(dockerRow({ application_secret_tainted: true, durable_agent_sandboxes: durableLink }), "ready");
+  expect(await mintRelayTicket(firstId, { mode: "pty" })).toEqual({
+    ok: false,
+    error: "Application-secret exposed sandboxes do not allow relay.",
+    code: "forbidden",
   });
-  type AttentionSandbox = Parameters<typeof SandboxAttention>[0]["sandbox"];
+
+  const okReplies: Record<string, unknown> = {
+    "/api/v1/sandbox/exec": { id: firstId, stdout: "ok", stderr: "", exitCode: 0, timedOut: false, truncated: false },
+    "/api/v1/sandbox/send": { id: firstId, promptId: "p-2" },
+    "/api/v1/sandbox/steer": { id: firstId, delivery: "in-place" },
+    "/api/v1/sandbox/interrupt": { id: firstId, interrupted: true },
+    [`/api/v1/sandboxes/${firstId}/relay-ticket`]: { ticket: "t", wsUrl: "wss://relay.test", expiresAt: timestamp },
+  };
+  for (const [row, canRelay] of [
+    [dockerRow({ status: "running", application_secret_tainted: true, durable_agent_sandboxes: null }), false],
+    [dockerRow({ status: "running", application_secret_tainted: false, durable_agent_sandboxes: null }), true],
+    [sandboxRow({ provider: "modal", status: "running", application_secret_tainted: false }), true],
+  ] as const) {
+    mockSandboxRead(row, "running", (url) => Response.json(okReplies[url.pathname]));
+    for (const res of await invokeAll()) expect(res.ok).toBe(true);
+    if (canRelay) expect((await mintRelayTicket(firstId, { mode: "pty" })).ok).toBe(true);
+  }
+
+  recordFetch(() =>
+    Response.json({ events: [{ ...baseEvent, text: "hi", status: "interrupted" }], cursor: "1", hasMore: false }),
+  );
+  type Att = Parameters<typeof SandboxAttention>[0]["sandbox"];
   const att = (durableBacking: "durable" | "ordinary") =>
-    ({ ...dockerRow(), publicStatus: "ready", durableBacking }) as unknown as AttentionSandbox;
+    ({ ...dockerRow(), publicStatus: "ready", durableBacking }) as unknown as Att;
   expect(renderHtml(await SandboxAttention({ sandbox: att("durable"), viewer }))).not.toContain("Send it again");
   expect(renderHtml(await SandboxAttention({ sandbox: att("ordinary"), viewer }))).toContain("Send it again");
 });
