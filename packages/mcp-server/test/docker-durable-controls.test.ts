@@ -261,7 +261,7 @@ describe("durable Docker backing server controls (Step 1)", () => {
     const id = await admitDurableBacking(f, nowFn);
     const templateId = (await f.db.query<{ id: string }>("select id from launch_templates limit 1")).rows[0]!.id;
     await f.db.query(
-      `with rows as (select gen_random_uuid() as sid, gen_random_uuid() as aid, gen_random_uuid() as dgen, g from generate_series(1, 250) g),
+      `with rows as (select gen_random_uuid() as sid, gen_random_uuid() as aid, gen_random_uuid() as dgen, g from generate_series(1, 512) g),
        ins_sandboxes as (
          insert into sandboxes(id,org_id,owner_id,access_owner_id,provider,provider_sandbox_id,lifecycle_generation,
            docker_host_id,docker_installation_id,docker_generation,docker_image,harness,status,visibility,
