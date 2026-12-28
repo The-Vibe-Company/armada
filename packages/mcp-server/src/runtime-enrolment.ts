@@ -34,7 +34,7 @@ import { runtimeWakes } from "./wake-bus.ts";
 
 const ENROL_PATH = "/api/runtime/enrol";
 const SESSION_PATH = "/api/runtime/session";
-const ENROL_RESPONSE_IDLE_SECONDS = 20;
+const ENROL_RESPONSE_IDLE_SECONDS = 30;
 const UNSUPPORTED_PROTOCOL = "runtime_protocol_unsupported";
 const SOURCE_TRANSACTION = Symbol("runtime_source_transaction");
 
