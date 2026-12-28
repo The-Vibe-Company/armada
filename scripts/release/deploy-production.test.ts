@@ -2,16 +2,25 @@ import { expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { ONLINE_INDEX_PIN } from "./online-jobs-index";
 
 const script = resolve(import.meta.dir, "deploy-production.sh");
 const repoMigrationsDir = resolve(import.meta.dir, "../../supabase/migrations");
-const recoveryVersion = "14.29.2";
-const recoverySha = "0ed94aa59e399a506ac2f69430fb96f5f2278232";
-const targetMigrationFile = "20261227121109_jobs_sandbox_hash_idx.sql";
-const targetMigrationVersion = "20261227121109";
 
 // Exercise the real shell entrypoint; fake only external provider executables.
-function deploy(failure = "", missing = "", pinVersion?: string, source = "", production = false) {
+function deploy(
+  failure = "",
+  missing = "",
+  pinVersion?: string,
+  source = "",
+  production = false,
+  recovery?: {
+    envOverrides?: Record<string, string | undefined>;
+    psqlExit?: number;
+    psqlStderr?: string;
+    failPush?: boolean;
+  },
+) {
   const dir = mkdtempSync(join(tmpdir(), "release-deploy-"));
   try {
     const bin = join(dir, "bin");
@@ -22,14 +31,35 @@ function deploy(failure = "", missing = "", pinVersion?: string, source = "", pr
       return result.stdout.toString().trim();
     };
     run(["git", "init", "--quiet"]);
-    writeFileSync(join(dir, "package.json"), '{"version":"1.2.3"}');
+    writeFileSync(
+      join(dir, "package.json"),
+      JSON.stringify({ version: recovery ? ONLINE_INDEX_PIN.version : "1.2.3" }),
+    );
     mkdirSync(join(dir, "packages/core/src"), { recursive: true });
     writeFileSync(join(dir, "packages/core/src/official-sandbox-image.json"), "null");
     mkdirSync(join(dir, "packages/mcp-server/src"), { recursive: true });
     writeFileSync(join(dir, "packages/mcp-server/src/source-identity.json"), '{"commit":null}');
+    if (recovery) {
+      const mDir = join(dir, "supabase/migrations");
+      mkdirSync(mDir, { recursive: true });
+      const files = readdirSync(repoMigrationsDir)
+        .filter((n) => n.endsWith(".sql") && n <= ONLINE_INDEX_PIN.migrationFile)
+        .sort();
+      const target = readFileSync(join(repoMigrationsDir, ONLINE_INDEX_PIN.migrationFile));
+      for (const f of files) writeFileSync(join(mDir, f), f === ONLINE_INDEX_PIN.migrationFile ? target : "");
+      const rows = files.map((f) => {
+        const v = f.slice(0, 14);
+        return `${v} | ${v === ONLINE_INDEX_PIN.migrationVersion ? "" : v} | 0`;
+      });
+      writeFileSync(
+        join(dir, "history-table"),
+        `Local | Remote | Time (UTC)\n------+--------+-----------\n${rows.join("\n")}`,
+      );
+      run(["git", "add", "supabase"]);
+    }
     run(["git", "add", "package.json", "packages"]);
     run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "--quiet", "-m", "fixture"]);
-    const sha = run(["git", "rev-parse", "HEAD"]);
+    const sha = recovery ? ONLINE_INDEX_PIN.sha : run(["git", "rev-parse", "HEAD"]);
     if (pinVersion)
       writeFileSync(
         join(dir, "packages/core/src/official-sandbox-image.json"),
@@ -46,11 +76,32 @@ function deploy(failure = "", missing = "", pinVersion?: string, source = "", pr
     if (!actualGit) throw new Error("git is required for the fixture");
     executable(
       "git",
-      `if [[ "$1" == ls-remote ]]; then printf '%s\\trefs/heads/main\\n' "$REMOTE_HEAD"; else exec ${JSON.stringify(actualGit)} "$@"; fi`,
+      recovery
+        ? `if [[ "$1" == rev-parse && "\${2:-}" == HEAD ]]; then printf '%s\\n' "$RELEASE_SHA"; elif [[ "$1" == archive ]]; then exec ${JSON.stringify(actualGit)} archive HEAD; else exec ${JSON.stringify(actualGit)} "$@"; fi`
+        : `if [[ "$1" == ls-remote ]]; then printf '%s\\trefs/heads/main\\n' "$REMOTE_HEAD"; else exec ${JSON.stringify(actualGit)} "$@"; fi`,
     );
-    const handshake = !failure || failure === "wrong-commit";
+    const handshake = !recovery && (!failure || failure === "wrong-commit");
     if (handshake) run(["mkfifo", join(dir, "build-ready")]);
-    executable("supabase", 'echo "supabase $*" >> "$CALLS"; [[ "$FAILURE" != migrations ]]');
+    const ref = "prodref0123456789012";
+    const poolerUrl = `postgresql://postgres.${ref}@aws-0-us-east-1.pooler.supabase.com:5432/postgres`;
+    if (recovery) {
+      const actualBun = Bun.which("bun")!;
+      mkdirSync(join(dir, "receipts"));
+      executable(
+        "bun",
+        `if [[ "\${1:-}" == */stage-skip.ts && "\${2:-}" == dashboard* ]]; then echo dpl_fixture123; exit 0; fi; exec ${JSON.stringify(actualBun)} "$@"`,
+      );
+      executable(
+        "psql",
+        `echo "psql $*" >> ${JSON.stringify(log)}; printf '%s\\n' "$*" > ${JSON.stringify(join(dir, "psql-args"))}; env | sort > ${JSON.stringify(join(dir, "psql-env"))}; cat >/dev/null; : > ${JSON.stringify(join(dir, "psql-ran"))}\n${recovery.psqlStderr ? `printf '%s\\n' ${JSON.stringify(recovery.psqlStderr)} >&2` : "printf 'ARMADA_ONLINE_INDEX_OK:CREATED_AND_RECORDED\\n'"}; exit ${recovery.psqlExit ?? 0}`,
+      );
+    }
+    executable(
+      "supabase",
+      recovery
+        ? `echo "supabase $*" >> ${JSON.stringify(log)}\nif [[ "$1" == link ]]; then mkdir -p supabase/.temp; printf '%s\\n' ${JSON.stringify(ref)} > supabase/.temp/project-ref; printf '%s\\n' ${JSON.stringify(poolerUrl)} > supabase/.temp/pooler-url\nelif [[ "$1" == migration && "$2" == list ]]; then cat ${JSON.stringify(join(dir, "history-table"))}\nelif [[ "$1" == db && "$2" == push && "\${4:-}" == --yes && ${(recovery.failPush ?? true) ? "true" : "false"} == true && ! -f ${JSON.stringify(join(dir, "psql-ran"))} ]]; then echo "SQLSTATE 57014" >&2; exit 1; fi`
+        : 'echo "supabase $*" >> "$CALLS"; [[ "$FAILURE" != migrations ]]',
+    );
     executable(
       "railway",
       `echo "railway $*" >> "$CALLS"
@@ -81,7 +132,7 @@ fi`,
     executable(
       "curl",
       `echo curl >> "$CALLS"
-if [[ "$FAILURE" == wrong-commit ]]; then printf '{"ok":true,"version":"1.2.3","commit":"%s"}' "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"; elif [[ "$FAILURE" == health ]]; then echo '{"ok":true,"version":"0.0.0"}'; else printf '{"ok":true,"version":"1.2.3","commit":"%s"}' "$RELEASE_SHA"; fi`,
+if [[ "$FAILURE" == wrong-commit ]]; then printf '{"ok":true,"version":"1.2.3","commit":"%s"}' "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"; elif [[ "$FAILURE" == health ]]; then echo '{"ok":true,"version":"0.0.0"}'; else printf '{"ok":true,"version":"%s","commit":"%s"}' "$RELEASE_VERSION" "$RELEASE_SHA"; fi`,
     );
     executable(
       "vercel",
@@ -89,6 +140,7 @@ if [[ "$FAILURE" == wrong-commit ]]; then printf '{"ok":true,"version":"1.2.3","
 if [[ -p "$HOME/build-ready" && "$1" == build ]]; then
   echo ready >&3
 fi
+if [[ "$1" == deploy && -n "\${RELEASE_RECEIPT_DIR:-}" ]]; then echo "https://dash.example.invalid"; fi
 [[ "$FAILURE" != "dashboard-$1" ]]`,
     );
     executable("sleep", ":");
@@ -99,13 +151,13 @@ fi
       PIN_VERSION: pinVersion ?? "",
       // A legacy environment flag must not restore the retired missing-token path.
       DEPLOYMENT_ENVIRONMENT: "staging",
-      RELEASE_ENVIRONMENT: production ? "production" : "staging",
+      RELEASE_ENVIRONMENT: production || recovery ? "production" : "staging",
       HOME: dir,
       RELEASE_SHA: sha,
       REMOTE_HEAD: source === "current" ? sha : source === "unresolved" ? "invalid" : "b".repeat(40),
       STAGING_LATEST_ONLY: source && source !== "pinned" ? "true" : "false",
       GITHUB_OUTPUT: join(dir, "outputs"),
-      RELEASE_VERSION: "1.2.3",
+      RELEASE_VERSION: recovery ? ONLINE_INDEX_PIN.version : "1.2.3",
       ARMADA_SERVER_URL: "https://server.example.invalid",
       GITHUB_STEP_SUMMARY: join(dir, "summary"),
     };
@@ -122,21 +174,37 @@ fi
       "VERCEL_PROJECT_ID",
     ])
       env[key] = "fixture";
+    if (recovery) {
+      const rec = `RELEASE_RESUME=true GITHUB_ACTIONS=true GITHUB_EVENT_NAME=workflow_dispatch GITHUB_REF=refs/heads/main GITHUB_REPOSITORY=The-Vibe-Company/armada SUPABASE_PROJECT_ID=${ref} SUPABASE_DB_PASSWORD=fixture-db-password-canary PGOPTIONS=-c`;
+      for (const pair of rec.split(" ")) {
+        const [k, v] = pair.split("=");
+        env[k!] = v!;
+      }
+      env.RELEASE_RECEIPT_DIR = join(dir, "receipts");
+      for (const [k, v] of Object.entries(recovery.envOverrides ?? {})) {
+        if (v === undefined) delete env[k];
+        else env[k] = v;
+      }
+    }
     delete env[missing];
     const args = handshake
       ? ["bash", "-c", 'exec 3<> "$HOME/build-ready"; exec bash "$1"', "fixture", script]
       : ["bash", script];
     // The FIFO establishes order. The timeout only guards a regression deadlock.
     const result = Bun.spawnSync(args, { cwd: dir, env, ...(handshake ? { timeout: 30_000 } : {}) });
-    let calls = "";
-    try {
-      calls = readFileSync(log, "utf8");
-    } catch {
-      /* No provider invoked. */
-    }
+    const safeRead = (path: string) => {
+      try {
+        return readFileSync(path, "utf8");
+      } catch {
+        /* No provider invoked. */
+        return "";
+      }
+    };
     return {
       code: result.exitCode,
-      calls,
+      calls: safeRead(log),
+      psqlEnv: safeRead(join(dir, "psql-env")),
+      psqlArgs: safeRead(join(dir, "psql-args")),
       output: readFileSync(join(dir, "outputs"), "utf8"),
       error: result.stderr.toString(),
       stdout: result.stdout.toString(),
@@ -224,209 +292,35 @@ test("deployment carries only a matching generated official-image pin into the s
   expect(wrong.error).toContain("Official sandbox image pin does not match");
 });
 
-function deployRecovery(
-  options: {
-    envOverrides?: Record<string, string | undefined>;
-    psqlExit?: number;
-    psqlStdout?: string;
-    psqlStderr?: string;
-    poolerUrl?: string;
-    projectRefFile?: string;
-    remoteVersions?: string[];
-  } = {},
-) {
-  const dir = mkdtempSync(join(tmpdir(), "release-deploy-recovery-"));
-  try {
-    const bin = join(dir, "bin");
-    const receiptDir = join(dir, "receipts");
-    mkdirSync(bin);
-    mkdirSync(receiptDir);
-    const run = (args: string[]) => {
-      const result = Bun.spawnSync(args, { cwd: dir });
-      if (result.exitCode !== 0) throw new Error(result.stderr.toString());
-      return result.stdout.toString().trim();
-    };
-    run(["git", "init", "--quiet"]);
-    writeFileSync(join(dir, "package.json"), JSON.stringify({ version: recoveryVersion }));
-    mkdirSync(join(dir, "packages/core/src"), { recursive: true });
-    writeFileSync(join(dir, "packages/core/src/official-sandbox-image.json"), "null");
-    mkdirSync(join(dir, "packages/mcp-server/src"), { recursive: true });
-    writeFileSync(join(dir, "packages/mcp-server/src/source-identity.json"), '{"commit":null}');
-    const migrationsDir = join(dir, "supabase/migrations");
-    mkdirSync(migrationsDir, { recursive: true });
-    const migrationFiles = readdirSync(repoMigrationsDir)
-      .filter((name) => name.endsWith(".sql") && name <= targetMigrationFile)
-      .sort();
-    for (const file of migrationFiles) {
-      if (file === targetMigrationFile) {
-        writeFileSync(join(migrationsDir, file), readFileSync(join(repoMigrationsDir, file)));
-      } else {
-        writeFileSync(join(migrationsDir, file), "");
-      }
-    }
-    const allVersions = migrationFiles.map((file) => file.slice(0, 14));
-    const predecessors = allVersions.filter((version) => version !== targetMigrationVersion);
-    const remoteSet = new Set(options.remoteVersions ?? predecessors);
-    const historyLines = [
-      "Local          | Remote         | Time (UTC)",
-      "---------------+----------------+---------------------",
-      ...allVersions.map(
-        (version) => `${version} | ${remoteSet.has(version) ? version : "              "} | ${version}`,
-      ),
-    ];
-    const historyFile = join(dir, "history-table");
-    writeFileSync(historyFile, `${historyLines.join("\n")}\n`);
-    run(["git", "add", "package.json", "packages", "supabase"]);
-    run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "--quiet", "-m", "fixture"]);
-    const log = join(dir, "calls");
-    const psqlEnvFile = join(dir, "psql-env");
-    const psqlArgsFile = join(dir, "psql-args");
-    const psqlRanFile = join(dir, "psql-ran");
-    writeFileSync(join(dir, "outputs"), "");
-    const executable = (name: string, body: string) =>
-      writeFileSync(join(bin, name), `#!/bin/bash\nset -eu\n${body}\n`, { mode: 0o755 });
-    const actualGit = Bun.which("git");
-    const actualBun = Bun.which("bun");
-    if (!actualGit || !actualBun) throw new Error("git and bun are required for the fixture");
-    const projectRef = "prodref0123456789012";
-    const poolerUrl =
-      options.poolerUrl ?? `postgresql://postgres.${projectRef}@aws-0-us-east-1.pooler.supabase.com:5432/postgres`;
-    const projectRefFile = options.projectRefFile ?? projectRef;
-    executable(
-      "bun",
-      `if [[ "\${1:-}" == */stage-skip.ts && ("\${2:-}" == dashboard || "\${2:-}" == dashboard-id) ]]; then
-  echo dpl_fixture123
-  exit 0
-fi
-exec ${JSON.stringify(actualBun)} "$@"`,
-    );
-    executable(
-      "git",
-      `if [[ "$1" == rev-parse && "\${2:-}" == HEAD ]]; then
-  printf '%s\\n' "$RELEASE_SHA"
-elif [[ "$1" == archive ]]; then
-  exec ${JSON.stringify(actualGit)} archive HEAD
-else
-  exec ${JSON.stringify(actualGit)} "$@"
-fi`,
-    );
-    executable(
-      "supabase",
-      `echo "supabase $*" >> ${JSON.stringify(log)}
-if [[ "$1" == link ]]; then
-  mkdir -p supabase/.temp
-  printf '%s\\n' ${JSON.stringify(projectRefFile)} > supabase/.temp/project-ref
-  printf '%s\\n' ${JSON.stringify(poolerUrl)} > supabase/.temp/pooler-url
-elif [[ "$1" == migration && "$2" == list ]]; then
-  cat ${JSON.stringify(historyFile)}
-elif [[ "$1" == db && "$2" == push && "\${4:-}" == --yes ]]; then
-  if [[ ! -f ${JSON.stringify(psqlRanFile)} ]]; then
-    echo "ERROR: canceling statement due to statement timeout (SQLSTATE 57014)" >&2
-    exit 1
-  fi
-fi`,
-    );
-    executable(
-      "psql",
-      `echo "psql $*" >> ${JSON.stringify(log)}
-printf '%s\\n' "$*" > ${JSON.stringify(psqlArgsFile)}
-env | sort > ${JSON.stringify(psqlEnvFile)}
-cat >/dev/null
-: > ${JSON.stringify(psqlRanFile)}
-${options.psqlStdout !== undefined ? `printf '%s\\n' ${JSON.stringify(options.psqlStdout)}` : "printf 'ARMADA_ONLINE_INDEX_OK:CREATED_AND_RECORDED\\n'"}
-${options.psqlStderr !== undefined ? `printf '%s\\n' ${JSON.stringify(options.psqlStderr)} >&2` : ""}
-exit ${options.psqlExit ?? 0}`,
-    );
-    executable(
-      "railway",
-      `echo "railway $*" >> ${JSON.stringify(log)}
-if [[ "$1" == up ]]; then
-  echo '{"deploymentId":"selected"}'
-else
-  printf '[{"id":"selected","status":"SUCCESS"}]'
-fi`,
-    );
-    executable(
-      "curl",
-      `echo curl >> ${JSON.stringify(log)}
-printf '{"ok":true,"version":"%s","commit":"%s"}' "$RELEASE_VERSION" "$RELEASE_SHA"`,
-    );
-    executable(
-      "vercel",
-      `echo "vercel $*" >> ${JSON.stringify(log)}\nif [[ "$1" == deploy ]]; then echo "https://dash.example.invalid"; fi`,
-    );
-    executable("sleep", ":");
-    const baseEnv: Record<string, string | undefined> = {
-      PATH: `${bin}:${process.env.PATH}`,
-      HOME: dir,
-      RELEASE_ENVIRONMENT: "production",
-      RELEASE_RESUME: "true",
-      RELEASE_RECEIPT_DIR: receiptDir,
-      GITHUB_ACTIONS: "true",
-      GITHUB_EVENT_NAME: "workflow_dispatch",
-      GITHUB_REF: "refs/heads/main",
-      GITHUB_REPOSITORY: "The-Vibe-Company/armada",
-      RELEASE_VERSION: recoveryVersion,
-      RELEASE_SHA: recoverySha,
-      ARMADA_SERVER_URL: "https://server.example.invalid",
-      GITHUB_OUTPUT: join(dir, "outputs"),
-      GITHUB_STEP_SUMMARY: join(dir, "summary"),
-      SUPABASE_ACCESS_TOKEN: "fixture-sb-access",
-      SUPABASE_DB_PASSWORD: "fixture-db-password-canary",
-      SUPABASE_PROJECT_ID: projectRef,
-      RAILWAY_TOKEN: "fixture-railway-secret",
-      RAILWAY_PROJECT_ID: "fixture-rp",
-      RAILWAY_ENVIRONMENT_ID: "fixture-re",
-      RAILWAY_SERVICE_ID: "fixture-rs",
-      VERCEL_TOKEN: "fixture-vercel-secret",
-      VERCEL_ORG_ID: "fixture-vo",
-      VERCEL_PROJECT_ID: "fixture-vp",
-      PGOPTIONS: "-c default_transaction_read_only=on",
-      ...options.envOverrides,
-    };
-    const env: Record<string, string> = {};
-    for (const [key, value] of Object.entries(baseEnv)) {
-      if (value !== undefined) env[key] = value;
-    }
-    const result = Bun.spawnSync(["bash", script], { cwd: dir, env });
-    const safeRead = (path: string) => {
-      try {
-        return readFileSync(path, "utf8");
-      } catch {
-        return "";
-      }
-    };
-    return {
-      code: result.exitCode,
-      calls: safeRead(log),
-      psqlEnv: safeRead(psqlEnvFile),
-      psqlArgs: safeRead(psqlArgsFile),
-      stdout: result.stdout.toString(),
-      error: result.stderr.toString(),
-    };
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-}
-
 test("authorized 14.29.2 production recovery runs online jobs index step via psql between dry-run and db push", () => {
-  const result = deployRecovery();
-  expect(result.code).toBe(0);
-  expect(result.calls).toMatch(
+  const r = deploy("", "", undefined, "", true, {});
+  expect(r.code).toBe(0);
+  expect(r.calls).toMatch(
     /supabase db push --linked --dry-run\npsql -X -w -v ON_ERROR_STOP=1[^\n]*\nsupabase db push --linked --yes\n/,
   );
-  expect(result.psqlArgs).not.toContain("pooler.supabase.com");
-  expect(result.psqlArgs).not.toContain("fixture-db-password-canary");
-  expect(result.psqlEnv).toContain("PGSSLMODE=require");
-  expect(result.psqlEnv).toContain("PGHOST=aws-0-us-east-1.pooler.supabase.com");
-  expect(result.psqlEnv).toContain("PGPORT=5432");
-  expect(result.psqlEnv).toContain("PGDATABASE=postgres");
-  expect(result.psqlEnv).toContain("PGUSER=postgres.prodref0123456789012");
-  expect(result.psqlEnv).toContain("PGPASSWORD=fixture-db-password-canary");
-  expect(result.psqlEnv).not.toContain("RAILWAY_TOKEN");
-  expect(result.psqlEnv).not.toContain("VERCEL_TOKEN");
-  expect(result.psqlEnv).not.toContain("SUPABASE_ACCESS_TOKEN");
-  expect(result.psqlEnv).not.toContain("PGOPTIONS");
-  expect(result.stdout + result.error).not.toContain("fixture-db-password-canary");
-  expect(result.stdout + result.error).not.toContain("pooler.supabase.com");
+  expect(r.psqlArgs).not.toMatch(/pooler\.supabase\.com|fixture-db-password-canary/);
+  const expectEnv =
+    "PGSSLMODE=require PGHOST=aws-0-us-east-1.pooler.supabase.com PGPORT=5432 PGDATABASE=postgres PGUSER=postgres.prodref0123456789012 PGPASSWORD=fixture-db-password-canary";
+  for (const line of expectEnv.split(" ")) expect(r.psqlEnv).toContain(line);
+  expect(r.psqlEnv).not.toMatch(/RAILWAY_TOKEN|VERCEL_TOKEN|SUPABASE_ACCESS_TOKEN|PGOPTIONS/);
+  expect(r.stdout + r.error).not.toMatch(/fixture-db-password-canary|pooler\.supabase\.com/);
+});
+
+test("online jobs index recovery is unreachable outside exact 14.29.2 production dispatch and fails closed on psql error", () => {
+  for (const pair of "RELEASE_ENVIRONMENT=staging GITHUB_EVENT_NAME=push RELEASE_VERSION=14.29.3 RELEASE_RESUME=false".split(
+    " ",
+  )) {
+    const [k, v] = pair.split("=");
+    const skipped = deploy("", "", undefined, "", true, { envOverrides: { [k!]: v }, failPush: false });
+    expect(skipped.code).toBe(0);
+    expect(skipped.calls).not.toContain("psql ");
+  }
+  const failed = deploy("", "", undefined, "", true, {
+    psqlExit: 3,
+    psqlStderr: "ERROR: ARMADA_ONLINE_INDEX_ERR:INVALID_OR_UNREADY_INDEX raw-secret-stderr",
+  });
+  expect(failed.code).not.toBe(0);
+  expect(failed.calls).not.toMatch(/supabase db push --linked --yes|railway|vercel/);
+  expect(failed.error).toContain("INVALID_OR_UNREADY_INDEX");
+  expect(failed.error).not.toContain("raw-secret-stderr");
 });

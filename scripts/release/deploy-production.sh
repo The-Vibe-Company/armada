@@ -60,6 +60,7 @@ fi
 jq -n --arg commit "$RELEASE_SHA" '{commit: $commit}' > "$source_dir/packages/mcp-server/src/source-identity.json"
 health_tool="$(dirname "$history_tool")/deployment-health.ts"
 skip_tool="$(dirname "$history_tool")/stage-skip.ts"
+online_jobs_index_tool="$(dirname "$history_tool")/online-jobs-index.ts"
 cd "$source_dir"
 
 migration_started=$SECONDS
@@ -83,6 +84,20 @@ else
 fi
 if [[ "$decision" == apply ]]; then
   supabase db push --linked --dry-run
+  if [[ "${RELEASE_ENVIRONMENT:-}" == production \
+    && "${RELEASE_RESUME:-}" == true \
+    && -n "${RELEASE_RECEIPT_DIR:-}" \
+    && "${STAGING_FORWARD_HISTORY:-}" != true \
+    && "${STAGING_LATEST_ONLY:-}" != true \
+    && "${STAGING_EXACT_HISTORY:-}" != true \
+    && "${GITHUB_ACTIONS:-}" == true \
+    && "${GITHUB_EVENT_NAME:-}" == workflow_dispatch \
+    && "${GITHUB_REF:-}" == refs/heads/main \
+    && "${GITHUB_REPOSITORY:-}" == The-Vibe-Company/armada \
+    && "$RELEASE_VERSION" == 14.29.2 \
+    && "$RELEASE_SHA" == 0ed94aa59e399a506ac2f69430fb96f5f2278232 ]]; then
+    bun "$online_jobs_index_tool" "$RELEASE_RECEIPT_DIR/history-before"
+  fi
   supabase db push --linked --yes
 elif [[ "$decision" == skip ]]; then
   echo '::notice::Staging has only known forward migrations from main; skipping SQL apply, continuing exact-release deployment and smoke.'

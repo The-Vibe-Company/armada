@@ -236,6 +236,15 @@ migration checks. It reuses the server if the latest Railway deployment
 succeeded with the selected image pin and live health reports the selected version and SHA. It reuses the
 dashboard if Vercel's ready production target reports the selected SHA.
 
+### One-off 14.29.2 online jobs index recovery
+
+Authorized production recovery for `14.29.2` (`0ed94aa59e399a506ac2f69430fb96f5f2278232`) includes a single pinned step in `scripts/release/deploy-production.sh` (`scripts/release/online-jobs-index.ts` and `scripts/release/online-jobs-index.sql`) for migration `20261227121109_jobs_sandbox_hash_idx.sql` only. It is unreachable outside protected `production` `workflow_dispatch` on `refs/heads/main` for `The-Vibe-Company/armada`, `RELEASE_RESUME=true`, and the exact 325-predecessor inventory.
+
+1. Dispatch `gh workflow run release.yml --ref main -f version=14.29.2 -f sha=0ed94aa59e399a506ac2f69430fb96f5f2278232` and approve `production-deploy`.
+2. After `supabase db push --linked --dry-run` and before `supabase db push --linked --yes`, the helper validates `supabase/.temp/project-ref` and the session pooler URI in `supabase/.temp/pooler-url` and runs one `psql -X -w -v ON_ERROR_STOP=1` session with `PGSSLMODE=require` and `PGPASSWORD` in the child environment only.
+3. The session takes a non-blocking session advisory lock, verifies primary status, ownership, and exact 325-predecessor history, runs top-level `CREATE INDEX CONCURRENTLY jobs_sandbox_hash_idx ON public.jobs USING hash (sandbox_id) WHERE sandbox_id IS NOT NULL` outside a transaction with finite session bounds (`lock_timeout = '2min'`, `statement_timeout = '15min'`), then re-verifies all catalog/ownership/history invariants under `SHARE UPDATE EXCLUSIVE NOWAIT` (permitting job writers) and `EXCLUSIVE NOWAIT` on `supabase_migrations.schema_migrations` before inserting the exact staging-matching row.
+4. No automatic `DROP INDEX`, retry loop, or generic `migration repair` is performed. If interrupted after the index became valid/ready/live, re-dispatching adopts and verifies it before recording; if already recorded with the exact row and index, re-dispatching verifies both without writing. If interrupted leaving an `INVALID` index, or on ownership, object-conflict, or history-drift failure, nothing is recorded: inspect `public.jobs`, `pg_index`, ownership, and `supabase_migrations.schema_migrations` in an authorized operator session, drop only a confirmed `INVALID` `public.jobs_sandbox_hash_idx` with `DROP INDEX CONCURRENTLY public.jobs_sandbox_hash_idx;` when `20261227121109` is absent, confirm the 325 predecessors are intact, and re-dispatch `14.29.2`.
+
 ## Installation and migration
 
 ```sh
