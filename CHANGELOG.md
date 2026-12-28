@@ -1,5 +1,20 @@
 # Changelog
 
+## [14.30.0](https://github.com/The-Vibe-Company/armada/compare/v14.29.4...v14.30.0) (2026-12-28)
+
+
+### Features
+
+* **agent-runtime:** record repository execution phase durations ([#4942](https://github.com/The-Vibe-Company/armada/issues/4942)) ([b23dec7](https://github.com/The-Vibe-Company/armada/commit/b23dec77985b47fd1c403c4240959f4409e641d3))
+* **mcp-server:** log verified repository phase durations ([#4940](https://github.com/The-Vibe-Company/armada/issues/4940)) ([52a818a](https://github.com/The-Vibe-Company/armada/commit/52a818abd7d986d00feb0ea10ca48d7d34ad7eb2))
+
+
+### Bug Fixes
+
+* **dashboard:** prevent direct input on durable Docker sandboxes ([#4948](https://github.com/The-Vibe-Company/armada/issues/4948)) ([5b8ee1c](https://github.com/The-Vibe-Company/armada/commit/5b8ee1c10d88f1b83877640074b55a074cea5130))
+* **mcp-server:** keep live durable Docker backings unsettled ([#4945](https://github.com/The-Vibe-Company/armada/issues/4945)) ([65a52ea](https://github.com/The-Vibe-Company/armada/commit/65a52eaeacf568e4cebf48c2909b591e0fa8c352))
+* **mcp-server:** respect setup state without a runtime job reader ([#4944](https://github.com/The-Vibe-Company/armada/issues/4944)) ([1b74443](https://github.com/The-Vibe-Company/armada/commit/1b7444311579402e42fa9bef5e439ce154c624fe))
+
 ## [14.29.4](https://github.com/The-Vibe-Company/armada/compare/v14.29.3...v14.29.4) (2026-12-28)
 
 
