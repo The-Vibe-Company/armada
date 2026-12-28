@@ -916,7 +916,7 @@ export function createDockerHostStore(sql: Sql, key: string) {
     if (!live.rows.length) deny();
   }
   async function assertIdleStop(tx: Sql, row: Sandbox, hostId: string, sequence: string) {
-    if (row.status !== "ready") deny();
+    if (row.durable_actor_id || row.status !== "ready") deny();
     const pendingWork = await tx.query(
       `select 1 from public.docker_launch_manifests where sandbox_id=$1 and result_enc is null
              union all
@@ -3046,6 +3046,7 @@ export function createDockerHostStore(sql: Sql, key: string) {
         const { host, row } = await lockSandboxAdmission(tx, actor, sandboxId, "stop");
         const actorEpoch = await permission(tx, actor, row, "stop");
         if (row.deleted_at !== null || row.status === "stopped" || row.stopped_at != null) return null;
+        if (row.durable_actor_id && options.idleSequence !== undefined) deny();
         const early =
           row.durable_actor_id && !(await allocationReceipt(tx, row))
             ? await pendingCreateStop(tx, sandboxId, host)
