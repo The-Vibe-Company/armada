@@ -159,30 +159,24 @@ export function registerStatusTools(
         ? await context.modalJobReader?.(found)
         : null;
     signal?.throwIfAborted();
-    const enrolledStatus = enrolled
-      ? jobReader
-        ? jobReader.enrolledStatus
-        : fenced || usesHostLaunch(found.provider)
-          ? undefined
-          : publicSandboxStatusOf(found)
-      : undefined;
-    const setupPending = enrolledStatus === "starting";
-    if (setupPending || enrolledStatus === "failed")
+    let enrolledStatus: SandboxStatus | null | undefined;
+    if (enrolled) {
+      if (jobReader) enrolledStatus = jobReader.enrolledStatus;
+      else if (!fenced && !usesHostLaunch(found.provider)) enrolledStatus = publicSandboxStatusOf(found);
+    }
+    if (enrolledStatus === "starting" || enrolledStatus === "failed") {
+      const setupPending = enrolledStatus === "starting";
+      const setupLabel = jobReader ? "Modal launch setup" : "Launch setup";
       return {
         ...recordedStatus(found),
         ...logicalExpiry(found.expiresAt, context.now()),
         status: enrolledStatus,
         statusReason: setupPending ? null : (jobReader?.setupFailure ?? null),
         settled: !setupPending,
-        statusMessage: jobReader
-          ? setupPending
-            ? "Modal launch setup is still in progress."
-            : "Modal launch setup failed."
-          : setupPending
-            ? "Launch setup is still in progress."
-            : "Launch setup failed.",
+        statusMessage: setupPending ? `${setupLabel} is still in progress.` : `${setupLabel} failed.`,
         ...(currentTurn ? {} : queuePatch),
       };
+    }
     const stopEvidence = (status: SandboxStatus) =>
       jobReader?.stopConfirmed(status) ? { providerState: "stopped" } : {};
     if (waiting)
