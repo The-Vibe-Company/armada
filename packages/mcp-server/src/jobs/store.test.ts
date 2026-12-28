@@ -4620,6 +4620,405 @@ test.each([
   },
 );
 
+type SharedToolContext = Parameters<typeof callSharedTool>[0];
+type ModalJobReaderResult = NonNullable<Awaited<ReturnType<NonNullable<SharedToolContext["modalJobReader"]>>>>;
+
+function readyBoatProvider() {
+  return {
+    ...fakeBoat().provider,
+    get: async (sandboxId: string) => ({
+      id: sandboxId,
+      name: sandboxId,
+      state: "ready" as const,
+      providerState: "active",
+      labels: {},
+    }),
+    getPrompt: async () => ({ promptId: "unused", status: "finished" as const, done: true }),
+    events: async () => ({ events: [], hasMore: false, cursor: "" }),
+  } satisfies Awaited<ReturnType<SharedToolContext["provider"]>>;
+}
+
+function activeModalReader(
+  enrolledStatus: ModalJobReaderResult["enrolledStatus"],
+  setupFailure: string,
+  verify: ModalJobReaderResult["verify"],
+) {
+  return {
+    id: "modal" as const,
+    enrolledStatus,
+    setupFailure,
+    settled: true,
+    stopConfirmed: () => false,
+    verify,
+    events: async () => ({ events: [], hasMore: false, cursor: "" }),
+    getPrompt: async () => ({ promptId: "unused", status: "finished" as const, done: true }),
+    journal: { promptId: null, unfinished: false, turnModel: null, usage: null },
+  } satisfies ModalJobReaderResult;
+}
+
+async function projectedSetupFixture(setup?: "queued" | "leased" | "failed" | "done") {
+  const f = await fixture();
+  const id = await sandbox(f, true);
+  await f.db.query("update sandboxes set expires_at='2026-11-22T00:00:00Z' where id=$1", [id]);
+  if (setup) {
+    await f.store.enqueue(MODAL_INITIAL_TURN, id, 2, id, null, {
+      orgId: f.people.org,
+      maxAttempts: 1,
+      deadline: new Date("2030-01-01T00:00:00Z"),
+    });
+    if (setup === "leased") {
+      const leased = await createJobsStore(f.sql, launchEncryptionKey).claim(
+        MODAL_INITIAL_TURN,
+        crypto.randomUUID(),
+        60,
+        1,
+      );
+      expect(leased?.sandbox_id).toBe(id);
+    } else if (setup === "failed") {
+      await f.db.query(
+        "update jobs set state='failed',outcome=jsonb_build_object('reason','private_setup_detail') where sandbox_id=$1 and kind=$2",
+        [id, MODAL_INITIAL_TURN],
+      );
+    } else if (setup === "done") {
+      await f.db.query("update jobs set state='done' where sandbox_id=$1 and kind=$2", [id, MODAL_INITIAL_TURN]);
+    }
+  }
+
+  const statements: string[] = [];
+  const counted: Sql = {
+    query: (text, params) => {
+      statements.push(text);
+      return f.sql.query(text, params);
+    },
+  };
+  const caller: Caller = {
+    via: "service",
+    userId: f.people.owner,
+    orgs: [{ orgId: f.people.org, role: "member" }],
+  };
+  const data = createSqlData(counted)(caller);
+  const modalJobReader = createModalJobReader(counted, launchEncryptionKey);
+  const ready = readyBoatProvider();
+  const state = { providerCalls: 0, sleepCalls: 0, nowMs: Date.parse("2026-11-21T00:00:00Z") };
+  const readyProvider: SharedToolContext["provider"] = async () => {
+    state.providerCalls++;
+    return ready;
+  };
+  const throwingProvider: SharedToolContext["provider"] = async () => {
+    state.providerCalls++;
+    throw new Error("Incomplete setup without a job reader must not invoke a provider.");
+  };
+  const provider = setup && setup !== "done" ? throwingProvider : readyProvider;
+  const baseContext: SharedToolContext = {
+    caller,
+    data,
+    accountTurns: createAccountTurnQueue(counted, launchEncryptionKey),
+    launchCredentials: launchCredentials(createSqlVaultStore(f.sql), launchEncryptionKey),
+    exposedSecrets: async () => [],
+    provider,
+    storedProviders: { boat: provider },
+    modalJobReader: (target) => modalJobReader(target, caller),
+    now: () => new Date(state.nowMs),
+    sleep: async (ms: number) => {
+      state.sleepCalls++;
+      state.nowMs += ms;
+    },
+  };
+  const readStatus = async (args: Record<string, unknown>, overrides: Partial<SharedToolContext> = {}) => {
+    statements.length = 0;
+    const report = sandboxOperations.sandboxStatus.output.parse(
+      await callSharedTool({ ...baseContext, ...overrides }, "status", args),
+    );
+    expect(JSON.stringify(report)).not.toContain("private_setup_detail");
+    return {
+      report,
+      statements: statements.length,
+      sandboxLookups: statements.filter((text) => text.includes("from public.sandboxes")).length,
+      jobLookups: statements.filter((text) => text.includes("from public.jobs")).length,
+    };
+  };
+  const readWait = async (args: Record<string, unknown>, overrides: Partial<SharedToolContext> = {}) => {
+    statements.length = 0;
+    const report = sandboxOperations.waitSandbox.output.parse(
+      await callSharedTool({ ...baseContext, ...overrides }, "wait", args),
+    );
+    expect(JSON.stringify(report)).not.toContain("private_setup_detail");
+    return { report, statements: statements.length };
+  };
+  return { f, id, caller, data, statements, state, baseContext, throwingProvider, readStatus, readWait };
+}
+
+test.each([
+  { setup: "queued", expectedStatus: "starting" },
+  { setup: "leased", expectedStatus: "starting" },
+  { setup: "failed", expectedStatus: "failed" },
+  { setup: "done", expectedStatus: "ready" },
+] as const)(
+  "absent runtime job reader respects projected $setup setup status as $expectedStatus across status and wait",
+  async ({ setup, expectedStatus }) => {
+    const { id, data, statements, state, readStatus, readWait } = await projectedSetupFixture(setup);
+
+    statements.length = 0;
+    expect((await data.sandboxes.get(id))?.status).toBe("ready");
+    expect(statements).toHaveLength(1);
+    statements.length = 0;
+    expect((await data.sandboxes.getForStop!(id))?.sandbox.status).toBe("ready");
+    expect(statements).toHaveLength(1);
+
+    const samples = {
+      recordedTrue: await readStatus({ id, recorded: true }),
+      omitted: await readStatus({ id }),
+      recordedFalse: await readStatus({ id, recorded: false }),
+    };
+
+    if (setup === "done") {
+      expect(state.providerCalls).toBe(2);
+      expect(samples.recordedTrue).toMatchObject({ statements: 3, sandboxLookups: 1, jobLookups: 0 });
+      for (const sample of Object.values(samples))
+        expect(sample.report).toMatchObject({ status: "ready", statusReason: null, settled: true });
+    } else {
+      const expected = {
+        status: expectedStatus,
+        statusReason: null,
+        prompt: null,
+        settled: setup === "failed",
+        statusMessage: setup === "failed" ? "Launch setup failed." : "Launch setup is still in progress.",
+      };
+      expect(state.providerCalls).toBe(0);
+      for (const sample of Object.values(samples)) {
+        expect(sample).toMatchObject({ statements: 3, sandboxLookups: 1, jobLookups: 0 });
+        expect(sample.report).toMatchObject(expected);
+        expect(sample.report.statusMessage ?? "").not.toMatch(/modal/i);
+      }
+    }
+
+    const interruptedStatus = await readStatus({ id }, { liveStatusBudget: () => AbortSignal.abort() });
+    expect(interruptedStatus).toMatchObject({ statements: 1, sandboxLookups: 1, jobLookups: 0 });
+    expect(interruptedStatus.report).toMatchObject({
+      status: expectedStatus,
+      statusReason: null,
+      prompt: null,
+      settled: false,
+      statusMessage: "Live details did not answer within 2 seconds; showing recorded state.",
+    });
+
+    const waitBudget = new AbortController();
+    const interruptedWait = await readWait(
+      { id, timeout_seconds: 5 },
+      {
+        liveStatusBudget: () => waitBudget.signal,
+        modalJobReader: () => {
+          waitBudget.abort();
+          return Promise.withResolvers<never>().promise;
+        },
+      },
+    );
+    expect(interruptedWait.statements).toBe(2);
+    expect(interruptedWait.report).toMatchObject({
+      status: expectedStatus,
+      statusReason: null,
+      prompt: null,
+      settled: false,
+      timedOut: true,
+      statusMessage: "Wait deadline reached before live details were available. Showing recorded state.",
+    });
+
+    state.sleepCalls = 0;
+    const { report: waited } = await readWait({ id, timeout_seconds: 2 });
+    if (setup === "done") {
+      expect(state.sleepCalls).toBe(0);
+      expect(waited).toMatchObject({ status: "ready", statusReason: null, settled: true, timedOut: false });
+    } else {
+      const failed = setup === "failed";
+      expect(state.providerCalls).toBe(0);
+      expect(failed ? state.sleepCalls === 0 : state.sleepCalls > 0).toBe(true);
+      expect(waited).toMatchObject({
+        status: expectedStatus,
+        statusReason: null,
+        prompt: null,
+        settled: failed,
+        timedOut: !failed,
+        statusMessage: failed ? "Launch setup failed." : "Launch setup is still in progress.",
+      });
+      expect(waited.statusMessage ?? "").not.toMatch(/modal/i);
+    }
+  },
+);
+
+test("projected setup reads preserve visibility, queued prompts, idle stop, fencing, host forwarding, and active reader precedence", async () => {
+  const { f, id, baseContext, throwingProvider, state, readStatus, readWait } = await projectedSetupFixture();
+  const guardedContext: SharedToolContext = {
+    ...baseContext,
+    provider: throwingProvider,
+    storedProviders: { boat: throwingProvider },
+  };
+  const guarded = { provider: throwingProvider, storedProviders: { boat: throwingProvider } };
+
+  expect((await readStatus({ id, recorded: true })).report).toMatchObject({ status: "ready", settled: true });
+
+  await f.store.enqueue(MODAL_INITIAL_TURN, id, 2, id, null, {
+    orgId: f.people.org,
+    maxAttempts: 1,
+    deadline: new Date("2030-01-01T00:00:00Z"),
+  });
+  const requestId = crypto.randomUUID();
+  await seedTurn(f, id, requestId);
+
+  expect((await readStatus({ id }, guarded)).report).toMatchObject({
+    status: "starting",
+    statusReason: null,
+    prompt: null,
+    settled: false,
+    statusMessage: "Launch setup is still in progress.",
+  });
+  expect((await readStatus({ id, prompt_id: requestId }, guarded)).report).toMatchObject({
+    status: "starting",
+    statusReason: null,
+    settled: false,
+    prompt: { promptId: requestId, state: "running" },
+  });
+
+  await f.db.query("update sandboxes set visibility='private' where id=$1", [id]);
+  const otherMember: Caller = {
+    via: "service",
+    userId: f.people.member,
+    orgs: [{ orgId: f.people.org, role: "member" }],
+  };
+  const otherContext: SharedToolContext = {
+    ...guardedContext,
+    caller: otherMember,
+    data: createSqlData(f.sql)(otherMember),
+  };
+  await expect(callSharedTool(otherContext, "status", { id })).rejects.toMatchObject({ code: "not_found" });
+  await expect(callSharedTool(otherContext, "wait", { id, timeout_seconds: 5 })).rejects.toMatchObject({
+    code: "not_found",
+  });
+
+  await f.db.query("delete from account_turn_queue where sandbox_id=$1", [id]);
+  state.providerCalls = 0;
+  await expect(callSharedTool(guardedContext, "stop", { id, only_if_idle: true })).rejects.toMatchObject({
+    code: "credential_binding_unsafe",
+  });
+  expect(state.providerCalls).toBe(0);
+
+  const verify = async () => (await baseContext.data.sandboxes.get(id))!;
+  expect(
+    (
+      await readStatus(
+        { id, recorded: true },
+        {
+          ...guarded,
+          modalJobReader: async () => activeModalReader("ready", "modal_initial_turn_unclassified", verify),
+        },
+      )
+    ).report,
+  ).toMatchObject({ status: "ready", settled: true });
+  expect(
+    (
+      await readStatus(
+        { id },
+        {
+          ...guarded,
+          modalJobReader: async () => activeModalReader("failed", "modal_initial_turn_workspace_refused", verify),
+        },
+      )
+    ).report,
+  ).toMatchObject({
+    status: "failed",
+    statusReason: "modal_initial_turn_workspace_refused",
+    settled: true,
+    statusMessage: "Modal launch setup failed.",
+  });
+
+  state.providerCalls = 0;
+  let waitedPolls = 0;
+  const completedWait = await readWait(
+    { id, timeout_seconds: 5 },
+    {
+      sleep: async (ms: number) => {
+        waitedPolls++;
+        state.nowMs += ms;
+        await f.db.query("update jobs set state='done' where sandbox_id=$1 and kind=$2", [id, MODAL_INITIAL_TURN]);
+      },
+    },
+  );
+  expect(waitedPolls).toBe(1);
+  expect(state.providerCalls).toBe(1);
+  expect(completedWait.report).toMatchObject({ status: "ready", settled: true, timedOut: false });
+
+  await f.db.query(
+    "update jobs set state='failed',outcome=jsonb_build_object('reason','private_setup_detail') where sandbox_id=$1 and kind=$2",
+    [id, MODAL_INITIAL_TURN],
+  );
+  await f.db.query("update sandboxes set stop_requested_at='2026-11-21T00:00:00Z' where id=$1", [id]);
+  expect((await readStatus({ id }, guarded)).report).toMatchObject({
+    status: "ready",
+    statusReason: null,
+    settled: false,
+  });
+  expect((await readStatus({ id, recorded: true }, guarded)).report).toMatchObject({
+    status: "ready",
+    statusReason: null,
+    settled: false,
+  });
+
+  await f.db.query(
+    "update sandboxes set status='stopped',stop_requested_at=null,stopped_at='2026-11-21T00:01:00Z' where id=$1",
+    [id],
+  );
+  expect((await readStatus({ id, recorded: true }, guarded)).report).toMatchObject({
+    status: "stopped",
+    statusReason: null,
+    settled: true,
+  });
+  await f.db.query("update sandboxes set status='deleted',deleted_at='2026-11-21T00:02:00Z' where id=$1", [id]);
+  expect((await readStatus({ id }, guarded)).report).toMatchObject({
+    status: "deleted",
+    statusReason: null,
+    settled: true,
+  });
+
+  const redirected = await readStatus(
+    { id },
+    {
+      ...guarded,
+      data: {
+        ...baseContext.data,
+        sandboxes: {
+          ...baseContext.data.sandboxes,
+          get: async () => null,
+        },
+      },
+      dockerControls: {
+        invoke: async () => ({
+          handled: true,
+          result: {
+            id,
+            provider: "docker",
+            golden: null,
+            visibility: "private",
+            harness: "codex",
+            repositoryDir: null,
+            machineSize: null,
+            model: null,
+            reasoningEffort: null,
+            status: "ready",
+            statusReason: null,
+            providerState: "running",
+            conversationIds: [],
+            expiresAt: "2026-11-22T00:00:00Z",
+            providerExpiresAt: null,
+            prompt: null,
+            settled: true,
+            statusMessage: null,
+          },
+        }),
+      },
+    },
+  );
+  expect(redirected.report).toMatchObject({ provider: "docker", status: "ready", settled: true });
+});
+
 test("a Modal turn that ends after the sandbox row was read still reports its usage", async () => {
   const { append, context, prompt, promptId, status } = await journaledTurnFixture();
   await append([prompt("running")]);

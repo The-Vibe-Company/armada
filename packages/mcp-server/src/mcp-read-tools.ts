@@ -103,7 +103,9 @@ export function registerStatusTools(
     const currentTurn = promptId === undefined;
     const [queued, row] = await Promise.all([
       context.accountTurns?.status(caller, sandboxId, promptId),
-      options.row !== undefined ? options.row : measure("sandbox_read", () => data.sandboxes.get(sandboxId)),
+      options.row !== undefined
+        ? options.row
+        : measure("sandbox_read", () => data.sandboxes.get(sandboxId, { publicStatus: true })),
     ]);
     signal?.throwIfAborted();
     if (queued && "nativePromptId" in queued) {
@@ -157,18 +159,24 @@ export function registerStatusTools(
         ? await context.modalJobReader?.(found)
         : null;
     signal?.throwIfAborted();
-    const enrolledStatus = enrolled ? jobReader?.enrolledStatus : undefined;
-    const setupPending = enrolledStatus === "starting";
-    if (setupPending || enrolledStatus === "failed")
+    let enrolledStatus: SandboxStatus | null | undefined;
+    if (enrolled) {
+      if (jobReader) enrolledStatus = jobReader.enrolledStatus;
+      else if (!fenced && !usesHostLaunch(found.provider)) enrolledStatus = publicSandboxStatusOf(found);
+    }
+    if (enrolledStatus === "starting" || enrolledStatus === "failed") {
+      const setupPending = enrolledStatus === "starting";
+      const setupLabel = jobReader ? "Modal launch setup" : "Launch setup";
       return {
         ...recordedStatus(found),
         ...logicalExpiry(found.expiresAt, context.now()),
         status: enrolledStatus,
-        statusReason: setupPending ? null : jobReader!.setupFailure,
+        statusReason: setupPending ? null : (jobReader?.setupFailure ?? null),
         settled: !setupPending,
-        statusMessage: setupPending ? "Modal launch setup is still in progress." : "Modal launch setup failed.",
+        statusMessage: setupPending ? `${setupLabel} is still in progress.` : `${setupLabel} failed.`,
         ...(currentTurn ? {} : queuePatch),
       };
+    }
     const stopEvidence = (status: SandboxStatus) =>
       jobReader?.stopConfirmed(status) ? { providerState: "stopped" } : {};
     if (waiting)
