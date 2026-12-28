@@ -131,7 +131,7 @@ export interface ServerSandboxStore extends SandboxStore {
   readWorkRecovery?(id: string, recoveryId?: string): Promise<string | null>;
   reportTaskOutcome?(id: string, promptId: string, outcome: TaskOutcome, expectedGeneration?: number): Promise<void>;
   /** Null when it does not exist or the caller may not see it: the two are not told apart. */
-  get(id: string): Promise<SandboxView | null>;
+  get(id: string, options?: { publicStatus?: boolean }): Promise<SandboxView | null>;
   /** Newest first. */
   list(filter: {
     statuses?: readonly SandboxStatus[];
@@ -209,6 +209,14 @@ const sandboxListMatch = (externalRef: number) => `${SANDBOX_MEMBER}
                  and g.org_id=s.org_id and g.removed_at is null and (g.visibility='org' or g.owner_id=$2::uuid)))
                and ($6::uuid is null or s.owner_id = $6)`;
 
+const PUBLIC_SANDBOX_STATUS = Symbol("publicSandboxStatus");
+
+type ProjectedSandboxView = SandboxView & { [PUBLIC_SANDBOX_STATUS]?: SandboxStatus };
+
+export function publicSandboxStatusOf(sandbox: SandboxView) {
+  return (sandbox as ProjectedSandboxView)[PUBLIC_SANDBOX_STATUS] ?? sandbox.status;
+}
+
 type SandboxViewRow = SandboxRow & {
   golden: string;
   visibility: string;
@@ -272,11 +280,11 @@ export function createSqlData(
       setConfig: readOnly,
     };
 
-    async function readSandbox(id: string, forStop: boolean) {
+    async function readSandbox(id: string, mode: "default" | "stop" | "status") {
       if (!UUID.test(id)) return null;
-      const result = await sql.query<SandboxViewRow & { stop_busy: boolean }>(
+      const result = await sql.query<SandboxViewRow & { stop_busy?: boolean; public_status?: SandboxStatus }>(
         `select ${SANDBOX_COLUMNS}${
-          forStop
+          mode === "stop"
             ? `, (
           coalesce(s.reconcile_lease_until > clock_timestamp(), false)
           or ${unresolvedModalLaunch("s")}
@@ -284,14 +292,20 @@ export function createSqlData(
           or ((s.boat_runtime or s.runtime_transport is not distinct from 'dialout')
             and s.status in ('ready','running') and s.activity_lease_id is not null)
         ) as stop_busy`
-            : ""
+            : mode === "status"
+              ? `, ${publicSandboxStatusSql} as public_status`
+              : ""
         }
         from public.sandboxes s join public.goldens g on g.id = s.golden_id
         where ${SANDBOX_VISIBLE} and s.id = $3`,
         [...scope, id],
       );
       const row = result.rows[0];
-      return row ? { sandbox: mapView(row), busy: row.stop_busy === true } : null;
+      if (!row) return null;
+      const sandbox = mapView(row);
+      if (mode === "status" && row.public_status)
+        Object.defineProperty(sandbox, PUBLIC_SANDBOX_STATUS, { value: row.public_status });
+      return { sandbox, busy: row.stop_busy === true };
     }
 
     const sandboxes: ServerSandboxStore = {
@@ -645,9 +659,9 @@ export function createSqlData(
         );
         return result.rows[0] ?? null;
       },
-      getForStop: (id) => readSandbox(id, true),
-      async get(id) {
-        return (await readSandbox(id, false))?.sandbox ?? null;
+      getForStop: (id) => readSandbox(id, "stop"),
+      async get(id, options) {
+        return (await readSandbox(id, options?.publicStatus ? "status" : "default"))?.sandbox ?? null;
       },
       async list(filter) {
         if (namedList) return namedSandboxPage(sql, scope, filter, namedList);
