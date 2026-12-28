@@ -79,6 +79,7 @@ type Row = {
   task_prompt_id: string | null;
   lifecycle_generation: number | string;
   journal_sequence: string;
+  durable_backing: boolean;
   prompt_projection_sequence: string | null;
   latest_prompt_enc: Uint8Array<ArrayBuffer> | null;
 };
@@ -142,7 +143,8 @@ export function createDockerSandboxControls(
         s.stopped_at,s.stop_requested_at,s.model,s.reasoning_effort,s.conversation_ids,s.expires_at,s.task_outcome,
         ${includeUsage ? SANDBOX_USAGE : "null"} as usage,m.role,e.prompt_projection_sequence::text,e.latest_prompt_enc,
        (select coalesce(max(c.sequence),0)::text from public.runtime_commands c where c.sandbox_id=s.id and starts_with(c.request_id,'docker_prompt_')) as prompt_sequence,
-       (select coalesce(max(e.sequence),0)::text from public.runtime_events e where e.sandbox_id=s.id) as journal_sequence
+       (select coalesce(max(e.sequence),0)::text from public.runtime_events e where e.sandbox_id=s.id) as journal_sequence,
+       exists(select 1 from public.durable_agent_sandboxes d where d.sandbox_id=s.id) as durable_backing
        from public.sandboxes s join public.members m on m.org_id=s.org_id and m.user_id=$2
        left join public.runtime_idle_evidence e on e.sandbox_id=s.id
        where s.id=$1 and s.org_id=any($3::uuid[])`,
@@ -315,7 +317,8 @@ export function createDockerSandboxControls(
     const idle = latest?.kind === "prompt" ? !["queued", "running"].includes(latest.status) : row.status === "ready";
     const nativeSettled =
       terminal(row) ||
-      (complete &&
+      (!row.durable_backing &&
+        complete &&
         idle &&
         admitted.known &&
         admitted.sequence === row.prompt_sequence &&
@@ -465,12 +468,12 @@ export function createDockerSandboxControls(
     const hosts = createDockerHostStore(sql, key);
     const stop = operation === "stop";
     if (!stop) await assertDelete(caller, row.id);
-    if (stop && onlyIfIdle && row.status === "ready" && !(await status(caller, row)).settled)
-      throw failure("conflict", "Wait for the current turn to finish before changing accounts.");
     const done = (current: Row) =>
       current.status === "deleted" ||
       (stop && ["stopped", "failed"].includes(current.status) && current.stopped_at !== null);
     if (done(row)) return result(row);
+    if (stop && onlyIfIdle && (row.durable_backing || (row.status === "ready" && !(await status(caller, row)).settled)))
+      throw failure("conflict", "Wait for the current turn to finish before changing accounts.");
     if (!stop && !["stopped", "failed"].includes(row.status))
       throw failure("conflict", "Stop the Docker sandbox before deleting it.");
     if (!sql.transaction) throw failure("unavailable", "Docker sandbox cleanup is unavailable.");
