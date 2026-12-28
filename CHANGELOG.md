@@ -1,5 +1,13 @@
 # Changelog
 
+## [14.29.3](https://github.com/The-Vibe-Company/armada/compare/v14.29.2...v14.29.3) (2026-12-28)
+
+
+### Bug Fixes
+
+* **agent-runtime:** bound enrolment through full response receipt ([#4936](https://github.com/The-Vibe-Company/armada/issues/4936)) ([04f3047](https://github.com/The-Vibe-Company/armada/commit/04f3047d7a3a5c2fe078d2ac747ffffa3f65a14f))
+* **release:** recover the 14.29.2 jobs index online ([#4932](https://github.com/The-Vibe-Company/armada/issues/4932)) ([4b86968](https://github.com/The-Vibe-Company/armada/commit/4b8696838745833ee5ae43f44aab509a8d1c4c6f))
+
 ## [14.29.2](https://github.com/The-Vibe-Company/armada/compare/v14.29.1...v14.29.2) (2026-12-27)
 
 
