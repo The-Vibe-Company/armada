@@ -3,6 +3,7 @@ import { createSqlAuthStore } from "@armada/auth";
 import { type DockerSandboxStatus, officialSandboxImage, type Sql } from "@armada/core";
 import { createSqlVaultStore } from "@armada/core/server";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
+import { createAccountTurnQueue } from "../src/account-turn-queue.ts";
 import type { Caller } from "../src/caller.ts";
 import { type ControlOptions, handleControlRequest } from "../src/control.ts";
 import { createSqlData } from "../src/data.ts";
@@ -29,7 +30,6 @@ import { rowOnlyDatabase } from "./row-only-database.ts";
 import { PUBLIC_URL } from "./support.ts";
 
 const seeded = rowOnlyDatabase();
-const fixedNow = () => Date.UTC(2099, 0, 1);
 const schemas = {
   status: publishedResponse("sandbox/status"),
   wait: publishedResponse("sandbox/wait"),
@@ -48,7 +48,7 @@ function futureReadySql(base: Sql, verifiedId: string) {
     q.includes(publicSandboxStatusSql)
       ? q.replaceAll(
           publicSandboxStatusSql,
-          `(case when s.id='${verifiedId}'::uuid then s.status::text else ${publicSandboxStatusSql} end)`,
+          `(case when s.id='${verifiedId}'::uuid and s.status in ('ready','running') then s.status::text else ${publicSandboxStatusSql} end)`,
         )
       : q;
   return {
@@ -59,11 +59,11 @@ function futureReadySql(base: Sql, verifiedId: string) {
   } satisfies Sql;
 }
 
-async function admitDurableBacking(base: Awaited<ReturnType<typeof dockerWakeFixture>>) {
+async function admitDurableBacking(base: Awaited<ReturnType<typeof dockerWakeFixture>>, nowFn: () => number) {
   return base.store.transaction(async (tx) => {
     await base.store.set(tx, (await base.store.read(tx, base.actor, true))!, "waking", null, 7);
     const waking = (await base.store.read(tx, base.actor, true))!;
-    const { sandbox } = await admitDockerDurableLaunch(tx, base.config, waking, fixedNow);
+    const { sandbox } = await admitDockerDurableLaunch(tx, base.config, waking, nowFn);
     await base.store.set(tx, waking, "waking", sandbox.id);
     return sandbox.id;
   });
@@ -71,13 +71,15 @@ async function admitDurableBacking(base: Awaited<ReturnType<typeof dockerWakeFix
 
 async function confirmedDurableFixture() {
   const seed = await seeded();
-  const base = await dockerWakeFixture(seed, fixedNow);
+  const baseNowMs = Date.parse((await seed.db.query<{ now: string }>("select now()::text as now")).rows[0]!.now);
+  const nowFn = () => baseNowMs;
+  const base = await dockerWakeFixture(seed, nowFn);
   const { db, sql, jobs, hosts, config, hostId, hostToken, installationId, worker } = base;
   const { org: orgId, owner: ownerId } = seed.people;
   const key = config.encryptionKey;
   const owner = { userId: ownerId, orgId };
   await db.query("update docker_hosts set max_sandboxes=4,resource_policy_version=1 where id=$1", [hostId]);
-  const id = await admitDurableBacking(base);
+  const id = await admitDurableBacking(base, nowFn);
   const machineId = hash(id);
   const poll = async () => {
     const h = [hostToken, installationId, "4.0.0", false, undefined, 1] as const;
@@ -96,7 +98,7 @@ async function confirmedDurableFixture() {
     const job = (await jobs.claim("launch", worker, 30, 1))!;
     const manifest = { runtime: { sha256: "b".repeat(64), bytes: 42 }, harnesses: {} };
     const result = await createLaunchJob({
-      dockerDurable: createDockerDurableLaunch(sql, config, manifest, fixedNow),
+      dockerDurable: createDockerDurableLaunch(sql, config, manifest, nowFn),
     }).run(job, {
       signal: new AbortController().signal,
       canDispatch: async (tx) => (await jobs.inspect(job, worker, tx)) === "dispatch",
@@ -116,17 +118,23 @@ async function confirmedDurableFixture() {
   await createRuntimeEnrolments(sql, key).enrol(bootJob.bootstrap.enrolmentToken);
   await stepLaunch("done");
   const { rows } = await db.query(
-    `select s.status, public.project_sandbox_status(s.id,s.org_id,s.lifecycle_generation,s.status)::text as projected, j.state
-     from sandboxes s join jobs j on j.sandbox_id=s.id and j.kind='launch' where s.id=$1`,
+    `select s.status, s.lifecycle_generation::int as gen, j.state,
+       j.outcome ? 'docker_issuer_fence' as fenced, not (j.outcome ? 'docker_receipt') as no_receipt,
+       r.runtime_hash is not null and r.docker_issuer_fence=j.outcome->>'docker_issuer_fence' as enrolled
+     from sandboxes s
+     join jobs j on j.sandbox_id=s.id and j.generation=s.lifecycle_generation and j.kind='launch'
+     join runtime_enrolments r on r.sandbox_id=s.id and r.lifecycle_generation=s.lifecycle_generation
+     where s.id=$1`,
     [id],
   );
-  expect(rows[0]).toEqual({ status: "ready", projected: "starting", state: "done" });
+  expect(rows).toEqual([{ status: "ready", gen: 1, state: "done", fenced: true, no_receipt: true, enrolled: true }]);
 
   const readSql = futureReadySql(sql, id);
   const authStore = createSqlAuthStore(readSql);
   const vault = createSqlVaultStore(readSql);
   const creds = launchCredentials(vault, key);
-  let nowMs = fixedNow();
+  const accountTurns = createAccountTurnQueue(readSql, key);
+  let nowMs = baseNowMs;
   const defaultClock = {
     now: () => nowMs,
     async wait(ms: number) {
@@ -134,7 +142,11 @@ async function confirmedDurableFixture() {
     },
   };
   const makeSurface = (controlClock = defaultClock, timeoutMs = 250) => {
-    const dockerControls = createDockerSandboxControls(readSql, key, { clock: controlClock, timeoutMs });
+    const dockerControls = createDockerSandboxControls(readSql, key, {
+      clock: controlClock,
+      timeoutMs,
+      sendEnabled: true,
+    });
     let activeUserId = ownerId;
     const options: ControlOptions = {
       authStore,
@@ -142,6 +154,7 @@ async function confirmedDurableFixture() {
       encryptionKey: key,
       data: createSqlData(readSql),
       dockerControls,
+      accountTurns,
       credentialBindingRecovery: createSandboxAccountChange(readSql, creds),
       providers: { resolve: noFallback },
       now: () => new Date(controlClock.now()),
@@ -177,6 +190,7 @@ async function confirmedDurableFixture() {
       caller: ownerCaller,
       data: createSqlData(readSql)(ownerCaller),
       dockerControls,
+      accountTurns,
       launchCredentials: creds,
       exposedSecrets: async () => [],
       provider: noFallback,
@@ -205,11 +219,20 @@ async function confirmedDurableFixture() {
   };
   const counts = async () =>
     (
-      await db.query<{ commands: number; stops: number; host_jobs: number; transitions: number }>(
+      await db.query<{
+        commands: number;
+        stops: number;
+        host_jobs: number;
+        transitions: number;
+        turns: number;
+        cred: string | null;
+      }>(
         `select (select count(*)::int from runtime_commands where sandbox_id=$1) as commands,
            (select count(*)::int from jobs where sandbox_id=$1 and kind='stop') as stops,
            (select count(*)::int from docker_host_jobs where bound_sandbox_id=$1) as host_jobs,
-           (select count(*)::int from sandbox_transitions where sandbox_id=$1) as transitions`,
+           (select count(*)::int from sandbox_transitions where sandbox_id=$1) as transitions,
+           (select count(*)::int from account_turn_queue where sandbox_id=$1) as turns,
+           (select credential_id::text from sandboxes where id=$1) as cred`,
         [id],
       )
     ).rows[0]!;
@@ -217,6 +240,7 @@ async function confirmedDurableFixture() {
     ...base,
     id,
     key,
+    baseNowMs,
     owner,
     people: seed.people,
     openaiCredentialId: seed.openaiCredentialId,
@@ -230,9 +254,11 @@ async function confirmedDurableFixture() {
 describe("durable Docker backing server controls (Step 1)", () => {
   test("authorized Docker read uses indexed lookup on durable_agent_sandboxes at meaningful cardinality", async () => {
     const seed = await seeded();
-    const f = await dockerWakeFixture(seed, fixedNow);
+    const baseNowMs = Date.parse((await seed.db.query<{ now: string }>("select now()::text as now")).rows[0]!.now);
+    const nowFn = () => baseNowMs;
+    const f = await dockerWakeFixture(seed, nowFn);
     const { org: orgId, owner: ownerId } = seed.people;
-    const id = await admitDurableBacking(f);
+    const id = await admitDurableBacking(f, nowFn);
     const templateId = (await f.db.query<{ id: string }>("select id from launch_templates limit 1")).rows[0]!.id;
     await f.db.query(
       `with rows as (select gen_random_uuid() as sid, gen_random_uuid() as aid, gen_random_uuid() as dgen, g from generate_series(1, 250) g),
@@ -377,16 +403,22 @@ describe("durable Docker backing server controls (Step 1)", () => {
     }
 
     const before = await f.counts();
-    for (const [path, body] of [
-      ["sandbox/bind-credential", { id: f.id, credentialId: f.openaiCredentialId }],
-      ["sandbox/exec", { id: f.id, command: "true", request_id: crypto.randomUUID() }],
-      ["sandbox/interrupt", { id: f.id, request_id: crypto.randomUUID() }],
-      ["sandbox/steer", { id: f.id, text: "hi", request_id: crypto.randomUUID() }],
-      ["sandbox/send", { id: f.id, prompt: "hi", request_id: crypto.randomUUID() }],
-      ["sandbox/report", { id: f.id, prompt_id: crypto.randomUUID(), outcome: { state: "ready" } }],
-    ] as const)
-      expect((await post(path, body)).status).toBe(409);
-    expect((await del(f.id)).status).toBe(409);
+    expect(before).toMatchObject({ turns: 0, cred: null });
+    for (const [path, body, status, code] of [
+      ["sandbox/bind-credential", { id: f.id, credentialId: f.openaiCredentialId }, 409, "conflict"],
+      ["sandbox/exec", { id: f.id, command: "true", request_id: crypto.randomUUID() }, 409, "conflict"],
+      ["sandbox/interrupt", { id: f.id, request_id: crypto.randomUUID() }, 409, "conflict"],
+      ["sandbox/steer", { id: f.id, text: "hi", request_id: crypto.randomUUID() }, 409, "no_running_turn"],
+      ["sandbox/send", { id: f.id, prompt: "hi", request_id: crypto.randomUUID() }, 502, "provider_unavailable"],
+      ["sandbox/report", { id: f.id, prompt_id: crypto.randomUUID(), outcome: { state: "ready" } }, 409, "conflict"],
+    ] as const) {
+      const res = await post(path, body);
+      expect(res.status).toBe(status);
+      expect(schemas.failure.parse(res.json)).toMatchObject({ error: { code } });
+    }
+    const delRes = await del(f.id);
+    expect(delRes.status).toBe(409);
+    expect(schemas.failure.parse(delRes.json)).toMatchObject({ error: { code: "conflict" } });
     expect(await f.counts()).toEqual(before);
 
     const ordinaryOpts = {
@@ -431,18 +463,39 @@ describe("durable Docker backing server controls (Step 1)", () => {
     await expect(f.hosts.enqueueStop(f.owner, f.id, crypto.randomUUID(), { idleSequence: "0" })).rejects.toBeInstanceOf(
       DockerHostDenied,
     );
-    const lockIntent = {
+    const manualIntent = {
       actor: f.owner,
       actorEpoch: "1",
       generation: 1,
       hostId: f.hostId,
       installationId: f.installationId,
-      captureUntil: Date.UTC(2199, 0, 1),
-      idleSequence: "0",
+      captureUntil: f.baseNowMs + 60_000,
     };
-    await expect(f.sql.transaction!((tx) => f.hosts.lockStop(tx, f.id, lockIntent))).rejects.toBeInstanceOf(
-      DockerHostDenied,
-    );
+    const rollback = Symbol("rollback");
+    let readManifestPending = false;
+    await f.sql.transaction!(async (tx) => {
+      await tx.query("delete from public.jobs where sandbox_id=$1 and kind='launch'", [f.id]);
+      expect((await tx.query("select 1 from public.docker_launch_manifests where sandbox_id=$1", [f.id])).rows).toEqual(
+        [],
+      );
+      expect(await f.hosts.lockStop(tx, f.id, manualIntent)).toEqual({ machineId: hash(f.id), generation: 1 });
+      const observedTx: Sql = {
+        query: (q, v) => {
+          if (q.includes("docker_launch_manifests") && q.includes("result_enc is null")) readManifestPending = true;
+          return tx.query(q, v);
+        },
+      };
+      await expect(f.hosts.lockStop(observedTx, f.id, { ...manualIntent, idleSequence: "0" })).rejects.toBeInstanceOf(
+        DockerHostDenied,
+      );
+      throw rollback;
+    }).catch((error) => {
+      if (error !== rollback) throw error;
+    });
+    expect(readManifestPending).toBe(false);
+    expect(
+      (await f.db.query("select state from public.jobs where sandbox_id=$1 and kind='launch'", [f.id])).rows,
+    ).toEqual([{ state: "done" }]);
     expect(await f.counts()).toEqual(beforeDirect);
 
     await f.db.query("update durable_agents set status='sleeping',active_sandbox_id=null,generation=8 where id=$1", [
@@ -469,7 +522,7 @@ describe("durable Docker backing server controls (Step 1)", () => {
       );
     expect(await f.counts()).toEqual(afterManual);
 
-    let stepNow = fixedNow();
+    let stepNow = f.baseNowMs;
     const replay = f.makeSurface(
       {
         now: () => stepNow,
