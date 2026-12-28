@@ -236,6 +236,16 @@ migration checks. It reuses the server if the latest Railway deployment
 succeeded with the selected image pin and live health reports the selected version and SHA. It reuses the
 dashboard if Vercel's ready production target reports the selected SHA.
 
+### One-off 14.29.2 online jobs index recovery
+
+The owner authorized one pinned step in `scripts/release/deploy-production.sh` for migration `20261227121109_jobs_sandbox_hash_idx.sql` in release `14.29.2`. It runs only for a production `workflow_dispatch` on `refs/heads/main` with that exact release SHA.
+
+1. Dispatch `gh workflow run release.yml --ref main -f version=14.29.2 -f sha=0ed94aa59e399a506ac2f69430fb96f5f2278232` and approve `production-deploy`.
+2. Between the `supabase db push` dry run and apply, `online-jobs-index.ts` validates the linked session pooler and runs `online-jobs-index.sql` in one `psql` session. The password stays in the child environment.
+3. The session takes a non-blocking advisory lock and verifies the primary, ownership, history table shape and the exact 325 predecessors while history writers are excluded. It then runs `CREATE INDEX CONCURRENTLY` outside a transaction (`lock_timeout = '2min'`, `statement_timeout = '15min'`). The final transaction locks `public.jobs` and the index in `SHARE UPDATE EXCLUSIVE` mode, which permits job writers, and the history in `EXCLUSIVE NOWAIT` mode. It repeats every check, inserts the row that matches staging and reads it back before commit.
+4. The procedure never drops, retries or repairs. Re-dispatching after an interruption adopts a valid index, or verifies an already recorded one without writing. It stops on an `INVALID` index, an ownership or object conflict, or history drift, and records nothing.
+5. An `INVALID` index without a history row can also be a build that is still running, because a stopped workflow does not prove that its database command ended. Before any removal, an authorized operator confirms that the previous run has finished, that `pg_stat_progress_create_index` is empty for `public.jobs`, that no `CREATE INDEX` on it remains in `pg_stat_activity` (search the query text, because the pooler can hide the application name), and that no other recovery is active. Immediately before `DROP INDEX CONCURRENTLY public.jobs_sandbox_hash_idx;`, recheck that this exact index is still `INVALID` and that `20261227121109` is absent. Stop if any check is uncertain, then re-dispatch `14.29.2`.
+
 ## Installation and migration
 
 ```sh
