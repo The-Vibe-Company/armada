@@ -5,16 +5,28 @@ import { PROTOCOL_VERSION, type RunnerRequest } from "../src/protocol.ts";
 import { createRuntimeRelay } from "../src/relay-client.ts";
 
 const session = { sandboxId: "logical", epoch: "1", runtimeToken: `armada_runtime_${"a".repeat(64)}` };
-function clock() {
-  const timers = new Set<{ ms: number; callback: () => void; repeat: boolean }>();
+function clock(start = 0) {
+  let elapsed = start;
+  const timers = new Set<{ ms: number; dueAt: number; callback: () => void; repeat: boolean }>();
   const add = (ms: number, callback: () => void, repeat: boolean) => {
-    const timer = { ms, callback, repeat };
+    const timer = { ms, dueAt: elapsed + ms, callback, repeat };
     timers.add(timer);
     return () => timers.delete(timer);
   };
   return {
+    now: () => elapsed,
     after: (ms: number, callback: () => void) => add(ms, callback, false),
     every: (ms: number, callback: () => void) => add(ms, callback, true),
+    advance(ms: number, dispatch = true) {
+      elapsed += ms;
+      if (!dispatch) return;
+      for (const timer of [...timers])
+        if (timer.dueAt <= elapsed) {
+          if (timer.repeat) timer.dueAt = elapsed + timer.ms;
+          else timers.delete(timer);
+          timer.callback();
+        }
+    },
     fire(ms: number) {
       for (const timer of [...timers])
         if (timer.ms === ms) {
@@ -63,11 +75,79 @@ test("a relay restriction from enrolment prevents the first connection without r
   expect(new RuntimeDialout(origin, enrolled, io)).toBeInstanceOf(RuntimeDialout);
 });
 
+const enrolToken = `armada_enrol_${"b".repeat(64)}`;
+function enrolStream(first: string, onPull?: (controller: ReadableStreamDefaultController<Uint8Array>) => void) {
+  const s = {
+    controller: undefined as ReadableStreamDefaultController<Uint8Array> | undefined,
+    pulls: 0,
+    cancelCalls: 0,
+    reason: undefined as unknown,
+  };
+  const response = new Response(
+    new ReadableStream<Uint8Array>({
+      start(c) {
+        s.controller = c;
+        c.enqueue(new TextEncoder().encode(first));
+      },
+      pull(c) {
+        s.pulls++;
+        onPull?.(c);
+      },
+      cancel(r) {
+        s.cancelCalls++;
+        s.reason = r;
+      },
+    }),
+    { status: 200 },
+  );
+  return { response, state: s };
+}
+function enrolHarness(start = 101) {
+  const time = clock(start);
+  const run = {
+    time,
+    requests: 0,
+    signal: undefined as AbortSignal | undefined,
+    resolveFetch: (_r: Response) => {},
+  };
+  const pending = enrolRuntime(
+    { serverUrl: "https://armada.example", enrolmentToken: enrolToken },
+    {
+      ...time,
+      socket: () => {
+        throw Error("unused");
+      },
+      fetch(_url, options) {
+        run.requests++;
+        run.signal = options.signal ?? undefined;
+        return new Promise<Response>((resolve) => {
+          run.resolveFetch = resolve;
+        });
+      },
+    },
+  );
+  const settled = pending.catch((failure: unknown) => failure);
+  return Object.assign(run, { pending, settled });
+}
+async function expectEnrolTimeout(run: ReturnType<typeof enrolHarness>) {
+  const error = await run.settled;
+  expect(error).toBeInstanceOf(DOMException);
+  if (error instanceof DOMException) {
+    expect(error.name).toBe("TimeoutError");
+    expect(error.message).toBe("runtime_enrolment_timeout");
+    expect(error.message).not.toContain(enrolToken);
+    expect(error.message).not.toContain(session.runtimeToken);
+  }
+  expect(run.requests).toBe(1);
+  expect(run.time.timers.size).toBe(0);
+}
+
 test("enrolment consumes one HTTPS ticket exchange and refuses invalid/lost replies without retry", async () => {
-  const token = `armada_enrol_${"b".repeat(64)}`;
+  const token = enrolToken;
+  const time = clock();
   let requests = 0;
   const io: DialoutIo = {
-    ...clock(),
+    ...time,
     socket() {
       throw Error("unused");
     },
@@ -86,11 +166,24 @@ test("enrolment consumes one HTTPS ticket exchange and refuses invalid/lost repl
     configuration: { marker: "private-bootstrap" },
   });
   expect(requests).toBe(1);
-  for (const response of [
-    Response.json({ ...session, epoch: "0", configuration: {} }),
-    Response.json({ ...session, configuration: null }),
-    new Response(null, { status: 401 }),
-  ]) {
+  const padBase = JSON.stringify({ ...session, configuration: { pad: "" } });
+  const exact2MiB = JSON.stringify({ ...session, configuration: { pad: "x".repeat(2097152 - padBase.length) } });
+  expect(
+    (
+      await enrolRuntime(
+        { serverUrl: "https://armada.example", enrolmentToken: token },
+        { ...io, fetch: async () => new Response(exact2MiB, { status: 200 }) },
+      )
+    ).configuration.pad,
+  ).toHaveLength(2097152 - padBase.length);
+  for (const [response, expected] of [
+    [Response.json({ ...session, epoch: "0", configuration: {} }), "invalid_runtime_enrolment"],
+    [Response.json({ ...session, configuration: null }), "invalid_runtime_enrolment"],
+    [new Response(null, { status: 401 }), "runtime_enrolment_failed"],
+    [new Response('{"sandboxId":"logical"', { status: 200 }), "invalid_runtime_response"],
+    [new Response(exact2MiB + " ", { status: 200 }), "runtime_response_too_large"],
+    [enrolStream('{"sandboxId":"logical",', (c) => c.error(Error("stream_lost"))).response, "stream_lost"],
+  ] as const) {
     let attempts = 0;
     await expect(
       enrolRuntime(
@@ -103,8 +196,9 @@ test("enrolment consumes one HTTPS ticket exchange and refuses invalid/lost repl
           },
         },
       ),
-    ).rejects.toThrow();
+    ).rejects.toThrow(expected);
     expect(attempts).toBe(1);
+    expect(time.timers.size).toBe(0);
   }
   await expect(
     enrolRuntime(
@@ -126,7 +220,141 @@ test("enrolment consumes one HTTPS ticket exchange and refuses invalid/lost repl
     ),
   ).rejects.toThrow();
   expect(attempts).toBe(1);
+  expect(time.timers.size).toBe(0);
   expect(() => new RuntimeDialout("http://armada.example", session, io)).toThrow("invalid_runtime_origin");
+});
+
+test("enrolment stays alive past 15s, completes within 25s, and sends authenticated enrolled progress", async () => {
+  const run = enrolHarness(101);
+  const payload = JSON.stringify({ ...session, configuration: { marker: "late-bootstrap" } });
+  const split = Math.floor(payload.length / 2);
+  expect([...run.time.timers]).toMatchObject([{ ms: 25000, dueAt: 25101, repeat: false }]);
+  run.time.advance(17192);
+  expect(run.signal?.aborted).toBe(false);
+  const stream = enrolStream(payload.slice(0, split));
+  run.resolveFetch(stream.response);
+  await until(() => stream.state.pulls >= 1);
+  run.time.advance(5000);
+  expect(run.signal?.aborted).toBe(false);
+  expect([...run.time.timers]).toMatchObject([{ ms: 25000, dueAt: 25101, repeat: false }]);
+  stream.state.controller?.enqueue(new TextEncoder().encode(payload.slice(split)));
+  stream.state.controller?.close();
+  const enrolled = await run.pending;
+  expect(enrolled).toEqual({ ...session, configuration: { marker: "late-bootstrap" } });
+  expect(run.requests).toBe(1);
+  expect(run.time.timers.size).toBe(0);
+
+  let contacts = 0;
+  await new RuntimeDialout("https://armada.example", enrolled, {
+    ...run.time,
+    socket: () => {
+      throw Error("unused");
+    },
+    async fetch(url, options) {
+      contacts++;
+      expect(url.href).toBe("https://armada.example/api/runtime/progress");
+      expect(new Headers(options.headers).get("authorization")).toBe(`Bearer ${enrolled.runtimeToken}`);
+      expect(new Headers(options.headers).get("x-armada-runtime-epoch")).toBe(enrolled.epoch);
+      expect(JSON.parse(String(options.body))).toEqual({ stage: "enrolled" });
+      return Response.json({ ok: true });
+    },
+  }).progress("enrolled");
+  expect(contacts).toBe(1);
+});
+
+test.each(["headers", "partial", "unclosed-valid"] as const)(
+  "enrolment cancels %s at the single 25s deadline without resetting or returning a late session",
+  async (mode) => {
+    const run = enrolHarness(101);
+    const valid = JSON.stringify({ ...session, configuration: {} });
+    expect([...run.time.timers]).toMatchObject([{ ms: 25000, dueAt: 25101, repeat: false }]);
+    if (mode === "headers") {
+      run.time.advance(24999);
+      expect(run.signal?.aborted).toBe(false);
+      run.time.advance(1);
+      expect(run.signal?.aborted).toBe(true);
+      await expectEnrolTimeout(run);
+      const late = enrolStream(valid);
+      run.resolveFetch(late.response);
+      await until(() => late.state.cancelCalls >= 1);
+      expect(late.state.cancelCalls).toBe(1);
+      return;
+    }
+    run.time.advance(16000);
+    const stream = enrolStream(mode === "partial" ? '{"sandboxId":"logical",' : valid);
+    run.resolveFetch(stream.response);
+    await until(() => stream.state.pulls >= 1);
+    expect([...run.time.timers]).toMatchObject([{ ms: 25000, dueAt: 25101, repeat: false }]);
+    run.time.advance(8999);
+    expect(run.signal?.aborted).toBe(false);
+    expect(stream.state.cancelCalls).toBe(0);
+    run.time.advance(1);
+    expect(run.signal?.aborted).toBe(true);
+    await until(() => stream.state.cancelCalls >= 1);
+    expect(stream.state.cancelCalls).toBe(1);
+    expect(stream.state.reason).toBeInstanceOf(DOMException);
+    if (stream.state.reason instanceof DOMException) expect(stream.state.reason.name).toBe("TimeoutError");
+    await expectEnrolTimeout(run);
+  },
+);
+
+test.each([
+  ["headers", 25000],
+  ["headers", 25001],
+  ["last-chunk", 25000],
+  ["last-chunk", 25001],
+] as const)(
+  "enrolment rejects inclusive monotonic expiry at %s (+%dms) even when timer dispatch is delayed",
+  async (phase, elapsedMs) => {
+    const run = enrolHarness(101);
+    const payload = JSON.stringify({ ...session, configuration: {} });
+    const split = Math.floor(payload.length / 2);
+    if (phase === "headers") {
+      run.time.advance(elapsedMs, false);
+      const late = enrolStream(payload, (c) => c.close());
+      run.resolveFetch(late.response);
+      await expectEnrolTimeout(run);
+      expect(run.signal?.aborted).toBe(true);
+      await until(() => late.state.cancelCalls >= 1);
+      expect(late.state.cancelCalls).toBe(1);
+      return;
+    }
+    run.time.advance(17000, false);
+    run.resolveFetch(
+      enrolStream(payload.slice(0, split), (c) => {
+        run.time.advance(elapsedMs - 17000, false);
+        c.enqueue(new TextEncoder().encode(payload.slice(split)));
+        c.close();
+      }).response,
+    );
+    await expectEnrolTimeout(run);
+    expect(run.signal?.aborted).toBe(true);
+  },
+);
+
+test("enrolment stops after an expired nonfinal body fragment without waiting again when timer dispatch is starved", async () => {
+  const run = enrolHarness(101);
+  const stream = enrolStream('{"sandboxId":"logical",');
+  try {
+    run.time.advance(17000, false);
+    run.resolveFetch(stream.response);
+    await until(() => stream.state.pulls >= 1);
+    run.time.advance(8000, false);
+    stream.state.controller?.enqueue(new TextEncoder().encode('"epoch":"1",'));
+    await until(() => Boolean(run.signal?.aborted) && stream.state.cancelCalls >= 1);
+    expect(stream.state.cancelCalls).toBe(1);
+    expect(stream.state.reason).toBeInstanceOf(DOMException);
+    if (stream.state.reason instanceof DOMException) expect(stream.state.reason.name).toBe("TimeoutError");
+    await expectEnrolTimeout(run);
+  } finally {
+    run.time.fire(25000);
+    try {
+      stream.state.controller?.error(Error("test_teardown"));
+    } catch {
+      stream.state.controller = undefined;
+    }
+    await run.settled;
+  }
 });
 
 test("WebSocket heartbeat stays below 30s and missing pong falls back to credential-scoped HTTPS", async () => {

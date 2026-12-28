@@ -3,6 +3,7 @@ import type { RuntimeHarnessFailureStage, RuntimeStartupFailure } from "../../co
 import { type IngestClient, MAX_COMMAND_RESPONSE_BYTES, PROTOCOL_VERSION, type RunnerRequest } from "./protocol.ts";
 
 const MAX_FRAME = 1048576;
+const ENROL_TIMEOUT_MS = 25000;
 export class RuntimeChannelRevoked extends Error {
   constructor() {
     super("runtime_channel_revoked");
@@ -87,27 +88,98 @@ export async function enrolRuntime(
     throw Error("invalid_runtime_enrolment");
   const server = origin(input.serverUrl);
   if (!/^armada_enrol_[a-f0-9]{64}$/.test(input.enrolmentToken)) throw Error("invalid_runtime_enrolment");
-  const response = await io.fetch(new URL("/api/runtime/enrol", server), {
-    method: "POST",
-    redirect: "error",
-    credentials: "omit",
-    signal: AbortSignal.timeout(15000),
-    headers: {
-      authorization: `Bearer ${input.enrolmentToken}`,
-      "x-armada-runtime-protocol": String(PROTOCOL_VERSION),
-    },
-  });
-  if (response.status === 409) throw Error("runtime_protocol_unsupported");
-  if (response.status !== 200) throw Error("runtime_enrolment_failed");
-  const body = await json(response, MAX_FRAME * 2);
-  if (!validSession(body) || !object(body) || !object(body.configuration)) throw Error("invalid_runtime_enrolment");
-  return {
-    sandboxId: body.sandboxId,
-    epoch: body.epoch,
-    runtimeToken: body.runtimeToken,
-    configuration: body.configuration,
-    ...(body.relayDisabled === true ? { relayDisabled: true } : {}),
+  const now = () => (io.now ? io.now() : performance.now());
+  const expiresAt = now() + ENROL_TIMEOUT_MS;
+  const deadline = new AbortController();
+  const timeout = () => new DOMException("runtime_enrolment_timeout", "TimeoutError");
+  let response: Response | undefined;
+  let reader: { cancel(reason?: unknown): Promise<void> } | undefined;
+  let cancelled = false;
+  const cancelOnce = (reason?: unknown) => {
+    if (cancelled) return;
+    const target = reader ?? response?.body;
+    if (!target) return;
+    cancelled = true;
+    void target.cancel(reason).catch(() => {});
   };
+  const checkDeadline = () => {
+    if (!deadline.signal.aborted && now() >= expiresAt) deadline.abort(timeout());
+    if (deadline.signal.aborted) {
+      cancelOnce(deadline.signal.reason);
+      throw deadline.signal.reason;
+    }
+  };
+  let rejectAbort = (_reason: unknown) => {};
+  const aborted = new Promise<never>((_resolve, reject) => {
+    rejectAbort = reject;
+  });
+  const onAbort = () => {
+    cancelOnce(deadline.signal.reason);
+    rejectAbort(deadline.signal.reason);
+  };
+  deadline.signal.addEventListener("abort", onAbort, { once: true });
+  const stopDeadline = io.after(ENROL_TIMEOUT_MS, () => deadline.abort(timeout()));
+  const exchange = (async () => {
+    response = await io.fetch(new URL("/api/runtime/enrol", server), {
+      method: "POST",
+      redirect: "error",
+      credentials: "omit",
+      signal: deadline.signal,
+      headers: {
+        authorization: `Bearer ${input.enrolmentToken}`,
+        "x-armada-runtime-protocol": String(PROTOCOL_VERSION),
+      },
+    });
+    checkDeadline();
+    if (response.status !== 200) {
+      cancelOnce();
+      throw Error(response.status === 409 ? "runtime_protocol_unsupported" : "runtime_enrolment_failed");
+    }
+    if (!response.body) throw Error("invalid_runtime_response");
+    const bodyReader = response.body.getReader();
+    reader = bodyReader;
+    const chunks: Uint8Array[] = [];
+    let bytes = 0;
+    try {
+      for (;;) {
+        const { done, value } = await bodyReader.read();
+        checkDeadline();
+        if (done) break;
+        bytes += value.byteLength;
+        if (bytes > MAX_FRAME * 2) {
+          cancelOnce();
+          throw Error("runtime_response_too_large");
+        }
+        chunks.push(value);
+      }
+    } finally {
+      bodyReader.releaseLock();
+      reader = undefined;
+    }
+    response = undefined;
+    let body: unknown;
+    try {
+      body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    } catch {
+      throw Error("invalid_runtime_response");
+    }
+    if (!validSession(body) || !object(body) || !object(body.configuration)) throw Error("invalid_runtime_enrolment");
+    checkDeadline();
+    const enrolled: RuntimeEnrolment = {
+      sandboxId: body.sandboxId,
+      epoch: body.epoch,
+      runtimeToken: body.runtimeToken,
+      configuration: body.configuration,
+      ...(body.relayDisabled === true ? { relayDisabled: true } : {}),
+    };
+    return enrolled;
+  })();
+  try {
+    return await Promise.race([exchange, aborted]);
+  } finally {
+    stopDeadline();
+    deadline.signal.removeEventListener("abort", onAbort);
+  }
 }
 
 /** One immutable epoch per process. Durable command replay and event ACKs belong to Runner/Journal. */
