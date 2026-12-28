@@ -2,7 +2,7 @@ import { expect, spyOn, test } from "bun:test";
 import { buildDurableActorEnv, parseDurableActorConfiguration } from "@armada/agent-runtime";
 import { createMemoryAuthStore, sha256Hex } from "@armada/auth";
 import { HARNESSES } from "@armada/core";
-import { DEFAULT_DURABLE_STATE_DIR, modalLaunchReceipt } from "@armada/core/contract";
+import { DEFAULT_DURABLE_STATE_DIR, modalLaunchReceipt, sandboxOperations } from "@armada/core/contract";
 import {
   createSqlVaultStore,
   decryptSecret,
@@ -4435,6 +4435,190 @@ test.each([
     statusMessage: "Live details did not answer within 2 seconds; showing recorded state.",
   });
 });
+
+test.each([
+  { setup: "queued", expectedStatus: "starting" },
+  { setup: "leased", expectedStatus: "starting" },
+  { setup: "failed", expectedStatus: "failed" },
+  { setup: "done", expectedStatus: "ready" },
+] as const)(
+  "an early budget abort in modalJobReader projects $setup setup status as $expectedStatus for status and wait",
+  async ({ setup, expectedStatus }) => {
+    const { f, id, makeRunner } = await modalLaunchFixture(await modalAdmissionFixture());
+    const runner = makeRunner();
+    expect(await runner.reconcileOne(signal)).toBe(true);
+    await runner.drain();
+    expect((await f.db.query("select status from sandboxes where id=$1", [id])).rows).toEqual([{ status: "ready" }]);
+
+    if (setup === "leased") {
+      const leased = await createJobsStore(f.sql, launchEncryptionKey).claim(
+        MODAL_INITIAL_TURN,
+        crypto.randomUUID(),
+        60,
+        1,
+      );
+      expect(leased?.sandbox_id).toBe(id);
+    } else if (setup === "failed") {
+      await f.db.query(
+        "update jobs set state='failed',outcome=jsonb_build_object('reason','private_setup_detail') where sandbox_id=$1 and kind=$2",
+        [id, MODAL_INITIAL_TURN],
+      );
+    } else if (setup === "done") {
+      const firstTurn = await modalFirstTurnLane(f, createAccountTurnQueue(f.sql, launchEncryptionKey));
+      expect(await firstTurn.reconcileOne(signal)).toBe(true);
+      await firstTurn.drain();
+      await f.db.query("delete from account_turn_queue where sandbox_id=$1", [id]);
+    }
+
+    const statements: string[] = [];
+    const counted: Sql = {
+      query: (text, params) => {
+        statements.push(text);
+        return f.sql.query(text, params);
+      },
+    };
+    const caller: Caller = {
+      via: "service",
+      userId: f.people.owner,
+      orgs: [{ orgId: f.people.org, role: "member" }],
+    };
+    const data = createSqlData(counted)(caller);
+
+    statements.length = 0;
+    const rawRead = (await data.sandboxes.get(id))!;
+    expect(statements).toHaveLength(1);
+    expect(rawRead.status).toBe("ready");
+    expect("publicStatus" in rawRead || "public_status" in rawRead).toBe(false);
+
+    statements.length = 0;
+    const stopRead = (await data.sandboxes.getForStop!(id))!;
+    expect(statements).toHaveLength(1);
+    expect(stopRead.sandbox.status).toBe("ready");
+    expect("publicStatus" in stopRead.sandbox || "public_status" in stopRead.sandbox).toBe(false);
+
+    const unavailable = async () => {
+      throw new Error("An aborted setup observation must not call its provider.");
+    };
+    const baseContext = {
+      caller,
+      data,
+      accountTurns: createAccountTurnQueue(counted, launchEncryptionKey),
+      launchCredentials: launchCredentials(createSqlVaultStore(f.sql), launchEncryptionKey),
+      exposedSecrets: async () => [],
+      provider: unavailable,
+      storedProviders: { modal: unavailable },
+      now: () => new Date("2026-11-21T00:00:00Z"),
+      sleep: async () => {
+        throw new Error("Aborted observation must not sleep.");
+      },
+    } satisfies Omit<Parameters<typeof callSharedTool>[0], "liveStatusBudget" | "modalJobReader">;
+
+    const runAborted = async (tool: "status" | "wait", args: Record<string, unknown>) => {
+      statements.length = 0;
+      const budget = new AbortController();
+      const report = (await callSharedTool(
+        {
+          ...baseContext,
+          liveStatusBudget: () => budget.signal,
+          modalJobReader: () => {
+            budget.abort();
+            return Promise.withResolvers<never>().promise;
+          },
+        },
+        tool,
+        args,
+      )) as Record<string, unknown>;
+      const sandboxLookups = statements.filter((text) => text.includes("from public.sandboxes")).length;
+      const allowedKeys = Object.keys(
+        (tool === "status" ? sandboxOperations.sandboxStatus : sandboxOperations.waitSandbox).tool.output,
+      );
+      expect(statements).toHaveLength(2);
+      expect(sandboxLookups).toBe(1);
+      expect(Object.keys(report).filter((key) => !allowedKeys.includes(key))).toEqual([]);
+      expect(JSON.stringify(report)).not.toContain("private_setup_detail");
+      return report;
+    };
+
+    const observed = {
+      omitted: await runAborted("status", { id }),
+      recordedFalse: await runAborted("status", { id, recorded: false }),
+      recordedTrue: await runAborted("status", { id, recorded: true }),
+      wait: await runAborted("wait", { id, timeout_seconds: 5 }),
+    };
+
+    const statusPartial = {
+      status: expectedStatus,
+      statusReason: null,
+      prompt: null,
+      settled: false,
+      statusMessage: "Live details did not answer within 2 seconds; showing recorded state.",
+    };
+    expect({
+      omitted: {
+        status: observed.omitted.status,
+        statusReason: observed.omitted.statusReason,
+        prompt: observed.omitted.prompt,
+        settled: observed.omitted.settled,
+        statusMessage: observed.omitted.statusMessage,
+      },
+      recordedFalse: {
+        status: observed.recordedFalse.status,
+        statusReason: observed.recordedFalse.statusReason,
+        prompt: observed.recordedFalse.prompt,
+        settled: observed.recordedFalse.settled,
+        statusMessage: observed.recordedFalse.statusMessage,
+      },
+      recordedTrue: {
+        status: observed.recordedTrue.status,
+        statusReason: observed.recordedTrue.statusReason,
+        prompt: observed.recordedTrue.prompt,
+        settled: observed.recordedTrue.settled,
+        statusMessage: observed.recordedTrue.statusMessage,
+      },
+      wait: {
+        status: observed.wait.status,
+        statusReason: observed.wait.statusReason,
+        prompt: observed.wait.prompt,
+        settled: observed.wait.settled,
+        timedOut: observed.wait.timedOut,
+        statusMessage: observed.wait.statusMessage,
+      },
+    }).toEqual({
+      omitted: statusPartial,
+      recordedFalse: statusPartial,
+      recordedTrue: statusPartial,
+      wait: {
+        ...statusPartial,
+        timedOut: true,
+        statusMessage: "Wait deadline reached before live details were available. Showing recorded state.",
+      },
+    });
+
+    await f.db.query("update sandboxes set visibility='private' where id=$1", [id]);
+    const otherMember: Caller = {
+      via: "service",
+      userId: f.people.member,
+      orgs: [{ orgId: f.people.org, role: "member" }],
+    };
+    let readerCalled = false;
+    const otherContext = {
+      ...baseContext,
+      caller: otherMember,
+      data: createSqlData(f.sql)(otherMember),
+      accountTurns: createAccountTurnQueue(f.sql, launchEncryptionKey),
+      liveStatusBudget: () => new AbortController().signal,
+      modalJobReader: () => {
+        readerCalled = true;
+        return Promise.withResolvers<never>().promise;
+      },
+    };
+    await expect(callSharedTool(otherContext, "status", { id })).rejects.toMatchObject({ code: "not_found" });
+    await expect(callSharedTool(otherContext, "wait", { id, timeout_seconds: 5 })).rejects.toMatchObject({
+      code: "not_found",
+    });
+    expect(readerCalled).toBe(false);
+  },
+);
 
 test("a Modal turn that ends after the sandbox row was read still reports its usage", async () => {
   const { append, context, prompt, promptId, status } = await journaledTurnFixture();

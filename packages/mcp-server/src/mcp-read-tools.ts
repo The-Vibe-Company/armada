@@ -9,7 +9,7 @@ import {
 } from "@armada/core/contract";
 import { type Provider, ProviderError, type SandboxStatus, VaultError } from "@armada/core/server";
 import * as z from "zod";
-import type { SandboxView } from "./data.ts";
+import { publicSandboxStatusOf, type SandboxView } from "./data.ts";
 import { readEventPages } from "./event-pagination.ts";
 import { publicLogEvents } from "./model-usage.ts";
 import { usesHostLaunch } from "./provider-runtime-admission.ts";
@@ -260,10 +260,14 @@ export function registerStatusTools(
       };
     };
     const read = async () => {
-      const lookup = () => measure("sandbox_read", () => data.sandboxes.get(args.id));
+      const lookup = () => measure("sandbox_read", () => data.sandboxes.get(args.id, { publicStatus: true }));
       const row = timeoutMs || signal.aborted ? await lookup() : await withinBudget(signal, lookup);
       if (row && !usesHostLaunch(row.provider))
-        onVisible({ ...recordedStatus(row), settled: row.status === "deleted" || hasConfirmedStop(row) });
+        onVisible({
+          ...recordedStatus(row),
+          status: publicSandboxStatusOf(row),
+          settled: row.status === "deleted" || hasConfirmedStop(row),
+        });
       const observe = () =>
         statusOf(args.id, args.prompt_id, {
           row,
