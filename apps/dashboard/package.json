@@ -1,6 +1,6 @@
 {
   "name": "@armada/dashboard",
-  "version": "14.29.3",
+  "version": "14.29.4",
   "private": true,
   "type": "module",
   "scripts": {

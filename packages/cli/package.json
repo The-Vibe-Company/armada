@@ -1,6 +1,6 @@
 {
   "name": "@armada/cli",
-  "version": "14.29.3",
+  "version": "14.29.4",
   "private": true,
   "type": "module",
   "bin": {
