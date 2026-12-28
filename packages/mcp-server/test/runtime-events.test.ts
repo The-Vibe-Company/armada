@@ -19,6 +19,7 @@ import { createOutboundWebhooks } from "../src/outbound-webhooks.ts";
 import { createRuntimeEnrolments } from "../src/runtime-enrolment.ts";
 import { createRuntimeEvents } from "../src/runtime-events.ts";
 import { createRuntimeIdle } from "../src/runtime-idle.ts";
+import { logWorkspaceExecution } from "../src/runtime-workspace-diagnostics.ts";
 import { createServerRequestDrain } from "../src/server-request-drain.ts";
 import { sqlOver } from "../src/sql.ts";
 import { eventFeedWakeKey, runtimeWakes } from "../src/wake-bus.ts";
@@ -1676,35 +1677,361 @@ test("workspace execution timestamps are logged only for freshly committed event
   const f = await fixture();
   const active = await f.enrol();
   const info = spyOn(console, "info");
-  try {
-    const events = (["running", "finished"] as const).map((status, index) => ({
-      sequence: index + 1,
-      event: {
-        ...f.other(`workspace_workspace_${active.epoch}_repository_0_0_${status}`),
-        at: 1000 + index * 29_000,
-        type: "armada/workspaceStep",
-        data: { phase: "repository", index: 0, attempt: 0, status, extra: "not-for-logs" },
-      },
-    }));
-    expect((await f.publish(active, events)).status).toBe(200);
-    expect((await f.publish(active, events)).status).toBe(200);
-    const lines = info.mock.calls
-      .map(([line]) => JSON.parse(line))
+  const logged = () =>
+    info.mock.calls
+      .map(([line]) => JSON.parse(String(line)))
       .filter((entry) => entry.event === "runtime_workspace_execution");
-    expect(lines).toMatchObject([
+  try {
+    const timing = { prepareMs: 11, startMs: 22, runMs: 33, drainMs: 44, finalizeMs: 55 };
+    const running = {
+      sequence: 1,
+      event: {
+        ...f.other(`workspace_workspace_${active.epoch}_repository_0_0_running`),
+        at: 1000,
+        type: "armada/workspaceStep",
+        data: { phase: "repository", index: 0, attempt: 0, status: "running", extra: "not-for-logs" },
+      },
+    };
+    const finished = {
+      sequence: 2,
+      event: {
+        ...f.other(`workspace_workspace_${active.epoch}_repository_0_0_finished`),
+        at: 30_000,
+        type: "armada/workspaceStep",
+        data: {
+          phase: "repository",
+          index: 0,
+          attempt: 0,
+          status: "finished",
+          exitCode: 0,
+          extra: "not-for-logs",
+          timing,
+        },
+      },
+    };
+    expect(await (await f.publish(active, [running, finished])).json()).toEqual({ acknowledgedSequence: 2 });
+    expect(await (await f.publish(active, [running, finished])).json()).toEqual({ acknowledgedSequence: 2 });
+    const reorderedFinished = {
+      sequence: 2,
+      event: {
+        data: {
+          timing: { finalizeMs: 55, drainMs: 44, runMs: 33, startMs: 22, prepareMs: 11 },
+          extra: "not-for-logs",
+          exitCode: 0,
+          status: "finished",
+          attempt: 0,
+          index: 0,
+          phase: "repository",
+        },
+        type: "armada/workspaceStep",
+        kind: "other" as const,
+        at: 30_000,
+        id: finished.event.id,
+      },
+    };
+    expect(await (await f.publish(active, [reorderedFinished])).json()).toEqual({ acknowledgedSequence: 2 });
+    const expectedFirstPair = [
       {
+        event: "runtime_workspace_execution",
         sandboxId: f.id,
         epoch: active.epoch,
         commandId: `workspace_${active.epoch}_repository_0_0`,
         stage: "running",
         runtimeAtMs: 1000,
       },
-      { stage: "finished", runtimeAtMs: 30_000 },
+      {
+        event: "runtime_workspace_execution",
+        sandboxId: f.id,
+        epoch: active.epoch,
+        commandId: `workspace_${active.epoch}_repository_0_0`,
+        stage: "finished",
+        runtimeAtMs: 30_000,
+        timing,
+      },
+    ];
+    expect(logged()).toEqual(expectedFirstPair);
+
+    const conflictingFinished = {
+      sequence: 2,
+      event: {
+        ...finished.event,
+        data: { ...finished.event.data, timing: { ...timing, runMs: 34 } },
+      },
+    };
+    const rolledBackFresh = {
+      sequence: 3,
+      event: {
+        ...f.other(`workspace_workspace_${active.epoch}_repository_1_0_finished`),
+        at: 35_000,
+        type: "armada/workspaceStep",
+        data: { phase: "repository", index: 1, attempt: 0, status: "finished", timing },
+      },
+    };
+    expect((await f.publish(active, [rolledBackFresh, conflictingFinished])).status).toBe(409);
+    expect(await f.rows()).toHaveLength(2);
+    expect(logged()).toEqual(expectedFirstPair);
+
+    const failedTiming = { prepareMs: 1, startMs: 2, runMs: 3, drainMs: 4, finalizeMs: 5 };
+    const afterGap = {
+      sequence: 4,
+      event: {
+        ...f.other(`workspace_workspace_${active.epoch}_repository_0_1_failed`),
+        at: 45_000,
+        type: "armada/workspaceStep",
+        data: {
+          phase: "repository",
+          index: 0,
+          attempt: 1,
+          status: "failed",
+          extra: "not-for-logs",
+          timing: failedTiming,
+        },
+      },
+    };
+    expect(await (await f.publish(active, [afterGap])).json()).toEqual({ acknowledgedSequence: 2 });
+    expect(logged()).toEqual(expectedFirstPair);
+
+    const malformedGapFiller = {
+      sequence: 3,
+      event: {
+        ...f.other(`workspace_workspace_${active.epoch}_repository_1_0_finished`),
+        at: 40_000,
+        type: "armada/workspaceStep",
+        data: {
+          phase: "repository",
+          index: 1,
+          attempt: 0,
+          status: "finished",
+          extra: "not-for-logs",
+          timing: { prepareMs: "[REDACTED]", startMs: 2, runMs: 3, drainMs: 4, finalizeMs: 5 },
+        },
+      },
+    };
+    expect(await (await f.publish(active, [malformedGapFiller, afterGap])).json()).toEqual({
+      acknowledgedSequence: 4,
+    });
+    expect(await f.rows()).toHaveLength(4);
+    const allLines = logged();
+    expect(allLines).toEqual([
+      ...expectedFirstPair,
+      {
+        event: "runtime_workspace_execution",
+        sandboxId: f.id,
+        epoch: active.epoch,
+        commandId: `workspace_${active.epoch}_repository_1_0`,
+        stage: "finished",
+        runtimeAtMs: 40_000,
+      },
+      {
+        event: "runtime_workspace_execution",
+        sandboxId: f.id,
+        epoch: active.epoch,
+        commandId: `workspace_${active.epoch}_repository_0_1`,
+        stage: "failed",
+        runtimeAtMs: 45_000,
+        timing: failedTiming,
+      },
     ]);
-    expect(JSON.stringify(lines)).not.toContain("not-for-logs");
+    expect(JSON.stringify(allLines)).not.toContain("not-for-logs");
   } finally {
     info.mockRestore();
     await f.close();
+  }
+});
+
+test("workspace execution timing projects only verified canonical repository terminals", () => {
+  const scope = { sandboxId: crypto.randomUUID(), epoch: "7" };
+  const validTiming = Object.freeze({ prepareMs: 11, startMs: 22, runMs: 33, drainMs: 44, finalizeMs: 55 });
+  const repoCmd = `workspace_${scope.epoch}_repository_0_0`;
+  const repoId = `workspace_${repoCmd}_finished`;
+  const repoData = (timing: unknown, overrides: Record<string, unknown> = {}) => ({
+    phase: "repository",
+    index: 0,
+    attempt: 0,
+    status: "finished",
+    timing,
+    ...overrides,
+  });
+  const stepEvent = (id: string, data: unknown, overrides: Partial<Extract<AgentEvent, { kind: "other" }>> = {}) =>
+    ({
+      id,
+      at: 12_345,
+      kind: "other",
+      type: "armada/workspaceStep",
+      data,
+      ...overrides,
+    }) satisfies Extract<AgentEvent, { kind: "other" }>;
+  const baseLine = (commandId: string, stage: "running" | "finished" | "failed") => ({
+    event: "runtime_workspace_execution",
+    sandboxId: scope.sandboxId,
+    epoch: scope.epoch,
+    commandId,
+    stage,
+    runtimeAtMs: 12_345,
+  });
+  const capture = (event: AgentEvent) => {
+    const info = spyOn(console, "info");
+    try {
+      logWorkspaceExecution(scope, event);
+      return info.mock.calls.map(([line]) => JSON.parse(String(line)));
+    } finally {
+      info.mockRestore();
+    }
+  };
+
+  const nullProtoTiming = Object.assign(Object.create(null) as Record<string, unknown>, {
+    prepareMs: 0,
+    startMs: 0,
+    runMs: 3_600_000,
+    drainMs: 0,
+    finalizeMs: 0,
+  });
+  for (const [index, attempt, stage, timing, expected] of [
+    [0, 0, "finished", validTiming, { prepareMs: 11, startMs: 22, runMs: 33, drainMs: 44, finalizeMs: 55 }],
+    [
+      100,
+      1,
+      "failed",
+      { prepareMs: 0, startMs: 0, runMs: 0, drainMs: 0, finalizeMs: 0 },
+      { prepareMs: 0, startMs: 0, runMs: 0, drainMs: 0, finalizeMs: 0 },
+    ],
+    [
+      1,
+      1,
+      "finished",
+      { prepareMs: 1_000_000, startMs: 1_000_000, runMs: 1_000_000, drainMs: 500_000, finalizeMs: 100_000 },
+      { prepareMs: 1_000_000, startMs: 1_000_000, runMs: 1_000_000, drainMs: 500_000, finalizeMs: 100_000 },
+    ],
+    [0, 0, "failed", nullProtoTiming, { prepareMs: 0, startMs: 0, runMs: 3_600_000, drainMs: 0, finalizeMs: 0 }],
+  ] as const) {
+    const commandId = `workspace_${scope.epoch}_repository_${index}_${attempt}`;
+    const data = Object.freeze({ phase: "repository", index, attempt, status: stage, extra: "sentinel", timing });
+    const lines = capture(stepEvent(`workspace_${commandId}_${stage}`, data));
+    expect(lines).toEqual([{ ...baseLine(commandId, stage), timing: expected }]);
+    expect(Object.keys(lines[0].timing)).toEqual(["prepareMs", "startMs", "runMs", "drainMs", "finalizeMs"]);
+  }
+
+  const throwingTiming = Object.defineProperty(
+    { phase: "repository", index: 0, attempt: 0, status: "finished" },
+    "timing",
+    {
+      enumerable: true,
+      get() {
+        throw new Error("hostile getter");
+      },
+    },
+  );
+  const baseCases: {
+    name: string;
+    data: unknown;
+    id?: string;
+    commandId?: string;
+    stage?: "running" | "finished" | "failed";
+  }[] = [
+    { name: "absent data", data: undefined },
+    { name: "absent timing", data: { phase: "repository", index: 0, attempt: 0, status: "finished" } },
+    { name: "null timing", data: repoData(null) },
+    { name: "array timing", data: repoData([11, 22, 33, 44, 55]) },
+    { name: "array with timing props", data: repoData(Object.assign([], validTiming)) },
+    { name: "extra timing key", data: repoData({ ...validTiming, extraMs: 0 }) },
+    { name: "extra undefined timing key", data: repoData({ ...validTiming, extraMs: undefined }) },
+    { name: "missing timing key", data: repoData({ prepareMs: 11, startMs: 22, runMs: 33, drainMs: 44 }) },
+    {
+      name: "inherited timing value",
+      data: repoData(
+        Object.assign(Object.create({ finalizeMs: 55 }), { prepareMs: 11, startMs: 22, runMs: 33, drainMs: 44 }),
+      ),
+    },
+    {
+      name: "inherited timing property",
+      data: Object.assign(Object.create({ timing: validTiming }), {
+        phase: "repository",
+        index: 0,
+        attempt: 0,
+        status: "finished",
+      }),
+    },
+    {
+      name: "inherited outer identity",
+      data: Object.assign(Object.create({ phase: "repository" }), {
+        index: 0,
+        attempt: 0,
+        status: "finished",
+        timing: validTiming,
+      }),
+    },
+    { name: "redacted timing object", data: repoData("[REDACTED]") },
+    { name: "redacted timing field", data: repoData({ ...validTiming, runMs: "[REDACTED]" }) },
+    { name: "string duration coercion", data: repoData({ ...validTiming, prepareMs: "11" }) },
+    { name: "fractional duration", data: repoData({ ...validTiming, startMs: 1.5 }) },
+    { name: "negative duration", data: repoData({ ...validTiming, runMs: -1 }) },
+    { name: "NaN duration", data: repoData({ ...validTiming, drainMs: Number.NaN }) },
+    { name: "Infinity duration", data: repoData({ ...validTiming, finalizeMs: Number.POSITIVE_INFINITY }) },
+    { name: "negative Infinity duration", data: repoData({ ...validTiming, finalizeMs: Number.NEGATIVE_INFINITY }) },
+    { name: "unsafe integer duration", data: repoData({ ...validTiming, prepareMs: Number.MAX_SAFE_INTEGER + 1 }) },
+    {
+      name: "over-budget sum",
+      data: repoData({ prepareMs: 3_600_000, startMs: 0, runMs: 0, drainMs: 0, finalizeMs: 1 }),
+    },
+    {
+      name: "safe integer overflow sum",
+      data: repoData({ prepareMs: Number.MAX_SAFE_INTEGER, startMs: 1, runMs: 0, drainMs: 0, finalizeMs: 0 }),
+    },
+    { name: "mismatched phase", data: repoData(validTiming, { phase: "init" }) },
+    { name: "mismatched index", data: repoData(validTiming, { index: 1 }) },
+    {
+      name: "out-of-range index",
+      id: `workspace_workspace_${scope.epoch}_repository_101_0_finished`,
+      commandId: `workspace_${scope.epoch}_repository_101_0`,
+      data: repoData(validTiming, { index: 101 }),
+    },
+    { name: "coerced string index", data: repoData(validTiming, { index: "0" }) },
+    { name: "mismatched attempt", data: repoData(validTiming, { attempt: 1 }) },
+    {
+      name: "out-of-range attempt",
+      id: `workspace_workspace_${scope.epoch}_repository_0_2_finished`,
+      commandId: `workspace_${scope.epoch}_repository_0_2`,
+      data: repoData(validTiming, { attempt: 2 }),
+    },
+    { name: "coerced string attempt", data: repoData(validTiming, { attempt: "0" }) },
+    {
+      name: "non-canonical leading-zero ID",
+      id: `workspace_workspace_${scope.epoch}_repository_00_0_finished`,
+      commandId: `workspace_${scope.epoch}_repository_00_0`,
+      data: repoData(validTiming),
+    },
+    { name: "mismatched stage", data: repoData(validTiming, { status: "failed" }) },
+    {
+      name: "running stage",
+      id: `workspace_${repoCmd}_running`,
+      stage: "running",
+      data: repoData(validTiming, { status: "running" }),
+    },
+    {
+      name: "init phase",
+      id: `workspace_workspace_${scope.epoch}_init_0_0_finished`,
+      commandId: `workspace_${scope.epoch}_init_0_0`,
+      data: repoData(validTiming, { phase: "init" }),
+    },
+    { name: "throwing timing getter", data: throwingTiming },
+  ];
+  for (const item of baseCases) {
+    const lines = capture(stepEvent(item.id ?? repoId, item.data));
+    expect(lines, item.name).toEqual([baseLine(item.commandId ?? repoCmd, item.stage ?? "finished")]);
+    expect(Object.hasOwn(lines[0], "timing"), item.name).toBe(false);
+  }
+  const omittedData = capture({ id: repoId, at: 12_345, kind: "other", type: "armada/workspaceStep" } as AgentEvent);
+  expect(omittedData).toEqual([baseLine(repoCmd, "finished")]);
+  expect(Object.hasOwn(omittedData[0], "timing")).toBe(false);
+
+  for (const suppressed of [
+    { id: repoId, at: 12_345, kind: "message" as const, text: "not-other", partial: false, tools: [] },
+    stepEvent(repoId, repoData(validTiming), { type: "fixture" }),
+    stepEvent("workspace_workspace_8_repository_0_0_finished", repoData(validTiming)),
+    stepEvent(`workspace_${repoCmd}_unknown`, repoData(validTiming)),
+    stepEvent(`workspace_health_${crypto.randomUUID()}_${scope.epoch}`, repoData(validTiming)),
+  ]) {
+    expect(capture(suppressed)).toEqual([]);
   }
 });
 
