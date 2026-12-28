@@ -1,5 +1,13 @@
 # Changelog
 
+## [14.29.4](https://github.com/The-Vibe-Company/armada/compare/v14.29.3...v14.29.4) (2026-12-28)
+
+
+### Bug Fixes
+
+* **mcp-server:** preserve public setup status on early timeouts ([#4937](https://github.com/The-Vibe-Company/armada/issues/4937)) ([4ee7ad6](https://github.com/The-Vibe-Company/armada/commit/4ee7ad6290592a69623162404fcf169aaa496ce2))
+* **server:** keep enrolment open past the runtime deadline ([#4938](https://github.com/The-Vibe-Company/armada/issues/4938)) ([6f496ff](https://github.com/The-Vibe-Company/armada/commit/6f496ff45aa8f78fa2950500f3ffc568658865a1))
+
 ## [14.29.3](https://github.com/The-Vibe-Company/armada/compare/v14.29.2...v14.29.3) (2026-12-28)
 
 
