@@ -1194,7 +1194,7 @@ async function rest(request: Request, url: URL): Promise<Response> {
   }
 
   // A set-returning function is filtered, ordered, counted and paged by PostgREST like a table.
-  if (path === "rpc/sandbox_list_metadata") return page(sandboxListMetadata(userId), url);
+  if (path === "rpc/sandbox_list_metadata") return page(sandboxListMetadata(userId, undefined, true), url);
   if (path === "rpc/sandbox_list_metadata_scoped") {
     const params = url.searchParams;
     const read = request.method === "GET" || request.method === "HEAD";
