@@ -638,7 +638,6 @@ test("confirmed durable Docker launches project ready across live actor states, 
     }
     await tx.exec("reset role");
 
-    // Replacement wake (gen 8, machine gen 1) after old backing stopped (machine gen 2) and old host receipts pruned
     const nextSandbox = "50000000-0000-0000-0000-000000000007";
     await tx.query("update public.sandboxes set status='stopped',stopped_at=now(),lifecycle_generation=2 where id=$1", [
       f.sandboxId,
