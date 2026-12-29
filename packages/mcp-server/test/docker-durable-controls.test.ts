@@ -18,7 +18,6 @@ import type { JobResult } from "../src/jobs/runner.ts";
 import { launchCredentials } from "../src/launch-credentials.ts";
 import { createRuntimeEnrolments } from "../src/runtime-enrolment.ts";
 import { createSandboxAccountChange } from "../src/sandbox-account-change.ts";
-import { publicSandboxStatusSql } from "../src/sandbox-readiness.ts";
 import { configureTools } from "../src/sandbox-tool-handlers.ts";
 import { callSharedTool } from "../src/tool-api.ts";
 import type { ToolContext } from "../src/tools.ts";
@@ -41,23 +40,8 @@ const jwtFor = (sub: string) =>
   `eyJhbGciOiJIUzI1NiJ9.${Buffer.from(JSON.stringify({ sub })).toString("base64url")}.sig`;
 const noFallback = () => Promise.reject(Error("Unexpected provider fallback"));
 const readyUnsettled = { status: "ready", settled: false };
+const startingUnsettled = { status: "starting", settled: false };
 const waitUnsettled = { status: "ready", settled: false, timedOut: true };
-
-function futureReadySql(base: Sql, verifiedId: string) {
-  const rewrite = (q: string) =>
-    q.includes(publicSandboxStatusSql)
-      ? q.replaceAll(
-          publicSandboxStatusSql,
-          `(case when s.id='${verifiedId}'::uuid and s.status in ('ready','running') then s.status::text else ${publicSandboxStatusSql} end)`,
-        )
-      : q;
-  return {
-    query: (q, v) => base.query(rewrite(q), v),
-    ...(base.transaction && {
-      transaction: (work) => base.transaction!((tx) => work({ query: (q, v) => tx.query(rewrite(q), v) })),
-    }),
-  } satisfies Sql;
-}
 
 async function admitDurableBacking(base: Awaited<ReturnType<typeof dockerWakeFixture>>, nowFn: () => number) {
   return base.store.transaction(async (tx) => {
@@ -69,7 +53,7 @@ async function admitDurableBacking(base: Awaited<ReturnType<typeof dockerWakeFix
   });
 }
 
-async function confirmedDurableFixture() {
+async function confirmedDurableFixture(checkPreCommitControls = false) {
   const seed = await seeded();
   const baseNowMs = Date.parse((await seed.db.query<{ now: string }>("select now()::text as now")).rows[0]!.now);
   const nowFn = () => baseNowMs;
@@ -116,6 +100,26 @@ async function confirmedDurableFixture() {
   if (bootJob.operation !== "bootstrap") throw Error("missing bootstrap");
   await ack(bootJob);
   await createRuntimeEnrolments(sql, key).enrol(bootJob.bootstrap.enrolmentToken);
+  expect(
+    (
+      await db.query<{ status: string }>(
+        "select public.project_sandbox_status(id,org_id,lifecycle_generation,status)::text as status from sandboxes where id=$1",
+        [id],
+      )
+    ).rows,
+  ).toEqual([{ status: "starting" }]);
+  if (checkPreCommitControls) {
+    const preControls = createDockerSandboxControls(sql, key);
+    const ownerCaller: Caller = { userId: ownerId, orgs: [{ orgId, role: "member" }], via: "service" };
+    expect(await preControls.invoke(ownerCaller, "status", { id })).toMatchObject({
+      handled: true,
+      result: startingUnsettled,
+    });
+    expect(await preControls.invoke(ownerCaller, "logs", { id })).toMatchObject({
+      handled: true,
+      result: { settled: false, threadStatus: { status: "starting" } },
+    });
+  }
   await stepLaunch("done");
   const { rows } = await db.query(
     `select s.status, s.lifecycle_generation::int as gen, j.state,
@@ -129,11 +133,10 @@ async function confirmedDurableFixture() {
   );
   expect(rows).toEqual([{ status: "ready", gen: 1, state: "done", fenced: true, no_receipt: true, enrolled: true }]);
 
-  const readSql = futureReadySql(sql, id);
-  const authStore = createSqlAuthStore(readSql);
-  const vault = createSqlVaultStore(readSql);
+  const authStore = createSqlAuthStore(sql);
+  const vault = createSqlVaultStore(sql);
   const creds = launchCredentials(vault, key);
-  const accountTurns = createAccountTurnQueue(readSql, key);
+  const accountTurns = createAccountTurnQueue(sql, key);
   let nowMs = baseNowMs;
   const defaultClock = {
     now: () => nowMs,
@@ -142,7 +145,7 @@ async function confirmedDurableFixture() {
     },
   };
   const makeSurface = (controlClock = defaultClock, timeoutMs = 250) => {
-    const dockerControls = createDockerSandboxControls(readSql, key, {
+    const dockerControls = createDockerSandboxControls(sql, key, {
       clock: controlClock,
       timeoutMs,
       sendEnabled: true,
@@ -152,10 +155,10 @@ async function confirmedDurableFixture() {
       authStore,
       store: vault,
       encryptionKey: key,
-      data: createSqlData(readSql),
+      data: createSqlData(sql),
       dockerControls,
       accountTurns,
-      credentialBindingRecovery: createSandboxAccountChange(readSql, creds),
+      credentialBindingRecovery: createSandboxAccountChange(sql, creds),
       providers: { resolve: noFallback },
       now: () => new Date(controlClock.now()),
       supabase: {
@@ -188,7 +191,7 @@ async function confirmedDurableFixture() {
     const ownerCaller: Caller = { userId: ownerId, orgs: [{ orgId, role: "member" }], via: "service" };
     const ctx: ToolContext = {
       caller: ownerCaller,
-      data: createSqlData(readSql)(ownerCaller),
+      data: createSqlData(sql)(ownerCaller),
       dockerControls,
       accountTurns,
       launchCredentials: creds,
@@ -318,13 +321,16 @@ describe("durable Docker backing server controls (Step 1)", () => {
     expect({ indexed, seq }).toEqual({ indexed: true, seq: false });
   });
 
-  test("live durable backing stays unsettled across queued, dispatched, and acked events under future-ready read", async () => {
+  test("live durable backing projects ready and stays unsettled across queued, dispatched, and acked events", async () => {
     const f = await confirmedDurableFixture();
     const { parse, restWait, mcpCall } = f.makeSurface();
     const assertLiveUnsettled = async (full: boolean) => {
       const before = await f.counts();
       expect(await parse("status", "sandbox/status", { id: f.id })).toMatchObject(readyUnsettled);
-      expect(await parse("logs", "logs/read", { id: f.id, follow: true })).toMatchObject({ settled: false });
+      expect(await parse("logs", "logs/read", { id: f.id, follow: true })).toMatchObject({
+        settled: false,
+        threadStatus: { status: "ready" },
+      });
       expect(await parse("wait", "sandbox/wait", { id: f.id, timeout_seconds: 0 })).toMatchObject(waitUnsettled);
       expect((await mcpCall("stop", { id: f.id, after: true, timeout_seconds: 1 })).structuredContent).toEqual({
         id: f.id,
@@ -342,7 +348,10 @@ describe("durable Docker backing server controls (Step 1)", () => {
         expect((await mcpCall("status", { id: f.id, wait: true, timeout_seconds: 1 })).structuredContent).toMatchObject(
           waitUnsettled,
         );
-        expect((await mcpCall("logs", { id: f.id })).structuredContent).toMatchObject({ settled: false });
+        expect((await mcpCall("logs", { id: f.id })).structuredContent).toMatchObject({
+          settled: false,
+          threadStatus: { status: "ready" },
+        });
         expect((await mcpCall("stop", { id: f.id, only_if_idle: true, request_id: crypto.randomUUID() })).isError).toBe(
           true,
         );
@@ -379,7 +388,7 @@ describe("durable Docker backing server controls (Step 1)", () => {
   });
 
   test("preserves permissions, refuses mutating controls, and leaves ordinary Docker behavior unchanged", async () => {
-    const f = await confirmedDurableFixture();
+    const f = await confirmedDurableFixture(true);
     const { post, parse, del } = f.makeSurface();
     const outsiderId = crypto.randomUUID();
     await f.db.query("insert into auth.users(id) values($1)", [outsiderId]);
@@ -389,6 +398,10 @@ describe("durable Docker backing server controls (Step 1)", () => {
     ]);
 
     expect(await parse("status", "sandbox/status", { id: f.id }, f.people.admin)).toMatchObject(readyUnsettled);
+    expect(await parse("logs", "logs/read", { id: f.id, follow: true }, f.people.admin)).toMatchObject({
+      settled: false,
+      threadStatus: { status: "ready" },
+    });
     for (const [userId, tokenOrg] of [
       [f.people.member, f.people.org],
       [outsiderId, f.people.otherOrg],
@@ -434,9 +447,12 @@ describe("durable Docker backing server controls (Step 1)", () => {
       { ...ordinaryOpts, requestId: crypto.randomUUID() },
       f.installationId,
     );
-    expect(await parse("status", "sandbox/status", { id: ordinaryPending.sandbox.id })).toMatchObject({
-      status: "starting",
+    expect(await parse("status", "sandbox/status", { id: ordinaryPending.sandbox.id })).toMatchObject(
+      startingUnsettled,
+    );
+    expect(await parse("logs", "logs/read", { id: ordinaryPending.sandbox.id, follow: true })).toMatchObject({
       settled: false,
+      threadStatus: { status: "starting" },
     });
     const ordinaryReady = await createDockerSandboxService(f.sql).reserve(f.owner, {
       ...ordinaryOpts,
@@ -448,7 +464,10 @@ describe("durable Docker backing server controls (Step 1)", () => {
       status: "ready",
       settled: true,
     });
-    expect(await parse("logs", "logs/read", { id: ordinaryReady.id, follow: true })).toMatchObject({ settled: true });
+    expect(await parse("logs", "logs/read", { id: ordinaryReady.id, follow: true })).toMatchObject({
+      settled: true,
+      threadStatus: { status: "ready" },
+    });
     expect(await parse("wait", "sandbox/wait", { id: ordinaryReady.id, timeout_seconds: 0 })).toMatchObject({
       status: "ready",
       settled: true,
@@ -501,8 +520,16 @@ describe("durable Docker backing server controls (Step 1)", () => {
     await f.db.query("update durable_agents set status='sleeping',active_sandbox_id=null,generation=8 where id=$1", [
       f.actor.id,
     ]);
-    expect(await parse("status", "sandbox/status", { id: f.id })).toMatchObject(readyUnsettled);
-    expect(await parse("logs", "logs/read", { id: f.id, follow: true })).toMatchObject({ settled: false });
+    expect(await parse("status", "sandbox/status", { id: f.id })).toMatchObject(startingUnsettled);
+    expect(await parse("logs", "logs/read", { id: f.id, follow: true })).toMatchObject({
+      settled: false,
+      threadStatus: { status: "starting" },
+    });
+    expect(await parse("wait", "sandbox/wait", { id: f.id, timeout_seconds: 0 })).toMatchObject({
+      status: "starting",
+      settled: false,
+      timedOut: true,
+    });
     expect((await post("sandbox/stop", { id: f.id, only_if_idle: true, request_id: crypto.randomUUID() })).status).toBe(
       409,
     );
@@ -511,6 +538,7 @@ describe("durable Docker backing server controls (Step 1)", () => {
       f.actor.id,
       f.id,
     ]);
+    expect(await parse("status", "sandbox/status", { id: f.id })).toMatchObject(readyUnsettled);
     const manualRequestId = crypto.randomUUID();
     expect((await post("sandbox/stop", { id: f.id, request_id: manualRequestId })).status).toBe(409);
     const afterManual = await f.counts();

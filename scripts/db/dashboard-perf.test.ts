@@ -138,20 +138,28 @@ test("all dashboard indexes are present and valid", async () => {
   expect(rows.map(({ name }) => name)).toEqual(indexes);
 });
 
-test("the projected status function uses the partial jobs index with default planner settings", async () => {
+test("the projected status function uses the partial jobs index under auto, custom and generic plans", async () => {
   await database.get().transaction(async (tx) => {
-    const { rows } = await tx.query<{ body: string }>(`
-      select prosrc as body from pg_proc where oid =
-        'public.project_sandbox_status(uuid,uuid,bigint,public.sandbox_status)'::regprocedure
-    `);
+    const { rows } = await tx.query<{ body: string; prosecdef: boolean; provolatile: string; proconfig: string[] }>(
+      `select prosrc as body, prosecdef, provolatile::text, proconfig from pg_proc where oid =
+        'public.project_sandbox_status(uuid,uuid,bigint,public.sandbox_status)'::regprocedure`,
+    );
     const [deployed] = rows;
     if (!deployed) throw new Error("Missing deployed status function");
+    expect({
+      prosecdef: deployed.prosecdef,
+      provolatile: deployed.provolatile,
+      proconfig: deployed.proconfig,
+    }).toEqual({ prosecdef: false, provolatile: "s", proconfig: ["search_path=public, pg_temp"] });
     await tx.exec(
       `prepare dashboard_status(uuid,uuid,bigint,public.sandbox_status) as ${deployed.body.replaceAll("stored_status", "$4")}`,
     );
     try {
-      const plan = await explain(tx, `execute dashboard_status('${pending}','${org}',1,'ready')`);
-      expect(plan).toMatch(/Index (Only )?Scan using jobs_docker_launch_pending_sandbox_idx/);
+      for (const mode of ["auto", "force_custom_plan", "force_generic_plan"] as const) {
+        await tx.exec(`set local plan_cache_mode = '${mode}'`);
+        const plan = await explain(tx, `execute dashboard_status('${pending}','${org}',1,'ready')`);
+        expect(plan).toMatch(/Index (Only )?Scan using jobs_docker_launch_pending_sandbox_idx/);
+      }
     } finally {
       await tx.exec("deallocate dashboard_status");
     }
@@ -428,6 +436,352 @@ test("a durable agent's sandboxes leave every sandbox list but stay reachable by
       byId: [backing],
       links: [{ sandbox_id: backing, actor_id: agent, generation: 2 }],
     });
+    await tx.rollback();
+  });
+});
+
+const durableLaunchIdemKey = (orgId: string, ownerId: string, actorId: string, actorGen: number) =>
+  JSON.stringify(["request", orgId, "launch", ownerId, JSON.stringify(["docker-durable", actorId, actorGen])]);
+
+async function attachConfirmedBacking(
+  tx: Transaction,
+  p: {
+    hostId: string;
+    installationId: string;
+    actorId: string;
+    actorGen: number;
+    actorStatus: string;
+    sandboxId: string;
+    daemonGen: string;
+    ownerEpoch: string;
+    issuerFence: string;
+    seedChar: string;
+  },
+) {
+  await tx.query(
+    `insert into public.sandboxes(id,org_id,owner_id,access_owner_id,provider,provider_sandbox_id,lifecycle_generation,
+       docker_host_id,docker_installation_id,docker_generation,docker_image,harness,status,visibility,
+       application_secret_tainted,effective_ttl_seconds,expires_at)
+     values($1::uuid,$2,$3,$3,'docker',concat('armada-',$5::uuid,'-',$4::uuid,'-',$1::uuid,'-',$6::uuid),1,
+       $4::uuid,$5::uuid,$6::uuid,'sha256:'||repeat('0',64),'codex','ready','private',true,3600,now()+interval '1 hour')`,
+    [p.sandboxId, org, owner, p.hostId, p.installationId, p.daemonGen],
+  );
+  await tx.query("update public.durable_agents set active_sandbox_id=$2,status=$3,generation=$4 where id=$1", [
+    p.actorId,
+    p.sandboxId,
+    p.actorStatus,
+    p.actorGen,
+  ]);
+  await tx.query(
+    `insert into public.docker_machine_bindings(sandbox_id,machine_generation,host_id,installation_id,daemon_generation)
+     values($1,1,$2,$3,$4)`,
+    [p.sandboxId, p.hostId, p.installationId, p.daemonGen],
+  );
+  await tx.query(
+    `insert into public.docker_host_jobs(request_id,host_id,input_enc,outcome,completed_at,bound_sandbox_id,
+       bound_actor_id,bound_actor_epoch,bound_operation,result_machine_id)
+     values($1,$2,decode(repeat('01',32),'hex'),'completed',now(),$3,$4,$5::bigint,'create',repeat($6,64))`,
+    [p.daemonGen, p.hostId, p.sandboxId, owner, p.ownerEpoch, p.seedChar],
+  );
+  await tx.query(
+    `insert into public.runtime_enrolments(sandbox_id,lifecycle_generation,epoch,runtime_hash,
+       runtime_protocol_version,docker_issuer_fence)
+     values($1,1,1,repeat($2,64),1,$3)`,
+    [p.sandboxId, p.seedChar, p.issuerFence],
+  );
+  await tx.query(
+    `insert into public.sandbox_transitions(sandbox_id,from_status,to_status,actor,code,generation)
+     values($1,'starting','ready','runtime_enrolment','runtime_enrolled',1)`,
+    [p.sandboxId],
+  );
+  await tx.query(
+    `insert into public.jobs(kind,sandbox_id,org_id,generation,idem_key,request_owner_id,request_digest,
+       state,deadline_at,max_attempts,outcome)
+     values('launch',$1,$2,1,$3,$4,repeat($5,64),'done',now()-interval '1 hour',3,$6::jsonb)`,
+    [
+      p.sandboxId,
+      org,
+      durableLaunchIdemKey(org, owner, p.actorId, p.actorGen),
+      owner,
+      p.seedChar,
+      JSON.stringify({ docker_actor_epoch: p.ownerEpoch, docker_issuer_fence: p.issuerFence }),
+    ],
+  );
+}
+
+async function seedConfirmedDurableDocker(tx: Transaction) {
+  const hostId = "50000000-0000-0000-0000-000000000001";
+  const installationId = "50000000-0000-0000-0000-000000000002";
+  const templateId = "50000000-0000-0000-0000-000000000003";
+  const actorId = "50000000-0000-0000-0000-000000000004";
+  const sandboxId = "50000000-0000-0000-0000-000000000005";
+  const daemonGen = "50000000-0000-0000-0000-000000000006";
+  const ownerEpoch = "9007199254740993";
+  const issuerEpoch = "9007199254740995";
+  const issuerFence = `${admin}:${issuerEpoch}`;
+
+  await tx.query(
+    `insert into public.mcp_actor_epochs(org_id,user_id,epoch) values($1,$2,$3::bigint),($1,$4,$5::bigint)
+     on conflict(org_id,user_id) do update set epoch=excluded.epoch`,
+    [org, owner, ownerEpoch, admin, issuerEpoch],
+  );
+  await tx.query(
+    `insert into public.docker_hosts(id,org_id,owner_id,registration_expires_at,installation_id,hash,
+       last_seen_at,supports_durable_volume) values($1,$2,$3,now(),$4,repeat('a',64),now(),true)`,
+    [hostId, org, admin, installationId],
+  );
+  await tx.query(
+    `insert into public.launch_templates(id,org_id,owner_id,scope,name,current_revision)
+     values($1,$2,$3,'personal','durable-docker-proj',1)`,
+    [templateId, org, owner],
+  );
+  await tx.query(
+    `insert into public.launch_template_revisions(template_id,revision,definition,digest,created_by)
+     values($1,1,$2::jsonb,repeat('b',64),$3)`,
+    [templateId, JSON.stringify({ provider: "docker", hostId, goldenId: null, harness: "codex" }), owner],
+  );
+  await tx.query(
+    `insert into public.durable_agents(id,org_id,owner_id,external_ref,provider,template_id,template_revision,
+       entrypoint,state_dir,volume_name,actor_token_hash,status,generation,docker_host_id,docker_installation_id)
+     values($1,$2,$3,'durable-proj','docker',$4,1,'["/opt/actor"]'::jsonb,'/data/actor','vol-proj',
+       repeat('c',64),'waking',7,$5,$6)`,
+    [actorId, org, owner, templateId, hostId, installationId],
+  );
+  await attachConfirmedBacking(tx, {
+    hostId,
+    installationId,
+    actorId,
+    actorGen: 7,
+    actorStatus: "waking",
+    sandboxId,
+    daemonGen,
+    ownerEpoch,
+    issuerFence,
+    seedChar: "d",
+  });
+  return { hostId, installationId, actorId, sandboxId, daemonGen, ownerEpoch, issuerFence };
+}
+
+test("confirmed durable Docker launches project ready across live actor states, replacement, retention and RPC visibility", async () => {
+  await database.get().transaction(async (tx) => {
+    const f = await seedConfirmedDurableDocker(tx);
+    const project = async (id = f.sandboxId, status = "ready", gen = 1) =>
+      (
+        await tx.query<{ s: string }>("select public.project_sandbox_status($1,$2,$3,$4)::text as s", [
+          id,
+          org,
+          gen,
+          status,
+        ])
+      ).rows[0]?.s;
+
+    for (const actorStatus of ["waking", "running", "draining"] as const) {
+      await tx.query("update public.durable_agents set status=$2 where id=$1", [f.actorId, actorStatus]);
+      expect(await project()).toBe("ready");
+    }
+    await tx.query("update public.sandboxes set status='running' where id=$1", [f.sandboxId]);
+    expect(await project(f.sandboxId, "running")).toBe("running");
+    await tx.query("update public.sandboxes set status='ready' where id=$1", [f.sandboxId]);
+    for (const nonReady of ["starting", "stopping", "stopped", "failed", "deleted"] as const) {
+      expect(await project(f.sandboxId, nonReady)).toBe(nonReady);
+    }
+
+    for (const [actor, expectedDetail, canOpen] of [
+      [owner, "ready", true],
+      [admin, "ready", true],
+      [member, null, false],
+      [formerMember, null, null],
+    ] as const) {
+      await tx.query("select set_config('request.jwt.claim.sub',$1,true)", [actor]);
+      await tx.exec("set local role authenticated");
+      const detail =
+        (
+          await tx.query<{ status: string }>("select public.sandbox_detail_status($1,$2)::text as status", [
+            f.sandboxId,
+            org,
+          ])
+        ).rows[0]?.status ?? null;
+      expect(detail).toBe(expectedDetail);
+      const targeted = (
+        await tx.query<{ id: string; status: string; canOpen: boolean }>(
+          `select id,status,"canOpen" from public.sandbox_list_metadata_scoped($1,target_id=>$2)`,
+          [org, f.sandboxId],
+        )
+      ).rows;
+      expect(targeted).toEqual(canOpen === null ? [] : [{ id: f.sandboxId, status: "ready", canOpen }]);
+      expect((await tx.query<{ id: string }>(`${scoped}($1)`, [org])).rows.map((r) => r.id)).not.toContain(f.sandboxId);
+      expect(
+        (await tx.query<{ id: string }>("select id from public.sandbox_list_metadata_page($1)", [org])).rows.map(
+          (r) => r.id,
+        ),
+      ).not.toContain(f.sandboxId);
+      if (actor === owner) {
+        expect(
+          (await tx.query<{ s: { inventoryTotal: number } }>("select public.sandbox_list_summary($1) as s", [org]))
+            .rows[0]?.s.inventoryTotal,
+        ).toBe(2);
+      }
+      await tx.exec("reset role");
+    }
+
+    await tx.exec("set local role authenticated");
+    for (const table of [
+      "jobs",
+      "runtime_enrolments",
+      "docker_machine_bindings",
+      "docker_host_jobs",
+      "mcp_actor_epochs",
+    ]) {
+      await tx.exec("savepoint acl_sp");
+      await expect(tx.query(`select 1 from public.${table} limit 1`)).rejects.toThrow(/permission denied/);
+      await tx.exec("rollback to savepoint acl_sp");
+    }
+    await tx.exec("reset role");
+
+    // Replacement wake (gen 8, machine gen 1) after old backing stopped (machine gen 2) and old host receipts pruned
+    const nextSandbox = "50000000-0000-0000-0000-000000000007";
+    await tx.query("update public.sandboxes set status='stopped',stopped_at=now(),lifecycle_generation=2 where id=$1", [
+      f.sandboxId,
+    ]);
+    await tx.query("delete from public.docker_host_jobs where bound_sandbox_id=$1", [f.sandboxId]);
+    await attachConfirmedBacking(tx, {
+      ...f,
+      actorGen: 8,
+      actorStatus: "running",
+      sandboxId: nextSandbox,
+      daemonGen: "50000000-0000-0000-0000-000000000008",
+      seedChar: "9",
+    });
+    expect(await project(f.sandboxId, "stopped", 2)).toBe("stopped");
+    expect(await project(nextSandbox, "ready", 1)).toBe("ready");
+
+    await tx.exec("analyze public.jobs;");
+    const { body } = (
+      await tx.query<{ body: string }>(
+        `select prosrc as body from pg_proc where oid =
+          'public.project_sandbox_status(uuid,uuid,bigint,public.sandbox_status)'::regprocedure`,
+      )
+    ).rows[0]!;
+    await tx.exec(
+      `prepare durable_status(uuid,uuid,bigint,public.sandbox_status) as ${body.replaceAll("stored_status", "$4")}`,
+    );
+    try {
+      for (const mode of ["auto", "force_custom_plan", "force_generic_plan"] as const) {
+        await tx.exec(`set local plan_cache_mode = '${mode}'`);
+        const pendingPlan = await explain(tx, `execute durable_status('${pending}','${org}',1,'ready')`);
+        expect(pendingPlan).toMatch(/Index (Only )?Scan using jobs_docker_launch_pending_sandbox_idx/);
+        const durablePlan = await explain(tx, `execute durable_status('${nextSandbox}','${org}',1,'ready')`);
+        expect(durablePlan).toMatch(
+          /Index (Only )?Scan using (jobs_docker_launch_pending_sandbox_idx|jobs_sandbox_hash_idx)/,
+        );
+        expect(durablePlan).not.toContain("Seq Scan on jobs");
+      }
+    } finally {
+      await tx.exec("deallocate durable_status");
+    }
+    await tx.rollback();
+  });
+});
+
+test("unconfirmed, mismatched, malformed, competing, and setup-blocked durable launches fail closed", async () => {
+  await database.get().transaction(async (tx) => {
+    const f = await seedConfirmedDurableDocker(tx);
+    const setupKey = `["internal","${org}","launch_initial_turn","${f.sandboxId}",1,"${f.sandboxId}"]`;
+    const job = (s: string) => `update public.jobs set ${s} where sandbox_id=$1 and kind='launch'`;
+    const act = (s: string) => `update public.durable_agents set ${s} where id=$1`;
+    const host = (s: string) => `update public.docker_hosts set ${s} where id=$1`;
+    const rt = (s: string) => `update public.runtime_enrolments set ${s} where sandbox_id=$1`;
+    const ep = "update public.mcp_actor_epochs set epoch=$3::bigint where org_id=$1 and user_id=$2";
+    const setup = (st: string, c = "", v = "") =>
+      `insert into public.jobs(kind,sandbox_id,org_id,generation,idem_key,state,max_attempts${c}) values('launch_initial_turn',$1,$2,1,$3,'${st}',1${v})`;
+    const enr = "outcome=outcome||jsonb_build_object('docker_enrolment',repeat('1',64))";
+    const cases: Array<[string, string, unknown[], string?]> = [
+      ["queued+enrolment", job(`state='queued',${enr}`), [f.sandboxId]],
+      [
+        "leased rollback/stale",
+        job(`state='leased',lease_owner=$2,lease_until=now()-interval '1m',${enr}`),
+        [f.sandboxId, owner],
+      ],
+      ["failed launch", job("state='failed'"), [f.sandboxId]],
+      [
+        "competing candidate",
+        "insert into public.jobs(kind,sandbox_id,org_id,generation,idem_key,request_owner_id,request_digest,state,deadline_at,max_attempts,outcome) values('launch',$1,$2,1,'competing',$3,repeat('2',64),'done',now(),1,$4::jsonb)",
+        [f.sandboxId, org, owner, JSON.stringify({ docker_actor_epoch: f.ownerEpoch })],
+      ],
+      ["wrong idem_key", job("idem_key=$2"), [f.sandboxId, durableLaunchIdemKey(org, owner, f.actorId, 8)]],
+      ["wrong org", job("org_id=$2"), [f.sandboxId, otherOrg]],
+      ["wrong owner", job("request_owner_id=$2"), [f.sandboxId, member]],
+      ["wrong generation", job("generation=7"), [f.sandboxId]],
+      [
+        "numeric epoch",
+        job("outcome=jsonb_build_object('docker_actor_epoch',9007199254740993,'docker_issuer_fence',$2::text)"),
+        [f.sandboxId, f.issuerFence],
+      ],
+      [
+        "bad epoch text",
+        job("outcome=jsonb_build_object('docker_actor_epoch','bad','docker_issuer_fence',$2::text)"),
+        [f.sandboxId, f.issuerFence],
+      ],
+      [
+        "null issuer fence",
+        job("outcome=jsonb_build_object('docker_actor_epoch',$2::text,'docker_issuer_fence',null)"),
+        [f.sandboxId, f.ownerEpoch],
+      ],
+      ["non-object outcome", job(`outcome='["docker_actor_epoch"]'::jsonb`), [f.sandboxId]],
+      ["owner epoch mismatch", ep, [org, owner, "9007199254740992"]],
+      ["issuer epoch mismatch", ep, [org, admin, "9007199254740996"]],
+      ["detached sleeping", act("status='sleeping',active_sandbox_id=null,generation=8"), [f.actorId]],
+      ["error actor", act("status='error'"), [f.actorId]],
+      ["archived actor", act("status='archived',generation=8"), [f.actorId]],
+      [
+        "superseded binding",
+        "insert into public.docker_machine_bindings(sandbox_id,machine_generation,host_id,installation_id,daemon_generation) values($1,2,$2,$3,gen_random_uuid())",
+        [f.sandboxId, f.hostId, f.installationId],
+      ],
+      ["revoked host", host("revoked_at=now()"), [f.hostId]],
+      ["no durable capability", host("supports_durable_volume=false"), [f.hostId]],
+      ["missing create", "delete from public.docker_host_jobs where request_id=$1", [f.daemonGen]],
+      ["cancelled create", "update public.docker_host_jobs set cancelled_at=now() where request_id=$1", [f.daemonGen]],
+      ["missing enrolment", "delete from public.runtime_enrolments where sandbox_id=$1", [f.sandboxId]],
+      ["revoked runtime hash", rt("runtime_hash=null"), [f.sandboxId]],
+      ["wrong runtime fence", rt("docker_issuer_fence=$2"), [f.sandboxId, `${admin}:1`]],
+      ["missing ready journal", "delete from public.sandbox_transitions where sandbox_id=$1", [f.sandboxId]],
+      ["expired sandbox", "update public.sandboxes set expires_at=now()-interval '1s' where id=$1", [f.sandboxId]],
+      [
+        "pending stop",
+        "insert into public.jobs(kind,sandbox_id,org_id,generation,idem_key,state,deadline_at,max_attempts) values('stop',$1,$2,1,'stop-pending','queued',now()+interval '1m',1)",
+        [f.sandboxId, org],
+      ],
+      ["setup queued", setup("queued"), [f.sandboxId, org, setupKey]],
+      [
+        "setup leased",
+        setup("leased", ",lease_owner,lease_until", ",$4,now()+interval '1m'"),
+        [f.sandboxId, org, setupKey, owner],
+      ],
+      ["setup failed", setup("failed"), [f.sandboxId, org, setupKey], "failed"],
+    ];
+    for (const [name, statement, params, expected = "starting"] of cases) {
+      await tx.exec("savepoint case_sp");
+      await tx.query(statement, params);
+      const got = (
+        await tx.query<{ s: string }>("select public.project_sandbox_status($1,$2,1,'ready')::text as s", [
+          f.sandboxId,
+          org,
+        ])
+      ).rows[0]?.s;
+      expect({ case: name, status: got }).toEqual({ case: name, status: expected });
+      await tx.exec("rollback to savepoint case_sp");
+    }
+
+    await tx.query("update public.jobs set state='done' where sandbox_id=$1 and kind='launch'", [pending]);
+    expect(
+      (
+        await tx.query<{ s: string }>("select public.project_sandbox_status($1,$2,1,'ready')::text as s", [
+          pending,
+          org,
+        ])
+      ).rows[0]?.s,
+    ).toBe("starting");
     await tx.rollback();
   });
 });
