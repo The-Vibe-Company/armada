@@ -12,7 +12,10 @@ else
   printf '{"status":"failed","reason":"missing_bun"}\n'; exit 0
 fi`;
 
-function collector(roots: string[] | null, publish: string) {
+function collector(roots: string[] | null, publish: string, reportGitTimeoutOperation = false) {
+  const failure = reportGitTimeoutOperation
+    ? `const out={status:'failed',reason:error.reason||'collector_failed',workAtRisk};if(out.reason==='timeout'&&error.gitTimeoutOperation)out.gitTimeoutOperation=error.gitTimeoutOperation;console.log(JSON.stringify(out));`
+    : `console.log(JSON.stringify({status:'failed',reason:error.reason||'collector_failed',workAtRisk}));`;
   return String.raw`
 const fs=require('node:fs'), cp=require('node:child_process'), path=require('node:path'), crypto=require('node:crypto');
 const LIMIT=${RECOVERY_LIMIT}, roots=${JSON.stringify(roots)};
@@ -21,27 +24,27 @@ const views=new Map(),home=require('node:os').homedir();
 const base={PATH:'/usr/local/bin:/usr/bin:/bin',HOME:home};
 const env={...base,GIT_CONFIG_NOSYSTEM:'1',GIT_CONFIG_GLOBAL:'/dev/null',
   GIT_TERMINAL_PROMPT:'0',GIT_ALLOW_PROTOCOL:'',GIT_NO_LAZY_FETCH:'1',GIT_ATTR_NOSYSTEM:'1',GIT_NO_REPLACE_OBJECTS:'1'};
-function fail(reason) { throw Object.assign(new Error(),{reason}); }
-function run(root,dir,args,unborn=false) {
+function fail(reason,gitTimeoutOperation) { throw Object.assign(new Error(),gitTimeoutOperation?{reason,gitTimeoutOperation}:{reason}); }
+function run(root,dir,op,args,unborn=false) {
   let gitEnv=env;
   if(dir) gitEnv={...env,GIT_DIR:dir,GIT_WORK_TREE:root};
   else if(args[0]==='config') gitEnv=base;
   const p=cp.spawnSync('git',['--no-optional-locks','-c','core.fsmonitor=false','-c','core.hooksPath=/dev/null','-C',root,...args],
     {env:gitEnv,timeout:8000,maxBuffer:LIMIT,stdio:['ignore','pipe','ignore']});
   if(p.error?.code==='ENOBUFS'||p.stdout?.length>=LIMIT) fail('size_limit');
-  if(p.error?.code==='ETIMEDOUT') fail('timeout');
+  if(p.error?.code==='ETIMEDOUT') fail('timeout',op);
   if(p.error) fail('collector_failed');
   if(unborn&&p.status===1&&!p.signal) return null;
   if(p.status!==0) fail(p.signal?'collector_signal':'collector_exit');
   return p.stdout;
 }
-function git(root,...args) {
+function git(root,op,...args) {
   const dir=views.get(root);
   if(!dir) fail('collector_failed');
-  return run(root,dir,args);
+  return run(root,dir,op,args);
 }
 function head(root) {
-  const h=run(root,null,['rev-parse','--quiet','--verify','HEAD'],true)?.toString().trim()??null;
+  const h=run(root,null,'head',['rev-parse','--quiet','--verify','HEAD'],true)?.toString().trim()??null;
   if(h!==null&&!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(h)) fail('collector_failed');
   return h;
 }
@@ -49,7 +52,7 @@ const links=['index','objects','refs','packed-refs','shallow','info'];
 function metadata(root) {
   const marker=fs.lstatSync(path.join(root,'.git'));
   if(marker.isSymbolicLink()||fs.realpathSync(root)!==root||(roots&&!marker.isDirectory())) fail('collector_failed');
-  const [top,dir,common,format,end]=run(root,null,['rev-parse','--path-format=absolute','--show-toplevel',
+  const [top,dir,common,format,end]=run(root,null,'metadata',['rev-parse','--path-format=absolute','--show-toplevel',
     '--absolute-git-dir','--git-common-dir','--show-object-format']).toString().split('\n');
   if(top!==root||!path.isAbsolute(dir)||!path.isAbsolute(common)||!['sha1','sha256'].includes(format)||end!=='') fail('collector_failed');
   if(roots&&(dir!==root+'/.git'||dir!==common)) fail('collector_failed');
@@ -77,7 +80,7 @@ function metadata(root) {
 function prepare(root) {
   const {sources,format}=metadata(root);
   // Check names across all scopes so a custom ignore file is never silently dropped.
-  const keys=run(root,null,['config','--includes','--name-only','--null','--list']).toString().split('\0');
+  const keys=run(root,null,'config',['config','--includes','--name-only','--null','--list']).toString().split('\0');
   if(keys.some(k=>/^(filter\..+\.(clean|process)|core\.(excludesfile|attributesfile|sparsecheckout)|extensions\.(refstorage|partialclone)|remote\..+\.promisor)$/i.test(k))) fail('collector_failed');
   const h=head(root);
   // Never run worktree or pack operations with repository config, even if it changes after preflight.
@@ -93,12 +96,12 @@ function revisions(h) {
   return [...(h?['HEAD']:[]),'--branches','--tags','--not','--remotes'];
 }
 function unpublished(root,h) {
-  return git(root,'rev-list','--max-count=1',...revisions(h)).length>0;
+  return git(root,'rev_list','rev-list','--max-count=1',...revisions(h)).length>0;
 }
 const diff=['diff','--no-ext-diff','--no-textconv','--ignore-submodules=dirty','--binary'];
-const patches=[['index.patch',[...diff,'--cached']],['worktree.patch',diff]];
+const patches=[['index.patch','index_diff',[...diff,'--cached']],['worktree.patch','worktree_diff',diff]];
 function untracked(root) {
-  const raw=git(root,'ls-files','--others','--exclude-standard','-z'), decoded=raw.toString();
+  const raw=git(root,'untracked','ls-files','--others','--exclude-standard','-z'), decoded=raw.toString();
   if(!Buffer.from(decoded).equals(raw)) fail('collector_failed');
   return decoded.split('\0').filter(Boolean);
 }
@@ -129,10 +132,10 @@ function file(root,name) {
 }
 function refHash(root) {
   return crypto.createHash('sha256').update(head(root)||'')
-    .update(git(root,'for-each-ref','--format=%(objectname) %(refname)','refs/heads','refs/tags','refs/remotes'));
+    .update(git(root,'for_each_ref','for-each-ref','--format=%(objectname) %(refname)','refs/heads','refs/tags','refs/remotes'));
 }
 function fingerprint(root,capture) {
-  if(git(root,'ls-files','--unmerged','-z').length) fail('collector_failed');
+  if(git(root,'unmerged','ls-files','--unmerged','-z').length) fail('collector_failed');
   const hash=refHash(root);
   let minimum=0;
   function record(name,data,mode,link) {
@@ -141,8 +144,8 @@ function fingerprint(root,capture) {
     if(minimum>LIMIT) fail('size_limit');
     capture?.push([name,data,mode,link]);
   }
-  for(const [name,args] of patches) {
-    const data=git(root,...args);
+  for(const [name,op,args] of patches) {
+    const data=git(root,op,...args);
     hash.update(data);
     record(name,data);
   }
@@ -155,7 +158,7 @@ function fingerprint(root,capture) {
 try {
   if(cp.spawnSync('git',['--version'],{env,stdio:'ignore'}).error?.code==='ENOENT') fail('missing_git');
   const repos=[],clean=[],packed=[];
-  const dirty=root=>git(root,'status','--porcelain=v1','-z','--untracked-files=all','--ignore-submodules=dirty').length>0;
+  const dirty=root=>git(root,'status','status','--porcelain=v1','-z','--untracked-files=all','--ignore-submodules=dirty').length>0;
   function inspect(root) {
     const h=prepare(root);
     if(dirty(root)||unpublished(root,h)) { workAtRisk=true; repos.push([root,h]); }
@@ -208,7 +211,7 @@ try {
       if(head(root)!==h) fail('collector_failed');
       const bundle=unpublished(root,h);
       manifest.push({path:root,directory:prefix,head:h,bundle});
-      if(bundle) add(prefix+'/commits.bundle',git(root,'bundle','create','-',...revisions(h)));
+      if(bundle) add(prefix+'/commits.bundle',git(root,'bundle','bundle','create','-',...revisions(h)));
       for(const [name,data,mode,link] of capture) add(prefix+'/'+name,data,mode,link);
       packed.push([root,before]);
     }
@@ -218,7 +221,7 @@ try {
     const archive=Buffer.concat(parts);
     ${publish}
   }
-} catch(error) { console.log(JSON.stringify({status:'failed',reason:error.reason||'collector_failed',workAtRisk})); }
+} catch(error) { ${failure} }
 finally { for(const view of views.values()) fs.rmSync(view,{recursive:true,force:true}); }
 `;
 }
@@ -256,4 +259,5 @@ export const RECOVERY_COLLECTOR = collector(
     fs.writeFileSync(tmp+'/recovery.tar',sealed,{mode:0o600});
     console.log(JSON.stringify({status:'preserved',bytes:sealed.length,sha256:crypto.createHash('sha256').update(sealed).digest('hex'),key:key.toString('base64')}));
 `,
+  true,
 );

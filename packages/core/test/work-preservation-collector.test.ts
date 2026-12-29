@@ -6,13 +6,16 @@ import { runInNewContext } from "node:vm";
 import * as zlib from "node:zlib";
 import { pack } from "tar-stream";
 import { decodeGitWork, expandWorkRecovery } from "../src/git-work-archive.ts";
+import { WORK_PRESERVATION_GIT_TIMEOUT_OPERATIONS } from "../src/server.ts";
 import { gitWorkCollector, RECOVERY_COLLECTOR } from "../src/work-preservation-collector.ts";
 
 const commit = "a".repeat(40);
 
 function collect(
   change?: "short" | "growth" | "replacement" | "edit" | "between" | "alternate" | "nested-link" | "linked-index",
-  git?: (args: string[]) => string | null,
+  git?: (
+    args: string[],
+  ) => string | null | { error?: { code: string }; status?: number | null; signal?: string | null; stdout?: Buffer },
   scoped?: "direct" | "linked" | "metadata" | "outside" | "mixed",
   binary?: Buffer,
 ) {
@@ -48,10 +51,17 @@ function collect(
           reads.push(options.env);
         let out: string | null = "";
         const cwd = args.includes("/home/user/clean") ? "/home/user/clean" : root;
-        if (args.includes("--show-toplevel"))
+        if (args.includes("--show-toplevel")) {
+          if (git) {
+            const override = git(args);
+            if (override !== null && typeof override === "object") return override;
+          }
           out = [scoped === "outside" ? "/elsewhere" : cwd, cwd + "/.git", cwd + "/.git", "sha1", ""].join("\n");
-        else if (git) out = git(args);
-        else if (args.includes("--verify")) out = commit;
+        } else if (git) {
+          const override = git(args);
+          if (override !== null && typeof override === "object") return override;
+          out = override;
+        } else if (args.includes("--verify")) out = commit;
         else if (args.includes("status") && cwd === root) out = "dirty";
         else if (args.includes("--others")) out = binary ? "asset.bin\0" : names;
         return { status: out === null ? 1 : 0, stdout: Buffer.from(out ?? "") };
@@ -425,4 +435,155 @@ test("a local ref moving during pack invalidates the archive even when HEAD stay
     return "";
   });
   expect(result).toEqual({ status: "failed", reason: "collector_failed", workAtRisk: true });
+});
+
+const timeoutError = { error: { code: "ETIMEDOUT" }, status: null, stdout: Buffer.alloc(0) };
+
+const timeoutOperationCases = [
+  ["metadata", false, (args: string[]) => (args.includes("--show-toplevel") ? timeoutError : "")],
+  ["config", false, (args: string[]) => (args.includes("config") ? timeoutError : "")],
+  ["head", false, (args: string[]) => (args.includes("--verify") ? timeoutError : "")],
+  [
+    "status",
+    false,
+    (args: string[]) => {
+      if (args.includes("--verify")) return commit;
+      if (args.includes("status")) return timeoutError;
+      return "";
+    },
+  ],
+  [
+    "rev_list",
+    false,
+    (args: string[]) => {
+      if (args.includes("--verify")) return commit;
+      if (args.includes("rev-list")) return timeoutError;
+      return "";
+    },
+  ],
+  [
+    "for_each_ref",
+    false,
+    (args: string[]) => {
+      if (args.includes("--verify")) return commit;
+      if (args.includes("for-each-ref")) return timeoutError;
+      return "";
+    },
+  ],
+  [
+    "unmerged",
+    true,
+    (args: string[]) => {
+      if (args.includes("--verify")) return commit;
+      if (args.includes("status")) return "dirty";
+      if (args.includes("--unmerged")) return timeoutError;
+      return "";
+    },
+  ],
+  [
+    "index_diff",
+    true,
+    (args: string[]) => {
+      if (args.includes("--verify")) return commit;
+      if (args.includes("status")) return "dirty";
+      if (args.includes("diff") && args.includes("--cached")) return timeoutError;
+      return "";
+    },
+  ],
+  [
+    "worktree_diff",
+    true,
+    (args: string[]) => {
+      if (args.includes("--verify")) return commit;
+      if (args.includes("status")) return "dirty";
+      if (args.includes("diff") && !args.includes("--cached")) return timeoutError;
+      return "";
+    },
+  ],
+  [
+    "untracked",
+    true,
+    (args: string[]) => {
+      if (args.includes("--verify")) return commit;
+      if (args.includes("status")) return "dirty";
+      if (args.includes("--others")) return timeoutError;
+      return "";
+    },
+  ],
+  [
+    "bundle",
+    true,
+    (args: string[]) => {
+      if (args.includes("--verify")) return commit;
+      if (args.includes("rev-list")) return "local";
+      if (args.includes("bundle")) return timeoutError;
+      return "";
+    },
+  ],
+] as const;
+
+test.each(timeoutOperationCases)(
+  "recovery collector classifies ETIMEDOUT by closed Git operation (%s)",
+  (operation, workAtRisk, git) => {
+    expect(collect(undefined, git).result).toEqual({
+      status: "failed",
+      reason: "timeout",
+      workAtRisk,
+      gitTimeoutOperation: operation,
+    });
+    expect(collect(undefined, git, "direct").result).toEqual({
+      status: "failed",
+      reason: "timeout",
+      workAtRisk,
+    });
+  },
+);
+
+test("recovery collector timeout cases cover every closed operation and omit it on success", () => {
+  expect([...timeoutOperationCases.map(([operation]) => operation)].sort()).toEqual(
+    [...WORK_PRESERVATION_GIT_TIMEOUT_OPERATIONS].sort(),
+  );
+  const clean = collect(undefined, (args) => (args.includes("--verify") ? commit : "")).result as Record<
+    string,
+    unknown
+  >;
+  expect(clean).toEqual({ status: "clean" });
+  expect("gitTimeoutOperation" in clean).toBe(false);
+  const preserved = collect().result as Record<string, unknown>;
+  expect(preserved).toMatchObject({ status: "preserved" });
+  expect("gitTimeoutOperation" in preserved).toBe(false);
+});
+
+test("recovery collector retains workAtRisk on a post-confirmation Git timeout and omits the field on non-timeout errors", () => {
+  let verifiedHead = 0;
+  expect(
+    collect(undefined, (args) => {
+      if (args.includes("--verify")) return ++verifiedHead > 1 ? timeoutError : commit;
+      if (args.includes("status")) return "dirty";
+      return "";
+    }).result,
+  ).toEqual({
+    status: "failed",
+    reason: "timeout",
+    workAtRisk: true,
+    gitTimeoutOperation: "head",
+  });
+  for (const [failure, reason] of [
+    [{ error: { code: "EACCES" }, status: null, stdout: Buffer.alloc(0) }, "collector_failed"],
+    [{ error: { code: "ENOBUFS" }, status: null, stdout: Buffer.alloc(0) }, "size_limit"],
+    [{ status: 1, stdout: Buffer.alloc(0) }, "collector_exit"],
+    [{ status: 1, signal: "SIGKILL", stdout: Buffer.alloc(0) }, "collector_signal"],
+  ] as const) {
+    expect(
+      collect(undefined, (args) => {
+        if (args.includes("--verify")) return commit;
+        if (args.includes("status")) return failure;
+        return "";
+      }).result,
+    ).toEqual({
+      status: "failed",
+      reason,
+      workAtRisk: false,
+    });
+  }
 });

@@ -56,10 +56,39 @@ export function workPreservationError(error: unknown): { errorClass: string; pro
 }
 type CaptureDiagnostic = ReturnType<typeof workPreservationError> & { stage: "collect_exec" | "chunk_exec" };
 
+export const WORK_PRESERVATION_GIT_TIMEOUT_OPERATIONS = [
+  "metadata",
+  "config",
+  "head",
+  "status",
+  "rev_list",
+  "for_each_ref",
+  "unmerged",
+  "untracked",
+  "index_diff",
+  "worktree_diff",
+  "bundle",
+] as const;
+export type WorkPreservationGitTimeoutOperation = (typeof WORK_PRESERVATION_GIT_TIMEOUT_OPERATIONS)[number];
+
+const GIT_TIMEOUT_OPERATIONS: ReadonlySet<string> = new Set(WORK_PRESERVATION_GIT_TIMEOUT_OPERATIONS);
+
+export function workPreservationGitTimeoutOperation(value: unknown) {
+  return typeof value === "string" && GIT_TIMEOUT_OPERATIONS.has(value)
+    ? (value as WorkPreservationGitTimeoutOperation)
+    : undefined;
+}
+
 export type WorkPreservation =
   | { status: "clean" }
   | { status: "preserved"; archive: string }
-  | { status: "failed"; reason: CaptureFailure; diagnostic?: CaptureDiagnostic; workAtRisk?: true };
+  | {
+      status: "failed";
+      reason: CaptureFailure;
+      diagnostic?: CaptureDiagnostic;
+      workAtRisk?: true;
+      gitTimeoutOperation?: WorkPreservationGitTimeoutOperation;
+    };
 
 // Fixed command: neither credentials nor repository contents are interpolated into argv.
 // The response is private recovery material, NOT an exec receipt suitable for logs or clients.
@@ -225,9 +254,23 @@ finally { fs.closeSync(fd); }`,
       if (plaintext.length > RECOVERY_LIMIT) throw new Error();
       return { status: "preserved", archive: plaintext.toString("base64") };
     }
-    if (value.status === "failed" && "reason" in value && FAILURE_REASONS.includes(value.reason as CaptureFailure)) {
-      if ("workAtRisk" in value && value.workAtRisk === true) confirmRisk();
-      return { status: "failed", reason: value.reason as CaptureFailure, ...riskFields() };
+    if (
+      value.status === "failed" &&
+      Object.hasOwn(value, "reason") &&
+      "reason" in value &&
+      FAILURE_REASONS.includes(value.reason as CaptureFailure)
+    ) {
+      if (Object.hasOwn(value, "workAtRisk") && "workAtRisk" in value && value.workAtRisk === true) confirmRisk();
+      const gitTimeoutOperation =
+        value.reason === "timeout" && Object.hasOwn(value, "gitTimeoutOperation") && "gitTimeoutOperation" in value
+          ? workPreservationGitTimeoutOperation(value.gitTimeoutOperation)
+          : undefined;
+      return {
+        status: "failed",
+        reason: value.reason as CaptureFailure,
+        ...riskFields(),
+        ...(gitTimeoutOperation ? { gitTimeoutOperation } : {}),
+      };
     }
     throw new Error();
   }

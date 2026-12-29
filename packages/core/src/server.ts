@@ -174,4 +174,11 @@ export {
   setCredentialAccountVisibility,
 } from "./vault.ts";
 export { createSqlVaultStore } from "./vault-store.ts";
-export { preserveWork, type WorkPreservation, workPreservationError } from "./work-preservation.ts";
+export {
+  preserveWork,
+  WORK_PRESERVATION_GIT_TIMEOUT_OPERATIONS,
+  type WorkPreservation,
+  type WorkPreservationGitTimeoutOperation,
+  workPreservationError,
+  workPreservationGitTimeoutOperation,
+} from "./work-preservation.ts";
