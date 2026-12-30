@@ -314,6 +314,12 @@ export async function launchFromGolden(_previous: ActionResult | null, data: For
     return fail("Choose at most 20 distinct skills pinned to exact versions. Armada tools are managed automatically.");
   }
   const viewer = await requireViewer();
+  const key = formString(data, LAUNCH_KEY_FIELD);
+  if (!isUuid(key) || data.getAll(LAUNCH_KEY_FIELD).length !== 1)
+    return fail("Check Sandboxes before starting a new launch. This submission cannot be confirmed.");
+  // The server scopes keys to the actor. A session switch would turn a retry into a fresh allocation.
+  if (data.get("viewer") !== viewer.id)
+    return fail("This form could not be verified for your account. Check Sandboxes before starting a new launch.");
   const serverUrl = mcpUrl();
   const token = viewer.token;
   if (!serverUrl || !token) return fail("The Armada server is not configured for this dashboard.");
@@ -326,6 +332,13 @@ export async function launchFromGolden(_previous: ActionResult | null, data: For
       golden.org_id === parsed.args.org,
   );
   if (matches.length === 0) return fail("That snapshot is not available in this organization.");
+  // The API accepts a name, but its receipt also binds the resolved snapshot ID and sizing variant.
+  const sizePolicy = matches.some((golden) => policyHasDefaults(golden.size_policy));
+  if (
+    !matches.some((golden) => golden.id === data.get("goldenId")) ||
+    data.get("sizePolicy") !== (sizePolicy ? "1" : "")
+  )
+    return fail("The snapshot changed. Check Sandboxes before starting a new launch.");
   // Who may open the sandbox is its owner and the org's admins (#680); the launch no longer chooses a visibility.
   // Connections go only when the person chose them; otherwise the server applies and checks the defaults (#681).
   let connections: string[] | undefined;
@@ -353,9 +366,8 @@ export async function launchFromGolden(_previous: ActionResult | null, data: For
   if (!account.ok) return fail(account.error);
   if (parsed.args.armadaAccess && !account.id) return fail("Armada access requires an explicit named Codex account.");
 
-  const key = formString(data, LAUNCH_KEY_FIELD);
-  if (!isUuid(key) || data.getAll(LAUNCH_KEY_FIELD).length !== 1)
-    return fail("Check Sandboxes before starting a new launch. This submission cannot be confirmed.");
+  // A cookie means an older action may already have launched without transmitting this key.
+  // Keep it across retries. Clearing it on an uncertain result would permit a second allocation.
   const jar = await cookies();
   let launched: FollowedLaunch;
   try {
@@ -370,7 +382,7 @@ export async function launchFromGolden(_previous: ActionResult | null, data: For
         ...(repository.repo === undefined ? {} : { repo: repository.repo }),
         ...(account.id === undefined ? {} : { credentialId: account.id }),
         // Stored defaults are a promise only the versioned sized route keeps; without any, legacy is the same launch.
-        ...(matches.some((golden) => policyHasDefaults(golden.size_policy)) ? { sizePolicy: true } : {}),
+        ...(sizePolicy ? { sizePolicy: true } : {}),
       },
       jar.has(launchAttemptCookie(key)),
     );
@@ -574,6 +586,7 @@ export async function readLaunchDialogOptions(includeBuildCapacity = false) {
     : [];
   return {
     orgId: selected.org.id,
+    viewerId: (await requireViewer()).id,
     targets,
     templates,
     dockerLimits: dockerOption && hosts.some((host) => host.state !== "revoked") ? dockerUnavailable(dockerOption) : [],

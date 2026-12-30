@@ -1,5 +1,5 @@
 import { isSandboxPlacementProvider, launchFailureHelp } from "@armada/core";
-import { launchEnvelope, parseLaunchAdmissionReceipt } from "@armada/core/contract";
+import { type GoldenLaunchInput, launchEnvelope, parseLaunchAdmissionReceipt } from "@armada/core/contract";
 import { capabilities } from "@armada/core/machine-capabilities";
 import { isUuid } from "./action.ts";
 import { type ArmadaApiOptions, ControlError, controlPost, LAUNCH_TIMEOUT_MS } from "./control.ts";
@@ -47,7 +47,8 @@ export async function postSandboxLaunch(
   return receipt.data;
 }
 
-type SnapshotLaunch = LaunchArgs & { ttlSeconds?: number; idempotencyKey: string };
+type SnapshotLaunch = Omit<LaunchArgs, "force"> &
+  Pick<GoldenLaunchInput, "force"> & { ttlSeconds?: number; idempotencyKey: string };
 
 /**
  * Launches a sandbox as the signed-in viewer. The body carries what the person chose: golden, org, agent, model and
@@ -80,7 +81,7 @@ export async function launchSandbox(options: ArmadaApiOptions, args: SnapshotLau
       ...(args.credentialId === undefined ? {} : { credentialId: args.credentialId }),
       ...(args.size === undefined ? {} : { size: args.size }),
       ...(args.prompt === undefined ? {} : { prompt: args.prompt }),
-      ...(args.force ? { force: true } : {}),
+      ...(args.force === undefined ? {} : { force: args.force }),
       ...(sized ? { sizePolicyVersion: 1 } : {}),
     },
     args.armadaAccess
@@ -104,11 +105,16 @@ export async function followLaunch(
   options: ArmadaApiOptions,
   args: SnapshotLaunch,
   hasUnkeyedAttempt: boolean,
+  now: () => number = Date.now,
 ): Promise<FollowedLaunch> {
-  if (hasUnkeyedAttempt) return { state: "unknown", since: Date.now() };
-  const launch = () => launchSandbox(options, args);
+  if (hasUnkeyedAttempt) return { state: "unknown", since: now() };
+  // Capture the original array order and optional fields before the first asynchronous delivery.
+  const request = structuredClone(args);
+  const client = { ...options };
+  const launch = (): Promise<{ id: string }> => launchSandbox(client, request);
   return confirmLaunch({
-    key: args.idempotencyKey,
+    key: request.idempotencyKey,
+    now,
     launch,
     recover: async () => {
       try {
@@ -123,11 +129,12 @@ export async function followLaunch(
 
 /** One bounded confirmation on an uncertain delivery, never on a definite refusal. */
 async function confirmLaunch(deps: {
+  now: () => number;
   key: string;
   launch: () => Promise<{ id: string }>;
   recover: () => Promise<string | null>;
 }): Promise<FollowedLaunch> {
-  const since = Date.now();
+  const since = deps.now();
   try {
     return { state: "started", id: (await deps.launch()).id };
   } catch (error) {
@@ -197,6 +204,7 @@ export async function followTemplateLaunch(deps: {
 }): Promise<FollowedLaunch> {
   let outcome: import("./templates.ts").LaunchOutcome | undefined;
   return confirmLaunch({
+    now: Date.now,
     key: deps.key.replace(/^dashboard:/, ""),
     launch: async () => {
       outcome = await deps.launch();

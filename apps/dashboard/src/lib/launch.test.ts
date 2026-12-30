@@ -10,7 +10,7 @@ import {
   launchSandbox,
   postSandboxLaunch,
 } from "./launch.ts";
-import { LAUNCH_KEY_FIELD, launchKeyFor } from "./launch-key.ts";
+import { LAUNCH_KEY_FIELD, launchKeyFor, snapshotSubmission } from "./launch-key.ts";
 import { launchArgs } from "./model-choice.ts";
 
 const KEY = "22222222-2222-4222-8222-222222222222";
@@ -374,6 +374,7 @@ test("force launch override validates form input, forwards force: true, and pres
   expect(dockerHostActionFailure(409, "launch", "account_low_quota", refusal)).toBe(refusal);
   expect(dockerHostActionFailure(409, "launch", "account_low_quota")).toContain("10% or less quota remaining");
 });
+
 const OTHER = "33333333-3333-4333-8333-333333333333";
 
 function admissions() {
@@ -395,8 +396,8 @@ function admissions() {
       return Response.json({ sandbox: { id, status: "starting" } });
     }) as typeof fetch,
   };
-  const submit = (key: string) =>
-    followLaunch(options, { ...args, idempotencyKey: key, prompt: "task", ttlSeconds: 3600 }, false);
+  const submit = (key: string, prompt = "task") =>
+    followLaunch(options, { ...args, idempotencyKey: key, prompt, ttlSeconds: 3600 }, false);
   return {
     requests,
     allocated,
@@ -426,6 +427,98 @@ test("a lost reply in tab A never redirects to tab B's newer launch of the same 
 
 test("a legacy ambiguous launch cannot send another mutation", async () => {
   const sent: unknown[] = [];
-  expect(await followLaunch(answering(goldenReceipt, 200, sent), args, true)).toMatchObject({ state: "unknown" });
+  expect(await followLaunch(answering(goldenReceipt, 200, sent), args, true, () => 1000)).toEqual({
+    state: "unknown",
+    since: 1000,
+  });
+  expect(sent).toHaveLength(0);
+});
+
+test("a later submit reuses the unanswered form and body until the person submits a different prompt", async () => {
+  const { submit, allocated, requests, drop } = admissions();
+  const data = new FormData();
+  data.set("golden", args.golden);
+  data.set("prompt", "task");
+  let previous: ReturnType<typeof snapshotSubmission> | null = null;
+  const send = () => {
+    previous = snapshotSubmission(previous, data, () => (previous ? OTHER : KEY));
+    return submit(String(data.get(LAUNCH_KEY_FIELD)), String(data.get("prompt")));
+  };
+  drop(2);
+  expect(await send()).toMatchObject({ state: "unknown" });
+  expect(requests).toHaveLength(2);
+  data.set("$ACTION_REF_1", "changed metadata");
+  data.set("picker-agent", "on");
+  expect(await send()).toEqual({ state: "started", id: args.org });
+  expect(new Set(requests).size).toBe(1);
+  expect(JSON.parse(requests[0]!)).toMatchObject({
+    idempotencyKey: KEY,
+    prompt: "task",
+    ttlSeconds: 3600,
+    connections: [],
+  });
+  data.set("prompt", "another task");
+  expect(await send()).toEqual({ state: "started", id: OTHER });
+  expect(JSON.parse(requests[3]!)).toMatchObject({ idempotencyKey: OTHER, prompt: "another task" });
+  expect(allocated.size).toBe(2);
+});
+
+test("snapshot identity includes scope, optional fields and ordered explicit choices", () => {
+  const data = new FormData();
+  data.set("connections-choice", "defaults");
+  const initial = snapshotSubmission(null, data, () => KEY);
+  for (const name of [
+    "viewer",
+    "goldenId",
+    "org",
+    "provider",
+    "sizePolicy",
+    "force",
+    "ttl",
+    "armada_access",
+    "skills",
+  ]) {
+    data.set(name, "on");
+    expect(snapshotSubmission(initial, data, () => OTHER).key).toBe(OTHER);
+    data.delete(name);
+  }
+  data.set("connections-choice", "explicit");
+  const empty = snapshotSubmission(initial, data, () => OTHER);
+  expect(empty.key).toBe(OTHER);
+  data.append("connections", "a");
+  data.append("connections", "b");
+  const ordered = snapshotSubmission(empty, data, () => KEY);
+  data.delete("connections");
+  data.append("connections", "b");
+  data.append("connections", "a");
+  expect(snapshotSubmission(ordered, data, () => OTHER).key).toBe(OTHER);
+});
+
+test("an ambiguous replay preserves the original optional fields and array order", async () => {
+  const sent: unknown[] = [];
+  const input = { ...args, force: false, connections: ["b", "a"], skills: ["b@1.0.0", "a@1.0.0"] };
+  const attempt = followLaunch(answering(null, 200, sent), input, false);
+  input.connections.reverse();
+  input.force = true;
+  expect(await attempt).toMatchObject({ state: "unknown" });
+  expect(sent).toHaveLength(2);
+  expect(sent[0]).toEqual(sent[1]);
+  expect(sent[1]).toMatchObject({ force: false, connections: ["b", "a"], skills: input.skills });
+});
+
+test("a key conflict is surfaced once and never replaced by a new request", async () => {
+  const sent: unknown[] = [];
+  const client = answering({ error: { code: "conflict", message: "Changed request." } }, 409, sent);
+  await expect(followLaunch(client, args, false)).rejects.toMatchObject({ status: 409 });
+  expect(sent).toEqual([expect.objectContaining({ idempotencyKey: KEY })]);
+});
+
+test("a missing or invalid key cannot authorize even the first request", async () => {
+  const sent: unknown[] = [];
+  for (const idempotencyKey of ["", "invalid"]) {
+    await expect(
+      followLaunch(answering(goldenReceipt, 200, sent), { ...args, idempotencyKey }, false),
+    ).rejects.toMatchObject({ status: 400 });
+  }
   expect(sent).toHaveLength(0);
 });

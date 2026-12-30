@@ -1,3 +1,5 @@
+import { CONNECTION_CHOICE_FIELD } from "./connections.ts";
+
 /** The form field carrying one launch submission's request key. */
 export const LAUNCH_KEY_FIELD = "launch_key";
 
@@ -19,4 +21,36 @@ export function launchKeyFor(
       .map(([name, value]) => [name, typeof value === "string" ? value : `file:${value.name}:${value.size}`]),
   );
   return previous?.fingerprint === fingerprint ? previous : { fingerprint, key: fresh() };
+}
+
+export function snapshotSubmission(previous: LaunchKey | null, data: FormData, fresh?: () => string) {
+  const fields = [
+    "viewer",
+    "goldenId",
+    "golden",
+    "provider",
+    "org",
+    "repo",
+    "harness",
+    "model",
+    "other_model",
+    "reasoning_effort",
+    "credential",
+    "prompt",
+    "ttl",
+    "size",
+    "sizePolicy",
+    "skills",
+    "armada_access",
+    "force",
+    CONNECTION_CHOICE_FIELD,
+  ];
+  if (data.get(CONNECTION_CHOICE_FIELD) === "explicit") fields.push("connections");
+  const key = launchKeyFor(
+    previous,
+    fields.flatMap((name) => data.getAll(name).map((value) => [name, value] satisfies [string, FormDataEntryValue])),
+    fresh,
+  );
+  data.set(LAUNCH_KEY_FIELD, key.key);
+  return key;
 }
