@@ -15,7 +15,7 @@ import {
   modalLaunchPayload,
 } from "./jobs/modal-launch.ts";
 import type { Payload as ResumePayload } from "./jobs/resume.ts";
-import { resumeDispatchAuthority, resumeOwnerAuthority } from "./jobs/resume-authority.ts";
+import { resumeOwnerAuthority } from "./jobs/resume-authority.ts";
 import type { Job, JobKind, JobResult, JobStore } from "./jobs/runner.ts";
 import { withJobLease } from "./jobs/store.ts";
 import { unresolvedResume } from "./modal-launch-handoff.ts";
@@ -142,9 +142,6 @@ export async function readResumeBinding(
   settled?: "done" | "failed",
 ) {
   if (job.kind !== "resume" || !job.lease_owner) return;
-  const authorized = settled
-    ? `j.deadline_at>clock_timestamp() and j.attempts<=j.max_attempts and ${resumeOwnerAuthority("a", "s", settled === "done")}`
-    : resumeDispatchAuthority("j", "s");
   const { rows } = await db.query<{
     provider: string;
     record_id: string;
@@ -216,7 +213,8 @@ export async function readResumeBinding(
            and m.record->>'imageId'=m.record->>'recoveryImageId'
            and m.record->>'phase' in ('reserved','creating','booting','active') end as image_valid,
        case when m.record->>'phase'='active' then m.record->>'physicalId' end as active_machine,
-       not coalesce(${authorized},false) as cancelled
+       not coalesce(j.deadline_at>clock_timestamp() and j.attempts<=j.max_attempts
+         and ${resumeOwnerAuthority("a", "s", settled ?? "dispatch")},false) as cancelled
      from public.jobs j join public.sandboxes s on s.id=j.sandbox_id and s.lifecycle_generation=j.generation and s.org_id=j.org_id
      cross join lateral (select coalesce($9::jsonb,j.outcome) as outcome) a
      left join public.runtime_enrolments r on r.sandbox_id=s.id

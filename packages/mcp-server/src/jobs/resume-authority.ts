@@ -7,7 +7,12 @@ export function resumeDispatchAuthority(job: string, sandbox: string, pendingTic
     and ${resumeOwnerAuthority(job, sandbox)})`;
 }
 
-export function resumeOwnerAuthority(job: string, sandbox: string, settling = false) {
+export function resumeOwnerAuthority(job: string, sandbox: string, phase?: "dispatch" | "done" | "failed") {
+  const handoff = phase
+    ? `q.org_id=${sandbox}.org_id and q.owner_id=${sandbox}.owner_id and q.account_id=${sandbox}.credential_id
+        and q.credential_version=${sandbox}.credential_version and q.dispatch_generation=${sandbox}.lifecycle_generation-1
+        and q.queued_generation=q.dispatch_generation and`
+    : "";
   return `(${sandbox}.status in ('starting','ready') and ${sandbox}.stop_requested_at is null and ${sandbox}.deleted_at is null
     and not (${sandbox}.provider='docker' and (exists(select 1 from public.durable_agent_sandboxes d where d.sandbox_id=${sandbox}.id)
       or exists(select 1 from public.jobs stop
@@ -24,12 +29,11 @@ export function resumeOwnerAuthority(job: string, sandbox: string, settling = fa
       and c.version::text=${job}.outcome->>'accountVersion' and c.status='active'
       and (c.expires_at is null or c.expires_at>clock_timestamp())
       and ((c.scope='org' and c.owner_id=${sandbox}.org_id) or (c.scope='user' and c.owner_id=${sandbox}.owner_id)
-        or ${activeBorrowGrantSql("c", `${sandbox}.owner_id`, `${sandbox}.org_id`, "clock_timestamp()")}) ${settling ? "for share of c nowait" : ""})
+        or ${activeBorrowGrantSql("c", `${sandbox}.owner_id`, `${sandbox}.org_id`, "clock_timestamp()")}) ${phase === "done" ? "for share of c nowait" : ""})
     and ((${sandbox}.provider='docker' and ${job}.outcome->>'withoutPrompt'='true') or exists(select 1 from public.account_turn_queue q where q.sandbox_id=${sandbox}.id
       and q.request_id::text=${job}.outcome->>'requestId' and
-        q.org_id=${sandbox}.org_id and q.owner_id=${sandbox}.owner_id and q.account_id=${sandbox}.credential_id
-        and q.credential_version=${sandbox}.credential_version and q.dispatch_generation=${sandbox}.lifecycle_generation-1
-        and q.state='dispatching' and q.actor_epoch::text=${job}.outcome->>'actorEpoch')))`;
+        ${handoff}
+        q.state='dispatching' and q.actor_epoch::text=${job}.outcome->>'actorEpoch')))`;
 }
 
 export function resumeDispatchBlocked(sandboxId: string, pendingTicket = false) {
