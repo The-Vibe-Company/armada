@@ -69,7 +69,6 @@ import type { LaneFactory } from "../server-worker-modules.ts";
 import { sqlOver } from "../sql.ts";
 import { callSharedTool } from "../tool-api.ts";
 import { runtimeWakes } from "../wake-bus.ts";
-import { createBoatStop } from "./boat-stop.ts";
 import { createLaunchJob } from "./launch.ts";
 import {
   admitModalLaunch as admitModalLaunchWithMcp,
@@ -7709,6 +7708,98 @@ test("a failed recurring completion rolls back its schedule and the next lease r
   expect(await schedule()).toEqual([{ state: "queued", attempts: 0, run_after: new Date(time.getTime() + 600_000) }]);
 });
 
+test("a Docker expiry payload without a bound host report cannot settle a live incarnation", async () => {
+  const { f, sandboxId } = await interruptedDockerTurn("running");
+  const orgId = f.people.org;
+  await f.store.enqueue(
+    "stop",
+    sandboxId,
+    3,
+    "manual",
+    { expired: true, orgId },
+    {
+      orgId,
+      maxAttempts: 1,
+      deadline: new Date("2099-01-01"),
+    },
+  );
+  const runner = createJobsRunner(f.store, { stop: createStopJob(f.sql, launchEncryptionKey) });
+  expect(await runner.reconcileOne(signal)).toBe(true);
+  await runner.drain();
+  expect((await f.db.query("select status,stopped_at from sandboxes where id=$1", [sandboxId])).rows).toEqual([
+    { status: "running", stopped_at: null },
+  ]);
+});
+
+async function modalStopClaim() {
+  const f = await fixture();
+  const id = await unboundModalSandbox(f, "record");
+  const deadline = new Date("2099-01-01");
+  await f.db.query(
+    `update sandboxes set status='stopping',stop_requested_at=now(),expires_at='2000-01-01',
+       credential_id=$2,credential_version=1 where id=$1`,
+    [id, f.openaiCredentialId],
+  );
+  const jobId = await f.store.enqueue("stop", id, 2, "modal-stop", null, {
+    orgId: f.people.org,
+    maxAttempts: 1,
+    deadline,
+  });
+  return { ...f, id, jobId, deadline };
+}
+
+test("Modal stop rechecks membership after preparation before physical dispatch", async () => {
+  const { db, sql, people, id, jobId, store, deadline } = await modalStopClaim();
+  await db.query("update jobs set outcome=$2 where id=$1", [jobId, { modal_capture_complete: true }]);
+  let stops = 0;
+  const provider = {
+    ...fakeBoat().provider,
+    id: "modal" as const,
+    async runtimeStopMachine() {
+      await db.query("delete from members where user_id=$1 and org_id=$2", [people.owner, people.org]);
+      return {
+        physical: { machineId: "physical", generation: 1 },
+        stopped: false,
+        machine: {
+          async stop() {
+            stops++;
+            return null;
+          },
+        },
+      };
+    },
+  };
+  const runner = createJobsRunner(store, {
+    stop: createStopJob(
+      sql,
+      launchEncryptionKey,
+      undefined,
+      () => deadline.getTime() - 60_000,
+      async () => provider,
+    ),
+  });
+  expect(await runner.reconcileOne(signal)).toBe(true);
+  await runner.drain();
+  expect(stops).toBe(0);
+  expect(
+    (
+      await db.query(
+        `select status,stopped_at,lifecycle_error,state,deadline_at from sandboxes s join jobs j on s.id=j.sandbox_id
+     where s.id=$1`,
+        [id],
+      )
+    ).rows,
+  ).toEqual([
+    {
+      status: "stopping",
+      stopped_at: null,
+      lifecycle_error: expect.stringContaining("Operator cleanup required"),
+      state: "queued",
+      deadline_at: deadline,
+    },
+  ]);
+});
+
 test("Boat stop takes over a staged capture and settles the resumed VM generation", async () => {
   const f = await fixture();
   const id = await sandbox(f, true);
@@ -7742,11 +7833,13 @@ test("Boat stop takes over a staged capture and settles the resumed VM generatio
   let active = false;
   let crash = new AbortController();
   const now = Date.now();
-  const handler = createBoatStop(
+  const handler = createStopJob(
     f.sql,
     key,
-    "fixture",
+    undefined,
     () => now,
+    undefined,
+    "fixture",
     async (target, authorize) => {
       expect(target).toMatchObject({ sandboxId: id, machineId: id, generation: 4, launchGeneration: 1 });
       return {
@@ -7776,7 +7869,7 @@ test("Boat stop takes over a staged capture and settles the resumed VM generatio
     },
   );
   const run = (job: Job, owner: string) =>
-    handler(job, {
+    handler.run(job, {
       signal: crash.signal,
       async canDispatch(tx) {
         return (await f.store.inspect(job, owner, tx)) === "dispatch";

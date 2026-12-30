@@ -6,8 +6,7 @@ import { createDockerHostStore, DockerHostDenied } from "../docker-host-store.ts
 import { DockerMachinePending } from "../docker-machine-adapter.ts";
 import { createDockerOutputReader } from "../docker-outputs.ts";
 import { durableChildCompleted } from "../durable-agents-children.ts";
-import { unresolvedResume } from "../modal-launch-handoff.ts";
-import { usesDiskStopJob } from "../provider-runtime-admission.ts";
+import { resolveStopBinding, type StopBinding } from "../machine-binding.ts";
 import { scopedRuntimeSql } from "../runtime-enrolment.ts";
 import { holdModalStop, recordDockerCleanupReceipt, settleModalStop, transitionSandbox } from "../sandbox-lifecycle.ts";
 import { enqueueStopOutput, type StagedOutput, stageStopOutputs } from "../sandbox-outputs.ts";
@@ -41,8 +40,9 @@ export function createStopJob(
   now = Date.now,
   resolveModal?: (sandboxId: string) => Promise<Provider>,
   deploymentId = "",
+  resolveBoat?: Parameters<typeof createBoatStop>[4],
 ) {
-  const boatStop = createBoatStop(sql, key, deploymentId, now);
+  const boatStop = createBoatStop(sql, key, deploymentId, now, resolveBoat);
   const hosts = createDockerHostStore(sql, key);
   const jobs = createJobsStore(sql, key);
   const runDurable: DurableStopHandler = async (job, context, intent) => {
@@ -133,19 +133,12 @@ export function createStopJob(
       },
     };
   };
-  const runModal: (job: Job, context: JobContext, sandboxId: string, generation: string) => Promise<JobResult> = async (
-    job,
-    context,
-    sandboxId,
-    generation,
-  ) => {
+  const runModal = async (job: Job, context: JobContext, binding: StopBinding): Promise<JobResult> => {
+    const { sandboxId, generation, recordId, orgId, deadline } = binding;
     if (!resolveModal) return { status: "fail", reason: "modal_stop_unavailable" };
     const {
       rows: [target],
     } = await sql.query<{
-      org_id: string;
-      owner_is_member: boolean;
-      provider_sandbox_id: string;
       status: "failed" | "stopping" | "stopped";
       confirmed_exit: boolean;
       resume_generation: string | null;
@@ -153,16 +146,14 @@ export function createStopJob(
       expires_at: Date;
       retention_required: boolean;
       checkpoint: { epoch: string; watermark: number } | null;
-      deadline_at: Date;
     }>(
-      `select s.org_id,s.provider_sandbox_id,s.status,s.stopped_at is not null as confirmed_exit,s.expires_at,
-       exists(select 1 from public.members m where m.org_id=s.org_id and m.user_id=s.owner_id) as owner_is_member,
+      `select s.status,s.stopped_at is not null as confirmed_exit,s.expires_at,
        (coalesce(s.status_reason in ('idle_paused','work_merged'),false) or exists(
          select 1 from public.sandbox_transitions t where t.sandbox_id=s.id and t.generation=$2
            and t.code='runtime_retained_stop'
        )) as retention_required,
-       p.checkpoint,j.deadline_at,resume.generation::text as resume_generation,resume.deadline_at as resume_deadline_at
-       from public.sandboxes s join public.jobs j on j.id=$3
+       p.checkpoint,resume.generation::text as resume_generation,resume.deadline_at as resume_deadline_at
+       from public.sandboxes s
        left join lateral (
          select r.generation,r.state,r.deadline_at,coalesce(r.outcome#>'{evidence,checkpoint}',r.outcome->'checkpoint') as checkpoint
          from public.jobs r where r.sandbox_id=s.id and r.org_id=s.org_id
@@ -181,16 +172,16 @@ export function createStopJob(
            ))
          order by p.epoch desc limit 1
        ) p on true
-       where s.id=$1 and s.lifecycle_generation=$2 and s.provider='modal' and s.runtime_transport='dialout'
+       where s.id=$1 and s.lifecycle_generation=$2 and s.provider=$4 and s.runtime_transport='dialout'
          and ((s.status in ('stopping','failed') and s.stop_requested_at is not null and s.stopped_at is null)
            or (s.status in ('stopped','failed') and s.stop_requested_at is null and s.stopped_at is not null))
-         and s.provider_sandbox_id is not null and s.deleted_at is null`,
-      [sandboxId, generation, job.id],
+         and s.provider_sandbox_id=$3 and s.deleted_at is null`,
+      [sandboxId, generation, recordId, binding.provider],
     );
     if (!target) return { status: "fail", reason: "modal_stop_target_changed" };
     const publish = async (tx: Sql) => {
       await durableChildCompleted(tx, key, sandboxId, "stopped");
-      await enqueueStopOutput(tx, jobs, sandboxId, target.org_id, generation);
+      await enqueueStopOutput(tx, jobs, sandboxId, orgId, generation);
     };
     if (target.confirmed_exit) return { status: "done", commit: publish };
     const prior = job.outcome as {
@@ -201,8 +192,7 @@ export function createStopJob(
     } | null;
     const checkpoint = prior?.modal_checkpoint === undefined ? target.checkpoint : prior.modal_checkpoint;
     const retain = Boolean(checkpoint) || target.retention_required;
-    const reconcileOnly = (retain && !checkpoint) || !(await context.canDispatch());
-    const deadline = new Date(target.deadline_at).getTime();
+    const reconcileOnly = (retain && !checkpoint) || !(deadline > now()) || !(await context.canDispatch());
     const write = async (work: (tx: Sql) => Promise<void>) => {
       const written = await withJobLease(sql, job, async (tx) => {
         context.signal.throwIfAborted();
@@ -221,7 +211,7 @@ export function createStopJob(
         await holdModalStop(tx, sandboxId, generation);
       },
     } satisfies JobResult;
-    if (!target.owner_is_member) return hold;
+    if (!binding.ownerIsMember) return hold;
     let retentionLost = false;
     try {
       const provider = (await resolveModal(sandboxId)) as ModalProvider;
@@ -231,7 +221,7 @@ export function createStopJob(
           Math.min(new Date(target.resume_deadline_at).getTime(), new Date(target.expires_at).getTime()) +
             CREATE_ABSENCE_GRACE_MS;
       const { machine, physical, stopped } = await provider.runtimeStopMachine({
-        recordId: target.provider_sandbox_id,
+        recordId,
         sandboxId,
         generation: Number(generation),
         resumeGeneration: target.resume_generation === null ? undefined : Number(target.resume_generation),
@@ -246,7 +236,7 @@ export function createStopJob(
       if (!reconcileOnly && !prior?.modal_physical)
         await write((tx) => mergeStopOutcome(tx, job.id, { modal_checkpoint: checkpoint, modal_physical: physical }));
       if (!reconcileOnly && !stopped && !prior?.modal_capture_complete && !prior?.output) {
-        const preservation = await preserveBeforeStop(sql, provider, sandboxId, target.provider_sandbox_id, {
+        const preservation = await preserveBeforeStop(sql, provider, sandboxId, recordId, {
           token: `${job.id}:${job.lease_epoch}`,
           generation: Number(generation),
           signal,
@@ -259,6 +249,10 @@ export function createStopJob(
         await stageStopOutputs(sql, key, job, context, provider, deadline - 90_000 - now());
         await write((tx) => mergeStopOutcome(tx, job.id, { modal_capture_complete: true }));
       }
+      const current = await resolveStopBinding(sql, job);
+      if (!current || current.recordId !== recordId || current.ownerId !== binding.ownerId || current.resuming)
+        return retry;
+      if (!current.ownerIsMember) return hold;
       if (!reconcileOnly && !(await context.canDispatch())) return retry;
       const remaining = deadline - now();
       if (!reconcileOnly && remaining <= 0) return retry;
@@ -306,25 +300,32 @@ export function createStopJob(
   return {
     concurrency: 32,
     async run(job, context) {
-      if (job.sandbox_id && job.generation && job.payload === null) {
-        const {
-          rows: [target],
-        } = await sql.query<{ provider: string; resuming: boolean }>(
-          `select provider::text,${unresolvedResume("s")} as resuming from public.sandboxes s where id=$1 and lifecycle_generation=$2`,
-          [job.sandbox_id, job.generation],
-        );
-        if (!target) return { status: "fail", reason: "stop_target_changed" };
-        if (target.resuming) return { status: "retry", after: new Date(now() + 1_000), unattempted: true };
-        return usesDiskStopJob(target.provider)
-          ? boatStop(job, context)
-          : runModal(job, context, job.sandbox_id, job.generation);
+      context.signal.throwIfAborted();
+      const binding = await resolveStopBinding(sql, job);
+      context.signal.throwIfAborted();
+      if (!binding) return { status: "fail", reason: "stop_target_changed" };
+      const { sandboxId, generation, orgId, host, capabilities } = binding;
+      if (capabilities.launchSource !== "host") {
+        if (binding.actor || job.payload !== null) return { status: "fail", reason: "stop_target_changed" };
+        if (binding.resuming) return { status: "retry", after: new Date(now() + 1_000), unattempted: true };
+        if (capabilities.stopRetention === "disk") return boatStop(job, context);
+        if (capabilities.stopRetention === "image") return runModal(job, context, binding);
+        return { status: "fail", reason: "stop_target_changed" };
       }
       const intent = job.payload as DockerStopIntent | DockerExpiry | DurableDockerStop | null;
-      if (!job.sandbox_id || !job.generation || !intent) return { status: "fail", reason: "stop_intent_missing" };
+      if (!host || !intent || typeof intent !== "object") return { status: "fail", reason: "stop_intent_missing" };
       if ("durableDocker" in intent) return runDurable(job, context, intent);
-      const sandboxId = job.sandbox_id;
-      const generation = job.generation;
       const expired = "expired" in intent;
+      if (
+        binding.actor ||
+        (expired
+          ? !intent.expired || !host.expiryReported || intent.orgId !== orgId
+          : intent.actor?.orgId !== orgId ||
+            intent.hostId !== host.hostId ||
+            intent.installationId !== host.installationId ||
+            (intent.daemonGeneration !== undefined && intent.daemonGeneration !== host.daemonGeneration))
+      )
+        return { status: "fail", reason: "stop_authority_changed" };
       const finish = (retentionLost = false) =>
         ({
           status: "done",
@@ -347,7 +348,6 @@ export function createStopJob(
                 );
             if (settled.kind !== "applied") throw new Error("Docker stop settlement changed generation.");
             await durableChildCompleted(tx, key, sandboxId, "stopped");
-            const orgId = expired ? intent.orgId : intent.actor.orgId;
             await enqueueStopOutput(tx, jobs, sandboxId, orgId, expired ? generation : settled.generation);
           },
         }) satisfies JobResult;
@@ -378,7 +378,7 @@ export function createStopJob(
           job,
           context,
           readOutputs(sandboxId, intent.runtimeEpoch),
-          intent.captureUntil - now(),
+          Math.min(intent.captureUntil, binding.deadline - 98_000) - now(),
         );
       }
       signal.throwIfAborted();
