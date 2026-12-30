@@ -199,14 +199,13 @@ export function createRoutineScheduler(sql: Sql, runtime: RoutineSchedulerRuntim
     } catch (error) {
       const claim = await templateClaim(run);
       if (claim) return reconcile(run, claim);
+      const refusal = error instanceof TemplateLaunchRefusal ? routineLaunchRefusal(error.reason) : null;
       return settle(
         run,
         signal.aborted ? "reconciling" : "failed",
         undefined,
         signal.aborted ? "launch_uncertain" : "launch_failed",
-        !signal.aborted && error instanceof VaultError
-          ? ((error instanceof TemplateLaunchRefusal ? routineLaunchRefusal(error.reason) : null) ?? error.code)
-          : null,
+        !signal.aborted && error instanceof VaultError ? (refusal ?? error.code) : null,
       );
     }
     const claim = await templateClaim(run);

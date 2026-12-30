@@ -5,6 +5,7 @@ import {
   createRoutineScheduler,
   resolveLaunchSecrets,
   resolveLaunchVariables,
+  TemplateLaunchRefusal,
 } from "../src/server.ts";
 import { VaultError } from "../src/vault-error.ts";
 
@@ -77,12 +78,15 @@ test.each([
     if (!(error instanceof VaultError)) throw Error("Expected a vault refusal.");
     expect(error.code).toBe("conflict");
     expect(error.message).toBe(`Template launch refused: ${reason}.`);
+    const expected = { reason: "launch_failed", claim: null, sandbox: null, refusal: reason };
+    expect(await failure(error)).toEqual(expected);
     error.message = "The binding needs attention.";
-    expect(await failure(error)).toEqual({ reason: "launch_failed", claim: null, sandbox: null, refusal: reason });
+    expect(await failure(error)).toEqual(expected);
   }
 });
 
 test("generic pre-claim errors use only allowlisted codes, even with matching refusal text", async () => {
+  expect((await failure(new TemplateLaunchRefusal("external_ref_unavailable"))).refusal).toBe("conflict");
   expect(
     (await failure(new VaultError("conflict", "Template launch refused: variable_version_changed."))).refusal,
   ).toBe("conflict");

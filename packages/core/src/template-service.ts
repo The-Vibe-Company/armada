@@ -19,6 +19,7 @@ import { parseMachineSize } from "./machine-size.ts";
 import { MAX_MCP_CONNECTIONS } from "./mcp-launch-selection.ts";
 import { resolveModelChoice } from "./models.ts";
 import { PRIVATE_SKILL_FAILURES, type PrivateSkillFailure } from "./private-skill-error.ts";
+import type { ProviderErrorCode } from "./provider.ts";
 import { parseReadableVariableBindings, validateReadableVariables } from "./readable-variables.ts";
 import { isExternalRef } from "./sandbox.ts";
 import { isSandboxPlacementProvider } from "./sandbox-provider.ts";
@@ -32,7 +33,7 @@ import { VaultError, type VaultErrorCode } from "./vault-error.ts";
 
 export class DockerTemplateAdmissionRefused extends Error {
   constructor(
-    readonly reason: string,
+    readonly reason: ProviderErrorCode | VaultErrorCode | "launch_unavailable",
     message: string,
     options?: ErrorOptions,
   ) {
@@ -162,6 +163,7 @@ function refusalReason(error: unknown): TemplateRefusalReason | PrivateSkillFail
     // Public installs predate typed private-install diagnostics. Accept only their
     // closed classifications, never guest output or arbitrary exception messages.
     const skill = /^Skillpack installation failed: (skillpack_[a-z_]+)\./.exec(current.message)?.[1];
+    if (!skill) continue;
     if (skill === "skillpack_skill_unavailable") return skill;
     const failure = PRIVATE_SKILL_FAILURES.find((reason) => reason === skill);
     if (failure) return failure;

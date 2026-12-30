@@ -1,6 +1,7 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import type { Sql } from "../src/golden-store.ts";
-import { createTemplateService } from "../src/template-service.ts";
+import * as core from "../src/index.ts";
+import { createTemplateService, TemplateLaunchRefusal } from "../src/server.ts";
 
 const orgId = "11111111-1111-4111-8111-111111111111";
 const userId = "22222222-2222-4222-8222-222222222222";
@@ -98,6 +99,15 @@ function createRecordingSql() {
         };
         return { rows: [savedRequest] as T[] };
       }
+      if (statement.includes("update public.template_launch_requests set state='failed'")) {
+        savedRequest = {
+          ...savedRequest,
+          state: "failed",
+          reason: params?.[1],
+          result: JSON.parse(String(params?.[2])),
+        };
+        return { rows: [{ id: receiptId }] as T[] };
+      }
       if (statement.includes("from public.template_launch_requests")) {
         if (statement.includes("state='succeeded'")) {
           return {
@@ -165,7 +175,22 @@ function createRecordingSql() {
   };
   return {
     sql,
+    stores: {
+      goldens: core.createSqlGoldenStore(sql),
+      sandboxes: core.createSqlSandboxStore(sql),
+      credentials: {
+        resolve: async () => ({
+          binding: { credentialId, credentialVersion: 1 },
+          env: {},
+          secrets: [],
+          codexAuthJson: false,
+        }),
+      },
+    },
     templateLockStatements,
+    get request() {
+      return savedRequest;
+    },
     markSucceeded() {
       if (savedRequest) {
         savedRequest = { ...savedRequest, state: "succeeded", result: { requestId: receiptId, state: "succeeded" } };
@@ -174,8 +199,82 @@ function createRecordingSql() {
   };
 }
 
+test("template refusal errors stay off the browser entry point", () => {
+  expect(core).not.toHaveProperty("TemplateLaunchRefusal");
+  expect(new TemplateLaunchRefusal("reference_unavailable")).toBeInstanceOf(core.VaultError);
+});
+
+test.each(["secret_version_changed", "variable_unavailable"] as const)(
+  "template admission records and replays %s independently of wording",
+  async (reason) => {
+    const db = createRecordingSql();
+    const service = createTemplateService(db.sql);
+    const message = "The binding needs attention.";
+    const input = { org: orgId, id: templateId, requestKey: "launch-1", skipSkillDefaults: true };
+    const launch = () =>
+      service.command(actor, "launch", input, {
+        stores: db.stores,
+        admitModal: async () => {
+          throw new TemplateLaunchRefusal(reason, message);
+        },
+      });
+    const warning = spyOn(console, "warn");
+    try {
+      await expect(launch()).rejects.toMatchObject({ code: "conflict", reason, message });
+      expect(db.request).toMatchObject({
+        state: "failed",
+        reason,
+        result: { state: "failed", reason, failureCode: "conflict", vaultCode: "conflict", message },
+      });
+      await expect(launch()).rejects.toBeInstanceOf(TemplateLaunchRefusal);
+      const diagnostic = ["armada: template launch refused", { reason, templateId, orgId }];
+      expect(warning.mock.calls).toEqual([diagnostic, diagnostic]);
+    } finally {
+      warning.mockRestore();
+    }
+  },
+);
+
+test.each([
+  ["conflict", new core.VaultError("conflict", "Template launch refused: secret_unavailable.")],
+  [
+    "variable_version_changed",
+    new core.LaunchError("start_failed", "Launch failed.", {
+      cause: new TemplateLaunchRefusal("variable_version_changed", "Check this variable."),
+    }),
+  ],
+  [
+    "skillpack_credential_missing",
+    new core.LaunchError("start_failed", "Launch failed.", {
+      skillFailure: { reason: "skillpack_credential_missing", stage: "credential" },
+    }),
+  ],
+  [
+    "skillpack_install_nonzero",
+    new core.LaunchError("start_failed", "Skillpack installation failed: skillpack_install_nonzero."),
+  ],
+  ["start_failed", new core.LaunchError("start_failed", "Skillpack installation failed: skillpack_unknown.")],
+] as const)("scheduled template admission records the reason %s", async (reason, error) => {
+  const db = createRecordingSql();
+  const result = await createTemplateService(db.sql).command(
+    actor,
+    "launch",
+    { org: orgId, id: templateId, requestKey: "routine:launch-1", skipSkillDefaults: true },
+    {
+      stores: db.stores,
+      scheduled: true,
+      fenceAdmission: async () => {},
+      admitModal: async () => {
+        throw error;
+      },
+    },
+  );
+  expect(db.request).toMatchObject({ state: "failed", reason });
+  expect(result).toMatchObject({ state: "failed", reason, failureCode: error.code });
+});
+
 test("template read and launch paths lock launch_templates FOR SHARE while mutations lock FOR UPDATE", async () => {
-  const { sql, templateLockStatements, markSucceeded } = createRecordingSql();
+  const { sql, stores, templateLockStatements, markSucceeded } = createRecordingSql();
   const service = createTemplateService(sql);
 
   await service.command(actor, "get", { org: orgId, id: templateId });
@@ -188,14 +287,7 @@ test("template read and launch paths lock launch_templates FOR SHARE while mutat
     "launch",
     { org: orgId, id: templateId, requestKey: "launch-1", skipSkillDefaults: true },
     {
-      stores: {
-        credentials: {
-          resolve: async () => ({
-            binding: { credentialId, credentialVersion: 1 },
-            credentials: [],
-          }),
-        },
-      } as never,
+      stores,
       admitModal: async (_actor, _golden, _request, pin) => {
         await pin.revalidate(sql);
         markSucceeded();
