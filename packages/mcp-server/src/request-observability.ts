@@ -13,13 +13,12 @@ export function currentRequestId(): string | undefined {
   return current.getStore()?.id;
 }
 
-/** Keep the outer registration when a viewer or stream dispatches another control request. */
-export function noteControlOperation(operation: string | undefined): void {
+export function noteControlOperation(operation: string | undefined) {
   const request = current.getStore();
   if (request) request.operation ??= operation ?? "unknown";
 }
 
-function bestEffortLog(write: () => void): void {
+function bestEffortLog(write: () => void) {
   try {
     write();
   } catch {

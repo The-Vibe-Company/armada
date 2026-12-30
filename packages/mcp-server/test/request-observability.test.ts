@@ -1,8 +1,9 @@
-import { expect, spyOn, test } from "bun:test";
+import { expect, jest, spyOn, test } from "bun:test";
 
+import { registeredControlRoutes } from "../src/control-routes.ts";
 import { createHandler } from "../src/http.ts";
 import { continueRequest, observeProvider, observeProviderCall, observeRequest } from "../src/request-observability.ts";
-import { defineRoutes, registerRoutes } from "../src/routes.ts";
+import { type ControlRoutes, defineRoutes, registerRoutes } from "../src/routes.ts";
 import { controlMountModule } from "../src/server-mounts.ts";
 import { registerServer } from "../src/server-registration.ts";
 import type { ServerServices } from "../src/server-services.ts";
@@ -40,8 +41,8 @@ test.each([
   }
 });
 
-function mountedHandler(log: (line: string) => void) {
-  const local = defineRoutes("local", {
+const localRoutes = registerRoutes([
+  defineRoutes("local", {
     "probe/{id}": {
       pattern: /^probe\/[^/]+$/,
       methods: ["DELETE"],
@@ -62,9 +63,13 @@ function mountedHandler(log: (line: string) => void) {
         throw new TypeError("private-failure");
       },
     },
-  });
-  const server = registerServer(registerRoutes([local]), [controlMountModule]);
-  const services = { control: {}, options: {}, handlerOptions: { log } } as unknown as ServerServices;
+  }),
+]);
+
+function mountedHandler(log: (line: string) => void, table: ControlRoutes = localRoutes) {
+  const server = registerServer(table, [controlMountModule]);
+  const now = () => new Date("2026-11-17T12:00:00Z");
+  const services = { control: { now }, options: {}, handlerOptions: { log, now } } as unknown as ServerServices;
   const routes = server.assembleServer(services).mounts(() => {});
   return createHandler({ ...services.handlerOptions, routes });
 }
@@ -79,7 +84,7 @@ function throwingSink(lines: string[]) {
 test("a throwing HTTP sink preserves the public response, headers and timing", async () => {
   const lines: string[] = [];
   const handle = mountedHandler(throwingSink(lines));
-  const clock = spyOn(performance, "now").mockReturnValue(42);
+  jest.useFakeTimers();
   try {
     const response = await handle(new Request("https://example.test/api/v1/probe/exact", { method: "POST" }));
     expect(response.status).toBe(201);
@@ -91,7 +96,7 @@ test("a throwing HTTP sink preserves the public response, headers and timing", a
       { event: "http_request", requestId: response.headers.get("x-request-id"), status: 201, durationMs: 0 },
     ]);
   } finally {
-    clock.mockRestore();
+    jest.useRealTimers();
   }
 });
 
@@ -148,16 +153,18 @@ test("a throwing provider sink preserves the original adapter exception", async 
 });
 
 test.each([
-  ["probe/exact", "POST", "probe/exact", 201],
-  ["probe/private-id", "DELETE", "probe/{id}", 202],
-  ["nested", "GET", "nested", 201],
-  ["token/whoami", "GET", "unknown", 405],
-  ["private-route", "PROPFIND", "unknown", 405],
+  ["probe/exact", "POST", "probe/exact", 201, localRoutes],
+  ["probe/private-id", "DELETE", "probe/{id}", 202, localRoutes],
+  ["nested", "GET", "nested", 201, localRoutes],
+  ["token/whoami", "GET", "unknown", 405, localRoutes],
+  ["private-route", "PROPFIND", "unknown", 405, localRoutes],
+  ["token/whoami", "POST", "token/whoami", 401, registeredControlRoutes],
+  ["sandboxes/deadbeef", "DELETE", "sandboxes/{id}", 401, registeredControlRoutes],
 ] as const)(
-  "logs the outer mounted operation for %s without request data",
-  async (route, method, operation, status) => {
+  "logs the outer mounted operation for %s (%s) without request data",
+  async (route, method, operation, status, table) => {
     const lines: string[] = [];
-    const handle = mountedHandler((line) => lines.push(line));
+    const handle = mountedHandler((line) => lines.push(line), table);
     const response = await handle(
       new Request(`https://example.test/api/v1/${route}?key=private-query`, {
         method,
