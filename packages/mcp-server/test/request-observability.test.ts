@@ -1,12 +1,22 @@
-import { expect, jest, spyOn, test } from "bun:test";
+import { describe, expect, jest, spyOn, test } from "bun:test";
 
+import { decryptSecret } from "@armada/core/server";
+import { createTurnDispatchJob } from "../src/account-turn-dispatch.ts";
+import { accountTurnInputDigest, createAccountTurnQueue } from "../src/account-turn-queue.ts";
+import type { Caller } from "../src/caller.ts";
 import { registeredControlRoutes } from "../src/control-routes.ts";
+import { callRestSend } from "../src/control-tool-routes.ts";
+import { createSqlData } from "../src/data.ts";
 import { createHandler } from "../src/http.ts";
+import { createJobsRunner } from "../src/jobs/runner.ts";
+import { createJobsStore } from "../src/jobs/store.ts";
 import { continueRequest, observeProvider, observeProviderCall, observeRequest } from "../src/request-observability.ts";
 import { type ControlRoutes, defineRoutes, registerRoutes } from "../src/routes.ts";
 import { controlMountModule } from "../src/server-mounts.ts";
 import { registerServer } from "../src/server-registration.ts";
 import type { ServerServices } from "../src/server-services.ts";
+import { rowOnlyDatabase } from "./row-only-database.ts";
+import { bunLikeSql, ENCRYPTION_KEY } from "./support.ts";
 
 test.each([
   ["HTTP request", (work: () => Promise<Response>) => observeRequest(work)],
@@ -201,4 +211,132 @@ test.each([
   );
   expect(JSON.parse(lines[0]!)).not.toHaveProperty("artifactDigest");
   expect(lines[0]).not.toContain(value);
+});
+
+describe("accepted operation correlation", () => {
+  const database = rowOnlyDatabase();
+
+  test("a replay and a replacement worker retain the original admitted job", async () => {
+    const { db, people, sharedGoldenId, openaiCredentialId } = await database();
+    const sql = bunLikeSql(db);
+    const id = crypto.randomUUID();
+    await db.query(
+      `insert into sandboxes (id, boat_id, golden_id, org_id, owner_id, harness, status, lifecycle_generation,
+         expires_at, boat_runtime, credential_id, credential_version)
+       values ($1,$1::uuid::text,$2,$3,$4,'codex','ready',7,'infinity',true,$5,1)`,
+      [id, sharedGoldenId, people.org, people.owner, openaiCredentialId],
+    );
+    const caller: Caller = { userId: people.owner, via: "service", orgs: [{ orgId: people.org, role: "member" }] };
+    const context = {
+      caller,
+      data: createSqlData(sql)(caller),
+      now: () => new Date(0),
+      accountTurns: createAccountTurnQueue(sql, ENCRYPTION_KEY),
+      logError() {},
+    };
+    const lines: string[] = [];
+    const log = throwingSink(lines);
+    const handle = mountedHandler(
+      log,
+      registerRoutes([
+        defineRoutes("local", {
+          send: {
+            methods: ["POST"],
+            respond: async (req) => Response.json(await callRestSend(context, await req.json()), { status: 202 }),
+          },
+        }),
+      ]),
+    );
+    const input = { id, request_id: crypto.randomUUID(), prompt: "private-body" };
+    const send = () =>
+      handle(
+        new Request("https://example.test/api/v1/send?key=private-query", {
+          method: "POST",
+          body: JSON.stringify(input),
+        }),
+      );
+    const response = await send();
+    expect(response.status).toBe(202);
+    expect(await response.json()).toMatchObject({ status: "queued", requestId: input.request_id });
+    const requestId = response.headers.get("x-request-id");
+    const replay = await send();
+    expect(replay.status).toBe(202);
+    expect(replay.headers.get("x-request-id")).not.toBe(requestId);
+    const readJob = async () =>
+      (
+        await db.query<{ id: string; input_hash: string; payload_enc: Uint8Array<ArrayBuffer> }>(
+          "select j.id,q.input_hash,j.payload_enc from jobs j join account_turn_queue q using(sandbox_id) where j.sandbox_id=$1",
+          [id],
+        )
+      ).rows;
+    const before = await readJob();
+    expect(before).toHaveLength(1);
+    const { id: operationId, input_hash, payload_enc } = before[0]!;
+    expect(input_hash).toBe(accountTurnInputDigest(input));
+    expect(JSON.parse(await decryptSecret(payload_enc, ENCRYPTION_KEY))).toEqual({ requestId: input.request_id });
+
+    const started = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const owners: (string | undefined)[] = [];
+    const handler = createTurnDispatchJob(
+      sql,
+      ENCRYPTION_KEY,
+      async () => ({
+        id,
+        requestId: input.request_id,
+        promptId: "delivered",
+        conversationId: "history",
+        status: "running",
+      }),
+      () => 0,
+    );
+    const worker = () =>
+      createJobsRunner(
+        createJobsStore(sql, ENCRYPTION_KEY),
+        {
+          turn_dispatch: {
+            ...handler,
+            async run(job, context) {
+              owners.push(job.lease_owner);
+              if (job.lease_epoch === "1") {
+                started.resolve();
+                await release.promise;
+                return { status: "done", outcome: { private: "private-result" } };
+              }
+              return handler.run(job, context);
+            },
+          },
+        },
+        log,
+        () => () => {},
+      );
+    const tick = new AbortController().signal;
+    const first = worker();
+    expect(await first.reconcileOne(tick)).toBe(true);
+    await started.promise;
+    try {
+      await db.query("update jobs set lease_until='-infinity' where id=$1", [operationId]);
+      const replacement = worker();
+      expect(await replacement.reconcileOne(tick)).toBe(true);
+      await replacement.drain();
+    } finally {
+      release.resolve();
+      await first.drain();
+    }
+    expect(owners).toHaveLength(2);
+    expect(owners[0]).not.toBe(owners[1]);
+    expect(await readJob()).toEqual(before);
+    expect(await context.accountTurns.status(caller, id, input.request_id)).toEqual({ nativePromptId: "delivered" });
+    const key = { operationId, generation: "7" };
+    expect(lines.map((line) => JSON.parse(line))).toMatchObject([
+      { event: "job_admitted", requestId, ...key },
+      { event: "http_request", requestId },
+      { event: "http_request", requestId: replay.headers.get("x-request-id") },
+      { event: "job_attempt", ...key, leaseEpoch: "1" },
+      { event: "job_attempt", ...key, leaseEpoch: "2" },
+      { event: "job_committed", ...key, leaseEpoch: "2", outcome: "done", turnOutcome: "admitted" },
+      { event: "job_uncommitted", ...key, leaseEpoch: "1", outcome: "stale" },
+    ]);
+    for (const value of ["private", input.request_id, input_hash]) expect(lines.join("")).not.toContain(value);
+  });
 });
