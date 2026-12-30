@@ -108,7 +108,6 @@ export async function followLaunch(
   now: () => number = Date.now,
 ): Promise<FollowedLaunch> {
   if (hasUnkeyedAttempt) return { state: "unknown", since: now() };
-  // Capture the original array order and optional fields before the first asynchronous delivery.
   const request = structuredClone(args);
   const client = { ...options };
   const launch = (): Promise<{ id: string }> => launchSandbox(client, request);
@@ -116,11 +115,14 @@ export async function followLaunch(
     key: request.idempotencyKey,
     now,
     launch,
-    recover: async () => {
+    recover: async (since) => {
+      const timeoutMs = (client.timeoutMs ?? LAUNCH_TIMEOUT_MS) - Math.max(0, now() - since);
+      if (timeoutMs <= 0) return null;
       try {
-        return (await launch()).id;
+        return (await launchSandbox({ ...client, timeoutMs }, request)).id;
       } catch (error) {
-        if (!unknownOutcome(error)) throw error;
+        // Replay preflight can fail before the receipt lookup. Only a confirmed sandbox resolves the original request.
+        if (!(error instanceof ControlError)) throw error;
         return null;
       }
     },
@@ -132,14 +134,14 @@ async function confirmLaunch(deps: {
   now: () => number;
   key: string;
   launch: () => Promise<{ id: string }>;
-  recover: () => Promise<string | null>;
+  recover: (since: number) => Promise<string | null>;
 }): Promise<FollowedLaunch> {
   const since = deps.now();
   try {
     return { state: "started", id: (await deps.launch()).id };
   } catch (error) {
     if (!isUuid(deps.key) || !unknownOutcome(error)) throw error;
-    const id = await deps.recover();
+    const id = await deps.recover(since);
     return id ? { state: "started", id } : { state: "unknown", since };
   }
 }

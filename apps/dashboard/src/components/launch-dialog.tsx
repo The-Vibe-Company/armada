@@ -260,6 +260,7 @@ export function LaunchStart(
       };
   const fallbackId = fallback.id;
   const [selected, setSelected] = useState(fallbackId);
+  const snapshotKey = useRef<LaunchKey | null>(null);
   const [formKey, setFormKey] = useState(fallbackId);
   const selectedTarget = useRef(fallback);
   const startRoot = useRef<HTMLDivElement>(null);
@@ -547,6 +548,7 @@ export function LaunchStart(
         ) : (
           <LaunchForm
             key={formKey}
+            snapshotKey={snapshotKey}
             viewer={options?.viewerId}
             goldenId={target.sourceId ?? target.id}
             golden={target.golden}
@@ -596,6 +598,7 @@ export function LaunchStart(
 
 /** Mounted with the dialog, so every opening starts from the defaults. */
 function LaunchForm({
+  snapshotKey,
   viewer,
   goldenId,
   golden,
@@ -623,7 +626,7 @@ function LaunchForm({
   onTask,
   launchBlockedReason,
   loadingError,
-}: LaunchProps & { viewer: string | undefined; goldenId: string }) {
+}: LaunchProps & { snapshotKey: React.RefObject<LaunchKey | null>; viewer: string | undefined; goldenId: string }) {
   const id = useId();
   const offeredHarnesses = (harnesses ?? HARNESSES).filter((id) => runtimeHarnessSupported(provider, id));
   const [harness, setHarness] = useState<Harness>(
@@ -724,7 +727,7 @@ function LaunchForm({
             ? launchFromDockerSnapshot
             : (previous, data) => {
                 // Only a submission can advance identity. Reading FormData while editing must not discard a retry key.
-                launchKey.current = snapshotSubmission(launchKey.current, data);
+                snapshotKey.current = snapshotSubmission(snapshotKey.current, data);
                 return launchFromGolden(previous, data);
               }
         }

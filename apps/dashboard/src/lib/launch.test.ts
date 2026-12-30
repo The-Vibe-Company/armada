@@ -522,3 +522,57 @@ test("a missing or invalid key cannot authorize even the first request", async (
   }
   expect(sent).toHaveLength(0);
 });
+
+for (const status of [404, 409]) {
+  test(`a ${status} refusal is definite only on first delivery`, async () => {
+    const sent: unknown[] = [];
+    const refused = answering(
+      { error: { code: status === 404 ? "not_found" : "conflict", message: "Preflight failed." } },
+      status,
+      sent,
+    );
+    await expect(followLaunch(refused, args, false)).rejects.toMatchObject({ status });
+    expect(sent).toHaveLength(1);
+    let calls = 0;
+    const fetcher = (async (url, init) => {
+      if (++calls === 1) {
+        sent.push(JSON.parse(String(init?.body)));
+        throw new Error("Lost after admission");
+      }
+      return refused.fetch(url, init);
+    }) as typeof fetch;
+    expect(await followLaunch({ ...refused, fetch: fetcher }, args, false)).toMatchObject({ state: "unknown" });
+    expect(calls).toBe(2);
+    expect(sent[1]).toMatchObject({ idempotencyKey: KEY });
+    expect(sent[2]).toEqual(sent[1]);
+  });
+}
+
+for (const exhausted of [true, false]) {
+  test(exhausted ? "a timed-out first delivery skips replay" : "replay aborts at the original deadline", async () => {
+    jest.useFakeTimers();
+    try {
+      const pending = Promise.withResolvers<AbortSignal>();
+      let calls = 0;
+      const fetcher = (async (_url, init) => {
+        if (++calls === 1 && !exhausted) {
+          jest.advanceTimersByTime(LAUNCH_TIMEOUT_MS - 10);
+          throw new Error("Reply lost");
+        }
+        if (calls === 2 && exhausted) throw new Error("Extra request");
+        pending.resolve(init!.signal!);
+        return new Promise<Response>(() => {});
+      }) as typeof fetch;
+      const result = followLaunch({ ...answering(null), fetch: fetcher }, args, false, () => Date.now());
+      const signal = await pending.promise;
+      jest.advanceTimersByTime((exhausted ? LAUNCH_TIMEOUT_MS : 10) - 1);
+      expect(signal.aborted).toBe(false);
+      jest.advanceTimersByTime(1);
+      expect(signal.aborted).toBe(true);
+      expect(await result).toMatchObject({ state: "unknown" });
+      expect(calls).toBe(exhausted ? 1 : 2);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+}
