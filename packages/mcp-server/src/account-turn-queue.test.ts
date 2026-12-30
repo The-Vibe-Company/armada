@@ -17,6 +17,7 @@ import {
   type DispatchTurn,
   dispatchAccountTurn,
 } from "./account-turn-dispatch.ts";
+import { dispatchTurn } from "./account-turn-execute.ts";
 import { createAccountTurnQueue } from "./account-turn-queue.ts";
 import type { Caller } from "./caller.ts";
 import { createSqlData } from "./data.ts";
@@ -971,6 +972,37 @@ test("a lost queue reply ends the send and identical replay finds the committed 
   expect(await retry.send(input)).toMatchObject({ status: "queued", requestId: input.request_id });
   expect(retry.calls).toEqual(["accept"]);
   expect((await sql.query("select kind from jobs")).rows).toEqual([{ kind: "turn_dispatch" }]);
+});
+
+test("claimed delivery rechecks visibility and forwards the same claim to Docker without another acceptance", async () => {
+  const input = { id: ids[0]!, request_id: requests[0]!, prompt: "next" };
+  await sql.query("update sandboxes set provider='docker' where id=$1", [input.id]);
+  const { context, send, calls } = sendFixture();
+  expect(await send(input)).toMatchObject({ status: "queued" });
+  const claim = await claimTurn(input.request_id);
+  expect(await admitClaimedAccountTurn(sql, claim)).toMatchObject({ caller });
+  const receipt = turnReceipt(input, "docker-turn");
+  const delivery: ToolContext = {
+    ...context,
+    dockerControls: {
+      async invoke(actor, name, args, queued) {
+        calls.push(name);
+        expect(actor).toEqual(caller);
+        expect(args).toEqual(input);
+        expect(queued?.claim).toBe(claim);
+        return { handled: true, result: receipt };
+      },
+    },
+  };
+  expect(await dispatchTurn(delivery, input, claim)).toEqual(receipt);
+  expect(calls).toEqual(["accept", "send"]);
+  await sql.query("delete from members where user_id=$1", [owner]);
+  try {
+    await expect(dispatchTurn(delivery, input, claim)).rejects.toMatchObject({ code: "not_found" });
+    expect(calls).toEqual(["accept", "send"]);
+  } finally {
+    await sql.query("insert into members values($1,$2,'member')", [org, owner]);
+  }
 });
 
 test("a send ineligible for the account queue reaches Docker directly and still requires a complete receipt", async () => {
