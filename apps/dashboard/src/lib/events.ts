@@ -238,19 +238,9 @@ export function parseAttentionPage(value: unknown, limit: number) {
     if (event.promptId?.trim() === "" || event.conversationId?.trim() === "") return null;
     ids.add(event.id);
     if (event.kind === "other") {
-      if (
-        !raw.type ||
-        raw.type !== event.type ||
-        event.type === "event_truncated" ||
-        event.type === "context_truncated"
-      )
-        return null;
+      if (!raw.type || raw.type !== event.type || event.type === "context_truncated") return null;
     } else if (typeof raw.text !== "string") return null;
-    if (
-      event.kind === "prompt" &&
-      (raw.reason !== event.reason || (!event.promptId && !event.text) || event.text.endsWith("… [truncated]"))
-    )
-      return null;
+    if (event.kind === "prompt" && (raw.reason !== event.reason || (!event.promptId && !event.text))) return null;
     if (
       event.kind === "message" &&
       (raw.partial !== event.partial ||

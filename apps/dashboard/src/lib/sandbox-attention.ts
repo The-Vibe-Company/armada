@@ -22,6 +22,7 @@ const EXPIRY_WARNING_SECONDS = 30 * 60;
 
 /** A prompt longer than this is not carried to the page for a one-click resend: it is resent from its conversation. */
 const RESEND_MAX_CHARS = 16_000;
+const PREVIEW_SUFFIX = "… [truncated]";
 
 /** What a one-click "Continue" sends to an agent that finished without reporting an outcome. */
 export const CONTINUE_PROMPT =
@@ -55,7 +56,8 @@ export function summarizeEvents(events: readonly ChatEvent[], currentConversatio
       status = item.status;
       reason = item.reason ?? null;
       promptId = item.promptId ?? null;
-      const text = item.text.trim();
+      const preview = item.text.length >= 15_999 + PREVIEW_SUFFIX.length && item.text.endsWith(PREVIEW_SUFFIX);
+      const text = preview ? "" : item.text.trim();
       prompt = text && text.length <= RESEND_MAX_CHARS ? text : null;
       hasFinalReply = false;
     } else if (
@@ -329,7 +331,8 @@ async function readRuntimeHistory(logs: Logs, sandbox: AttentionSandbox) {
   if (newest === null || oldest === null || oldest > newest) return null;
   const span = newest - oldest + 1n;
   if (span < first.events.length || span > PAGE_LIMIT) return null;
-  if (first.hasMore !== oldest > 1n) return null;
+  const hasOlderEntries = oldest > 1n;
+  if (first.hasMore !== hasOlderEntries) return null;
   if (!first.hasMore) return first;
 
   // WARNING: Only the server can deduplicate across pages before filtering private events.
@@ -358,6 +361,37 @@ async function readRuntimeHistory(logs: Logs, sandbox: AttentionSandbox) {
   return full;
 }
 
+const MAX_UTF8_BYTES_PER_CODE_UNIT = 3;
+function ambiguousLoss(
+  page: NonNullable<ReturnType<typeof parseAttentionPage>>,
+  conversation: string | undefined,
+  turn: TurnSummary,
+) {
+  const { events } = page;
+  const markers = events.filter((e) => e.kind === "other" && e.type === "event_truncated");
+  if (!markers.length) return false;
+  if (page.source !== "armada-runtime") return true;
+  const prompts = new Map(events.filter((e) => e.kind === "prompt").map((e) => [e.promptId, e.conversationId]));
+  return markers.some((event) => {
+    if (event.kind !== "other" || !event.promptId || !event.conversationId || !isRecord(event.data)) return true;
+    const data = event.data;
+    if (
+      (data.originalKind !== "message" && data.originalKind !== "other" && data.originalKind !== "steer") ||
+      typeof data.bytes !== "number" ||
+      !Number.isSafeInteger(data.bytes) ||
+      data.bytes * MAX_UTF8_BYTES_PER_CODE_UNIT <= 262_144 ||
+      (data.terminal !== undefined && (data.terminal !== true || data.originalKind !== "message")) ||
+      Object.keys(data).some((key) => !["originalKind", "bytes", "terminal"].includes(key))
+    )
+      return true;
+    if (conversation && event.conversationId !== conversation) return false;
+    return (
+      prompts.get(event.promptId) !== event.conversationId ||
+      (turn.promptId === event.promptId && (data.terminal === true || data.originalKind !== "message"))
+    );
+  });
+}
+
 export async function readAttentionTurn(logs: Logs, sandbox: AttentionSandbox) {
   if (!needsAttentionTurn(sandbox)) return null;
   const { id } = sandbox;
@@ -368,6 +402,7 @@ export async function readAttentionTurn(logs: Logs, sandbox: AttentionSandbox) {
       : await readForwardHistory(logs, id, false);
   if (!page || sandbox.conversation_ids.at(-1) !== conversation) return null;
   const turn = summarizeEvents(page.events, conversation);
+  if (ambiguousLoss(page, conversation, turn)) return null;
   const prompt = page.threadStatus?.prompt;
   if (
     (sandbox.status === "running" || sandbox.status === "ready") &&

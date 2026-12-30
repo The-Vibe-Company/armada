@@ -345,7 +345,6 @@ describe("authorized attention history", () => {
       { olderCursor: "ar1_box_0" },
       { cursor: "ar1_box_501" },
       { events: [interrupted, interrupted] },
-      { events: [{ ...interrupted, text: "Resume… [truncated]" }] },
       { events: [interrupted, { id: "m", at: 2, kind: "message", text: "text", tools: [] }] },
       { events: [interrupted, { id: "m", at: 2, kind: "message", text: "text", partial: true, tools: [null] }] },
       { events: [interrupted, { id: "m", at: 2, kind: "other", type: "context_truncated" }] },
@@ -433,6 +432,64 @@ describe("authorized attention history", () => {
     expect(view).toEqual(sandboxAttention(box, expected, NOW));
     return { view, prior: prior.cost, current: current.cost };
   }
+
+  const marker = {
+    kind: "other",
+    type: "event_truncated",
+    id: "m",
+    at: 2,
+    promptId: "b",
+    conversationId: "current",
+    data: { originalKind: "message", bytes: 270147 },
+  } satisfies ChatEvent;
+
+  test("scoped journal loss on an independent turn preserves all later banner decisions", async () => {
+    const previous = { ...queued, status: "finished" } as const;
+    for (const status of ["interrupted", "finished", "failed", "running"] as const) {
+      const prompt = { ...interrupted, status, ...(status === "failed" ? { reason: "usage_limit" } : {}) };
+      const events = [previous, marker, prompt];
+      const { view } = await compare(events);
+      if (status === "interrupted") expect(view.resend).toBe("Resume");
+      if (status === "finished") expect(view.attention).toBe("unconcluded");
+      if (status === "failed") expect(view.state.failure?.title).toBe("Usage limit reached");
+      if (status === "running") {
+        const turn = await readAttentionTurn(reader(events).logs, box);
+        expect(sandboxAttention({ ...box, expires_at: "2026-11-10T12:05:00Z" }, turn, NOW).attention).toBe("expiring");
+      }
+    }
+    const old = { ...marker, conversationId: "old", promptId: "a" };
+    const diagnostic = { ...marker, data: { ...marker.data, originalKind: "other" } };
+    expect((await compare([previous, diagnostic, interrupted])).view.resend).toBe("Resume");
+    expect((await compare([old, ...notes(500), interrupted])).view.resend).toBe("Resume");
+    expect((await compare([previous, interrupted, marker])).view.resend).toBe("Resume");
+  });
+
+  test("a scoped nonterminal message cannot replace a prompt, but ambiguous markers block recovery", async () => {
+    const scoped = { ...marker, promptId: "a" };
+    expect((await compare([interrupted, scoped])).view.resend).toBe("Resume");
+    for (const damage of [
+      { conversationId: undefined },
+      { promptId: undefined },
+      { promptId: "unknown" },
+      { data: { ...marker.data, originalKind: "prompt" } },
+      { data: { ...marker.data, bytes: 100 } },
+      { data: { ...marker.data, terminal: true } },
+      { data: { ...marker.data, contextTruncated: true } },
+    ]) {
+      const page = { ...valid, events: [interrupted, { ...scoped, ...damage }] };
+      expect(await readAttentionTurn(async () => page, box)).toBeNull();
+    }
+  });
+
+  test("a literal suffix is safe but a journal preview cannot be resent even after whitespace trimming", async () => {
+    const literal = "Resume… [truncated]";
+    expect((await compare([{ ...interrupted, text: literal }])).view.resend).toBe(literal);
+    for (const size of [15999, 16000]) {
+      const text = " ".repeat(size - 1) + "x… [truncated]";
+      const turn = await readAttentionTurn(reader([{ ...interrupted, text }]).logs, box);
+      expect(sandboxAttention(box, turn, NOW).resend).toBeNull();
+    }
+  });
 
   test("one dense page avoids re-inspecting large records at the old soft byte limit", async () => {
     const { view, prior, current } = await compare([interrupted, ...notes(3, 132000)]);
