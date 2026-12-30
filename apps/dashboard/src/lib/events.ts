@@ -253,9 +253,3 @@ export function parseAttentionPage(page: ReturnType<typeof readLogsOperation.out
   }
   return { ...page, events };
 }
-
-export function attentionSequence(cursor: string | null, id: string) {
-  if (!cursor || cursor.length > `ar1_${id}_${Number.MAX_SAFE_INTEGER}`.length) return null;
-  const sequence = runtimeCursorSequence(cursor, id);
-  return sequence !== null && sequence > 0n && sequence <= Number.MAX_SAFE_INTEGER ? sequence : null;
-}

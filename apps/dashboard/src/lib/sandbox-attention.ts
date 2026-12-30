@@ -2,13 +2,7 @@ import type { PromptStatus, Sandbox, SandboxStatus } from "@armada/core";
 import { describeSandboxFailure, isRecord } from "@armada/core";
 import { capabilities } from "@armada/core/machine-capabilities";
 import { projectChat } from "./chat.ts";
-import {
-  attentionSequence,
-  type ChatEvent,
-  conversationReadDirection,
-  isActiveStatus,
-  parseAttentionPage,
-} from "./events.ts";
+import { type ChatEvent, conversationReadDirection, isActiveStatus, parseAttentionPage } from "./events.ts";
 import { describeFailure } from "./failure.ts";
 import type { sandboxGateway } from "./gateway.ts";
 import { formatDuration, readLifecycle } from "./lifecycle.ts";
@@ -23,9 +17,10 @@ const EXPIRY_WARNING_SECONDS = 30 * 60;
 const RESEND_MAX_CHARS = 16_000;
 const PREVIEW_SUFFIX = "… [truncated]";
 function couldBePreview(text: string) {
+  if (text.includes("[REDACTED]")) return true;
   if (!text.endsWith(PREVIEW_SUFFIX)) return false;
   const prefix = text.slice(0, -PREVIEW_SUFFIX.length);
-  if (prefix.length === 15_999 || prefix.length === 16_000 || prefix.includes("[REDACTED]")) return true;
+  if (prefix.length === 15_999 || prefix.length === 16_000) return true;
   try {
     return JSON.stringify(JSON.parse(prefix)) === prefix;
   } catch {
@@ -328,22 +323,29 @@ function needsRecoveryProof(turn: TurnSummary) {
 }
 
 const MAX_UTF8_BYTES_PER_CODE_UNIT = 3;
-function ambiguousLoss(
-  page: NonNullable<ReturnType<typeof parseAttentionPage>>,
-  conversation: string | undefined,
-  turn: TurnSummary,
-) {
+function ambiguousHistory(page: NonNullable<ReturnType<typeof parseAttentionPage>>, ids: string[], turn: TurnSummary) {
   const { events } = page;
-  if (!events.some((e) => e.kind === "other" && e.type === "event_truncated")) return false;
-  if (page.source !== "armada-runtime") return true;
-  const key = (e: ChatEvent) => JSON.stringify([e.conversationId, e.promptId]);
+  const conversation = ids.at(-1);
+  const known = new Set(ids);
+  const key = (e: ChatEvent) => JSON.stringify([e.conversationId, e.promptId, e.promptId ? null : e.id]);
   const prompts = new Map<string, number>();
-  events.forEach((e, i) => {
-    if (e.kind === "prompt") prompts.set(key(e), i);
-  });
+  let selected = false;
+  for (const [index, event] of events.entries()) {
+    if (event.kind !== "prompt") continue;
+    const owner = key(event);
+    if (conversation && event.conversationId && !known.has(event.conversationId)) {
+      if (selected && !prompts.has(owner)) return true;
+    } else if (
+      (!event.conversationId || event.conversationId === conversation) &&
+      (event.promptId ?? null) === turn.promptId
+    )
+      selected = true;
+    prompts.set(owner, index);
+  }
   return events.some((event, position) => {
     if (event.kind !== "other" || event.type !== "event_truncated") return false;
-    if (!event.promptId || !event.conversationId || !isRecord(event.data)) return true;
+    if (page.source !== "armada-runtime" || !event.promptId || !event.conversationId || !isRecord(event.data))
+      return true;
     const data = event.data;
     if (
       (data.originalKind !== "message" && data.originalKind !== "other" && data.originalKind !== "steer") ||
@@ -376,40 +378,16 @@ export function createAttentionReader({
     return parsePage(value, MAX_LOG_PAGES * PAGE_LIMIT);
   }
 
-  async function readRuntimeHistory(logs: Logs, sandbox: AttentionSandbox) {
-    const { id } = sandbox;
+  async function readRuntimeHistory(logs: Logs, id: string) {
     const raw = await logs(id, null, { direction: "backward", limit: PAGE_LIMIT, maxBytes: 1_048_576 });
     const first = parsePage(raw, PAGE_LIMIT);
     if (first?.source !== "armada-runtime") return null;
-    if (!first.events.length && first.cursor === null && !first.olderCursor && !first.hasMore) return first;
-    const newest = attentionSequence(first.cursor, id);
-    const oldest = attentionSequence(first.olderCursor ?? null, id);
-    if (newest === null || oldest === null || oldest > newest) return null;
-    const span = newest - oldest + 1n;
-    if (span < first.events.length || span > PAGE_LIMIT) return null;
-    const hasOlderEntries = oldest > 1n;
-    if (first.hasMore !== hasOlderEntries) return null;
+    if (first.cursor === null && first.olderCursor === undefined) return first;
+    if (!first.cursor?.trim() || !first.olderCursor?.trim()) return null;
     if (!first.hasMore && first.threadStatus?.statusMessage !== INCOMPLETE_PROMPT) return first;
-
-    // WARNING: Only the server can deduplicate across pages before filtering private events.
+    // WARNING: Only the server can deduplicate before filtering and resolve public prompt IDs for the entire read.
     const full = await readForwardHistory(logs, id, true);
-    if (full?.source !== first.source || full.olderCursor !== undefined) return null;
-    const end = attentionSequence(full.cursor, id);
-    if (end === null || end < newest || end < full.events.length) return null;
-    const unknownPrompt = (e: ChatEvent) =>
-      e.kind === "prompt" && e.conversationId && !sandbox.conversation_ids.includes(e.conversationId);
-    if (end > newest && full.events.some(unknownPrompt)) return null;
-    if (end === newest) {
-      const tail = new Map(first.events.map((event) => [event.id, event]));
-      for (const event of full.events) {
-        const observed = tail.get(event.id);
-        if (!observed) continue;
-        if (JSON.stringify(observed) !== JSON.stringify(event)) return null;
-        tail.delete(event.id);
-      }
-      if (tail.size) return null;
-    }
-    return full;
+    return full?.source === first.source && full.cursor?.trim() && full.olderCursor === undefined ? full : null;
   }
 
   return async function readAttentionTurn(logs: Logs, sandbox: AttentionSandbox) {
@@ -418,12 +396,13 @@ export function createAttentionReader({
     const conversation = sandbox.conversation_ids.at(-1);
     const page =
       conversationReadDirection(sandbox, "history") === "backward"
-        ? await readRuntimeHistory(logs, sandbox)
+        ? await readRuntimeHistory(logs, id)
         : await readForwardHistory(logs, id, false);
     if (!page || sandbox.conversation_ids.at(-1) !== conversation) return null;
     const turn = summarizeEvents(page.events, conversation);
-    if (ambiguousLoss(page, conversation, turn)) return null;
-    if (page.threadStatus?.statusMessage === INCOMPLETE_PROMPT && needsRecoveryProof(turn)) return null;
+    if (turn.status === "failed" && !isRecoverableReason(turn.reason)) return turn;
+    if (ambiguousHistory(page, sandbox.conversation_ids, turn)) return null;
+    if (page.threadStatus?.statusMessage === INCOMPLETE_PROMPT && turn.status !== "running") return null;
     const prompt = page.threadStatus?.prompt;
     if (
       (sandbox.status === "running" || sandbox.status === "ready") &&

@@ -1214,18 +1214,25 @@ test("direct server actions, relay tickets and SandboxAttention refuse durable/u
     if (canRelay) expect((await mintRelayTicket(firstId, { mode: "pty" })).ok).toBe(true);
   }
 
-  recordFetch(() =>
-    Response.json({
-      events: [{ ...baseEvent, text: "hi", status: "interrupted" }],
-      source: "armada-runtime",
-      cursor: `ar1_${firstId}_1`,
-      olderCursor: `ar1_${firstId}_1`,
-      hasMore: false,
-    }),
-  );
+  const page = { source: "armada-runtime", cursor: "frontier", olderCursor: "start", hasMore: false };
+  const event = { ...baseEvent, text: "hi", status: "interrupted" };
+  recordFetch(() => Response.json({ ...page, events: [event] }));
   type Att = Parameters<typeof SandboxAttention>[0]["sandbox"];
   const att = (durableBacking: "durable" | "ordinary") =>
     ({ ...dockerRow(), publicStatus: "ready", durableBacking }) as unknown as Att;
   expect(renderHtml(await SandboxAttention({ sandbox: att("durable"), viewer }))).not.toContain("Send it again");
   expect(renderHtml(await SandboxAttention({ sandbox: att("ordinary"), viewer }))).toContain("Send it again");
+  const task_outcome = { state: "ready", prUrl: "https://github.com/acme/web/pull/42" };
+  const sandbox = { ...att("ordinary"), task_outcome };
+  const prompt = { state: "running", promptId: "next", conversationId: "c1", reason: null };
+  const threadStatus = { status: "running", statusMessage: null, prompt, usage: null };
+  const failed = { ...event, status: "failed", reason: "authentication_failed" };
+  for (const metadata of [{ threadStatus }, { runtimeFailure: { status: "failed", reason: "runtime_failure" } }]) {
+    recordFetch(() => Response.json({ ...page, events: [failed], ...metadata }));
+    const html = renderHtml(await SandboxAttention({ sandbox, viewer }));
+    expect(html).toContain("Authentication failed");
+    expect(html).not.toContain("Ready to merge");
+  }
+  recordFetch(() => Response.json({ ...page, events: [event], threadStatus }));
+  expect(renderHtml(await SandboxAttention({ sandbox, viewer }))).not.toMatch(/Ready to merge|Send it again/);
 });

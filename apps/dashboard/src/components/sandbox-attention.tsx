@@ -45,7 +45,7 @@ export async function SandboxAttention({
   }
   const diagnostic = sandbox.status === "failed" ? await startupFailure : null;
   const dockerReason = diagnostic?.reason ?? (diagnostic?.oomKilled ? "oom_killed" : undefined);
-  const view = sandboxAttention(sandbox, turn, new Date());
+  const view = sandboxAttention(gateway && !turn ? { ...sandbox, task_outcome: null } : sandbox, turn, new Date());
   let title: string | null = null;
   let detail: string | null = null;
   let action: React.ReactNode = null;

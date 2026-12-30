@@ -25,14 +25,6 @@ const turn = (status: TurnSummary["status"], reason: string | null = null) =>
   }) satisfies TurnSummary;
 
 describe("summarizeEvents", () => {
-  test.each([
-    [15999, null],
-    [16000, null],
-    [16001, "x… [truncated]"],
-  ] as const)("raw preview boundary %i before trimming", (size, expected) => {
-    const text = " ".repeat(size - 1) + "x… [truncated]";
-    expect(summarizeEvents([{ kind: "prompt", status: "interrupted", text, at: 1, id: "p" }]).prompt).toBe(expected);
-  });
   test("keeps the latest turn's prompt, status and reason", () => {
     const events: ChatEvent[] = [
       { id: "1", at: 1, kind: "prompt", text: "First", status: "finished", promptId: "p1" },
@@ -326,8 +318,9 @@ describe("authorized attention history", () => {
       { hasMore: undefined },
       { hasMore: "false" },
       { source: undefined },
-      ...[null, " ", "ar1_other_2", "ar1_box_501"].map((cursor) => ({ cursor })),
-      ...[undefined, "ar1_box_3", "ar1_box_2", "ar1_box_0"].map((olderCursor) => ({ olderCursor })),
+      ...[null, " ", 42, undefined].map((cursor) => ({ cursor })),
+      ...[undefined, "", " ", 42].map((olderCursor) => ({ olderCursor })),
+      { events: [interrupted, ...notes(500)] },
       { events: [interrupted, interrupted] },
       { events: [interrupted, { id: "m", at: 2, kind: "message", text: "text", tools: [] }] },
       { events: [interrupted, { id: "m", at: 2, kind: "message", text: "text", partial: true, tools: [null] }] },
@@ -475,15 +468,18 @@ describe("authorized attention history", () => {
     expect((await compare([...events, old])).view.resend).toBe("Resume");
     expect((await compare([old, ...events])).view.resend).toBe("Resume");
   });
-  test("a 132k tab JSON preview and its identical literal cannot be distinguished", async () => {
+  test("raw 15999/16000 previews, redacted markers and compacted 132k tab JSON are ambiguous", async () => {
     for (const [text, expected] of [
       ['{"task":"resume"}… [truncated]', null],
       ["Resume… [truncated]", "Resume… [truncated]"],
+      [" ".repeat(15994) + "Resume… [[REDACTED]]", null],
       [" ".repeat(15999) + "… [truncated]", null],
+      [" ".repeat(15998) + "x… [truncated]", null],
       [" ".repeat(15999) + "x… [truncated]", null],
       [" ".repeat(16000) + "x… [truncated]", "x… [truncated]"],
     ] as const) {
       const turn = await readAttentionTurn(reader([{ ...interrupted, text }]).logs, box);
+      expect(turn?.prompt).toBe(expected);
       expect(sandboxAttention(box, turn, NOW).resend).toBe(expected);
     }
   });
@@ -573,13 +569,14 @@ describe("authorized attention history", () => {
     expect(sandboxAttention(box, turn, NOW).resend).toBeNull();
   });
 
-  test("only a complete confirmation at the same or a newer position can support recovery", async () => {
+  test("confirmation requires explicit completion within the aggregate count limit", async () => {
     for (const damage of [
       { hasMore: true },
       { cursor: null },
-      { cursor: "ar1_box_1" },
+      { hasMore: undefined },
+      { events: [interrupted, ...notes(50000)] },
       { events: [interrupted, null] },
-      { events: [{ ...interrupted, text: "changed" }] },
+      { source: undefined },
       { truncated: true },
     ]) {
       const tail = { ...valid, olderCursor: "ar1_box_2", hasMore: true };
@@ -596,6 +593,26 @@ describe("authorized attention history", () => {
     ).toBeNull();
   });
 
+  test("complete history owns newly published prompt IDs at an unchanged opaque cursor", async () => {
+    const failed = { ...interrupted, status: "failed", reason: "authentication_failed" } as const;
+    const history = notes(500);
+    for (const event of [interrupted, failed]) {
+      const published = { ...event, promptId: "public" };
+      const tail = { ...valid, cursor: "ar1_box_50001", events: [...history.slice(1), event], hasMore: true };
+      const full = { ...tail, hasMore: false, olderCursor: undefined, events: [...history, published] };
+      const turn = await readAttentionTurn(async (_, __, options) => (options?.all ? full : tail), box);
+      expect(turn).toMatchObject({ promptId: "public", status: event.status, prompt: "Resume" });
+      const view = sandboxAttention(box, turn, NOW);
+      if (event.status === "failed") expect(view.state.failure?.title).toBe("Authentication failed");
+      else expect(view.resend).toBe("Resume");
+    }
+  });
+  test("only a newer unknown prompt invalidates the selected conversation", async () => {
+    const other = { ...queued, conversationId: "new" };
+    const late = { ...other, id: "late", status: "finished" } as const;
+    expect(await readAttentionTurn(reader([interrupted, other]).logs, box)).toBeNull();
+    expect((await compare([other, interrupted, late])).view.resend).toBe("Resume");
+  });
   test("a newly observed conversation during confirmation cannot revive the previous resend", async () => {
     const { logs } = reader([interrupted, ...notes(600)], [{ ...queued, conversationId: "new" }]);
     expect(await readAttentionTurn(logs, box)).toBeNull();
