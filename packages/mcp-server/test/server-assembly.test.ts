@@ -1,6 +1,9 @@
 import { expect, test } from "bun:test";
 import { createMemoryAuthStore, generateToken, sha256Hex } from "@armada/auth";
 import { createProviderRegistry } from "@armada/core";
+import { handleControlRequest } from "../src/control.ts";
+import { createQueuedSandboxDispatch, dispatchControlCommand } from "../src/control-dispatch.ts";
+import { createHandler } from "../src/http.ts";
 import { createLangfuse } from "../src/langfuse.ts";
 import { createMcpSandboxProviderResolver } from "../src/mcp-sandbox-provider.ts";
 import { assembleServer, controlRoutes } from "../src/modules.ts";
@@ -76,6 +79,107 @@ test("control mounts dispatch only their own registered routes, including nested
   expect(await send("probe/123")).toEqual({ route: "probe/123", orgs: [{ orgId: "selected", role: "member" }] });
   expect(await send("nested")).toEqual({ exact: true });
   expect(await send("token/whoami")).toMatchObject({ error: { code: "unknown_route" } });
+});
+
+test("worker planning supplies the registered commands and keeps patterns HTTP-only", async () => {
+  const local = defineRoutes("local", {
+    "sandbox/send": ({ body, caller }) => ({ prompt: body.prompt, userId: caller.userId }),
+    "sandbox/{id}": { pattern: /^sandbox\/[^/]+$/, methods: ["POST"], handler: () => "pattern" },
+  });
+  let worker: Parameters<LaneFactory>[0] | undefined;
+  const server = registerServer([
+    ({ workers }) =>
+      workers.managed.set("probe", (context) => {
+        worker = context;
+        return undefined;
+      }),
+    ({ routes }) => routes.push(local),
+  ]);
+  server.assembleServer({ control: {}, options: {} } as ServerServices).planWorkers();
+  if (!worker) throw new Error("Worker was not planned.");
+  const { control, controlRoutes: workerRoutes } = worker;
+  expect(workerRoutes).toBe(server.controlRoutes);
+  const caller = { userId: "owner", via: "service", orgs: [{ orgId: "selected", role: "member" }] } as const;
+  const dispatch = createQueuedSandboxDispatch(workerRoutes, control);
+  expect(await dispatch(caller, { id: "test", prompt: "hello" })).toEqual({ userId: "owner", prompt: "hello" });
+  const command = (path: string, body = {}) => dispatchControlCommand(workerRoutes, path, caller, body, control);
+  for (const path of ["sandbox/abc", "sandbox/{id}", "missing"]) expect(await command(path)).toBeUndefined();
+  await expect(command("missing", { org: "other" })).rejects.toMatchObject({ code: "forbidden" });
+});
+
+test("the server mounts control after service routes and before extension routes", async () => {
+  const { control, request } = await scopedControl();
+  const seen: string[] = [];
+  const pass = (name: string) => async () => {
+    seen.push(name);
+    return null;
+  };
+  const services = {
+    env: {},
+    config: {},
+    sql: {
+      transaction: () => {
+        throw new Error("Unexpected database access.");
+      },
+    },
+    handlerOptions: { now: control.now },
+    options: { routes: [pass("extension")] },
+    scriptedModel: pass("scripted"),
+    outputs: { route: () => pass("outputs") },
+    webhooks: { route: () => pass("webhooks") },
+    runtimeEnrolments: { route: pass("enrolment") },
+    modelAuth: {},
+    runtimeEvents: { route: pass("events") },
+    langfuse: { route: () => pass("langfuse") },
+    runtimeCommands: { route: pass("commands") },
+    delegatedAccess: { scopedToolsRoute: pass("scoped") },
+    relayPreview: { route: pass("preview") },
+    mcp: { route: pass("mcp") },
+    control: {
+      ...control,
+      antigravityLogin: { targetFor: () => ({ name: "test" }), cancel: async () => {} },
+    },
+  } as unknown as ServerServices;
+  const routes = assembleServer(services).mounts(() => {});
+  const mounted = createHandler({ ...services.handlerOptions, routes });
+  const beforeControl = [
+    "scripted",
+    "outputs",
+    "webhooks",
+    "enrolment",
+    "events",
+    "langfuse",
+    "commands",
+    "scoped",
+    "preview",
+    "mcp",
+  ];
+  const login = "model-accounts/antigravity/login/871bb22d-1ae1-472d-819f-db9e6ad66837";
+  for (const [path, method, body, status, expected] of [
+    ["token/whoami", "POST", {}, 200, { userId: "owner", auth: "key" }],
+    [login, "DELETE", {}, 200, { ok: true }],
+    ["sandboxes/abc", "POST", {}, 405, { error: { code: "invalid", message: "Use DELETE." } }],
+    ["missing", "POST", {}, 404, { error: { code: "unknown_route" } }],
+    ["missing", "POST", { org: "other" }, 403, { error: { code: "forbidden" } }],
+    ["members/list", "POST", { org: "other" }, 403, { error: { code: "forbidden" } }],
+  ] as const) {
+    seen.length = 0;
+    const response = await mounted(request(path, body, method));
+    const direct = await handleControlRequest(request(path, body, method), services.control);
+    const result = await response.json();
+    expect(response.status).toBe(status);
+    expect(result).toMatchObject(expected);
+    expect([direct?.status, await direct?.json()]).toEqual([status, result]);
+    expect(seen).toEqual(beforeControl);
+  }
+  const actor = await mounted(request("actors/self/unknown"));
+  expect(actor.status).toBe(401);
+  expect(await actor.json()).toMatchObject({ error: { message: "Actor token required." } });
+  seen.length = 0;
+  const outside = new Request("https://example.test/other");
+  expect(await handleControlRequest(outside, services.control)).toBeNull();
+  await mounted(outside);
+  expect(seen).toEqual([...beforeControl, "extension"]);
 });
 
 test("server assembly preserves worker lane order and isolation", () => {

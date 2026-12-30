@@ -3,7 +3,9 @@ import { PROTOCOL_VERSION } from "@armada/agent-runtime";
 import { DelegatedAuthority, encryptSecret, type Sql } from "@armada/core/server";
 import { enrolRuntime } from "../../agent-runtime/src/dialout.ts";
 import { ingressRequest, withRequestBodyCeiling } from "../src/request-body-ceiling.ts";
+import { registerRoutes } from "../src/routes.ts";
 import { createRuntimeEnrolments } from "../src/runtime-enrolment.ts";
+import { runtimeMounts } from "../src/server-mounts.ts";
 import type { ServerServices } from "../src/server-services.ts";
 import { rowOnlyConnection } from "./row-only-database.ts";
 import { ENCRYPTION_KEY } from "./support.ts";
@@ -467,8 +469,6 @@ test("mounted enrol route configures the unwrapped ingress request through the b
   const f = await fixture();
   const noop = async () => null;
   const configured: [Request, number][] = [];
-  await import("../src/modules.ts");
-  const { runtimeMounts } = await import("../src/server-mounts.ts");
   const routes = runtimeMounts(
     {
       env: {},
@@ -485,6 +485,7 @@ test("mounted enrol route configures the unwrapped ingress request through the b
     (request, seconds) => {
       configured.push([ingressRequest(request), seconds]);
     },
+    registerRoutes([]),
   );
   const runMounted = async (request: Request) => {
     for (const route of routes) {
