@@ -1014,6 +1014,7 @@ test("a send ineligible for the account queue reaches Docker directly and still 
     status: "running",
   } satisfies SendResult;
   const delivered: unknown[] = [];
+  let result: unknown = receipt;
   const context = {
     caller,
     accountTurns: queue,
@@ -1021,7 +1022,7 @@ test("a send ineligible for the account queue reaches Docker directly and still 
     dockerControls: {
       async invoke(actor: Caller, name: string, args: unknown) {
         delivered.push({ actor, name, args });
-        return { handled: true, result: delivered.length === 1 ? receipt : { promptId: "incomplete" } };
+        return { handled: true, result };
       },
     },
     now: () => new Date(0),
@@ -1031,10 +1032,18 @@ test("a send ineligible for the account queue reaches Docker directly and still 
     const direct = await callRestSend(context, input);
     expect(sandboxOperations.sendPrompt.output.parse(direct)).toEqual(receipt);
     expect(delivered).toEqual([{ actor: caller, name: "send", args: input }]);
+    result = { promptId: "incomplete" };
     await expect(callRestSend(context, { ...input, request_id: requests[1] })).rejects.toMatchObject({
       code: "internal",
       message: "Output validation error for tool send.",
     });
+    for (result of [
+      { ...receipt, id: ids[0] },
+      { ...receipt, requestId: requests[1] },
+    ]) {
+      await expect(callRestSend(context, input)).rejects.toMatchObject({ code: "internal", status: 503 });
+    }
+    expect(delivered).toHaveLength(4);
     expect((await sql.query("select request_id from account_turn_queue")).rows).toEqual([]);
     expect((await sql.query("select id from jobs")).rows).toEqual([]);
   } finally {

@@ -23,22 +23,9 @@ export const sandboxToolRoutes = defineRoutes(
           methods: [operation.route.method],
           handler: async (context: ControlRouteContext) => {
             if (operation === sandboxOperations.sendPrompt) {
-              const { options, caller, body } = context;
-              if (!options.data || !options.providers)
-                throw new VaultError("unavailable", "Sandbox control is not configured.");
-              const scoped = await selectedCaller(options, caller, optional(body, "org"));
-              return callRestSend(
-                {
-                  caller: scoped,
-                  data: options.data(scoped),
-                  now: options.now ?? (() => new Date()),
-                  ...(options.runtimeSend ? { runtimeSend: options.runtimeSend } : {}),
-                  ...(options.accountTurns ? { accountTurns: options.accountTurns } : {}),
-                  ...(options.dockerControls ? { dockerControls: options.dockerControls } : {}),
-                  measure: (phase, work) => measureRequestPhase(options.timing, phase, work),
-                },
-                body,
-              );
+              const scoped = await sandboxRequestContext(context);
+              const { runtimeSend } = context.options;
+              return callRestSend({ ...scoped, ...(runtimeSend ? { runtimeSend } : {}) }, context.body);
             }
             const parsed = operation.input.body.safeParse(context.body);
             if (operation.toolName === "stop" && parsed.success && context.request)
@@ -80,10 +67,7 @@ export async function callRestSend(
   );
 }
 
-export async function sandboxToolContext(
-  { route, caller, body, options, request }: ControlRouteContext,
-  validInput = false,
-) {
+async function sandboxRequestContext({ route, caller, body, options }: ControlRouteContext, validInput = false) {
   if (!options.data || !options.providers) throw new VaultError("unavailable", "Sandbox control is not configured.");
   const ref = optional(body, "org");
   const listRef =
@@ -97,19 +81,29 @@ export async function sandboxToolContext(
         ? { ...caller, orgs: caller.orgs.filter((org) => org.orgId === listOrgId) }
         : caller
       : await selectedCaller(options, caller, ref);
+  return {
+    caller: scopedCaller,
+    data: listRef !== undefined ? options.scopedSandboxData!(scopedCaller, listRef) : options.data(scopedCaller),
+    measure: (phase, work) => measureRequestPhase(options.timing, phase, work),
+    now: options.now ?? (() => new Date()),
+    ...(options.dockerControls ? { dockerControls: options.dockerControls } : {}),
+    ...(options.accountTurns ? { accountTurns: options.accountTurns } : {}),
+  } satisfies Pick<ToolContext, "caller" | "data" | "measure" | "now" | "dockerControls" | "accountTurns">;
+}
+
+export async function sandboxToolContext(routeContext: ControlRouteContext, validInput = false) {
+  const { options, request, caller } = routeContext;
+  const scoped = await sandboxRequestContext(routeContext, validInput);
+  const scopedCaller = scoped.caller;
   const signals = [request?.signal, options.stopAdmissionShutdown].filter((signal) => signal !== undefined);
   const context: ToolContext = {
+    ...scoped,
     ...(signals.length ? { stopSignal: AbortSignal.any(signals) } : {}),
-    caller: scopedCaller,
     ...(options.sandboxBillingAccount
       ? { sandboxBillingAccount: (id: string) => options.sandboxBillingAccount!(scopedCaller, id) }
       : {}),
-    ...(options.dockerControls ? { dockerControls: options.dockerControls } : {}),
     ...(options.runtimeStopCheckpoint ? { runtimeStopCheckpoint: options.runtimeStopCheckpoint } : {}),
-    ...(options.accountTurns ? { accountTurns: options.accountTurns } : {}),
     ...(options.connections ? { connections: options.connections } : {}),
-    data: listRef !== undefined ? options.scopedSandboxData!(scopedCaller, listRef) : options.data(scopedCaller),
-    measure: (phase, work) => measureRequestPhase(options.timing, phase, work),
     ...(options.modalJobReader ? { modalJobReader: (target) => options.modalJobReader!(target, scopedCaller) } : {}),
     storedProviders: options.storedProviderFor
       ? {
@@ -132,7 +126,6 @@ export async function sandboxToolContext(
       options.modelAuth,
     ),
     exposedSecrets: (orgId) => exposedSecrets(options.store, options.encryptionKey, { userId: caller.userId, orgId }),
-    now: options.now ?? (() => new Date()),
     sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
   };
   return context;

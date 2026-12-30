@@ -21,7 +21,6 @@ export function requireSendResult(
   if (!receipt.success) throw new ToolError("internal", "Output validation error for tool send.");
   if (!input) return;
   const { id, requestId } = receipt.data;
-  // The queue normalizes UUIDs and can generate a key when the caller omitted it.
   if (
     id.toLowerCase() !== input.id.toLowerCase() ||
     (requestId !== undefined &&
