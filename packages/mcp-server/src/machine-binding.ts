@@ -206,11 +206,12 @@ export function createLaunchResolver(
   const resolve: LaunchResolver = async (job, { signal }) => {
     const binding = await resolveLaunchBinding(sql, job);
     signal.throwIfAborted();
-    if (!binding || !job.lease_owner) return;
+    if (!job.lease_owner) return;
     // WARNING: An exhausted claim still needs the bound adapter to reconcile an earlier dispatch.
     const claim = await jobs.inspect(job, job.lease_owner);
     signal.throwIfAborted();
-    if (claim === "lost" || claim === "stale") return;
+    if (claim === "lost" || claim === "stale") return claim;
+    if (!binding) return;
     const adapter = adapters[binding.provider];
     if (!binding.current) {
       const inactive = adapter?.inactive;

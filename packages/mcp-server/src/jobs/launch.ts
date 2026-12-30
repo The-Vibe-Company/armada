@@ -16,7 +16,7 @@ export const activeLaunchAccount = `exists(
 )`;
 
 export const LAUNCH_RECONCILE_DELAY_MS = 30_000;
-export type LaunchResolver = (job: Job, context: JobContext) => Promise<JobKind["run"] | undefined>;
+export type LaunchResolver = (job: Job, context: JobContext) => Promise<JobKind["run"] | "lost" | "stale" | undefined>;
 
 export function createLaunchJob(
   resolve: LaunchResolver,
@@ -28,6 +28,8 @@ export function createLaunchJob(
       context.signal.throwIfAborted();
       const run = await resolve(job, context);
       context.signal.throwIfAborted();
+      if (run === "stale" || run === "lost")
+        return { status: "fail", reason: run === "stale" ? "stale_generation" : "lease_lost" };
       if (run) return run(job, context);
       recordOperatorDiagnostic(
         "jobs.launch",

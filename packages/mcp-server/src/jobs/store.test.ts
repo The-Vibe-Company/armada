@@ -1972,7 +1972,7 @@ test("an interrupted placement read leaves the same launch recoverable and a rep
     await vacate();
     return f.store.inspect(job, owner);
   };
-  expect(await createLaunchResolver(f.sql, { inspect }, adapters)(second, context)).toBeUndefined();
+  expect(await createLaunchResolver(f.sql, { inspect }, adapters)(second, context)).toBe("lost");
   const next = await claim();
   expect(next.id).toBe(first.id);
   expect(await createLaunchResolver(f.sql, f.store, adapters)(next, context)).toBe(ordinary);
