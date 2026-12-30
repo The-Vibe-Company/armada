@@ -46,15 +46,7 @@ import { mcpUrl } from "@/lib/env";
 import { GatewayError } from "@/lib/gateway";
 import { goldenLaunchReadiness, goldenRowState, providerCapacity } from "@/lib/golden-form";
 import { DOCKER_HOST_LABEL, dockerHostGroup, sandboxProviderLabel } from "@/lib/labels";
-import {
-  decodeLaunchAttempt,
-  encodeLaunchAttempt,
-  type FollowedLaunch,
-  followLaunch,
-  launchAttemptCookie,
-  launchFailureMessage,
-  launchSandbox,
-} from "@/lib/launch";
+import { type FollowedLaunch, followLaunch, launchAttemptCookie, launchFailureMessage } from "@/lib/launch";
 import { LAUNCH_KEY_FIELD } from "@/lib/launch-key";
 import { boatOpenCodeAvailable } from "@/lib/launch-options";
 import type { LaunchStartTarget } from "@/lib/launch-picker";
@@ -361,63 +353,27 @@ export async function launchFromGolden(_previous: ActionResult | null, data: For
   if (!account.ok) return fail(account.error);
   if (parsed.args.armadaAccess && !account.id) return fail("Armada access requires an explicit named Codex account.");
 
-  const jar = await cookies();
   const key = formString(data, LAUNCH_KEY_FIELD);
-  const cookie = isUuid(key) ? launchAttemptCookie(key) : "";
+  if (!isUuid(key) || data.getAll(LAUNCH_KEY_FIELD).length !== 1)
+    return fail("Check Sandboxes before starting a new launch. This submission cannot be confirmed.");
+  const jar = await cookies();
   let launched: FollowedLaunch;
   try {
-    launched = await followLaunch({
-      key,
-      previous: cookie ? decodeLaunchAttempt(jar.get(cookie)?.value) : null,
-      now: Date.now,
-      remember: (attempt) => {
-        jar.set(cookie, encodeLaunchAttempt(attempt), {
-          httpOnly: true,
-          sameSite: "lax",
-          secure: process.env.NODE_ENV === "production",
-          path: "/",
-          maxAge: 3_600,
-        });
+    launched = await followLaunch(
+      { serverUrl, token },
+      {
+        idempotencyKey: key,
+        ...parsed.args,
+        ...(ttl.value === undefined ? {} : { ttlSeconds: ttl.value }),
+        ...(skills.length ? { skills } : {}),
+        ...(connections === undefined ? {} : { connections }),
+        ...(repository.repo === undefined ? {} : { repo: repository.repo }),
+        ...(account.id === undefined ? {} : { credentialId: account.id }),
+        // Stored defaults are a promise only the versioned sized route keeps; without any, legacy is the same launch.
+        ...(matches.some((golden) => policyHasDefaults(golden.size_policy)) ? { sizePolicy: true } : {}),
       },
-      forget: () => {
-        jar.delete(cookie);
-      },
-      // The viewer's own live sandboxes from the chosen golden and agent since the first attempt: what this
-      // submission created. A failed or removed one is not followed: launching again is then the right retry.
-      created: async (since) => {
-        const { data: rows, error } = await supabase
-          .from("sandboxes")
-          .select("id")
-          .eq("owner_id", viewer.id)
-          .eq("org_id", parsed.args.org)
-          .eq("harness", parsed.args.harness)
-          .in(
-            "golden_id",
-            matches.map((golden) => golden.id),
-          )
-          .not("status", "in", "(failed,deleted)")
-          // A few seconds of slack for the dashboard and database clocks.
-          .gte("created_at", new Date(since - 5_000).toISOString())
-          .order("created_at", { ascending: false })
-          .limit(1);
-        if (error) throw new ControlError("Your sandboxes could not be checked. Open them before launching again.");
-        return rows?.[0]?.id ?? null;
-      },
-      launch: () =>
-        launchSandbox(
-          { serverUrl, token },
-          {
-            ...parsed.args,
-            ...(ttl.value === undefined ? {} : { ttlSeconds: ttl.value }),
-            ...(skills.length ? { skills } : {}),
-            ...(connections === undefined ? {} : { connections }),
-            ...(repository.repo === undefined ? {} : { repo: repository.repo }),
-            ...(account.id === undefined ? {} : { credentialId: account.id }),
-            // Stored defaults are a promise only the versioned sized route keeps; without any, legacy is the same launch.
-            ...(matches.some((golden) => policyHasDefaults(golden.size_policy)) ? { sizePolicy: true } : {}),
-          },
-        ),
-    });
+      jar.has(launchAttemptCookie(key)),
+    );
   } catch (error) {
     if (!(error instanceof ControlError)) throw error;
     // A provider refusing an explicit size (plan, disk) is never retried with another: say what can be changed.
@@ -435,12 +391,10 @@ export async function launchFromGolden(_previous: ActionResult | null, data: For
       sort: "newest",
     });
     return fail(
-      "The Armada server did not confirm the launch and no sandbox from it is listed yet. It may still be starting: check your sandboxes before launching again.",
+      "This launch could not be confirmed. It may still be starting. Check your sandboxes before launching again.",
       { href: `/sandboxes${search}`, label: "Your newest sandboxes" },
     );
   }
-  // The launch is known: its attempt is not followed again, and the cookie stops travelling with every request.
-  if (cookie) jar.delete(cookie);
   revalidatePath("/sandboxes");
   redirect(`/sandboxes/${launched.id}`);
 }

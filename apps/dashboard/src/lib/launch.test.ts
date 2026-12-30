@@ -3,8 +3,6 @@ import { CONTROL_TIMEOUT_MS, ControlError } from "./control.ts";
 import { dockerHostActionFailure } from "./docker-hosts.ts";
 import { dockerLaunchBody } from "./docker-launch.ts";
 import {
-  decodeLaunchAttempt,
-  encodeLaunchAttempt,
   followLaunch,
   followTemplateLaunch,
   LAUNCH_TIMEOUT_MS,
@@ -15,7 +13,9 @@ import {
 import { LAUNCH_KEY_FIELD, launchKeyFor } from "./launch-key.ts";
 import { launchArgs } from "./model-choice.ts";
 
+const KEY = "22222222-2222-4222-8222-222222222222";
 const args = {
+  idempotencyKey: KEY,
   golden: "web",
   provider: "boat" as const,
   org: "11111111-1111-4111-8111-111111111111",
@@ -219,10 +219,6 @@ test("a launch answered after 12 seconds is started, not an unanswered request",
   }
 });
 
-const KEY = "22222222-2222-4222-8222-222222222222";
-const unanswered = () =>
-  new ControlError("The Armada server did not answer in time.", undefined, undefined, { outcomeUnknown: true });
-
 test("a repeated submit of the same choices reuses the request key; a changed choice gets a new one", () => {
   let n = 0;
   const fresh = () => `key-${++n}`;
@@ -235,96 +231,6 @@ test("a repeated submit of the same choices reuses the request key; a changed ch
   const retry = launchKeyFor(first, [...form("Say Hello"), [LAUNCH_KEY_FIELD, first.key]], fresh);
   expect(retry.key).toBe(first.key);
   expect(launchKeyFor(retry, form("Say Goodbye"), fresh).key).not.toBe(first.key);
-});
-
-test("a retry of the same request key goes to the sandbox its first attempt created, without launching again", async () => {
-  let launches = 0;
-  const followed = await followLaunch({
-    key: KEY,
-    previous: { key: KEY, since: 1_000 },
-    now: () => 5_000,
-    remember: () => {},
-    forget: () => {},
-    created: async (since) => (since === 1_000 ? "s1" : null),
-    launch: async () => ({ id: `s${++launches + 1}` }),
-  });
-  expect(followed).toEqual({ state: "started", id: "s1" });
-  expect(launches).toBe(0);
-});
-
-test("an unanswered launch is followed to the sandbox it started, else reported unknown", async () => {
-  const remembered: unknown[] = [];
-  const base = {
-    key: KEY,
-    previous: { key: "33333333-3333-4333-8333-333333333333", since: 1 },
-    now: () => 2_000,
-    remember: (attempt: unknown) => {
-      remembered.push(attempt);
-    },
-    forget: () => {
-      remembered.push("forgotten");
-    },
-    launch: async () => {
-      throw unanswered();
-    },
-  };
-  expect(await followLaunch({ ...base, created: async (since) => (since === 2_000 ? "s1" : null) })).toEqual({
-    state: "started",
-    id: "s1",
-  });
-  expect(remembered).toEqual([{ key: KEY, since: 2_000 }]);
-  expect(await followLaunch({ ...base, created: async () => null })).toEqual({ state: "unknown", since: 2_000 });
-  for (const unsure of [new ControlError("Unknown.", 500, "outcome_unknown"), new ControlError("Bad gateway.", 502)])
-    expect(
-      await followLaunch({
-        ...base,
-        created: async () => "s1",
-        launch: async () => {
-          throw unsure;
-        },
-      }),
-    ).toEqual({ state: "started", id: "s1" });
-  const refused = new ControlError("No.", 400);
-  const error = await followLaunch({
-    ...base,
-    created: async () => "s1",
-    launch: async () => {
-      throw refused;
-    },
-  }).catch((e) => e);
-  expect(error).toBe(refused);
-  expect(remembered.at(-1)).toBe("forgotten");
-});
-
-test("a retry after a refusal the server answered launches again under the same key", async () => {
-  let previous: { key: string; since: number } | null = null;
-  let launches = 0;
-  const deps = {
-    key: KEY,
-    now: () => 1_000 + launches,
-    remember: (attempt: { key: string; since: number }) => {
-      previous = attempt;
-    },
-    forget: () => {
-      previous = null;
-    },
-    created: async () => null,
-    launch: async () => {
-      launches += 1;
-      if (launches === 1) throw new ControlError("The provider refused.", 409);
-      return { id: "s2" };
-    },
-  };
-  await followLaunch({ ...deps, previous }).catch(() => {});
-  expect(previous).toBeNull();
-  expect(await followLaunch({ ...deps, previous })).toEqual({ state: "started", id: "s2" });
-  expect(launches).toBe(2);
-});
-
-test("the launch attempt cookie round-trips and refuses anything else", () => {
-  expect(decodeLaunchAttempt(encodeLaunchAttempt({ key: KEY, since: 42 }))).toEqual({ key: KEY, since: 42 });
-  for (const bad of [undefined, "", "x.42", `${KEY}.0`, `${KEY}.42.1`, `${KEY}.nope`])
-    expect(decodeLaunchAttempt(bad)).toBeNull();
 });
 
 test("launch refusal guidance hides arbitrary diagnostics while retaining setup and account recovery", () => {
@@ -467,4 +373,59 @@ test("force launch override validates form input, forwards force: true, and pres
   expect(launchFailureMessage(new ControlError(refusal, 409, "account_low_quota"))).toBe(refusal);
   expect(dockerHostActionFailure(409, "launch", "account_low_quota", refusal)).toBe(refusal);
   expect(dockerHostActionFailure(409, "launch", "account_low_quota")).toContain("10% or less quota remaining");
+});
+const OTHER = "33333333-3333-4333-8333-333333333333";
+
+function admissions() {
+  const requests: string[] = [];
+  const allocated = new Map<string, string>();
+  let losses = 0;
+  const options = {
+    ...answering(null),
+    fetch: (async (_url: RequestInfo | URL, init?: RequestInit) => {
+      const body = String(init?.body);
+      requests.push(body);
+      const key = JSON.parse(body).idempotencyKey ?? String(requests.length);
+      const id = allocated.get(key) ?? (allocated.size ? OTHER : args.org);
+      allocated.set(key, id);
+      if (losses > 0) {
+        losses--;
+        throw new Error("Reply lost after admission");
+      }
+      return Response.json({ sandbox: { id, status: "starting" } });
+    }) as typeof fetch,
+  };
+  const submit = (key: string) =>
+    followLaunch(options, { ...args, idempotencyKey: key, prompt: "task", ttlSeconds: 3600 }, false);
+  return {
+    requests,
+    allocated,
+    submit,
+    drop: (count: number) => {
+      losses = count;
+    },
+  };
+}
+
+test("simultaneous first deliveries without a cookie allocate once for one form", async () => {
+  const { submit, allocated } = admissions();
+  const [first, duplicate] = await Promise.all([submit(KEY), submit(KEY)]);
+  expect(duplicate).toEqual(first);
+  expect(allocated.size).toBe(1);
+});
+
+test("a lost reply in tab A never redirects to tab B's newer launch of the same snapshot", async () => {
+  const { submit, allocated, drop, requests } = admissions();
+  drop(1);
+  const [a, b] = await Promise.all([submit(KEY), submit(OTHER)]);
+  expect(b).toEqual({ state: "started", id: OTHER });
+  expect(a).toEqual({ state: "started", id: args.org });
+  expect(allocated.size).toBe(2);
+  expect(requests[2]).toBe(requests[0]);
+});
+
+test("a legacy ambiguous launch cannot send another mutation", async () => {
+  const sent: unknown[] = [];
+  expect(await followLaunch(answering(goldenReceipt, 200, sent), args, true)).toMatchObject({ state: "unknown" });
+  expect(sent).toHaveLength(0);
 });

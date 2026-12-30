@@ -47,6 +47,8 @@ export async function postSandboxLaunch(
   return receipt.data;
 }
 
+type SnapshotLaunch = LaunchArgs & { ttlSeconds?: number; idempotencyKey: string };
+
 /**
  * Launches a sandbox as the signed-in viewer. The body carries what the person chose: golden, org, agent, model and
  * effort, the connections when the person chose them (absent: the server applies the defaults), the optional
@@ -55,10 +57,8 @@ export async function postSandboxLaunch(
  *
  * Send the sizing and scoped-access selectors in the request body when requested.
  */
-export async function launchSandbox(
-  options: ArmadaApiOptions,
-  args: LaunchArgs & { ttlSeconds?: number },
-): Promise<{ id: string }> {
+export async function launchSandbox(options: ArmadaApiOptions, args: SnapshotLaunch): Promise<{ id: string }> {
+  if (!isUuid(args.idempotencyKey)) throw new ControlError("Invalid launch key.", 400);
   if (args.armadaAccess && (args.harness !== "codex" || !isUuid(args.credentialId)))
     throw new ControlError("Armada access requires an explicit named Codex account.");
   const sized = args.size !== undefined || args.sizePolicy === true;
@@ -66,6 +66,7 @@ export async function launchSandbox(
     options,
     {
       ...(args.armadaAccess ? { armadaAccessVersion: 1, armadaAccess: { maxActiveChildren: 3 } } : {}),
+      idempotencyKey: args.idempotencyKey,
       golden: args.golden,
       provider: args.provider,
       org: args.org,
@@ -91,49 +92,47 @@ export async function launchSandbox(
   return { id: receipt.sandbox.id };
 }
 
-/** One launch submission the dashboard already sent: its request key and when the server action first sent it. */
-type LaunchAttempt = { key: string; since: number };
-
 export type FollowedLaunch = { state: "started"; id: string } | { state: "unknown"; since: number };
 
-/**
- * Launches once per request key and follows the launch when its outcome is unknown. The server's launch route has
- * no idempotency key, so the identity is the viewer's own live sandboxes created from the chosen golden and agent
- * since the key's first attempt (`created`, read under row level security):
- *
- * - a repeated submission of the same key goes to the sandbox its earlier attempt created instead of launching again;
- * - a launch that got no answer (deadline, connection lost) is looked up the same way, so the person lands on the
- *   sandbox it started; only when none exists yet is the outcome reported as unknown.
- *
- * `remember` keeps the attempt before anything is sent; `forget` drops it once the server answered with a refusal,
- * so the next submission of the same choices is a new launch, not a visit to what the refused one left behind. A key
- * that is not a UUID is not followed: the launch is sent once, as before.
- */
-export async function followLaunch(deps: {
+/** Only older dashboard actions wrote this cookie. They never sent the UUID to Armada. */
+export function launchAttemptCookie(key: string): string {
+  return `armada_launch_${key}`;
+}
+
+/** Older attempts cannot be confirmed by replay. Leave them uncertain even on subsequent submits. */
+export async function followLaunch(
+  options: ArmadaApiOptions,
+  args: SnapshotLaunch,
+  hasUnkeyedAttempt: boolean,
+): Promise<FollowedLaunch> {
+  if (hasUnkeyedAttempt) return { state: "unknown", since: Date.now() };
+  const launch = () => launchSandbox(options, args);
+  return confirmLaunch({
+    key: args.idempotencyKey,
+    launch,
+    recover: async () => {
+      try {
+        return (await launch()).id;
+      } catch (error) {
+        if (!unknownOutcome(error)) throw error;
+        return null;
+      }
+    },
+  });
+}
+
+/** One bounded confirmation on an uncertain delivery, never on a definite refusal. */
+async function confirmLaunch(deps: {
   key: string;
-  previous: LaunchAttempt | null;
-  now: () => number;
-  remember: (attempt: LaunchAttempt) => Promise<void> | void;
-  forget: () => Promise<void> | void;
-  created: (since: number) => Promise<string | null>;
   launch: () => Promise<{ id: string }>;
+  recover: () => Promise<string | null>;
 }): Promise<FollowedLaunch> {
-  const keyed = isUuid(deps.key);
-  let since = deps.now();
-  if (keyed && deps.previous?.key === deps.key) {
-    since = deps.previous.since;
-    const id = await deps.created(since);
-    if (id) return { state: "started", id };
-  } else if (keyed) await deps.remember({ key: deps.key, since });
+  const since = Date.now();
   try {
     return { state: "started", id: (await deps.launch()).id };
   } catch (error) {
-    if (!keyed) throw error;
-    if (!unknownOutcome(error)) {
-      await deps.forget();
-      throw error;
-    }
-    const id = await deps.created(since);
+    if (!isUuid(deps.key) || !unknownOutcome(error)) throw error;
+    const id = await deps.recover();
     return id ? { state: "started", id } : { state: "unknown", since };
   }
 }
@@ -150,22 +149,6 @@ function unknownOutcome(error: unknown): boolean {
       // A gateway's answer carries no Armada error code; the server's own 503 refusals (routing) do.
       (error.code === undefined && (error.status === 502 || error.status === 503 || error.status === 504)))
   );
-}
-
-/** The cookie holding one request key's attempt: one per key, so launches from two tabs do not overwrite each other. */
-export function launchAttemptCookie(key: string): string {
-  return `armada_launch_${key}`;
-}
-
-/** The cookie value of a {@link LaunchAttempt}, and back; anything else reads as no attempt. */
-export function encodeLaunchAttempt(attempt: LaunchAttempt): string {
-  return `${attempt.key}.${attempt.since}`;
-}
-
-export function decodeLaunchAttempt(value: string | undefined): LaunchAttempt | null {
-  const [key, since, ...rest] = (value ?? "").split(".");
-  const at = Number(since);
-  return rest.length === 0 && isUuid(key) && Number.isSafeInteger(at) && at > 0 ? { key, since: at } : null;
 }
 
 /** Only curated guidance reaches the launch dialog; followLaunch owns uncertain outcomes and request keys. */
@@ -213,19 +196,15 @@ export async function followTemplateLaunch(deps: {
   exists: (id: string) => Promise<boolean>;
 }): Promise<FollowedLaunch> {
   let outcome: import("./templates.ts").LaunchOutcome | undefined;
-  return followLaunch({
+  return confirmLaunch({
     key: deps.key.replace(/^dashboard:/, ""),
-    previous: null,
-    now: Date.now,
-    remember: () => {},
-    forget: () => {},
     launch: async () => {
       outcome = await deps.launch();
       if (outcome.state === "succeeded") return { id: outcome.id };
       if (outcome.state === "failed") throw new ControlError(launchReason(outcome.reason), 400, outcome.reason);
       throw new ControlError("Launch is still being confirmed.", undefined, "outcome_unknown");
     },
-    created: async () => {
+    recover: async () => {
       outcome ??= await deps.launch();
       if (outcome.state === "succeeded") return outcome.id;
       if (outcome.state === "failed") throw new ControlError(launchReason(outcome.reason), 400, outcome.reason);
