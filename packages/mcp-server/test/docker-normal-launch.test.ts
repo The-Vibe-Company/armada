@@ -63,6 +63,7 @@ import { createJobsStore, JOBS_WAKE, recordResumeAuthority } from "../src/jobs/s
 import { readLaunchAccountDefault } from "../src/launch-account-pool.ts";
 import { launchDockerSandbox } from "../src/launch-control.ts";
 import { launchCredentials } from "../src/launch-credentials.ts";
+import { createLaunchResolver } from "../src/machine-binding.ts";
 import { controlRoutes } from "../src/modules.ts";
 import { continueRequest, observeRequest } from "../src/request-observability.ts";
 import { createRuntimeCommands } from "../src/runtime-commands.ts";
@@ -484,8 +485,8 @@ async function fixture(
       github,
       mcp: mcp(target),
     });
-    const handler = createLaunchJob({ docker: launch.run });
     const jobs = createJobsStore(sql, key);
+    const handler = createLaunchJob(createLaunchResolver(target, jobs, { docker: { ordinary: launch.run } }), clock);
     const workerId = randomUUID();
     async function runClaim(canDispatch = async (_tx?: Sql) => true, stopAfterBootstrap = false) {
       const job = await jobs.claim("launch", workerId, 30, 1);

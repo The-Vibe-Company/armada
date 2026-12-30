@@ -7,12 +7,26 @@ import { cancelDockerLaunchMailbox, createDockerHostStore, DockerHostDenied } fr
 import { DockerMachinePending } from "./docker-machine-adapter.ts";
 import { durableActorAccountPinsCurrent } from "./durable-agents-accounts.ts";
 import { first, hash, unavailable } from "./durable-agents-store.ts";
-import type { JobKind, JobResult } from "./jobs/runner.ts";
+import type { Job, JobKind, JobResult } from "./jobs/runner.ts";
 import { createRuntimeEnrolments, liveRuntime, RuntimeEnrolmentDenied, scopedRuntimeSql } from "./runtime-enrolment.ts";
 import { prepareDurableActorRuntime } from "./runtime-launch-environment.ts";
 import { requireGenerationHeadroom } from "./sandbox-activity.ts";
 import { failDockerStartup } from "./sandbox-lifecycle.ts";
 import { shareTransactionWakes } from "./wake-bus.ts";
+
+export function inactiveDockerDurableLaunch({ sandbox_id: sandboxId, generation }: Job): JobResult {
+  return {
+    status: "fail",
+    reason: "docker_launch_inactive",
+    async commit(tx) {
+      if (!sandboxId || !generation) return;
+      // WARNING: Cancellation fences dispatch. Only durableCreateEvidence can prove no allocation.
+      const message = DOCKER_LAUNCH_FAILURE_MESSAGES.startup;
+      await failDockerStartup(tx, sandboxId, generation, "docker_startup_failed", message);
+      await cancelDockerLaunchMailbox(tx, sandboxId, generation);
+    },
+  };
+}
 
 export function createDockerDurableLaunch(
   sql: Sql,
@@ -24,17 +38,7 @@ export function createDockerDurableLaunch(
   const run: JobKind["run"] = async (job, context) => {
     const { sandbox_id: sandboxId, generation } = job;
     const { signal, canDispatch } = context;
-    const failure: JobResult = {
-      status: "fail",
-      reason: "docker_launch_inactive",
-      async commit(tx) {
-        if (!sandboxId || !generation) return;
-        // WARNING: Cancellation fences dispatch. Only durableCreateEvidence can prove no allocation.
-        const message = DOCKER_LAUNCH_FAILURE_MESSAGES.startup;
-        await failDockerStartup(tx, sandboxId, generation, "docker_startup_failed", message);
-        await cancelDockerLaunchMailbox(tx, sandboxId, generation);
-      },
-    };
+    const failure = inactiveDockerDurableLaunch(job);
     if (!sql.transaction || !sandboxId || !generation) return failure;
     signal.throwIfAborted();
     const assertClaim = async (tx: Sql) => {

@@ -112,7 +112,7 @@ type Request = {
   stopOnIdleSeconds?: number;
   force?: boolean;
 };
-type Manifest = {
+export type Manifest = {
   template?: { id: string; scheduled: boolean };
   accountSkips?: AccountSkip[];
   variables?: Record<string, string>;

@@ -1094,7 +1094,7 @@ function boatAuthorityPayload(payload: unknown) {
     ? { boat: boatLaunchPayload.parse(payload).boat }
     : {};
 }
-const launchPayload = launchAllocation.extend({
+export const modalLaunchPayload = launchAllocation.extend({
   allocation: launchAllocation.shape.allocation.extend({
     durableVolume: z.strictObject({ name: z.string().min(1), mountPath: z.string().min(1) }).optional(),
   }),
@@ -1138,7 +1138,7 @@ export function createModalLaunchJob(
       let machine: Awaited<ReturnType<typeof openMachine>> | undefined;
       try {
         return await runModalLaunch(sql, encryptionKey, job, context, async () => {
-          const payload = launchPayload.safeParse(job.payload);
+          const payload = modalLaunchPayload.safeParse(job.payload);
           if (!payload.success) throw new Error("Invalid Modal launch payload.");
           const {
             allocation: { durableVolume, ...allocation },

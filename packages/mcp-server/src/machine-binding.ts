@@ -1,0 +1,213 @@
+import { isSandboxPlacementProvider, type SandboxPlacementProviderId, type Sql } from "@armada/core";
+import { capabilities, type MachineCapabilities } from "@armada/core/machine-capabilities";
+import type { DockerDurableLaunchPayload } from "./docker-durable-admission.ts";
+import type { Manifest } from "./docker-launch-placement.ts";
+import { hash } from "./durable-agents-store.ts";
+import type { LaunchResolver } from "./jobs/launch.ts";
+import { type BoatAuthority, boatLaunchPayload, modalLaunchPayload } from "./jobs/modal-launch.ts";
+import type { Job, JobKind, JobResult, JobStore } from "./jobs/runner.ts";
+
+type Placement =
+  | { hostId: string; installationId: string; daemonGeneration: string }
+  | { snapshot: string; authority: BoatAuthority }
+  | { snapshot: string; workspace: string; environment: string; appId: string; imageId: string };
+
+export interface MachineBinding {
+  orgId: string;
+  ownerId: string;
+  sandboxId: string;
+  generation: string;
+  provider: SandboxPlacementProviderId;
+  capabilities: MachineCapabilities;
+  placement: Placement;
+  actor: { id: string; generation: number } | null;
+  current: boolean;
+}
+
+interface Row {
+  org_id: string;
+  owner_id: string;
+  provider: string;
+  credential_id: string | null;
+  credential_version: number | null;
+  actor_id: string | null;
+  actor_generation: number;
+  actor_token_hash: string;
+  actor_current: boolean;
+  state_dir: string;
+  volume_name: string;
+  host_id: string | null;
+  installation_id: string;
+  daemon_generation: string;
+  host_current: boolean;
+  docker_image: string;
+  docker_snapshot_id: string | null;
+  actor_epoch: string | null;
+  issuer_fence: string | null;
+  snapshot_id: string | null;
+  boat_runtime: boolean;
+  boat_authority: BoatAuthority | null;
+  runtime_transport: string | null;
+  modal_workspace: string;
+  environment: string;
+  app_id: string;
+}
+
+// The admission relation identifies the actor incarnation. Its generation is independent
+// of the sandbox generation and the daemon's physical generation.
+export async function resolveLaunchBinding(sql: Sql, job: Job): Promise<MachineBinding | undefined> {
+  const { sandbox_id: sandboxId, generation, lease_owner: owner } = job;
+  if (job.kind !== "launch" || !sandboxId || !generation || !owner) return;
+  const { rows } = await sql.query<Row>(
+    `select s.org_id,s.owner_id,s.provider,s.credential_id,s.credential_version,
+       d.actor_id,d.generation as actor_generation,a.state_dir,a.volume_name,a.actor_token_hash,
+       (a.active_sandbox_id=s.id and a.generation=d.generation) is true as actor_current,
+       b.host_id,b.installation_id,b.daemon_generation,h.installation_id=b.installation_id as host_current,
+       s.docker_image,s.docker_snapshot_id,j.outcome->>'docker_actor_epoch' as actor_epoch,
+       j.outcome->>'docker_issuer_fence' as issuer_fence,j.outcome->'boat_authority' as boat_authority,
+       snap.snapshot_id,s.boat_runtime,s.runtime_transport,g.modal_workspace,app.environment,app.app_id
+     from public.jobs j join public.sandboxes s on s.id=j.sandbox_id and s.lifecycle_generation=j.generation
+       and s.org_id=j.org_id and s.owner_id=j.request_owner_id
+     left join public.durable_agent_sandboxes d on d.sandbox_id=s.id
+     left join public.durable_agents a on a.id=d.actor_id and a.org_id=d.org_id and a.org_id=s.org_id
+       and a.owner_id=s.owner_id and a.provider=s.provider::text
+       and a.docker_host_id is not distinct from s.docker_host_id
+       and a.docker_installation_id is not distinct from s.docker_installation_id
+     left join public.docker_hosts h on h.id=s.docker_host_id and h.org_id=s.org_id
+     left join public.docker_machine_bindings b on b.sandbox_id=s.id and b.machine_generation=s.lifecycle_generation
+       and b.host_id=h.id and b.installation_id=s.docker_installation_id and b.daemon_generation=s.docker_generation
+       and s.provider_sandbox_id=concat('armada-',b.installation_id,'-',b.host_id,'-',s.id,'-',b.daemon_generation)
+     left join public.goldens g on g.id=s.golden_id and g.org_id=s.org_id and g.provider=s.provider
+     left join public.sandbox_source_snapshots snap on snap.sandbox_id=s.id and g.id is not null
+     left join public.modal_server_apps app on app.org_id=s.org_id and app.environment=g.modal_environment
+       and app.app_id=g.modal_app_id and ((app.authority_scope='org' and app.authority_owner_id=s.org_id)
+         or (app.authority_scope='user' and app.authority_owner_id=s.owner_id))
+     where j.id=$1 and j.kind='launch' and j.sandbox_id=$2 and j.generation=$3 and j.state='leased'
+       and j.lease_owner=$4 and j.lease_epoch=$5 and j.lease_until>clock_timestamp()
+       and j.payload_enc is not null and (d.actor_id is null or a.id is not null)`,
+    [job.id, sandboxId, generation, owner, job.lease_epoch],
+  );
+  const [row] = rows;
+  if (rows.length !== 1 || !row || !isSandboxPlacementProvider(row.provider)) return;
+  const { provider, org_id: orgId, owner_id: ownerId } = row;
+  const policy = capabilities(provider);
+  const actor = row.actor_id ? { id: row.actor_id, generation: row.actor_generation } : null;
+  const binding = { orgId, ownerId, sandboxId, generation, provider, capabilities: policy, actor };
+  if (actor) {
+    if (!policy.durableVolume || row.credential_id !== null || row.credential_version !== null) return;
+  } else if (!row.credential_id || !row.credential_version) return;
+
+  const payload = job.payload;
+  if (!payload || typeof payload !== "object") return;
+  if (policy.launchSource === "host") {
+    const { host_id: hostId, installation_id: installationId, daemon_generation: daemonGeneration } = row;
+    if (!hostId || !row.actor_epoch || row.boat_authority || "boat" in payload || "modal" in payload) return;
+    const placement = { hostId, installationId, daemonGeneration };
+    const matchesImage = (source: { hostId: string; image: string; snapshotId?: string }) =>
+      source.hostId === hostId &&
+      source.image === row.docker_image &&
+      (source.snapshotId ?? null) === row.docker_snapshot_id;
+    if (actor) {
+      const admitted = payload as DockerDurableLaunchPayload;
+      if (
+        admitted.orgId !== orgId ||
+        admitted.ownerId !== ownerId ||
+        admitted.durableActor?.actorId !== actor.id ||
+        admitted.actorGeneration !== actor.generation ||
+        !row.issuer_fence ||
+        admitted.issuerFence !== row.issuer_fence ||
+        admitted.host?.installationId !== installationId ||
+        !matchesImage(admitted.host)
+      )
+        return;
+      const current = row.host_current && row.actor_current;
+      if (current && !matchesActor(row, admitted.durableActor)) return;
+      return { ...binding, placement, current };
+    }
+    const { request, credentialId, credentialVersion } = payload as Manifest;
+    if (
+      !row.host_current ||
+      row.issuer_fence !== null ||
+      "durableActor" in payload ||
+      request?.requestId !== sandboxId ||
+      request.org !== orgId ||
+      request.provider !== provider ||
+      !matchesImage(request) ||
+      (credentialId ?? request.credentialId) !== row.credential_id ||
+      credentialVersion !== row.credential_version
+    )
+      return;
+    return { ...binding, placement, current: true };
+  }
+
+  const snapshot = row.snapshot_id;
+  if (!snapshot || row.actor_epoch !== null || row.issuer_fence !== null) return;
+  if (row.boat_runtime) {
+    const parsed = boatLaunchPayload.safeParse(payload);
+    if (
+      !parsed.success ||
+      "modal" in payload ||
+      parsed.data.snapshot !== snapshot ||
+      parsed.data.allocation.source.ref !== snapshot
+    )
+      return;
+    const authority = parsed.data.boat;
+    const recorded = row.boat_authority;
+    if (recorded && (recorded.scope !== authority.scope || recorded.backendId !== authority.backendId)) return;
+    return { ...binding, placement: { snapshot, authority }, current: true };
+  }
+  const parsed = modalLaunchPayload.safeParse(payload);
+  if (!parsed.success || row.runtime_transport !== "dialout" || "boat" in payload || row.boat_authority) return;
+  const { modal, allocation, durableActor } = parsed.data;
+  if (
+    parsed.data.snapshot !== snapshot ||
+    modal.workspace !== row.modal_workspace ||
+    modal.environment !== row.environment ||
+    modal.appId !== row.app_id ||
+    (actor
+      ? !row.actor_current ||
+        durableActor?.actorId !== actor.id ||
+        !matchesActor(row, durableActor) ||
+        allocation.durableVolume?.name !== row.volume_name ||
+        allocation.durableVolume.mountPath !== row.state_dir
+      : durableActor || allocation.durableVolume)
+  )
+    return;
+  return { ...binding, placement: { snapshot, ...modal, imageId: allocation.source.ref }, current: true };
+}
+
+function matchesActor(row: Row, actor: DockerDurableLaunchPayload["durableActor"]) {
+  return (
+    actor.stateDir === row.state_dir &&
+    typeof actor.actorToken === "string" &&
+    hash(actor.actorToken) === row.actor_token_hash
+  );
+}
+
+type LaunchAdapter = {
+  ordinary?: JobKind["run"];
+  durable?: JobKind["run"];
+  inactive?: (job: Job) => JobResult;
+};
+
+export function createLaunchResolver(
+  sql: Sql,
+  jobs: Pick<JobStore, "inspect">,
+  adapters: Partial<Record<SandboxPlacementProviderId, LaunchAdapter>>,
+): LaunchResolver {
+  return async (job, { signal }) => {
+    const binding = await resolveLaunchBinding(sql, job);
+    signal.throwIfAborted();
+    if (!binding || !job.lease_owner) return;
+    // A reconciliation claim still needs the same adapter to observe an earlier dispatch.
+    const claim = await jobs.inspect(job, job.lease_owner);
+    signal.throwIfAborted();
+    if (claim === "lost" || claim === "stale") return;
+    const adapter = adapters[binding.provider];
+    if (!binding.current) {
+      const inactive = adapter?.inactive;
+      return inactive && (async () => inactive(job));
+    }
+    return binding.actor ? adapter?.durable : adapter?.ordinary;
+  };
+}

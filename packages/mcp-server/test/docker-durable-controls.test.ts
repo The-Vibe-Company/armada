@@ -8,7 +8,7 @@ import type { Caller } from "../src/caller.ts";
 import { type ControlOptions, handleControlRequest } from "../src/control.ts";
 import { createSqlData } from "../src/data.ts";
 import { admitDockerDurableLaunch } from "../src/docker-durable-admission.ts";
-import { createDockerDurableLaunch } from "../src/docker-durable-launch.ts";
+import { createDockerDurableLaunch, inactiveDockerDurableLaunch } from "../src/docker-durable-launch.ts";
 import { DockerHostDenied } from "../src/docker-host-store.ts";
 import { createDockerSandboxControls } from "../src/docker-sandbox-controls.ts";
 import { createDockerSandboxService } from "../src/docker-sandbox-service.ts";
@@ -16,6 +16,7 @@ import { hash } from "../src/durable-agents-store.ts";
 import { createLaunchJob } from "../src/jobs/launch.ts";
 import type { JobResult } from "../src/jobs/runner.ts";
 import { launchCredentials } from "../src/launch-credentials.ts";
+import { createLaunchResolver } from "../src/machine-binding.ts";
 import { createRuntimeEnrolments } from "../src/runtime-enrolment.ts";
 import { createSandboxAccountChange } from "../src/sandbox-account-change.ts";
 import { publicSandboxStatusSql } from "../src/sandbox-readiness.ts";
@@ -97,9 +98,15 @@ async function confirmedDurableFixture() {
     await db.query("update jobs set run_after='-infinity' where kind='launch' and state='queued'");
     const job = (await jobs.claim("launch", worker, 30, 1))!;
     const manifest = { runtime: { sha256: "b".repeat(64), bytes: 42 }, harnesses: {} };
-    const result = await createLaunchJob({
-      dockerDurable: createDockerDurableLaunch(sql, config, manifest, nowFn),
-    }).run(job, {
+    const result = await createLaunchJob(
+      createLaunchResolver(sql, jobs, {
+        docker: {
+          durable: createDockerDurableLaunch(sql, config, manifest, nowFn),
+          inactive: inactiveDockerDurableLaunch,
+        },
+      }),
+      { now: nowFn },
+    ).run(job, {
       signal: new AbortController().signal,
       canDispatch: async (tx) => (await jobs.inspect(job, worker, tx)) === "dispatch",
       handoffGeneration: () => Promise.reject(new Error("unexpected handoff")),

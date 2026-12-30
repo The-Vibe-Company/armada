@@ -10,7 +10,7 @@ import {
   type DockerDurableLaunchPayload,
   dockerDurableRequest,
 } from "../src/docker-durable-admission.ts";
-import { createDockerDurableLaunch } from "../src/docker-durable-launch.ts";
+import { createDockerDurableLaunch, inactiveDockerDurableLaunch } from "../src/docker-durable-launch.ts";
 import { createDockerHostRoutes } from "../src/docker-host-routes.ts";
 import {
   cancelDockerLaunchMailbox,
@@ -32,6 +32,7 @@ import {
   recordDockerLaunchEvidence,
   recordResumeAuthority,
 } from "../src/jobs/store.ts";
+import { createLaunchResolver } from "../src/machine-binding.ts";
 import { retentionMaintenanceJob, seedRetentionMaintenance } from "../src/retention-maintenance.ts";
 import { createRuntimeEnrolments, scopedRuntimeSql } from "../src/runtime-enrolment.ts";
 import { failDockerStartup, recordDockerCleanupReceipt, transitionSandbox } from "../src/sandbox-lifecycle.ts";
@@ -282,7 +283,10 @@ test("a wake commits one private tainted sandbox, the exact Machine binding and 
   });
   expect(payload.durableActorSecretBindings).toEqual([f.binding]);
   expect(payload.durableActorOrgSubscriptions).toEqual({ enabled: true, accountIds: actor.modelAccountIds });
-  const launch = createLaunchJob({ dockerDurable: async () => ({ status: "done" }) });
+  const launch = createLaunchJob(
+    createLaunchResolver(f.sql, f.jobs, { docker: { durable: async () => ({ status: "done" }) } }),
+    { now },
+  );
   const reply = await launch.run(job, {
     canDispatch: async () => true,
     signal: new AbortController().signal,
@@ -757,7 +761,15 @@ async function launchFixture(snapshot = true, generation = 7, extraAccount?: str
     return (await jobs.claim("launch", worker, 30, 1))!;
   };
   const run = (job: Job, database = sql) =>
-    createLaunchJob({ dockerDurable: createDockerDurableLaunch(database, config, manifest, now) }).run(job, {
+    createLaunchJob(
+      createLaunchResolver(database, jobs, {
+        docker: {
+          durable: createDockerDurableLaunch(database, config, manifest, now),
+          inactive: inactiveDockerDurableLaunch,
+        },
+      }),
+      { now },
+    ).run(job, {
       signal: new AbortController().signal,
       canDispatch: async (tx) => (await jobs.inspect(job, worker, tx)) === "dispatch",
       handoffGeneration: () => Promise.reject(new Error("unexpected handoff")),
