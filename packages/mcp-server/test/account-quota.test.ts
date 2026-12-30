@@ -174,35 +174,71 @@ test("runtime event ingestion merges Claude rate_limit_event windows and survive
   expect((await api.read(callerFor(people), account.id, undefined, noScan)).status).toBe("stale");
 });
 
-test("Codex read followed by sparse update merges durably and ignores malformed buckets", async () => {
+test("Codex live and persisted snapshots agree across full reads and sparse updates", async () => {
   const { db, people } = await database();
   const account = await seedAccount(db, people.owner, "codex_auth", "Codex Plus");
   const sandboxId = await seedSandbox(db, people, "codex", account);
-  await recordAccountQuota(db, sandboxId, [
-    otherEvent("codex-read", T0, "account/rateLimits/read", {
-      rateLimits: {
-        limitId: "codex",
-        primary: { usedPercent: 20, resetsAt: Math.floor((T0 + 3_600_000) / 1000) },
-        secondary: { usedPercent: 45, resetsAt: null },
-        credits: { hasCredits: true, unlimited: false, balance: "12.50" },
-      },
-      rateLimitsByLimitId: { review: { primary: { usedPercent: 10, resetsAt: null } } },
-    }),
-  ]);
-  await recordAccountQuota(db, sandboxId, [
-    otherEvent("codex-bad", T0 + 2_000, "account/rateLimits/updated", {
-      rateLimitsByLimitId: { "": { primary: { usedPercent: 99, resetsAt: null } } },
-    }),
-    otherEvent("codex-sparse", T0 + 3_000, "account/rateLimits/updated", {
-      rateLimits: { limitId: "codex", primary: { usedPercent: 35, resetsAt: null }, credits: null },
-    }),
-  ]);
-  const row = await quotaRow(db, account.id);
-  expect([row?.source, Number(row?.event_at), row?.payload.credits?.balance]).toEqual([
-    "codex_rate_limits",
-    T0 + 3_000,
-    "12.50",
-  ]);
+  const caller = callerFor(people);
+  let now = T0;
+  const api = createModelUsageApi(db, () => new Date(now));
+  const live = (event: AgentEvent) => {
+    now = event.at;
+    return api.read(caller, account.id, sandboxId, async () => ({
+      provider: { events: async () => ({ hasMore: false, events: [event] }) },
+      providerSandboxId: "native",
+    }));
+  };
+  const compareSnapshot = async (event: AgentEvent) => {
+    const usage = await live(event);
+    const row = await quotaRow(db, account.id);
+    expect(row).toMatchObject({
+      account_version: account.version,
+      source: "codex_rate_limits",
+      event_at: String(event.at),
+    });
+    expect(usage).toEqual({
+      ...row?.payload,
+      accountId: account.id,
+      version: account.version,
+      status: "fresh",
+      observedAt: new Date(event.at).toISOString(),
+    });
+    expect(await api.read(caller, account.id, undefined, noScan)).toEqual(usage);
+    return { row, usage };
+  };
+
+  const missing = otherEvent("missing", T0, "account/rateLimits/updated", {});
+  await recordAccountQuota(db, sandboxId, [missing]);
+  expect(await live(missing)).toMatchObject({ status: "unavailable", observedAt: null, windows: [] });
+  expect(await quotaRow(db, account.id)).toBeUndefined();
+
+  const full = otherEvent("codex-read", T0 + 16_000, "account/rateLimits/read", {
+    rateLimits: {
+      limitId: "codex",
+      primary: { usedPercent: 20, resetsAt: Math.floor((T0 + 3_600_000) / 1000) },
+      secondary: { usedPercent: 45, resetsAt: null },
+      credits: { hasCredits: true, unlimited: false, balance: "12.50" },
+    },
+    rateLimitsByLimitId: { review: { primary: { usedPercent: 10, resetsAt: null } } },
+  });
+  await recordAccountQuota(db, sandboxId, [full]);
+  const first = await compareSnapshot(full);
+  expect(windowsOf(first.usage.windows)).toEqual(["primary:20", "secondary:45", "review:primary:10"]);
+
+  const malformed = otherEvent("codex-bad", T0 + 32_000, "account/rateLimits/updated", {
+    rateLimitsByLimitId: { "": { primary: { usedPercent: 99, resetsAt: null } } },
+  });
+  await recordAccountQuota(db, sandboxId, [malformed]);
+  expect(await live(malformed)).toEqual({ ...first.usage, status: "error" });
+  expect(await quotaRow(db, account.id)).toEqual(first.row);
+
+  const sparse = otherEvent("codex-sparse", T0 + 48_000, "account/rateLimits/updated", {
+    rateLimits: { limitId: "codex", primary: { usedPercent: 35, resetsAt: null }, credits: null },
+  });
+  await recordAccountQuota(db, sandboxId, [malformed, sparse]);
+  const { row } = await compareSnapshot(sparse);
+  expect(row?.payload.credits?.balance).toBe("12.50");
+  expect(row?.payload.creditsObservedAt).toBe(new Date(full.at).toISOString());
   expect(windowsOf(row?.payload.windows ?? [])).toEqual(["primary:35", "secondary:45", "review:primary:10"]);
 });
 
