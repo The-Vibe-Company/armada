@@ -379,16 +379,21 @@ test("force launch override validates form input, forwards force: true, and pres
 
 const OTHER = "33333333-3333-4333-8333-333333333333";
 
-const failures = ["lost", "internal 500", "internal 503", "malformed 500"];
+const failures = ["lost", "internal 500", "internal 503", "malformed 500", "nested 503", "gateway 503"];
 
 function afterAdmission(failure: string) {
   if (failure === "lost") throw new Error("Reply lost after admission");
   if (failure === "malformed 500") return new Response("unreadable", { status: 500 });
+  if (failure === "gateway 503") return Response.json({ error: "gateway" }, { status: 503 });
+  if (failure === "nested 503")
+    return Response.json({ error: { code: "temporarily_unavailable", message: "private" } }, { status: 503 });
   const status = failure === "internal 503" ? 503 : 500;
   return Response.json({ error: { code: "internal", message: "Failed." } }, { status });
 }
 
-function admissions(losses = 0, failure = "lost") {
+const warning = fail("Unconfirmed", { href: "/sandboxes", label: "Sandboxes" });
+
+function admissions(losses = 0, failure = "lost", refusal?: Response) {
   const requests: string[] = [];
   const allocated = new Map<string, string>();
   const options = {
@@ -396,6 +401,7 @@ function admissions(losses = 0, failure = "lost") {
     fetch: (async (_url: RequestInfo | URL, init?: RequestInit) => {
       const body = String(init?.body);
       requests.push(body);
+      if (refusal && requests.length === losses + 1) return refusal;
       const key = JSON.parse(body).idempotencyKey ?? String(requests.length);
       const id = allocated.get(key) ?? (allocated.size ? OTHER : args.org);
       allocated.set(key, id);
@@ -405,7 +411,18 @@ function admissions(losses = 0, failure = "lost") {
   };
   const submit = (key: string, prompt = "task") =>
     followLaunch(options, { ...args, idempotencyKey: key, prompt, ttlSeconds: 3600 }, false);
-  return { requests, allocated, submit };
+  const action = createSnapshotAction(
+    async (_, form) => {
+      const result = await submit(String(form.get(LAUNCH_KEY_FIELD)), String(form.get("prompt"))).catch(() => null);
+      if (!result) return fail("Refused");
+      return result.state === "unknown" ? warning : done(result.id);
+    },
+    () => (requests.length ? OTHER : KEY),
+  );
+  const data = new FormData();
+  data.set("golden", args.golden);
+  data.set("prompt", "task");
+  return { requests, allocated, submit, data, send: () => action(null, data) };
 }
 
 test("simultaneous first deliveries without a cookie allocate once for one form", async () => {
@@ -426,28 +443,18 @@ test.each(failures)("%s reply in tab A replays its own launch despite tab B's ne
 
 test("a legacy ambiguous launch cannot send another mutation", async () => {
   const sent: unknown[] = [];
-  expect(await followLaunch(answering(goldenReceipt, 200, sent), args, true, () => 1000)).toEqual({
-    state: "unknown",
-    since: 1000,
-  });
+  const result = await followLaunch(answering(goldenReceipt, 200, sent), args, true, () => 1000);
+  expect(result).toEqual({ state: "unknown", since: 1000 });
   expect(sent).toHaveLength(0);
 });
 
 test("a later submit reuses the unanswered form and body until the person submits a different prompt", async () => {
-  const { submit, allocated, requests } = admissions(2);
-  const data = new FormData();
-  data.set("golden", args.golden);
-  data.set("prompt", "task");
-  let previous: ReturnType<typeof snapshotSubmission> | null = null;
-  const send = () => {
-    previous = snapshotSubmission(previous, data, () => (previous ? OTHER : KEY));
-    return submit(String(data.get(LAUNCH_KEY_FIELD)), String(data.get("prompt")));
-  };
-  expect(await send()).toMatchObject({ state: "unknown" });
+  const { send, data, allocated, requests } = admissions(2);
+  expect(await send()).toEqual(warning);
   expect(requests).toHaveLength(2);
   data.set("$ACTION_REF_1", "changed metadata");
   data.set("picker-agent", "on");
-  expect(await send()).toEqual({ state: "started", id: args.org });
+  expect(await send()).toEqual(done(args.org));
   expect(new Set(requests).size).toBe(1);
   expect(JSON.parse(requests[0]!)).toMatchObject({
     idempotencyKey: KEY,
@@ -456,7 +463,7 @@ test("a later submit reuses the unanswered form and body until the person submit
     connections: [],
   });
   data.set("prompt", "another task");
-  expect(await send()).toEqual({ state: "started", id: OTHER });
+  expect(await send()).toEqual(done(OTHER));
   expect(JSON.parse(requests[3]!)).toMatchObject({ idempotencyKey: OTHER, prompt: "another task" });
   expect(allocated.size).toBe(2);
 });
@@ -505,37 +512,26 @@ test("a missing or invalid key cannot authorize even the first request", async (
   expect(sent).toHaveLength(0);
 });
 
-for (const status of [404, 409, 503] as const) {
-  test.each(failures)(`a ${status} refusal is definite on first delivery, uncertain after %s`, async (failure) => {
-    const sent: unknown[] = [];
-    const code = { 404: "not_found", 409: "conflict", 503: "provider_not_configured" }[status];
-    const refused = answering({ error: { code, message: "Preflight failed." } }, status, sent);
-    await expect(followLaunch(refused, args, false)).rejects.toMatchObject({ status });
-    expect(sent).toEqual([expect.objectContaining({ idempotencyKey: KEY })]);
-    for (const losses of [1, 2]) {
-      sent.length = 0;
-      const fetcher = (async (url, init) => {
-        if (sent.length >= losses) return refused.fetch(url, init);
-        sent.push(JSON.parse(String(init?.body)));
-        return afterAdmission(failure);
-      }) as typeof fetch;
-      const data = new FormData();
-      const warning = fail("Unconfirmed", { href: "/sandboxes", label: "Sandboxes" });
-      const submit = createSnapshotAction(
-        async (_, form) => {
-          const input = { ...args, idempotencyKey: String(form.get(LAUNCH_KEY_FIELD)) };
-          const result = await followLaunch({ ...refused, fetch: fetcher }, input, false).catch(() => null);
-          if (!result) return fail("Refused");
-          return result.state === "unknown" ? warning : done("Started");
-        },
-        () => (sent.length ? OTHER : KEY),
-      );
-      expect(await submit(null, data)).toEqual(warning);
-      expect(sent).toHaveLength(2);
-      if (losses === 2) expect(await submit(null, data)).toEqual(warning);
-      expect(sent).toHaveLength(losses + 1);
-      for (const body of sent) expect(body).toEqual(sent[0]);
-      expect(sent[0]).toMatchObject({ idempotencyKey: KEY });
+for (const code of ["not_found", "conflict", "provider_not_configured", "temporarily_unavailable"]) {
+  test.each(failures)(`${code} is definite on first delivery, uncertain after %s`, async (failure) => {
+    const status = code === "not_found" ? 404 : code === "conflict" ? 409 : 503;
+    const drain = code === "temporarily_unavailable";
+    const error = drain ? code : { code, message: "Preflight failed." };
+    for (const losses of [0, 1, 2]) {
+      const refusal = Response.json({ error }, { status, headers: drain ? { "retry-after": "5" } : {} });
+      const { requests, allocated, submit, send } = admissions(losses, failure, refusal);
+      if (!losses) {
+        const expected = drain ? { status, code, retryAfterSeconds: 5 } : { status, code };
+        await expect(submit(KEY)).rejects.toMatchObject(expected);
+      } else {
+        expect(await send()).toEqual(warning);
+        expect(requests).toHaveLength(2);
+        if (losses === 2) expect(await send()).toEqual(warning);
+      }
+      expect(allocated.size).toBe(losses ? 1 : 0);
+      expect(requests).toHaveLength(losses + 1);
+      expect(new Set(requests).size).toBe(1);
+      expect(JSON.parse(requests[0]!)).toMatchObject({ idempotencyKey: KEY });
     }
   });
 }

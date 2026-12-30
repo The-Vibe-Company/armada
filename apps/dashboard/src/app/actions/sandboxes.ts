@@ -388,6 +388,10 @@ export async function launchFromGolden(_previous: ActionResult | null, data: For
     );
   } catch (error) {
     if (!(error instanceof ControlError)) throw error;
+    if (error.status === 503 && error.code === "temporarily_unavailable") {
+      const when = error.retryAfterSeconds ? `in ${error.retryAfterSeconds} seconds` : "later";
+      return fail(`Armada did not accept this launch. Try again ${when}.`);
+    }
     // A provider refusing an explicit size (plan, disk) is never retried with another: say what can be changed.
     if (parsed.args.size && error.code && PROVIDER_REFUSALS.has(error.code))
       return fail(

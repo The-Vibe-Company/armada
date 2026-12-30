@@ -95,11 +95,6 @@ export async function launchSandbox(options: ArmadaApiOptions, args: SnapshotLau
 
 export type FollowedLaunch = { state: "started"; id: string } | { state: "unknown"; since: number };
 
-/** Only older dashboard actions wrote this cookie. They never sent the UUID to Armada. */
-export function launchAttemptCookie(key: string): string {
-  return `armada_launch_${key}`;
-}
-
 /** Older attempts cannot be confirmed by replay. Leave them uncertain even on subsequent submits. */
 export async function followLaunch(
   options: ArmadaApiOptions,
@@ -162,6 +157,11 @@ function unknownOutcome(error: unknown): boolean {
       // A gateway's answer carries no Armada error code; the server's own 503 refusals (routing) do.
       (error.code === undefined && (error.status === 502 || error.status === 503 || error.status === 504)))
   );
+}
+
+/** Only older dashboard actions wrote this cookie. They never sent the UUID to Armada. */
+export function launchAttemptCookie(key: string): string {
+  return `armada_launch_${key}`;
 }
 
 /** Only curated guidance reaches the launch dialog; followLaunch owns uncertain outcomes and request keys. */
