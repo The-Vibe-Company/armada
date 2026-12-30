@@ -27,6 +27,7 @@ import { createSqlData, type SandboxView } from "./data.ts";
 import { createJobsRunner, type Job } from "./jobs/runner.ts";
 import { createJobsStore } from "./jobs/store.ts";
 import { currentRequestId, observeRequest } from "./request-observability.ts";
+import { createRuntimeCommands } from "./runtime-commands.ts";
 import type { RuntimeFollowupInput } from "./runtime-followup.ts";
 import { callSharedTool } from "./tool-api.ts";
 import type { ToolContext } from "./tools.ts";
@@ -122,6 +123,14 @@ beforeAll(async () => {
   );
   await database().query("insert into orgs values($1)", [org]);
   await database().query("insert into members values($1,$2,'member')", [org, owner]);
+  await database().exec(
+    "create schema auth; create table auth.users(id uuid primary key); alter table mcp_actor_epochs add primary key(org_id,user_id)",
+  );
+  await sql.query("insert into auth.users values($1)", [owner]);
+  const bootstrap = await Bun.file(
+    new URL("../../../supabase/migrations/20261110040000_mcp_bootstrap.sql", import.meta.url),
+  ).text();
+  await database().exec(bootstrap.slice(bootstrap.indexOf("create function public.fence_mcp_actor_epoch")));
   await database().query("insert into mcp_actor_epochs values($1,$2,1)", [org, owner]);
   for (const id of ids)
     await database().query(
@@ -136,7 +145,7 @@ afterAll(async () => {
 });
 beforeEach(async () => {
   await database().exec(
-    "update credentials set max_agents=1,model_limits='{}'::jsonb; delete from runtime_commands; delete from runtime_checkpoints; delete from runtime_enrolments; delete from docker_host_jobs; delete from docker_launch_manifests; delete from docker_hosts; delete from runtime_resumes; delete from jobs; delete from account_turn_queue; delete from account_agent_reservations; delete from runtime_idle_turns; delete from sandbox_transitions; update sandboxes set status='ready',status_reason=null,task_prompt_id=null,stopped_at=null,stop_requested_at=null,lifecycle_generation=1,activity_lease_id=null,provider=null,boat_runtime=false,runtime_transport=null; update mcp_actor_epochs set epoch=1;",
+    "update credentials set max_agents=1,model_limits='{}'::jsonb; delete from runtime_commands; delete from runtime_checkpoints; delete from runtime_enrolments; delete from docker_host_jobs; delete from docker_launch_manifests; delete from docker_hosts; delete from runtime_resumes; delete from jobs; delete from account_turn_queue; delete from account_agent_reservations; delete from runtime_idle_turns; delete from sandbox_transitions; update sandboxes set status='ready',status_reason=null,task_prompt_id=null,stopped_at=null,stop_requested_at=null,lifecycle_generation=1,activity_lease_id=null,provider=null,boat_runtime=false,runtime_transport=null; update members set role='member'; update mcp_actor_epochs set epoch=1;",
   );
 });
 
@@ -374,6 +383,87 @@ test("a Docker follow-up waits for deferred launch publication and runtime turn 
   expect(send).toHaveBeenCalledTimes(1);
   expect(await queue.status(caller, id, input.request_id)).toEqual({ nativePromptId: "follow-up-turn" });
 });
+
+test.each(["changed", "unchanged", "pending", "epoch mismatch"])(
+  "command takeover with %s authority or evidence",
+  async (scenario) => {
+    const input = { id: ids[0]!, request_id: requests[0]!, prompt: "continue" };
+    const promptId = crypto.randomUUID();
+    await sql.query("update sandboxes set provider='modal',runtime_transport='dialout' where id=$1", [input.id]);
+    await sql.query("insert into runtime_enrolments values($1,1,'live',1)", [input.id]);
+    await queue.accept(caller, input);
+    let calls = 0;
+    const run = sharedDispatcher(async () => {
+      if (++calls === 1) {
+        await sql.query("update sandboxes set activity_lease_id=$2 where id=$1", [input.id, input.request_id]);
+        await recordFollowupCommand(input);
+        const session = {
+          withSession: (_token, epoch, work) => sql.transaction!((tx) => work(tx, { sandboxId: input.id, epoch }, "1")),
+        } as Parameters<typeof createRuntimeCommands>[0];
+        const requestId = "follow_" + input.request_id;
+        if (scenario !== "pending")
+          await createRuntimeCommands(session, btoa("x".repeat(32))).complete("fixture", "1", {
+            epoch: "1",
+            requestId,
+            status: 200,
+            body: { version: 1, requestId, result: { promptId, conversationId: "history", status: "running" } },
+          });
+        await sql.query("update jobs set lease_until='-infinity'");
+      } else {
+        await sql.query("update sandboxes set task_prompt_id=$2,activity_lease_id=null where id=$1", [
+          input.id,
+          promptId,
+        ]);
+      }
+      return turnReceipt(input, promptId);
+    });
+    await run();
+    const state = async () =>
+      (
+        await sql.query<
+          Record<string, unknown>
+        >(`select q.state, q.failure_reason, j.state as job, j.lease_epoch::int, j.attempts,
+      s.activity_lease_id,s.task_prompt_id, (select count(*)::int from account_agent_reservations) as slots,
+      (select count(*)::int from runtime_commands) as commands, ${accountWorkingCountSql("q.account_id")}::int as working
+      from account_turn_queue q join sandboxes s on s.id=q.sandbox_id join jobs j on j.sandbox_id=s.id`)
+      ).rows[0];
+    expect(await state()).toMatchObject({
+      state: "dispatching",
+      lease_epoch: 1,
+      slots: 1,
+      commands: 1,
+      working: 1,
+      task_prompt_id: null,
+    });
+    const changed = scenario !== "unchanged";
+    if (changed) await sql.query("update members set role='admin'");
+    if (scenario === "epoch mismatch") await sql.query("update runtime_enrolments set epoch=2");
+    await database().exec(
+      "update account_turn_queue set dispatch_until=now()-interval '1 second'; update jobs set run_after='-infinity'",
+    );
+    await run();
+    for (let i = 0; i < 8 && (await state())?.job === "queued"; i++) {
+      await sql.query("update jobs set run_after='-infinity'");
+      await run();
+    }
+    const uncertain = scenario === "pending" || scenario === "epoch mismatch";
+    expect(await state()).toEqual({
+      state: uncertain ? "failed" : "admitted",
+      failure_reason: uncertain ? expect.stringContaining("uncertain") : null,
+      job: "done",
+      lease_epoch: 2,
+      attempts: 2,
+      slots: uncertain ? 1 : 0,
+      commands: 1,
+      working: 1,
+      activity_lease_id: changed ? input.request_id : null,
+      task_prompt_id: changed ? null : promptId,
+    });
+    if (changed) await expect(queue.accept(caller, input)).rejects.toMatchObject({ code: "conflict" });
+    else expect(await queue.accept(caller, input)).toEqual(turnReceipt(input, promptId));
+    expect(calls).toBe(changed ? 1 : 2);
+  },
+);
 
 test.each(["provider replies", "provider refuses"])(
   "an expired shared claim cannot settle when the %s",
