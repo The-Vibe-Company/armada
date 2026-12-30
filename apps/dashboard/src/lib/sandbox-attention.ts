@@ -1,8 +1,17 @@
 import type { PromptStatus, Sandbox, SandboxStatus } from "@armada/core";
-import { describeSandboxFailure } from "@armada/core";
+import { describeSandboxFailure, isRecord } from "@armada/core";
+import { MAX_LOG_PAGES } from "@armada/core/contract";
+import { capabilities } from "@armada/core/machine-capabilities";
 import { projectChat } from "./chat.ts";
-import { type ChatEvent, isActiveStatus } from "./events.ts";
+import {
+  type ChatEvent,
+  conversationReadDirection,
+  isActiveStatus,
+  parseAttentionPage,
+  runtimeCursorSequence,
+} from "./events.ts";
 import { describeFailure } from "./failure.ts";
+import type { sandboxGateway } from "./gateway.ts";
 import { formatDuration, readLifecycle } from "./lifecycle.ts";
 import { type OutcomeView, outcomeView, type PreservationView, parseTaskOutcome, preservationView } from "./outcome.ts";
 import { parsePullRequests } from "./pull-requests.ts";
@@ -283,4 +292,67 @@ function ackKey(sandboxId: string, parts: readonly string[]): string {
     hash = Math.imul(hash, 0x01000193) >>> 0;
   }
   return `${sandboxId}.${hash.toString(16).padStart(8, "0")}`;
+}
+
+type AttentionSandbox = Parameters<typeof sandboxAttention>[0] &
+  Pick<Sandbox, "conversation_ids" | "boat_runtime" | "provider" | "runtime_transport">;
+
+// A stopped banner can only render preserved work, a blocker or a link to an unmerged PR.
+// A failed host uses its startup diagnostic but still renders any settled outcome.
+function needsAttentionTurn(sandbox: AttentionSandbox) {
+  if (sandbox.status === "ready" || sandbox.status === "running") return true;
+  const outcome = parseTaskOutcome(sandbox.task_outcome);
+  if (sandbox.status === "failed") return capabilities(sandbox.provider).launchSource !== "host" || !!outcome;
+  if (sandbox.status !== "stopped" || !outcome) return false;
+  if (preservationView(sandbox.preservation_note, sandbox.status, sandbox.id, true)?.kind === "preserved") return false;
+  const view = outcomeView(outcome, parsePullRequests(sandbox.pull_requests));
+  return view?.kind === "blocked" || (view?.kind === "ready" && !view.merged && !!view.pr?.href);
+}
+
+const LIMIT = 500;
+const latest = { direction: "backward", limit: LIMIT, maxBytes: 1_048_576 } as const;
+// Retain the original MAX_LOG_PAGES forward budget, including the 1 MiB singleton exception.
+const history = { all: true, limit: LIMIT, maxBytes: 262_144 } as const;
+
+export async function readAttentionTurn(
+  logs: ReturnType<typeof sandboxGateway>["logs"],
+  sandbox: AttentionSandbox,
+): Promise<TurnSummary | null> {
+  if (!needsAttentionTurn(sandbox)) return null;
+  const { id } = sandbox;
+  const conversation = sandbox.conversation_ids.at(-1);
+  const backward = conversationReadDirection(sandbox, "history") === "backward";
+  const first = backward ? parseAttentionPage(await logs(id, null, latest), LIMIT) : null;
+  if (backward) {
+    if (!first || first.source !== "armada-runtime") return null;
+    const newest = runtimeCursorSequence(first.cursor, id);
+    const oldest = runtimeCursorSequence(first.olderCursor ?? null, id);
+    if (newest === null || oldest === null || oldest > newest) return null;
+  }
+
+  // Even a complete-looking suffix can miss a running prompt. Only the server can
+  // deduplicate across pages before private events are removed. Never stitch responses.
+  const page =
+    first && !first.hasMore
+      ? first
+      : parseAttentionPage(
+          await logs(id, null, backward ? history : { all: true, limit: LIMIT }),
+          MAX_LOG_PAGES * LIMIT,
+        );
+  if (!page || page.hasMore || sandbox.conversation_ids.at(-1) !== conversation) return null;
+  if (first && first !== page) {
+    const end = runtimeCursorSequence(page.cursor, id);
+    if (page.source !== first.source || end === null || end < runtimeCursorSequence(first.cursor, id)!) return null;
+  }
+  // The complete response is the observation point. It cannot fence later writes or unpublished runtime events.
+  const turn = summarizeEvents(page.events, conversation);
+  const prompt = page.threadStatus?.prompt;
+  if (
+    turn.status !== "running" &&
+    isRecord(prompt) &&
+    (prompt.state === "running" || prompt.state === "queued") &&
+    (!conversation || !prompt.conversationId || prompt.conversationId === conversation)
+  )
+    return null;
+  return turn;
 }

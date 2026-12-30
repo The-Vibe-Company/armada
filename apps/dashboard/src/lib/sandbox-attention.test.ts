@@ -6,6 +6,7 @@ import {
   attentionState,
   expiryView,
   isRecoverableReason,
+  readAttentionTurn,
   sandboxAttention,
   summarizeEvents,
   type TurnSummary,
@@ -292,5 +293,50 @@ describe("sandbox attention projection", () => {
   test("interruption recovery keeps the prompt to resend to the sandbox", () => {
     const result = sandboxAttention(sandbox, { ...turn("failed", BOX_MOVED), prompt: "Resume the work" }, NOW);
     expect(result.resend).toBe("Resume the work");
+  });
+});
+
+describe("authorized attention history", () => {
+  const box = {
+    id: "box",
+    status: "ready",
+    provider: "modal",
+    runtime_transport: "dialout",
+    boat_runtime: false,
+    conversation_ids: ["old", "current"] as string[],
+  } as const;
+  const interrupted = {
+    kind: "prompt",
+    id: "i",
+    at: 1,
+    promptId: "a",
+    text: "Resume",
+    status: "interrupted",
+    conversationId: "current",
+  } satisfies ChatEvent;
+  const valid = {
+    source: "armada-runtime",
+    cursor: "ar1_box_2",
+    olderCursor: "ar1_box_1",
+    hasMore: false,
+    events: [interrupted],
+  };
+  test("a damaged page cannot justify resend", async () => {
+    for (const damage of [
+      { hasMore: undefined },
+      { hasMore: "false" },
+      { cursor: null },
+      { cursor: " " },
+      { cursor: "ar1_other_2" },
+      { olderCursor: undefined },
+      { olderCursor: "ar1_box_3" },
+      { error: "refused" },
+      { events: [interrupted, { ...interrupted, id: "other", status: "unknown" }] },
+      { events: [interrupted, { ...interrupted, id: "other", conversationId: 1 }] },
+      { events: [interrupted, { kind: "other", id: "other", at: 2, type: "event_truncated" }] },
+    ]) {
+      const turn = await readAttentionTurn(async () => ({ ...valid, ...damage }), box);
+      expect(sandboxAttention(box, turn, NOW).resend).toBeNull();
+    }
   });
 });

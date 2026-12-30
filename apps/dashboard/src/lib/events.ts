@@ -1,4 +1,5 @@
 import { type AgentEvent, isRecord, PROMPT_STATUSES, type SandboxStatus, type ToolCall } from "@armada/core";
+import { readLogsOperation } from "@armada/core/contract";
 import { SANDBOX_STATUSES } from "@armada/core/sandbox-statuses";
 import { sandboxUsesRuntime } from "./sandbox-thread";
 
@@ -65,7 +66,7 @@ function newerRuntimeCursor(current: string | null, incoming: string | null) {
   return incoming;
 }
 
-function runtimeCursorSequence(cursor: string | null, sandboxId: string) {
+export function runtimeCursorSequence(cursor: string | null, sandboxId: string) {
   const prefix = `ar1_${sandboxId}_`;
   if (!cursor?.startsWith(prefix)) return null;
   const suffix = cursor.slice(prefix.length);
@@ -215,4 +216,39 @@ export async function readLogPages(
     throw new Error("The logs continuation requires an advancing cursor.");
   }
   return { ...page, cursor: page.cursor ?? initialCursor };
+}
+
+/** Chat can display a damaged page best-effort. Recovery must not lose a turn or silently default its fields. */
+export function parseAttentionPage(value: unknown, limit: number) {
+  const page = readLogsOperation.output.safeParse(value).data;
+  if (!page || "error" in page || page.truncated === true || page.events.length > limit) return null;
+  if (!page.cursor?.trim() && (page.events.length || page.hasMore)) return null;
+  const ids = new Set<string>();
+  const events: ChatEvent[] = [];
+  for (const raw of page.events) {
+    const event = normalizeEvent(raw);
+    if (!event || !event.id.trim() || ids.has(event.id)) return null;
+    ids.add(event.id);
+    if (event.kind === "other") {
+      if (
+        !raw.type ||
+        raw.type !== event.type ||
+        event.type === "event_truncated" ||
+        event.type === "context_truncated"
+      )
+        return null;
+    } else if (typeof raw.text !== "string") return null;
+    if (event.kind === "prompt" && raw.reason !== event.reason) return null;
+    if (
+      event.kind === "message" &&
+      (raw.partial !== event.partial ||
+        raw.messageId !== event.messageId ||
+        raw.textMode !== event.textMode ||
+        !Array.isArray(raw.tools) ||
+        raw.tools.length !== event.tools.length)
+    )
+      return null;
+    events.push(event);
+  }
+  return { ...page, events };
 }
