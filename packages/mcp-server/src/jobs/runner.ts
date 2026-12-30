@@ -188,7 +188,15 @@ export function createJobsRunner(
           (handler.timeoutMs !== undefined && registration.active >= handler.concurrency)
         )
           continue;
-        if (handler.prepare && !(await handler.prepare())) continue;
+        try {
+          if (handler.prepare && !(await handler.prepare())) continue;
+        } catch (error) {
+          recordOperatorDiagnostic(`jobs.${registration.kind}`, failureDiagnostic(error), {
+            code: "job_preparation_unavailable",
+            log,
+          });
+          continue;
+        }
         if (signal.aborted || shutdown.signal.aborted) return false;
         eligible.push({ index, registration });
       }

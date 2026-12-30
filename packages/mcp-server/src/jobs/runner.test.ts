@@ -7,7 +7,7 @@ import { createJobsRunner, type Job, type JobKind, type JobStore } from "./runne
 
 function fixture(kind = "stop", dispatchBudgetMs?: number) {
   let now = 0;
-  let claims = 0;
+  const claims: Array<{ kinds: readonly string[]; limits: readonly number[] }> = [];
   let successfulRenewals = 0;
   let renewalUnavailable = false;
   const timers = new Map<() => void, number>();
@@ -36,7 +36,7 @@ function fixture(kind = "stop", dispatchBudgetMs?: number) {
   let renewalGate: Promise<void> | undefined;
   const store: JobStore = {
     async claimNext(kinds, limits, owner, seconds) {
-      claims++;
+      claims.push({ kinds, limits });
       for (let i = 0; i < kinds.length; i++) {
         const currentKind = kinds[i]!;
         const concurrency = limits[i]!;
@@ -78,17 +78,21 @@ function fixture(kind = "stop", dispatchBudgetMs?: number) {
       return true;
     },
   };
+  function runnerFor(kinds: Record<string, JobKind>) {
+    return createJobsRunner(
+      store,
+      kinds,
+      (line) => diagnostics.push(line),
+      (ms, callback) => {
+        timers.set(callback, now + ms);
+        return () => timers.delete(callback);
+      },
+    );
+  }
   return {
+    runnerFor,
     runner(run: JobKind["run"], concurrency = 1, options: Pick<JobKind, "drain" | "timeoutMs"> = {}) {
-      return createJobsRunner(
-        store,
-        { [kind]: { run, concurrency, ...options } },
-        (line) => diagnostics.push(line),
-        (ms, callback) => {
-          timers.set(callback, now + ms);
-          return () => timers.delete(callback);
-        },
-      );
+      return runnerFor({ [kind]: { run, concurrency, ...options } });
     },
     advance(ms: number) {
       now += ms;
@@ -109,9 +113,8 @@ function fixture(kind = "stop", dispatchBudgetMs?: number) {
     completed,
     rows,
     diagnostics,
-    get claims() {
-      return claims;
-    },
+    claims,
+    timers,
     get successfulRenewals() {
       return successfulRenewals;
     },
@@ -419,9 +422,96 @@ test("reconcileOne skips store.claimNext while a kind holds its local leased con
   });
   expect(await runner.reconcileOne(tick)).toBe(true);
   expect(await runner.reconcileOne(tick)).toBe(false);
-  expect(f.claims).toBe(1);
+  expect(f.claims).toHaveLength(1);
   finish.resolve();
   await runner.drain();
+});
+
+test("reconcileOne claims stop in the same pass when PR scan preparation rejects", async () => {
+  const f = fixture();
+  const prepared: string[] = [];
+  const run: JobKind["run"] = async () => ({ status: "done" });
+  const runner = f.runnerFor({
+    launch: { concurrency: 2, run },
+    pr_scan: {
+      concurrency: 1,
+      async prepare() {
+        prepared.push("pr_scan");
+        throw Object.assign(new Error("private scan input".repeat(1000)), { code: "ECONNRESET" });
+      },
+      run,
+    },
+    maintenance: {
+      concurrency: 1,
+      async prepare() {
+        prepared.push("maintenance");
+        return false;
+      },
+      run,
+    },
+    stop: {
+      concurrency: 3,
+      async prepare() {
+        prepared.push("stop");
+        return true;
+      },
+      run,
+    },
+  });
+
+  expect(await runner.reconcileOne(tick)).toBe(true);
+  await runner.drain();
+  expect(prepared).toEqual(["pr_scan", "maintenance", "stop"]);
+  expect(f.claims).toEqual([{ kinds: ["launch", "stop"], limits: [2, 3] }]);
+  expect(f.completed).toEqual(["one"]);
+  expect(f.rows[0]!.terminal).toBe(true);
+  expect(f.timers.size).toBe(0);
+  expect(f.diagnostics).toHaveLength(1);
+  const line = f.diagnostics[0]!;
+  expect(line).not.toContain("private");
+  expect(line.length).toBeLessThan(1024);
+  expect(JSON.parse(line)).toMatchObject({
+    event: "operator_failure",
+    phase: "jobs.pr_scan",
+    code: "job_preparation_unavailable",
+    errorClass: "Error",
+    message: "ECONNRESET",
+  });
+});
+
+test("reconcileOne stays idle without a retry when the only preparation throws synchronously", async () => {
+  const f = fixture();
+  const runner = f.runnerFor({
+    pr_scan: {
+      concurrency: 1,
+      prepare() {
+        throw new Error("scan unavailable");
+      },
+      run: async () => ({ status: "done" }),
+    },
+  });
+  expect(await runner.reconcileOne(tick)).toBe(false);
+  expect(f.diagnostics).toHaveLength(1);
+  expect(f.claims).toEqual([]);
+  expect(f.timers.size).toBe(0);
+});
+
+test.each(["tick", "shutdown"])("reconcileOne respects %s cancellation during failed preparation", async (source) => {
+  const f = fixture();
+  const controller = new AbortController();
+  const scan = Promise.withResolvers<boolean>();
+  const run: JobKind["run"] = async () => ({ status: "done" });
+  const runner = f.runnerFor({
+    stop: { concurrency: 1, run },
+    pr_scan: { concurrency: 1, prepare: () => scan.promise, run },
+  });
+  const pass = runner.reconcileOne(controller.signal);
+  if (source === "tick") controller.abort();
+  else runner.stopAdmission();
+  scan.reject(new Error("scan unavailable"));
+  expect(await pass).toBe(false);
+  expect(f.claims).toEqual([]);
+  expect(f.timers.size).toBe(0);
 });
 
 test("reconcileOne batches all eligible kinds into one claimNext call, omits saturated/unprepared kinds, and rotates priority", async () => {
