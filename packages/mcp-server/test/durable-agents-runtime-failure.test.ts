@@ -2,11 +2,12 @@ import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { durableAgentOperations as ops } from "@armada/core/contract";
 import { createSqlVaultStore, createTemplateService } from "@armada/core/server";
-import { modalDeploymentId, scopeKey } from "@armada/provider-modal";
+import { createModalMachine, type ModalMachineOptions, modalDeploymentId, scopeKey } from "@armada/provider-modal";
 import { createSqlData } from "../src/data.ts";
 import { durableRoutes } from "../src/durable-agents-control.ts";
 import { durableWorkers, requestDurableIdle } from "../src/durable-agents-jobs.ts";
 import { durableStore } from "../src/durable-agents-store.ts";
+import type { ModalLaunchAllocation } from "../src/jobs/modal-launch.ts";
 import { DURABLE_WAKE, type Job, type JobKind, type JobResult } from "../src/jobs/runner.ts";
 import { createStopJob } from "../src/jobs/stop.ts";
 import { createJobsStore } from "../src/jobs/store.ts";
@@ -175,21 +176,24 @@ async function setup() {
     const machineId = `sb-${sandboxId.slice(0, 8)}`;
     const { generation } = await sandboxRow(sandboxId);
     machines.set(machineId, { sandboxId, generation: Number(generation), exited: false });
-    const entry = {
-      operation: "create",
-      phase: "allocated",
-      revision: 2,
-      intent: "fixture",
-      machineId,
-      durableVolume: "ready",
-      durableVolumeMountPath: "/data/actor",
-    };
     const launch = await claim("launch");
     expect(launch.sandbox_id).toBe(sandboxId);
-    await db.query("update jobs set outcome=jsonb_build_object('modal_machine',$2::jsonb) where id=$1", [
-      launch.id,
-      JSON.stringify({ key: machineKey(sandboxId, Number(generation)), entry }),
-    ]);
+    const client = {
+      apps: { fromName: async () => ({ appId: binding.appId }) },
+      sandboxes: { experimentalCreate: async () => ({ sandboxId: machineId }) },
+      images: { fromId: async (imageId: string) => ({ imageId }) },
+      volumes: { fromName: async () => ({ withMountOptions: () => ({}) }) },
+    } as unknown as ModalMachineOptions["client"];
+    const machine = createModalMachine({
+      client,
+      binding,
+      deploymentId,
+      appName: "fixture",
+      resolveRuntimeTicket: unexpected,
+      journal: jobs.modalLaunchJournal(launch),
+    });
+    const { allocation } = launch.payload as { allocation: ModalLaunchAllocation };
+    await machine.create({ ...allocation, sandboxId, generation: Number(generation) });
     await db.query("update sandboxes set provider_sandbox_id=$2 where id=$1", [sandboxId, machineId]);
     await db.query("update jobs set state='done',lease_owner=null,lease_until=null where id=$1", [launch.id]);
   };

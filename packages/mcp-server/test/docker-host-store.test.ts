@@ -2984,13 +2984,9 @@ test("the daemon recovers pending restores and drains unrelated work with a full
   expect(completed).toEqual(expected);
 });
 
-test("the authenticated allocation result route preserves the exact create ID across replay", async () => {
-  const a = await boundFixture();
-  await store.submitMachineCreate(a.owner, a.request);
+function hostResults(a: { hostToken: string }) {
   const route = createDockerHostRoutes(store, async () => ({ ok: false }));
-  const machineId = "a".repeat(64);
-  const receipt = { installationId: a.installationId, requestId: a.create.requestId, outcome: "completed" };
-  const post = async (body: unknown) =>
+  return async (body: unknown) =>
     (
       await route(
         new Request("https://armada.example/api/docker-host/results", {
@@ -3003,6 +2999,14 @@ test("the authenticated allocation result route preserves the exact create ID ac
         }),
       )
     )?.status;
+}
+
+test("the authenticated allocation result route preserves the exact create ID across replay", async () => {
+  const a = await boundFixture();
+  await store.submitMachineCreate(a.owner, a.request);
+  const machineId = "a".repeat(64);
+  const receipt = { installationId: a.installationId, requestId: a.create.requestId, outcome: "completed" };
+  const post = hostResults(a);
   expect(await post({ ...receipt, machineId })).toBe(200);
   expect(await post({ ...receipt, machineId: "short" })).toBe(400);
   expect(await post({ ...receipt, outcome: "failed", machineId })).toBe(400);
@@ -3966,24 +3970,19 @@ test.each(["create", "bootstrap"])(
       nextCleanupAt: deadline,
       deadlines: [{ sandboxId: a.sandboxId, generation: a.generation, deadline }],
     });
-    const route = createDockerHostRoutes(store, async () => ({ ok: false }));
-    const report = async (installationId = a.installationId) =>
-      (
-        await route(
-          new Request("https://armada.example/api/docker-host/results", {
-            method: "POST",
-            headers: {
-              authorization: `Bearer ${a.hostToken}`,
-              [DOCKER_HOST_PROTOCOL_HEADER]: String(DOCKER_HOST_PROTOCOL),
-            },
-            body: JSON.stringify({ installationId, requestId, expired: true }),
-          }),
-        )
-      )?.status;
+    const post = hostResults(a);
+    const report = (installationId = a.installationId) => post({ installationId, requestId, expired: true });
     expect(await report(randomUUID())).toBe(401);
     expect(await report()).toBe(503);
     const jobs = createJobsStore(sql, key);
-    const first = (await jobs.claim("stop", randomUUID(), 30, 1))!;
+    const {
+      rows: [scheduled],
+    } = await sql.query<{ id: string }>(
+      "update jobs set run_after='-infinity' where sandbox_id=$1 and kind='stop' and state='queued' returning id",
+      [a.sandboxId],
+    );
+    const first = (await jobs.claim("stop", randomUUID(), 30, 8))!;
+    expect(first.id).toBe(scheduled!.id);
     const result = await createStopJob(sql, key).run(first, {
       signal: new AbortController().signal,
       canDispatch: async () => true,
@@ -4013,24 +4012,14 @@ test.each(["create", "bootstrap"])(
       status_reason: "expired",
       stopped_at: expect.any(Date),
     });
-    expect(
-      (
-        await sql.query("select 1 from sandboxes where id=$1 and docker_retention_deadline=$2 and deleted_at is null", [
-          a.sandboxId,
-          deadline,
-        ])
-      ).rows,
-    ).toHaveLength(1);
+    const held = await sql.query("select docker_retention_deadline from sandboxes where id=$1 and deleted_at is null", [
+      a.sandboxId,
+    ]);
+    expect(held.rows).toEqual([{ docker_retention_deadline: new Date(deadline) }]);
     expect(await dockerJournal(a.sandboxId, "docker_expiry_observed")).toHaveLength(1);
-    expect(
-      await store.retainedOutputs(
-        a.hostToken,
-        a.installationId,
-        requestId,
-        new Response(await stoppedOutputArchive()).body,
-        new AbortController().signal,
-      ),
-    ).toBe(204);
+    const body = new Response(await stoppedOutputArchive()).body;
+    const signal = new AbortController().signal;
+    expect(await store.retainedOutputs(a.hostToken, a.installationId, requestId, body, signal)).toBe(204);
     expect((await sql.query("select name from sandbox_outputs where sandbox_id=$1", [a.sandboxId])).rows).toEqual([
       { name: "late.txt" },
     ]);
