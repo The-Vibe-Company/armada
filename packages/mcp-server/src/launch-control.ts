@@ -353,6 +353,7 @@ export const launchRoutes = defineRoutes("launch", {
       typeof result === "object" && result !== null && freshBoatAdmission in result ? 202 : 200,
     handler: handleSandboxLaunch,
   },
+  /** One launch path for interactive templates and unattended owner-scoped routines. */
   [controlRouteKey(launchTemplateOperation.route)]: ({ caller, body, options, request }) => {
     configureHostLaunch(options, request);
     if (!options.templates) throw new VaultError("unavailable", "Templates unavailable.");

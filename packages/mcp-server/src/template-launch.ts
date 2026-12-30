@@ -29,7 +29,6 @@ export function launchTemplate(
   return surface === "durable" ? execute() : observeGoldenLaunch(surface, execute, "template_execution");
 }
 
-/** Bind stores and admission to the current caller for this launch only. */
 export function templateRuntime(options: TemplateLaunchOptions, caller: Caller) {
   const stores = options.data?.(caller);
   if (!stores) return undefined;
