@@ -584,7 +584,13 @@ async function alarmWake({ spoof = false, healthy = true, generation = 0 } = {})
   const delivered: string[] = [];
   const removed: string[] = [];
   const apps = { fromName: async () => ({ appId: "ap-test" }) };
-  const volumes = { delete: async (name: string) => void removed.push(name) };
+  const storage = new Set<string>();
+  const volumes = {
+    async delete(name: string) {
+      removed.push(name);
+      if (!storage.delete(name)) throw new NotFoundError("Missing volume");
+    },
+  };
   const f: Fixture = await fixture({
     connect: () => ({ apps, volumes, async close() {} }) as unknown as ReturnType<Connect>,
     now: () => Date.UTC(2099, 0, 1),
@@ -665,8 +671,13 @@ async function alarmWake({ spoof = false, healthy = true, generation = 0 } = {})
       apps,
       images: { fromId: async () => ({ imageId: "im-snapshot" }) },
       volumes: {
-        fromName: async (name: string) => {
-          if (name === "fixture-volume") await at?.("volume");
+        fromName: async (name: string, options: { createIfMissing: boolean }) => {
+          if (name === "fixture-volume") {
+            if (options.createIfMissing) {
+              await at?.("volume");
+              storage.add(name);
+            } else if (!storage.has(name)) throw new NotFoundError("Missing volume");
+          }
           return { withMountOptions: () => ({}) };
         },
       },
@@ -712,7 +723,7 @@ async function alarmWake({ spoof = false, healthy = true, generation = 0 } = {})
     const resolver = createLaunchResolver(sql, jobs, {
       modal: { durable: (job, ctx) => runModalLaunch(sql, ENCRYPTION_KEY, job, ctx, plan) },
     });
-    const run = (job: Job) => createLaunchJob(resolver).run(job, context(job));
+    const run = (job: Job, ctx = context(job)) => createLaunchJob(resolver).run(job, ctx);
     const allocate = async (allocated: boolean | "journal") => {
       if (allocated === "journal")
         await createModalMachine({ ...machine, journal: jobs.modalLaunchJournal(launch) }).create({
@@ -757,7 +768,7 @@ async function alarmWake({ spoof = false, healthy = true, generation = 0 } = {})
   };
   const diagnostic = async () =>
     (await db.query<{ last_error: string | null }>("select last_error from durable_agents")).rows[0]!.last_error;
-  return { f, event, delivered, step, fail, diagnostic, removed, prepare, context };
+  return { f, event, delivered, step, fail, diagnostic, removed, prepare, context, storage };
 }
 
 test.each([
@@ -768,14 +779,30 @@ test.each([
   ["fresh", false, []],
   ["prepare", false, []],
   ["volume", false, []],
+  ["pending volume", false, []],
+  ["during recovery", false, []],
+  ["cancelled volume", false, []],
   ["create", true, ["create"]],
   ["late", true, ["observe"]],
   ["absent", false, ["observe", "observe"]],
 ] as const)("archive during launch at %s", async (phase, allocated, expectedEffects) => {
-  const { f, step, removed, prepare, context } = await alarmWake();
+  const { f, step, removed, prepare, context, storage } = await alarmWake();
+  const paused = phase === "pending volume" || phase === "during recovery" || phase === "cancelled volume";
+  const worker = new AbortController();
+  const started = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  let creates = 0;
   const late = phase === "late" || phase === "absent";
   let successor: Job | undefined;
   const { launch, allocate, resolver, run, effects, machine, setRunning, hide } = await prepare(async (point) => {
+    if (paused && point === "volume") {
+      if (++creates !== 1) throw Error("Repeated volume creation");
+      started.resolve();
+      await release.promise;
+      if (phase === "cancelled volume") worker.signal.throwIfAborted();
+      return;
+    }
+    if (phase === "during recovery" && point === "prepare" && successor) release.resolve();
     if (point !== phase && !(late && point === "create")) return;
     await archive(f);
     if (late) {
@@ -790,7 +817,39 @@ test.each([
   if (typeof selected !== "function") throw Error("Missing current wake");
   if (phase === "bound") expect(effects).toEqual(["create", "ticket"]);
   effects.length = 0;
-  if (late) {
+  if (paused) {
+    const cancelled = run(launch, { ...context(launch), signal: worker.signal }).catch((error) => error);
+    await started.promise;
+    await f.archiveAsOwner();
+    worker.abort(Error("cancelled"));
+    await f.db.query("update jobs set lease_until='-infinity' where kind='launch'");
+    successor = (await f.claim("launch"))!;
+    if (phase === "cancelled volume") {
+      release.resolve();
+      expect(await cancelled).toBe(worker.signal.reason);
+      await f.db.query("update jobs set deadline_at=now()-interval '20 minutes' where kind='launch'");
+    }
+    if (phase !== "during recovery") {
+      const pending = await run(successor);
+      expect(pending.status).toBe("retry");
+      expect(await f.jobs.complete(successor, f.owner, pending)).toBe(true);
+      await step();
+      expect(await f.claim("delete")).toBeUndefined();
+      expect((await f.read()).activeSandboxId).toBe(launch.sandbox_id);
+      expect(removed).toEqual([]);
+      if (phase === "cancelled volume") storage.add("fixture-volume");
+      else release.resolve();
+      await f.db.query("update jobs set run_after='-infinity' where kind='launch'");
+      successor = (await f.claim("launch"))!;
+    }
+    const recovered = await run(successor);
+    expect(await cancelled).toBe(worker.signal.reason);
+    expect(creates).toBe(1);
+    expect(storage.has("fixture-volume")).toBe(true);
+    expect(recovered.status).toBe("fail");
+    await f.db.query("update jobs set lease_until='-infinity' where kind='launch'");
+    successor = (await f.claim("launch"))!;
+  } else if (late) {
     await expect(run(launch)).rejects.toThrow("receipt changed");
     expect(effects).toEqual(["create"]);
     effects.length = 0;
@@ -806,6 +865,7 @@ test.each([
     expect(job.attempts).toBe(4);
     expect(await run(launch)).toMatchObject({ status: "fail", reason: "lease_lost" });
   }
+  if (phase === "before") expect(storage.size).toBe(0);
   if (phase === "absent") {
     const uncertain = await run(job);
     expect(uncertain).toMatchObject({ status: "retry", outcome: "modal_launch_reconciling" });
@@ -849,6 +909,7 @@ test.each([
   if ((await f.read()).activeSandboxId) await step();
   expect(await f.read()).toMatchObject({ status: "archived", generation: 2, activeSandboxId: null });
   expect(removed).toEqual(["fixture-volume"]);
+  expect(storage.size).toBe(0);
 });
 
 test.each([

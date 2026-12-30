@@ -1490,7 +1490,7 @@ export async function runModalLaunch(
     if (row?.starting) return row;
   };
   let skipProvider =
-    (attachment?.archived && (!pending.has_intent || !!pending.journaled_id || attachment.provisioning)) ||
+    (attachment?.archived && (!pending.has_intent || !!pending.journaled_id)) ||
     pending.cancel_without_provider ||
     (!hasJournal && !(await context.canDispatch()));
   let plan: ModalLaunchPlan | undefined;
@@ -1639,7 +1639,7 @@ export async function runModalLaunch(
     target.has_intent &&
     target.intent_operation === "create" &&
     target.intent_phase === "creating" &&
-    ((finalAttachment?.archived && finalAttachment.provisioning) ||
+    ((finalAttachment?.archived && finalAttachment.provisioning && dispatch?.kind === "volume_settled") ||
       (observation?.kind === "absent" &&
         now() >= new Date(target.dispatch_ended_at).getTime() + CREATE_ABSENCE_GRACE_MS));
   if (
@@ -1833,6 +1833,7 @@ async function dispatchModalLaunch(
     withDispatchTarget(async (tx, row) => row?.provider_sandbox_id === null && write(tx)),
   );
   const durable = !boat && !!plan.allocation.durableVolume;
+  const volumeUndispatched = new Error("Durable volume creation was not dispatched.");
   const dispatchRevoked = new Error("Durable allocation is no longer authorized.");
   const journal: typeof storeJournal = durable
     ? {
@@ -1841,7 +1842,8 @@ async function dispatchModalLaunch(
           // WARNING: Volume provisioning separates the first intent from the compute RPC.
           if (next.phase === "creating" && revision !== undefined && !(await target())) throw dispatchRevoked;
           if (!(await storeJournal.compareAndSet(key, revision, next))) return false;
-          if (next.phase === "creating" && (await target())?.provider_sandbox_id !== null) throw dispatchRevoked;
+          if (next.phase === "creating" && (await target())?.provider_sandbox_id !== null)
+            throw next.durableVolume === "provisioning" ? volumeUndispatched : dispatchRevoked;
           return true;
         },
       }
@@ -1922,6 +1924,23 @@ async function dispatchModalLaunch(
   const reconcile = async () => {
     if (durable) {
       const attachment = await actorTarget(sql);
+      // WARNING: A cancelled volume create can finish after takeover. Compute absence cannot retire that intent.
+      if (attachment?.archived && attachment.provisioning && !boat && plan.allocation.durableVolume) {
+        const { client, binding, appName } = plan.machine;
+        const lookup = { environment: binding.environment, createIfMissing: false };
+        signal.throwIfAborted();
+        const app = await client.apps.fromName(appName, lookup);
+        if (app.appId === binding.appId && (await actorTarget(sql))?.provisioning) {
+          signal.throwIfAborted();
+          const volume = await client.volumes
+            ?.fromName(plan.allocation.durableVolume.name, lookup)
+            .catch((error: unknown) => {
+              if (modalError(error).code !== "not_found") throw error;
+            });
+          if (volume) return { kind: "volume_settled" } as const;
+        }
+        return { kind: "reconcile", observation: { kind: "unknown" } } as const;
+      }
       if (!attachment || (attachment.archived && (attachment.machine_id || !recovering)))
         return { kind: "reconcile", observation: { kind: "unknown" } } as const;
     }
@@ -1971,6 +1990,7 @@ async function dispatchModalLaunch(
       allocated =
         observed?.kind === "present" ? observed.machine : await machine.create({ ...plan.allocation, ...incarnation });
     } catch (error) {
+      if (error === volumeUndispatched) return { kind: "volume_settled" } as const;
       if (error === dispatchRevoked) return reconcile();
       const refused = freshCreateIntent && isNonMutatingProviderRefusal(boat ? error : modalError(error));
       if (!refused || !(await withJobLease(sql, job, (tx) => clearUnboundCreatingModalMachine(tx, job)))) throw error;
