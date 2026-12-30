@@ -310,20 +310,21 @@ function needsAttentionTurn(sandbox: AttentionSandbox) {
 }
 
 const PAGE_LIMIT = 500;
-const latest = { direction: "backward", limit: PAGE_LIMIT, maxBytes: 1_048_576 } as const;
-const confirmation = { all: true, limit: PAGE_LIMIT, maxBytes: 262_144 } as const;
 
 type Logs = ReturnType<typeof sandboxGateway>["logs"];
 
 async function readForwardHistory(logs: Logs, id: string, runtime: boolean) {
-  const value = await logs(id, null, runtime ? confirmation : { all: true, limit: PAGE_LIMIT });
+  const value = await logs(id, null, { all: true, limit: PAGE_LIMIT, ...(runtime ? { maxBytes: 262_144 } : {}) });
   if (!isRecord(value) || value.hasMore !== false) return null;
   return parseAttentionPage(value, MAX_LOG_PAGES * PAGE_LIMIT);
 }
 
 async function readRuntimeHistory(logs: Logs, sandbox: AttentionSandbox) {
   const { id } = sandbox;
-  const first = parseAttentionPage(await logs(id, null, latest), PAGE_LIMIT);
+  const first = parseAttentionPage(
+    await logs(id, null, { direction: "backward", limit: PAGE_LIMIT, maxBytes: 1_048_576 }),
+    PAGE_LIMIT,
+  );
   if (first?.source !== "armada-runtime") return null;
   if (!first.events.length && first.cursor === null && !first.olderCursor && !first.hasMore) return first;
   const newest = attentionSequence(first.cursor, id);

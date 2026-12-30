@@ -38,7 +38,13 @@ export function sandboxGateway(control: ReturnType<typeof createControlClient>) 
     logs: (
       sandboxId: string,
       since?: string | null,
-      read: { all?: true; limit?: number; direction?: "forward" | "backward"; coalesce?: boolean } = {},
+      read: {
+        all?: true;
+        limit?: number;
+        maxBytes?: number;
+        direction?: "forward" | "backward";
+        coalesce?: boolean;
+      } = {},
     ) => post("logs/read", { id: sandboxId, ...(since ? { cursor: since } : {}), ...read }),
     status: (sandboxId: string, promptId?: string) =>
       post("sandbox/status", { id: sandboxId, ...(promptId ? { prompt_id: promptId } : {}) }),
