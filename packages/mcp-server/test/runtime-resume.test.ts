@@ -415,12 +415,21 @@ describe.each(["boat", "modal"] as const)("%s resume job", (placement) => {
   const fixture = scopedRuntimeFixture(() => stopped("codex", placement), { perTest: true });
   const scenarios =
     placement === "boat"
-      ? (["recovered", "expired", "owner stop", "credential retry", "exhausted", "lock refusal"] as const)
-      : (["recovered", "expired", "exhausted", "lock refusal"] as const);
+      ? ([
+          "recovered",
+          "expired",
+          "owner stop",
+          "credential retry",
+          "exhausted",
+          "lock refusal",
+          "replaced lease",
+        ] as const)
+      : (["recovered", "expired", "exhausted", "lock refusal", "replaced lease"] as const);
   test.each([...scenarios])("reconciles resume across %s", async (scenario) => {
     const f = await fixture();
     const expired = scenario === "expired";
-    const refused = scenario === "exhausted" || scenario === "lock refusal";
+    const lockRefused = scenario === "lock refusal" || scenario === "replaced lease";
+    const refused = scenario === "exhausted" || lockRefused;
     if (refused) await f.sql.query("update credentials set max_agents=1 where id=$1", [f.account.id]);
     if (scenario === "exhausted")
       await f.sql.query("update public.sandboxes set lifecycle_generation=$2::bigint where id=$1", [
@@ -539,26 +548,32 @@ describe.each(["boat", "modal"] as const)("%s resume job", (placement) => {
     const explicit = createRuntimeResume(f.sql, service.resume);
     const send = createRuntimeFollowup(f.sql, ENCRYPTION_KEY, f.bridge, undefined, undefined, service.wake);
     const execute = createTurnExecutor(createSqlData(f.sql), { runtimeSend: send });
+    let injected = false;
     const turnRunner = createJobsRunner(jobs, {
-      turn_dispatch: createTurnDispatchJob(f.sql, ENCRYPTION_KEY, (actor, turn, claim) =>
-        execute(
-          actor,
-          turn,
-          scenario !== "lock refusal"
-            ? claim
-            : {
-                ...claim,
-                handoffGeneration: (handoff) =>
-                  claim.handoffGeneration({
-                    ...handoff,
-                    async advance(tx, job) {
-                      await handoff.advance(tx, job);
-                      throw Object.assign(new Error("lock unavailable"), { code: "55P03" });
-                    },
-                  }),
-              },
-        ),
-      ),
+      turn_dispatch: createTurnDispatchJob(f.sql, ENCRYPTION_KEY, (actor, turn, claim) => {
+        if (!lockRefused) return execute(actor, turn, claim);
+        return execute(actor, turn, {
+          ...claim,
+          async handoffGeneration(handoff) {
+            try {
+              return await claim.handoffGeneration({
+                ...handoff,
+                async advance(tx, job) {
+                  await handoff.advance(tx, job);
+                  injected = true;
+                  throw Object.assign(new Error("lock unavailable"), { code: "55P03" });
+                },
+              });
+            } finally {
+              if (scenario === "replaced lease")
+                await f.sql.query(
+                  "update jobs set lease_epoch=lease_epoch+1,lease_owner=$2 where sandbox_id=$1 and kind='turn_dispatch'",
+                  [f.row.id, crypto.randomUUID()],
+                );
+            }
+          },
+        });
+      }),
     });
     const request = input(f.row.id);
     const joined = input(f.row.id);
@@ -602,17 +617,21 @@ describe.each(["boat", "modal"] as const)("%s resume job", (placement) => {
       }
       dispatchFailures.mockRestore();
       if (refused) {
-        expect(
-          (
-            await f.sql.query(
-              `select q.state,q.dispatch_generation,j.state as job,
-          (select count(*)::int from account_agent_reservations where sandbox_id=q.sandbox_id) as slots
-          from account_turn_queue q join jobs j on j.sandbox_id=q.sandbox_id and j.kind='turn_dispatch'
-          where q.sandbox_id=$1 and q.request_id=$2`,
-              [request.id, request.request_id],
-            )
-          ).rows,
-        ).toEqual([{ state: "failed", dispatch_generation: null, job: "done", slots: 0 }]);
+        expect(injected).toBe(lockRefused);
+        const receipt = await f.sql.query(
+          `select q.state,q.dispatch_generation::text,j.state as job,
+            (select count(*)::int from account_agent_reservations where sandbox_id=q.sandbox_id) as slots
+            from account_turn_queue q join jobs j on j.sandbox_id=q.sandbox_id and j.kind='turn_dispatch'
+            where q.sandbox_id=$1 and q.request_id=$2`,
+          [request.id, request.request_id],
+        );
+        if (scenario === "replaced lease") {
+          expect(receipt.rows).toEqual([
+            { state: "dispatching", dispatch_generation: String(firstGeneration), job: "leased", slots: 1 },
+          ]);
+          return;
+        }
+        expect(receipt.rows).toEqual([{ state: "failed", dispatch_generation: null, job: "done", slots: 0 }]);
         await expect(turns.accept(f.caller, request)).rejects.toMatchObject({ code: "conflict" });
         await f.sql.query("update jobs set run_after='-infinity' where sandbox_id=$1", [request.id]);
         expect(await turnRunner.reconcileOne(new AbortController().signal)).toBe(false);
