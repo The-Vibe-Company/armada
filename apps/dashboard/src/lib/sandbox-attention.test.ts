@@ -16,8 +16,6 @@ import {
   type TurnSummary,
 } from "./sandbox-attention.ts";
 
-const readAttentionTurn = createAttentionReader({ MAX_LOG_PAGES, readLogsOperation });
-
 const NOW = new Date("2026-11-10T12:00:00.000Z");
 const BOX_MOVED = "The box moved to a new machine while this prompt was running. Send it again.";
 const turn = (status: TurnSummary["status"], reason: string | null = null) =>
@@ -27,6 +25,14 @@ const turn = (status: TurnSummary["status"], reason: string | null = null) =>
   }) satisfies TurnSummary;
 
 describe("summarizeEvents", () => {
+  test.each([
+    [15999, null],
+    [16000, null],
+    [16001, "x… [truncated]"],
+  ] as const)("raw preview boundary %i before trimming", (size, expected) => {
+    const text = " ".repeat(size - 1) + "x… [truncated]";
+    expect(summarizeEvents([{ kind: "prompt", status: "interrupted", text, at: 1, id: "p" }]).prompt).toBe(expected);
+  });
   test("keeps the latest turn's prompt, status and reason", () => {
     const events: ChatEvent[] = [
       { id: "1", at: 1, kind: "prompt", text: "First", status: "finished", promptId: "p1" },
@@ -302,36 +308,16 @@ describe("sandbox attention projection", () => {
   });
 });
 
+const readAttentionTurn = createAttentionReader({ MAX_LOG_PAGES, readLogsOperation });
 describe("authorized attention history", () => {
-  const box = {
-    id: "box",
-    status: "ready",
-    provider: "modal",
-    runtime_transport: "dialout",
-    boat_runtime: false,
-    conversation_ids: ["old", "current"] as string[],
-  } as const;
-  const interrupted = {
-    kind: "prompt",
-    id: "i",
-    at: 1,
-    promptId: "a",
-    text: "Resume",
-    status: "interrupted",
-    conversationId: "current",
-  } satisfies ChatEvent;
-  const valid = {
-    source: "armada-runtime",
-    cursor: "ar1_box_2",
-    olderCursor: "ar1_box_1",
-    hasMore: false,
-    events: [interrupted],
-  };
+  const runtime = { provider: "modal", runtime_transport: "dialout", boat_runtime: false } as const;
+  const box = { ...runtime, id: "box", status: "ready" as const, conversation_ids: ["old", "current"] };
+  const scope = { at: 1, promptId: "a", conversationId: "current" };
+  const interrupted = { ...scope, id: "i", kind: "prompt", text: "Resume", status: "interrupted" } satisfies ChatEvent;
+  const archive = { source: "armada-runtime", cursor: "ar1_box_2", olderCursor: "ar1_box_1" };
+  const valid = { ...archive, hasMore: false, events: [interrupted] };
   test("an empty archive is conclusive without a cursor", async () => {
-    const turn = await readAttentionTurn(
-      async () => ({ source: "armada-runtime", events: [], hasMore: false, cursor: null }),
-      box,
-    );
+    const turn = await readAttentionTurn(reader([]).logs, box);
     expect(turn).toEqual(summarizeEvents([]));
   });
   test("a damaged page cannot justify resend", async () => {
@@ -340,14 +326,8 @@ describe("authorized attention history", () => {
       { hasMore: undefined },
       { hasMore: "false" },
       { source: undefined },
-      { cursor: null },
-      { cursor: " " },
-      { cursor: "ar1_other_2" },
-      { olderCursor: undefined },
-      { olderCursor: "ar1_box_3" },
-      { olderCursor: "ar1_box_2" },
-      { olderCursor: "ar1_box_0" },
-      { cursor: "ar1_box_501" },
+      ...[null, " ", "ar1_other_2", "ar1_box_501"].map((cursor) => ({ cursor })),
+      ...[undefined, "ar1_box_3", "ar1_box_2", "ar1_box_0"].map((olderCursor) => ({ olderCursor })),
       { events: [interrupted, interrupted] },
       { events: [interrupted, { id: "m", at: 2, kind: "message", text: "text", tools: [] }] },
       { events: [interrupted, { id: "m", at: 2, kind: "message", text: "text", partial: true, tools: [null] }] },
@@ -392,17 +372,17 @@ describe("authorized attention history", () => {
         const batch = backward ? rows.slice(-500).reverse() : rows.slice(position, position + 500);
         cost.pages++;
         cost.inspected += batch.length;
-        page = buildEventPage(
-          batch,
-          { limit: read.limit!, maxBytes: read.maxBytes ?? 262144, direction: backward ? "backward" : "forward" },
-          rows.length > position + 500,
-          "fixture",
-        );
+        const options = {
+          limit: read.limit!,
+          maxBytes: read.maxBytes ?? 262144,
+          direction: read.direction ?? "forward",
+        };
+        page = buildEventPage(batch, options, rows.length > position + 500, "fixture");
         collected.push(...page.events);
         position += page.events.length;
       } while (read.all && page.hasMore && cost.pages < cap);
       const visible = dedupeEvents(collected).filter((e) => e.kind !== "other" || e.type !== "usage_report");
-      const json = JSON.stringify({ ...page, source: "armada-runtime", events: visible });
+      const json = JSON.stringify({ ...page, cursor: page.cursor ?? null, source: "armada-runtime", events: visible });
       cost.requests++;
       cost.bytes += Buffer.byteLength(json);
       if (backward) for (const event of append) rows.push({ cursor: `ar1_box_${rows.length + 1}`, event });
@@ -426,16 +406,8 @@ describe("authorized attention history", () => {
     return { view, prior: prior.cost, current: current.cost };
   }
 
-  const marker = {
-    kind: "other",
-    type: "event_truncated",
-    id: "m",
-    at: 2,
-    promptId: "b",
-    conversationId: "current",
-    data: { originalKind: "message", bytes: 270147 },
-  } satisfies ChatEvent;
-
+  const receipt = { originalKind: "message", bytes: 270147 };
+  const marker = { ...note, ...scope, id: "m", promptId: "b", type: "event_truncated", data: receipt };
   test("scoped journal loss on an independent turn preserves all later banner decisions", async () => {
     const previous = { ...queued, status: "finished" } as const;
     for (const status of ["interrupted", "finished", "failed", "running"] as const) {
@@ -474,13 +446,47 @@ describe("authorized attention history", () => {
     }
   });
 
-  test("a literal suffix is safe but a journal preview cannot be resent even after whitespace trimming", async () => {
-    const literal = "Resume… [truncated]";
-    expect((await compare([{ ...interrupted, text: literal }])).view.resend).toBe(literal);
-    for (const size of [15999, 16000]) {
-      const text = " ".repeat(size - 1) + "x… [truncated]";
+  test("Journal receipts for a 90k CJK snapshot and 270k file change preserve explicit transitions", async () => {
+    const terminal = { originalKind: "message", bytes: 90139, terminal: true };
+    const diagnostic = { originalKind: "other", bytes: 270155 };
+    for (const [data, reason] of [
+      [terminal, "invalid_harness_protocol"],
+      [diagnostic, "authentication_failed"],
+      [diagnostic, null],
+    ] as const) {
+      const loss = { ...marker, ...scope, id: "large", at: 2, data };
+      const end = reason ? ({ ...interrupted, status: "failed", reason } as const) : interrupted;
+      const start = { ...interrupted, id: "start", status: "running" } as const;
+      const { view } = await compare([start, loss, end]);
+      if (reason) expect(view.state.failure).not.toBeNull();
+      else expect(view.resend).toBe("Resume");
+    }
+  });
+  test("a missing final snapshot cannot prove Continue or erase an explicit failure hint", async () => {
+    const loss = { ...marker, promptId: "a", data: { ...receipt, terminal: true } };
+    const failed = { ...interrupted, status: "failed", reason: "authentication_failed" } as const;
+    expect((await compare([failed, loss])).view.state.failure).not.toBeNull();
+    const finished = { ...interrupted, status: "finished" } as const;
+    const turn = await readAttentionTurn(reader([loss, finished]).logs, box);
+    expect(sandboxAttention(box, turn, NOW).attention).toBeNull();
+  });
+  test("historical prompt IDs cannot overwrite the current marker owner", async () => {
+    const current = { ...queued, status: "finished" } as const;
+    const old = { ...current, id: "old", conversationId: "old" };
+    const events = [current, marker, interrupted];
+    expect((await compare([...events, old])).view.resend).toBe("Resume");
+    expect((await compare([old, ...events])).view.resend).toBe("Resume");
+  });
+  test("a 132k tab JSON preview and its identical literal cannot be distinguished", async () => {
+    for (const [text, expected] of [
+      ['{"task":"resume"}… [truncated]', null],
+      ["Resume… [truncated]", "Resume… [truncated]"],
+      [" ".repeat(15999) + "… [truncated]", null],
+      [" ".repeat(15999) + "x… [truncated]", null],
+      [" ".repeat(16000) + "x… [truncated]", "x… [truncated]"],
+    ] as const) {
       const turn = await readAttentionTurn(reader([{ ...interrupted, text }]).logs, box);
-      expect(sandboxAttention(box, turn, NOW).resend).toBeNull();
+      expect(sandboxAttention(box, turn, NOW).resend).toBe(expected);
     }
   });
 
@@ -521,24 +527,10 @@ describe("authorized attention history", () => {
   });
 
   test("long streamed turns still distinguish a partial answer from a late final reply", async () => {
-    const final = {
-      kind: "message",
-      id: "end",
-      at: 4,
-      text: "done",
-      partial: false,
-      tools: [],
-      promptId: "a",
-      messageId: "m",
-    } satisfies ChatEvent;
-    const chunks = notes(600).map<ChatEvent>(({ id, at }) => ({
-      ...final,
-      id,
-      at,
-      partial: true,
-      textMode: "delta",
-      text: "x",
-    }));
+    const message = { ...scope, kind: "message", messageId: "m" } as const;
+    const final = { ...message, id: "end", text: "done", partial: false, tools: [] };
+    const delta = { ...final, partial: true, textMode: "delta", text: "x" } as const;
+    const chunks = notes(600).map(({ id, at }) => ({ ...delta, id, at }));
     const events = [{ ...interrupted, status: "finished" } as const, ...chunks];
     expect((await compare(events)).view.attention).toBe("unconcluded");
     expect((await compare([...events, final])).view.attention).toBeNull();
@@ -546,12 +538,8 @@ describe("authorized attention history", () => {
 
   test("a later private body for the interruption ID cannot resurrect a resend across pages", async () => {
     const invisible = { kind: "other", id: "i", type: "usage_report", at: 4, data: null } satisfies ChatEvent;
-    const { view } = await compare([
-      { ...interrupted, id: "start", status: "running" },
-      interrupted,
-      ...notes(500),
-      invisible,
-    ]);
+    const start = { ...interrupted, id: "start", status: "running" } as const;
+    const { view } = await compare([start, interrupted, ...notes(500), invisible]);
     expect(view.state.kind).toBe("working");
     expect(view.resend).toBeNull();
   });
@@ -574,16 +562,10 @@ describe("authorized attention history", () => {
       { events: [{ ...interrupted, text: "changed" }] },
       { truncated: true },
     ]) {
-      let count = 0;
-      const turn = await readAttentionTurn(
-        async () =>
-          ++count === 1
-            ? { ...valid, olderCursor: "ar1_box_2", hasMore: true }
-            : { ...valid, olderCursor: undefined, ...damage },
-        box,
-      );
-      expect(count).toBe(2);
-      expect(turn).toBeNull();
+      const tail = { ...valid, olderCursor: "ar1_box_2", hasMore: true };
+      const replies = [tail, { ...valid, olderCursor: undefined, ...damage }];
+      expect(await readAttentionTurn(async () => replies.shift(), box)).toBeNull();
+      expect(replies).toHaveLength(0);
     }
     const changed = { ...box, conversation_ids: ["current"] };
     expect(
@@ -611,36 +593,23 @@ describe("authorized attention history", () => {
     expect(cost.requests).toBe(1);
   });
 
-  test("a byte-limited history that reaches the page cap stays inconclusive", async () => {
-    const { view, prior, current } = await compare([interrupted, ...notes(101, 132000)]);
-    expect(view.resend).toBeNull();
+  test.each([
+    [101, 132000, null],
+    [49999, 0, "Resume"],
+    [50000, 0, null],
+  ] as const)("server cap with %i records of %i bytes", async (count, size, resend) => {
+    const { view, prior, current } = await compare([interrupted, ...notes(count, size)]);
+    expect(view.resend).toBe(resend);
     expect(prior.pages).toBe(100);
     expect(current.pages).toBe(101);
     expect(current.bytes - prior.bytes).toBeLessThan(1048576);
-  });
-
-  test("the last complete forward page still supports recovery", async () => {
-    const { view, current } = await compare([interrupted, ...notes(49999)]);
-    expect(view.resend).toBe("Resume");
-    expect(current.pages).toBe(101);
-  });
-  test("one raw row over the server cap cannot authorize an action", async () => {
-    const { view, current } = await compare([interrupted, ...notes(50000)]);
-    expect(view.resend).toBeNull();
-    expect(current.pages).toBe(101);
   });
   test("stopped banners only consult history for renderable outcomes", async () => {
     const stopped = { ...box, status: "stopped" } as const;
     const prUrl = "https://github.com/acme/web/pull/42";
     const linked = { ...stopped, task_outcome: { state: "ready", prUrl } };
-    const merged = {
-      repository: "acme/web",
-      number: 42,
-      url: prUrl,
-      headBranch: "feature",
-      state: "merged",
-      checkedAt: NOW.toISOString(),
-    };
+    const pr = { repository: "acme/web", number: 42, url: prUrl, headBranch: "feature" };
+    const merged = { ...pr, state: "merged", checkedAt: NOW.toISOString() };
     const { logs, cost } = reader([interrupted]);
     for (const row of [
       stopped,

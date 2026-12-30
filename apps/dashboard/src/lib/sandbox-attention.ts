@@ -22,6 +22,16 @@ const EXPIRY_WARNING_SECONDS = 30 * 60;
 /** A prompt longer than this is not carried to the page for a one-click resend: it is resent from its conversation. */
 const RESEND_MAX_CHARS = 16_000;
 const PREVIEW_SUFFIX = "… [truncated]";
+function couldBePreview(text: string) {
+  if (!text.endsWith(PREVIEW_SUFFIX)) return false;
+  const prefix = text.slice(0, -PREVIEW_SUFFIX.length);
+  if (prefix.length === 15_999 || prefix.length === 16_000 || prefix.includes("[REDACTED]")) return true;
+  try {
+    return JSON.stringify(JSON.parse(prefix)) === prefix;
+  } catch {
+    return false;
+  }
+}
 
 /** What a one-click "Continue" sends to an agent that finished without reporting an outcome. */
 export const CONTINUE_PROMPT =
@@ -55,8 +65,7 @@ export function summarizeEvents(events: readonly ChatEvent[], currentConversatio
       status = item.status;
       reason = item.reason ?? null;
       promptId = item.promptId ?? null;
-      const preview = item.text.length >= 15_999 + PREVIEW_SUFFIX.length && item.text.endsWith(PREVIEW_SUFFIX);
-      const text = preview ? "" : item.text.trim();
+      const text = couldBePreview(item.text) ? "" : item.text.trim();
       prompt = text && text.length <= RESEND_MAX_CHARS ? text : null;
       hasFinalReply = false;
     } else if (
@@ -319,12 +328,16 @@ function ambiguousLoss(
   turn: TurnSummary,
 ) {
   const { events } = page;
-  const markers = events.filter((e) => e.kind === "other" && e.type === "event_truncated");
-  if (!markers.length) return false;
+  if (!events.some((e) => e.kind === "other" && e.type === "event_truncated")) return false;
   if (page.source !== "armada-runtime") return true;
-  const prompts = new Map(events.filter((e) => e.kind === "prompt").map((e) => [e.promptId, e.conversationId]));
-  return markers.some((event) => {
-    if (event.kind !== "other" || !event.promptId || !event.conversationId || !isRecord(event.data)) return true;
+  const key = (e: ChatEvent) => JSON.stringify([e.conversationId, e.promptId]);
+  const prompts = new Map<string, number>();
+  events.forEach((e, i) => {
+    if (e.kind === "prompt") prompts.set(key(e), i);
+  });
+  return events.some((event, position) => {
+    if (event.kind !== "other" || event.type !== "event_truncated") return false;
+    if (!event.promptId || !event.conversationId || !isRecord(event.data)) return true;
     const data = event.data;
     if (
       (data.originalKind !== "message" && data.originalKind !== "other" && data.originalKind !== "steer") ||
@@ -336,9 +349,20 @@ function ambiguousLoss(
     )
       return true;
     if (conversation && event.conversationId !== conversation) return false;
-    return (
-      prompts.get(event.promptId) !== event.conversationId ||
-      (turn.promptId === event.promptId && (data.terminal === true || data.originalKind !== "message"))
+    const index = prompts.get(key(event));
+    if (index === undefined) return true;
+    if (
+      turn.status === "running" ||
+      (turn.status === "failed" && !isRecoverableReason(turn.reason)) ||
+      turn.promptId !== event.promptId ||
+      (data.originalKind === "message" && !data.terminal)
+    )
+      return false;
+    const prompt = events[index];
+    return !(
+      prompt?.kind === "prompt" &&
+      (prompt.status === "failed" || prompt.status === "interrupted") &&
+      index > position
     );
   });
 }
