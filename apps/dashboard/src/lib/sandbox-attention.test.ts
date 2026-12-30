@@ -8,13 +8,15 @@ import { outcomeView } from "./outcome.ts";
 import {
   attentionOf,
   attentionState,
+  createAttentionReader,
   expiryView,
   isRecoverableReason,
-  readAttentionTurn,
   sandboxAttention,
   summarizeEvents,
   type TurnSummary,
 } from "./sandbox-attention.ts";
+
+const readAttentionTurn = createAttentionReader({ MAX_LOG_PAGES, readLogsOperation });
 
 const NOW = new Date("2026-11-10T12:00:00.000Z");
 const BOX_MOVED = "The box moved to a new machine while this prompt was running. Send it again.";
@@ -333,9 +335,11 @@ describe("authorized attention history", () => {
     expect(turn).toEqual(summarizeEvents([]));
   });
   test("a damaged page cannot justify resend", async () => {
+    const thread = { status: "ready", statusMessage: null, prompt: null, usage: null };
     for (const damage of [
       { hasMore: undefined },
       { hasMore: "false" },
+      { source: undefined },
       { cursor: null },
       { cursor: " " },
       { cursor: "ar1_other_2" },
@@ -348,15 +352,8 @@ describe("authorized attention history", () => {
       { events: [interrupted, { id: "m", at: 2, kind: "message", text: "text", tools: [] }] },
       { events: [interrupted, { id: "m", at: 2, kind: "message", text: "text", partial: true, tools: [null] }] },
       { events: [interrupted, { id: "m", at: 2, kind: "other", type: "context_truncated" }] },
-      { threadStatus: { status: "stopped", statusMessage: null, prompt: null, usage: null } },
-      {
-        threadStatus: {
-          status: "ready",
-          statusMessage: null,
-          prompt: { state: "queued", conversationId: "current" },
-          usage: null,
-        },
-      },
+      { threadStatus: { ...thread, status: "stopped" } },
+      { threadStatus: { ...thread, prompt: { state: "queued", conversationId: "current" } } },
       { error: "refused" },
       { events: [interrupted, { ...interrupted, id: "other", status: "unknown" }] },
       { events: [interrupted, { ...interrupted, id: "other", conversationId: 1 }] },
@@ -367,14 +364,10 @@ describe("authorized attention history", () => {
     }
   });
   const queued = { ...interrupted, id: "q", promptId: "b", text: "Next", status: "queued" } satisfies ChatEvent;
+  const note = { kind: "other", at: 2, type: "note", data: "" } as const;
   function notes(count: number, size = 0) {
-    return Array.from({ length: count }, (_, i) => ({
-      kind: "other" as const,
-      at: 2,
-      id: String(i),
-      type: "note",
-      data: "x".repeat(size),
-    }));
+    const data = "x".repeat(size);
+    return Array.from({ length: count }, (_, i) => ({ ...note, id: String(i), data }));
   }
 
   function reader(events: ChatEvent[], append: ChatEvent[] = []) {
@@ -521,41 +514,34 @@ describe("authorized attention history", () => {
     const events = [earlier, interrupted, ...notes(500), late, old];
     expect((await compare(events)).view.resend).toBe("Resume");
     expect((await compare([...events, { ...earlier, status: "running" }])).view.resend).toBe("Resume");
-    const unscoped: ChatEvent = {
-      kind: "prompt",
-      id: "u",
-      at: 3,
-      promptId: "unscoped",
-      text: "Active",
-      status: "running",
-    };
+    const { conversationId: _, ...unscoped } = { ...queued, id: "u", promptId: "unscoped" };
     expect((await compare([...events, unscoped])).view.state.kind).toBe("working");
     const other = await readAttentionTurn(reader(events).logs, { ...box, conversation_ids: ["old"] });
     expect(other?.status).toBe("running");
   });
 
   test("long streamed turns still distinguish a partial answer from a late final reply", async () => {
-    const chunks = notes(600).map<ChatEvent>(({ id, at }) => ({
+    const final = {
       kind: "message",
-      id,
-      at,
+      id: "end",
+      at: 4,
+      text: "done",
+      partial: false,
+      tools: [],
       promptId: "a",
       messageId: "m",
-      textMode: "delta",
+    } satisfies ChatEvent;
+    const chunks = notes(600).map<ChatEvent>(({ id, at }) => ({
+      ...final,
+      id,
+      at,
       partial: true,
+      textMode: "delta",
       text: "x",
-      tools: [],
     }));
     const events = [{ ...interrupted, status: "finished" } as const, ...chunks];
     expect((await compare(events)).view.attention).toBe("unconcluded");
-    expect(
-      (
-        await compare([
-          ...events,
-          { kind: "message", at: 4, id: "end", promptId: "a", messageId: "m", text: "done", partial: false, tools: [] },
-        ])
-      ).view.attention,
-    ).toBeNull();
+    expect((await compare([...events, final])).view.attention).toBeNull();
   });
 
   test("a later private body for the interruption ID cannot resurrect a resend across pages", async () => {
@@ -614,10 +600,7 @@ describe("authorized attention history", () => {
   });
 
   test("a late unrelated append retains an otherwise proven action", async () => {
-    const { logs } = reader(
-      [interrupted, ...notes(600)],
-      [{ id: "extra", at: 3, kind: "other", type: "note", data: null }],
-    );
+    const { logs } = reader([interrupted, ...notes(600)], [{ ...note, id: "extra" }]);
     expect(sandboxAttention(box, await readAttentionTurn(logs, box), NOW).resend).toBe("Resume");
   });
 

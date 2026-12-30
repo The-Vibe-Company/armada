@@ -1215,7 +1215,13 @@ test("direct server actions, relay tickets and SandboxAttention refuse durable/u
   }
 
   recordFetch(() =>
-    Response.json({ events: [{ ...baseEvent, text: "hi", status: "interrupted" }], cursor: "1", hasMore: false }),
+    Response.json({
+      events: [{ ...baseEvent, text: "hi", status: "interrupted" }],
+      source: "armada-runtime",
+      cursor: `ar1_${firstId}_1`,
+      olderCursor: `ar1_${firstId}_1`,
+      hasMore: false,
+    }),
   );
   type Att = Parameters<typeof SandboxAttention>[0]["sandbox"];
   const att = (durableBacking: "durable" | "ordinary") =>

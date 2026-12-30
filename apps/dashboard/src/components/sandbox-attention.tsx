@@ -1,5 +1,5 @@
 import { describeSandboxFailure, dockerWorkspaceReclaimedMessage } from "@armada/core";
-import type { DockerStartupDiagnostic } from "@armada/core/contract";
+import { type DockerStartupDiagnostic, MAX_LOG_PAGES, readLogsOperation } from "@armada/core/contract";
 import { capabilities } from "@armada/core/machine-capabilities";
 import Link from "next/link";
 import {
@@ -17,8 +17,10 @@ import { listMemberships, type Viewer } from "@/lib/data/viewer";
 import { hostDrivingRefusal } from "@/lib/durable-backing";
 import { GatewayError } from "@/lib/gateway";
 import { preservationView } from "@/lib/outcome";
-import { readAttentionTurn, sandboxAttention, type TurnSummary } from "@/lib/sandbox-attention";
+import { createAttentionReader, sandboxAttention, type TurnSummary } from "@/lib/sandbox-attention";
 import { createClient } from "@/lib/supabase/server";
+
+const readAttentionTurn = createAttentionReader({ MAX_LOG_PAGES, readLogsOperation });
 
 /** The highest-priority recovery owns the single banner. */
 export async function SandboxAttention({

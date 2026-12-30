@@ -1,5 +1,5 @@
 import { type AgentEvent, isRecord, PROMPT_STATUSES, type SandboxStatus, type ToolCall } from "@armada/core";
-import { readLogsOperation } from "@armada/core/contract";
+import type { readLogsOperation } from "@armada/core/contract";
 import { SANDBOX_STATUSES } from "@armada/core/sandbox-statuses";
 import { sandboxUsesRuntime } from "./sandbox-thread";
 
@@ -218,8 +218,7 @@ export async function readLogPages(
   return { ...page, cursor: page.cursor ?? initialCursor };
 }
 
-export function parseAttentionPage(value: unknown, limit: number) {
-  const page = readLogsOperation.output.safeParse(value).data;
+export function parseAttentionPage(page: ReturnType<typeof readLogsOperation.output.parse> | undefined, limit: number) {
   if (!page || "error" in page || page.truncated === true || page.events.length > limit) return null;
   if (!page.cursor?.trim() && (page.events.length || page.hasMore)) return null;
   const ids = new Set<string>();

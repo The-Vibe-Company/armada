@@ -1,4 +1,4 @@
-import { isRecord } from "@armada/core";
+import { type EventsRequest, isRecord } from "@armada/core";
 import { type RelayTicketRequest, relayTicketResponse, sandboxOperations } from "@armada/core/contract";
 import { ControlError, type createControlClient } from "./control.ts";
 import { describeFailure } from "./failure.ts";
@@ -38,13 +38,7 @@ export function sandboxGateway(control: ReturnType<typeof createControlClient>) 
     logs: (
       sandboxId: string,
       since?: string | null,
-      read: {
-        all?: true;
-        limit?: number;
-        maxBytes?: number;
-        direction?: "forward" | "backward";
-        coalesce?: boolean;
-      } = {},
+      read: Pick<EventsRequest, "limit" | "maxBytes" | "direction" | "coalesce"> & { all?: true } = {},
     ) => post("logs/read", { id: sandboxId, ...(since ? { cursor: since } : {}), ...read }),
     status: (sandboxId: string, promptId?: string) =>
       post("sandbox/status", { id: sandboxId, ...(promptId ? { prompt_id: promptId } : {}) }),
