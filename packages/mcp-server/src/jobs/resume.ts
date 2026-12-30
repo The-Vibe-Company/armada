@@ -476,11 +476,25 @@ export function createResumeJob(options: {
       const target = (db: Sql, settled?: "done" | "failed") =>
         readResumeBinding(db, job, input, resumeProof(input), settled);
       const current = await withJobLease(sql, job, target);
-      if (!current || (!current.valid && !current.restore_failure))
-        return { status: "retry", after: new Date(Date.now() + 30_000) };
+      const readTicket = async (saved: string, expected: string | null) => {
+        const descriptor = JSON.parse(await decryptSecret(Buffer.from(saved, "hex"), key)) as Descriptor & {
+          machineId: string;
+        };
+        if (!expected || descriptor.machineId !== expected) throw conflict("Runtime bootstrap machine changed.");
+        return descriptor;
+      };
+      const unresolved = () => ({ status: "retry", after: new Date(Date.now() + 30_000) }) satisfies JobResult;
+      if (!current || (!current.valid && !current.restore_failure && !current.startupFailure)) return unresolved();
       const sameSource = (next: typeof current | undefined) =>
         next?.source === current.source && (!current.machineId || current.machineId === next.machineId);
-      if (current.restore_failure || current.cancelled || !(await context.canDispatch())) {
+      if (current.startupFailure || current.restore_failure || current.cancelled || !(await context.canDispatch())) {
+        if (current.ticket) {
+          try {
+            await readTicket(current.ticket, current.machineId);
+          } catch {
+            return unresolved();
+          }
+        } else if (current.startupFailure || current.bootstrap_acknowledged || current.enrolled) return unresolved();
         return {
           status: "fail",
           reason: current.restore_failure ?? "resume_dispatch_ended",
@@ -494,7 +508,15 @@ export function createResumeJob(options: {
           },
           async commit(tx) {
             const final = await target(tx, "failed");
-            if (!sameSource(final) || current.record_id !== final?.record_id || current.machineId !== final.machineId)
+            if (
+              !final ||
+              !sameSource(final) ||
+              current.record_id !== final.record_id ||
+              current.machineId !== final.machineId ||
+              current.ticket !== final.ticket ||
+              current.startupFailure !== final.startupFailure ||
+              (current.valid && !final.valid)
+            )
               throw conflict();
             if (current.docker) {
               await failDockerStartup(
@@ -611,13 +633,6 @@ export function createResumeJob(options: {
             (!current.attached && docker.predecessor.ref !== current.host_machine))
         )
           throw conflict();
-        const readTicket = async (saved: string, expected: string | null) => {
-          const descriptor = JSON.parse(await decryptSecret(Buffer.from(saved, "hex"), key)) as Descriptor & {
-            machineId: string;
-          };
-          if (!expected || descriptor.machineId !== expected) throw conflict("Runtime bootstrap machine changed.");
-          return descriptor;
-        };
         if (current.ticket && !docker) {
           await readTicket(current.ticket, machineId);
           if (boat && (!current.boat_restore_dispatched || !current.boat_restore_observed)) throw conflict();

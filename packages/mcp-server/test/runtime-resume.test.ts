@@ -14,9 +14,10 @@ import { controlRoutes } from "../src/modules.ts";
 import { continueRequest } from "../src/request-observability.ts";
 import { createRuntimeCheckpoint, createRuntimeStopCheckpoint } from "../src/runtime-checkpoint.ts";
 import { createRuntimeFollowup } from "../src/runtime-followup.ts";
+import { createRuntimeProgress } from "../src/runtime-progress.ts";
 import { createRuntimeResume, type RuntimeResumeReceipt, type RuntimeTurnClaim } from "../src/runtime-resume.ts";
 import { createRuntimeServing } from "../src/runtime-serving.ts";
-import { changeStoppedSandboxCredential } from "../src/sandbox-lifecycle.ts";
+import { changeStoppedSandboxCredential, createSandboxLifecycle } from "../src/sandbox-lifecycle.ts";
 import { ResumeTurnDeferred } from "../src/tool-error.ts";
 import { runtimeWakes, SANDBOX_ADMISSION_WAKE } from "../src/wake-bus.ts";
 import { archivedBoat, runBoatStop } from "./boat-stop.fixture.ts";
@@ -411,9 +412,42 @@ describe("Modal retained stop", () => {
   );
 });
 
+async function reportStartupFailure(f: Awaited<ReturnType<typeof stopped>>, ticket: string, reason?: string) {
+  const session = await f.authority.enrol(ticket);
+  const response = await createRuntimeProgress(
+    f.authority,
+    ENCRYPTION_KEY,
+  )(
+    new Request(PUBLIC_URL + "/api/runtime/progress", {
+      method: "POST",
+      headers: { authorization: `Bearer ${session.runtimeToken}`, "x-armada-runtime-epoch": session.epoch },
+      body: JSON.stringify({ stage: "runtime_failed", reason }),
+    }),
+  );
+  expect(response?.status).toBe(200);
+  const { rows } = await f.sql.query(
+    `select t.actor,t.code,t.from_status,r.epoch::text,r.runtime_hash is null as revoked
+     from sandbox_transitions t join runtime_enrolments r on r.sandbox_id=t.sandbox_id
+       and r.lifecycle_generation=t.generation
+     where t.sandbox_id=$1 and t.to_status='failed'`,
+    [f.row.id],
+  );
+  expect(rows).toEqual([
+    { actor: "lifecycle_runner", code: reason ?? "runtime_failed", from_status: "ready", epoch: "2", revoked: true },
+  ]);
+}
+
 describe.each(["boat", "modal"] as const)("%s resume job", (placement) => {
   const fixture = scopedRuntimeFixture(() => stopped("codex", placement), { perTest: true });
-  const scenarios = ["recovered", "expired", "exhausted", "lock refusal", "replaced lease"];
+  const scenarios = [
+    "startup failure",
+    "expired startup failure",
+    "recovered",
+    "expired",
+    "exhausted",
+    "lock refusal",
+    "replaced lease",
+  ];
   if (placement === "boat") scenarios.push("owner stop", "credential retry");
   test.each([...scenarios])("reconciles resume across %s", async (scenario) => {
     const f = await fixture();
@@ -636,7 +670,8 @@ describe.each(["boat", "modal"] as const)("%s resume job", (placement) => {
         return;
       }
       await wake.promise;
-      const receipt = waiting ?? readReceipt();
+      const startupFailure = scenario.endsWith("startup failure");
+      const receipt = waiting ?? (startupFailure ? undefined : readReceipt());
       if (scenario === "recovered" || scenario === "credential retry")
         expect(await turns.accept(f.caller, joined, { resumeOnly: true })).toMatchObject({ status: "queued" });
       const owner = crypto.randomUUID();
@@ -684,6 +719,43 @@ describe.each(["boat", "modal"] as const)("%s resume job", (placement) => {
       }
       expect(await take()).toBe("retry");
       expect(ticketToken).toBeDefined();
+      if (startupFailure) {
+        await f.sql.query("update jobs set run_after=now() where kind='resume'");
+        const stale = (await jobs.claim("resume", crypto.randomUUID(), 30, 8))!;
+        await reportStartupFailure(f, ticketToken!, placement === "boat" ? "runtime_configuration" : undefined);
+        await f.sql.query(
+          `update jobs set lease_until=now(),deadline_at=case when $2 then now() else deadline_at end where id=$1`,
+          [stale.id, scenario.startsWith("expired")],
+        );
+        expect(await take()).toBe("fail");
+        expect(await jobs.claim("resume", owner, 30, 8)).toBeUndefined();
+        expect(
+          (
+            await f.sql.query(
+              `select j.state,q.state as receipt,q.result_enc is null as unpublished,s.status
+           from jobs j join sandboxes s on s.id=j.sandbox_id
+           join account_turn_queue q on q.sandbox_id=s.id and q.request_id=$2::uuid
+           where j.id=$1 and j.lease_epoch=$3::bigint+1 and j.outcome#>>'{evidence,requestId}'=$2::text`,
+              [stale.id, request.request_id, stale.lease_epoch],
+            )
+          ).rows,
+        ).toEqual([{ state: "failed", receipt: "failed", unpublished: true, status: "failed" }]);
+        await f.sql.query("update sandboxes set reconcile_after=now(),expires_at=now() where id=$1", [f.row.id]);
+        const lifecycle = createSandboxLifecycle(
+          f.sql,
+          async () =>
+            ({
+              id: placement,
+              get: async () => restoredModalInfo(f.row.providerSandboxId),
+            }) as unknown as Provider,
+        );
+        expect(await lifecycle.reconcileOne()).toBeTrue();
+        expect((await jobs.claim("stop", owner, 30, 8))?.generation).toBe(stale.generation);
+        expect(await jobs.claim("stop", owner, 30, 8)).toBeUndefined();
+        expect([allocations, bootstraps]).toEqual([1, 1]);
+        expect(f.starts).toEqual([undefined]);
+        return;
+      }
       await f.reboot(restore, true, ticketToken);
       if (scenario === "owner stop") {
         const sandboxes = createSqlData(f.sql)(f.caller).sandboxes;
@@ -725,7 +797,7 @@ describe.each(["boat", "modal"] as const)("%s resume job", (placement) => {
       );
       await runTurn();
       expect(await turns.status(f.caller, request.id, request.request_id)).toHaveProperty("nativePromptId");
-      const accepted = await receipt;
+      const accepted = await receipt!;
       if (!("value" in accepted)) throw accepted.error;
       expect(await turns.status(f.caller, request.id, request.request_id)).toMatchObject({
         nativePromptId: accepted.value.promptId,
@@ -769,7 +841,23 @@ describe.each(["boat", "modal"] as const)("%s resume job", (placement) => {
 });
 
 const interruptedRestore = ["lost lease", "generation", "rotation", "cancel", "unknown restore", "unknown owner"];
+const failureCuts = [
+  "missing failure event",
+  "unrelated failure",
+  "missing ticket",
+  "wrong actor",
+  "pending epoch",
+  "newer epoch",
+  "replaced machine",
+  "expired ACK replacement",
+  "lease during failure settlement",
+  "machine during failure settlement",
+  "event during failure settlement",
+  "epoch during failure settlement",
+  "generation during failure settlement",
+];
 const interruptions = [
+  ...failureCuts,
   "enrolment",
   "expired ACK",
   "exhausted conflict",
@@ -887,7 +975,21 @@ test.each(interruptions)("Modal resume reconciles %s against the bound machine",
         throw Error("unused");
       },
     });
-    if (result.status === "done" && cut.endsWith("at settlement")) {
+    if (result.status === "fail" && cut.endsWith("during failure settlement")) {
+      if (cut.startsWith("lease")) {
+        await f.sql.query("update jobs set lease_until=now() where id=$1", [job.id]);
+        expect((await jobs.claim("resume", crypto.randomUUID(), 30, 8))?.id).toBe(job.id);
+        expect(await jobs.complete(job, owner, result)).toBeFalse();
+      } else if (cut.startsWith("generation")) {
+        await f.sql.query("update sandboxes set lifecycle_generation=lifecycle_generation+1 where id=$1", [f.row.id]);
+        expect(await jobs.complete(job, owner, result)).toBeFalse();
+      } else {
+        if (cut.startsWith("event")) await f.sql.query("delete from sandbox_transitions where code='runtime_failed'");
+        if (cut.startsWith("machine")) await replace();
+        if (cut.startsWith("epoch")) await f.sql.query("update runtime_enrolments set epoch=epoch+1");
+        await expect(jobs.complete(job, owner, result)).rejects.toThrow();
+      }
+    } else if (result.status === "done" && cut.endsWith("at settlement")) {
       if (cut === "replacement at settlement") await replace();
       else await rotate();
       await expect(jobs.complete(job, owner, result)).rejects.toThrow();
@@ -943,6 +1045,35 @@ test.each(interruptions)("Modal resume reconciles %s against the bound machine",
     ).rows,
   ).toEqual([{ ack: "true" }]);
 
+  if (failureCuts.includes(cut)) {
+    if (cut !== "expired ACK replacement") await reportStartupFailure(f, ticketToken!);
+    if (cut === "missing failure event")
+      await f.sql.query("delete from sandbox_transitions where code='runtime_failed'");
+    if (cut === "unrelated failure")
+      await f.sql.query("update sandbox_transitions set code='repository_access_refused' where code='runtime_failed'");
+    if (cut === "missing ticket")
+      await f.sql.query("update jobs set outcome=outcome-'bootstrap_ticket_enc' where kind='resume'");
+    if (cut === "wrong actor")
+      await f.sql.query(`update jobs set outcome=jsonb_set(outcome,'{actorEpoch}','"999"') where kind='resume'`);
+    if (cut === "pending epoch") await f.sql.query("update runtime_enrolments set epoch=epoch-1");
+    if (cut === "newer epoch") await f.sql.query("update runtime_enrolments set epoch=epoch+1");
+    if (cut === "replaced machine" || cut === "expired ACK replacement") await replace();
+    await f.sql.query("update jobs set deadline_at=now(),run_after=now() where kind='resume'");
+    const delayed = cut.endsWith("during failure settlement");
+    expect(await take()).toBe(delayed ? "fail" : "retry");
+    expect([providerCalls, resumeCalls, bootstrapCalls]).toEqual([1, 1, 1]);
+    const { rows } = await f.sql.query(
+      `select j.state,j.outcome ? 'bootstrap_acknowledged' as journal,q.state as receipt,
+        exists(select 1 from jobs where kind='stop' and sandbox_id=j.sandbox_id) as cleanup
+       from jobs j join account_turn_queue q on q.sandbox_id=j.sandbox_id and q.request_id::text=j.outcome->>'requestId'
+       where j.kind='resume' and j.sandbox_id=$1`,
+      [f.row.id],
+    );
+    expect(rows).toEqual([
+      { state: delayed ? "leased" : "queued", journal: true, receipt: "dispatching", cleanup: false },
+    ]);
+    return;
+  }
   if (cut === "expired ACK")
     await f.sql.query("update runtime_enrolments set enrolment_expires_at=now() where sandbox_id=$1", [f.row.id]);
   await due();

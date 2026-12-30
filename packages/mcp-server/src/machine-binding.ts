@@ -1,6 +1,7 @@
 import { isDeepStrictEqual } from "node:util";
 import { isSandboxPlacementProvider, type SandboxPlacementProviderId, type Sql } from "@armada/core";
 import { capabilities, type MachineCapabilities } from "@armada/core/machine-capabilities";
+import { RUNTIME_STARTUP_FAILURES } from "@armada/core/runtime";
 import type { SandboxView } from "./data.ts";
 import type { DockerDurableLaunchPayload } from "./docker-durable-admission.ts";
 import { durableDockerTarget } from "./docker-durable-stop.ts";
@@ -15,7 +16,7 @@ import {
   modalLaunchPayload,
 } from "./jobs/modal-launch.ts";
 import type { Payload as ResumePayload } from "./jobs/resume.ts";
-import { resumeOwnerAuthority } from "./jobs/resume-authority.ts";
+import { resumeOwnerAuthority, resumeStartupFailure } from "./jobs/resume-authority.ts";
 import type { Job, JobKind, JobResult, JobStore } from "./jobs/runner.ts";
 import { withJobLease } from "./jobs/store.ts";
 import { unresolvedResume } from "./modal-launch-handoff.ts";
@@ -167,6 +168,8 @@ export async function readResumeBinding(
     pending_hash: string | null;
     enrolled: boolean;
     source_valid: boolean;
+    checkpoint_valid: boolean;
+    startup_failure: string | null;
     image: string | null;
     source_machine: string | null;
     source_generation: number;
@@ -183,19 +186,25 @@ export async function readResumeBinding(
        ceil(extract(epoch from ((a.outcome->>'expiresAt')::timestamptz-j.created_at)))::double precision as duration,
        a.outcome->>'actorEpoch' as actor_epoch,j.outcome->>'restoreFailure' as restore_failure,
        j.outcome->'dockerStartupDiagnostic' as docker_startup_diagnostic,
-       coalesce(j.outcome->>'boat_restore_dispatched'='true',false) as boat_restore_dispatched,
-       j.outcome->>'boat_restore_authority' as boat_restore_authority,
-       coalesce(j.outcome->>'boat_restore_observed'='true',false) as boat_restore_observed,
-       coalesce(j.outcome->>'bootstrap_acknowledged'='true',false) as bootstrap_acknowledged,
-       j.outcome->>'bootstrap_ticket_enc' as ticket,
+       coalesce(a.outcome->>'boat_restore_dispatched'='true',false) as boat_restore_dispatched,
+       a.outcome->>'boat_restore_authority' as boat_restore_authority,
+       coalesce(a.outcome->>'boat_restore_observed'='true',false) as boat_restore_observed,
+       coalesce(a.outcome->>'bootstrap_acknowledged'='true',false) as bootstrap_acknowledged,
+       a.outcome->>'bootstrap_ticket_enc' as ticket,
        case when r.lifecycle_generation=j.generation and r.enrolment_expires_at>clock_timestamp() then r.enrolment_hash end as pending_hash,
        r.lifecycle_generation=j.generation and r.runtime_hash is not null and r.epoch::text=$11::jsonb->>'target' as enrolled,
        ${liveRuntime("r", "s")} as live,
-       ((r.runtime_hash is null and (r.epoch+1)::text=$11::jsonb->>'target' and r.lifecycle_generation<=j.generation)
+       case when s.status='failed' and r.lifecycle_generation=j.generation and r.runtime_hash is null
+         and r.enrolment_hash is null and r.epoch::text=$11::jsonb->>'target'
+         then ${resumeStartupFailure()} end as startup_failure,
+       ((r.runtime_hash is null and (r.epoch+1)::text=$11::jsonb->>'target' and r.lifecycle_generation<=j.generation
+           and (s.status<>'failed' or not exists(select 1 from public.sandbox_transitions t
+             where t.sandbox_id=s.id and t.generation=j.generation and t.actor='runtime_enrolment' and t.code='runtime_enrolled')))
          or (r.runtime_hash is not null and r.lifecycle_generation=j.generation and r.epoch::text=$11::jsonb->>'target'))
-         and ($14::boolean or exists(select 1 from public.runtime_checkpoints c where c.sandbox_id=s.id
-           and c.epoch::text=$11::jsonb->>'epoch' and c.watermark::text=$11::jsonb->>'watermark' and c.completed_at is not null))
          as source_valid,
+       ($14::boolean or exists(select 1 from public.runtime_checkpoints c where c.sandbox_id=s.id
+           and c.epoch::text=$11::jsonb->>'epoch' and c.watermark::text=$11::jsonb->>'watermark' and c.completed_at is not null))
+         as checkpoint_valid,
        jsonb_build_array(s.provider,s.docker_host_id,s.docker_installation_id,
          case when s.docker_host_id is null then s.provider_sandbox_id end,m.scope,m.record->'runtimeCheckpoint',
          m.record->'recoveryImageId',a.outcome->'actorEpoch',a.outcome->'accountId',a.outcome->'accountVersion',j.deadline_at)::text as source,
@@ -247,6 +256,7 @@ export async function readResumeBinding(
       input.boatMachineId ?? null,
       !!input.withoutPrompt,
       !!input.retainedWorkspace,
+      ["runtime_failed", ...Object.keys(RUNTIME_STARTUP_FAILURES)],
     ],
   );
   const [row] = rows;
@@ -263,13 +273,20 @@ export async function readResumeBinding(
   )
     return;
   const image = policy.stopRetention === "image";
-  const valid = !!(
-    row.source_valid &&
+  const bound = !!(
+    row.checkpoint_valid &&
     (!image || (row.runtime_transport === "dialout" && row.image_valid && row.image && row.source_machine)) &&
     (!docker || row.host_machine)
   );
   const machineId = docker ? (row.attached ? row.host_machine : null) : disk ? row.record_id : row.active_machine;
-  return { ...row, provider: row.provider, policy, docker, disk, valid, machineId };
+  const valid = bound && row.source_valid;
+  const startupFailure =
+    bound &&
+    machineId &&
+    (!disk || (row.boat_restore_dispatched && row.boat_restore_observed && row.boat_restore_authority))
+      ? row.startup_failure
+      : null;
+  return { ...row, provider: row.provider, policy, docker, disk, valid, machineId, startupFailure };
 }
 
 export interface StopBinding

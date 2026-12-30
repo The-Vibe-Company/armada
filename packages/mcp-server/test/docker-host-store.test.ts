@@ -51,6 +51,7 @@ import {
 } from "../src/jobs/store.ts";
 import { createRuntimeCommands } from "../src/runtime-commands.ts";
 import { createRuntimeEnrolments, liveRuntime } from "../src/runtime-enrolment.ts";
+import { createRuntimeProgress } from "../src/runtime-progress.ts";
 import { createSandboxAccessServices } from "../src/sandbox-access-services.ts";
 import { createSandboxDockerDetail } from "../src/sandbox-docker-detail.ts";
 import { createFinishedDockerCleanup, requestSandboxFinish, selfFinishToken } from "../src/sandbox-finish.ts";
@@ -1776,6 +1777,7 @@ test.each([
   "queued send",
   "ordinary retained stop",
   "ordinary queued send",
+  "startup failure queued send",
   "full host",
   "fused resume",
   "fused resume with late enrolment",
@@ -2081,6 +2083,31 @@ test.each([
       const boot = await a.poll([], true, store, true);
       if (boot?.operation !== "bootstrap") throw Error("Missing restored bootstrap job.");
       session = await enrolments.enrol(boot.bootstrap.enrolmentToken);
+    }
+    if (scenario === "startup failure queued send") {
+      const response = await createRuntimeProgress(
+        enrolments,
+        key,
+      )(
+        new Request("https://armada.example/api/runtime/progress", {
+          method: "POST",
+          headers: { authorization: `Bearer ${session.runtimeToken}`, "x-armada-runtime-epoch": session.epoch },
+          body: JSON.stringify({ stage: "runtime_failed", reason: "disk_full" }),
+        }),
+      );
+      expect(response?.status).toBe(200);
+      expect(await run("resume", resume.handler)).toBe("fail");
+      expect(
+        (
+          await sql.query(
+            `select j.state,q.state as receipt,s.status from jobs j join sandboxes s on s.id=j.sandbox_id
+         join account_turn_queue q on q.sandbox_id=s.id and q.request_id=$2
+         where s.id=$1 and s.lifecycle_generation=j.generation and j.kind='resume'`,
+            [a.sandboxId, requestId],
+          )
+        ).rows,
+      ).toEqual([{ state: "failed", receipt: "failed", status: "failed" }]);
+      return;
     }
     if (scenario === "ordinary retained stop") expect(session.configuration).not.toHaveProperty("restoreCheckpoint");
     else
