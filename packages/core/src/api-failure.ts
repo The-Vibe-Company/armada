@@ -14,6 +14,7 @@ export const API_FAILURE_STATUS = {
   budget_unavailable: 409,
   pricing_unknown: 409,
   credential_refused: 422,
+  borrowed_credit_unsupported: 422,
   provider_unavailable: 502,
   dependency_unavailable: 503,
   outcome_unknown: 503,
@@ -39,6 +40,8 @@ export const API_FAILURE_HELP: Record<ApiFailureCode, string> = {
     "API pricing is missing for the selected model or usage in this budget period. Check pricing or choose a subscription.",
   credential_refused:
     "The account credential was refused, revoked or expired. Replace or reconnect it before retrying.",
+  borrowed_credit_unsupported:
+    "Borrowed credits cannot be used to launch a sandbox. Select your own model account or an organization account.",
   provider_unavailable: "The sandbox provider is temporarily unavailable. Try again later.",
   dependency_unavailable: "An Armada server dependency is unavailable. Try again later.",
   outcome_unknown: "The operation outcome is unknown. Check its status before retrying; it may already have started.",
