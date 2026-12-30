@@ -24,27 +24,10 @@ export function launchKeyFor(
 }
 
 export function snapshotSubmission(previous: LaunchKey | null, data: FormData, fresh?: () => string) {
-  const fields = [
-    "viewer",
-    "goldenId",
-    "golden",
-    "provider",
-    "org",
-    "repo",
-    "harness",
-    "model",
-    "other_model",
-    "reasoning_effort",
-    "credential",
-    "prompt",
-    "ttl",
-    "size",
-    "sizePolicy",
-    "skills",
-    "armada_access",
-    "force",
-    CONNECTION_CHOICE_FIELD,
-  ];
+  const source = ["viewer", "goldenId", "golden", "provider", "org", "repo"];
+  const agent = ["harness", "model", "other_model", "reasoning_effort", "credential", "prompt"];
+  const options = ["ttl", "size", "sizePolicy", "skills", "armada_access", "force"];
+  const fields = [...source, ...agent, ...options, CONNECTION_CHOICE_FIELD];
   if (data.get(CONNECTION_CHOICE_FIELD) === "explicit") fields.push("connections");
   const key = launchKeyFor(
     previous,

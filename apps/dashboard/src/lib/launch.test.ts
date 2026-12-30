@@ -379,7 +379,16 @@ test("force launch override validates form input, forwards force: true, and pres
 
 const OTHER = "33333333-3333-4333-8333-333333333333";
 
-function admissions(losses = 0) {
+const failures = ["lost", "internal 500", "internal 503", "malformed 500"];
+
+function afterAdmission(failure: string) {
+  if (failure === "lost") throw new Error("Reply lost after admission");
+  if (failure === "malformed 500") return new Response("unreadable", { status: 500 });
+  const status = failure === "internal 503" ? 503 : 500;
+  return Response.json({ error: { code: "internal", message: "Failed." } }, { status });
+}
+
+function admissions(losses = 0, failure = "lost") {
   const requests: string[] = [];
   const allocated = new Map<string, string>();
   const options = {
@@ -390,10 +399,7 @@ function admissions(losses = 0) {
       const key = JSON.parse(body).idempotencyKey ?? String(requests.length);
       const id = allocated.get(key) ?? (allocated.size ? OTHER : args.org);
       allocated.set(key, id);
-      if (losses > 0) {
-        losses--;
-        throw new Error("Reply lost after admission");
-      }
+      if (requests.length <= losses) return afterAdmission(failure);
       return Response.json({ sandbox: { id, status: "starting" } });
     }) as typeof fetch,
   };
@@ -409,8 +415,8 @@ test("simultaneous first deliveries without a cookie allocate once for one form"
   expect(allocated.size).toBe(1);
 });
 
-test("a lost reply in tab A never redirects to tab B's newer launch of the same snapshot", async () => {
-  const { submit, allocated, requests } = admissions(1);
+test.each(failures)("%s reply in tab A replays its own launch despite tab B's newer launch", async (failure) => {
+  const { submit, allocated, requests } = admissions(1, failure);
   const [a, b] = await Promise.all([submit(KEY), submit(OTHER)]);
   expect(b).toEqual({ state: "started", id: OTHER });
   expect(a).toEqual({ state: "started", id: args.org });
@@ -499,10 +505,10 @@ test("a missing or invalid key cannot authorize even the first request", async (
   expect(sent).toHaveLength(0);
 });
 
-for (const status of [404, 409]) {
-  test(`a ${status} refusal is definite only on first delivery`, async () => {
+for (const status of [404, 409, 503] as const) {
+  test.each(failures)(`a ${status} refusal is definite on first delivery, uncertain after %s`, async (failure) => {
     const sent: unknown[] = [];
-    const code = status === 404 ? "not_found" : "conflict";
+    const code = { 404: "not_found", 409: "conflict", 503: "provider_not_configured" }[status];
     const refused = answering({ error: { code, message: "Preflight failed." } }, status, sent);
     await expect(followLaunch(refused, args, false)).rejects.toMatchObject({ status });
     expect(sent).toEqual([expect.objectContaining({ idempotencyKey: KEY })]);
@@ -511,7 +517,7 @@ for (const status of [404, 409]) {
       const fetcher = (async (url, init) => {
         if (sent.length >= losses) return refused.fetch(url, init);
         sent.push(JSON.parse(String(init?.body)));
-        throw new Error("Lost after admission");
+        return afterAdmission(failure);
       }) as typeof fetch;
       const data = new FormData();
       const warning = fail("Unconfirmed", { href: "/sandboxes", label: "Sandboxes" });
@@ -534,8 +540,10 @@ for (const status of [404, 409]) {
   });
 }
 
-for (const exhausted of [true, false]) {
-  test(exhausted ? "a timed-out first delivery skips replay" : "replay aborts at the original deadline", async () => {
+for (const failure of ["timeout", ...failures]) {
+  const exhausted = failure === "timeout";
+  const title = exhausted ? "a timed-out first delivery skips replay" : `replay after ${failure} uses remaining time`;
+  test(title, async () => {
     jest.useFakeTimers();
     try {
       const pending = Promise.withResolvers<AbortSignal>();
@@ -543,7 +551,7 @@ for (const exhausted of [true, false]) {
       const fetcher = (async (_url, init) => {
         if (++calls === 1 && !exhausted) {
           jest.advanceTimersByTime(LAUNCH_TIMEOUT_MS - 10);
-          throw new Error("Reply lost");
+          return afterAdmission(failure);
         }
         if (calls === 2 && exhausted) throw new Error("Extra request");
         pending.resolve(init!.signal!);

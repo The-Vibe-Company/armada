@@ -115,6 +115,9 @@ export async function followLaunch(
     key: request.idempotencyKey,
     now,
     launch,
+    uncertain: (error) =>
+      unknownOutcome(error) ||
+      (error instanceof ControlError && (error.status === 500 || (error.status === 503 && error.code === "internal"))),
     recover: async (since) => {
       const timeoutMs = (client.timeoutMs ?? LAUNCH_TIMEOUT_MS) - Math.max(0, now() - since);
       if (timeoutMs <= 0) return null;
@@ -134,13 +137,14 @@ async function confirmLaunch(deps: {
   now: () => number;
   key: string;
   launch: () => Promise<{ id: string }>;
+  uncertain: (error: unknown) => boolean;
   recover: (since: number) => Promise<string | null>;
 }): Promise<FollowedLaunch> {
   const since = deps.now();
   try {
     return { state: "started", id: (await deps.launch()).id };
   } catch (error) {
-    if (!isUuid(deps.key) || !unknownOutcome(error)) throw error;
+    if (!isUuid(deps.key) || !deps.uncertain(error)) throw error;
     const id = await deps.recover(since);
     return id ? { state: "started", id } : { state: "unknown", since };
   }
@@ -207,6 +211,7 @@ export async function followTemplateLaunch(deps: {
   let outcome: import("./templates.ts").LaunchOutcome | undefined;
   return confirmLaunch({
     now: Date.now,
+    uncertain: unknownOutcome,
     key: deps.key.replace(/^dashboard:/, ""),
     launch: async () => {
       outcome = await deps.launch();
