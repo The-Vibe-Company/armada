@@ -2300,8 +2300,11 @@ export async function runFailedModalLaunchDelete(
     context.signal.throwIfAborted();
     const observed = await machine.observe(target);
     if (observed.kind === "absent") return confirmed;
+    if (observed.kind === "unknown") {
+      if (job.attempts >= job.max_attempts || !(await mayDispatch())) return unconfirmed;
+      return { status: "retry", after: new Date(Date.now() + LAUNCH_RECONCILE_DELAY_MS) } satisfies JobResult;
+    }
     if (
-      observed.kind !== "present" ||
       observed.machine.sandboxId !== sandboxId ||
       observed.machine.generation !== generation ||
       observed.machine.machineId !== machineId
