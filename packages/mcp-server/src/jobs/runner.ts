@@ -72,12 +72,13 @@ const LEASE_SECONDS = 30;
 export function createJobsRunner(
   store: JobStore,
   kinds: Readonly<Record<string, JobKind>>,
-  log?: (line: string) => void,
+  log: (line: string) => void = console.error,
   schedule = (ms: number, run: () => void) => {
     const timer = setTimeout(run, ms);
     timer.unref();
     return () => clearTimeout(timer);
   },
+  logActivity: (line: string) => void = console.info,
 ) {
   const owner = crypto.randomUUID();
   const shutdown = new AbortController();
@@ -206,7 +207,7 @@ export function createJobsRunner(
         } catch (error) {
           recordOperatorDiagnostic(`jobs.${registration.kind}`, failureDiagnostic(error), {
             code: "job_preparation_unavailable",
-            log: log ?? console.error,
+            log,
           });
           continue;
         }
@@ -237,14 +238,14 @@ export function createJobsRunner(
           releaseLease = () => {};
         };
         lease.signal.addEventListener("abort", () => releaseLease(), { once: true });
-        const work = observeJobAttempt(job, log ?? console.info, () =>
+        const work = observeJobAttempt(job, logActivity, () =>
           run(job, registration.handler, cancelExpiry, lease, () => releaseLease()).catch((error: unknown) => {
             recordOperatorDiagnostic(`jobs.${registration.kind}`, failureDiagnostic(error), {
               code: "job_execution_unavailable",
               sandboxId: job.sandbox_id ?? undefined,
               operationId: job.id,
               operationSequence: job.lease_epoch,
-              log: log ?? console.error,
+              log,
             });
           }),
         ).finally(() => {

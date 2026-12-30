@@ -87,6 +87,7 @@ function fixture(kind = "stop", dispatchBudgetMs?: number) {
         timers.set(callback, now + ms);
         return () => timers.delete(callback);
       },
+      (line) => diagnostics.push(line),
     );
   }
   return {
@@ -171,6 +172,10 @@ test("a throwing sink preserves an interrupted commit and withholds SQL values",
     expect(lines.map((line) => JSON.parse(line).event)).toEqual(["job_attempt"]);
     throw failure;
   };
+  const log = (line: string) => {
+    lines.push(line);
+    throw new Error("private sink failure");
+  };
   const runner = createJobsRunner(
     f.store,
     {
@@ -181,11 +186,9 @@ test("a throwing sink preserves an interrupted commit and withholds SQL values",
         },
       },
     },
-    (line) => {
-      lines.push(line);
-      throw new Error("private sink failure");
-    },
+    log,
     () => () => {},
+    log,
   );
   expect(await runner.reconcileOne(tick)).toBe(true);
   await runner.drain();

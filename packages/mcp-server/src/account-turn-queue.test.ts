@@ -1317,6 +1317,7 @@ test.each([
   const sealed = await encryptSecret(JSON.stringify({ ...input, ...patch }), btoa("x".repeat(32)));
   await sql.query("update account_turn_queue set input_enc=$1", [sealed]);
   const log = spyOn(console, "error");
+  const activity = spyOn(console, "info");
   try {
     let delivered = false;
     await sharedDispatcher(async () => {
@@ -1325,15 +1326,19 @@ test.each([
     })();
     expect(delivered).toBe(false);
     expect(await queue.status(caller, input.id, input.request_id)).toMatchObject({ failed: true });
-    const records = log.mock.calls.map(([line]) => JSON.parse(String(line)));
+    const records = activity.mock.calls.map(([line]) => JSON.parse(String(line)));
+    const errors = log.mock.calls.map(([line]) => JSON.parse(String(line)));
     const attempt = { operationId: records[0].operationId, generation: "1", leaseEpoch: "1" };
+    expect(errors).toMatchObject([
+      { event: "operator_failure", ...attempt, code, message: "Exception message withheld" },
+    ]);
     expect(records).toMatchObject([
       { event: "job_attempt", ...attempt },
-      { event: "operator_failure", ...attempt, code, message: "Exception message withheld" },
       { event: "job_committed", ...attempt, outcome: "done", turnOutcome: "denied" },
     ]);
-    expect(JSON.stringify(records)).not.toContain(input.request_id);
+    expect(JSON.stringify([records, errors])).not.toContain(input.request_id);
   } finally {
+    activity.mockRestore();
     log.mockRestore();
   }
 });

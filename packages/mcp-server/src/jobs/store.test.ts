@@ -6214,6 +6214,7 @@ async function turnFixture() {
       { turn_dispatch: createTurnDispatchJob(dispatchSql, key, send, () => retryAt.getTime() - 1_000) },
       (line) => logs.push(line),
       () => () => {},
+      (line) => logs.push(line),
     );
   return {
     ...f,
@@ -7547,6 +7548,8 @@ test.each([
         },
       },
     },
+    (line) => lines.push(line),
+    undefined,
     (line) => lines.push(line),
   );
   expect(await runner.reconcileOne(signal)).toBe(true);

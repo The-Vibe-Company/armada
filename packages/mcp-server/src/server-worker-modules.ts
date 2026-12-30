@@ -158,6 +158,8 @@ const jobsLane: LaneFactory = ({
       },
     },
     options.logError,
+    undefined,
+    options.log,
   );
   let seeded = false;
   let nextCaptureEnqueueAt = 0;

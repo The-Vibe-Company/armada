@@ -312,6 +312,7 @@ describe("accepted operation correlation", () => {
         },
         log,
         () => () => {},
+        log,
       );
     const tick = new AbortController().signal;
     const first = worker();
