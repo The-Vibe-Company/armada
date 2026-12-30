@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { type Harness, launchFailureHelp, type SandboxProviderId, type VaultStore } from "@armada/core";
 import {
   controlRouteKey,
-  type LaunchInput,
+  type GoldenLaunchInput,
   launch as launchOperation,
   launchOptionsOperation,
   launchTemplateOperation,
@@ -15,10 +15,8 @@ import {
   goldenForSettings,
   LaunchError,
   type ModelChoice,
-  requireRuntimeHarness,
   resolveModelChoice,
   resolveOrg,
-  resolveRepositoryDir,
   VaultError,
 } from "@armada/core/server";
 import type { z } from "zod";
@@ -28,11 +26,12 @@ import { scopedOrg } from "./control-caller.ts";
 import { UUID } from "./control-input.ts";
 import type { ScopedData } from "./data.ts";
 import { dockerLaunchRequestId } from "./docker-launch-identity.ts";
+import { admitOrdinaryLaunch, validateLaunchTarget } from "./launch-admission.ts";
 import { readLaunchOptions } from "./launch-options.ts";
 import { controlLaunchReceiptPayload, freshBoatAdmission } from "./ordinary-launch-receipts.ts";
 import { usesHostLaunch } from "./provider-runtime-admission.ts";
 import { storedRepositoryAccessMessage } from "./repository-access-refusal.ts";
-import { type GoldenLaunchTiming, observeGoldenLaunch } from "./request-timing.ts";
+import { observeGoldenLaunch } from "./request-timing.ts";
 import { type ControlRouteContext, defineRoutes } from "./routes.ts";
 import { launchTemplate, templateRuntime } from "./template-launch.ts";
 import { ToolApiError } from "./tool-api.ts";
@@ -60,71 +59,52 @@ const runtimeGoldenMismatch = {
   modal: "Modal runtime requires a Modal golden.",
 } satisfies Record<SandboxProviderId, string>;
 
-type GoldenLaunchRequest = Extract<LaunchInput, { golden: string }>;
-
 export function launchRoute(
   options: LaunchControlOptions,
   caller: Caller,
-  body: GoldenLaunchRequest,
+  body: GoldenLaunchInput,
   runtimeProvider?: SandboxProviderId,
 ) {
-  return observeGoldenLaunch("rest", (timing) => launchGolden(options, caller, body, runtimeProvider, timing));
+  return observeGoldenLaunch("rest", () => launchGolden(options, caller, body, runtimeProvider));
 }
 
 async function launchGolden(
   options: LaunchControlOptions,
   caller: Caller,
-  body: GoldenLaunchRequest,
+  body: GoldenLaunchInput,
   runtimeProvider: SandboxProviderId | undefined,
-  timing: GoldenLaunchTiming,
 ) {
   if (!options.data) throw new VaultError("unavailable", "Launching is not configured on this server.");
-  const { connections, idempotencyKey, golden: name, repo, harness, credentialId } = body;
+  const { idempotencyKey, golden: name, harness } = body;
   const maxActiveChildren = typeof body.armadaAccess === "object" ? body.armadaAccess.maxActiveChildren : undefined;
   const armadaAccess = body.armadaAccess ? (maxActiveChildren === undefined ? {} : { maxActiveChildren }) : undefined;
   if (armadaAccess && !options.sandboxArmadaAccess)
     throw new VaultError("unavailable", "Sandbox Armada access is not enabled on this server.");
   const data = options.data(caller);
   const { actor, golden } = await launchActor(data, caller, name, body.org, options.store, body.provider);
-  requireRuntimeHarness(golden.provider, harness);
-  resolveRepositoryDir(golden, repo);
+  validateLaunchTarget(golden, body);
   if (armadaAccess && harness !== "codex")
     throw new VaultError("unavailable", "Sandbox Armada access is unavailable for this provider/harness.");
   if (runtimeProvider && golden.provider !== runtimeProvider)
     throw new VaultError("invalid", runtimeGoldenMismatch[runtimeProvider]);
-  const launchRequest: import("@armada/core/server").LaunchRequest = {
-    ...(credentialId === undefined ? {} : { credentialId }),
-    golden: name,
-    ...(body.size === undefined ? {} : { size: body.size }),
-    provider: golden.provider,
-    ...(repo === undefined ? {} : { repo }),
-    ...(body.visibility === undefined ? {} : { visibility: body.visibility }),
-    ...(body.skipSkillDefaults === undefined ? {} : { skipSkillDefaults: body.skipSkillDefaults }),
-    ...(body.skills === undefined ? {} : { skills: body.skills }),
-    ...(body.helperCapabilities === undefined ? {} : { helperCapabilities: body.helperCapabilities }),
-    ...(connections === undefined ? {} : { connections }),
-    ...modelChoice(harness, body.model ?? undefined, body.reasoningEffort ?? undefined),
-    harness,
-    ...(body.prompt == null ? {} : { prompt: body.prompt }),
-    ...(body.ttlSeconds === undefined ? {} : { ttlSeconds: body.ttlSeconds }),
-    ...(body.stopWhenWorkMerged === false ? { stopWhenWorkMerged: false } : {}),
-    ...(body.stopOnIdleSeconds === undefined ? {} : { stopOnIdleSeconds: body.stopOnIdleSeconds }),
-    ...(body.externalRef === undefined ? {} : { externalRef: body.externalRef }),
-    ...(body.force === undefined ? {} : { force: body.force }),
+  const input = {
+    ...body,
+    ...modelChoice(harness, body.model, body.reasoningEffort),
+    stopWhenWorkMerged: body.stopWhenWorkMerged === false ? false : undefined,
   };
   const payload = controlLaunchReceiptPayload(body, golden.id, runtimeProvider);
-  timing.checkpoint("admission");
   if (!options.admitModalLaunch) throw new VaultError("unavailable", "Golden launch admission is unavailable.");
-  return options.admitModalLaunch(
+  return admitOrdinaryLaunch(options.admitModalLaunch, {
     actor,
     golden,
-    { ...data, ...(options.skillDefaults ? { skillDefaults: options.skillDefaults } : {}) },
-    launchRequest,
-    {
+    stores: data,
+    skillDefaults: options.skillDefaults,
+    input,
+    admission: {
       ...(idempotencyKey === undefined ? {} : { request: { key: idempotencyKey, payload } }),
       ...(armadaAccess ? { armadaAccess } : {}),
     },
-  );
+  });
 }
 
 export async function launchActor(

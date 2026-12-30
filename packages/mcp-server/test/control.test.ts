@@ -6,6 +6,7 @@ import {
   HARNESS_KINDS,
   HARNESSES,
   type LaunchOptionsResponse,
+  type LaunchRequest,
   MACHINE_SIZES,
   MODEL_CATALOG,
   PROVIDER_LIMITS,
@@ -50,8 +51,7 @@ const TOKEN_SECRET = "claude_private_token";
 const AUTH_JSON = '{"tokens":{"access_token":"codex-do-not-leak"}}';
 const controlDatabase = rowOnlyConnection();
 
-// Captured from jobs on 181d235df after public launches with the fixed org and golden IDs below.
-const launchDigests = {
+const parentLaunchDigests = {
   boat: "dbbd7f0c94b90769f709768874c39a2728ca01468566b9dd87962f9999137bb5",
   boatRuntime: "fd4948312cf12aaf11d382a88422ad99ea3ca5f807a9a1c7bcd4ba77540e2c2b",
   rest: "7553e8a7f25e9fb2f8f39245a2a5170ec72d4aa1e0ab949370705c45ce9214de",
@@ -64,7 +64,7 @@ async function expectLaunchKey(
   sandboxId: string,
   org: string,
   key: string,
-  surface: keyof typeof launchDigests,
+  surface: keyof typeof parentLaunchDigests,
 ) {
   const { rows } = await db.query("select idem_key, request_digest from jobs where kind='launch' and sandbox_id=$1", [
     sandboxId,
@@ -72,7 +72,7 @@ async function expectLaunchKey(
   expect(rows).toEqual([
     {
       idem_key: JSON.stringify(["request", org, "launch", STAN, JSON.stringify(["ordinary", key])]),
-      request_digest: launchDigests[surface],
+      request_digest: parentLaunchDigests[surface],
     },
   ]);
 }
@@ -2103,21 +2103,26 @@ test.each(["rest", "explicit", "mcp"] as const)("public %s Modal launch admits b
     );
     const sql: Sql = { query: (q, v) => db.query(q, v), transaction: (work) => db.transaction((tx) => work(tx)) };
     const host = fakeBoat();
-    options.admitModalLaunch = await modalAdmissionFixture(
+    const admit = await modalAdmissionFixture(
       sql,
       KEY,
       options.store,
       { orgId: org.id, userId: STAN, visibility: "org", binding },
       { ...host.provider, id: "modal" },
     );
+    let projected: LaunchRequest | undefined;
+    options.admitModalLaunch = (...args) => {
+      projected = args[3];
+      return admit(...args);
+    };
     options.providerFor = () => {
       throw Error("Request must not resolve a synchronous provider");
     };
     const body = {
       org: surface === "mcp" ? "Modal admission" : org.id,
-      provider: "modal",
+      provider: "modal" as const,
       golden: "modal-runtime",
-      harness: "codex",
+      harness: "codex" as const,
       prompt: "reply",
       stopWhenWorkMerged: true,
       idempotencyKey: "modal-admission-probe",
@@ -2186,14 +2191,19 @@ test.each(["rest", "explicit", "mcp"] as const)("public %s Modal launch admits b
     if (surface === "rest") options.sandboxArmadaAccess = {} as NonNullable<ControlOptions["sandboxArmadaAccess"]>;
     const first = await run();
     const result = modalLaunchReceipt.parse(first);
+    expect(projected).toEqual({
+      golden: body.golden,
+      provider: body.provider,
+      harness: body.harness,
+      prompt: body.prompt,
+      ...(surface === "mcp" ? { stopWhenWorkMerged: true } : {}),
+    });
     expect(first).toEqual({ sandbox: { id: result.sandbox.id, status: "starting" } });
     await expectLaunchKey(db, result.sandbox.id, org.id, body.idempotencyKey, surface);
     await db.query("update credentials set status='revoked' where owner_id=$1 and kind='openai'", [STAN]);
     expect(await run()).toEqual(result);
     await run({ ...body, prompt: "different" }, "conflict");
     await db.query("update credentials set status='active' where owner_id=$1 and kind='openai'", [STAN]);
-    // Revoke membership after org and golden resolution, before the admission owner reads the receipt.
-    const admit = options.admitModalLaunch;
     options.admitModalLaunch = async (...args) => {
       await db.query("delete from members where org_id=$1 and user_id=$2", [org.id, STAN]);
       return admit(...args);
