@@ -6,7 +6,7 @@ import { createDockerHostStore, DockerHostDenied } from "../docker-host-store.ts
 import { DockerMachinePending } from "../docker-machine-adapter.ts";
 import { createDockerOutputReader } from "../docker-outputs.ts";
 import { durableChildCompleted } from "../durable-agents-children.ts";
-import { resolveStopBinding, type StopBinding } from "../machine-binding.ts";
+import { assertStopSettlement, resolveStopBinding, type StopBinding, sameStopTarget } from "../machine-binding.ts";
 import { scopedRuntimeSql } from "../runtime-enrolment.ts";
 import { holdModalStop, recordDockerCleanupReceipt, settleModalStop, transitionSandbox } from "../sandbox-lifecycle.ts";
 import { enqueueStopOutput, type StagedOutput, stageStopOutputs } from "../sandbox-outputs.ts";
@@ -33,6 +33,7 @@ export interface DockerStopIntent {
 }
 type DockerExpiry = { expired: true; orgId: string };
 type DurableStopHandler = (job: Job, context: JobContext, intent: DurableDockerStop) => Promise<JobResult>;
+type BoundStopHandler = (job: Job, context: JobContext, binding: StopBinding) => Promise<JobResult>;
 export function createStopJob(
   sql: Sql,
   key: string,
@@ -133,7 +134,7 @@ export function createStopJob(
       },
     };
   };
-  const runModal = async (job: Job, context: JobContext, binding: StopBinding): Promise<JobResult> => {
+  const runModal: BoundStopHandler = async (job, context, binding) => {
     const { sandboxId, generation, recordId, orgId, deadline } = binding;
     if (!resolveModal) return { status: "fail", reason: "modal_stop_unavailable" };
     const {
@@ -194,13 +195,16 @@ export function createStopJob(
     const retain = Boolean(checkpoint) || target.retention_required;
     const reconcileOnly = (retain && !checkpoint) || !(deadline > now()) || !(await context.canDispatch());
     const write = async (work: (tx: Sql) => Promise<void>) => {
-      const written = await withJobLease(sql, job, async (tx) => {
+      const current = await withJobLease(sql, job, async (tx) => {
         context.signal.throwIfAborted();
         await work(tx);
-        return true;
+        return resolveStopBinding(tx, job);
       });
-      if (!written) throw new Error("Modal stop claim changed.");
       context.signal.throwIfAborted();
+      if (!current || !sameStopTarget(binding, current) || current.resuming)
+        throw new Error("Modal stop claim changed.");
+      if (!current.ownerIsMember) throw new VaultError("forbidden", "Modal stop authority changed.");
+      if (!reconcileOnly && !(deadline > now())) throw new Error("Modal stop deadline elapsed.");
     };
     const { signal } = context;
     const retry = { status: "retry", after: new Date(now() + (reconcileOnly ? 30_000 : 1_000)) } satisfies JobResult;
@@ -233,8 +237,16 @@ export function createStopJob(
         creatingAbsenceEligible,
         deadlineAt: reconcileOnly ? undefined : deadline,
       });
-      if (!reconcileOnly && !prior?.modal_physical)
+      if (
+        prior?.modal_physical &&
+        (physical.machineId !== prior.modal_physical.machineId ||
+          physical.generation !== prior.modal_physical.generation)
+      )
+        return retry;
+      if (!reconcileOnly && !prior?.modal_physical) {
         await write((tx) => mergeStopOutcome(tx, job.id, { modal_checkpoint: checkpoint, modal_physical: physical }));
+        binding.physical = physical;
+      }
       if (!reconcileOnly && !stopped && !prior?.modal_capture_complete && !prior?.output) {
         const preservation = await preserveBeforeStop(sql, provider, sandboxId, recordId, {
           token: `${job.id}:${job.lease_epoch}`,
@@ -250,12 +262,11 @@ export function createStopJob(
         await write((tx) => mergeStopOutcome(tx, job.id, { modal_capture_complete: true }));
       }
       const current = await resolveStopBinding(sql, job);
-      if (!current || current.recordId !== recordId || current.ownerId !== binding.ownerId || current.resuming)
-        return retry;
+      if (!current || !sameStopTarget(binding, current) || current.resuming) return retry;
       if (!current.ownerIsMember) return hold;
       if (!reconcileOnly && !(await context.canDispatch())) return retry;
       const remaining = deadline - now();
-      if (!reconcileOnly && remaining <= 0) return retry;
+      if (!reconcileOnly && !(remaining > 0)) return retry;
       const stopSignal = reconcileOnly ? signal : AbortSignal.any([signal, AbortSignal.timeout(remaining)]);
       signal.throwIfAborted();
       const retained = await machine.stop({
@@ -265,6 +276,8 @@ export function createStopJob(
         retain,
         signal: stopSignal,
       });
+      signal.throwIfAborted();
+      if (stopSignal.aborted) return retry;
       retentionLost = retain && retained === null;
       if (
         retained &&
@@ -297,21 +310,25 @@ export function createStopJob(
     };
   };
 
-  return {
-    concurrency: 32,
-    async run(job, context) {
-      context.signal.throwIfAborted();
-      const binding = await resolveStopBinding(sql, job);
-      context.signal.throwIfAborted();
-      if (!binding) return { status: "fail", reason: "stop_target_changed" };
-      const { sandboxId, generation, orgId, host, capabilities } = binding;
-      if (capabilities.launchSource !== "host") {
-        if (binding.actor || job.payload !== null) return { status: "fail", reason: "stop_target_changed" };
-        if (binding.resuming) return { status: "retry", after: new Date(now() + 1_000), unattempted: true };
-        if (capabilities.stopRetention === "disk") return boatStop(job, context);
-        if (capabilities.stopRetention === "image") return runModal(job, context, binding);
-        return { status: "fail", reason: "stop_target_changed" };
-      }
+  const operations: Record<StopBinding["provider"], BoundStopHandler> = {
+    boat(job, context, binding) {
+      return boatStop(job, {
+        ...context,
+        async canDispatch(tx) {
+          const current = await resolveStopBinding(tx ?? sql, job);
+          return (
+            !!current &&
+            sameStopTarget(binding, current) &&
+            !current.resuming &&
+            binding.deadline > now() &&
+            context.canDispatch(tx)
+          );
+        },
+      });
+    },
+    modal: runModal,
+    async docker(job, context, binding) {
+      const { sandboxId, generation, orgId, host } = binding;
       const intent = job.payload as DockerStopIntent | DockerExpiry | DurableDockerStop | null;
       if (!host || !intent || typeof intent !== "object") return { status: "fail", reason: "stop_intent_missing" };
       if ("durableDocker" in intent) return runDurable(job, context, intent);
@@ -386,6 +403,8 @@ export function createStopJob(
       let target: Awaited<ReturnType<typeof hosts.lockStop>>;
       let retainedWithoutDispatch = false;
       const lockPrerequisites = async (tx: Sql) => {
+        const current = await resolveStopBinding(tx, job);
+        if (!current || !sameStopTarget(binding, current)) throw new DockerHostDenied();
         target = await hosts.lockStop(tx, sandboxId, intent);
       };
       const dispatch = async (tx: Sql) => {
@@ -435,6 +454,29 @@ export function createStopJob(
       }
       if (retainedWithoutDispatch) return finish();
       return intent.exitPending ? { ...retry(), unattempted: true } : retry();
+    },
+  };
+  return {
+    concurrency: 32,
+    async run(job, context) {
+      context.signal.throwIfAborted();
+      const binding = await resolveStopBinding(sql, job);
+      context.signal.throwIfAborted();
+      if (!binding) return { status: "fail", reason: "stop_target_changed" };
+      if (!binding.host) {
+        if (binding.actor || job.payload !== null) return { status: "fail", reason: "stop_target_changed" };
+        if (binding.resuming) return { status: "retry", after: new Date(now() + 1_000), unattempted: true };
+      }
+      const result = await operations[binding.provider](job, context, binding);
+      const commit = result.commit;
+      if (!commit || binding.actor) return result;
+      return {
+        ...result,
+        async commit(tx) {
+          await assertStopSettlement(tx, job, binding);
+          await commit(tx);
+        },
+      };
     },
   } satisfies JobKind;
 }

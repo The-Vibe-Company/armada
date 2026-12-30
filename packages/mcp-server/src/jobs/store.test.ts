@@ -12,6 +12,7 @@ import {
   createSqlVaultStore,
   decryptSecret,
   encryptSecret,
+  OutputCollectionError,
   outputEntryCollector,
   ProviderError,
   resolveBoatKey,
@@ -22,10 +23,11 @@ import {
   createModalProvider,
   createSqlModalStore,
   type ModalMachineOptions,
+  type ModalProvider,
   prepareFilesystemSnapshot,
   scopeKey,
 } from "@armada/provider-modal";
-import { archivedBoat, runBoatStop } from "../../test/boat-stop.fixture.ts";
+import { archivedBoat } from "../../test/boat-stop.fixture.ts";
 import { rowOnlyDatabase } from "../../test/row-only-database.ts";
 import { ENCRYPTION_KEY, fakeBoat } from "../../test/support.ts";
 import { admitClaimedAccountTurn, createTurnDispatchJob, type DispatchTurn } from "../account-turn-dispatch.ts";
@@ -7708,28 +7710,29 @@ test("a failed recurring completion rolls back its schedule and the next lease r
   expect(await schedule()).toEqual([{ state: "queued", attempts: 0, run_after: new Date(time.getTime() + 600_000) }]);
 });
 
-test("a Docker expiry payload without a bound host report cannot settle a live incarnation", async () => {
-  const { f, sandboxId } = await interruptedDockerTurn("running");
-  const orgId = f.people.org;
-  await f.store.enqueue(
-    "stop",
-    sandboxId,
-    3,
-    "manual",
-    { expired: true, orgId },
-    {
-      orgId,
-      maxAttempts: 1,
-      deadline: new Date("2099-01-01"),
-    },
-  );
-  const runner = createJobsRunner(f.store, { stop: createStopJob(f.sql, launchEncryptionKey) });
-  expect(await runner.reconcileOne(signal)).toBe(true);
-  await runner.drain();
-  expect((await f.db.query("select status,stopped_at from sandboxes where id=$1", [sandboxId])).rows).toEqual([
-    { status: "running", stopped_at: null },
-  ]);
-});
+test.each(["manual", "reported"])(
+  "Docker stop requires persisted host expiry evidence after mailbox pruning (%s)",
+  async (admission) => {
+    const reported = admission === "reported";
+    const { f, sandboxId, dockerGeneration } = await interruptedDockerTurn("running");
+    const orgId = f.people.org;
+    await f.db.query(
+      `insert into docker_machine_bindings(sandbox_id,machine_generation,host_id,installation_id,daemon_generation)
+    select id,lifecycle_generation,docker_host_id,docker_installation_id,docker_generation from sandboxes where id=$1`,
+      [sandboxId],
+    );
+    const key = reported ? `expiry:${dockerGeneration}` : "manual";
+    const options = { orgId, maxAttempts: 1, deadline: new Date("2000-01-01") };
+    await f.store.enqueue("stop", sandboxId, 3, key, { expired: true, orgId }, options);
+    const runner = createJobsRunner(f.store, { stop: createStopJob(f.sql, launchEncryptionKey) });
+    expect(await runner.reconcileOne(signal)).toBe(true);
+    await runner.drain();
+    const state = await f.db.query("select status,stopped_at from sandboxes where id=$1", [sandboxId]);
+    expect(state.rows).toEqual([
+      reported ? { status: "stopped", stopped_at: expect.any(Date) } : { status: "running", stopped_at: null },
+    ]);
+  },
+);
 
 async function modalStopClaim() {
   const f = await fixture();
@@ -7737,7 +7740,7 @@ async function modalStopClaim() {
   const deadline = new Date("2099-01-01");
   await f.db.query(
     `update sandboxes set status='stopping',stop_requested_at=now(),expires_at='2000-01-01',
-       credential_id=$2,credential_version=1 where id=$1`,
+       preservation_stop_generation=stop_generation,credential_id=$2,credential_version=1 where id=$1`,
     [id, f.openaiCredentialId],
   );
   const jobId = await f.store.enqueue("stop", id, 2, "modal-stop", null, {
@@ -7745,20 +7748,45 @@ async function modalStopClaim() {
     maxAttempts: 1,
     deadline,
   });
-  return { ...f, id, jobId, deadline };
+  const runner = (
+    runtimeStopMachine: ModalProvider["runtimeStopMachine"],
+    readOutputs?: NonNullable<ModalProvider["readOutputs"]>,
+    now = () => deadline.getTime() - 120_000,
+  ) => {
+    const resolve = async () => ({
+      ...fakeBoat().provider,
+      id: "modal",
+      runtimeStopMachine,
+      ...(readOutputs && { readOutputs }),
+    });
+    return createJobsRunner(f.store, { stop: createStopJob(f.sql, launchEncryptionKey, undefined, now, resolve) });
+  };
+  return { ...f, id, jobId, deadline, runner };
 }
 
-test("Modal stop rechecks membership after preparation before physical dispatch", async () => {
-  const { db, sql, people, id, jobId, store, deadline } = await modalStopClaim();
-  await db.query("update jobs set outcome=$2 where id=$1", [jobId, { modal_capture_complete: true }]);
-  let stops = 0;
-  const provider = {
-    ...fakeBoat().provider,
-    id: "modal" as const,
-    async runtimeStopMachine() {
-      await db.query("delete from members where user_id=$1 and org_id=$2", [people.owner, people.org]);
+test.each(["membership", "deadline", "physical", "organization", "lease"])(
+  "Modal stop rechecks %s after preparation before physical dispatch",
+  async (change) => {
+    const { db, people, id, jobId, runner } = await modalStopClaim();
+    const physical = { machineId: "physical", generation: 1 };
+    await db.query("update jobs set outcome=$2 where id=$1", [
+      jobId,
+      { modal_physical: physical, modal_capture_complete: true },
+    ]);
+    let stops = 0;
+    const worker = runner(async () => {
+      if (change === "membership")
+        await db.query("delete from members where user_id=$1 and org_id=$2", [people.owner, people.org]);
+      if (change === "deadline") await db.query("update jobs set deadline_at='2000-01-01' where id=$1", [jobId]);
+      if (change === "lease") await db.query("update jobs set lease_until='-infinity' where id=$1", [jobId]);
+      if (change === "organization")
+        await db.query("update jobs set org_id=$2 where id=$1", [jobId, crypto.randomUUID()]);
+      if (change === "physical")
+        await db.query(`update jobs set outcome=jsonb_set(outcome,'{modal_physical,generation}','3') where id=$1`, [
+          jobId,
+        ]);
       return {
-        physical: { machineId: "physical", generation: 1 },
+        physical,
         stopped: false,
         machine: {
           async stop() {
@@ -7767,38 +7795,151 @@ test("Modal stop rechecks membership after preparation before physical dispatch"
           },
         },
       };
-    },
+    });
+    expect(await worker.reconcileOne(signal)).toBe(true);
+    await worker.drain();
+    expect(stops).toBe(0);
+    const result = await db.query<{ lifecycle_error: string | null }>(
+      `select status,stopped_at,lifecycle_error,state from sandboxes s join jobs j on s.id=j.sandbox_id
+       where s.id=$1`,
+      [id],
+    );
+    expect(result.rows).toMatchObject([
+      { status: "stopping", stopped_at: null, state: change === "lease" ? "leased" : "queued" },
+    ]);
+    if (change === "membership") expect(result.rows[0]?.lifecycle_error).toContain("Operator cleanup required");
+  },
+);
+
+test("expired Modal stop keeps its capture cutoff and reconciles unknown exit after account rotation", async () => {
+  const { db, id, jobId, openaiCredentialId, deadline, runner } = await modalStopClaim();
+  await db.query("update credentials set version=version+1 where id=$1", [openaiCredentialId]);
+  await db.query("insert into runtime_enrolments(sandbox_id,lifecycle_generation,epoch) values($1,2,1)", [id]);
+  await db.query(
+    `insert into runtime_checkpoints(sandbox_id,epoch,request_id,watermark,completed_at)
+    values($1,1,$2,0,now())`,
+    [id, crypto.randomUUID()],
+  );
+  const physical = { machineId: "physical", generation: 1 };
+  const checkpoint = { epoch: "1", watermark: 0 };
+  const calls: string[] = [];
+  const bindings: Parameters<ModalProvider["runtimeStopMachine"]>[0][] = [];
+  let clock = deadline.getTime() - 93_000;
+  const runtimeStopMachine: ModalProvider["runtimeStopMachine"] = async (binding) => {
+    bindings.push(binding);
+    return {
+      physical,
+      stopped: false,
+      machine: {
+        async stop(request) {
+          calls.push(`${binding.reconcileOnly ? "observe" : "stop"}:${request.machineId}:${request.retain}`);
+          if (bindings.length < 3) throw Error("Unknown exit");
+          return null;
+        },
+      },
+    };
   };
-  const runner = createJobsRunner(store, {
-    stop: createStopJob(
-      sql,
-      launchEncryptionKey,
-      undefined,
-      () => deadline.getTime() - 60_000,
-      async () => provider,
-    ),
-  });
-  expect(await runner.reconcileOne(signal)).toBe(true);
-  await runner.drain();
-  expect(stops).toBe(0);
-  expect(
-    (
+  const readOutputs = async () => {
+    calls.push("capture");
+    clock += 3_000;
+    throw new OutputCollectionError("output_timeout");
+  };
+  const worker = runner(runtimeStopMachine, readOutputs, () => clock);
+  const step = async () => {
+    await db.query("update jobs set run_after='-infinity' where id=$1", [jobId]);
+    expect(await worker.reconcileOne(signal)).toBe(true);
+    await worker.drain();
+    return (
       await db.query(
-        `select status,stopped_at,lifecycle_error,state,deadline_at from sandboxes s join jobs j on s.id=j.sandbox_id
-     where s.id=$1`,
-        [id],
+        `select s.status,s.status_reason,s.stopped_at,j.state,j.attempts,j.deadline_at,j.outcome
+       from jobs j join sandboxes s on s.id=j.sandbox_id where j.id=$1`,
+        [jobId],
       )
-    ).rows,
-  ).toEqual([
-    {
-      status: "stopping",
-      stopped_at: null,
-      lifecycle_error: expect.stringContaining("Operator cleanup required"),
-      state: "queued",
-      deadline_at: deadline,
-    },
-  ]);
+    ).rows[0];
+  };
+  const pending = {
+    status: "stopping",
+    stopped_at: null,
+    state: "queued",
+    deadline_at: deadline,
+    outcome: { modal_checkpoint: checkpoint, modal_physical: physical, modal_capture_complete: true },
+  };
+  const timeout = spyOn(AbortSignal, "timeout");
+  try {
+    expect(await step()).toMatchObject({ ...pending, attempts: 1 });
+    expect(timeout.mock.calls).toEqual([[3_000], [90_000]]);
+  } finally {
+    timeout.mockRestore();
+  }
+  expect(bindings[0]).toMatchObject({
+    sandboxId: id,
+    generation: 2,
+    recordId: "record",
+    checkpoint,
+    reconcileOnly: false,
+    deadlineAt: deadline.getTime(),
+  });
+  expect(await step()).toMatchObject({ ...pending, attempts: 2 });
+  clock = deadline.getTime() + 1;
+  expect(await step()).toMatchObject({
+    status: "failed",
+    status_reason: "modal_stop_retention_unconfirmed",
+    stopped_at: expect.any(Date),
+    state: "done",
+    attempts: 3,
+    deadline_at: deadline,
+  });
+  for (const binding of bindings.slice(1))
+    expect(binding).toMatchObject({ physical, checkpoint, reconcileOnly: true, deadlineAt: undefined });
+  expect(calls).toEqual(["capture", "stop:physical:true", "observe:physical:true", "observe:physical:true"]);
+  expect(
+    (await db.query("select 1 from jobs where sandbox_id=$1 and (kind='outputs_capture' or outcome ? 'output')", [id]))
+      .rows,
+  ).toEqual([]);
 });
+
+test.each(["lease", "generation", "physical", "organization", "deadline"])(
+  "late Modal stop cannot settle or export after changing %s",
+  async (lost) => {
+    const { db, id, jobId, runner } = await modalStopClaim();
+    const physical = { machineId: "physical", generation: 1 };
+    let stops = 0;
+    const stop = async () => {
+      stops++;
+      if (lost === "lease") await db.query("update jobs set lease_until='-infinity' where id=$1", [jobId]);
+      if (lost === "generation") await db.query("update sandboxes set lifecycle_generation=3 where id=$1", [id]);
+      if (lost === "physical")
+        await db.query(`update jobs set outcome=jsonb_set(outcome,'{modal_physical,generation}','3') where id=$1`, [
+          jobId,
+        ]);
+      if (lost === "organization")
+        await db.query("update jobs set org_id=$2 where id=$1", [jobId, crypto.randomUUID()]);
+      if (lost === "deadline") await db.query("update jobs set deadline_at='2000-01-01' where id=$1", [jobId]);
+      return null;
+    };
+    const worker = runner(
+      async () => ({ physical, stopped: false, machine: { stop } }),
+      async () => [{ name: "file.txt", bytes: new Uint8Array([42]) }],
+    );
+    expect(await worker.reconcileOne(signal)).toBe(true);
+    await worker.drain();
+    expect(stops).toBe(1);
+    const state = await db.query(
+      `select s.status,s.stopped_at,j.kind,j.state,j.outcome ? 'output' as staged
+     from jobs j join sandboxes s on s.id=j.sandbox_id where s.id=$1`,
+      [id],
+    );
+    expect(state.rows).toEqual([
+      {
+        status: "stopping",
+        stopped_at: null,
+        kind: "stop",
+        state: lost === "generation" ? "failed" : "leased",
+        staged: true,
+      },
+    ]);
+  },
+);
 
 test("Boat stop takes over a staged capture and settles the resumed VM generation", async () => {
   const f = await fixture();
@@ -7923,9 +8064,9 @@ test("Boat stop takes over a staged capture and settles the resumed VM generatio
   expect(stops).toBe(2);
 });
 
-test("a failed Boat VM observed absent under its pinned account releases capacity", async () => {
+test("a failed Boat VM without a runtime hint releases capacity only under its pinned account", async () => {
   const f = await fixture();
-  const id = await sandbox(f, true);
+  const id = await sandbox(f);
   await f.db.query("update sandboxes set status='failed',stop_requested_at=now() where id=$1", [id]);
   const launch = await f.store.enqueue("launch", id, 1, "fixture", null, {
     orgId: f.people.org,
@@ -7945,12 +8086,23 @@ test("a failed Boat VM observed absent under its pinned account releases capacit
     f.openaiCredentialId,
   ]);
   await f.sql.transaction!((tx) => enqueueBoatStop(tx, id, 2));
-  expect(
-    await runBoatStop(f.sql, {
-      ...archivedBoat(false),
-      observe: async () => ({ kind: "absent", receipt: { operation: "delete" } }),
-    }),
-  ).toBe("done");
+  const targets: unknown[] = [];
+  const stop = createStopJob(f.sql, launchEncryptionKey, undefined, Date.now, undefined, "fixture", async (target) => {
+    targets.push(target);
+    return {
+      outputs: {},
+      machine: {
+        ...archivedBoat(false),
+        observe: async () => ({ kind: "absent", receipt: { operation: "delete" } }),
+      },
+    };
+  });
+  const runner = createJobsRunner(f.store, { stop });
+  expect(await runner.reconcileOne(signal)).toBe(true);
+  await runner.drain();
+  expect(targets).toMatchObject([
+    { machineId: id, generation: 2, launchGeneration: 1, scope: "org", backendId: "account" },
+  ]);
   expect(
     (await f.db.query("select stopped_at is not null as confirmed from sandboxes where id=$1", [id])).rows,
   ).toEqual([{ confirmed: true }]);
