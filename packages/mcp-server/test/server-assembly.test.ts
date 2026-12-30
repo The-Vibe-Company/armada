@@ -273,6 +273,7 @@ test.each(["enabled", "disabled"])(
     const providers = createProviderRegistry({});
     const lane = registeredJobs()({
       ...services,
+      ...cleanup,
       controlRoutes,
       dockerEnabled,
       control: {},
