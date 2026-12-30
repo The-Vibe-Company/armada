@@ -76,6 +76,7 @@ import { createSandboxDockerDetail, projectDockerLaunchRepositories } from "../s
 import { createServerRoutineScheduler } from "../src/server-routines.ts";
 import { collectTransactionWakes, runtimeWakes } from "../src/wake-bus.ts";
 import { runDockerStop } from "./docker-stop.fixture.ts";
+import { approveLaunchCredit } from "./launch-credit.fixture.ts";
 import { useMigratedDatabase } from "./migrated-database.ts";
 import { publishedRequest, publishedResponse } from "./published-response.ts";
 
@@ -4767,3 +4768,27 @@ test("Docker launch yields the shared launch worker slot after bounded inline wa
   const offlineTick = await runOnce();
   expect(offlineTick.result).toMatchObject({ status: "retry", unattempted: true });
 });
+
+test.each(["approved", "before dispatch", "after create"] as const)(
+  "ordinary Docker launch credit %s",
+  async (scenario) => {
+    const f = await fixture({ harness: "claude" });
+    const credentialId = randomUUID();
+    f.body.credentialId = credentialId;
+    await sql.query(
+      "insert into credentials(id,version,scope,owner_id,kind,value_enc,share_quota_with_org) values($1,2,'user',$2,'claude_oauth',$3,true)",
+      [credentialId, f.otherId, await encryptSecret(f.secret, key)],
+    );
+    const credit = await approveLaunchCredit(sql, f.actor.orgId, f.otherId, f.actor.userId, credentialId!, 2);
+    const service = f.service(sql, true, 10000, officialImage, true);
+    await service.launch(f.caller, f.body);
+    if (scenario === "before dispatch") await credit.cap();
+    await service.runClaim();
+    if (scenario === "after create") await credit.revoke();
+    await service.drain();
+    expect(f.jobs.map((job) => (job as { operation: string }).operation)).toEqual(
+      scenario === "approved" ? ["create", "bootstrap"] : scenario === "before dispatch" ? [] : ["create"],
+    );
+    expect(Boolean(f.session())).toBe(scenario === "approved");
+  },
+);
