@@ -184,7 +184,7 @@ export async function readResumeBinding(
        j.deadline_at,(a.outcome->>'expiresAt')::timestamptz as expires_at,
        ceil(extract(epoch from ((a.outcome->>'expiresAt')::timestamptz-clock_timestamp())))::double precision as remaining,
        ceil(extract(epoch from ((a.outcome->>'expiresAt')::timestamptz-j.created_at)))::double precision as duration,
-       a.outcome->>'actorEpoch' as actor_epoch,j.outcome->>'restoreFailure' as restore_failure,
+       a.outcome->>'actorEpoch' as actor_epoch,a.outcome->>'restoreFailure' as restore_failure,
        j.outcome->'dockerStartupDiagnostic' as docker_startup_diagnostic,
        coalesce(a.outcome->>'boat_restore_dispatched'='true',false) as boat_restore_dispatched,
        a.outcome->>'boat_restore_authority' as boat_restore_authority,
@@ -200,7 +200,7 @@ export async function readResumeBinding(
        ((r.runtime_hash is null and (r.epoch+1)::text=$11::jsonb->>'target' and r.lifecycle_generation<=j.generation
            and (s.status<>'failed' or not exists(select 1 from public.sandbox_transitions t
              where t.sandbox_id=s.id and t.generation=j.generation and t.actor='runtime_enrolment' and t.code='runtime_enrolled')))
-         or (r.runtime_hash is not null and r.lifecycle_generation=j.generation and r.epoch::text=$11::jsonb->>'target'))
+         or (s.status<>'failed' and r.runtime_hash is not null and r.lifecycle_generation=j.generation and r.epoch::text=$11::jsonb->>'target'))
          as source_valid,
        ($14::boolean or exists(select 1 from public.runtime_checkpoints c where c.sandbox_id=s.id
            and c.epoch::text=$11::jsonb->>'epoch' and c.watermark::text=$11::jsonb->>'watermark' and c.completed_at is not null))
@@ -227,7 +227,11 @@ export async function readResumeBinding(
      from public.jobs j join public.sandboxes s on s.id=j.sandbox_id and s.lifecycle_generation=j.generation and s.org_id=j.org_id
      cross join lateral (select coalesce($9::jsonb,j.outcome) as outcome) a
      left join public.runtime_enrolments r on r.sandbox_id=s.id
-     left join public.modal_machines m on m.id=s.provider_sandbox_id and m.org_id=s.org_id and m.owner_id=s.owner_id
+     left join lateral (
+       select scope,record from public.modal_machines
+       where id=s.provider_sandbox_id and org_id=s.org_id and owner_id=s.owner_id
+       ${settled === "failed" ? "for share nowait" : ""}
+     ) m on true
      left join public.docker_machine_bindings b on b.sandbox_id=s.id and b.host_id=s.docker_host_id
        and b.installation_id=s.docker_installation_id and b.daemon_generation=s.docker_generation and b.machine_generation<=j.generation
        and s.provider_sandbox_id=concat('armada-',b.installation_id,'-',b.host_id,'-',s.id,'-',b.daemon_generation)
@@ -266,6 +270,7 @@ export async function readResumeBinding(
   const disk = policy.stopRetention === "disk";
   if (
     !policy.resumeAfterStop ||
+    (row.restore_failure && (!docker || row.startup_failure || row.enrolled)) ||
     disk !== row.boat_runtime ||
     (disk ? row.record_id !== input.boatMachineId : input.boatMachineId) ||
     docker !== !!row.host_id ||

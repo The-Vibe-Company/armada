@@ -442,6 +442,7 @@ describe.each(["boat", "modal"] as const)("%s resume job", (placement) => {
   const scenarios = [
     "startup failure",
     "expired startup failure",
+    "turn retired before startup failure settlement",
     "recovered",
     "expired",
     "exhausted",
@@ -670,12 +671,12 @@ describe.each(["boat", "modal"] as const)("%s resume job", (placement) => {
         return;
       }
       await wake.promise;
-      const startupFailure = scenario.endsWith("startup failure");
+      const startupFailure = scenario.includes("startup failure");
       const receipt = waiting ?? (startupFailure ? undefined : readReceipt());
       if (scenario === "recovered" || scenario === "credential retry")
         expect(await turns.accept(f.caller, joined, { resumeOnly: true })).toMatchObject({ status: "queued" });
       const owner = crypto.randomUUID();
-      const take = async () => {
+      const attempt = async (owner: string) => {
         const job = (await jobs.claim("resume", owner, 30, 8))!;
         expect(job.generation).toBe(String(firstGeneration + 1));
         const result = await service.handler.run(job, {
@@ -685,6 +686,10 @@ describe.each(["boat", "modal"] as const)("%s resume job", (placement) => {
             throw Error("Resume already owns the target generation");
           },
         });
+        return { job, result };
+      };
+      const take = async () => {
+        const { job, result } = await attempt(owner);
         expect(await jobs.complete(job, owner, result)).toBeTrue();
         return result.status;
       };
@@ -717,17 +722,24 @@ describe.each(["boat", "modal"] as const)("%s resume job", (placement) => {
         expect(f.starts).toEqual([undefined]);
         return;
       }
-      expect(await take()).toBe("retry");
-      expect(ticketToken).toBeDefined();
       if (startupFailure) {
-        await f.sql.query("update jobs set run_after=now() where kind='resume'");
-        const stale = (await jobs.claim("resume", crypto.randomUUID(), 30, 8))!;
+        const previousOwner = crypto.randomUUID();
+        const { job: stale, result } = await attempt(previousOwner);
+        expect(result.status).toBe("retry");
+        expect(ticketToken).toBeDefined();
         await reportStartupFailure(f, ticketToken!, placement === "boat" ? "runtime_configuration" : undefined);
         await f.sql.query(
           `update jobs set lease_until=now(),deadline_at=case when $2 then now() else deadline_at end where id=$1`,
           [stale.id, scenario.startsWith("expired")],
         );
+        if (scenario.startsWith("turn retired")) {
+          await runTurn();
+          expect(
+            (await f.sql.query("select state from account_turn_queue where request_id=$1", [request.request_id])).rows,
+          ).toEqual([{ state: "failed" }]);
+        }
         expect(await take()).toBe("fail");
+        expect(await jobs.complete(stale, previousOwner, result)).toBeFalse();
         expect(await jobs.claim("resume", owner, 30, 8)).toBeUndefined();
         expect(
           (
@@ -756,6 +768,8 @@ describe.each(["boat", "modal"] as const)("%s resume job", (placement) => {
         expect(f.starts).toEqual([undefined]);
         return;
       }
+      expect(await take()).toBe("retry");
+      expect(ticketToken).toBeDefined();
       await f.reboot(restore, true, ticketToken);
       if (scenario === "owner stop") {
         const sandboxes = createSqlData(f.sql)(f.caller).sandboxes;
@@ -846,6 +860,8 @@ const failureCuts = [
   "unrelated failure",
   "missing ticket",
   "wrong actor",
+  "conflicting restore failure",
+  "contradictory live hash",
   "pending epoch",
   "newer epoch",
   "replaced machine",
@@ -1053,6 +1069,10 @@ test.each(interruptions)("Modal resume reconciles %s against the bound machine",
       await f.sql.query("update sandbox_transitions set code='repository_access_refused' where code='runtime_failed'");
     if (cut === "missing ticket")
       await f.sql.query("update jobs set outcome=outcome-'bootstrap_ticket_enc' where kind='resume'");
+    if (cut === "conflicting restore failure")
+      await f.sql.query(`update jobs set outcome=outcome||'{"restoreFailure":"restore_failed"}' where kind='resume'`);
+    if (cut === "contradictory live hash")
+      await f.sql.query("update runtime_enrolments set runtime_hash=repeat('a',64)");
     if (cut === "wrong actor")
       await f.sql.query(`update jobs set outcome=jsonb_set(outcome,'{actorEpoch}','"999"') where kind='resume'`);
     if (cut === "pending epoch") await f.sql.query("update runtime_enrolments set epoch=epoch-1");

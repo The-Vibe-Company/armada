@@ -514,20 +514,23 @@ export function createResumeJob(options: {
               current.record_id !== final.record_id ||
               current.machineId !== final.machineId ||
               current.ticket !== final.ticket ||
+              current.restore_failure !== final.restore_failure ||
               current.startupFailure !== final.startupFailure ||
               (current.valid && !final.valid)
             )
               throw conflict();
-            if (current.docker) {
-              await failDockerStartup(
-                tx,
-                id,
-                generation,
-                "docker_startup_failed",
-                DOCKER_LAUNCH_FAILURE_MESSAGES.startup,
-                dockerStartupDiagnostic.safeParse(current.docker_startup_diagnostic).data,
-              );
-            } else await stopUnfinishedResume(tx, id, generation, current.disk);
+            if (!current.startupFailure) {
+              if (current.docker) {
+                await failDockerStartup(
+                  tx,
+                  id,
+                  generation,
+                  "docker_startup_failed",
+                  DOCKER_LAUNCH_FAILURE_MESSAGES.startup,
+                  dockerStartupDiagnostic.safeParse(current.docker_startup_diagnostic).data,
+                );
+              } else await stopUnfinishedResume(tx, id, generation, current.disk);
+            }
             if (!input.withoutPrompt) await failTurnReceipt(tx, id, input.requestId);
           },
         };
