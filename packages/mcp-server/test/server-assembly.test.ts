@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { createMemoryAuthStore, generateToken, sha256Hex } from "@armada/auth";
 import { createProviderRegistry } from "@armada/core";
-import { createQueuedSandboxDispatch, dispatchControlCommand, handleControlRequest } from "../src/control.ts";
+import { dispatchControlCommand, handleControlRequest } from "../src/control.ts";
 import { createHandler } from "../src/http.ts";
 import { createLangfuse } from "../src/langfuse.ts";
 import { createMcpSandboxProviderResolver } from "../src/mcp-sandbox-provider.ts";
@@ -80,7 +80,7 @@ test("control mounts dispatch only their own registered routes, including nested
   expect(await send("token/whoami")).toMatchObject({ error: { code: "unknown_route" } });
 });
 
-test("worker planning supplies the registered commands and keeps patterns HTTP-only", async () => {
+test("workers are independent of the route table and command dispatch keeps patterns HTTP-only", async () => {
   const local = defineRoutes("local", {
     "sandbox/send": ({ body, caller }) => ({ prompt: body.prompt, userId: caller.userId }),
     "sandbox/{id}": { pattern: /^sandbox\/[^/]+$/, methods: ["POST"], handler: () => "pattern" },
@@ -95,12 +95,12 @@ test("worker planning supplies the registered commands and keeps patterns HTTP-o
   ]);
   server.assembleServer({ control: {}, options: {} } as ServerServices).planWorkers();
   if (!worker) throw new Error("Worker was not planned.");
-  const { control, controlRoutes: workerRoutes } = worker;
-  expect(workerRoutes).toBe(server.controlRoutes);
+  expect(worker).not.toHaveProperty("controlRoutes");
+  const { control } = worker;
   const caller = { userId: "owner", via: "service", orgs: [{ orgId: "selected", role: "member" }] } as const;
-  const dispatch = createQueuedSandboxDispatch(workerRoutes, control);
-  expect(await dispatch(caller, { id: "test", prompt: "hello" })).toEqual({ userId: "owner", prompt: "hello" });
-  const command = (path: string, body = {}) => dispatchControlCommand(workerRoutes, path, caller, body, control);
+  const command = (path: string, body = {}) =>
+    dispatchControlCommand(server.controlRoutes, path, caller, body, control);
+  expect(await command("sandbox/send", { prompt: "hello" })).toEqual({ userId: "owner", prompt: "hello" });
   for (const path of ["sandbox/abc", "sandbox/{id}", "missing"]) expect(await command(path)).toBeUndefined();
   await expect(command("missing", { org: "other" })).rejects.toMatchObject({ code: "forbidden" });
 });

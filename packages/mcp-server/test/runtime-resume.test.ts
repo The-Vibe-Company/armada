@@ -2,8 +2,9 @@ import { describe, expect, spyOn, test } from "bun:test";
 import { createMemoryAuthStore, sha256Hex } from "@armada/auth";
 import { createSqlVaultStore, type Harness, type Provider } from "@armada/core/server";
 import { createTurnDispatchJob } from "../src/account-turn-dispatch.ts";
+import { createTurnExecutor } from "../src/account-turn-execute.ts";
 import { createAccountTurnQueue } from "../src/account-turn-queue.ts";
-import { createQueuedSandboxDispatch, dispatchControlCommand } from "../src/control.ts";
+import { dispatchControlCommand } from "../src/control.ts";
 import { createSqlData } from "../src/data.ts";
 import { providerRegistry } from "../src/http.ts";
 import { createResumeJob } from "../src/jobs/resume.ts";
@@ -336,17 +337,7 @@ describe.each(["boat", "modal"] as const)("%s resume job", (placement) => {
       turn_dispatch: createTurnDispatchJob(
         f.sql,
         ENCRYPTION_KEY,
-        createQueuedSandboxDispatch(controlRoutes, {
-          authStore: createMemoryAuthStore(),
-          supabase: { supabaseUrl: "https://unused.test", anonKey: "fixture" },
-          store: createSqlVaultStore(f.sql),
-          encryptionKey: ENCRYPTION_KEY,
-          data: createSqlData(f.sql),
-          providers: {
-            async resolve() {
-              throw Error("Queued Modal resume must not resolve directly.");
-            },
-          },
+        createTurnExecutor(createSqlData(f.sql), {
           runtimeSend: send,
         }),
       ),
@@ -585,17 +576,7 @@ test("Modal resume skips re-bootstrap after bootstrap_acknowledged and wakes imm
     turn_dispatch: createTurnDispatchJob(
       f.sql,
       ENCRYPTION_KEY,
-      createQueuedSandboxDispatch(controlRoutes, {
-        authStore: createMemoryAuthStore(),
-        supabase: { supabaseUrl: "https://unused.test", anonKey: "fixture" },
-        store: createSqlVaultStore(f.sql),
-        encryptionKey: ENCRYPTION_KEY,
-        data: createSqlData(f.sql),
-        providers: {
-          resolve: async () => {
-            throw Error("unused");
-          },
-        },
+      createTurnExecutor(createSqlData(f.sql), {
         runtimeSend: createRuntimeFollowup(f.sql, ENCRYPTION_KEY, f.bridge, undefined, undefined, service.wake),
       }),
     ),

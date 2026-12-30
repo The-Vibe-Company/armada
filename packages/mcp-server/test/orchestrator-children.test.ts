@@ -334,7 +334,9 @@ test.each(admissionScenarios)(
           ),
         ).toBe(true);
         await authority.revoke(id);
-        const send = mock(async () => ({}));
+        const send = mock(async () => {
+          throw new Error("A revoked child operation must not send.");
+        });
         const turn = (await jobs.claim("turn_dispatch", crypto.randomUUID(), 30, 1))!;
         await createTurnDispatchJob(guarded, ENCRYPTION_KEY, send).run(turn, {
           signal: new AbortController().signal,

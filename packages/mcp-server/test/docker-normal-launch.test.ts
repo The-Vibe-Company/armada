@@ -40,15 +40,11 @@ import { type Executor, type State, tick } from "../../docker-host/src/daemon.ts
 import { httpApi } from "../../docker-host/src/host.ts";
 import { Armada, ArmadaError, type SendInput } from "../../sdk/src/index.ts";
 import { createTurnDispatchJob } from "../src/account-turn-dispatch.ts";
+import { createTurnExecutor } from "../src/account-turn-execute.ts";
 import { createAccountTurnQueue } from "../src/account-turn-queue.ts";
 import { apiFailureCode } from "../src/api-failure.ts";
 import type { Caller } from "../src/caller.ts";
-import {
-  type ControlOptions,
-  createQueuedSandboxDispatch,
-  dispatchControlCommand,
-  handleControlRequest,
-} from "../src/control.ts";
+import { type ControlOptions, dispatchControlCommand, handleControlRequest } from "../src/control.ts";
 import { createSqlData } from "../src/data.ts";
 import { createDockerBootstrapService } from "../src/docker-bootstrap-service.ts";
 import { createDockerHostRoutes } from "../src/docker-host-routes.ts";
@@ -1210,7 +1206,7 @@ test("Docker sends through the production-wired account queue key a legacy body,
   const dockerControls = createDockerSandboxControls(sql, key, { clock: f.clock, sendEnabled: true });
   const { options, bearer, post } = restControl(f, { dockerControls, accountTurns });
   const runner = createJobsRunner(createJobsStore(sql, key), {
-    turn_dispatch: createTurnDispatchJob(sql, key, createQueuedSandboxDispatch(controlRoutes, options)),
+    turn_dispatch: createTurnDispatchJob(sql, key, createTurnExecutor(createSqlData(sql), { dockerControls })),
   });
   const sdk = new Armada({
     token: bearer,
@@ -1299,11 +1295,10 @@ test.each(["rejects", "returns"] as const)(
           return undefined;
         },
       });
-      const { options } = restControl(f, { accountTurns, dockerControls });
       const runner = createJobsRunner(
         createJobsStore(sql, key),
         {
-          turn_dispatch: createTurnDispatchJob(sql, key, createQueuedSandboxDispatch(controlRoutes, options)),
+          turn_dispatch: createTurnDispatchJob(sql, key, createTurnExecutor(createSqlData(sql), { dockerControls })),
         },
         undefined,
         () => () => {},

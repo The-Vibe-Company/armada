@@ -22,7 +22,9 @@ import { type Api, type Executor, type State, type Store, tick } from "../../doc
 import { httpApi } from "../../docker-host/src/host.ts";
 import { templatePauseTarget } from "../src/account-template-pause.ts";
 import { createTurnDispatchJob } from "../src/account-turn-dispatch.ts";
+import { createTurnExecutor } from "../src/account-turn-execute.ts";
 import { createAccountTurnQueue } from "../src/account-turn-queue.ts";
+import { createSqlData } from "../src/data.ts";
 import { admitDockerDisk, DockerHostDraining } from "../src/docker-capacity.ts";
 import { DURABLE_DOCKER_STOP_ATTEMPTS, requestDurableDockerStop } from "../src/docker-durable-stop.ts";
 import { createDockerHostRoutes, DOCKER_HOST_MAX_RUNNING } from "../src/docker-host-routes.ts";
@@ -1778,11 +1780,11 @@ test.each([
       resume: resume.resumeDocker,
       clock: runtimeClock,
     });
-    const dispatch = createTurnDispatchJob(sql, key, async (actor, input, claim) => {
-      const result = await controls.invoke(actor, "send", { ...input }, claim ? { claim } : {});
-      if (!result.handled) throw Error("Docker sandbox was not handled.");
-      return result.result;
-    });
+    const dispatch = createTurnDispatchJob(
+      sql,
+      key,
+      createTurnExecutor(createSqlData(sql), { dockerControls: controls }),
+    );
     const input = { id: a.sandboxId, request_id: requestId, prompt: "Continue" };
     if (scenario === "detached backing") {
       await sql.query("update durable_agents set active_sandbox_id=null where id=$1", [await bindDockerActor(a)]);

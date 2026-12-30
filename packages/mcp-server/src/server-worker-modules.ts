@@ -1,6 +1,6 @@
 import { createTemplatePause } from "./account-template-pause.ts";
 import { createTurnDispatchJob } from "./account-turn-dispatch.ts";
-import { createQueuedSandboxDispatch } from "./control.ts";
+
 import { createDockerHostStore } from "./docker-host-store.ts";
 import { durableWorkers } from "./durable-agents-jobs.ts";
 import { createGoldenRuntimeEnvironment } from "./golden-runtime-environment.ts";
@@ -13,7 +13,6 @@ import { OUTPUTS_CAPTURE } from "./jobs/store.ts";
 import { createMcpSandboxProviderResolver } from "./mcp-sandbox-provider.ts";
 import { createProviderReaper } from "./provider-reaper.ts";
 import { retentionMaintenanceJob, seedRetentionMaintenance } from "./retention-maintenance.ts";
-import type { ControlRoutes } from "./routes.ts";
 import { startRoutineWorker } from "./routine-worker.ts";
 import { createRuntimeAgent } from "./runtime-agent.ts";
 import { scopedRuntimeSql } from "./runtime-enrolment.ts";
@@ -27,11 +26,11 @@ import { createServerRoutineScheduler } from "./server-routines.ts";
 import type { ServerServices } from "./server-services.ts";
 import type { ServerLifecycleLane } from "./server-workers.ts";
 
-export function createWorkerServices(services: ServerServices, controlRoutes: ControlRoutes) {
+export function createWorkerServices(services: ServerServices) {
   const { sql, providers } = services;
   const lifecycleProvider = createMcpSandboxProviderResolver(sql, providers);
   const lifecycle = createSandboxLifecycle(sql, lifecycleProvider);
-  return { ...services, lifecycle, controlRoutes };
+  return { ...services, lifecycle };
 }
 
 type WorkerServices = ReturnType<typeof createWorkerServices>;
@@ -58,7 +57,7 @@ const jobsLane: LaneFactory = ({
   outputs,
   langfuse,
   control,
-  controlRoutes,
+  turnDispatch,
   modal,
   launchJob,
   resumeJob,
@@ -130,7 +129,7 @@ const jobsLane: LaneFactory = ({
             turn_dispatch: createTurnDispatchJob(
               sql,
               config.encryptionKey,
-              createQueuedSandboxDispatch(controlRoutes, control),
+              turnDispatch,
               Date.now,
               createTemplatePause(sql, runtimeCheckpoint, {
                 hasActiveRelay: (id) => relayHub.hasActiveRelay(id),

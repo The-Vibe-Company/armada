@@ -8,6 +8,7 @@ import {
   decryptSecret,
   encryptSecret,
   type Sql,
+  TemplateLaunchRefusal,
   VaultError,
 } from "@armada/core/server";
 import { PGlite } from "@electric-sql/pglite";
@@ -17,15 +18,15 @@ import {
   type DispatchTurn,
   dispatchAccountTurn,
 } from "./account-turn-dispatch.ts";
-import { dispatchTurn } from "./account-turn-execute.ts";
+import { createTurnExecutor, dispatchTurn } from "./account-turn-execute.ts";
 import { createAccountTurnQueue } from "./account-turn-queue.ts";
 import type { Caller } from "./caller.ts";
-import { createSqlData } from "./data.ts";
+import { createSqlData, type SandboxView } from "./data.ts";
 import { createJobsRunner, type Job } from "./jobs/runner.ts";
 import { createJobsStore } from "./jobs/store.ts";
 import { currentRequestId, observeRequest } from "./request-observability.ts";
 import type { RuntimeFollowupInput } from "./runtime-followup.ts";
-import { callSharedTool, ToolApiError } from "./tool-api.ts";
+import { callSharedTool } from "./tool-api.ts";
 import type { ToolContext } from "./tools.ts";
 
 let connection: PGlite | undefined;
@@ -417,7 +418,6 @@ test("the shared claim publishes an uppercase sandbox UUID receipt after a gener
     admitted.entry,
     admitted.caller,
     async (_caller, _input, authority) => {
-      if (!authority) throw new Error("Shared dispatch lost the job authority.");
       await authority.handoffGeneration({
         async lockPrerequisites() {},
         async advance(tx) {
@@ -664,29 +664,25 @@ test("a rejected first Modal turn logs bounded evidence and releases its reserva
     },
     () => {},
   );
-  const dispatchNext = sharedDispatcher((actor, request) =>
-    callSharedTool(
-      {
-        caller: actor,
-        now: () => new Date(0),
-        data: {
-          sandboxes: {
-            get: async () => ({
-              id: input.id,
-              provider: "modal",
-              status: "ready",
-              credentialId: account,
-              modalTransport: "dialout",
-            }),
-          },
-        },
-        async runtimeSend() {
-          throw new VaultError("invalid", "private upstream detail");
-        },
-      } as unknown as ToolContext,
-      "send",
-      { ...request },
-    ),
+  const data = createSqlData(sql)(caller);
+  data.sandboxes.get = async () =>
+    ({
+      id: input.id,
+      provider: "modal",
+      status: "ready",
+      credentialId: account,
+      modalTransport: "dialout",
+    }) as SandboxView;
+  const dispatchNext = sharedDispatcher(
+    createTurnExecutor(() => data, {
+      async runtimeSend(actor, request, claim, options) {
+        expect(actor).toEqual(caller);
+        expect(request).toEqual(input);
+        expect(await claim?.canDispatch()).toBe(true);
+        expect(options).toEqual({ fromQueue: true });
+        throw new VaultError("invalid", "private upstream detail");
+      },
+    }),
   );
   const log = spyOn(console, "error");
   try {
@@ -745,7 +741,6 @@ test.each(["after settlement", "before settlement"])(
       if (input.request_id === second.request_id) {
         return turnReceipt(input, "actual_next");
       }
-      if (!claim) throw new Error("Shared dispatch lost the job authority.");
       await claim.handoffGeneration({
         async lockPrerequisites() {},
         async advance(tx) {
@@ -845,7 +840,6 @@ test("a shared successor cancelling an in-flight dispatch keeps the model charge
     | undefined;
   const original = sharedDispatcher(async (_caller, input, claim) => {
     dispatched.push(input.request_id);
-    if (!claim) throw new Error("Shared dispatch lost the job authority.");
     await claim.handoffGeneration({
       async lockPrerequisites() {},
       async advance(tx) {
@@ -1288,6 +1282,21 @@ test("a full account defers its turn without starving another account", async ()
   expect(await queue.accept(caller, available)).toMatchObject({ promptId: "actual", status: "running" });
 });
 
+test.each([
+  [new TemplateLaunchRefusal("secret_unavailable", "changed wording"), "failed"],
+  [new TemplateLaunchRefusal("secret_version_changed", "changed wording"), "failed"],
+  [new VaultError("conflict", "Template launch refused: secret_unavailable."), "queued"],
+  [new TemplateLaunchRefusal("variable_unavailable"), "queued"],
+] as const)("pre-dispatch conflict %s settles by typed reason as %s", async (error, state) => {
+  const input = { id: ids[1]!, request_id: requests[0]!, prompt: "queued" };
+  await queue.accept(caller, input);
+  await sharedDispatcher(async () => {
+    throw error;
+  })();
+  expect((await sql.query("select state from account_turn_queue")).rows).toEqual([{ state }]);
+  expect((await sql.query("select sandbox_id from account_agent_reservations")).rows).toEqual([]);
+});
+
 test("a proven pre-dispatch rejection requeues without leaking the account reservation", async () => {
   const input = { id: ids[1]!, request_id: requests[0]!, prompt: "retry after admission conflict" };
   const admit = () =>
@@ -1312,8 +1321,7 @@ test("a proven pre-dispatch rejection requeues without leaking the account reser
         op: "getPrompt",
         promptId: "prior_prompt",
       });
-      const cause = new VaultError("conflict", "reconcile lease won admission after getPrompt probe");
-      throw new ToolApiError("conflict", cause.message, undefined, { cause });
+      throw new VaultError("conflict", "reconcile lease won admission after getPrompt probe");
     }
     return turnReceipt(dispatched, "accepted_after_retry");
   });
@@ -1362,15 +1370,23 @@ test("native invalid model settings are rejected before a durable prompt is queu
   expect((await database().query("select * from account_turn_queue")).rows).toEqual([]);
 });
 
-test("recovering a runtime receipt clears uncertainty and replays the original response", async () => {
+test.each(["lost", "malformed"])("a %s runtime reply stays uncertain until exact recovery", async (reply) => {
   const input = { id: ids[1]!, request_id: requests[0]!, prompt: "work" };
   await sql.query("update sandboxes set provider='modal',runtime_transport='dialout' where id=$1", [input.id]);
-  await queue.accept(caller, input);
+  const { send } = sendFixture();
+  expect(await send(input)).toMatchObject({ status: "queued" });
   const receipt = { ...turnReceipt(input, "native"), runtime: { kind: "armada", epoch: "1" } } satisfies SendResult;
   await sharedDispatcher(async () => {
     await recordFollowupCommand(input);
+    if (reply === "malformed") return { promptId: "unverified" } as SendResult;
     throw Error("reply lost");
   })();
+  expect(await queue.status(caller, input.id, input.request_id)).toMatchObject({
+    requestId: input.request_id,
+    failed: false,
+  });
+  expect(await send(input)).toMatchObject({ status: "queued", promptId: input.request_id });
+  expect((await sql.query("select kind from jobs")).rows).toEqual([{ kind: "turn_dispatch" }]);
   const state = async () =>
     (
       await sql.query(
@@ -1391,35 +1407,39 @@ test("recovering a runtime receipt clears uncertainty and replays the original r
   await sql.query("update jobs set run_after='-infinity' where sandbox_id=$1", [input.id]);
   await sharedDispatcher(async () => receipt)();
   expect(await state()).toEqual([{ state: "admitted", failure_reason: null, published: true, account_id: null }]);
-  expect(await queue.accept(caller, input)).toEqual(receipt);
+  expect(await send(input)).toEqual(receipt);
   expect((await sql.query("select request_id from runtime_commands")).rows).toEqual([
     { request_id: `follow_${input.request_id}` },
   ]);
 });
 
-test("a native request with its own durable mutating command stays uncertain rather than replaying", async () => {
-  const input = { id: ids[1]!, request_id: requests[0]!, prompt: "possibly accepted instruction" };
-  await sql.query("update sandboxes set provider='boat' where id=$1", [input.id]);
-  await queue.accept(caller, input);
-  let calls = 0;
-  const worker = sharedRunner(async () => {
-    calls++;
-    await recordFollowupCommand(input);
-    throw Error("reply lost");
-  });
-  const signal = new AbortController().signal;
-  expect(await worker.reconcileOne(signal)).toBe(true);
-  await worker.drain();
-  expect(await worker.reconcileOne(signal)).toBe(false);
-  expect(calls).toBe(1);
-  expect(await queue.status(caller, input.id, input.request_id)).toMatchObject({
-    failed: true,
-    message: "Dispatch outcome uncertain; inspect sandbox history before resending.",
-  });
-  expect((await sql.query("select sandbox_id from account_agent_reservations")).rows).toEqual([
-    { sandbox_id: input.id },
-  ]);
-});
+test.each(["mutating command", "native prompt"])(
+  "a lost native reply with a matching %s stays uncertain without replay",
+  async (evidence) => {
+    const input = { id: ids[1]!, request_id: requests[0]!, prompt: "possibly accepted instruction" };
+    await sql.query("update sandboxes set provider='boat' where id=$1", [input.id]);
+    await queue.accept(caller, input);
+    let calls = 0;
+    const worker = sharedRunner(async () => {
+      calls++;
+      if (evidence === "mutating command") await recordFollowupCommand(input);
+      else await sql.query("update sandboxes set task_prompt_id=$2 where id=$1", [input.id, input.request_id]);
+      throw Error("reply lost");
+    });
+    const signal = new AbortController().signal;
+    expect(await worker.reconcileOne(signal)).toBe(true);
+    await worker.drain();
+    expect(await worker.reconcileOne(signal)).toBe(false);
+    expect(calls).toBe(1);
+    expect(await queue.status(caller, input.id, input.request_id)).toMatchObject({
+      failed: true,
+      message: "Dispatch outcome uncertain; inspect sandbox history before resending.",
+    });
+    expect((await sql.query("select sandbox_id from account_agent_reservations")).rows).toEqual([
+      { sandbox_id: input.id },
+    ]);
+  },
+);
 
 test("only a matching late runtime acceptance resolves an uncertain public turn without resending", async () => {
   const id = ids[1]!,

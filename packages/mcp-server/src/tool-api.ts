@@ -85,6 +85,7 @@ export class ToolApiError extends Error {
 import { sandboxOperations } from "@armada/core/contract";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { INTERNAL_FAILURE_MESSAGE } from "./control-response.ts";
+import { boundedSandboxCall } from "./sandbox-call.ts";
 import { refuseConversationSelector, SINGLE_CONVERSATION_GUIDANCE } from "./sandbox-conversation.ts";
 import { bindRestTool, type ToolContext } from "./tools.ts";
 
@@ -140,7 +141,7 @@ export async function callSharedTool(
   });
   const run = invoke;
   if (!run) throw new ToolApiError("internal", `Unknown sandbox tool ${name}.`);
-  const result = await measure("tool_call", () => boundedToolCall(run));
+  const result = await measure("tool_call", () => boundedSandboxCall(run));
   if (result.isError) {
     const block = (result.content as { type: string; text?: string }[]).find((item) => item.type === "text");
     const marker = (result.content as { type: string; text?: string }[]).find(
@@ -171,18 +172,4 @@ export async function callSharedTool(
   }
   const response: unknown = result.structuredContent;
   return response;
-}
-
-async function boundedToolCall(invoke: () => Promise<CallToolResult>) {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  try {
-    return await Promise.race([
-      invoke(),
-      new Promise<never>((_resolve, reject) => {
-        timer = setTimeout(() => reject(new Error("Sandbox tool request timed out.")), 660_000);
-      }),
-    ]);
-  } finally {
-    clearTimeout(timer);
-  }
 }

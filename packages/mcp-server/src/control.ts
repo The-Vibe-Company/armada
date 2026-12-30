@@ -1,5 +1,4 @@
 import { LaunchError } from "@armada/core/server";
-import type { DispatchTurn } from "./account-turn-dispatch.ts";
 import { rejectUnknownVaultRoute } from "./application-vault-control.ts";
 import type { Caller } from "./caller.ts";
 import { readControlBody } from "./control-body.ts";
@@ -91,32 +90,6 @@ export async function dispatchControlCommand(
   if (registered && !registered.pattern && "handler" in registered)
     return registered.handler({ route, caller, body, options, request });
   return unknownControlCommand(route, caller, body, options);
-}
-
-export function createQueuedSandboxDispatch(controlRoutes: ControlRoutes, options: ControlOptions) {
-  const { accountTurns: _queue, dockerControls, runtimeSend, ...unqueued } = options;
-  const dispatch: DispatchTurn = (caller, input, claim) =>
-    dispatchControlCommand(
-      controlRoutes,
-      "sandbox/send",
-      caller,
-      { ...input },
-      {
-        ...unqueued,
-        ...(dockerControls
-          ? {
-              dockerControls: {
-                ...dockerControls,
-                invoke: (actor, name, args) => dockerControls.invoke(actor, name, args, claim ? { claim } : {}),
-              },
-            }
-          : {}),
-        ...(runtimeSend
-          ? { runtimeSend: (actor, request) => runtimeSend(actor, request, claim, { fromQueue: true }) }
-          : {}),
-      },
-    );
-  return dispatch;
 }
 
 function unknownControlCommand(route: string, caller: Caller, body: Record<string, unknown>, options: ControlOptions) {

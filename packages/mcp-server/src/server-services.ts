@@ -22,13 +22,14 @@ import { startBoatRuntime } from "@armada/provider-boat";
 import { createAccountBorrows } from "./account-borrows.ts";
 import { createAccountBudgets } from "./account-budgets.ts";
 import { repairHistoricalTurnModels } from "./account-model-upgrade.ts";
+import { createTurnExecutor } from "./account-turn-execute.ts";
 import { createAccountTurnQueue } from "./account-turn-queue.ts";
 import { createAntigravityLogin } from "./antigravity-login.ts";
 import { startAntigravityLoginProcess } from "./antigravity-login-process.ts";
 import { createBoatRuntimePolicy } from "./boat-runtime-launch.ts";
 import { authenticateCaller } from "./caller.ts";
 import { boatDeploymentId } from "./config.ts";
-import type { ConfiguredControlOptions } from "./control.ts";
+import type { ConfiguredControlOptions } from "./control-options.ts";
 import { createSqlCredentialList } from "./credential-list-sql.ts";
 import { createScopedSandboxData, createSqlData, type SandboxView } from "./data.ts";
 import { retryDatabaseBoot } from "./database-boot.ts";
@@ -719,6 +720,7 @@ export async function createServerServices(
     providers,
     idleDelayMs,
     accountTurns,
+    turnDispatch: createTurnExecutor(data, control),
     runtimeCheckpoint,
     templates,
     data,
