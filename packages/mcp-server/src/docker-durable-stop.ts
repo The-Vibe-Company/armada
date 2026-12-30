@@ -44,6 +44,47 @@ export type DurableDockerStop = Pick<
   "hostId" | "installationId" | "ownerId" | "orgId" | "machineGeneration" | "daemonGeneration"
 > & { durableDocker: string; expired: boolean; removeOnly?: true } & Allocation;
 
+// WARNING: The stop lease follows the sandbox generation. The daemon addresses the original create.
+export async function durableDockerTarget(sql: Sql, jobId: string) {
+  const { rows } = await sql.query<{
+    machineGeneration: string;
+    machineId: string | null;
+    issuer: string;
+    ownerEpoch: string | null;
+    removalSource: string | null;
+    commands: string | null;
+  }>(
+    `select b.machine_generation::text as "machineGeneration",c.result_machine_id as "machineId",
+       h.owner_id as issuer,c.bound_actor_epoch::text as "ownerEpoch",p.id as "removalSource",
+       (select jsonb_agg(jsonb_build_array(r.request_id,r.bound_operation,r.outcome,r.cancelled_at,
+          r.bound_actor_id,r.bound_actor_epoch,r.host_id,r.result_machine_id,r.absent_machine_id,
+          sha256(r.input_enc)) order by r.position)::text
+        from public.docker_host_jobs r where r.bound_sandbox_id=s.id and r.bound_operation in ('create','stop','delete')
+       ) as commands
+     from public.jobs j join public.sandboxes s on s.id=j.sandbox_id and s.lifecycle_generation=j.generation
+     join public.docker_hosts h on h.id=s.docker_host_id and h.org_id=s.org_id and h.installation_id=s.docker_installation_id
+       and h.hash is not null and h.registration_hash is null
+     join public.docker_machine_bindings b on b.sandbox_id=s.id and b.host_id=h.id
+       and b.installation_id=h.installation_id and b.daemon_generation=s.docker_generation
+       and s.provider_sandbox_id=concat('armada-',b.installation_id,'-',b.host_id,'-',s.id,'-',b.daemon_generation)
+     left join public.docker_host_jobs c on c.request_id=b.daemon_generation and c.host_id=b.host_id
+       and c.bound_operation='create' and c.bound_actor_id=s.owner_id and c.bound_sandbox_id=s.id
+       and c.outcome='completed' and c.cancelled_at is null and c.result_machine_id ~ '^[0-9a-f]{64}$'
+     left join public.jobs p on p.kind='stop' and p.state='done' and p.sandbox_id=s.id and p.org_id=s.org_id
+       and p.generation=j.generation and p.outcome->>'docker_removal_job'=j.id::text
+     where j.id=$1 and s.status in ('stopping','failed','stopped')
+       and s.lifecycle_generation between b.machine_generation and b.machine_generation+1
+       and (p.id is not null)=(j.request_owner_id is null and
+         j.idem_key::jsonb=jsonb_build_array('internal',s.org_id,'stop',s.id,j.generation,'remove:'||b.daemon_generation))
+       and not exists(select 1 from public.docker_machine_bindings newer where newer.sandbox_id=s.id
+         and newer.machine_generation>b.machine_generation)
+       and not exists(select 1 from public.jobs r where r.sandbox_id=s.id and r.kind='resume' and r.state in ('queued','leased'))
+       and not exists(select 1 from public.docker_host_jobs r where r.bound_sandbox_id=s.id and r.bound_operation='restore')`,
+    [jobId],
+  );
+  return rows.length === 1 ? rows[0] : undefined;
+}
+
 export function durableStopOptions(orgId: string, now: () => number) {
   return { orgId, maxAttempts: DURABLE_DOCKER_STOP_ATTEMPTS, deadline: new Date(now() + 120_000) };
 }
