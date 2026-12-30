@@ -112,7 +112,7 @@ for (const mode of [
                 const promptId = `dashboard_${provider}`;
                 prompts.set(promptId, String(body.prompt).match(/PARITY_CLIENT_DASHBOARD_[a-f0-9-]{36}/)![0]);
                 clients.set(provider, "dashboard");
-                return Response.json({ promptId });
+                return Response.json({ id: body.id, promptId, conversationId: conversation, status: "queued" });
               }
               expect(body.org).toBe(orgs[provider]);
               wire.push({ provider, client: "cli", body });
