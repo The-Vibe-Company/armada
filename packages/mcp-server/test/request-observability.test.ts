@@ -8,7 +8,7 @@ import { registeredControlRoutes } from "../src/control-routes.ts";
 import { callRestSend } from "../src/control-tool-routes.ts";
 import { createSqlData } from "../src/data.ts";
 import { createHandler } from "../src/http.ts";
-import { createJobsRunner } from "../src/jobs/runner.ts";
+import { createJobsRunner, type Job } from "../src/jobs/runner.ts";
 import { createJobsStore } from "../src/jobs/store.ts";
 import { continueRequest, observeProvider, observeProviderCall, observeRequest } from "../src/request-observability.ts";
 import { type ControlRoutes, defineRoutes, registerRoutes } from "../src/routes.ts";
@@ -216,7 +216,7 @@ test.each([
 describe("accepted operation correlation", () => {
   const database = rowOnlyDatabase();
 
-  test("a replay and a replacement worker retain the original admitted job", async () => {
+  async function turnFixture() {
     const { db, people, sharedGoldenId, openaiCredentialId } = await database();
     const sql = bunLikeSql(db);
     const id = crypto.randomUUID();
@@ -258,6 +258,173 @@ describe("accepted operation correlation", () => {
           body: JSON.stringify(input),
         }),
       );
+    return { db, sql, id, input, send, context, caller, lines, log };
+  }
+
+  test.each(["admitted", "failed", "lost", "rollback"] as const)(
+    "a replacement observes the fenced receipt settlement (%s)",
+    async (scenario) => {
+      const { db, sql, id, input, send } = await turnFixture();
+      expect((await send()).status).toBe(202);
+      let calls = 0;
+      const handler = createTurnDispatchJob(
+        sql,
+        ENCRYPTION_KEY,
+        async () => {
+          calls++;
+          if (scenario === "failed") throw new Error("private refusal");
+          return {
+            id,
+            requestId: input.request_id,
+            promptId: "delivered",
+            conversationId: "history",
+            status: "running",
+          };
+        },
+        () => 0,
+      );
+      const kinds = { turn_dispatch: handler };
+      const lines: string[] = [];
+      const log = throwingSink(lines);
+      const tick = new AbortController().signal;
+      const first = createJobsRunner(
+        {
+          ...createJobsStore(sql, ENCRYPTION_KEY),
+          async complete() {
+            throw new Error("interrupted after publication");
+          },
+        },
+        kinds,
+        log,
+        undefined,
+        log,
+      );
+      expect(await first.reconcileOne(tick)).toBe(true);
+      await first.drain();
+      const read = async () =>
+        (
+          await db.query<{ id: string; state: string; receipt: string; epoch: string }>(
+            "select j.id,j.state,q.state receipt,j.lease_epoch::text epoch from jobs j join account_turn_queue q using(sandbox_id) where j.sandbox_id=$1",
+            [id],
+          )
+        ).rows[0]!;
+      const before = await read();
+      expect(before).toMatchObject({
+        state: "leased",
+        receipt: scenario === "failed" ? "failed" : "admitted",
+        epoch: "1",
+      });
+      expect(calls).toBe(1);
+      await db.query("update jobs set lease_until='-infinity' where id=$1", [before.id]);
+      lines.length = 0;
+      const replacement = createJobsRunner(
+        createJobsStore(
+          {
+            ...sql,
+            transaction: (work) =>
+              sql.transaction!(async (tx) => {
+                if (scenario === "lost")
+                  await tx.query("update jobs set lease_until='-infinity' where id=$1", [before.id]);
+                const result = await work(tx);
+                expect(lines).toEqual([]);
+                if (scenario === "rollback") throw new Error("rollback");
+                return result;
+              }),
+          },
+          ENCRYPTION_KEY,
+        ),
+        kinds,
+        log,
+        undefined,
+        log,
+      );
+      if (scenario === "rollback") {
+        await expect(replacement.reconcileOne(tick)).rejects.toThrow("rollback");
+        expect(lines).toEqual([]);
+      } else {
+        expect(await replacement.reconcileOne(tick)).toBe(true);
+        await replacement.drain();
+        const key = { operationId: before.id, generation: "7", leaseEpoch: "2" };
+        expect(lines.map((line) => JSON.parse(line))).toEqual([
+          { event: "job_attempt", ...key },
+          scenario === "lost"
+            ? { event: "job_uncommitted", outcome: "lost", ...key }
+            : {
+                event: "job_committed",
+                outcome: "done",
+                turnOutcome: scenario === "failed" ? "denied" : "admitted",
+                ...key,
+              },
+        ]);
+      }
+      expect(await read()).toEqual({
+        ...before,
+        epoch: "2",
+        state: scenario === "lost" || scenario === "rollback" ? "leased" : "done",
+      });
+      expect(calls).toBe(1);
+    },
+  );
+
+  test("an aborted webhook claim remains leased until takeover and records only interruption", async () => {
+    const { db, people } = await database();
+    const store = createJobsStore(bunLikeSql(db));
+    const operationId = await store.enqueue("webhook", null, null, "delivery", null, {
+      orgId: people.org,
+      maxAttempts: 3,
+    });
+    const tick = new AbortController();
+    const lines: string[] = [];
+    const log = throwingSink(lines);
+    let deliveries = 0;
+    const kinds = {
+      webhook: {
+        concurrency: 1,
+        async run() {
+          deliveries++;
+          return { status: "done" as const };
+        },
+      },
+    };
+    const claims: Job[] = [];
+    const worker = () =>
+      createJobsRunner(
+        {
+          ...store,
+          async claimNext(...args) {
+            const job = await store.claimNext(...args);
+            if (job) claims.push(job);
+            tick.abort();
+            return job;
+          },
+        },
+        kinds,
+        log,
+        undefined,
+        log,
+      );
+    const first = worker();
+    expect(await first.reconcileOne(tick.signal)).toBe(false);
+    await first.drain();
+    expect(deliveries).toBe(0);
+    expect(await store.inspect(claims[0]!, claims[0]!.lease_owner!)).toBe("dispatch");
+    await db.query("update jobs set lease_until='-infinity' where id=$1", [operationId]);
+    const next = worker();
+    expect(await next.reconcileOne(new AbortController().signal)).toBe(true);
+    await next.drain();
+    expect(deliveries).toBe(1);
+    for (const claim of claims) expect(await store.complete(claim, claim.lease_owner!, { status: "done" })).toBe(false);
+    const key = { operationId, generation: null };
+    expect(lines.map((line) => JSON.parse(line))).toEqual([
+      { event: "job_attempt", ...key, leaseEpoch: "1" },
+      { event: "job_uncommitted", ...key, leaseEpoch: "1", outcome: "interrupted" },
+      { event: "job_attempt", ...key, leaseEpoch: "2" },
+      { event: "job_committed", ...key, leaseEpoch: "2", outcome: "done" },
+    ]);
+  });
+
+  test("a replay and a replacement worker retain the original admitted job", async () => {
+    const { db, sql, id, input, send, context, caller, lines, log } = await turnFixture();
     const response = await send();
     expect(response.status).toBe(202);
     expect(await response.json()).toMatchObject({ status: "queued", requestId: input.request_id });

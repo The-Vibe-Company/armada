@@ -1,7 +1,9 @@
 import type { Sql } from "@armada/core";
 import { failureDiagnostic } from "@armada/core/server";
 import {
+  type ClaimSettlement,
   noteJobGeneration,
+  noteTurnOutcome,
   observeJobAttempt,
   recordJobOutcome,
   recordOperatorDiagnostic,
@@ -39,6 +41,7 @@ export interface JobStore {
     limits: readonly number[],
     owner: string,
     seconds: number,
+    onSettlement?: (job: Job, settlement: ClaimSettlement) => void,
   ): Promise<Job | undefined>;
   inspect(job: Job, owner: string, tx?: Sql): Promise<"dispatch" | "reconcile" | "stale" | "lost">;
   retireStale(job: Job, owner: string, phase?: "no_dispatch"): Promise<void>;
@@ -219,13 +222,25 @@ export function createJobsRunner(
       const cancelExpiry = schedule(LEASE_SECONDS * 1000, () => lease.abort());
       let claimed = false;
       try {
+        let observed: Job | undefined;
         const job = await store.claimNext(
           eligible.map(({ registration }) => registration.kind),
           eligible.map(({ registration }) => registration.handler.concurrency),
           owner,
           LEASE_SECONDS,
+          (settled, result) => {
+            observed = settled;
+            observeJobAttempt(settled, logActivity, () => {
+              if (result.turnOutcome) noteTurnOutcome(result.turnOutcome);
+              recordJobOutcome(result.outcome);
+            });
+          },
         );
-        if (!job || signal.aborted || shutdown.signal.aborted) return false;
+        if (!job) return false;
+        if (signal.aborted || shutdown.signal.aborted) {
+          if (job !== observed) observeJobAttempt(job, logActivity, () => recordJobOutcome("interrupted"));
+          return false;
+        }
         const matched = eligible.find(({ registration }) => registration.kind === job.kind);
         if (!matched) return false;
         const { index, registration } = matched;
@@ -238,7 +253,7 @@ export function createJobsRunner(
           releaseLease = () => {};
         };
         lease.signal.addEventListener("abort", () => releaseLease(), { once: true });
-        const work = observeJobAttempt(job, logActivity, () =>
+        const execute = () =>
           run(job, registration.handler, cancelExpiry, lease, () => releaseLease()).catch((error: unknown) => {
             recordOperatorDiagnostic(`jobs.${registration.kind}`, failureDiagnostic(error), {
               code: "job_execution_unavailable",
@@ -247,8 +262,8 @@ export function createJobsRunner(
               operationSequence: job.lease_epoch,
               log,
             });
-          }),
-        ).finally(() => {
+          });
+        const work = (job === observed ? execute() : observeJobAttempt(job, logActivity, execute)).finally(() => {
           releaseLease();
           registration.active--;
           pending.delete(work);

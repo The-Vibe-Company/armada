@@ -20,7 +20,7 @@ export function noteControlOperation(operation: string | undefined) {
   if (request) request.operation ??= operation ?? "unknown";
 }
 
-function bestEffortLog(write: () => void) {
+export function bestEffortLog(write: () => void) {
   try {
     write();
   } catch {
@@ -68,6 +68,11 @@ export function recordJobAdmission(db: Sql, operationId: string, generation: num
 }
 
 type TurnOutcome = "admitted" | "deferred" | "denied" | "uncertain";
+export type ClaimSettlement = {
+  outcome: "done" | "fail" | "retry" | "lost";
+  turnOutcome?: TurnOutcome;
+};
+
 type Attempt = {
   operationId: string;
   generation: string | null;
@@ -86,10 +91,10 @@ function attemptFields(attempt: Attempt) {
   };
 }
 
-export function observeJobAttempt(
+export function observeJobAttempt<T>(
   { id, generation, lease_epoch }: { id: string; generation: string | null; lease_epoch: string },
   log: Log,
-  work: () => Promise<void>,
+  work: () => T,
 ) {
   const attempt: Attempt = { operationId: id, generation, leaseEpoch: lease_epoch, log };
   return attempts.run(attempt, () => {
@@ -108,7 +113,7 @@ export function noteTurnOutcome(outcome: TurnOutcome) {
   if (attempt) attempt.turnOutcome = outcome;
 }
 
-export function recordJobOutcome(outcome: "done" | "fail" | "retry" | "lost" | "stale" | "uncertain") {
+export function recordJobOutcome(outcome: "done" | "fail" | "retry" | "lost" | "stale" | "interrupted" | "uncertain") {
   const attempt = attempts.getStore();
   if (!attempt) return;
   bestEffortLog(() => {
