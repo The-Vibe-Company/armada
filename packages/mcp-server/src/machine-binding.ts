@@ -3,6 +3,7 @@ import { isSandboxPlacementProvider, type SandboxPlacementProviderId, type Sql }
 import { capabilities, type MachineCapabilities } from "@armada/core/machine-capabilities";
 import { RUNTIME_STARTUP_FAILURES } from "@armada/core/runtime";
 import { decryptSecret } from "@armada/core/server";
+import { modalDeploymentId } from "@armada/provider-modal";
 import { dockerMachineJobId, parseDockerHostJob } from "../../core/src/docker-host-job.ts";
 import type { SandboxView } from "./data.ts";
 import type { DockerDurableLaunchPayload } from "./docker-durable-admission.ts";
@@ -23,7 +24,7 @@ import type { Payload as ResumePayload } from "./jobs/resume.ts";
 import { resumeOwnerAuthority, resumeReceiptMatches, resumeStartupFailure } from "./jobs/resume-authority.ts";
 import type { Job, JobKind, JobResult, JobStore } from "./jobs/runner.ts";
 import { withJobLease } from "./jobs/store.ts";
-import { unresolvedResume } from "./modal-launch-handoff.ts";
+import { modalPhysicalKey, unresolvedResume } from "./modal-launch-handoff.ts";
 import { runtimeBridgeProfile, usesHostLaunch } from "./provider-runtime-admission.ts";
 import { liveRuntime } from "./runtime-enrolment.ts";
 import { requireGenerationHeadroom } from "./sandbox-activity.ts";
@@ -567,19 +568,17 @@ async function readStopBinding(sql: Sql, job: Job, key: string, settling: boolea
       return;
     const parsed = modalLaunchPayload.safeParse(JSON.parse(await decryptSecret(row.plan, key)));
     if (!parsed.success) return;
-    const {
-      durableActor,
-      allocation: { durableVolume },
-      modal,
-      snapshot,
-    } = parsed.data;
+    const { durableActor, allocation: plan, modal, snapshot } = parsed.data;
+    if (!durableActor || !plan.durableVolume) return;
+    const deployment = modalDeploymentId(modal.environment, durableActor.controlUrl);
     if (
-      durableActor?.actorId !== actor.id ||
+      durableActor.actorId !== actor.id ||
+      modalPhysicalKey(modal.appId, deployment, sandboxId, allocation.generation) !== allocation.key ||
       durableActor.stateDir !== actor.mountPath ||
       durableActor.actorToken !== token(key, { id: actor.id, orgId: row.org_id }, actor.generation) ||
       hash(token(key, { id: actor.id, orgId: row.org_id }, actor.currentGeneration)) !== row.actor_token_hash ||
-      durableVolume?.name !== actor.volumeName ||
-      durableVolume.mountPath !== actor.mountPath ||
+      plan.durableVolume.name !== actor.volumeName ||
+      plan.durableVolume.mountPath !== actor.mountPath ||
       snapshot !== row.snapshot ||
       modal.appId !== row.app_id ||
       modal.workspace !== row.workspace ||

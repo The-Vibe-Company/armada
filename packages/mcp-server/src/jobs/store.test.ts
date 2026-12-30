@@ -27,6 +27,7 @@ import {
   createSqlModalStore,
   type ModalMachineOptions,
   type ModalProvider,
+  modalDeploymentId,
   prepareFilesystemSnapshot,
   scopeKey,
 } from "@armada/provider-modal";
@@ -2125,7 +2126,7 @@ async function modalLaunchFixture(
       client,
       appName: "test",
       binding: { appId: "ap-test", workspace: "workspace", environment: "main" },
-      deploymentId: "deployment",
+      deploymentId: admittedId ? modalDeploymentId("main", PUBLIC_URL) : "deployment",
       resolveRuntimeTicket: async () => null,
       prepareCheckpoint: async () => {},
     };
@@ -2382,7 +2383,8 @@ test("an interrupted placement read leaves the same launch recoverable and a rep
   expect(await createLaunchResolver(f.sql, f.store, adapters)(next, context)).toBe(ordinary);
 });
 
-test.each(["ack", "refusal", "expiry"])("ordinary %s stop of an enrolled Modal actor captures once", async (mode) => {
+test.each(["ack", "refusal", "expiry", "key", "intent"])("ordinary %s stop of an enrolled Modal actor", actorStop);
+async function actorStop(mode: string) {
   const initial = await modalAdmissionFixture();
   const { sql, db, people, store: jobs } = initial;
   const key = launchEncryptionKey;
@@ -2396,15 +2398,8 @@ test.each(["ack", "refusal", "expiry"])("ordinary %s stop of an enrolled Modal a
     admitModalLaunch: admitBoat,
     data: createSqlData(sql),
   };
-  const route = durableRoutes({
-    sql,
-    jobs,
-    config,
-    handlerOptions,
-    control,
-    templates: createTemplateService(sql, key),
-    dockerEnabled: false,
-  });
+  const services = { sql, jobs, config, dockerEnabled: false };
+  const route = durableRoutes({ ...services, handlerOptions, control, templates: createTemplateService(sql, key) });
   const owner = await token(people.owner);
   const post = (path: string, body: unknown) =>
     new Request(PUBLIC_URL + path, {
@@ -2425,24 +2420,12 @@ test.each(["ack", "refusal", "expiry"])("ordinary %s stop of an enrolled Modal a
   );
   expect(created?.status).toBe(201);
   const actor = ops.create.output.parse(await created?.json());
-  expect(
-    (
-      await route(
-        post(`${path}/${actor.id}/events`, { idempotencyKey: "wake-ordinary-stop", type: "wake", payload: 1 }),
-      )
-    )?.status,
-  ).toBe(200);
+  const event = post(`${path}/${actor.id}/events`, { idempotencyKey: "wake-ordinary-stop", type: "wake", payload: 1 });
+  expect((await route(event))?.status).toBe(200);
   const workers = durableWorkers(
     {
-      sql,
-      jobs,
-      config,
-      dockerEnabled: false,
-      modal: {
-        modalTokensFor: async () => {
-          throw Error("Unexpected dedicated stop");
-        },
-      },
+      ...services,
+      modal: { modalTokensFor: () => Promise.reject(Error("Unexpected dedicated stop")) },
       runtimeMcp: { async bindLaunch() {} },
       runtimeCommands: {
         async call(_owner, request, options) {
@@ -2452,12 +2435,8 @@ test.each(["ack", "refusal", "expiry"])("ordinary %s stop of an enrolled Modal a
               : request.op === "deliverDurableEvent"
                 ? { id: request.event.id, status: "acked" }
                 : null;
-          return {
-            epoch: options?.expectedEpoch ?? "",
-            requestId: request.requestId,
-            status: 200,
-            body: { version: 1, requestId: request.requestId, result },
-          };
+          const body = { version: 1, requestId: request.requestId, result };
+          return { epoch: options?.expectedEpoch ?? "", requestId: request.requestId, status: 200, body };
         },
       },
     },
@@ -2480,11 +2459,7 @@ test.each(["ack", "refusal", "expiry"])("ordinary %s stop of an enrolled Modal a
   const host = launch.retentionHost();
   const serving = createRuntimeServing(sql, key);
   const resolve = async () => {
-    const caller = {
-      via: "service" as const,
-      userId: people.owner,
-      orgs: [{ orgId: people.org, role: "member" as const }],
-    };
+    const caller: Caller = { via: "service", userId: people.owner, orgs: [{ orgId: people.org, role: "member" }] };
     return serving(host.provider, (await control.data(caller).sandboxes.get(id))!, caller, host.captureRuntimeWork);
   };
   if (mode === "expiry") {
@@ -2506,45 +2481,56 @@ test.each(["ack", "refusal", "expiry"])("ordinary %s stop of an enrolled Modal a
       runtimeStopCheckpoint:
         mode === "ack"
           ? createRuntimeStopCheckpoint(sql, createRuntimeCheckpoint(sql, key, commands))
-          : async () => {
-              throw new RuntimeCheckpointRejected();
-            },
+          : () => Promise.reject(new RuntimeCheckpointRejected()),
     });
     expect(response?.status).toBe(200);
   }
   expect((await db.query("select payload_enc is null as ordinary from jobs where kind='stop'")).rows).toEqual([
     { ordinary: true },
   ]);
-  if (mode === "expiry")
-    await db.query(
-      "update jobs set outcome=outcome #- '{modal_machine,entry,durableVolumeMountPath}' where kind='launch'",
-    );
-  let interrupted = false;
-  const stop = createStopJob(
-    sql,
-    key,
-    undefined,
-    Date.now,
-    async () => {
-      const provider = (await resolve()) as ModalProvider;
-      if (mode === "refusal" || interrupted) return provider;
-      const original = provider.runtimeStopMachine.bind(provider);
-      provider.runtimeStopMachine = async (input) => {
-        const target = await original(input);
-        target.machine.stop = async () => {
-          interrupted = true;
-          await db.query("update jobs set lease_until='-infinity' where kind='stop'");
-          throw Error("Lost lease after capture");
-        };
-        return target;
-      };
-      return provider;
-    },
-    undefined,
-    undefined,
-    workers.stop,
+  await db.query(
+    "update jobs set outcome=outcome #- '{modal_machine,entry,durableVolumeMountPath}' where kind='launch'",
   );
+  if (mode === "key" || mode === "intent") {
+    const {
+      rows: [saved],
+    } = await sql.query<{ payload_enc: Uint8Array<ArrayBuffer> }>("select payload_enc from jobs where id=$1", [
+      launch.jobId,
+    ]);
+    const { allocation: p } = JSON.parse(await decryptSecret(saved!.payload_enc, key));
+    const wrong =
+      mode === "key"
+        ? ["ap-test", modalDeploymentId("main", PUBLIC_URL), id, 2]
+        : ["create", p.source.kind, p.source.ref, p.size, p.computeTtlSeconds, p.durableVolume.name, "/wrong"];
+    await db.query("update jobs set outcome=jsonb_set(outcome,$2::text[],to_jsonb($3::text)) where id=$1", [
+      launch.jobId,
+      mode === "key" ? "{modal_machine,key}" : "{modal_machine,entry,intent}",
+      hash(JSON.stringify(wrong)),
+    ]);
+  }
+  let interrupted = false;
+  const stopProvider = async () => {
+    const provider = (await resolve()) as ModalProvider;
+    if ((mode !== "ack" && mode !== "expiry") || interrupted) return provider;
+    const original = provider.runtimeStopMachine.bind(provider);
+    provider.runtimeStopMachine = async (input) => {
+      const target = await original(input);
+      target.machine.stop = async () => {
+        interrupted = true;
+        await db.query("update jobs set lease_until='-infinity' where kind='stop'");
+        throw Error("Lost lease after capture");
+      };
+      return target;
+    };
+    return provider;
+  };
+  const stop = createStopJob(sql, key, undefined, Date.now, stopProvider, undefined, undefined, workers.stop);
   await step(createJobsRunner(jobs, { stop }));
+  if (mode === "key" || mode === "intent") {
+    expect(launch.cleanupEffects().terminations).toBe(0);
+    expect((await db.query("select id from jobs where kind='stop' and state='done'")).rows).toBeEmpty();
+    return;
+  }
   if (mode !== "refusal") {
     expect(interrupted).toBe(true);
     expect((await db.query("select id from jobs where kind='stop' and outcome ? 'output'")).rows).toHaveLength(1);
@@ -2556,7 +2542,7 @@ test.each(["ack", "refusal", "expiry"])("ordinary %s stop of an enrolled Modal a
     (await db.query("select status,stopped_at is not null as exited from sandboxes where id=$1", [id])).rows,
   ).toEqual([{ status: "stopped", exited: true }]);
   expect((await db.query("select id from jobs where kind='outputs_capture'")).rows).toHaveLength(1);
-});
+}
 
 test("managed Modal launch mounts a durable volume and enrols its actor without a model account", async () => {
   const initial = await modalAdmissionFixture();
