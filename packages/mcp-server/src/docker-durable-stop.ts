@@ -44,6 +44,18 @@ export type DurableDockerStop = Pick<
   "hostId" | "installationId" | "ownerId" | "orgId" | "machineGeneration" | "daemonGeneration"
 > & { durableDocker: string; expired: boolean; removeOnly?: true } & Allocation;
 
+type HostCommand = {
+  requestId: string;
+  outcome: string | null;
+  cancelled: boolean;
+  ownerId: string;
+  epoch: string;
+  hostId: string;
+  machineId: string | null;
+  absentMachineId: string | null;
+  inputHash: string;
+};
+
 // WARNING: The stop lease follows the sandbox generation. The daemon addresses the original create.
 export async function durableDockerTarget(sql: Sql, jobId: string) {
   const { rows } = await sql.query<{
@@ -52,15 +64,17 @@ export async function durableDockerTarget(sql: Sql, jobId: string) {
     issuer: string;
     ownerEpoch: string | null;
     removalSource: string | null;
-    commands: string | null;
+    commands: Partial<Record<"create" | "stop" | "delete", HostCommand>> | null;
   }>(
     `select b.machine_generation::text as "machineGeneration",c.result_machine_id as "machineId",
        h.owner_id as issuer,c.bound_actor_epoch::text as "ownerEpoch",p.id as "removalSource",
-       (select jsonb_agg(jsonb_build_array(r.request_id,r.bound_operation,r.outcome,r.cancelled_at,
-          r.bound_actor_id,r.bound_actor_epoch,r.host_id,r.result_machine_id,r.absent_machine_id,
-          sha256(r.input_enc)) order by r.position)::text
-        from public.docker_host_jobs r where r.bound_sandbox_id=s.id and r.bound_operation in ('create','stop','delete')
-       ) as commands
+       (select jsonb_object_agg(r.bound_operation,jsonb_build_object(
+          'requestId',r.request_id,'outcome',r.outcome,'cancelled',r.cancelled_at is not null,
+          'ownerId',r.bound_actor_id,'epoch',r.bound_actor_epoch::text,'hostId',r.host_id,
+          'machineId',r.result_machine_id,'absentMachineId',r.absent_machine_id,'inputHash',sha256(r.input_enc)))
+        from (select distinct on (bound_operation) * from public.docker_host_jobs
+          where bound_sandbox_id=s.id and bound_operation in ('create','stop','delete')
+          order by bound_operation,position desc) r) as commands
      from public.jobs j join public.sandboxes s on s.id=j.sandbox_id and s.lifecycle_generation=j.generation
      join public.docker_hosts h on h.id=s.docker_host_id and h.org_id=s.org_id and h.installation_id=s.docker_installation_id
        and h.hash is not null and h.registration_hash is null
@@ -121,7 +135,9 @@ export async function dockerBacking(tx: Sql, sandboxId: string, generation: numb
        b.installation_id as "installationId",b.daemon_generation as "daemonGeneration",
        b.machine_generation::text as "machineGeneration",c.result_machine_id as "machineId",
        c.bound_actor_epoch::text as "actorEpoch",
-       (a.active_sandbox_id=s.id and a.generation=d.generation+case when a.status='archived' then 1 else 0 end) as attached,
+       (a.active_sandbox_id=s.id and a.generation=d.generation+case when a.status='archived' then 1 else 0 end
+         and not exists(select 1 from public.durable_agent_sandboxes newer
+           where newer.actor_id=a.id and newer.generation>d.generation)) as attached,
        (select j.id from public.jobs j where j.sandbox_id=s.id and j.org_id=s.org_id and j.generation=s.lifecycle_generation
          and j.kind='stop' and j.state in ('queued','leased') limit 1) as pending,
        (s.status in ('stopped','failed','deleted') and s.stopped_at is not null and (exists(

@@ -90,14 +90,10 @@ const jobsLane: LaneFactory = ({
         },
       )
     : undefined;
-  const { stop: wrapStop, ...durable } =
+  const { stop: durableModal, ...durable } =
     sql?.transaction && config.encryptionKey
       ? durableWorkers({ sql, jobs, config, modal, runtimeCommands, runtimeMcp, dockerEnabled })
       : {};
-  const createWorkerStop: typeof createStopJob = (...args) => {
-    const job = createStopJob(...args);
-    return wrapStop?.(job) ?? job;
-  };
   const runner = createJobsRunner(
     jobs,
     {
@@ -107,13 +103,15 @@ const jobsLane: LaneFactory = ({
         ? {
             resume: resumeJob,
             ...durable,
-            stop: createWorkerStop(
+            stop: createStopJob(
               sql,
               config.encryptionKey,
               undefined,
               undefined,
               createMcpSandboxProviderResolver(sql, providers),
               deploymentId,
+              undefined,
+              durableModal,
             ),
             [MODAL_INITIAL_TURN]: createModalInitialTurnJob(
               sql,
