@@ -9,8 +9,10 @@ export async function approveLaunchCredit(
   borrower: string,
   id: string,
   version: number,
+  offset = 0,
 ) {
-  const api = createAccountBorrows({ sql, store: createSqlVaultStore(sql) });
+  const store = createSqlVaultStore(sql);
+  const api = createAccountBorrows({ sql, store, now: () => new Date(Date.now() + offset) });
   const observed = Date.now() - 60000;
   const resetsAt = new Date(observed + 86400000).toISOString();
   await recordAccountQuotaSnapshot(sql, {
@@ -26,10 +28,20 @@ export async function approveLaunchCredit(
   await api.decideCreditRequest({ userId: lender }, { requestId: request.id, decision: "approve" });
   return {
     grant: request.id,
+    async pending() {
+      const started = new Date();
+      const delayed = createAccountBorrows({ sql, store, now: () => started });
+      const { request: next } = await delayed.createCreditRequest({ userId: borrower }, terms);
+      return async () => {
+        await api.revokeCreditGrant({ userId: lender }, request.id);
+        await delayed.decideCreditRequest({ userId: lender }, { requestId: next.id, decision: "approve" });
+      };
+    },
+    expire: () => sql.query("update account_credit_requests set expires_at=now() where id=$1", [request.id]),
     revoke: () => api.revokeCreditGrant({ userId: lender }, request.id),
     cap: () =>
       sql.query(
-        "update public.account_quota set payload=jsonb_set(payload,'{windows,0,usedPercent}','35') where account_id=$1",
+        `update account_quota set payload=jsonb_set(payload,'{windows,0,usedPercent}','35') where account_id=$1`,
         [id],
       ),
   };

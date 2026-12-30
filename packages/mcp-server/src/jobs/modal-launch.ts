@@ -109,6 +109,7 @@ import {
   clearUnboundCreatingModalMachine,
   createJobsStore,
   jobRequestKey,
+  pinLaunchCredit,
   queryWithJobLease,
   recordModalBootstrapTicket,
   wakeEnrolledSandboxJobs,
@@ -491,6 +492,7 @@ export async function admitModalLaunch(
       }
       const actor = { userId: ownerId, orgId };
       const { credentialId, credentialVersion } = sandbox;
+      let grantId: string | undefined;
       if (!child && !input.accountPool && credentialId != null && credentialVersion != null)
         pinnedKind = await lockAndCheckStartingLaunchAccount(
           tx,
@@ -501,6 +503,9 @@ export async function admitModalLaunch(
             ownerId,
             orgId,
             thresholdPercent: input.thresholdPercent,
+            onBorrow(id) {
+              grantId = id;
+            },
           },
           undefined,
           input.force,
@@ -540,6 +545,7 @@ export async function admitModalLaunch(
         admissionCallbackCompleted = true;
         return { sandbox: { id: sandboxId, status: "starting" as const } };
       }
+      if (grantId) await pinLaunchCredit(tx, jobId, grantId);
       if (child) await completeChildLaunchAdmission(tx, child);
       if (armadaAccess && scopedCredential)
         await registerSandboxArmadaParent(tx, actor, sandboxId, sandbox.goldenId, scopedCredential, armadaAccess);

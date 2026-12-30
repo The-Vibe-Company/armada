@@ -200,6 +200,7 @@ export function createDockerSandboxService(sql: Sql) {
       ) => Promise<Pick<Reservation, "credentialId" | "credentialVersion" | "model" | "reasoningEffort">>,
       pricing?: () => UsagePricingContext | undefined,
       thresholdPercent?: number,
+      onBorrow?: (id: string) => void,
     ) {
       return transaction(async (tx) => {
         actorInput(actor);
@@ -273,6 +274,7 @@ export function createDockerSandboxService(sql: Sql) {
                 ownerId: actor.userId,
                 orgId: actor.orgId,
                 thresholdPercent,
+                onBorrow,
               },
               request.force,
               pricing?.(),

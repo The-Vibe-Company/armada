@@ -29,6 +29,7 @@ export interface CapacityAccount {
 }
 
 export interface LaunchAccountAuthorization {
+  onBorrow?: ((grantId: string) => void) | undefined;
   thresholdPercent?: number | undefined;
   ownerId: string;
   orgId: string;
@@ -122,7 +123,9 @@ async function lockLaunchAccount(
   if (reset && reset.getTime() > currentNow)
     throw new VaultError("conflict", `Account ${account.name} is exhausted until ${reset.toISOString()}.`);
   if (authorization && account.scope === "user" && account.owner_id !== authorization.ownerId) {
-    await assertActiveBorrowAllowance(
+    if (authorization.onBorrow && account.kind === "codex_auth")
+      throw new VaultError("credential_refused", "Native Codex accounts require personal or organization ownership.");
+    const grantId = await assertActiveBorrowAllowance(
       tx,
       binding.credentialId,
       binding.credentialVersion,
@@ -132,6 +135,7 @@ async function lockLaunchAccount(
       account.quota_payload,
       currentNow,
     );
+    authorization.onBorrow?.(grantId);
   } else if (!force || authorization?.thresholdPercent !== undefined) {
     const threshold = authorization?.thresholdPercent;
     const blocking = blockingLowQuotaWindow(account.quota_payload, currentNow, threshold);

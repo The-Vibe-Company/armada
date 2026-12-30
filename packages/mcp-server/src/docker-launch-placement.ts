@@ -64,7 +64,7 @@ import { createDockerSandboxService, dockerSandboxDenialCode } from "./docker-sa
 import { resolveDockerSnapshot } from "./docker-snapshot-data.ts";
 import { enqueueLaunch } from "./jobs/launch.ts";
 import type { Job, JobContext } from "./jobs/runner.ts";
-import { createJobsStore, JOBS_WAKE, recordDockerLaunchEvidence, withJobLease } from "./jobs/store.ts";
+import { createJobsStore, JOBS_WAKE, pinLaunchCredit, recordDockerLaunchEvidence, withJobLease } from "./jobs/store.ts";
 import { admitAccount, preparePoolCandidates, readOrgFailoverPool } from "./launch-account-pool.ts";
 import type { launchCredentials } from "./launch-credentials.ts";
 import { borrowedLaunchAllowed, ownedLaunchAccount } from "./launch-credit.ts";
@@ -678,6 +678,7 @@ export function createDockerLaunchPlacement(sql: Sql, key: string, options: Opti
             dispatchPossible = true;
             return load(tx, actor, request, hash, explicitModel);
           }
+          let grantId: string | undefined;
           await createDockerSandboxService(scopedRuntimeSql(tx)).reserve(
             actor,
             {
@@ -719,6 +720,9 @@ export function createDockerLaunchPlacement(sql: Sql, key: string, options: Opti
               : undefined,
             () => resolved.usagePricing,
             launchAdmission?.thresholdPercent,
+            (id) => {
+              grantId = id;
+            },
           );
           if (resolved.usagePricing)
             await createSqlSandboxStore(scopedRuntimeSql(tx), { turnModels: true }).recordUsagePricingContext?.(
@@ -756,6 +760,7 @@ export function createDockerLaunchPlacement(sql: Sql, key: string, options: Opti
             },
             tx,
           );
+          if (inserted && grantId) await pinLaunchCredit(tx, id, grantId);
           await recordDockerLaunchEvidence(tx, id, {
             docker_actor_epoch: current.epoch,
             docker_launch_repositories: request.snapshotId ? [] : projectDockerLaunchRepositories(request.repos),

@@ -39,9 +39,11 @@ export async function borrowedLaunchAllowed(tx: Sql, sandboxId: string, reserveT
      join public.members lender on lender.org_id=s.org_id and lender.user_id=c.owner_id
      join public.account_credit_requests g on g.account_id=c.id and g.account_version=c.version
        and g.org_id=s.org_id and g.borrower_id=s.owner_id and g.lender_id=c.owner_id
-       and g.status='approved' and g.decided_at<=j.created_at
+       and g.status='approved' and g.id::text=j.outcome->>'credit_request_id'
      left join public.account_quota q on q.account_id=c.id and q.account_version=c.version
      where s.id=$1 and j.state in ('queued','leased') and j.attempts<=j.max_attempts
+       and not exists(select 1 from public.jobs other where other.sandbox_id=s.id and other.kind='launch'
+         and other.generation=j.generation and other.id<>j.id)
        and (j.state='queued' or j.lease_until>clock_timestamp()) and j.deadline_at>clock_timestamp()
        and s.expires_at>clock_timestamp() and s.stop_requested_at is null and s.deleted_at is null
        and c.status='active' and c.kind<>'codex_auth' and (c.expires_at is null or c.expires_at>clock_timestamp())
@@ -53,16 +55,8 @@ export async function borrowedLaunchAllowed(tx: Sql, sandboxId: string, reserveT
   );
   if (!account || !HARNESS_KINDS[account.harness].includes(account.kind)) return false;
   try {
-    await assertActiveBorrowAllowance(
-      tx,
-      account.id,
-      account.version,
-      account.owner_id,
-      account.org_id,
-      account.name,
-      account.payload,
-      Date.now(),
-    );
+    const { id, version, owner_id, org_id, name, payload } = account;
+    await assertActiveBorrowAllowance(tx, id, version, owner_id, org_id, name, payload, Date.now());
     return true;
   } catch (error) {
     if (error instanceof VaultError) return false;
