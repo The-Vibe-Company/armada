@@ -1,12 +1,12 @@
 import { createHash } from "node:crypto";
-import type { ModelUsage, NativeCredits, UsageBucket, Window } from "./model-usage.ts";
+import type { AccountQuotaPayload, NativeCredits, QuotaWindow, UsageBucket } from "@armada/core/model-quota";
 
-const record = (value: unknown): Record<string, unknown> =>
+export const quotaRecord = (value: unknown): Record<string, unknown> =>
   value !== null && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : {};
 
 /** Native credit counts are opaque decimal strings, not monetary amounts. No defaults/coercion. */
 function credits(value: unknown): NativeCredits | undefined {
-  const row = record(value);
+  const row = quotaRecord(value);
   if (
     typeof row.hasCredits !== "boolean" ||
     typeof row.unlimited !== "boolean" ||
@@ -20,7 +20,7 @@ function credits(value: unknown): NativeCredits | undefined {
 }
 const source = (value: unknown): string | null =>
   typeof value === "string" && value.length > 0 && value.length <= 512 ? value : null;
-const percentage = (value: unknown): number | null =>
+export const quotaPercent = (value: unknown): number | null =>
   typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 100 ? value : null;
 function reset(value: unknown): string | null {
   return typeof value === "number" && Number.isFinite(value) && Math.abs(value * 1000) <= 8.64e15
@@ -34,11 +34,16 @@ function scopedId(sourceId: string | null, kind: string): string {
     : "bucket-" + createHash("sha256").update(sourceId).digest("hex").slice(0, 16) + ":" + kind;
 }
 
-export function codexReading(data: Record<string, unknown>, observedAt: string, sparse: boolean, previous: ModelUsage) {
-  const compatibility = record(data.rateLimits);
+export function codexReading(
+  data: Record<string, unknown>,
+  observedAt: string,
+  sparse: boolean,
+  previous: AccountQuotaPayload,
+) {
+  const compatibility = quotaRecord(data.rateLimits);
   const compatibilitySourceId =
     source(compatibility.limitId) ?? (sparse ? (previous.compatibilitySourceId ?? null) : null);
-  const map = record(data.rateLimitsByLimitId);
+  const map = quotaRecord(data.rateLimitsByLimitId);
   const entries = Object.entries(map);
   if (entries.length > 64) throw Error("native_quota_bucket_bound_exceeded");
   const buckets = new Map<string | null, UsageBucket>(
@@ -46,15 +51,15 @@ export function codexReading(data: Record<string, unknown>, observedAt: string, 
   );
   let observed = false;
   const normalize = (raw: unknown, sourceId: string | null, before?: UsageBucket): UsageBucket | undefined => {
-    const row = record(raw);
+    const row = quotaRecord(raw);
     if (!Object.keys(row).length) return;
     if (before?.sourceId !== sourceId) before = undefined;
     const label =
       typeof row.limitName === "string" && row.limitName
         ? row.limitName.slice(0, 120)
         : (before?.label ?? sourceId ?? "Codex");
-    const incoming = ["primary", "secondary"].flatMap((kind): Window[] => {
-      const window = record(row[kind]);
+    const incoming = ["primary", "secondary"].flatMap((kind): QuotaWindow[] => {
+      const window = quotaRecord(row[kind]);
       if (!Object.keys(window).length) return [];
       observed = true;
       return [
@@ -64,7 +69,7 @@ export function codexReading(data: Record<string, unknown>, observedAt: string, 
           kind,
           sourceId,
           observedAt,
-          usedPercent: percentage(window.usedPercent),
+          usedPercent: quotaPercent(window.usedPercent),
           resetsAt: reset(window.resetsAt),
           ...(typeof window.windowDurationMins === "number" &&
           Number.isSafeInteger(window.windowDurationMins) &&
@@ -74,7 +79,7 @@ export function codexReading(data: Record<string, unknown>, observedAt: string, 
         },
       ];
     });
-    const merged = new Map<string, Window>(
+    const merged = new Map<string, QuotaWindow>(
       sparse ? (before?.windows ?? []).map((window) => [window.kind, window]) : [],
     );
     for (const window of incoming) merged.set(window.kind, window);

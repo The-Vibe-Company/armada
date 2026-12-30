@@ -1,23 +1,26 @@
-import { type AgentEvent, dedupeEvents, type Provider, type Sql, VaultError } from "@armada/core";
+import { type AgentEvent, dedupeEvents, isRecord, type Provider, type Sql, VaultError } from "@armada/core";
 import {
   type AccountQuotaPayload,
   type AccountQuotaSnapshot,
   type AccountQuotaSource,
   type ExtraUsage,
-  mergeClaudeRateLimitEvent,
   type NativeCredits,
-  parseAntigravityQuotaEvent,
   type QuotaWindow,
   sanitizeAccountQuotaPayload,
   type UsageBucket,
 } from "@armada/core/model-quota";
+import { decodeModelQuotaEvent } from "./account-quota-event.ts";
 import type { Caller } from "./caller.ts";
-import { codexReading } from "./model-usage-codex.ts";
 import { persistZaiQuotaSnapshot, pollZaiAccountQuota } from "./zai-quota.ts";
 
 /** These native records belong to the credential owner, not the sandbox audience. */
 export function isPrivateModelEvent(event: AgentEvent): boolean {
-  if (event.kind === "other" && event.type === "system" && object(event.data).subtype === "local_command_output")
+  if (
+    event.kind === "other" &&
+    event.type === "system" &&
+    isRecord(event.data) &&
+    event.data.subtype === "local_command_output"
+  )
     return true;
   return (
     event.kind === "other" &&
@@ -51,101 +54,8 @@ export interface ModelUsage extends Omit<AccountQuotaPayload, "unavailable"> {
   status: "fresh" | "stale" | "unavailable" | "error";
   observedAt: string | null;
 }
-const object = (x: unknown): Record<string, unknown> =>
-  x !== null && typeof x === "object" && !Array.isArray(x) ? (x as Record<string, unknown>) : {};
-const finite = (x: unknown): number | null => (typeof x === "number" && Number.isFinite(x) && x >= 0 ? x : null);
-const percent = (x: unknown): number | null => {
-  const n = finite(x);
-  return n !== null && n <= 100 ? n : null;
-};
-const instant = (x: unknown): string | null => {
-  const n = typeof x === "number" ? x * 1000 : typeof x === "string" ? Date.parse(x) : NaN;
-  return Number.isFinite(n) && Math.abs(n) <= 8.64e15 ? new Date(n).toISOString() : null;
-};
 
 /** Allowlisted metadata only: never return the native envelope or auth state. */
-function codexPrevious(previous: AccountQuotaPayload | null) {
-  return {
-    accountId: "",
-    version: 0,
-    status: "unavailable",
-    observedAt: null,
-    windows: previous?.windows ?? [],
-    ...(previous?.credits ? { credits: previous.credits } : {}),
-    ...(previous?.creditsObservedAt !== undefined ? { creditsObservedAt: previous.creditsObservedAt } : {}),
-    ...(previous?.creditsSourceId !== undefined ? { creditsSourceId: previous.creditsSourceId } : {}),
-    ...(previous?.compatibilitySourceId !== undefined ? { compatibilitySourceId: previous.compatibilitySourceId } : {}),
-    ...(previous?.buckets ? { buckets: previous.buckets } : {}),
-    ...(previous?.compatibility ? { compatibility: previous.compatibility } : {}),
-  } satisfies ModelUsage;
-}
-
-export function decodeModelQuotaEvent(
-  event: AgentEvent,
-  previous: AccountQuotaPayload | null,
-): { source: AccountQuotaSource; payload: AccountQuotaPayload } | null {
-  if (event.kind !== "other" || !Number.isFinite(event.at) || event.at < 0 || event.at > 8.64e15) return null;
-  const observedAt = new Date(event.at).toISOString();
-  const data = object(event.data);
-  if (event.type === "usage_report") {
-    const limits = object(data.rate_limits);
-    const payload: AccountQuotaPayload = {
-      ...(!Array.isArray(limits.limits) ? { unavailable: true } : {}),
-      windows: (Array.isArray(limits.limits) ? limits.limits : [])
-        .slice(0, 64)
-        .map((raw, index) => {
-          const row = object(raw);
-          const scope = object(row.scope),
-            model = object(scope.model),
-            surface = object(scope.surface);
-          const kind = typeof row.kind === "string" && row.kind ? row.kind.slice(0, 80) : "unknown";
-          const scopedLabel =
-            typeof model.display_name === "string"
-              ? model.display_name
-              : typeof surface.display_name === "string"
-                ? surface.display_name
-                : "";
-          return {
-            id: `${kind.slice(0, 40)}-${index}`,
-            label:
-              `${typeof row.group === "string" && row.group ? row.group : kind}${scopedLabel ? ` · ${scopedLabel}` : ""}`.slice(
-                0,
-                60,
-              ),
-            ...(typeof row.group === "string" ? { group: row.group.slice(0, 80) } : {}),
-            ...(typeof row.severity === "string" ? { severity: row.severity.slice(0, 80) } : {}),
-            ...(typeof row.is_active === "boolean" ? { active: row.is_active } : {}),
-            ...(typeof model.display_name === "string" ? { model: model.display_name.slice(0, 120) } : {}),
-            ...(typeof surface.display_name === "string" ? { surface: surface.display_name.slice(0, 120) } : {}),
-            kind,
-            usedPercent: percent(row.percent),
-            resetsAt: instant(row.resets_at),
-          };
-        })
-        .filter((window) => window.kind !== "overage" && window.kind !== "seven_day_overage_included"),
-    };
-    return { source: "claude_usage_report", payload };
-  }
-  if (event.type === "rate_limit_event") {
-    const payload = mergeClaudeRateLimitEvent(previous, event.data, observedAt);
-    return payload ? { source: "claude_rate_limit", payload } : null;
-  }
-  if (event.type === "account/rateLimits/updated" || event.type === "account/rateLimits/read") {
-    const payload = codexReading(
-      data,
-      observedAt,
-      event.type === "account/rateLimits/updated",
-      codexPrevious(previous),
-    );
-    return payload ? { source: "codex_rate_limits", payload } : null;
-  }
-  if (event.type === "antigravity/quota") {
-    const payload = parseAntigravityQuotaEvent(event.data, observedAt, previous);
-    return payload ? { source: "antigravity_quota", payload } : null;
-  }
-  return null;
-}
-
 function modelUsageFromPayload(
   accountId: string,
   version: number,

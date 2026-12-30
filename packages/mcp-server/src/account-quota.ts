@@ -1,7 +1,7 @@
 import type { AgentEvent, Sql } from "@armada/core";
 import type { AccountQuotaPayload, AccountQuotaSource } from "@armada/core/model-quota";
 import { attributeBorrowQuotaDelta } from "./account-borrows.ts";
-import { decodeModelQuotaEvent } from "./model-usage.ts";
+import { decodeModelQuotaEvent } from "./account-quota-event.ts";
 
 const MAX_EVENT_AT = 8.64e15;
 const QUOTA_EVENT_TYPES = new Set([

@@ -191,13 +191,14 @@ test("Codex live and persisted snapshots agree across full reads and sparse upda
   const compareSnapshot = async (event: AgentEvent) => {
     const usage = await live(event);
     const row = await quotaRow(db, account.id);
+    if (!row) throw Error("expected persisted Codex quota");
     expect(row).toMatchObject({
       account_version: account.version,
       source: "codex_rate_limits",
       event_at: String(event.at),
     });
     expect(usage).toEqual({
-      ...row?.payload,
+      ...row.payload,
       accountId: account.id,
       version: account.version,
       status: "fresh",
@@ -236,10 +237,15 @@ test("Codex live and persisted snapshots agree across full reads and sparse upda
     rateLimits: { limitId: "codex", primary: { usedPercent: 35, resetsAt: null }, credits: null },
   });
   await recordAccountQuota(db, sandboxId, [malformed, sparse]);
-  const { row } = await compareSnapshot(sparse);
-  expect(row?.payload.credits?.balance).toBe("12.50");
-  expect(row?.payload.creditsObservedAt).toBe(new Date(full.at).toISOString());
-  expect(windowsOf(row?.payload.windows ?? [])).toEqual(["primary:35", "secondary:45", "review:primary:10"]);
+  const { row, usage } = await compareSnapshot(sparse);
+  expect(row.payload.credits?.balance).toBe("12.50");
+  expect(row.payload.creditsObservedAt).toBe(new Date(full.at).toISOString());
+  expect(windowsOf(row.payload.windows)).toEqual(["primary:35", "secondary:45", "review:primary:10"]);
+
+  const empty = otherEvent("empty", T0 + 64_000, "account/rateLimits/updated", { rateLimits: { limitId: "codex" } });
+  await recordAccountQuota(db, sandboxId, [empty]);
+  expect(await live(empty)).toEqual(usage);
+  expect(await quotaRow(db, account.id)).toEqual(row);
 });
 
 test("Antigravity quota persists model buckets, stays private in logs, and serves Docker sandboxes without golden", async () => {
