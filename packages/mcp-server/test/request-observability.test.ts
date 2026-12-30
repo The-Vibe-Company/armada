@@ -242,7 +242,10 @@ describe("accepted operation correlation", () => {
         defineRoutes("local", {
           send: {
             methods: ["POST"],
-            respond: async (req) => Response.json(await callRestSend(context, await req.json()), { status: 202 }),
+            respond: async (req) =>
+              Response.json(await callRestSend(context, (await req.json()) as Record<string, unknown>), {
+                status: 202,
+              }),
           },
         }),
       ]),

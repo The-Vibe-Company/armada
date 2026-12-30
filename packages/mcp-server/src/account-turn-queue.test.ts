@@ -1325,7 +1325,14 @@ test.each([
     })();
     expect(delivered).toBe(false);
     expect(await queue.status(caller, input.id, input.request_id)).toMatchObject({ failed: true });
-    expect(log.mock.calls.map(([line]) => JSON.parse(String(line)))).toMatchObject([{ code }]);
+    const records = log.mock.calls.map(([line]) => JSON.parse(String(line)));
+    const attempt = { operationId: records[0].operationId, generation: "1", leaseEpoch: "1" };
+    expect(records).toMatchObject([
+      { event: "job_attempt", ...attempt },
+      { event: "operator_failure", ...attempt, code, message: "Exception message withheld" },
+      { event: "job_committed", ...attempt, outcome: "done", turnOutcome: "denied" },
+    ]);
+    expect(JSON.stringify(records)).not.toContain(input.request_id);
   } finally {
     log.mockRestore();
   }

@@ -44,6 +44,7 @@ import { createLaunchCleanupJob, createLaunchResolver, resolveLaunchBinding } fr
 import { createModalLaunchAdmission } from "../modal-launch-admission.ts";
 import { controlRoutes } from "../modules.ts";
 import { ordinaryLaunchFingerprint } from "../ordinary-launch-receipts.ts";
+import { continueRequest } from "../request-observability.ts";
 import { observeGoldenLaunch } from "../request-timing.ts";
 import { retentionMaintenanceJob, seedRetentionMaintenance } from "../retention-maintenance.ts";
 import { createRuntimeCheckpoint, createRuntimeStopCheckpoint } from "../runtime-checkpoint.ts";
@@ -1453,17 +1454,36 @@ test("an interrupted Modal admission rolls back the sandbox and both jobs withou
         throw new Error("interrupted before commit");
       }),
   };
+  const lines: string[] = [];
+  const admit = (connection: Sql, id: string) =>
+    continueRequest(
+      id,
+      () => admitModalLaunch(connection, launchEncryptionKey, input),
+      (line) => {
+        lines.push(line);
+        throw new Error("sink unavailable");
+      },
+    );
   let wakes = 0;
   const unsubscribe = runtimeWakes.subscribe(JOBS_WAKE, () => wakes++);
   try {
-    await expect(admitModalLaunch(interrupted, launchEncryptionKey, input)).rejects.toThrow(
-      "interrupted before commit",
-    );
+    await expect(admit(interrupted, crypto.randomUUID())).rejects.toThrow("interrupted before commit");
     expect((await db.query("select id from sandboxes where golden_id=$1", [input.sandbox.goldenId])).rows).toEqual([]);
     expect((await db.query("select id from jobs")).rows).toEqual([]);
     expect(wakes).toBe(0);
-    await admitModalLaunch(sql, launchEncryptionKey, input);
+    expect(lines).toEqual([]);
+    const requestId = crypto.randomUUID();
+    const receipt = await admit(sql, requestId);
+    expect(await admit(sql, crypto.randomUUID())).toEqual(receipt);
     expect(wakes).toBe(1);
+    const jobs = await db.query<{ id: string; generation: string }>(
+      "select id, generation::text from jobs where sandbox_id=$1 order by kind",
+      [receipt.sandbox.id],
+    );
+    expect(jobs.rows).toHaveLength(2);
+    expect(lines.map((line) => JSON.parse(line))).toEqual(
+      jobs.rows.map(({ id, generation }) => ({ event: "job_admitted", operationId: id, generation, requestId })),
+    );
   } finally {
     unsubscribe();
   }
@@ -6187,11 +6207,12 @@ async function turnFixture() {
     return request;
   };
   const retryAt = new Date("2100-01-01T00:00:01Z");
+  const logs: string[] = [];
   const runnerFor = (send: DispatchTurn, store = f.store, dispatchSql = f.sql) =>
     createJobsRunner(
       store,
       { turn_dispatch: createTurnDispatchJob(dispatchSql, key, send, () => retryAt.getTime() - 1_000) },
-      () => {},
+      (line) => logs.push(line),
       () => () => {},
     );
   return {
@@ -6201,6 +6222,7 @@ async function turnFixture() {
     accept,
     retryAt,
     runnerFor,
+    records: () => logs.map((line) => JSON.parse(line)),
     async makeDue(sandboxId: string) {
       await f.db.query("update jobs set run_after='-infinity' where sandbox_id=$1", [sandboxId]);
     },
@@ -6326,6 +6348,10 @@ test("an exhausted dispatch job leaves a live receipt available to its sender", 
       )
     ).rows,
   ).toEqual([{ job: "queued", receipt: "dispatching", exhausted: true, deferred: true }]);
+  expect(f.records()).toMatchObject([
+    { event: "job_attempt" },
+    { event: "job_committed", outcome: "retry", turnOutcome: "deferred" },
+  ]);
 });
 
 test.each(["deadline", "attempts"] as const)(
@@ -6372,6 +6398,9 @@ test.each(["deadline", "attempts"] as const)(
     expect(await runner.reconcileOne(signal)).toBe(true);
     await runner.drain();
     expect(sent).toEqual([]);
+    expect(f.records().filter((record) => record.event === "job_committed")).toMatchObject([
+      { outcome: "fail", turnOutcome: uncertain ? "uncertain" : "denied" },
+    ]);
     expect(
       (
         await f.db.query(
@@ -7471,6 +7500,7 @@ test.each([
   const advance = "update sandboxes set lifecycle_generation = lifecycle_generation + 1 where id = $1";
   let firstOwner: string | undefined;
   let handled: Job | undefined;
+  const lines: string[] = [];
   const runner = createJobsRunner(
     {
       ...store,
@@ -7517,7 +7547,7 @@ test.each([
         },
       },
     },
-    () => {},
+    (line) => lines.push(line),
   );
   expect(await runner.reconcileOne(signal)).toBe(true);
   await runner.drain();
@@ -7533,6 +7563,14 @@ test.each([
     expect(await store.enqueue("turn_dispatch", sandboxId, 2, request, payload, options)).toBe(id);
   }
   const rolledBack = scenario !== "complete" && scenario !== "takeover" && scenario !== "stale";
+  const records = lines.map((line) => JSON.parse(line));
+  expect(records[0]).toEqual({ event: "job_attempt", operationId: id, generation: "2", leaseEpoch: "1" });
+  expect(records[1]).toMatchObject({
+    event: scenario === "stale" || scenario === "takeover" ? "job_uncommitted" : "job_committed",
+    generation: rolledBack ? "2" : "3",
+    operationId: id,
+    leaseEpoch: "1",
+  });
   expect(
     (
       await db.query(
