@@ -44,22 +44,9 @@ export const dispatchTurn: (
 
 export function createTurnExecutor(
   data: DataSource,
-  {
-    dockerControls,
-    runtimeSend,
-    now = () => new Date(),
-  }: Pick<ControlOptions, "dockerControls" | "runtimeSend" | "now">,
+  services: Pick<ControlOptions, "dockerControls" | "runtimeSend" | "now">,
 ) {
+  const now = services.now ?? (() => new Date());
   return (caller: Caller, input: RuntimeFollowupInput, claim: RuntimeTurnClaim) =>
-    dispatchTurn(
-      {
-        caller,
-        data: data(caller),
-        now,
-        ...(dockerControls ? { dockerControls } : {}),
-        ...(runtimeSend ? { runtimeSend } : {}),
-      },
-      input,
-      claim,
-    );
+    dispatchTurn({ ...services, caller, data: data(caller), now }, input, claim);
 }

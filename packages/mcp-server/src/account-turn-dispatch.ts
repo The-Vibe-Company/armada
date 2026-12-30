@@ -421,6 +421,14 @@ async function settleAccountTurn<T>(sql: Sql, entry: AdmittedEntry, claim: TurnC
   }
 }
 
+function dispatchFailureCode(error: unknown) {
+  const code = apiFailureCode(error);
+  if (code) return code;
+  if (error instanceof VaultError || error instanceof ToolError || error instanceof ProviderError) return error.code;
+  if (error instanceof DataError) return error.code === "unavailable" ? "dependency_unavailable" : error.code;
+  return undefined;
+}
+
 export async function dispatchAccountTurn(
   sql: Sql,
   key: string,
@@ -488,6 +496,8 @@ export async function dispatchAccountTurn(
       boundedSandboxCall(() => dispatch(caller, input.data, guarded)),
     );
     requireSendResult(result);
+    if (result.id.toLowerCase() !== sandboxId || (result.requestId !== undefined && result.requestId !== requestId))
+      throw new ToolError("internal", "Send receipt does not match the claimed turn.");
     phase = "publish_receipt";
     const resultEnc = await encryptSecret(JSON.stringify(result), key);
     await settleAccountTurn(sql, entry, claim, (tx) =>
@@ -497,21 +507,13 @@ export async function dispatchAccountTurn(
   } catch (error) {
     if (phase === "publish_receipt" || phase === "dispatch_fence") throw error;
     if (error instanceof ResumeTurnDeferred) return;
-    const refusalCode =
-      apiFailureCode(error) ??
-      (error instanceof VaultError || error instanceof ToolError || error instanceof ProviderError
-        ? error.code
-        : error instanceof DataError
-          ? error.code === "unavailable"
-            ? "dependency_unavailable"
-            : error.code
-          : undefined);
+    const refusalCode = dispatchFailureCode(error);
     const dbError = error as { errno?: string; code?: string } | null;
     const lockContended = (dbError?.errno ?? dbError?.code) === "55P03";
     const secretRefused =
       error instanceof TemplateLaunchRefusal &&
       (error.reason === "secret_unavailable" || error.reason === "secret_version_changed");
-    const rejected = await settleAccountTurn(sql, entry, claim, async (tx) => {
+    const outcome = await settleAccountTurn(sql, entry, claim, async (tx) => {
       const unchanged = await tx.query<{ stopped_runtime: boolean }>(
         `select (s.status='stopped' and coalesce(${RUNTIME_LANE},false)) as stopped_runtime from public.sandboxes s
         join public.account_turn_queue q on q.sandbox_id=s.id and q.request_id=$2
@@ -544,7 +546,7 @@ export async function dispatchAccountTurn(
               : "Queued prompt rejected before dispatch; inspect sandbox and account settings before resending.",
           ],
         );
-        return !retry;
+        return retry ? "queued" : "failed";
       } else {
         await tx.query(
           `update public.account_turn_queue q set failure_reason='${UNCERTAIN_DISPATCH_MESSAGE}',
@@ -555,9 +557,9 @@ export async function dispatchAccountTurn(
           [entry.sandbox_id, entry.request_id],
         );
       }
-      return false;
+      return "uncertain";
     });
-    if (rejected) {
+    if (outcome === "failed") {
       const diagnostic = failureDiagnostic(error);
       const errorClass = error instanceof ToolError ? "ToolError" : diagnostic.errorClass;
       recordOperatorDiagnostic(

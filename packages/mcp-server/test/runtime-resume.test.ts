@@ -355,7 +355,7 @@ describe.each(["boat", "modal"] as const)("%s resume job", (placement) => {
     };
     const wake = Promise.withResolvers<void>();
     const unsubscribe = runtimeWakes.subscribe(JOBS_WAKE, wake.resolve);
-    const toolFailures = spyOn(console, "error");
+    const dispatchFailures = spyOn(console, "error");
     try {
       const readReceipt = () =>
         explicit(f.caller, request).then(
@@ -372,9 +372,16 @@ describe.each(["boat", "modal"] as const)("%s resume job", (placement) => {
       }
       await runTurn();
       if (!waiting && scenario !== "exhausted") {
-        expect(toolFailures).not.toHaveBeenCalledWith(expect.stringContaining('"phase":"tool.send"'));
+        expect(dispatchFailures).not.toHaveBeenCalledWith(
+          expect.stringContaining('"phase":"account_turn.dispatch.send"'),
+        );
+        const deferred = await f.sql.query(
+          "select state, failure_reason, result_enc from account_turn_queue where sandbox_id=$1 and request_id=$2",
+          [request.id, request.request_id],
+        );
+        expect(deferred.rows).toEqual([{ state: "dispatching", failure_reason: null, result_enc: null }]);
       }
-      toolFailures.mockRestore();
+      dispatchFailures.mockRestore();
       if (scenario === "exhausted") {
         expect(await createSqlData(f.sql)(f.caller).sandboxes.get(f.row.id)).toMatchObject({
           status: "stopped",
@@ -514,7 +521,7 @@ describe.each(["boat", "modal"] as const)("%s resume job", (placement) => {
       expect(await explicit(f.caller, request)).toEqual(accepted.value);
     } finally {
       unsubscribe();
-      toolFailures.mockRestore();
+      dispatchFailures.mockRestore();
     }
   });
 });

@@ -720,7 +720,7 @@ export async function createServerServices(
     providers,
     idleDelayMs,
     accountTurns,
-    turnDispatch: createTurnExecutor(data, control),
+    turnDispatch: createTurnExecutor(data, { runtimeSend, ...(dockerControls ? { dockerControls } : {}) }),
     runtimeCheckpoint,
     templates,
     data,
