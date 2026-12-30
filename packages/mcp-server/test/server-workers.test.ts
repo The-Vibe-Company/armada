@@ -1,7 +1,8 @@
 import { expect, test } from "bun:test";
 import { createBoatProvider } from "@armada/provider-boat";
-
 import { retainedSandbox } from "../../provider-boat/test/support.ts";
+import { createJobsRunner } from "../src/jobs/runner.ts";
+import { createJobsStore, JOBS_WAKE } from "../src/jobs/store.ts";
 import { createSandboxLifecycle } from "../src/sandbox-lifecycle.ts";
 import { startServerWorkers } from "../src/server-workers.ts";
 import { runtimeWakes, SANDBOX_ADMISSION_WAKE } from "../src/wake-bus.ts";
@@ -274,6 +275,47 @@ test("managed reconciliation shares the existing lane fairly and shutdown drains
   } finally {
     workers.stop();
     retained.resolve();
+    await workers.done;
+  }
+});
+
+test("a throwing lane diagnostic preserves the next jobs wake after a common selection failure", async () => {
+  const { db } = await rows();
+  let selections = 0;
+  const sql = bunLikeSql(db, (query) => {
+    if (query.includes("public.claim_next_job") && ++selections === 1) throw new Error("private SQL");
+  });
+  const store = createJobsStore(sql);
+  const orgId = (await db.query<{ id: string }>("select id from orgs")).rows[0]!.id;
+  await store.enqueue("webhook", null, null, "wake", null, { orgId, maxAttempts: 2 });
+  const errors: string[] = [];
+  const delivered = deferred<void>();
+  const runner = createJobsRunner(
+    store,
+    {
+      webhook: {
+        concurrency: 1,
+        async run() {
+          delivered.resolve();
+          return { status: "done" };
+        },
+      },
+    },
+    () => {},
+    undefined,
+    () => {},
+  );
+  const workers = startServerWorkers([runner], (line) => {
+    errors.push(line);
+    runtimeWakes.notify(JOBS_WAKE);
+    throw new Error("sink unavailable");
+  });
+  try {
+    await Promise.race([workers.done, delivered.promise]);
+    expect(selections).toBe(2);
+    expect(errors).toEqual(["armada: sandbox lifecycle tick unavailable; durable leases remain fenced."]);
+  } finally {
+    workers.stop();
     await workers.done;
   }
 });
