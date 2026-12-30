@@ -58,8 +58,7 @@ import {
 } from "./provider-runtime-admission.ts";
 import { recordOperatorFailure } from "./request-observability.ts";
 import { dispatchableRuntimeCommand } from "./runtime-authority-extension.ts";
-import { pruneRuntimeCommandsBatch } from "./runtime-commands.ts";
-import { pruneRuntimeEventsBatch } from "./runtime-events.ts";
+import { pruneRuntimeCommandsBatch, pruneRuntimeEventsBatch } from "./runtime-history-prune.ts";
 import { unsettledRuntimeCommands } from "./runtime-idle-evidence.ts";
 import { expiredRuntimeRead } from "./runtime-reads.ts";
 import { SandboxStopTargetChanged } from "./runtime-reconciliation-conflict.ts";

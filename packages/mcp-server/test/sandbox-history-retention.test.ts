@@ -1,8 +1,7 @@
 import { expect, test } from "bun:test";
 import type { SandboxStatus, Sql } from "@armada/core";
 import { pruneEventLogBatch } from "../src/event-feed.ts";
-import { pruneRuntimeCommandsBatch } from "../src/runtime-commands.ts";
-import { pruneRuntimeEventsBatch } from "../src/runtime-events.ts";
+import { pruneRuntimeCommandsBatch, pruneRuntimeEventsBatch } from "../src/runtime-history-prune.ts";
 import { pruneExpiredSandboxHistory } from "../src/sandbox-lifecycle.ts";
 import { rowOnlyDatabase } from "./row-only-database.ts";
 
@@ -232,6 +231,22 @@ test("protects active, resumable Boat, recent, failed-without-stopped_at, and ac
   }
 });
 
+test("rolls back all three deletes and the completion stamp with the caller transaction", async () => {
+  const { db, sql, ctx } = await dbFixture();
+  const id = await seedSandbox(sql, ctx, { status: "stopped", stoppedAt: hoursAgo(90) });
+  const before = await rowCounts(sql, id);
+
+  await expect(
+    db.transaction(async (tx) => {
+      await tx.exec("set local role service_role");
+      const result = await pruneExpiredSandboxHistory({ query: (q, v) => tx.query(q, v) }, CUTOFF, { now: NOW });
+      expect(result.sandboxesMarkedPruned).toBe(1);
+      throw new Error("abort caller transaction");
+    }),
+  ).rejects.toThrow("abort caller transaction");
+  expect(await rowCounts(sql, id)).toEqual(before);
+});
+
 test("drains across batches, recovers from mid-batch and pre-stamp crashes, and skips stamped sandboxes", async () => {
   const { db, sql, ctx } = await dbFixture();
   const id = await seedSandbox(sql, ctx, {
@@ -257,14 +272,18 @@ test("drains across batches, recovers from mid-batch and pre-stamp crashes, and 
     }) satisfies Sql;
 
   await expect(
+    pruneExpiredSandboxHistory(failOn("delete from public.runtime_commands"), CUTOFF, { now: NOW, rowBatchLimit: 2 }),
+  ).rejects.toThrow("crash:delete from public.runtime_commands");
+  expect(await rowCounts(sql, id)).toMatchObject({ events: 1, commands: 1, runtime_feed: 3, events_pruned_at: null });
+
+  await expect(
     pruneExpiredSandboxHistory(failOn("delete from public.event_log"), CUTOFF, { now: NOW, rowBatchLimit: 2 }),
   ).rejects.toThrow("crash:delete from public.event_log");
-  const mid = await rowCounts(sql, id);
-  expect([mid?.events, mid?.commands, mid?.runtime_feed, mid?.events_pruned_at]).toEqual([1, 0, 3, null]);
+  expect(await rowCounts(sql, id)).toMatchObject({ events: 0, commands: 0, runtime_feed: 3, events_pruned_at: null });
 
   expect(await pruneExpiredSandboxHistory(sql, CUTOFF, { now: NOW, rowBatchLimit: 2 })).toEqual({
     candidates: 1,
-    runtimeEventsDeleted: 1,
+    runtimeEventsDeleted: 0,
     runtimeCommandsDeleted: 0,
     eventLogDeleted: 2,
     sandboxesMarkedPruned: 0,
@@ -273,13 +292,7 @@ test("drains across batches, recovers from mid-batch and pre-stamp crashes, and 
   await expect(
     pruneExpiredSandboxHistory(failOn("set events_pruned_at"), CUTOFF, { now: NOW, rowBatchLimit: 2 }),
   ).rejects.toThrow("crash:set events_pruned_at");
-  const drained = await rowCounts(sql, id);
-  expect([drained?.events, drained?.commands, drained?.runtime_feed, drained?.events_pruned_at]).toEqual([
-    0,
-    0,
-    0,
-    null,
-  ]);
+  expect(await rowCounts(sql, id)).toMatchObject({ events: 0, commands: 0, runtime_feed: 0, events_pruned_at: null });
 
   expect(await pruneExpiredSandboxHistory(sql, CUTOFF, { now: NOW, rowBatchLimit: 2 })).toEqual({
     ...ZERO,
