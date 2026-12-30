@@ -228,14 +228,13 @@ export function createLaunchResolver(
   return resolve;
 }
 
-// Failed-launch cleanup owns a delete lease, even when the launch has already
-// settled. Other operations must resolve their own claim and physical generation.
+// WARNING: A terminal launch has no live lease. Cleanup and stop must fence their own claims and physical generations.
 export function createLaunchCleanupJob(
   sql: Sql,
   jobs: Pick<JobStore, "inspect">,
   adapters: Partial<Record<SandboxPlacementProviderId, JobKind["run"]>>,
   options: Pick<JobKind, "concurrency" | "drain">,
-): JobKind {
+) {
   return {
     concurrency: options.concurrency,
     ...(options.drain ? { drain: () => options.drain!() } : {}),
@@ -252,5 +251,5 @@ export function createLaunchCleanupJob(
       if (!run) throw new Error("Launch cleanup worker is unavailable.");
       return run(job, context);
     },
-  };
+  } satisfies JobKind;
 }

@@ -677,6 +677,17 @@ test.each(["lost reply", "refusal", "bootstrap failure", "enrolled failure", "co
         via: "service",
       });
       await expect(data.sandboxes.assertDeletionAllowed!(sandboxId)).rejects.toThrow("exit is unconfirmed");
+      const cleanup = (await jobs.claim("delete", crypto.randomUUID(), 30, 1))!;
+      await db.query("update jobs set outcome=outcome #- '{evidence,boat_authority}' where kind='launch'");
+      const changed = {
+        ...cleanup,
+        payload: { ...(cleanup.payload as object), boat: { scope: "user", backendId: "other" } },
+      };
+      const boat = { encryptionKey: ENCRYPTION_KEY, open: unsupported };
+      expect(await runFailedModalLaunchDelete(sql, changed, context, undefined, boat)).toEqual({
+        status: "fail",
+        reason: "modal_launch_cleanup_unconfirmed",
+      });
       return;
     }
     await db.query("update credentials set expires_at=now() where id=$1", [account.id]);
@@ -696,18 +707,42 @@ test.each(["lost reply", "refusal", "bootstrap failure", "enrolled failure", "co
       const owner = crypto.randomUUID();
       const cleanup = (await jobs.claim("delete", owner, 30, 1))!;
       let stops = 0;
-      const result = await runFailedModalLaunchDelete(sql, cleanup, context, undefined, async (authorize) => ({
-        create: unsupported,
-        resume: unsupported,
-        stop: unsupported,
-        bootstrap: unsupported,
-        observe: async () => ({ kind: "present", machine, phase: "running" }),
-        async delete(target) {
-          await authorize();
-          expect(target).toMatchObject({ ...machine, scope: "physical-only" });
-          stops++;
+      let ambiguous = true;
+      const worker = createLaunchCleanupJob(
+        sql,
+        jobs,
+        {
+          modal: unsupported,
+          boat: (job, ctx) =>
+            runFailedModalLaunchDelete(sql, job, ctx, undefined, {
+              encryptionKey: ENCRYPTION_KEY,
+              open: async (authorize) => ({
+                create: unsupported,
+                resume: unsupported,
+                stop: unsupported,
+                bootstrap: unsupported,
+                observe: async () => (ambiguous ? { kind: "unknown" } : { kind: "present", machine, phase: "running" }),
+                async delete(target) {
+                  await authorize();
+                  expect(target).toMatchObject({ ...machine, scope: "physical-only" });
+                  stops++;
+                },
+              }),
+            }),
         },
-      }));
+        { concurrency: 1 },
+      );
+      const runCleanup = (job = cleanup) => worker.run(job, { ...context, handoffGeneration: unsupported });
+      for (const boat of [undefined, { scope: "user", backendId: "different" }]) {
+        expect(await runCleanup({ ...cleanup, payload: { ...(cleanup.payload as object), boat } })).toEqual({
+          status: "fail",
+          reason: "modal_launch_cleanup_target_changed",
+        });
+      }
+      expect(await runCleanup()).toEqual({ status: "fail", reason: "modal_launch_cleanup_unconfirmed" });
+      expect(stops).toBe(0);
+      ambiguous = false;
+      const result = await runCleanup();
       await jobs.complete(cleanup, owner, result);
       expect((await db.query("select stopped_at from sandboxes where id=$1", [sandboxId])).rows).toEqual([
         { stopped_at: expect.anything() },
@@ -1923,9 +1958,11 @@ test("a claimed Modal launch requires the admitted owner, generation, App, snaps
 });
 
 test.each(["enrolled", "cancelled"])(
-  "Modal launch (%s) settles after account rotation without provider calls",
+  "Modal launch (%s) settles after account rotation and preserves cleanup obligations",
   async (state) => {
-    const { f, id, jobId, makeRunner, enrolPending } = await modalLaunchFixture(await modalAdmissionFixture());
+    const { f, id, jobId, makeRunner, enrolPending, cleanupEffects } = await modalLaunchFixture(
+      await modalAdmissionFixture(),
+    );
     const first = makeRunner(undefined, f.sql, false);
     await first.reconcileOne(signal);
     await first.drain();
@@ -1953,6 +1990,13 @@ test.each(["enrolled", "cancelled"])(
             { kind: "launch", state: "failed" },
           ],
     );
+    if (state === "cancelled") {
+      const cleanup = makeRunner();
+      expect(await cleanup.reconcileOne(signal)).toBe(true);
+      await cleanup.drain();
+      expect(cleanupEffects().terminations).toBe(1);
+      expect((await f.db.query("select state from jobs where kind='delete'")).rows).toEqual([{ state: "done" }]);
+    }
   },
 );
 
@@ -5208,6 +5252,16 @@ test.each([
   ["wrong cleanup owner", "update jobs set request_owner_id=gen_random_uuid() where kind='delete'"],
   ["wrong cleanup org", "update jobs set org_id=gen_random_uuid() where kind='delete'"],
   ["missing source", "delete from jobs where kind='launch'"],
+  ["missing journal", "update jobs set outcome=outcome #- '{evidence,modal_machine}' where kind='launch'"],
+  [
+    "wrong machine",
+    `update jobs set outcome=jsonb_set(outcome,'{evidence,modal_machine,entry,machineId}','"other"') where kind='launch'`,
+  ],
+  [
+    "ambiguous create",
+    `update jobs set outcome=jsonb_set(outcome,'{evidence,modal_machine,entry,phase}','"creating"') where kind='launch'`,
+  ],
+  ["unrelated deletion", "update jobs set idem_key='other' where kind='delete'"],
   ["successful source", "update jobs set state='done' where kind='launch'"],
   [
     "conflicting source",
@@ -5222,19 +5276,15 @@ test.each([
 ] as const)("failed launch cleanup refuses %s", async (scenario, change) => {
   const { f, id, makeRunner, cleanupEffects } = await failedModalLaunchFixture();
   const stale = scenario === "superseded generation" || scenario === "missing sandbox";
-  if (!stale) await f.db.query(change);
-  const runner = makeRunner(
-    undefined,
-    stale
-      ? {
-          ...f.sql,
-          async transaction(work) {
-            await f.db.query(change);
-            return f.sql.transaction!(work);
-          },
-        }
-      : f.sql,
-  );
+  let changed = false;
+  const runner = makeRunner(undefined, {
+    ...f.sql,
+    async transaction(work) {
+      if (!changed) await f.db.query(change);
+      changed = true;
+      return f.sql.transaction!(work);
+    },
+  });
   expect(await runner.reconcileOne(signal)).toBe(true);
   await runner.drain();
   expect(cleanupEffects()).toEqual({ terminations: 0, cleanupPreparations: 0 });
@@ -5243,6 +5293,49 @@ test.each([
   ]);
   expect(await f.store.claim("delete", crypto.randomUUID(), 30, 1)).toBeUndefined();
   expect((await f.db.query("select id from sandboxes where id=$1 and stopped_at is not null", [id])).rows).toEqual([]);
+});
+
+test("a replacement claim between cleanup lookup and dispatch fences the old worker", async () => {
+  const { f, makeRunner, cleanupEffects } = await failedModalLaunchFixture();
+  const claim = async () => (await f.store.claim("delete", crypto.randomUUID(), 30, 1))!;
+  const original = await claim();
+  const vacate = () => f.db.query("update jobs set lease_until='-infinity' where kind='delete'");
+  const inspect = async (job: Job, owner: string) => {
+    await vacate();
+    const replacement = await claim();
+    expect(replacement.id).toBe(original.id);
+    expect(replacement.lease_epoch).not.toBe(original.lease_epoch);
+    return f.store.inspect(job, owner);
+  };
+  const unexpected = async () => {
+    throw Error("Lost lease reached an adapter");
+  };
+  const worker = createLaunchCleanupJob(f.sql, { inspect }, { modal: unexpected }, { concurrency: 1 });
+  const result = await worker.run(original, { signal, canDispatch: unexpected, handoffGeneration: unexpected });
+  expect(result).toEqual({ status: "fail", reason: "lease_lost" });
+  expect(await f.store.complete(original, original.lease_owner!, result)).toBe(false);
+  await vacate();
+  const successor = makeRunner();
+  expect(await successor.reconcileOne(signal)).toBe(true);
+  await successor.drain();
+  expect(cleanupEffects().terminations).toBe(1);
+});
+
+test.each(["claim", "App"])("Modal cleanup fences a changed %s before termination", async (change) => {
+  const { f, makeRunner, cleanupEffects } = await failedModalLaunchFixture();
+  const runner = makeRunner(async (step) => {
+    if (step !== "machine poll") return;
+    if (change === "App") {
+      await f.db.query("update modal_server_apps set authority_owner_id=gen_random_uuid()");
+    } else {
+      await f.db.query("update jobs set lease_until='-infinity' where kind='delete'");
+      await f.store.claim("delete", crypto.randomUUID(), 30, 1);
+    }
+  });
+  expect(await runner.reconcileOne(signal)).toBe(true);
+  await runner.drain();
+  expect(cleanupEffects()).toEqual({ terminations: 0, cleanupPreparations: 1 });
+  expect((await f.db.query("select stopped_at from sandboxes")).rows).toEqual([{ stopped_at: null }]);
 });
 
 test("failed launch cleanup rechecks source ownership at settlement", async () => {
