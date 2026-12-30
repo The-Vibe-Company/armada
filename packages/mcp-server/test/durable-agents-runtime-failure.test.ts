@@ -280,6 +280,10 @@ test("concurrent events request one stop, yield to the reconciler and settle onc
   expect(await f.liveJobs("stop")).toBe(1);
   expect(await f.actorRow(actor.id)).toMatchObject({ status: "waking", active_sandbox_id: sandbox });
 
+  // Both current writers record the mount. Only the admitted plan can prove a missing historical path.
+  await f.db.query(
+    "update jobs set outcome=outcome #- '{modal_machine,entry,durableVolumeMountPath}' where kind='launch'",
+  );
   const crashed = await f.claim("stop");
   const lost = await f.run(crashed);
   await f.db.query("update jobs set lease_until='-infinity' where id=$1", [crashed.id]);
@@ -351,6 +355,18 @@ test("durable Modal stop refuses unavailable observation and a successor before 
     status: "fail",
     reason: "stop_authority_changed",
   });
+  const mount = async (path: string) =>
+    f.db.query(
+      "update jobs set outcome=jsonb_set(outcome,'{modal_machine,entry,durableVolumeMountPath}',to_jsonb($1::text)) where kind='launch'",
+      [path],
+    );
+  await mount("/wrong");
+  expect((await f.run(job)).status).not.toBe("done");
+  await mount("/data/actor");
+  await f.db.query("update durable_agents set volume_name='replacement'");
+  expect((await f.run(job)).status).not.toBe("done");
+  await f.db.query("update durable_agents set volume_name=$1", [`armada-actor-${actor.id}`]);
+  expect(f.modal.terminations).toBe(0);
   await f.db.query("update jobs set attempts=max_attempts+1 where id=$1", [job.id]);
   await expect(f.run(job)).rejects.toThrow("unavailable");
   expect(f.modal.terminations).toBe(0);

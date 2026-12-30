@@ -3927,7 +3927,7 @@ test("a failed startup receipt cannot replace durable stop intent", async () => 
 });
 
 // Real migrated mailbox/ACK flow protects drain order and lost-revocation-response recovery.
-test("uninstall drains a pre-cutover allocation through stop/delete ACKs before idempotent revocation", async () => {
+async function preCutoverCreate() {
   const placement = { sandboxId: randomUUID(), generation: randomUUID(), expiresAt: Date.UTC(2099, 0, 1) };
   const a = await boundFixture(undefined, placement);
   const requestId = randomUUID();
@@ -3949,6 +3949,56 @@ test("uninstall drains a pre-cutover allocation through stop/delete ACKs before 
   );
   expect(await store.poll(a.hostToken, a.installationId)).toMatchObject({ ...create, requestId });
   await store.complete(a.hostToken, a.installationId, { requestId, outcome: "completed" });
+  return { ...a, requestId };
+}
+
+test("authenticated pre-cutover expiry survives takeover and releases retained output once", async () => {
+  const a = await preCutoverCreate();
+  const route = createDockerHostRoutes(store, async () => ({ ok: false }));
+  const report = async (installationId = a.installationId) =>
+    (
+      await route(
+        new Request("https://armada.example/api/docker-host/results", {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${a.hostToken}`,
+            [DOCKER_HOST_PROTOCOL_HEADER]: String(DOCKER_HOST_PROTOCOL),
+          },
+          body: JSON.stringify({ installationId, requestId: a.requestId, expired: true }),
+        }),
+      )
+    )?.status;
+  expect(await report(randomUUID())).toBe(401);
+  expect(await report()).toBe(503);
+  const jobs = createJobsStore(sql, key);
+  const first = (await jobs.claim("stop", randomUUID(), 30, 1))!;
+  await sql.query("update jobs set lease_until='-infinity' where id=$1", [first.id]);
+  expect(await report()).toBe(503);
+  await runDockerStop(sql, key, a.sandboxId);
+  expect(await report()).toBe(200);
+  expect(await report()).toBe(200);
+  expect(await lifecycle(a.sandboxId)).toMatchObject({
+    status: "stopped",
+    status_reason: "expired",
+    stopped_at: expect.any(Date),
+  });
+  expect(await dockerJournal(a.sandboxId, "docker_expiry_observed")).toHaveLength(1);
+  expect(
+    await store.retainedOutputs(
+      a.hostToken,
+      a.installationId,
+      a.requestId,
+      new Response(await stoppedOutputArchive()).body,
+      new AbortController().signal,
+    ),
+  ).toBe(204);
+  expect((await sql.query("select name from sandbox_outputs where sandbox_id=$1", [a.sandboxId])).rows).toEqual([
+    { name: "late.txt" },
+  ]);
+});
+
+test("uninstall drains a pre-cutover allocation through stop/delete ACKs before idempotent revocation", async () => {
+  const a = await preCutoverCreate();
   expect(await store.unregister(a.hostToken, a.installationId)).toBe(false);
   const stop = await store.poll(a.hostToken, a.installationId, "2.27.0");
   expect(stop?.operation).toBe("stop");
