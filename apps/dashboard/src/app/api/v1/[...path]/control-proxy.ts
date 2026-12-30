@@ -328,6 +328,9 @@ async function forwardRequest(
     headers.set("location", response.headers.get("location")!);
   const contentType = response.headers.get("content-type");
   if (contentType) headers.set("content-type", contentType);
+  const serverRequestId = response.headers.get("x-request-id");
+  if (serverRequestId && UUID.test(serverRequestId) && serverRequestId === serverRequestId.toLowerCase())
+    headers.set("x-request-id", serverRequestId);
   // Preserve the configured Armada upstream's fixed, numeric phase timings.
   const serverTiming = response.headers.get("server-timing");
   if (serverTiming) headers.set("server-timing", serverTiming);
@@ -351,6 +354,16 @@ async function forwardRequest(
   }
   if (eventStream && response.headers.get("x-accel-buffering") === "no") headers.set("x-accel-buffering", "no");
   headers.set("cache-control", sandboxOutputs || eventStream ? "private, no-store" : "no-store");
+  if (
+    response.status >= 400 &&
+    (relative === controlRouteKey(operations.sendPrompt.route) ||
+      relative === controlRouteKey(operations.steerSandbox.route)) &&
+    contentType?.split(";")[0]?.trim().toLowerCase() !== "application/json"
+  ) {
+    await response.body?.cancel().catch(() => {});
+    headers.delete("content-type");
+    return new Response(null, { status: response.status, headers });
+  }
   return new Response(response.body, { status: response.status, headers });
 }
 

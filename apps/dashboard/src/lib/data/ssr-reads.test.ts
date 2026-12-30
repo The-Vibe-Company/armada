@@ -618,6 +618,41 @@ test("conversation reads parallelize queued prompt status on host sandboxes and 
   expect(statusBodies).toEqual([{ id: firstId }]);
 });
 
+test.each([
+  ["send", { promptId: "unverified" }],
+  ["send", { id: firstId, promptId: "p-1", conversationId: "thread", status: "queued", requestId: secondId }],
+  ["steer", { id: firstId, delivery: "restart" }],
+] as const)("%s action leaves malformed success unconfirmed without a second mutation", async (operation, reply) => {
+  const { paths } = mockSandboxRead(sandboxRow({ status: "running" }), "running", () =>
+    Response.json(reply, { status: 202 }),
+  );
+  const form = new FormData();
+  form.set("sandbox", firstId);
+  form.set("prompt", "change direction");
+  form.set(SEND_KEY_FIELD, requestId);
+  const result = await (operation === "send" ? sendToSandbox : steerSandbox)(null, form);
+  expect(result).toEqual({ ok: false, error: expect.stringContaining("before retrying") });
+  expect(isDefiniteComposerRefusal(result)).toBe(false);
+  expect(paths.filter((path) => path.startsWith("/api/v1/"))).toEqual([`/api/v1/sandbox/${operation}`]);
+});
+
+test("an unreadable response to a runtime send never exposes diagnostics or authorizes a resend", async () => {
+  const { paths } = mockSandboxRead(
+    sandboxRow({ status: "running", runtime_transport: "dialout" }),
+    "running",
+    () => new Response("private diagnostics", { headers: { "x-request-id": secondId } }),
+  );
+  const form = new FormData();
+  form.set("sandbox", firstId);
+  form.set("prompt", "go");
+  form.set(SEND_KEY_FIELD, requestId);
+  const result = await sendToSandbox(null, form);
+  expect(result.ok).toBe(false);
+  expect(isDefiniteComposerRefusal(result)).toBe(false);
+  expect(JSON.stringify(result)).not.toContain("private diagnostics");
+  expect(paths.filter((path) => path.startsWith("/api/v1/"))).toEqual(["/api/v1/sandbox/send"]);
+});
+
 test("send, steer and interrupt use 1-RTT REST without revalidating while stop still revalidates", async () => {
   const apiCalls: { path: string; body: Record<string, unknown> }[] = [];
   recordFetch((url, init) => {
@@ -625,8 +660,16 @@ test("send, steer and interrupt use 1-RTT REST without revalidating while stop s
     if (url.pathname === "/rest/v1/rpc/sandbox_detail_status") return Response.json("running");
     if (url.pathname.startsWith("/api/v1/")) {
       apiCalls.push({ path: url.pathname, body: JSON.parse(String(init?.body)) });
-      if (url.pathname === "/api/v1/sandbox/send") return Response.json({ id: firstId, promptId: "p-1" });
-      if (url.pathname === "/api/v1/sandbox/steer") return Response.json({ id: firstId, delivery: "in-place" });
+      if (url.pathname === "/api/v1/sandbox/send")
+        return Response.json({ id: firstId, promptId: "p-1", conversationId: "c-1", status: "running" });
+      if (url.pathname === "/api/v1/sandbox/steer")
+        return Response.json({
+          id: firstId,
+          promptId: "pr_1",
+          conversationId: "c_1",
+          delivery: "in-place",
+          mode: "steer",
+        });
       if (url.pathname === "/api/v1/sandbox/interrupt") return Response.json({ id: firstId, interrupted: true });
       if (url.pathname === "/api/v1/sandbox/exec")
         return Response.json({ id: firstId, stdout: "ok", stderr: "", exitCode: 0, timedOut: false, truncated: false });
@@ -1096,8 +1139,14 @@ test("direct server actions, relay tickets and SandboxAttention refuse durable/u
 
   const okReplies: Record<string, unknown> = {
     "/api/v1/sandbox/exec": { id: firstId, stdout: "ok", stderr: "", exitCode: 0, timedOut: false, truncated: false },
-    "/api/v1/sandbox/send": { id: firstId, promptId: "p-2" },
-    "/api/v1/sandbox/steer": { id: firstId, delivery: "in-place" },
+    "/api/v1/sandbox/send": { id: firstId, promptId: "p-2", conversationId: "thread", status: "running", requestId },
+    "/api/v1/sandbox/steer": {
+      id: firstId,
+      promptId: "pr_1",
+      conversationId: "c_1",
+      delivery: "in-place",
+      mode: "steer",
+    },
     "/api/v1/sandbox/interrupt": { id: firstId, interrupted: true },
     [`/api/v1/sandboxes/${firstId}/relay-ticket`]: { ticket: "t", wsUrl: "wss://relay.test", expiresAt: timestamp },
   };

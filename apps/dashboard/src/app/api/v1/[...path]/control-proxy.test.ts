@@ -34,6 +34,54 @@ test("forwards allowed control paths with the bearer and preserves status/body",
   expect(seen[0]?.headers.get("authorization")).toBe("Bearer masked");
 });
 
+test("the proxy returns only the server's validated request ID on success and refusal", async () => {
+  process.env.ARMADA_MCP_URL = "https://armada.test/mcp";
+  const serverId = "cccc3333-3333-4333-8333-333333333333";
+  const callerId = "aaaa1111-1111-4111-8111-111111111111";
+  const send = (status: number, requestId?: string) =>
+    forwardControl(
+      new Request("https://dashboard.test/api/v1/sandbox/send", {
+        method: "POST",
+        headers: { authorization: "Bearer masked", "x-request-id": callerId },
+        body: JSON.stringify({ request_id: callerId }),
+      }),
+      ["sandbox", "send"],
+      async (_, init) => {
+        expect(new Headers(init.headers).has("x-request-id")).toBe(false);
+        const headers = new Headers();
+        if (requestId) headers.set("X-Request-Id", requestId);
+        if (status === 502) return new Response("private proxy diagnostics", { status, headers });
+        return Response.json(
+          status === 200
+            ? { id: "sandbox", requestId: callerId, promptId: "native", conversationId: "thread", status: "queued" }
+            : { error: { code: "conflict", message: "Conflict." } },
+          { status, headers },
+        );
+      },
+    );
+  for (const status of [200, 409]) {
+    const response = await send(status, serverId);
+    expect(response.status).toBe(status);
+    expect(response.headers.get("x-request-id")).toBe(serverId);
+    expect(await response.json()).toMatchObject(
+      status === 200 ? { requestId: callerId } : { error: { code: "conflict" } },
+    );
+  }
+  const outage = await send(502, serverId);
+  expect(outage.status).toBe(502);
+  expect(outage.headers.get("x-request-id")).toBe(serverId);
+  expect(await outage.text()).not.toContain("private proxy diagnostics");
+  for (const invalid of [
+    undefined,
+    serverId.toUpperCase(),
+    "private diagnostics",
+    `${serverId}, ${callerId}`,
+    `${serverId}x`,
+  ]) {
+    expect((await send(409, invalid)).headers.has("x-request-id")).toBe(false);
+  }
+});
+
 test("DELETE proxy forwards only the authenticated sandbox deletion shape and organization scope and replay ID", async () => {
   process.env.ARMADA_MCP_URL = "https://armada.test/mcp";
   const id = "11111111-1111-4111-8111-111111111111";

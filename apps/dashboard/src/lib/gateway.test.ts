@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import type { SendResult, SteerResult } from "@armada/core/contract";
 import { ControlError, createControlClient } from "./control.ts";
 import { GatewayError, sandboxGateway } from "./gateway.ts";
 
@@ -97,37 +98,95 @@ describe("gateway", () => {
     });
   });
 
-  test("send, steer, interrupt, stop, exec and status each make one 1-RTT REST call", async () => {
+  const id = "aaaa1111-1111-4111-8111-111111111111";
+  const requestId = "bbbb2222-2222-4222-8222-222222222222";
+  const receipt = {
+    id,
+    requestId,
+    promptId: "native",
+    conversationId: "thread",
+    status: "queued",
+  } satisfies SendResult;
+  const steer = {
+    id,
+    promptId: "active",
+    conversationId: "thread",
+    delivery: "restart",
+    mode: null,
+  } satisfies SteerResult;
+
+  test("send accepts the normalized receipt and keeps the send key separate from HTTP correlation", async () => {
+    const { calls, sandbox } = restServer(() =>
+      Response.json(receipt, { headers: { "x-request-id": "cccc3333-3333-4333-8333-333333333333" } }),
+    );
+    const result = await sandbox.send(id.toUpperCase(), "go", { reasoning_effort: "high" }, requestId.toUpperCase());
+    expect(result).toEqual(receipt);
+    expect(calls).toMatchObject([
+      {
+        method: "POST",
+        url: "https://mcp.example/api/v1/sandbox/send",
+        body: { id: id.toUpperCase(), prompt: "go", reasoning_effort: "high", request_id: requestId.toUpperCase() },
+      },
+    ]);
+    expect(calls[0]?.headers.has("x-request-id")).toBe(false);
+  });
+
+  test("send accepts a generated request ID or a receipt without one", async () => {
+    const running = { id, promptId: "pr_2", conversationId: "c_1", status: "running" } satisfies SendResult;
+    const { calls, sandbox } = restServer(({ body }) =>
+      Response.json((body as { request_id?: string }).request_id ? running : receipt),
+    );
+    expect(await sandbox.send(id, "first")).toEqual(receipt);
+    expect(await sandbox.send(id, "again", {}, requestId)).toEqual(running);
+    expect(calls.map(({ body }) => body)).toEqual([
+      { id, prompt: "first" },
+      { id, prompt: "again", request_id: requestId },
+    ]);
+  });
+
+  test.each([
+    ["missing status", { ...receipt, status: undefined }],
+    ["missing conversation", { ...receipt, conversationId: undefined }],
+    ["unknown status", { ...receipt, status: "sent" }],
+    ["wrong sandbox", { ...receipt, id: requestId }],
+    ["wrong request", { ...receipt, requestId: id }],
+    ["steer", steer],
+    ["unreadable", null],
+  ] as const)("send leaves delivery unconfirmed after one call (%s)", async (_, body) => {
+    const { calls, sandbox } = restServer(() => (body ? Response.json(body) : new Response("private diagnostics")));
+    await expect(sandbox.send(id, "go", {}, requestId)).rejects.toMatchObject({
+      name: "GatewayError",
+      code: "outcome_unknown",
+      message: expect.not.stringContaining("private diagnostics"),
+    });
+    expect(calls).toHaveLength(1);
+  });
+
+  test("steer confirms a restart with nullable mode on its own route", async () => {
+    const { calls, sandbox } = restServer(() => Response.json(steer));
+    expect(await sandbox.steer(id, "use the fixture")).toEqual(steer);
+    expect(calls.map(({ method, url, body }) => ({ method, url, body }))).toEqual([
+      { method: "POST", url: "https://mcp.example/api/v1/sandbox/steer", body: { id, text: "use the fixture" } },
+    ]);
+  });
+
+  test.each([
+    ["send", receipt],
+    ["wrong sandbox", { ...steer, id: requestId }],
+    ["missing mode", { ...steer, mode: undefined }],
+  ] as const)("steer leaves delivery unconfirmed after one call (%s)", async (_, body) => {
+    const { calls, sandbox } = restServer(() => Response.json(body));
+    await expect(sandbox.steer(id, "go")).rejects.toMatchObject({ name: "GatewayError", code: "outcome_unknown" });
+    expect(calls).toHaveLength(1);
+  });
+
+  test("interrupt, stop, exec and status each make one 1-RTT REST call", async () => {
     const { calls, sandbox } = restServer(() => Response.json({ ok: true }));
-    await sandbox.send("sandbox-9", "go", { reasoning_effort: "high" });
-    await sandbox.send("sandbox-9", "first");
-    await sandbox.send("sandbox-9", "again", {}, "request-1");
-    await sandbox.steer("sandbox-9", "use the fixture");
     await sandbox.interrupt("sandbox-9");
     await sandbox.stop("sandbox-9");
     await sandbox.exec("sandbox-9", "git status", 30);
     await sandbox.status("sandbox-9", "request-1");
     expect(calls.map(({ method, url, body }) => ({ method, url, body }))).toEqual([
-      {
-        method: "POST",
-        url: "https://mcp.example/api/v1/sandbox/send",
-        body: { id: "sandbox-9", prompt: "go", reasoning_effort: "high" },
-      },
-      {
-        method: "POST",
-        url: "https://mcp.example/api/v1/sandbox/send",
-        body: { id: "sandbox-9", prompt: "first" },
-      },
-      {
-        method: "POST",
-        url: "https://mcp.example/api/v1/sandbox/send",
-        body: { id: "sandbox-9", prompt: "again", request_id: "request-1" },
-      },
-      {
-        method: "POST",
-        url: "https://mcp.example/api/v1/sandbox/steer",
-        body: { id: "sandbox-9", text: "use the fixture" },
-      },
       {
         method: "POST",
         url: "https://mcp.example/api/v1/sandbox/interrupt",
