@@ -7,6 +7,7 @@ import { expect, spyOn, test } from "bun:test";
 import { encryptSecret } from "@armada/core/server";
 import { SQL } from "bun";
 import { retainedSandbox, sandbox } from "../../provider-boat/test/support.ts";
+import { callRestSend } from "../src/control-tool-routes.ts";
 import { createSqlData } from "../src/data.ts";
 import { createJobsRunner } from "../src/jobs/runner.ts";
 import { createStopJob } from "../src/jobs/stop.ts";
@@ -164,7 +165,7 @@ test("real Bun.SQL bigint reads complete runtime send and shared stop", async ()
         },
       };
       expect((await data.sandboxes.get(id))?.lifecycleGeneration).toBe(2);
-      expect(await callSharedTool(context, "send", { id, prompt: "continue", request_id: requestId })).toMatchObject({
+      expect(await callRestSend(context, { id, prompt: "continue", request_id: requestId })).toMatchObject({
         id,
         requestId,
         runtime: { kind: "armada", epoch },

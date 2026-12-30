@@ -22,6 +22,7 @@ import {
 import { createTurnExecutor, dispatchTurn } from "./account-turn-execute.ts";
 import { createAccountTurnQueue } from "./account-turn-queue.ts";
 import type { Caller } from "./caller.ts";
+import { callRestSend } from "./control-tool-routes.ts";
 import { createSqlData, type SandboxView } from "./data.ts";
 import { createJobsRunner, type Job } from "./jobs/runner.ts";
 import { createJobsStore } from "./jobs/store.ts";
@@ -249,7 +250,7 @@ function sendFixture(actor = caller, turns = queue) {
     },
     logError() {},
   };
-  return { context, calls, send: (input: RuntimeFollowupInput) => callSharedTool(context, "send", { ...input }) };
+  return { context, calls, send: (input: RuntimeFollowupInput) => callRestSend(context, { ...input }) };
 }
 
 function sharedRunner(send: DispatchTurn) {
@@ -1027,10 +1028,10 @@ test("a send ineligible for the account queue reaches Docker directly and still 
   } as unknown as ToolContext;
   await sql.query("update sandboxes set provider='docker',credential_id=null where id=$1", [input.id]);
   try {
-    const direct = await callSharedTool(context, "send", input);
+    const direct = await callRestSend(context, input);
     expect(sandboxOperations.sendPrompt.output.parse(direct)).toEqual(receipt);
     expect(delivered).toEqual([{ actor: caller, name: "send", args: input }]);
-    await expect(callSharedTool(context, "send", { ...input, request_id: requests[1] })).rejects.toMatchObject({
+    await expect(callRestSend(context, { ...input, request_id: requests[1] })).rejects.toMatchObject({
       code: "internal",
       message: "Output validation error for tool send.",
     });
@@ -1138,7 +1139,7 @@ test("queued public receipts remain usable across server reads, evidence, outcom
       throw Error("No real waits");
     },
   } as unknown as import("./tools.ts").ToolContext;
-  const queued = sandboxOperations.sendPrompt.output.parse(await callSharedTool(context, "send", input));
+  const queued = sandboxOperations.sendPrompt.output.parse(await callRestSend(context, input));
   expect(queued).toEqual({
     id: input.id,
     requestId: input.request_id,
@@ -1147,9 +1148,9 @@ test("queued public receipts remain usable across server reads, evidence, outcom
     status: "queued",
     statusMessage: "Prompt accepted; waiting for sandbox dispatch, not an account slot.",
   });
-  expect(await callSharedTool(context, "send", input)).toEqual(queued);
+  expect(await callRestSend(context, input)).toEqual(queued);
   const refuseChanged = () =>
-    expect(callSharedTool(context, "send", { ...input, prompt: "changed instruction" })).rejects.toMatchObject({
+    expect(callRestSend(context, { ...input, prompt: "changed instruction" })).rejects.toMatchObject({
       code: "conflict",
       message: "Reuse the original request_id and identical input.",
     });
@@ -1184,7 +1185,7 @@ test("queued public receipts remain usable across server reads, evidence, outcom
   await dispatch();
   expect(dispatched).toEqual([{ actor: caller, name: "send", args: input, current: true }]);
   await refuseChanged();
-  expect(await callSharedTool(context, "send", input)).toEqual({
+  expect(await callRestSend(context, input)).toEqual({
     ...turnReceipt(input, "actual_docker_prompt"),
     status: "finished",
   });
@@ -1199,7 +1200,7 @@ test("queued public receipts remain usable across server reads, evidence, outcom
   ).toMatchObject({ settled: true, timedOut: false, prompt: { promptId: input.request_id, state: "finished" } });
   expect(routedPrompts).toEqual([undefined, undefined, "actual_docker_prompt", "actual_docker_prompt"]);
   // A second queued turn proves history is not projected using only the latest alias.
-  await callSharedTool(context, "send", { ...input, request_id: requests[1], prompt: "second queued instruction" });
+  await callRestSend(context, { ...input, request_id: requests[1], prompt: "second queued instruction" });
   await dispatch();
   const expectedIds = [requests[0]!, requests[1]!, "unmapped_native"];
   const logs = (await callSharedTool(context, "logs", { id: input.id })) as {

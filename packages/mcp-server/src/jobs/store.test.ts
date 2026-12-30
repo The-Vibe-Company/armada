@@ -33,6 +33,7 @@ import { createTurnExecutor } from "../account-turn-execute.ts";
 import { createAccountTurnQueue } from "../account-turn-queue.ts";
 import type { Caller } from "../caller.ts";
 import { readLogs } from "../control-logs.ts";
+import { callRestSend } from "../control-tool-routes.ts";
 import { createSqlData } from "../data.ts";
 import { createGoldenRuntimeEnvironment } from "../golden-runtime-environment.ts";
 import { launchRoute } from "../launch-control.ts";
@@ -4199,7 +4200,7 @@ test("enrolled Modal launch jobs report and settle turns from the runtime journa
   });
   expect(await callSharedTool(context, "status", { id, recorded: true })).toMatchObject({ status: "starting" });
   const followup = { id, request_id: crypto.randomUUID(), prompt: "Follow up during setup" };
-  expect(await callSharedTool(context, "send", followup)).toMatchObject({ status: "queued" });
+  expect(await callRestSend(context, followup)).toMatchObject({ status: "queued" });
   expect(await callSharedTool(context, "status", { id, prompt_id: followup.request_id })).toMatchObject({
     status: "starting",
     settled: false,

@@ -1,11 +1,15 @@
 import { sandboxOperations } from "@armada/core/contract";
 import { VaultError } from "@armada/core/server";
+import { requireSendResult } from "./account-turn-execute.ts";
+import { admitTurn } from "./account-turn-queue.ts";
 import { scopedOrg, selectedCaller } from "./control-caller.ts";
 import { optional, UUID } from "./control-input.ts";
 import { exposedSecrets, launchCredentials } from "./launch-credentials.ts";
 import { measureRequestPhase } from "./request-timing.ts";
 import { type ControlRouteContext, defineRoutes } from "./routes.ts";
-import { callSharedTool } from "./tool-api.ts";
+import { boundedSandboxCall } from "./sandbox-call.ts";
+import { refuseConversationSelector } from "./sandbox-conversation.ts";
+import { callSharedTool, restToolFailure, validatedToolInput } from "./tool-api.ts";
 import type { ToolContext } from "./tools.ts";
 
 export const sandboxToolRoutes = defineRoutes(
@@ -18,6 +22,24 @@ export const sandboxToolRoutes = defineRoutes(
         {
           methods: [operation.route.method],
           handler: async (context: ControlRouteContext) => {
+            if (operation === sandboxOperations.sendPrompt) {
+              const { options, caller, body } = context;
+              if (!options.data || !options.providers)
+                throw new VaultError("unavailable", "Sandbox control is not configured.");
+              const scoped = await selectedCaller(options, caller, optional(body, "org"));
+              return callRestSend(
+                {
+                  caller: scoped,
+                  data: options.data(scoped),
+                  now: options.now ?? (() => new Date()),
+                  ...(options.runtimeSend ? { runtimeSend: options.runtimeSend } : {}),
+                  ...(options.accountTurns ? { accountTurns: options.accountTurns } : {}),
+                  ...(options.dockerControls ? { dockerControls: options.dockerControls } : {}),
+                  measure: (phase, work) => measureRequestPhase(options.timing, phase, work),
+                },
+                body,
+              );
+            }
             const parsed = operation.input.body.safeParse(context.body);
             if (operation.toolName === "stop" && parsed.success && context.request)
               context.options.configureStopRequest?.(context.request);
@@ -33,6 +55,30 @@ export const sandboxToolRoutes = defineRoutes(
     }),
   ),
 );
+
+export async function callRestSend(
+  context: Parameters<typeof admitTurn>[0] & Pick<ToolContext, "measure" | "logError">,
+  body: Record<string, unknown>,
+) {
+  try {
+    refuseConversationSelector(body);
+  } catch (error) {
+    throw restToolFailure(error, "send", context.logError);
+  }
+  const measure: NonNullable<ToolContext["measure"]> = context.measure ?? ((_phase, work) => work());
+  return measure("tool_call", () =>
+    boundedSandboxCall(async () => {
+      const input = validatedToolInput("send", sandboxOperations.sendPrompt.input.body.safeParse(body));
+      try {
+        const result = await admitTurn(context, input);
+        requireSendResult(result, input);
+        return result;
+      } catch (error) {
+        throw restToolFailure(error, "send", context.logError);
+      }
+    }),
+  );
+}
 
 export async function sandboxToolContext(
   { route, caller, body, options, request }: ControlRouteContext,
@@ -59,7 +105,6 @@ export async function sandboxToolContext(
       ? { sandboxBillingAccount: (id: string) => options.sandboxBillingAccount!(scopedCaller, id) }
       : {}),
     ...(options.dockerControls ? { dockerControls: options.dockerControls } : {}),
-    ...(options.runtimeSend ? { runtimeSend: options.runtimeSend } : {}),
     ...(options.runtimeStopCheckpoint ? { runtimeStopCheckpoint: options.runtimeStopCheckpoint } : {}),
     ...(options.accountTurns ? { accountTurns: options.accountTurns } : {}),
     ...(options.connections ? { connections: options.connections } : {}),

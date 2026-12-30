@@ -3,7 +3,7 @@ import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import type * as z from "zod";
 import { validateLogPagination } from "./event-pagination.ts";
 import { checkSandboxControl } from "./sandbox-control-refusal.ts";
-import { ResumeTurnDeferred, ToolError } from "./tool-error.ts";
+import { ToolError } from "./tool-error.ts";
 import { errorResult } from "./tool-failure.ts";
 import type { ToolContext } from "./tools.ts";
 
@@ -82,7 +82,7 @@ export function createToolRegistration(context: ToolContext, surface: "mcp" | "r
           if (queued && "nativePromptId" in queued) input.prompt_id = queued.nativePromptId;
         }
         if (name === "logs") validateLogPagination(args as Record<string, unknown>);
-        const routed = ["send", "status", "wait"].includes(name)
+        const routed = ["status", "wait"].includes(name)
           ? undefined
           : await context.dockerControls?.invoke(caller, name, args);
         const raw = routed?.handled ? routed.result : await run(args);
@@ -124,7 +124,6 @@ export function createToolRegistration(context: ToolContext, surface: "mcp" | "r
           content: [{ type: "text", text: JSON.stringify(raw) }],
         };
       } catch (error) {
-        if (name === "send" && error instanceof ResumeTurnDeferred) throw error;
         context.onLocalToolError?.(error);
         return errorResult(error, name, context.logError ?? ((line) => console.error(line)));
       }

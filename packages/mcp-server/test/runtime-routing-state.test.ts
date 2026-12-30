@@ -1,11 +1,11 @@
 import { expect, test } from "bun:test";
 import { createSqlVaultStore, type Provider, type ProviderTarget, type Sql } from "@armada/core/server";
 import { insertSandboxFixture } from "../../core/test/sandbox.fixture.ts";
+import { callRestSend } from "../src/control-tool-routes.ts";
 import { createSqlData } from "../src/data.ts";
 import { dispatchGitHubRestControl } from "../src/github-rest-controls.ts";
 import { providerRegistry } from "../src/http.ts";
 import { createMcpSandboxProviderResolver } from "../src/mcp-sandbox-provider.ts";
-import { callSharedTool } from "../src/tool-api.ts";
 import type { ToolContext } from "../src/tools.ts";
 import { rowOnlyDatabase } from "./row-only-database.ts";
 import { ENCRYPTION_KEY } from "./support.ts";
@@ -187,7 +187,7 @@ test("registry and active/historical SQL resolvers preserve immutable runtime ch
       throw Error("must not wait");
     },
   };
-  await expect(callSharedTool(context, "send", { id: record.id, prompt: "no" })).rejects.toMatchObject({
+  await expect(callRestSend(context, { id: record.id, prompt: "no" })).rejects.toMatchObject({
     code: "unsupported",
   });
   await expect(dispatchGitHubRestControl(context, "github/refresh", { id: record.id })).rejects.toMatchObject({

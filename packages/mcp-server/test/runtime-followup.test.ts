@@ -15,13 +15,13 @@ import { createTurnDispatchJob } from "../src/account-turn-dispatch.ts";
 import { dispatchTurn } from "../src/account-turn-execute.ts";
 import { createAccountTurnQueue } from "../src/account-turn-queue.ts";
 import { UNCERTAIN_DISPATCH_MESSAGE } from "../src/account-turn-recovery.ts";
+import { callRestSend } from "../src/control-tool-routes.ts";
 import { createSqlData } from "../src/data.ts";
 import { createJobsRunner } from "../src/jobs/runner.ts";
 import { createJobsStore } from "../src/jobs/store.ts";
 import { createRuntimeFollowup, RuntimeFollowupConflict } from "../src/runtime-followup.ts";
 import { createRuntimeGitHub } from "../src/runtime-github.ts";
 import { RuntimeReconciliationConflict } from "../src/runtime-reconciliation-conflict.ts";
-import { callSharedTool } from "../src/tool-api.ts";
 import { rowOnlyDatabase } from "./row-only-database.ts";
 import { configureRuntimeFixture, runtimeFixture as fixture, scopedRuntimeFixture } from "./runtime.fixture.ts";
 import { ENCRYPTION_KEY } from "./support.ts";
@@ -61,10 +61,10 @@ describe.each([
       ...(provider === "boat" ? { model: original.model, reasoning_effort: original.reasoningEffort } : {}),
     };
     if (provider === "modal")
-      await expect(callSharedTool(f.context, "send", { ...input, model: original.model })).rejects.toThrow(
+      await expect(callRestSend(f.context, { ...input, model: original.model })).rejects.toThrow(
         "Runtime follow-up uses the launch model and effort.",
       );
-    const receipt = sandboxOperations.sendPrompt.output.parse(await callSharedTool(f.context, "send", input));
+    const receipt = sandboxOperations.sendPrompt.output.parse(await callRestSend(f.context, input));
     expect(receipt).toEqual({
       id: f.row.id,
       requestId: input.request_id,
@@ -74,13 +74,13 @@ describe.each([
       runtime: { kind: "armada", epoch: f.active.epoch },
     });
     expect(receipt.promptId).not.toBe(f.first.promptId);
-    const next = sandboxOperations.sendPrompt.output.parse(await callSharedTool(f.context, "send", f.input("another")));
+    const next = sandboxOperations.sendPrompt.output.parse(await callRestSend(f.context, f.input("another")));
     expect(f.starts).toEqual([undefined, "native-thread", "native-thread"]);
-    expect(await callSharedTool(f.context, "send", input)).toEqual(receipt);
+    expect(await callRestSend(f.context, input)).toEqual(receipt);
     if (provider === "boat")
-      expect(
-        await callSharedTool(f.context, "send", { ...input, model: undefined, reasoning_effort: undefined }),
-      ).toEqual(receipt);
+      expect(await callRestSend(f.context, { ...input, model: undefined, reasoning_effort: undefined })).toEqual(
+        receipt,
+      );
     const row = (await createSqlData(f.sql)(f.caller).sandboxes.get(f.row.id))!;
     expect(row.taskPromptId).toBe(next.promptId);
     expect(row.lifecycleGeneration).toBe(originalGeneration);
@@ -113,7 +113,7 @@ test("uncertain send reconciles the same durable identity/lease; changed input a
     const accepted = { request_id: commandId, epoch: f.active.epoch, accepted_prompt_id: promptId, replied: true };
     expect(await evidence()).toEqual([{ ...accepted, activity_lease_id: input.request_id, task_prompt_id: null }]);
     const context = { ...f.context, runtimeSend: createRuntimeFollowup(f.sql, ENCRYPTION_KEY, f.bridge) };
-    const recovered = sandboxOperations.sendPrompt.output.parse(await callSharedTool(context, "send", input));
+    const recovered = sandboxOperations.sendPrompt.output.parse(await callRestSend(context, input));
     expect(recovered).toEqual({
       id: input.id,
       requestId: input.request_id,
@@ -122,10 +122,10 @@ test("uncertain send reconciles the same durable identity/lease; changed input a
       status: "running",
       runtime: { kind: "armada", epoch: f.active.epoch },
     });
-    await expect(callSharedTool(context, "send", { ...input, prompt: "different" })).rejects.toMatchObject({
+    await expect(callRestSend(context, { ...input, prompt: "different" })).rejects.toMatchObject({
       code: "outcome_unknown",
     });
-    expect(await callSharedTool(context, "send", input)).toEqual(recovered);
+    expect(await callRestSend(context, input)).toEqual(recovered);
     expect(await evidence()).toEqual([{ ...accepted, activity_lease_id: null, task_prompt_id: promptId }]);
     expect(f.starts).toEqual([undefined, "native-thread"]);
     for (const extra of [
@@ -865,14 +865,14 @@ test("an explicit send after an uncertain Modal launch opens one conversation wi
 
     const context = { ...f.context, accountTurns: queue };
     const next = f.input("explicit replacement");
-    await expect(callSharedTool(context, "send", initial)).rejects.toMatchObject({ code: "conflict" });
-    expect(await callSharedTool(context, "send", next)).toMatchObject({ status: "queued", requestId: next.request_id });
+    await expect(callRestSend(context, initial)).rejects.toMatchObject({ code: "conflict" });
+    expect(await callRestSend(context, next)).toMatchObject({ status: "queued", requestId: next.request_id });
     expect(await dispatch()).toBe(true);
     const conversationId = `first_${next.request_id}`;
     const prompts = f.journal.prompts();
     expect(prompts).toMatchObject([{ conversationId, request: { text: next.prompt } }]);
     const { promptId } = prompts[0]!;
-    expect(await callSharedTool(context, "send", next)).toMatchObject({
+    expect(await callRestSend(context, next)).toMatchObject({
       requestId: next.request_id,
       conversationId,
       promptId,

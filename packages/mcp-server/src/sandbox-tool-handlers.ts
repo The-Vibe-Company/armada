@@ -1,6 +1,7 @@
 import { sandboxOperations } from "@armada/core/contract";
 import { LaunchError, redact, type SandboxStatus, VaultError } from "@armada/core/server";
 import * as z from "zod";
+import { requireSendResult } from "./account-turn-execute.ts";
 import { admitTurn } from "./account-turn-queue.ts";
 import { CREDENTIAL_BINDING_GUIDANCE } from "./credential-binding.ts";
 import type { SandboxView, ServerSandboxPatch } from "./data.ts";
@@ -104,8 +105,6 @@ export function configureTools(
     await data.sandboxes.reportTaskOutcome(args.id, found.taskPromptId!, args.outcome, found.lifecycleGeneration);
     return { id: args.id, taskOutcome: args.outcome };
   });
-
-  const sendTool = tool("send", sandboxOperations.sendPrompt.tool, (args) => admitTurn(context, args), true);
 
   const steerTool = tool(
     "steer",
@@ -312,7 +311,7 @@ export function configureTools(
 
   if (surface === "mcp") {
     const { sendPrompt, sandboxStatus, stopSandbox } = sandboxOperations;
-    const { mcpBranch: sendBranch } = sendPrompt;
+    const { mcpBranch: sendBranch, tool: sendTool } = sendPrompt;
     const { mcpBranch: statusBranch } = sandboxStatus;
     const { mcpBranch: stopBranch } = stopSandbox;
     const branchHandlers = { steerSandbox: steerTool, waitSandbox: waitTool, interruptSandbox: interruptTool };
@@ -326,9 +325,6 @@ export function configureTools(
         description: sendTool.description,
         input: z.looseObject({
           ...sendTool.input,
-          request_id: sendTool.input.request_id.describe(
-            "Request UUID. Reuse it with identical input after uncertain delivery.",
-          ),
           [sendBranch.flag]: z
             .boolean()
             .optional()
@@ -344,13 +340,21 @@ export function configureTools(
       async ({ [sendBranch.flag]: shouldSteer, id, prompt, request_id, model, reasoning_effort, ...extra }) => {
         try {
           refuseConversationSelector(extra);
+          if (shouldSteer) {
+            if (model !== undefined || reasoning_effort !== undefined)
+              return invalidToolInput("send", "Model and effort overrides require a new turn.");
+            const result = await steer.invoke({ id, text: prompt, request_id });
+            if (!result.isError && !sandboxOperations.steerSandbox.output.safeParse(result.structuredContent).success)
+              throw new ToolError("internal", "Output validation error for tool steer.");
+            return result;
+          }
+          const input = { id, prompt, request_id, model, reasoning_effort };
+          const result = await admitTurn(context, input);
+          requireSendResult(result, input);
+          return { structuredContent: result, content: [{ type: "text", text: JSON.stringify(result) }] };
         } catch (error) {
           return errorResult(error, "send", context.logError ?? console.error);
         }
-        if (!shouldSteer) return sendTool.invoke({ id, prompt, request_id, model, reasoning_effort });
-        if (model !== undefined || reasoning_effort !== undefined)
-          return invalidToolInput("send", "Model and effort overrides require a new turn.");
-        return steer.invoke({ id, text: prompt, request_id });
       },
     );
 
