@@ -20,7 +20,7 @@ import { preservationView } from "@/lib/outcome";
 import { readAttentionTurn, sandboxAttention, type TurnSummary } from "@/lib/sandbox-attention";
 import { createClient } from "@/lib/supabase/server";
 
-/** Bounded, authorized event reads; the highest-priority recovery owns the single banner. */
+/** The highest-priority recovery owns the single banner. */
 export async function SandboxAttention({
   sandbox,
   viewer,

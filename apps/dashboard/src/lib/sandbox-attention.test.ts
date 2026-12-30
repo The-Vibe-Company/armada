@@ -1,5 +1,9 @@
 import { describe, expect, test } from "bun:test";
-import type { ChatEvent } from "./events.ts";
+import { buildEventPage, dedupeEvents } from "@armada/core";
+import { MAX_LOG_PAGES, readLogsOperation } from "@armada/core/contract";
+import { createControlClient } from "./control.ts";
+import { type ChatEvent, parseEventPage } from "./events.ts";
+import { sandboxGateway } from "./gateway.ts";
 import { outcomeView } from "./outcome.ts";
 import {
   attentionOf,
@@ -321,6 +325,13 @@ describe("authorized attention history", () => {
     hasMore: false,
     events: [interrupted],
   };
+  test("an empty archive is conclusive without a cursor", async () => {
+    const turn = await readAttentionTurn(
+      async () => ({ source: "armada-runtime", events: [], hasMore: false, cursor: null }),
+      box,
+    );
+    expect(turn).toEqual(summarizeEvents([]));
+  });
   test("a damaged page cannot justify resend", async () => {
     for (const damage of [
       { hasMore: undefined },
@@ -330,6 +341,23 @@ describe("authorized attention history", () => {
       { cursor: "ar1_other_2" },
       { olderCursor: undefined },
       { olderCursor: "ar1_box_3" },
+      { olderCursor: "ar1_box_2" },
+      { olderCursor: "ar1_box_0" },
+      { cursor: "ar1_box_501" },
+      { events: [interrupted, interrupted] },
+      { events: [{ ...interrupted, text: "Resume… [truncated]" }] },
+      { events: [interrupted, { id: "m", at: 2, kind: "message", text: "text", tools: [] }] },
+      { events: [interrupted, { id: "m", at: 2, kind: "message", text: "text", partial: true, tools: [null] }] },
+      { events: [interrupted, { id: "m", at: 2, kind: "other", type: "context_truncated" }] },
+      { threadStatus: { status: "stopped", statusMessage: null, prompt: null, usage: null } },
+      {
+        threadStatus: {
+          status: "ready",
+          statusMessage: null,
+          prompt: { state: "queued", conversationId: "current" },
+          usage: null,
+        },
+      },
       { error: "refused" },
       { events: [interrupted, { ...interrupted, id: "other", status: "unknown" }] },
       { events: [interrupted, { ...interrupted, id: "other", conversationId: 1 }] },
@@ -338,5 +366,255 @@ describe("authorized attention history", () => {
       const turn = await readAttentionTurn(async () => ({ ...valid, ...damage }), box);
       expect(sandboxAttention(box, turn, NOW).resend).toBeNull();
     }
+  });
+  const queued = { ...interrupted, id: "q", promptId: "b", text: "Next", status: "queued" } satisfies ChatEvent;
+  function notes(count: number, size = 0) {
+    return Array.from({ length: count }, (_, i) => ({
+      kind: "other" as const,
+      at: 2,
+      id: String(i),
+      type: "note",
+      data: "x".repeat(size),
+    }));
+  }
+
+  function reader(events: ChatEvent[], append: ChatEvent[] = []) {
+    const rows = events.map((event, i) => ({ cursor: `ar1_box_${i + 1}`, event }));
+    const cost = { requests: 0, pages: 0, inspected: 0, bytes: 0 };
+    const fetcher = async (url: RequestInfo | URL, init?: RequestInit) => {
+      const request = new Request(url, init);
+      expect(new URL(request.url).pathname).toBe("/api/v1/logs/read");
+      expect(request.headers.has("authorization")).toBe(true);
+      const read = readLogsOperation.input.body.parse(await request.json());
+      const backward = read.direction === "backward";
+      expect(read).toEqual(
+        backward
+          ? { id: box.id, direction: "backward", limit: 500, maxBytes: 1048576 }
+          : { id: box.id, all: true, limit: 500, ...(cost.requests ? { maxBytes: 262144 } : {}) },
+      );
+      const collected: ChatEvent[] = [];
+      let position = 0;
+      const cap = cost.pages + MAX_LOG_PAGES;
+      let page: ReturnType<typeof buildEventPage>;
+      do {
+        const batch = backward ? rows.slice(-500).reverse() : rows.slice(position, position + 500);
+        cost.pages++;
+        cost.inspected += batch.length;
+        page = buildEventPage(
+          batch,
+          { limit: read.limit!, maxBytes: read.maxBytes ?? 262144, direction: backward ? "backward" : "forward" },
+          rows.length > position + 500,
+          "fixture",
+        );
+        collected.push(...page.events);
+        position += page.events.length;
+      } while (read.all && page.hasMore && cost.pages < cap);
+      const visible = dedupeEvents(collected).filter((e) => e.kind !== "other" || e.type !== "usage_report");
+      const json = JSON.stringify({ ...page, source: "armada-runtime", events: visible });
+      cost.requests++;
+      cost.bytes += Buffer.byteLength(json);
+      if (backward) for (const event of append) rows.push({ cursor: `ar1_box_${rows.length + 1}`, event });
+      return new Response(json);
+    };
+    const gateway = sandboxGateway(
+      createControlClient({ serverUrl: "https://example.invalid", token: "viewer", fetch: fetcher as typeof fetch }),
+    );
+    return { logs: gateway.logs, cost };
+  }
+
+  async function compare(events: ChatEvent[]) {
+    const prior = reader(events);
+    const page = parseEventPage(await prior.logs(box.id, null, { all: true, limit: 500 }));
+    const expected = page.hasMore ? null : summarizeEvents(page.events, "current");
+    const current = reader(events);
+    const turn = await readAttentionTurn(current.logs, box);
+    expect(turn).toEqual(expected);
+    const view = sandboxAttention(box, turn, NOW);
+    expect(view).toEqual(sandboxAttention(box, expected, NOW));
+    return { view, prior: prior.cost, current: current.cost };
+  }
+
+  test("one dense page avoids re-inspecting large records at the old soft byte limit", async () => {
+    const { view, prior, current } = await compare([interrupted, ...notes(3, 132000)]);
+    expect(view.resend).toBe("Resume");
+    expect(prior).toMatchObject({ requests: 1, pages: 3, inspected: 7 });
+    expect(current).toMatchObject({ requests: 1, pages: 1, inspected: 4 });
+    expect(current.bytes - prior.bytes).toBe(Buffer.byteLength(',"olderCursor":"ar1_box_1"'));
+  });
+
+  test("a suffix can both lose and invent a resend", async () => {
+    const hidden = [interrupted, ...notes(600)];
+    const unsafe = [queued, ...notes(600), interrupted];
+    const suffix = (events: ChatEvent[]) =>
+      sandboxAttention(box, summarizeEvents(events.slice(-50), "current"), NOW).resend;
+    expect(suffix(hidden)).toBeNull();
+    expect(suffix(unsafe)).toBe("Resume");
+    const { view, prior, current } = await compare(hidden);
+    expect(view.resend).toBe("Resume");
+    expect(prior).toMatchObject({ requests: 1, pages: 2, inspected: 601 });
+    expect(current).toMatchObject({ requests: 2, pages: 3, inspected: 1101 });
+    expect(current.bytes).toBeGreaterThan(prior.bytes);
+    expect((await compare(unsafe)).view.state.kind).toBe("working");
+  });
+
+  test("the first prompt position survives later failure, replay, unscoped events and another conversation", async () => {
+    const earlier = { ...queued, status: "finished" } satisfies ChatEvent;
+    const late = { ...earlier, id: "late", status: "failed", reason: "usage_limit" } satisfies ChatEvent;
+    const old = { ...queued, id: "old", conversationId: "old", promptId: "z" } satisfies ChatEvent;
+    const events = [earlier, interrupted, ...notes(500), late, old];
+    expect((await compare(events)).view.resend).toBe("Resume");
+    expect((await compare([...events, { ...earlier, status: "running" }])).view.resend).toBe("Resume");
+    const unscoped: ChatEvent = {
+      kind: "prompt",
+      id: "u",
+      at: 3,
+      promptId: "unscoped",
+      text: "Active",
+      status: "running",
+    };
+    expect((await compare([...events, unscoped])).view.state.kind).toBe("working");
+    const other = await readAttentionTurn(reader(events).logs, { ...box, conversation_ids: ["old"] });
+    expect(other?.status).toBe("running");
+  });
+
+  test("long streamed turns still distinguish a partial answer from a late final reply", async () => {
+    const chunks = notes(600).map<ChatEvent>(({ id, at }) => ({
+      kind: "message",
+      id,
+      at,
+      promptId: "a",
+      messageId: "m",
+      textMode: "delta",
+      partial: true,
+      text: "x",
+      tools: [],
+    }));
+    const events = [{ ...interrupted, status: "finished" } as const, ...chunks];
+    expect((await compare(events)).view.attention).toBe("unconcluded");
+    expect(
+      (
+        await compare([
+          ...events,
+          { kind: "message", at: 4, id: "end", promptId: "a", messageId: "m", text: "done", partial: false, tools: [] },
+        ])
+      ).view.attention,
+    ).toBeNull();
+  });
+
+  test("a later private body for the interruption ID cannot resurrect a resend across pages", async () => {
+    const invisible = { kind: "other", id: "i", type: "usage_report", at: 4, data: null } satisfies ChatEvent;
+    const { view } = await compare([
+      { ...interrupted, id: "start", status: "running" },
+      interrupted,
+      ...notes(500),
+      invisible,
+    ]);
+    expect(view.state.kind).toBe("working");
+    expect(view.resend).toBeNull();
+  });
+
+  test("confirmation sees acceptance after a completely filtered tail", async () => {
+    const filtered = notes(500).map((e) => ({ ...e, type: "usage_report" }));
+    const { logs, cost } = reader([interrupted, ...filtered], [queued]);
+    const turn = await readAttentionTurn(logs, box);
+    expect(turn?.status).toBe("running");
+    expect(cost.requests).toBe(2);
+    expect(sandboxAttention(box, turn, NOW).resend).toBeNull();
+  });
+
+  test("only a complete confirmation at the same or a newer position can support recovery", async () => {
+    for (const damage of [
+      { hasMore: true },
+      { cursor: null },
+      { cursor: "ar1_box_1" },
+      { events: [interrupted, null] },
+      { events: [{ ...interrupted, text: "changed" }] },
+      { truncated: true },
+    ]) {
+      let count = 0;
+      const turn = await readAttentionTurn(
+        async () =>
+          ++count === 1
+            ? { ...valid, olderCursor: "ar1_box_2", hasMore: true }
+            : { ...valid, olderCursor: undefined, ...damage },
+        box,
+      );
+      expect(count).toBe(2);
+      expect(turn).toBeNull();
+    }
+    const changed = { ...box, conversation_ids: ["current"] };
+    expect(
+      await readAttentionTurn(async () => {
+        changed.conversation_ids.push("new");
+        return valid;
+      }, changed),
+    ).toBeNull();
+  });
+
+  test("a newly observed conversation during confirmation cannot revive the previous resend", async () => {
+    const { logs } = reader([interrupted, ...notes(600)], [{ ...queued, conversationId: "new" }]);
+    expect(await readAttentionTurn(logs, box)).toBeNull();
+  });
+
+  test("a late unrelated append retains an otherwise proven action", async () => {
+    const { logs } = reader(
+      [interrupted, ...notes(600)],
+      [{ id: "extra", at: 3, kind: "other", type: "note", data: null }],
+    );
+    expect(sandboxAttention(box, await readAttentionTurn(logs, box), NOW).resend).toBe("Resume");
+  });
+
+  test("a non-runtime reader retains its single authorized forward projection", async () => {
+    const { logs, cost } = reader([interrupted]);
+    const turn = await readAttentionTurn(logs, { ...box, runtime_transport: null });
+    expect(turn?.status).toBe("interrupted");
+    expect(cost.requests).toBe(1);
+  });
+
+  test("a byte-limited history that reaches the page cap stays inconclusive", async () => {
+    const { view, prior, current } = await compare([interrupted, ...notes(101, 132000)]);
+    expect(view.resend).toBeNull();
+    expect(prior.pages).toBe(100);
+    expect(current.pages).toBe(101);
+    expect(current.bytes - prior.bytes).toBeLessThan(1048576);
+  });
+
+  test("the last complete forward page still supports recovery", async () => {
+    const { view, current } = await compare([interrupted, ...notes(49999)]);
+    expect(view.resend).toBe("Resume");
+    expect(current.pages).toBe(101);
+  });
+  test("one raw row over the server cap cannot authorize an action", async () => {
+    const { view, current } = await compare([interrupted, ...notes(50000)]);
+    expect(view.resend).toBeNull();
+    expect(current.pages).toBe(101);
+  });
+  test("stopped banners only consult history for renderable outcomes", async () => {
+    const stopped = { ...box, status: "stopped" } as const;
+    const prUrl = "https://github.com/acme/web/pull/42";
+    const linked = { ...stopped, task_outcome: { state: "ready", prUrl } };
+    const merged = {
+      repository: "acme/web",
+      number: 42,
+      url: prUrl,
+      headBranch: "feature",
+      state: "merged",
+      checkedAt: NOW.toISOString(),
+    };
+    const { logs, cost } = reader([interrupted]);
+    for (const row of [
+      stopped,
+      { ...stopped, task_outcome: { state: "ready", prNumber: 42 } },
+      { ...linked, pull_requests: [merged] },
+      { ...linked, preservation_note: "Unpushed work preserved at work_recovery:ab/cd" },
+    ]) {
+      expect(await readAttentionTurn(logs, row)).toBeNull();
+    }
+    expect(cost.requests).toBe(0);
+    for (const row of [linked, { ...stopped, task_outcome: { state: "blocked", reason: "Needs input" } }]) {
+      const turn = await readAttentionTurn(logs, row);
+      expect(sandboxAttention(row, turn, NOW).state.outcome).toBeDefined();
+    }
+    expect(cost.requests).toBe(2);
   });
 });

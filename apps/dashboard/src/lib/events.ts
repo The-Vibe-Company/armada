@@ -66,7 +66,7 @@ function newerRuntimeCursor(current: string | null, incoming: string | null) {
   return incoming;
 }
 
-export function runtimeCursorSequence(cursor: string | null, sandboxId: string) {
+function runtimeCursorSequence(cursor: string | null, sandboxId: string) {
   const prefix = `ar1_${sandboxId}_`;
   if (!cursor?.startsWith(prefix)) return null;
   const suffix = cursor.slice(prefix.length);
@@ -218,7 +218,6 @@ export async function readLogPages(
   return { ...page, cursor: page.cursor ?? initialCursor };
 }
 
-/** Chat can display a damaged page best-effort. Recovery must not lose a turn or silently default its fields. */
 export function parseAttentionPage(value: unknown, limit: number) {
   const page = readLogsOperation.output.safeParse(value).data;
   if (!page || "error" in page || page.truncated === true || page.events.length > limit) return null;
@@ -227,7 +226,16 @@ export function parseAttentionPage(value: unknown, limit: number) {
   const events: ChatEvent[] = [];
   for (const raw of page.events) {
     const event = normalizeEvent(raw);
-    if (!event || !event.id.trim() || ids.has(event.id)) return null;
+    if (
+      !event ||
+      !event.id.trim() ||
+      !Number.isSafeInteger(event.at) ||
+      event.at < 0 ||
+      ids.has(event.id) ||
+      raw.truncated === true
+    )
+      return null;
+    if (event.promptId?.trim() === "" || event.conversationId?.trim() === "") return null;
     ids.add(event.id);
     if (event.kind === "other") {
       if (
@@ -238,7 +246,11 @@ export function parseAttentionPage(value: unknown, limit: number) {
       )
         return null;
     } else if (typeof raw.text !== "string") return null;
-    if (event.kind === "prompt" && raw.reason !== event.reason) return null;
+    if (
+      event.kind === "prompt" &&
+      (raw.reason !== event.reason || (!event.promptId && !event.text) || event.text.endsWith("… [truncated]"))
+    )
+      return null;
     if (
       event.kind === "message" &&
       (raw.partial !== event.partial ||
@@ -251,4 +263,10 @@ export function parseAttentionPage(value: unknown, limit: number) {
     events.push(event);
   }
   return { ...page, events };
+}
+
+export function attentionSequence(cursor: string | null, id: string) {
+  if (!cursor || cursor.length > `ar1_${id}_${Number.MAX_SAFE_INTEGER}`.length) return null;
+  const sequence = runtimeCursorSequence(cursor, id);
+  return sequence !== null && sequence > 0n && sequence <= Number.MAX_SAFE_INTEGER ? sequence : null;
 }

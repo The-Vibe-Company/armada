@@ -4,11 +4,11 @@ import { MAX_LOG_PAGES } from "@armada/core/contract";
 import { capabilities } from "@armada/core/machine-capabilities";
 import { projectChat } from "./chat.ts";
 import {
+  attentionSequence,
   type ChatEvent,
   conversationReadDirection,
   isActiveStatus,
   parseAttentionPage,
-  runtimeCursorSequence,
 } from "./events.ts";
 import { describeFailure } from "./failure.ts";
 import type { sandboxGateway } from "./gateway.ts";
@@ -297,8 +297,6 @@ function ackKey(sandboxId: string, parts: readonly string[]): string {
 type AttentionSandbox = Parameters<typeof sandboxAttention>[0] &
   Pick<Sandbox, "conversation_ids" | "boat_runtime" | "provider" | "runtime_transport">;
 
-// A stopped banner can only render preserved work, a blocker or a link to an unmerged PR.
-// A failed host uses its startup diagnostic but still renders any settled outcome.
 function needsAttentionTurn(sandbox: AttentionSandbox) {
   if (sandbox.status === "ready" || sandbox.status === "running") return true;
   const outcome = parseTaskOutcome(sandbox.task_outcome);
@@ -309,49 +307,81 @@ function needsAttentionTurn(sandbox: AttentionSandbox) {
   return view?.kind === "blocked" || (view?.kind === "ready" && !view.merged && !!view.pr?.href);
 }
 
-const LIMIT = 500;
-const latest = { direction: "backward", limit: LIMIT, maxBytes: 1_048_576 } as const;
-// Retain the original MAX_LOG_PAGES forward budget, including the 1 MiB singleton exception.
-const history = { all: true, limit: LIMIT, maxBytes: 262_144 } as const;
+const PAGE_LIMIT = 500;
+const latest = { direction: "backward", limit: PAGE_LIMIT, maxBytes: 1_048_576 } as const;
+const confirmation = { all: true, limit: PAGE_LIMIT, maxBytes: 262_144 } as const;
 
-export async function readAttentionTurn(
-  logs: ReturnType<typeof sandboxGateway>["logs"],
-  sandbox: AttentionSandbox,
-): Promise<TurnSummary | null> {
+type Logs = ReturnType<typeof sandboxGateway>["logs"];
+
+async function readForwardHistory(logs: Logs, id: string, runtime: boolean) {
+  const value = await logs(id, null, runtime ? confirmation : { all: true, limit: PAGE_LIMIT });
+  if (!isRecord(value) || value.hasMore !== false) return null;
+  return parseAttentionPage(value, MAX_LOG_PAGES * PAGE_LIMIT);
+}
+
+async function readRuntimeHistory(logs: Logs, sandbox: AttentionSandbox) {
+  const { id } = sandbox;
+  const first = parseAttentionPage(await logs(id, null, latest), PAGE_LIMIT);
+  if (first?.source !== "armada-runtime") return null;
+  if (!first.events.length && first.cursor === null && !first.olderCursor && !first.hasMore) return first;
+  const newest = attentionSequence(first.cursor, id);
+  const oldest = attentionSequence(first.olderCursor ?? null, id);
+  if (newest === null || oldest === null || oldest > newest) return null;
+  const span = newest - oldest + 1n;
+  if (span < first.events.length || span > PAGE_LIMIT) return null;
+  if (first.hasMore !== oldest > 1n) return null;
+  if (!first.hasMore) return first;
+
+  // WARNING: Only the server can deduplicate across pages before filtering private events.
+  const full = await readForwardHistory(logs, id, true);
+  if (full?.source !== first.source || full.olderCursor !== undefined) return null;
+  const end = attentionSequence(full.cursor, id);
+  if (end === null || end < newest || end < full.events.length) return null;
+  if (
+    end > newest &&
+    full.events.some(
+      (event) =>
+        event.kind === "prompt" && event.conversationId && !sandbox.conversation_ids.includes(event.conversationId),
+    )
+  )
+    return null;
+  if (end === newest) {
+    const tail = new Map(first.events.map((event) => [event.id, event]));
+    for (const event of full.events) {
+      const observed = tail.get(event.id);
+      if (!observed) continue;
+      if (JSON.stringify(observed) !== JSON.stringify(event)) return null;
+      tail.delete(event.id);
+    }
+    if (tail.size) return null;
+  }
+  return full;
+}
+
+export async function readAttentionTurn(logs: Logs, sandbox: AttentionSandbox) {
   if (!needsAttentionTurn(sandbox)) return null;
   const { id } = sandbox;
   const conversation = sandbox.conversation_ids.at(-1);
-  const backward = conversationReadDirection(sandbox, "history") === "backward";
-  const first = backward ? parseAttentionPage(await logs(id, null, latest), LIMIT) : null;
-  if (backward) {
-    if (!first || first.source !== "armada-runtime") return null;
-    const newest = runtimeCursorSequence(first.cursor, id);
-    const oldest = runtimeCursorSequence(first.olderCursor ?? null, id);
-    if (newest === null || oldest === null || oldest > newest) return null;
-  }
-
-  // Even a complete-looking suffix can miss a running prompt. Only the server can
-  // deduplicate across pages before private events are removed. Never stitch responses.
   const page =
-    first && !first.hasMore
-      ? first
-      : parseAttentionPage(
-          await logs(id, null, backward ? history : { all: true, limit: LIMIT }),
-          MAX_LOG_PAGES * LIMIT,
-        );
-  if (!page || page.hasMore || sandbox.conversation_ids.at(-1) !== conversation) return null;
-  if (first && first !== page) {
-    const end = runtimeCursorSequence(page.cursor, id);
-    if (page.source !== first.source || end === null || end < runtimeCursorSequence(first.cursor, id)!) return null;
-  }
-  // The complete response is the observation point. It cannot fence later writes or unpublished runtime events.
+    conversationReadDirection(sandbox, "history") === "backward"
+      ? await readRuntimeHistory(logs, sandbox)
+      : await readForwardHistory(logs, id, false);
+  if (!page || sandbox.conversation_ids.at(-1) !== conversation) return null;
   const turn = summarizeEvents(page.events, conversation);
   const prompt = page.threadStatus?.prompt;
+  if (
+    (sandbox.status === "running" || sandbox.status === "ready") &&
+    (page.runtimeFailure || (page.threadStatus && !["ready", "running"].includes(page.threadStatus.status)))
+  )
+    return null;
   if (
     turn.status !== "running" &&
     isRecord(prompt) &&
     (prompt.state === "running" || prompt.state === "queued") &&
-    (!conversation || !prompt.conversationId || prompt.conversationId === conversation)
+    (!conversation ||
+      !prompt.conversationId ||
+      prompt.conversationId === conversation ||
+      !sandbox.conversation_ids.includes(String(prompt.conversationId)))
   )
     return null;
   return turn;
