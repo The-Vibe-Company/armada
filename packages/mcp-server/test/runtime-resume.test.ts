@@ -450,6 +450,7 @@ describe.each(["boat", "modal"] as const)("%s resume job", (placement) => {
     "replaced lease",
   ];
   if (placement === "boat") scenarios.push("owner stop", "credential retry");
+  if (placement === "modal") scenarios.push("startup failure with contradictory physical ID");
   test.each([...scenarios])("reconciles resume across %s", async (scenario) => {
     const f = await fixture();
     const expired = scenario === "expired";
@@ -762,7 +763,42 @@ describe.each(["boat", "modal"] as const)("%s resume job", (placement) => {
             }) as unknown as Provider,
         );
         expect(await lifecycle.reconcileOne()).toBeTrue();
-        expect((await jobs.claim("stop", owner, 30, 8))?.generation).toBe(stale.generation);
+        if (placement === "modal") {
+          const replaced = scenario.includes("contradictory");
+          // Controlled corruption after settlement. Historical records can also lack runtimeEvidence.
+          if (replaced)
+            await f.sql.query(
+              `update modal_machines set record=record ||
+            '{"physicalId":"other","runtimeEvidence":{"version":1,"runtime":"vm","generation":8,"physicalId":"replacement"}}'
+            where request_key=$1`,
+              [f.row.id],
+            );
+          await f.sql.query("update sandboxes set preservation_stop_generation=stop_generation where id=$1", [
+            f.row.id,
+          ]);
+          const stops: string[] = [];
+          const { job } = await runClaimedStop(
+            f.sql,
+            async () =>
+              ({
+                id: "modal",
+                async runtimeStopMachine() {
+                  const machineId = replaced ? "other" : "replacement";
+                  return {
+                    physical: { machineId, generation: 8 },
+                    machine: {
+                      async stop() {
+                        stops.push(machineId);
+                        return null;
+                      },
+                    },
+                  };
+                },
+              }) as unknown as Provider,
+          );
+          expect(job.generation).toBe(stale.generation);
+          expect(stops).toEqual(replaced ? [] : ["replacement"]);
+        } else expect((await jobs.claim("stop", owner, 30, 8))?.generation).toBe(stale.generation);
         expect(await jobs.claim("stop", owner, 30, 8)).toBeUndefined();
         expect([allocations, bootstraps]).toEqual([1, 1]);
         expect(f.starts).toEqual([undefined]);
