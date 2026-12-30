@@ -4390,6 +4390,35 @@ export function createDockerHostStore(sql: Sql, key: string) {
       );
       return 204;
     },
+    async frozenExpiry(sandboxId: string, generation: string, requestId: string, settling: boolean) {
+      if (!uuid.test(requestId)) return false;
+      const { rows } = await sql.query<StoredJob & { org_id: string; installation_id: string; owner_id: string }>(
+        `select j.*,h.org_id,h.installation_id,h.owner_id from public.sandboxes s
+         join public.docker_hosts h on h.id=s.docker_host_id and h.org_id=s.org_id
+           and h.installation_id=s.docker_installation_id
+         join public.docker_host_jobs j on j.host_id=h.id and j.bound_sandbox_id=s.id
+           and j.request_id=$3 and j.bound_operation in ('create','bootstrap') and j.bound_actor_id=s.owner_id
+         join public.docker_host_jobs c on c.host_id=h.id and c.bound_sandbox_id=s.id
+           and c.bound_operation='create' and c.bound_actor_id=s.owner_id and c.request_id<>s.docker_generation
+         where s.id=$1 and s.lifecycle_generation=$2 and s.provider='docker'
+           and not exists(select 1 from public.docker_machine_bindings b where b.sandbox_id=s.id)
+         ${settling ? "for share of h,j,c nowait" : ""}`,
+        [sandboxId, generation, requestId],
+      );
+      const [receipt] = rows;
+      if (rows.length !== 1 || !receipt) return false;
+      const row = await boundMachine(
+        sql,
+        receipt,
+        { id: receipt.host_id, org_id: receipt.org_id, owner_id: receipt.owner_id },
+        receipt.installation_id,
+      );
+      return (
+        !row.durable_actor_id &&
+        String(row.lifecycle_generation) === generation &&
+        !(await supersededLifecycle(sql, receipt, true))
+      );
+    },
     expired(hostToken: string, installationId: string, result: { requestId: string }) {
       return transaction(async (tx) => {
         exact(result, ["requestId"]);

@@ -10,6 +10,7 @@ import { durableStore } from "../src/durable-agents-store.ts";
 import { DURABLE_WAKE, type Job, type JobKind, type JobResult } from "../src/jobs/runner.ts";
 import { createStopJob } from "../src/jobs/stop.ts";
 import { createJobsStore } from "../src/jobs/store.ts";
+import { resolveStopBinding } from "../src/machine-binding.ts";
 import { recordRuntimeStartupFailure } from "../src/sandbox-lifecycle.ts";
 import { rowOnlyDatabase } from "./row-only-database.ts";
 import { bunLikeSql, ENCRYPTION_KEY, fakeBoat, harness, PUBLIC_URL } from "./support.ts";
@@ -280,7 +281,6 @@ test("concurrent events request one stop, yield to the reconciler and settle onc
   expect(await f.liveJobs("stop")).toBe(1);
   expect(await f.actorRow(actor.id)).toMatchObject({ status: "waking", active_sandbox_id: sandbox });
 
-  // Both current writers record the mount. Only the admitted plan can prove a missing historical path.
   await f.db.query(
     "update jobs set outcome=outcome #- '{modal_machine,entry,durableVolumeMountPath}' where kind='launch'",
   );
@@ -355,6 +355,23 @@ test("durable Modal stop refuses unavailable observation and a successor before 
     status: "fail",
     reason: "stop_authority_changed",
   });
+  expect((await f.run({ ...job, payload: null })).status).toBe("fail");
+  for (const change of [
+    "update jobs set payload_enc=null, outcome=outcome #- '{modal_machine,entry,durableVolumeMountPath}' where kind='launch'",
+    "update jobs set outcome=outcome #- '{modal_machine,entry,machineId}' where kind='launch'",
+    "update jobs set outcome=outcome #- '{modal_machine,entry,durableVolume}' where kind='launch'",
+    "update jobs set generation=generation+2 where kind='launch'",
+    "delete from durable_agent_sandboxes",
+    "update durable_agent_sandboxes set generation=generation+1",
+    "update durable_agents set active_sandbox_id=null",
+  ]) {
+    await f.sql.transaction!(async (tx) => {
+      await tx.query("savepoint evidence");
+      await tx.query(change);
+      expect(await resolveStopBinding(tx, job, key)).toBeUndefined();
+      await tx.query("rollback to savepoint evidence");
+    });
+  }
   const mount = async (path: string) =>
     f.db.query(
       "update jobs set outcome=jsonb_set(outcome,'{modal_machine,entry,durableVolumeMountPath}',to_jsonb($1::text)) where kind='launch'",
