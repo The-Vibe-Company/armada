@@ -32,7 +32,7 @@ import {
   recordDockerLaunchEvidence,
   recordResumeAuthority,
 } from "../src/jobs/store.ts";
-import { createLaunchResolver } from "../src/machine-binding.ts";
+import { createLaunchResolver, resolveLaunchBinding } from "../src/machine-binding.ts";
 import { retentionMaintenanceJob, seedRetentionMaintenance } from "../src/retention-maintenance.ts";
 import { createRuntimeEnrolments, scopedRuntimeSql } from "../src/runtime-enrolment.ts";
 import { failDockerStartup, recordDockerCleanupReceipt, transitionSandbox } from "../src/sandbox-lifecycle.ts";
@@ -294,6 +294,56 @@ test("a wake commits one private tainted sandbox, the exact Machine binding and 
   });
   expect(reply.status).toBe("done");
   expect((await db.query("select 1 from docker_host_jobs")).rows).toHaveLength(0);
+});
+
+test("a durable host launch cannot use the ordinary handler when its adapter or binding is missing", async () => {
+  const f = await fixture();
+  const { id } = await f.admit();
+  const worker = crypto.randomUUID();
+  const job = (await f.jobs.claim("launch", worker, 30, 1))!;
+  const payload = job.payload as DockerDurableLaunchPayload;
+  const resolve = (override = {}) => resolveLaunchBinding(f.sql, { ...job, payload: { ...payload, ...override } });
+  expect(await resolve()).toMatchObject({
+    sandboxId: id,
+    generation: "1",
+    actor: { id: f.actor.id, generation: 7 },
+    placement: { hostId: f.host.hostId, installationId: f.host.installationId },
+  });
+  for (const change of [
+    { orgId: crypto.randomUUID() },
+    { ownerId: crypto.randomUUID() },
+    { actorGeneration: 1 },
+    { durableActor: { ...payload.durableActor, actorId: crypto.randomUUID() } },
+    { host: { ...payload.host, installationId: crypto.randomUUID() } },
+  ])
+    expect(await resolve(change)).toBeUndefined();
+  const unexpected = async () => {
+    throw Error("wrong adapter");
+  };
+  const context = {
+    signal: new AbortController().signal,
+    canDispatch: async () => true,
+    handoffGeneration: unexpected,
+  };
+  const launch = createLaunchJob(
+    createLaunchResolver(f.sql, f.jobs, {
+      docker: { ordinary: unexpected },
+      modal: { ordinary: unexpected },
+    }),
+    { now },
+  );
+  const retry = await launch.run(job, context);
+  expect(retry).toEqual({ status: "retry", after: new Date(now() + 1000) });
+  expect(await f.jobs.complete(job, worker, retry)).toBe(true);
+  expect((await f.db.query("select state,outcome from jobs where kind='launch'")).rows).toEqual([
+    { state: "queued", outcome: job.outcome },
+  ]);
+  await f.db.query("update jobs set run_after='-infinity',outcome=outcome-'docker_issuer_fence' where kind='launch'");
+  const next = (await f.jobs.claim("launch", worker, 30, 1))!;
+  expect(await launch.run(next, context)).toEqual(retry);
+  await f.db.query("update jobs set outcome=$1 where kind='launch'", [job.outcome]);
+  await f.db.query("delete from durable_agent_sandboxes where sandbox_id=$1", [id]);
+  expect(await resolveLaunchBinding(f.sql, next)).toBeUndefined();
 });
 
 test("a second wake cannot take a reserved slot before the first create reaches the mailbox", async () => {

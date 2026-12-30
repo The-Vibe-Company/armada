@@ -14,7 +14,7 @@ import { requireGenerationHeadroom } from "./sandbox-activity.ts";
 import { failDockerStartup } from "./sandbox-lifecycle.ts";
 import { shareTransactionWakes } from "./wake-bus.ts";
 
-export function inactiveDockerDurableLaunch({ sandbox_id: sandboxId, generation }: Job): JobResult {
+export function inactiveDockerDurableLaunch({ sandbox_id: sandboxId, generation }: Job) {
   return {
     status: "fail",
     reason: "docker_launch_inactive",
@@ -25,7 +25,7 @@ export function inactiveDockerDurableLaunch({ sandbox_id: sandboxId, generation 
       await failDockerStartup(tx, sandboxId, generation, "docker_startup_failed", message);
       await cancelDockerLaunchMailbox(tx, sandboxId, generation);
     },
-  };
+  } satisfies JobResult;
 }
 
 export function createDockerDurableLaunch(

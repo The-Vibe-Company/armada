@@ -152,14 +152,13 @@ test("job failures identify the fenced attempt without recording private diagnos
   expect(await runner.reconcileOne(tick)).toBe(false);
 });
 
-test("a launch without placement evidence cannot fall through to a registered adapter", async () => {
+test("a launch without placement evidence requeues without settling or refunding its attempt", async () => {
   const f = fixture("launch");
   const handler = createLaunchJob(async () => undefined, { concurrency: 1, now: () => 0 });
   const runner = f.runnerFor({ launch: handler });
   expect(await runner.reconcileOne(tick)).toBe(true);
   await runner.drain();
-  expect(f.rows[0]).toMatchObject({ terminal: false, due: 1000 });
-  expect(await runner.reconcileOne(tick)).toBe(true);
+  expect(f.rows[0]).toMatchObject({ terminal: false, due: 1000, attempts: 1 });
 });
 
 test("launch dispatch uses only the resolved adapter and retains concurrency and drain", async () => {

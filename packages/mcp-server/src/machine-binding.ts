@@ -6,6 +6,7 @@ import { hash } from "./durable-agents-store.ts";
 import type { LaunchResolver } from "./jobs/launch.ts";
 import { type BoatAuthority, boatLaunchPayload, modalLaunchPayload } from "./jobs/modal-launch.ts";
 import type { Job, JobKind, JobResult, JobStore } from "./jobs/runner.ts";
+import { runtimeBridgeProfile } from "./provider-runtime-admission.ts";
 
 type Placement =
   | { hostId: string; installationId: string; daemonGeneration: string }
@@ -53,9 +54,8 @@ interface Row {
   app_id: string;
 }
 
-// The admission relation identifies the actor incarnation. Its generation is independent
-// of the sandbox generation and the daemon's physical generation.
-export async function resolveLaunchBinding(sql: Sql, job: Job): Promise<MachineBinding | undefined> {
+// WARNING: Actor, sandbox and daemon generations are independent.
+export const resolveLaunchBinding: (sql: Sql, job: Job) => Promise<MachineBinding | undefined> = async (sql, job) => {
   const { sandbox_id: sandboxId, generation, lease_owner: owner } = job;
   if (job.kind !== "launch" || !sandboxId || !generation || !owner) return;
   const { rows } = await sql.query<Row>(
@@ -68,6 +68,8 @@ export async function resolveLaunchBinding(sql: Sql, job: Job): Promise<MachineB
        snap.snapshot_id,s.boat_runtime,s.runtime_transport,g.modal_workspace,app.environment,app.app_id
      from public.jobs j join public.sandboxes s on s.id=j.sandbox_id and s.lifecycle_generation=j.generation
        and s.org_id=j.org_id and s.owner_id=j.request_owner_id
+     left join public.credentials c on c.id=s.credential_id and c.version=s.credential_version
+       and ((c.scope='org' and c.owner_id=s.org_id) or (c.scope='user' and c.owner_id=s.owner_id))
      left join public.durable_agent_sandboxes d on d.sandbox_id=s.id
      left join public.durable_agents a on a.id=d.actor_id and a.org_id=d.org_id and a.org_id=s.org_id
        and a.owner_id=s.owner_id and a.provider=s.provider::text
@@ -84,7 +86,8 @@ export async function resolveLaunchBinding(sql: Sql, job: Job): Promise<MachineB
          or (app.authority_scope='user' and app.authority_owner_id=s.owner_id))
      where j.id=$1 and j.kind='launch' and j.sandbox_id=$2 and j.generation=$3 and j.state='leased'
        and j.lease_owner=$4 and j.lease_epoch=$5 and j.lease_until>clock_timestamp()
-       and j.payload_enc is not null and (d.actor_id is null or a.id is not null)`,
+       and j.payload_enc is not null and (d.actor_id is null or a.id is not null)
+       and (s.credential_id is null or c.id is not null)`,
     [job.id, sandboxId, generation, owner, job.lease_epoch],
   );
   const [row] = rows;
@@ -101,7 +104,15 @@ export async function resolveLaunchBinding(sql: Sql, job: Job): Promise<MachineB
   if (!payload || typeof payload !== "object") return;
   if (policy.launchSource === "host") {
     const { host_id: hostId, installation_id: installationId, daemon_generation: daemonGeneration } = row;
-    if (!hostId || !row.actor_epoch || row.boat_authority || "boat" in payload || "modal" in payload) return;
+    if (
+      !hostId ||
+      !row.actor_epoch ||
+      !/^\d+$/.test(row.actor_epoch) ||
+      row.boat_authority ||
+      "boat" in payload ||
+      "modal" in payload
+    )
+      return;
     const placement = { hostId, installationId, daemonGeneration };
     const matchesImage = (source: { hostId: string; image: string; snapshotId?: string }) =>
       source.hostId === hostId &&
@@ -142,7 +153,9 @@ export async function resolveLaunchBinding(sql: Sql, job: Job): Promise<MachineB
 
   const snapshot = row.snapshot_id;
   if (!snapshot || row.actor_epoch !== null || row.issuer_fence !== null) return;
-  if (row.boat_runtime) {
+  const profile = runtimeBridgeProfile(provider);
+  if (profile?.placement === "boat-runtime") {
+    if (!row.boat_runtime) return;
     const parsed = boatLaunchPayload.safeParse(payload);
     if (
       !parsed.success ||
@@ -156,6 +169,7 @@ export async function resolveLaunchBinding(sql: Sql, job: Job): Promise<MachineB
     if (recorded && (recorded.scope !== authority.scope || recorded.backendId !== authority.backendId)) return;
     return { ...binding, placement: { snapshot, authority }, current: true };
   }
+  if (profile?.placement !== "dialout" || row.boat_runtime) return;
   const parsed = modalLaunchPayload.safeParse(payload);
   if (!parsed.success || row.runtime_transport !== "dialout" || "boat" in payload || row.boat_authority) return;
   const { modal, allocation, durableActor } = parsed.data;
@@ -174,7 +188,7 @@ export async function resolveLaunchBinding(sql: Sql, job: Job): Promise<MachineB
   )
     return;
   return { ...binding, placement: { snapshot, ...modal, imageId: allocation.source.ref }, current: true };
-}
+};
 
 function matchesActor(row: Row, actor: DockerDurableLaunchPayload["durableActor"]) {
   return (
@@ -194,12 +208,12 @@ export function createLaunchResolver(
   sql: Sql,
   jobs: Pick<JobStore, "inspect">,
   adapters: Partial<Record<SandboxPlacementProviderId, LaunchAdapter>>,
-): LaunchResolver {
-  return async (job, { signal }) => {
+) {
+  const resolve: LaunchResolver = async (job, { signal }) => {
     const binding = await resolveLaunchBinding(sql, job);
     signal.throwIfAborted();
     if (!binding || !job.lease_owner) return;
-    // A reconciliation claim still needs the same adapter to observe an earlier dispatch.
+    // WARNING: An exhausted claim still needs the bound adapter to reconcile an earlier dispatch.
     const claim = await jobs.inspect(job, job.lease_owner);
     signal.throwIfAborted();
     if (claim === "lost" || claim === "stale") return;
@@ -210,4 +224,5 @@ export function createLaunchResolver(
     }
     return binding.actor ? adapter?.durable : adapter?.ordinary;
   };
+  return resolve;
 }

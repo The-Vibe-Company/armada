@@ -14,6 +14,7 @@ import { durableStore, first, hash } from "../src/durable-agents-store.ts";
 import { type ModalLaunchAllocation, runFailedModalLaunchDelete, runModalLaunch } from "../src/jobs/modal-launch.ts";
 import { DURABLE_ALARM, DURABLE_WAKE, type Job } from "../src/jobs/runner.ts";
 import { createJobsStore } from "../src/jobs/store.ts";
+import { resolveLaunchBinding } from "../src/machine-binding.ts";
 import { prepareDurableActorRuntime } from "../src/runtime-launch-environment.ts";
 import { transitionSandbox } from "../src/sandbox-lifecycle.ts";
 import { deleteSandboxWithActivity } from "../src/sandbox-rest-controls.ts";
@@ -609,6 +610,12 @@ async function alarmWake({ spoof = false, healthy = true, generation = 0 } = {})
     const { allocation, durableActor } = launch.payload as Payload;
     expect(hash(durableActor.actorToken) === current.tokenHash).toBe(true);
     expect(launch.sandbox_id).toBe(id);
+    expect(await resolveLaunchBinding(sql, launch)).toMatchObject({
+      provider: "modal",
+      sandboxId: id,
+      generation: "1",
+      actor: { id: actor.id, generation: current.generation },
+    });
     let tags: unknown;
     let running = false;
     const client = {

@@ -38,6 +38,7 @@ import { createSqlData } from "../data.ts";
 import { createGoldenRuntimeEnvironment } from "../golden-runtime-environment.ts";
 import { launchRoute } from "../launch-control.ts";
 import { launchCredentials } from "../launch-credentials.ts";
+import { createLaunchResolver, resolveLaunchBinding } from "../machine-binding.ts";
 import { createModalLaunchAdmission } from "../modal-launch-admission.ts";
 import { controlRoutes } from "../modules.ts";
 import { ordinaryLaunchFingerprint } from "../ordinary-launch-receipts.ts";
@@ -69,6 +70,7 @@ import { sqlOver } from "../sql.ts";
 import { callSharedTool } from "../tool-api.ts";
 import { runtimeWakes } from "../wake-bus.ts";
 import { createBoatStop } from "./boat-stop.ts";
+import { createLaunchJob } from "./launch.ts";
 import {
   admitModalLaunch as admitModalLaunchWithMcp,
   CREATE_ABSENCE_GRACE_MS,
@@ -585,6 +587,18 @@ test.each(["lost reply", "refusal", "bootstrap failure", "enrolled failure", "co
     async function run() {
       const owner = crypto.randomUUID();
       const job = (await jobs.claim("launch", owner, 30, 1))!;
+      if (outcome === "lost reply" && !allocations) {
+        const unavailable = createLaunchJob(createLaunchResolver(sql, jobs, { modal: { ordinary: unsupported } }), {
+          now: () => 0,
+        });
+        const ctx = { ...context, handoffGeneration: unsupported };
+        expect(await unavailable.run(job, ctx)).toEqual({ status: "retry", after: new Date(1000) });
+        expect(await resolveLaunchBinding(sql, { ...job, payload: {} })).toBeUndefined();
+        expect(await resolveLaunchBinding(sql, job)).toMatchObject({
+          provider: "boat",
+          placement: { authority: { scope: "user", backendId: "account" } },
+        });
+      }
       const plan = () => ({
         boat: boatKeyDigest,
         bindingRef: job.id,
@@ -628,7 +642,12 @@ test.each(["lost reply", "refusal", "bootstrap failure", "enrolled failure", "co
           delete: unsupported,
         }),
       });
-      await jobs.complete(job, owner, await runModalLaunch(sql, ENCRYPTION_KEY, job, context, plan, "boat"));
+      const launch = createLaunchJob(
+        createLaunchResolver(sql, jobs, {
+          boat: { ordinary: (claimed, ctx) => runModalLaunch(sql, ENCRYPTION_KEY, claimed, ctx, plan, "boat") },
+        }),
+      );
+      await jobs.complete(job, owner, await launch.run(job, { ...context, handoffGeneration: unsupported }));
     }
     const vacate = () =>
       db.query(
@@ -1882,6 +1901,92 @@ async function modalLaunchFixture(
     enrolPending: (authority = enrolments) => authority.enrol(enrolmentToken),
   };
 }
+
+test("a claimed Modal launch requires the admitted owner, generation, App, snapshot and account", async () => {
+  const { f, id } = await modalLaunchFixture(await modalAdmissionFixture());
+  const job = (await f.store.claim("launch", crypto.randomUUID(), 30, 1))!;
+  const resolve = (change: Partial<Job> = {}) => resolveLaunchBinding(f.sql, { ...job, ...change });
+  expect(await resolve()).toMatchObject({
+    provider: "modal",
+    sandboxId: id,
+    orgId: f.people.org,
+    ownerId: f.people.owner,
+    generation: "1",
+    actor: null,
+    placement: {
+      workspace: "workspace",
+      environment: "main",
+      appId: "ap-test",
+      snapshot: "snapshot",
+      imageId: "im-snapshot",
+    },
+  });
+  const payload = job.payload as object;
+  for (const change of [
+    { lease_owner: crypto.randomUUID() },
+    { lease_epoch: "0" },
+    { sandbox_id: crypto.randomUUID() },
+    { generation: "2" },
+    { payload: null },
+    { payload: { ...payload, boat: {} } },
+    { payload: { ...payload, snapshot: "other" } },
+    { payload: { ...payload, modal: { workspace: "other", environment: "main", appId: "ap-test" } } },
+  ])
+    expect(await resolve(change)).toBeUndefined();
+  await f.db.query("update modal_server_apps set authority_owner_id=gen_random_uuid()");
+  expect(await resolve()).toBeUndefined();
+  await f.db.query("update modal_server_apps set authority_owner_id=$1", [f.people.owner]);
+  await f.db.query("update credentials set value_enc=decode('00','hex') where id=$1", [f.openaiCredentialId]);
+  expect(await resolve()).toBeUndefined();
+});
+
+test("an interrupted placement read leaves the same launch recoverable and a replaced lease cannot dispatch", async () => {
+  const { f, id } = await modalLaunchFixture(await modalAdmissionFixture());
+  const calls: string[] = [];
+  const adapters = {
+    modal: {
+      ordinary: async () => {
+        calls.push(id);
+        return { status: "done" as const };
+      },
+    },
+  };
+  const context = { signal, canDispatch: async () => true, handoffGeneration: async () => "1" };
+  const claim = async () => (await f.store.claim("launch", crypto.randomUUID(), 30, 1))!;
+  const vacate = () => f.db.query("update jobs set lease_until='-infinity' where kind='launch'");
+  const first = await claim();
+  const interrupted = createLaunchResolver(
+    {
+      async query() {
+        throw Error("placement unavailable");
+      },
+    },
+    f.store,
+    adapters,
+  );
+  await expect(createLaunchJob(interrupted).run(first, context)).rejects.toThrow("placement unavailable");
+  await vacate();
+  const second = await claim();
+  const replaced = createLaunchResolver(
+    f.sql,
+    {
+      async inspect(job, owner) {
+        await vacate();
+        return f.store.inspect(job, owner);
+      },
+    },
+    adapters,
+  );
+  const result = await createLaunchJob(replaced, { now: () => 0 }).run(second, context);
+  expect(await f.store.complete(second, second.lease_owner!, result)).toBe(false);
+  expect(calls).toEqual([]);
+  const next = await claim();
+  expect(next.id).toBe(first.id);
+  expect(await createLaunchJob(createLaunchResolver(f.sql, f.store, adapters)).run(next, context)).toEqual({
+    status: "done",
+  });
+  expect(calls).toEqual([id]);
+});
 
 test("managed Modal launch mounts a durable volume and enrols its actor without a model account", async () => {
   const initial = await modalAdmissionFixture();

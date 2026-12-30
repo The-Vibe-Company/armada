@@ -20,7 +20,7 @@ export function createLaunchJob(
       context.signal.throwIfAborted();
       const run = await resolve(job, context);
       context.signal.throwIfAborted();
-      // Preserve the journal and the spent attempt, including on a final observation claim.
+      // WARNING: Refunding an observation attempt can reopen dispatch after the last grant.
       if (!run) return { status: "retry", after: new Date((options.now ?? Date.now)() + 1000) };
       return run(job, context);
     },
