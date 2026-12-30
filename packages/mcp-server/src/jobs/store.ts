@@ -19,10 +19,12 @@ import type { ModalLaunchHandoff } from "../modal-launch-handoff.ts";
 import { unresolvedResume } from "../modal-launch-handoff.ts";
 import { PERIODIC_OUTPUT_CANDIDATE } from "../output-transfers.ts";
 import {
+  bestEffortLog,
   type ClaimSettlement,
   noteJobGeneration,
   noteTurnOutcome,
   recordJobAdmission,
+  trackJobCommit,
 } from "../request-observability.ts";
 import { deferTransactionWake, runtimeWakes } from "../wake-bus.ts";
 import { DURABLE_WAKE, type Job, type JobStore, MODAL_INITIAL_TURN } from "./runner.ts";
@@ -608,6 +610,10 @@ export function createJobsStore(sql: Sql, encryptionKey?: string) {
     const retiring = phase !== "claim";
     try {
       return await sql.transaction<TurnClaim>(async (tx) => {
+        const settled = (settlement: ClaimSettlement) => {
+          if (!retiring) trackJobCommit(tx, settlement);
+          return settlement;
+        };
         await lockTurnReceiptWrites(tx);
         await tx.query(
           "select id from public.credentials where id=(select account_id from public.account_turn_queue where sandbox_id=$1 and request_id=$2) for update",
@@ -628,9 +634,9 @@ export function createJobsStore(sql: Sql, encryptionKey?: string) {
             [...claim, retiring],
           );
           if (!rows.length) return { job, settlement: { outcome: "lost" } };
-          if (!receipt) return { job, settlement: { outcome: "done" } };
+          if (!receipt) return { job, settlement: settled({ outcome: "done" }) };
           const turnOutcome = receipt.state === "admitted" ? "admitted" : receipt.uncertain ? "uncertain" : "denied";
-          return { job, settlement: { outcome: "done", turnOutcome } };
+          return { job, settlement: settled({ outcome: "done", turnOutcome }) };
         }
         const {
           rows: [sandbox],
@@ -674,7 +680,9 @@ export function createJobsStore(sql: Sql, encryptionKey?: string) {
                attempts=greatest(attempts-1,0) where ${fence} returning j.id`,
             [...claimIdentity(job, owner), sandbox.defer_dispatch_until],
           );
-          return { settlement: rows.length ? { outcome: "retry", turnOutcome: "deferred" } : { outcome: "lost" } };
+          return {
+            settlement: rows.length ? settled({ outcome: "retry", turnOutcome: "deferred" }) : { outcome: "lost" },
+          };
         }
         if (sandbox?.cancelled || sandbox?.queued_with_evidence || sandbox?.native_uncertain) {
           const reason = sandbox.cancelled
@@ -686,7 +694,7 @@ export function createJobsStore(sql: Sql, encryptionKey?: string) {
             return { job, settlement: { outcome: "lost" } };
           const uncertain = reason === "native_dispatch_uncertain";
           await failTurnReceipt(tx, sandboxId, requestId, uncertain);
-          return { job, settlement: { outcome: "fail", turnOutcome: uncertain ? "uncertain" : "denied" } };
+          return { job, settlement: settled({ outcome: "fail", turnOutcome: uncertain ? "uncertain" : "denied" }) };
         }
         let reset = false;
         if (!retiring && sandbox?.abandoned) {
@@ -750,17 +758,18 @@ export function createJobsStore(sql: Sql, encryptionKey?: string) {
     } catch (error) {
       const fields = error as { errno?: string; code?: string } | null;
       if ((fields?.errno ?? fields?.code) !== "55P03") throw error;
-      if (phase === "after_handler") return { job } satisfies TurnClaim;
+      if (phase === "after_handler") return { job };
       const { rows } = await sql.query(
         `update public.jobs j set state = 'queued', lease_owner = null, lease_until = null,
              attempts = attempts - 1, run_after = clock_timestamp() + interval '1 second'
            where ${fence} and j.generation = $4 returning j.id`,
         claim,
       );
-      return {
-        job,
-        settlement: rows.length ? { outcome: "retry", turnOutcome: "deferred" } : { outcome: "lost" },
-      } satisfies TurnClaim;
+      const settlement: ClaimSettlement = rows.length
+        ? { outcome: "retry", turnOutcome: "deferred" }
+        : { outcome: "lost" };
+      if (!retiring && rows.length) trackJobCommit(sql, settlement);
+      return { job, settlement };
     }
   }
 
@@ -990,9 +999,9 @@ export function createJobsStore(sql: Sql, encryptionKey?: string) {
           : { dispatchBudgetMs: Math.floor(dispatch_budget_ms - (performance.now() - claimStartedAt)) }),
       };
       if (claimed.kind !== "turn_dispatch") return claimed;
-      const reconciled = await reconcileTurnClaim(claimed, owner, "claim");
-      if ("settlement" in reconciled && reconciled.settlement) onSettlement?.(claimed, reconciled.settlement);
-      if (reconciled.job) return reconciled.job;
+      const { job: reconciled, settlement }: TurnClaim = await reconcileTurnClaim(claimed, owner, "claim");
+      if (settlement && onSettlement) bestEffortLog(() => onSettlement(claimed, settlement));
+      if (reconciled) return reconciled;
       const deferredIndex = remainingKinds.indexOf("turn_dispatch");
       if (deferredIndex < 0 || deferredIndex + 1 >= remainingKinds.length) return;
       remainingKinds = remainingKinds.slice(deferredIndex + 1);
@@ -1180,6 +1189,7 @@ export function createJobsStore(sql: Sql, encryptionKey?: string) {
           );
           if (deferred.length) {
             noteTurnOutcome("deferred");
+            trackJobCommit(db);
             return true;
           }
         }
@@ -1235,6 +1245,7 @@ export function createJobsStore(sql: Sql, encryptionKey?: string) {
         if (rows[0]?.completed) {
           if (refundAttempt) await db.query("update public.jobs set attempts = attempts - 1 where id = $1", [job.id]);
           await result.commit?.(db);
+          trackJobCommit(db);
         }
         return rows[0]?.completed === true;
       };

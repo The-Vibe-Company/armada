@@ -68,12 +68,14 @@ export function recordJobAdmission(db: Sql, operationId: string, generation: num
 }
 
 type TurnOutcome = "admitted" | "deferred" | "denied" | "uncertain";
-export type ClaimSettlement = {
+type JobCommit = { pending?: Sql };
+
+export type ClaimSettlement = JobCommit & {
   outcome: "done" | "fail" | "retry" | "lost";
   turnOutcome?: TurnOutcome;
 };
 
-type Attempt = {
+type Attempt = JobCommit & {
   operationId: string;
   generation: string | null;
   leaseEpoch: string;
@@ -95,7 +97,9 @@ export function observeJobAttempt<T>(
   { id, generation, lease_epoch }: { id: string; generation: string | null; lease_epoch: string },
   log: Log,
   work: () => T,
+  observed?: { id: string; lease_epoch: string },
 ) {
+  if (observed?.id === id && observed.lease_epoch === lease_epoch) return attempts.exit(work);
   const attempt: Attempt = { operationId: id, generation, leaseEpoch: lease_epoch, log };
   return attempts.run(attempt, () => {
     bestEffortLog(() => log(JSON.stringify({ event: "job_attempt", ...attemptFields(attempt) })));
@@ -113,21 +117,36 @@ export function noteTurnOutcome(outcome: TurnOutcome) {
   if (attempt) attempt.turnOutcome = outcome;
 }
 
-export function recordJobOutcome(outcome: "done" | "fail" | "retry" | "lost" | "stale" | "interrupted" | "uncertain") {
+export function trackJobCommit(tx: Sql, target: JobCommit | undefined = attempts.getStore()) {
+  if (!target) return;
+  // WARNING: A scoped transaction can return before its outer owner commits or rolls back.
+  const confirm = () => {
+    delete target.pending;
+  };
+  if (deferTransactionLog(tx, confirm)) target.pending = tx;
+}
+
+export function recordJobOutcome(
+  result: "done" | "fail" | "retry" | "lost" | "stale" | "interrupted" | "uncertain" | ClaimSettlement,
+) {
   const attempt = attempts.getStore();
   if (!attempt) return;
-  bestEffortLog(() => {
-    const committed = outcome === "done" || outcome === "fail" || outcome === "retry";
-    const turnOutcome = committed ? attempt.turnOutcome : undefined;
-    attempt.log(
-      JSON.stringify({
-        event: committed ? "job_committed" : "job_uncommitted",
-        ...attemptFields(attempt),
-        outcome: outcome === "fail" && turnOutcome === "deferred" ? "retry" : outcome,
-        turnOutcome,
-      }),
-    );
-  });
+  const outcome = typeof result === "string" ? result : result.outcome;
+  const { turnOutcome: turn, pending } = typeof result === "string" ? attempt : result;
+  const committed = outcome === "done" || outcome === "fail" || outcome === "retry";
+  const turnOutcome = committed ? turn : undefined;
+  const write = () =>
+    bestEffortLog(() => {
+      attempt.log(
+        JSON.stringify({
+          event: committed ? "job_committed" : "job_uncommitted",
+          ...attemptFields(attempt),
+          outcome: outcome === "fail" && turnOutcome === "deferred" ? "retry" : outcome,
+          turnOutcome,
+        }),
+      );
+    });
+  if (!committed || !pending || !deferTransactionLog(pending, write)) write();
 }
 
 /**

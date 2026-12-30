@@ -3,7 +3,6 @@ import { failureDiagnostic } from "@armada/core/server";
 import {
   type ClaimSettlement,
   noteJobGeneration,
-  noteTurnOutcome,
   observeJobAttempt,
   recordJobOutcome,
   recordOperatorDiagnostic,
@@ -230,15 +229,12 @@ export function createJobsRunner(
           LEASE_SECONDS,
           (settled, result) => {
             observed = settled;
-            observeJobAttempt(settled, logActivity, () => {
-              if (result.turnOutcome) noteTurnOutcome(result.turnOutcome);
-              recordJobOutcome(result.outcome);
-            });
+            observeJobAttempt(settled, logActivity, () => recordJobOutcome(result));
           },
         );
         if (!job) return false;
         if (signal.aborted || shutdown.signal.aborted) {
-          if (job !== observed) observeJobAttempt(job, logActivity, () => recordJobOutcome("interrupted"));
+          observeJobAttempt(job, logActivity, () => recordJobOutcome("interrupted"), observed);
           return false;
         }
         const matched = eligible.find(({ registration }) => registration.kind === job.kind);
@@ -263,7 +259,7 @@ export function createJobsRunner(
               log,
             });
           });
-        const work = (job === observed ? execute() : observeJobAttempt(job, logActivity, execute)).finally(() => {
+        const work = observeJobAttempt(job, logActivity, execute, observed).finally(() => {
           releaseLease();
           registration.active--;
           pending.delete(work);
