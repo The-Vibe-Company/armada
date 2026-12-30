@@ -69,6 +69,7 @@ import type { LaneFactory } from "../server-worker-modules.ts";
 import { sqlOver } from "../sql.ts";
 import { callSharedTool } from "../tool-api.ts";
 import { runtimeWakes } from "../wake-bus.ts";
+import { boatLaunchJobs } from "./boat-launch.ts";
 import { createLaunchJob } from "./launch.ts";
 import {
   admitModalLaunch as admitModalLaunchWithMcp,
@@ -537,7 +538,151 @@ async function modalAdmissionFixture(visibility: "org" | "private" = "private", 
   return { ...f, input };
 }
 
+const placementCases = [
+  "membership loss",
+  "missing membership",
+  "membership loss before stop",
+  "placement deadline",
+  "placement recovery",
+  "placement cancellation",
+  "placement lease loss",
+  "uncertain stop",
+] as const;
+
+async function checkBoatPlacement(
+  scenario: (typeof placementCases)[number],
+  { sql, db, people }: Awaited<ReturnType<typeof fixture>>,
+  sandboxId: string,
+  deploymentId: string,
+  path: string,
+  labels: Record<string, string>,
+) {
+  const jobs = createJobsStore(sql, ENCRYPTION_KEY);
+  const removeMembership = () =>
+    db.query("delete from members where org_id=$1 and user_id=$2", [people.org, people.owner]);
+  const expire = () =>
+    db.query("update jobs set lease_until='-infinity' where sandbox_id=$1 and kind='delete'", [sandboxId]);
+  const calls: string[] = [];
+  const account = "GET /api/v1/me";
+  const read = `GET ${path}`;
+  const stop = `POST ${path}/stop`;
+  const unavailable = () => Response.json({}, { status: 503 });
+  const production = boatLaunchJobs({
+    sql,
+    encryptionKey: ENCRYPTION_KEY,
+    deploymentId,
+    fetch: (async (url: string, init?: RequestInit) => {
+      const request = `${init?.method} ${new URL(String(url)).pathname}`;
+      calls.push(request);
+      if (request === account) {
+        if (scenario === "placement cancellation") runner.stopAdmission?.();
+        if (scenario === "placement lease loss") await expire();
+        if (scenario === "placement deadline")
+          await db.query("update jobs set deadline_at='-infinity' where sandbox_id=$1 and kind='delete'", [sandboxId]);
+        if (scenario.startsWith("placement") && calls.length === 1) return unavailable();
+        return Response.json({ user: { id: "account" } });
+      }
+      if (request === read) {
+        if (scenario === "membership loss") return unavailable();
+        if (scenario === "membership loss before stop" && calls.length === 3) await removeMembership();
+        return Response.json({
+          sandbox: { id: "boat-worker", labels, state: calls.includes(stop) ? "archived" : "running" },
+        });
+      }
+      if (request === stop && scenario === "placement recovery") return Response.json({});
+      return unavailable();
+    }) as typeof fetch,
+    prepareTicket: async () => {
+      throw Error("Unexpected ticket");
+    },
+  });
+  const worker = createLaunchCleanupJob(sql, jobs, { boat: production.cleanup }, { concurrency: 1 });
+  const complete = spyOn(jobs, "complete");
+  const runner = createJobsRunner(jobs, { delete: worker });
+  const snapshot = async () =>
+    (
+      await db.query<Record<string, unknown>>(
+        `select j.id,j.state,j.attempts,j.max_attempts,j.deadline_at::text,j.outcome->>'reason' as reason,s.stopped_at
+         from jobs j join sandboxes s on s.id=j.sandbox_id where s.id=$1 and j.kind='delete'`,
+        [sandboxId],
+      )
+    ).rows;
+  const [initial] = await snapshot();
+  const claim = async () => {
+    expect(await runner.reconcileOne(signal)).toBe(true);
+    await runner.drain();
+  };
+  const due = () => db.query("update jobs set run_after=now() where sandbox_id=$1 and kind='delete'", [sandboxId]);
+  if (scenario === "missing membership") await removeMembership();
+  await claim();
+  if (scenario === "membership loss before stop") {
+    expect(calls).toEqual([account, read, read]);
+    expect(await snapshot()).toEqual([{ ...initial, state: "leased", attempts: 1 }]);
+    await expire();
+    await claim();
+    expect(await snapshot()).toEqual([{ ...initial, attempts: 2 }]);
+    await due();
+    await claim();
+    expect(await snapshot()).toEqual([
+      { ...initial, state: "failed", attempts: 3, reason: "modal_launch_cleanup_unconfirmed" },
+    ]);
+    expect(calls).toEqual([account, read, read]);
+  } else if (
+    scenario === "placement cancellation" ||
+    scenario === "placement lease loss" ||
+    scenario === "uncertain stop"
+  ) {
+    expect(complete).not.toHaveBeenCalled();
+    expect(await snapshot()).toEqual([{ ...initial, state: "leased", attempts: 1 }]);
+    if (scenario !== "uncertain stop") {
+      expect(calls).toEqual([account]);
+      return;
+    }
+    expect(calls).toEqual([account, read, read, stop]);
+    await expire();
+    await db.query("update jobs set deadline_at='-infinity' where sandbox_id=$1 and kind='delete'", [sandboxId]);
+    await claim();
+    expect(await snapshot()).toEqual([
+      { ...initial, deadline_at: "-infinity", state: "done", attempts: 2, stopped_at: expect.anything() },
+    ]);
+    expect(calls).toEqual([account, read, read, stop, account, read]);
+  } else if (scenario === "placement deadline") {
+    expect(await snapshot()).toEqual([
+      {
+        ...initial,
+        deadline_at: "-infinity",
+        state: "failed",
+        attempts: 1,
+        reason: "modal_launch_cleanup_unconfirmed",
+      },
+    ]);
+    expect(calls).toEqual([account]);
+  } else {
+    expect(await snapshot()).toEqual([{ ...initial, attempts: 1 }]);
+    if (scenario === "membership loss") {
+      expect(calls).toEqual([account, read]);
+      await removeMembership();
+    }
+    await due();
+    await claim();
+    if (scenario === "placement recovery") {
+      expect(await snapshot()).toEqual([{ ...initial, state: "done", attempts: 2, stopped_at: expect.anything() }]);
+      expect(calls).toEqual([account, account, read, read, stop, read]);
+    } else {
+      expect(await snapshot()).toEqual([{ ...initial, attempts: 2 }]);
+      await due();
+      await claim();
+      expect(await snapshot()).toEqual([
+        { ...initial, state: "failed", attempts: 3, reason: "modal_launch_cleanup_unconfirmed" },
+      ]);
+      expect(calls).toEqual(scenario === "membership loss" ? [account, read] : []);
+    }
+  }
+  expect(await runner.reconcileOne(signal)).toBe(false);
+}
+
 const retries = [
+  ...placementCases,
   "transient observation",
   "permanent unknown",
   "different machine",
@@ -553,9 +698,10 @@ const retries = [
 
 async function checkBoatCleanup(
   scenario: (typeof retries)[number],
-  { sql, db, people }: Awaited<ReturnType<typeof fixture>>,
+  fixtureData: Awaited<ReturnType<typeof fixture>>,
   machine: { sandboxId: string; generation: number; machineId: string },
 ) {
+  const { sql, db, people } = fixtureData;
   const { sandboxId, generation, machineId } = machine;
   const jobs = createJobsStore(sql, ENCRYPTION_KEY);
   const data = createSqlData(sql)({
@@ -578,6 +724,8 @@ async function checkBoatCleanup(
   };
   const calls: string[] = [];
   const path = `/api/v1/sandboxes/${machineId}`;
+  const placement = placementCases.find((value) => value === scenario);
+  if (placement) return checkBoatPlacement(placement, fixtureData, sandboxId, deploymentId, path, labels);
   const transport = (async (url: string, init?: RequestInit) => {
     const request = `${init?.method} ${new URL(url).pathname}`;
     calls.push(request);

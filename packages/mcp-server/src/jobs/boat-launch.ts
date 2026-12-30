@@ -15,6 +15,7 @@ export function boatLaunchJobs(options: {
   sql: Sql;
   encryptionKey: string;
   deploymentId: string;
+  fetch?: typeof fetch;
   prepareTicket: Parameters<typeof import("./modal-launch.ts").createModalLaunchJob>[3];
 }) {
   const { sql, encryptionKey, deploymentId, prepareTicket } = options;
@@ -44,11 +45,12 @@ export function boatLaunchJobs(options: {
         visibility: sandbox.sourceVisibility,
       });
     const { key, scope } = await resolve();
-    const host = createObservedBoatProvider({ apiKey: key, deploymentId }, sandbox.id);
+    const provider = { apiKey: key, deploymentId, ...(options.fetch && { fetch: options.fetch }) };
+    const host = createObservedBoatProvider(provider, sandbox.id);
     if (scope !== authority.scope || (await host.backendIdentity?.())?.id !== authority.backendId)
       throw new Error("Boat launch authority changed.");
     const machine = (ticket: Parameters<typeof createBoatMachine>[2], authorize: () => Promise<void>) =>
-      createBoatMachine({ apiKey: key, deploymentId }, host, ticket, authorize);
+      createBoatMachine(provider, host, ticket, authorize);
     return {
       sandbox,
       machine,
@@ -83,7 +85,13 @@ export function boatLaunchJobs(options: {
           return binding.machine(
             async () => null,
             async () => {
-              if (!(await binding.current())) throw new Error("Boat cleanup authority changed.");
+              const current = await target(job);
+              if (
+                current.ownerId !== binding.sandbox.ownerId ||
+                current.orgId !== binding.sandbox.orgId ||
+                !(await binding.current())
+              )
+                throw new Error("Boat cleanup authority changed.");
               await authorize();
             },
           );

@@ -2283,27 +2283,39 @@ export async function runFailedModalLaunchDelete(
   const target = { sandboxId, generation, machineId, signal: context.signal };
   if (boat) {
     if (!current.boat) return unconfirmed;
-    if (current.source) {
-      const source = await decryptSecret(Uint8Array.from(Buffer.from(current.source, "hex")), boat.encryptionKey);
-      const admitted = boatLaunchPayload.safeParse(JSON.parse(source));
-      if (
-        !admitted.success ||
-        admitted.data.boat.scope !== current.boat.scope ||
-        admitted.data.boat.backendId !== current.boat.backendId
-      )
-        return unconfirmed;
+    const retryObservation = async () => {
+      context.signal.throwIfAborted();
+      const dispatch = await mayDispatch();
+      context.signal.throwIfAborted();
+      if (dispatch === undefined) throw dispatchRevoked;
+      if (!dispatch || job.attempts >= job.max_attempts) return unconfirmed;
+      return { status: "retry", after: new Date(Date.now() + LAUNCH_RECONCILE_DELAY_MS) } satisfies JobResult;
+    };
+    let machine: Machine;
+    try {
+      if (current.source) {
+        const source = await decryptSecret(Uint8Array.from(Buffer.from(current.source, "hex")), boat.encryptionKey);
+        const admitted = boatLaunchPayload.safeParse(JSON.parse(source));
+        if (
+          !admitted.success ||
+          admitted.data.boat.scope !== current.boat.scope ||
+          admitted.data.boat.backendId !== current.boat.backendId
+        )
+          return unconfirmed;
+      }
+      context.signal.throwIfAborted();
+      machine = await boat.open(async () => {
+        if (!(await mayDispatch())) throw dispatchRevoked;
+      }, current.boat);
+    } catch (error) {
+      if (error instanceof Error && error.name === "AbortError") throw error;
+      return retryObservation();
     }
-    context.signal.throwIfAborted();
-    const machine = await boat.open(async () => {
-      if (!(await mayDispatch())) throw dispatchRevoked;
-    }, current.boat);
     context.signal.throwIfAborted();
     const observed = await machine.observe(target);
+    context.signal.throwIfAborted();
     if (observed.kind === "absent") return confirmed;
-    if (observed.kind === "unknown") {
-      if (job.attempts >= job.max_attempts || !(await mayDispatch())) return unconfirmed;
-      return { status: "retry", after: new Date(Date.now() + LAUNCH_RECONCILE_DELAY_MS) } satisfies JobResult;
-    }
+    if (observed.kind === "unknown") return retryObservation();
     if (
       observed.machine.sandboxId !== sandboxId ||
       observed.machine.generation !== generation ||
