@@ -475,7 +475,6 @@ export function createResumeJob(options: {
             boat_restore_authority: string | null;
             boat_restore_observed: boolean;
             bootstrap_acknowledged: boolean;
-            enrolment_pending: boolean;
           }>(
             `select j.deadline_at, (j.outcome->>'expiresAt')::timestamptz as expires_at,
                case when s.provider='docker' then s.effective_ttl_seconds
@@ -490,11 +489,6 @@ export function createResumeJob(options: {
                j.outcome->>'boat_restore_authority' as boat_restore_authority,
                j.outcome ? 'boat_restore_observed' as boat_restore_observed,
                coalesce((j.outcome->>'bootstrap_acknowledged')::boolean, false) as bootstrap_acknowledged,
-               exists(
-                 select 1 from public.runtime_enrolments e
-                 where e.sandbox_id=s.id and e.lifecycle_generation=s.lifecycle_generation
-                   and e.runtime_hash is null and e.enrolment_hash is not null and e.enrolment_expires_at>clock_timestamp()
-               ) as enrolment_pending,
                not coalesce(${resumeDispatchAuthority("j", "s")},false) as cancelled
              from public.sandboxes s join public.jobs j on j.sandbox_id=s.id and j.generation=s.lifecycle_generation
              where s.id=$1 and j.id=$2 and s.owner_id=$3 and s.org_id=$4 and (s.provider='docker' or s.boat_runtime or s.runtime_transport='dialout')`,
@@ -569,7 +563,7 @@ export function createResumeJob(options: {
         }) satisfies JobResult;
       try {
         const isEnrolled = await enrolled();
-        if (!isEnrolled && current.bootstrap_acknowledged && current.enrolment_pending) {
+        if (!isEnrolled && current.bootstrap_acknowledged) {
           return retryWaitingForEnrolment();
         }
         const boat = isBoat && goldenSandbox ? await options.boat?.(caller, goldenSandbox) : undefined;
