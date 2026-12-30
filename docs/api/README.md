@@ -640,7 +640,8 @@ needs `sandbox/resume` first. A 409 `credential_binding_required` means the sand
 bind a model account before a control can succeed. A 409 `account_low_quota`
 means the selected model account has 10% or less quota remaining on an active
 window; choose another account, wait for reset, or retry launch with
-`"force": true`. Docker launches report
+`"force": true`. A 422 `borrowed_credit_unsupported` calls for selecting your own model account
+or an organization account. It is distinct from 422 `credential_refused`. Docker launches report
 request errors as 400 `invalid_request`. A 503
 `outcome_unknown` requires inspecting or replaying the existing operation
 with the same identity.

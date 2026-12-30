@@ -157,18 +157,19 @@ function canonical(input: unknown): string {
   return JSON.stringify(input);
 }
 function refusalReason(error: unknown): TemplateRefusalReason | PrivateSkillFailure | undefined {
+  let fallback: TemplateRefusalReason | PrivateSkillFailure | undefined;
   for (let current = error, depth = 0; current instanceof Error && depth < 4; current = current.cause, depth++) {
     if (current instanceof TemplateLaunchRefusal) return current.reason;
     if (current instanceof LaunchError && current.skillFailure) return current.skillFailure.reason;
-    // Public installs predate typed private-install diagnostics. Accept only their
-    // closed classifications, never guest output or arbitrary exception messages.
+    // Public installs predate typed private-install diagnostics. Keep the first
+    // closed classification as a fallback until all bounded typed causes are checked.
+    if (fallback) continue;
     const skill = /^Skillpack installation failed: (skillpack_[a-z_]+)\./.exec(current.message)?.[1];
-    if (!skill) continue;
-    if (skill === "skillpack_skill_unavailable") return skill;
-    const failure = PRIVATE_SKILL_FAILURES.find((reason) => reason === skill);
-    if (failure) return failure;
+    if (skill)
+      fallback =
+        skill === "skillpack_skill_unavailable" ? skill : PRIVATE_SKILL_FAILURES.find((reason) => reason === skill);
   }
-  return undefined;
+  return fallback;
 }
 const digest = (input: unknown) => createHash("sha256").update(canonical(input)).digest("hex");
 function dto(h: Header): LaunchTemplate {

@@ -19709,6 +19709,7 @@
                   "budget_unavailable",
                   "pricing_unknown",
                   "credential_refused",
+                  "borrowed_credit_unsupported",
                   "provider_unavailable",
                   "dependency_unavailable",
                   "outcome_unknown"
