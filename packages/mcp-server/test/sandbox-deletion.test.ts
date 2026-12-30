@@ -176,6 +176,10 @@ test("sandbox deletion authorizes live owners/admins, fences activity, and prese
       }
     });
     info.mockRestore();
+    const lease = await db.query<{ activity_lease_id: string }>("select activity_lease_id from sandboxes where id=$1", [
+      failed,
+    ]);
+    expect(JSON.stringify(events)).not.toContain(lease.rows[0]!.activity_lease_id);
     const deleteAdmission = events.find((e) => e.event === "sandbox_activity_admitted" && e.sandboxId === failed);
     expect(deleteAdmission).toMatchObject({ kind: "delete", activityLeaseId: expect.any(String) });
     expect(events.find((e) => e.event === "sandbox_delete_admission_refused" && e.sandboxId === failed)).toEqual({

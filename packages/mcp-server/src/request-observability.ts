@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import { createHash } from "node:crypto";
 import { type FailureDiagnostic, failureDiagnostic, type Sql } from "@armada/core/server";
 import { redactForLog } from "./log.ts";
 import type { StopRefusalEvidence } from "./stop-refusal-evidence.ts";
@@ -25,6 +26,22 @@ function bestEffortLog(write: () => void) {
   } catch {
     // A diagnostic sink failure cannot change the operation result.
   }
+}
+
+function diagnosticJson(event: object) {
+  return JSON.stringify(event, (key, value) =>
+    key === "activityLeaseId" && typeof value === "string"
+      ? createHash("sha256").update(value.toLowerCase()).digest("hex")
+      : value,
+  );
+}
+
+export function recordActivityDiagnostic(
+  event:
+    | { event: "sandbox_activity_admitted"; sandboxId: string; activityLeaseId: string | undefined; kind: string }
+    | { event: "sandbox_delete_admission_refused"; sandboxId: string; observed: Record<string, unknown> | null },
+) {
+  bestEffortLog(() => console.info(diagnosticJson(event)));
 }
 
 const serverId = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/;
@@ -224,7 +241,7 @@ export function recordOperatorDiagnostic(
   const log = options.log ?? request?.log ?? stderr;
   bestEffortLog(() => {
     log(
-      JSON.stringify({
+      diagnosticJson({
         event: "operator_failure",
         phase: redactForLog(phase),
         requestId: options.correlationId && serverId.test(options.correlationId) ? options.correlationId : request?.id,

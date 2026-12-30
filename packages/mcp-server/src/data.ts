@@ -44,7 +44,7 @@ import { UUID } from "./control-input.ts";
 import { DataError } from "./data-error.ts";
 import { createScopedGoldenWrites, GOLDEN_VISIBLE } from "./golden-store.ts";
 import { unresolvedModalLaunch } from "./modal-launch-handoff.ts";
-import { recordOperatorDiagnostic } from "./request-observability.ts";
+import { recordActivityDiagnostic, recordOperatorDiagnostic } from "./request-observability.ts";
 import { createResourceStore, type ResourceStore } from "./resource-store.ts";
 import {
   RuntimeCheckpointActivityConflict,
@@ -599,13 +599,11 @@ export function createSqlData(
         if (!result.rows[0]?.id) {
           // Record only admission predicates. The provider has not received this delete.
           if (observeRefusal)
-            console.info(
-              JSON.stringify({
-                event: "sandbox_delete_admission_refused",
-                sandboxId: id,
-                observed: result.rows[0]?.observed ?? null,
-              }),
-            );
+            recordActivityDiagnostic({
+              event: "sandbox_delete_admission_refused",
+              sandboxId: id,
+              observed: result.rows[0]?.observed ?? null,
+            });
           const evidence = result.rows[0]?.stop_evidence;
           const blockedStop = stopStatus !== undefined && admission && !patch.onlyIfIdle && evidence;
           const cause =
@@ -629,23 +627,21 @@ export function createSqlData(
             });
           throw error;
         }
-        // Names the writer behind any later refusal's activityLeaseId. Lease IDs are random
-        // fences, not credentials.
+        // Match later refusals to this writer by lease fingerprint. Sends use caller-supplied
+        // replay keys as tokens, so the diagnostic must project even UUID-shaped values.
         if (admission || patch.turnActivity === "claim")
-          console.info(
-            JSON.stringify({
-              event: "sandbox_activity_admitted",
-              sandboxId: id,
-              activityLeaseId: patch.activityToken,
-              kind: patch.deleteRequested
-                ? "delete"
-                : patch.stopRequested === true
-                  ? "stop"
-                  : patch.stopRequested === false
-                    ? "resume"
-                    : "activity",
-            }),
-          );
+          recordActivityDiagnostic({
+            event: "sandbox_activity_admitted",
+            sandboxId: id,
+            activityLeaseId: patch.activityToken,
+            kind: patch.deleteRequested
+              ? "delete"
+              : patch.stopRequested === true
+                ? "stop"
+                : patch.stopRequested === false
+                  ? "resume"
+                  : "activity",
+          });
       },
       async reportTaskOutcome(id, promptId, outcome, expectedGeneration) {
         await reportSandboxTaskOutcome(sql, scope, id, promptId, outcome, expectedGeneration);

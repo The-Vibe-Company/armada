@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { createMemoryAuthStore } from "@armada/auth";
 import type { Sql } from "@armada/core/server";
 import { createSqlVaultStore, DelegatedAuthority } from "@armada/core/server";
@@ -732,16 +733,23 @@ test.each(["reconciliation", "activity"] as const)(
           );
           return new Response(null, { status: 409 });
         },
-        (line) => records.push(JSON.parse(line)),
+        (line) => {
+          records.push(JSON.parse(line));
+          throw new Error("sink unavailable");
+        },
       );
       expect(response?.status).toBe(409);
+      if (activityLeaseId) expect(JSON.stringify(records)).not.toContain(activityLeaseId);
       expect(records).toContainEqual(
         expect.objectContaining({
           requestId: response.headers.get("x-request-id"),
           sandboxId: f.row.id,
           phase: "sandbox.checkpoint.refused",
           refusalCode: owner === "activity" ? "activity_lease_present" : "reconcile_lease_held",
-          stopEvidence: expect.objectContaining({ reconcileLeaseHeld: owner === "reconciliation", activityLeaseId }),
+          stopEvidence: expect.objectContaining({
+            reconcileLeaseHeld: owner === "reconciliation",
+            activityLeaseId: activityLeaseId && createHash("sha256").update(activityLeaseId).digest("hex"),
+          }),
         }),
       );
       expect(

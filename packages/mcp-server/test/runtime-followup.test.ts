@@ -19,12 +19,13 @@ import { callRestSend } from "../src/control-tool-routes.ts";
 import { createSqlData } from "../src/data.ts";
 import { createJobsRunner } from "../src/jobs/runner.ts";
 import { createJobsStore } from "../src/jobs/store.ts";
+import { continueRequest } from "../src/request-observability.ts";
 import { createRuntimeFollowup, RuntimeFollowupConflict } from "../src/runtime-followup.ts";
 import { createRuntimeGitHub } from "../src/runtime-github.ts";
 import { RuntimeReconciliationConflict } from "../src/runtime-reconciliation-conflict.ts";
 import { rowOnlyDatabase } from "./row-only-database.ts";
 import { configureRuntimeFixture, runtimeFixture as fixture, scopedRuntimeFixture } from "./runtime.fixture.ts";
-import { ENCRYPTION_KEY } from "./support.ts";
+import { bunLikeSql, ENCRYPTION_KEY } from "./support.ts";
 
 const sharedDatabase = rowOnlyDatabase();
 
@@ -823,9 +824,15 @@ describe.each([
 
 test("an explicit send after an uncertain Modal launch opens one conversation without replaying the launch prompt", async () => {
   const f = await fixture(await sharedDatabase(), "modal", "codex", true);
+  const lines: string[] = [];
+  const capture = (line: string) => {
+    lines.push(line);
+    throw new Error("sink unavailable");
+  };
+  const sinks = [spyOn(console, "info"), spyOn(console, "warn"), spyOn(console, "error")];
   try {
     const { id, lifecycleGeneration, orgId } = f.row;
-    const queue = createAccountTurnQueue(f.sql, ENCRYPTION_KEY);
+    const queue = createAccountTurnQueue(bunLikeSql(f.db), ENCRYPTION_KEY);
     const jobs = createJobsStore(f.sql, ENCRYPTION_KEY);
     const runner = createJobsRunner(jobs, {
       turn_dispatch: createTurnDispatchJob(f.sql, ENCRYPTION_KEY, (caller, input, claim) =>
@@ -866,7 +873,8 @@ test("an explicit send after an uncertain Modal launch opens one conversation wi
     const context = { ...f.context, accountTurns: queue };
     const next = f.input("explicit replacement");
     await expect(callRestSend(context, initial)).rejects.toMatchObject({ code: "conflict" });
-    expect(await callRestSend(context, next)).toMatchObject({ status: "queued", requestId: next.request_id });
+    const queued = await continueRequest(crypto.randomUUID(), () => callRestSend(context, next), capture);
+    expect(queued).toMatchObject({ status: "queued", requestId: next.request_id });
     expect(await dispatch()).toBe(true);
     const conversationId = `first_${next.request_id}`;
     const prompts = f.journal.prompts();
@@ -885,7 +893,14 @@ test("an explicit send after an uncertain Modal launch opens one conversation wi
       taskPromptId: promptId,
     });
     expect(await queue.status(f.caller, id, setupId)).toEqual(uncertain);
+    expect(lines.map((line) => JSON.parse(line).event)).toEqual(["job_admitted"]);
+    for (const sink of sinks) lines.push(...sink.mock.calls.map(([line]) => String(line)));
+    const events = lines.map((line) => JSON.parse(line).event);
+    expect(events).toContain("job_committed");
+    expect(events).toContain("sandbox_activity_admitted");
+    for (const value of [next.prompt, next.request_id]) expect(lines.some((line) => line.includes(value))).toBe(false);
   } finally {
+    for (const sink of sinks) sink.mockRestore();
     await f.close();
   }
 });
