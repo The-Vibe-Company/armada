@@ -26,7 +26,7 @@ import { ENCRYPTION_KEY, fakeBoat } from "../../test/support.ts";
 import { admitClaimedAccountTurn, createTurnDispatchJob, type DispatchTurn } from "../account-turn-dispatch.ts";
 import { createAccountTurnQueue } from "../account-turn-queue.ts";
 import type { Caller } from "../caller.ts";
-import { createQueuedSandboxDispatch } from "../control-dispatch.ts";
+import { createQueuedSandboxDispatch } from "../control.ts";
 import { readLogs } from "../control-logs.ts";
 import { createSqlData } from "../data.ts";
 import { createGoldenRuntimeEnvironment } from "../golden-runtime-environment.ts";

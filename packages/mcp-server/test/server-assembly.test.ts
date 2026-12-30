@@ -1,14 +1,13 @@
 import { expect, test } from "bun:test";
 import { createMemoryAuthStore, generateToken, sha256Hex } from "@armada/auth";
 import { createProviderRegistry } from "@armada/core";
-import { handleControlRequest } from "../src/control.ts";
-import { createQueuedSandboxDispatch, dispatchControlCommand } from "../src/control-dispatch.ts";
+import { createQueuedSandboxDispatch, dispatchControlCommand, handleControlRequest } from "../src/control.ts";
 import { createHandler } from "../src/http.ts";
 import { createLangfuse } from "../src/langfuse.ts";
 import { createMcpSandboxProviderResolver } from "../src/mcp-sandbox-provider.ts";
 import { assembleServer, controlRoutes } from "../src/modules.ts";
 import { createOutboundWebhooks } from "../src/outbound-webhooks.ts";
-import { defineRoutes } from "../src/routes.ts";
+import { defineRoutes, registerRoutes } from "../src/routes.ts";
 import { createSandboxOutputs } from "../src/sandbox-outputs.ts";
 import { controlMountModule } from "../src/server-mounts.ts";
 import { registerServer } from "../src/server-registration.ts";
@@ -71,7 +70,7 @@ test("control mounts dispatch only their own registered routes, including nested
       earlyRespond: async (_, __, dispatch) => (await dispatch(request("probe/exact")))!,
     },
   });
-  const server = registerServer([controlMountModule, ({ routes }) => routes.push(local)]);
+  const server = registerServer(registerRoutes([local]), [controlMountModule]);
   const services = { control, options: {} } as unknown as ServerServices;
   const [mount] = server.assembleServer(services).mounts(() => {});
   const send = async (path: string) => (await mount!(request(path)))!.json();
@@ -87,13 +86,12 @@ test("worker planning supplies the registered commands and keeps patterns HTTP-o
     "sandbox/{id}": { pattern: /^sandbox\/[^/]+$/, methods: ["POST"], handler: () => "pattern" },
   });
   let worker: Parameters<LaneFactory>[0] | undefined;
-  const server = registerServer([
+  const server = registerServer(registerRoutes([local]), [
     ({ workers }) =>
       workers.managed.set("probe", (context) => {
         worker = context;
         return undefined;
       }),
-    ({ routes }) => routes.push(local),
   ]);
   server.assembleServer({ control: {}, options: {} } as ServerServices).planWorkers();
   if (!worker) throw new Error("Worker was not planned.");

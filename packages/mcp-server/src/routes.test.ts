@@ -1,11 +1,11 @@
 import { expect, test } from "bun:test";
 import { type EventsRequest, eventPageOptions, MAX_SANDBOX_EXTENSION_TTL_SECONDS } from "@armada/core";
 import type { ControlOptions } from "./control.ts";
+import { dispatchControlCommand } from "./control.ts";
 import { readVaultControlBody } from "./control-body.ts";
-import { dispatchControlCommand } from "./control-dispatch.ts";
 import { controlFailureResponse } from "./control-errors.ts";
 import { controlRoutes } from "./modules.ts";
-import { defineRoutes, registerRoutes } from "./routes.ts";
+import { defineRoutes, matchControlRoute, registerRoutes } from "./routes.ts";
 import { ToolApiError } from "./tool-api.ts";
 
 test("registered command routes preserve their HTTP methods and names", () => {
@@ -173,6 +173,13 @@ test("registered command routes preserve their HTTP methods and names", () => {
       "POST /viewer/status",
     ]
   `);
+});
+
+test("registered paths resolve to their owning module only", () => {
+  expect(matchControlRoute(controlRoutes, "token/whoami")?.module).toBe("token");
+  expect(matchControlRoute(controlRoutes, "sandboxes/abc")?.module).toBe("sandbox REST");
+  expect(matchControlRoute(controlRoutes, "sandboxes/abc/relay-ticket")?.module).toBe("relay");
+  expect(matchControlRoute(controlRoutes, "sandboxes/abc/unknown")).toBeUndefined();
 });
 
 test("registry construction rejects duplicate routes with both module names", () => {

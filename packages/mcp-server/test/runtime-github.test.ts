@@ -3,7 +3,7 @@ import { sandboxCheckOperations } from "@armada/core/contract";
 import { createSqlVaultStore, encryptSecret, type GitHubRuntimeConfiguration, type Sql } from "@armada/core/server";
 import { GitHubBroker } from "../../agent-runtime/src/github-broker.ts";
 import type { ControlOptions } from "../src/control.ts";
-import { dispatchControlCommand } from "../src/control-dispatch.ts";
+import { dispatchControlCommand } from "../src/control.ts";
 import { dockerLaunchRequestHash } from "../src/docker-launch-identity.ts";
 import { enqueueLaunch } from "../src/jobs/launch.ts";
 import { createJobsStore, recordDockerLaunchEvidence } from "../src/jobs/store.ts";

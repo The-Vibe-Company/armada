@@ -8,7 +8,7 @@ import { createMemoryAuthStore } from "@armada/auth";
 import { sandboxRestOperations } from "@armada/core/contract";
 import { createSqlVaultStore, decryptSecret, type Sql } from "@armada/core/server";
 import { readOutputDirectory, readOutputPart } from "../../agent-runtime/src/outputs.ts";
-import { dispatchControlCommand } from "../src/control-dispatch.ts";
+import { dispatchControlCommand } from "../src/control.ts";
 import { createSqlData } from "../src/data.ts";
 import { createDockerHostStore } from "../src/docker-host-store.ts";
 import { dockerLaunchRequestHash } from "../src/docker-launch-identity.ts";

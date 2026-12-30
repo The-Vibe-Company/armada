@@ -1,6 +1,6 @@
 import { githubInstallationAppFromEnv } from "@armada/core/server";
 import { authenticateCaller } from "./caller.ts";
-import { dispatchControlRequest } from "./control-dispatch.ts";
+import { dispatchControlRequest } from "./control.ts";
 import { createDockerHostInstallRoute } from "./docker-host-install.ts";
 import { createDockerHostRoutes } from "./docker-host-routes.ts";
 import { createDockerHostStore } from "./docker-host-store.ts";

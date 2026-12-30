@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { createMemoryAuthStore } from "@armada/auth";
 import type { Sql } from "@armada/core";
 import { createSqlMcpRegistry, createSqlVaultStore, encryptSecret, failureDiagnostic } from "@armada/core/server";
-import { createQueuedSandboxDispatch } from "../src/control-dispatch.ts";
+import { createQueuedSandboxDispatch } from "../src/control.ts";
 import { createSqlData } from "../src/data.ts";
 import { createDockerBootstrapService } from "../src/docker-bootstrap-service.ts";
 import { createDockerHostStore } from "../src/docker-host-store.ts";

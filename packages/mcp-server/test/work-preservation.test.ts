@@ -2,7 +2,7 @@ import { afterAll, beforeAll, expect, test } from "bun:test";
 import { gzipSync } from "node:zlib";
 import { createMemoryAuthStore } from "@armada/auth";
 import { createSqlVaultStore, encryptSecret } from "@armada/core/server";
-import { dispatchControlCommand } from "../src/control-dispatch.ts";
+import { dispatchControlCommand } from "../src/control.ts";
 import { createSqlData } from "../src/data.ts";
 import { createJobsStore } from "../src/jobs/store.ts";
 import { controlRoutes } from "../src/modules.ts";

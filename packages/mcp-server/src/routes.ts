@@ -40,7 +40,7 @@ export function defineRoutes<Handlers extends Record<string, ControlRouteHandler
 type RegisteredRoute = Route & { module: string };
 export type ControlRoutes = ReadonlyMap<string, RegisteredRoute>;
 
-export function registerRoutes(modules: readonly ReturnType<typeof defineRoutes>[]): ControlRoutes {
+export function registerRoutes(modules: readonly ReturnType<typeof defineRoutes>[]) {
   const routes = new Map<string, RegisteredRoute>();
   for (const { module, handlers } of modules) {
     for (const [route, handler] of Object.entries(handlers)) {

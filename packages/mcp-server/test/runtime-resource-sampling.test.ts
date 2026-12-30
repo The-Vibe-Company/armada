@@ -4,7 +4,7 @@ import type { ProviderResourceObservation, ResourceAdviceResponse } from "@armad
 import { createSqlVaultStore } from "@armada/core/server";
 import { type Machine, scopeKey } from "@armada/provider-modal";
 import { insertSandboxFixture } from "../../core/test/sandbox.fixture.ts";
-import { dispatchControlCommand } from "../src/control-dispatch.ts";
+import { dispatchControlCommand } from "../src/control.ts";
 import { createSqlData } from "../src/data.ts";
 import { installModalLaunchHandoff } from "../src/modal-launch-handoff.ts";
 import { controlRoutes } from "../src/modules.ts";

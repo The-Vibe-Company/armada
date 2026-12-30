@@ -3,7 +3,7 @@ import { createMemoryAuthStore, sha256Hex } from "@armada/auth";
 import { createSqlVaultStore, type Harness, type Provider } from "@armada/core/server";
 import { createTurnDispatchJob } from "../src/account-turn-dispatch.ts";
 import { createAccountTurnQueue } from "../src/account-turn-queue.ts";
-import { createQueuedSandboxDispatch, dispatchControlCommand } from "../src/control-dispatch.ts";
+import { createQueuedSandboxDispatch, dispatchControlCommand } from "../src/control.ts";
 import { createSqlData } from "../src/data.ts";
 import { providerRegistry } from "../src/http.ts";
 import { createResumeJob } from "../src/jobs/resume.ts";
