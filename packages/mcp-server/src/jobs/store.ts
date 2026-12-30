@@ -5,6 +5,7 @@ import {
   DISPATCH_ABANDONED,
   DISPATCHING_TURN_CANCELLED,
   failTurnReceipt,
+  lockTurnReceiptWrites,
   NATIVE_DISPATCH_UNCERTAIN,
   QUEUED_DISPATCH_EVIDENCE,
   QUEUED_TURN_CANCELLED,
@@ -12,7 +13,7 @@ import {
   resetAbandonedTurn,
   TURN_DISPATCH_BUDGET_EXPIRED,
   turnJobRequest,
-} from "../account-turn-dispatch.ts";
+} from "../account-turn-recovery.ts";
 import type { ModalLaunchHandoff } from "../modal-launch-handoff.ts";
 import { unresolvedResume } from "../modal-launch-handoff.ts";
 import { PERIODIC_OUTPUT_CANDIDATE } from "../output-transfers.ts";
@@ -588,9 +589,7 @@ export function createJobsStore(sql: Sql, encryptionKey?: string) {
     const retiring = phase !== "claim";
     try {
       return await sql.transaction(async (tx) => {
-        // WARNING: Acquire the write lock first to avoid a table lock upgrade against startup model repair.
-        await tx.query("set local lock_timeout = '750ms'");
-        await tx.query("lock table public.account_turn_queue in row exclusive mode");
+        await lockTurnReceiptWrites(tx);
         await tx.query(
           "select id from public.credentials where id=(select account_id from public.account_turn_queue where sandbox_id=$1 and request_id=$2) for update",
           [sandboxId, requestId],

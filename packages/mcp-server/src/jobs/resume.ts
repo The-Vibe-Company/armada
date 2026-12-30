@@ -20,8 +20,8 @@ import {
 import type { startBoatRuntime } from "@armada/provider-boat";
 import type { ModalProvider } from "@armada/provider-modal";
 import { lockTemplateResume, recordTemplateResume } from "../account-template-turn.ts";
-import { failTurnReceipt, resetResumeTurn } from "../account-turn-dispatch.ts";
 import { type AccountTurnQueue, accountTurnInputDigest } from "../account-turn-queue.ts";
+import { failTurnReceipt, lockTurnReceiptWrites, resetResumeTurn } from "../account-turn-recovery.ts";
 import type { Caller } from "../caller.ts";
 import { createSqlData, type SandboxView } from "../data.ts";
 import { admitDockerCapacity } from "../docker-capacity.ts";
@@ -150,8 +150,7 @@ export function createResumeJob(options: {
       await environment.validate(provider, { userId: caller.userId, orgId: found.orgId }, id);
     let step: Awaited<ReturnType<typeof lockTemplateResume>>;
     const lockAccount = async (tx: Sql) => {
-      await tx.query("set local lock_timeout = '750ms'");
-      await tx.query("lock table public.account_turn_queue in row exclusive mode");
+      await lockTurnReceiptWrites(tx);
       if (docker) {
         await tx.query(
           `select m.user_id from public.members m join public.docker_hosts h on h.org_id=m.org_id

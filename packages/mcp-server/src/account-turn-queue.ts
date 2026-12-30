@@ -16,10 +16,11 @@ import { hasTemplateSteps } from "./account-template-turn.ts";
 import {
   IDLE_STOP_PENDING,
   LAUNCH_PENDING,
+  lockTurnReceiptWrites,
   TURN_LIFECYCLE_WAITING,
   UNCERTAIN_DISPATCH_MESSAGE,
   UNSETTLED_TASK,
-} from "./account-turn-dispatch.ts";
+} from "./account-turn-recovery.ts";
 import type { Caller } from "./caller.ts";
 import { UUID } from "./control-input.ts";
 import { DOCKER_SEND_REFUSAL, DOCKER_SEND_REQUEST } from "./docker-send-request-schema.ts";
@@ -259,8 +260,7 @@ export function createAccountTurnQueue(sql: Sql, key: string) {
         );
       }
       if (target.boat_runtime && (resumeOnly || target.status === "stopped")) {
-        await tx.query("set local lock_timeout = '750ms'");
-        await tx.query("lock table public.account_turn_queue in row exclusive mode");
+        await lockTurnReceiptWrites(tx);
       }
       const member = (
         await tx.query<{ epoch: string }>(
