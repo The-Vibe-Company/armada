@@ -45,6 +45,7 @@ import { durableActorAccountPinsCurrent } from "../durable-agents-accounts.ts";
 import type { createGoldenRuntimeEnvironment } from "../golden-runtime-environment.ts";
 import { admitAccount } from "../launch-account-pool.ts";
 import { launchCredentials } from "../launch-credentials.ts";
+import { borrowedLaunchAllowed } from "../launch-credit.ts";
 import {
   type ModalLaunchHandoff,
   type ModalLaunchPlacement,
@@ -99,7 +100,7 @@ import {
 } from "../sandbox-lifecycle.ts";
 import { publicSandboxStatusSql } from "../sandbox-readiness.ts";
 import { MODAL_LAUNCH_FAILURE } from "../turns.ts";
-import { activeLaunchAccount, enqueueLaunch, LAUNCH_RECONCILE_DELAY_MS } from "./launch.ts";
+import { enqueueLaunch, LAUNCH_RECONCILE_DELAY_MS, ownedLaunchAccount } from "./launch.ts";
 import { modalLaunchSetupTimer, parseModalLaunchWorkspace } from "./modal-launch-setup.ts";
 import { type Job, type JobContext, type JobKind, type JobResult, MODAL_INITIAL_TURN } from "./runner.ts";
 import {
@@ -1064,7 +1065,7 @@ export function modalLaunchTicketGuard(sandbox: RuntimeConfigurationTarget, cred
         ],
       );
       if (!authority?.member) throw new ModalBootstrapRefused("Modal launch owner membership is unavailable.");
-      if (!credentialFree && !authority.credential)
+      if (!credentialFree && !authority.credential && !(await borrowedLaunchAllowed(tx, sandbox.id)))
         throw new ModalBootstrapRefused("Modal launch account is unavailable.");
     },
     accountPin: {
@@ -1636,7 +1637,7 @@ async function dispatchModalLaunch(
     "result" in job.outcome &&
     job.outcome.result === RECONCILING_ALLOCATION;
   const boat = "boat" in plan;
-  type Target = { provider_sandbox_id: string | null };
+  type Target = { provider_sandbox_id: string | null; owned: boolean };
   const ownership = "j.sandbox_id=s.id and j.org_id=s.org_id and j.request_owner_id=s.owner_id";
   const eligible = `s.stop_requested_at is null and s.deleted_at is null and s.expires_at>clock_timestamp()
     and s.status='starting' and (s.runtime_transport='dialout' or s.boat_runtime)`;
@@ -1645,14 +1646,20 @@ async function dispatchModalLaunch(
     const {
       rows: [row],
     } = await tx.query<Target>(
-      `select s.provider_sandbox_id from public.sandboxes s
+      `select s.provider_sandbox_id,${ownedLaunchAccount} as owned from public.sandboxes s
        join public.jobs j on j.id=$2 and ${ownership}
        join public.members m on m.org_id=s.org_id and m.user_id=s.owner_id
        where s.id=$1 and s.provider='boat' and ${eligible}
-         and ${activeLaunchAccount} for share of m`,
+         for share of m`,
       [sandboxId, job.id],
     );
-    if (row && (await plan.canUseModalCredential(tx)) && (await canDispatch(tx)) && (await launchAuthorized(tx)))
+    if (
+      row &&
+      (row.owned || (await borrowedLaunchAllowed(tx, sandboxId))) &&
+      (await plan.canUseModalCredential(tx)) &&
+      (await canDispatch(tx)) &&
+      (await launchAuthorized(tx))
+    )
       return row;
   };
   const modalTarget = async (tx: Sql) => {
@@ -1665,12 +1672,11 @@ async function dispatchModalLaunch(
           tx,
           job,
           `, member as materialized (
-         select s.provider_sandbox_id, exists (
+         select s.provider_sandbox_id, (s.credential_id is null or ${ownedLaunchAccount}) as owned, exists (
            select 1 from public.members m where m.org_id=j.org_id and m.user_id=j.request_owner_id for share of m
          ) as owner_member
          from locked_sandbox s join locked_job j on ${ownership}
          where ${eligible} and s.provider='modal' and j.lease_until>clock_timestamp()
-           and (s.credential_id is null or ${activeLaunchAccount})
        ), credential as materialized (
          select expires_at from public.credentials
          where id=$6 and version=$7 and kind='modal' and scope=$8 and owner_id=$9 and status='active'
@@ -1690,7 +1696,13 @@ async function dispatchModalLaunch(
     let row = await readTarget();
     // WARNING: The membership snapshot may predate acquisition of the sandbox lock.
     if (row && !row.owner_member) row = await readTarget();
-    if (row?.dispatchable && !signal.aborted && (await launchAuthorized(tx))) return row;
+    if (
+      row?.dispatchable &&
+      (row.owned || (await borrowedLaunchAllowed(tx, sandboxId))) &&
+      !signal.aborted &&
+      (await launchAuthorized(tx))
+    )
+      return row;
   };
   const withDispatchTarget = <T>(work: (tx: Sql, row: Target | undefined) => T | Promise<T>) => {
     if (boat) return withJobLease(sql, job, async (tx) => work(tx, await boatTarget(tx)));

@@ -5,19 +5,20 @@ import { createSqlVaultStore } from "@armada/core/server";
 import type { ModalMachineOptions } from "@armada/provider-modal";
 import { createSqlData } from "../src/data.ts";
 import { createLaunchJob } from "../src/jobs/launch.ts";
-import { createModalLaunchJob, modalLaunchTicketGuard } from "../src/jobs/modal-launch.ts";
+import { createModalLaunchCleanupJob, createModalLaunchJob, modalLaunchTicketGuard } from "../src/jobs/modal-launch.ts";
+import { createJobsRunner } from "../src/jobs/runner.ts";
 import { createJobsStore } from "../src/jobs/store.ts";
 import { launchRoute } from "../src/launch-control.ts";
 import { launchCredentials } from "../src/launch-credentials.ts";
-import { createLaunchResolver } from "../src/machine-binding.ts";
-import { createRuntimeEnrolments } from "../src/runtime-enrolment.ts";
+import { createLaunchCleanupJob, createLaunchResolver } from "../src/machine-binding.ts";
+import { createRuntimeEnrolments, RuntimeEnrolmentDenied } from "../src/runtime-enrolment.ts";
 import { runtimeConfigurationWithVariables } from "../src/runtime-readable-variables.ts";
 import { approveLaunchCredit } from "./launch-credit.fixture.ts";
-import { useMigratedDatabase } from "./migrated-database.ts";
 import { modalAdmissionFixture } from "./modal-admission.fixture.ts";
+import { rowOnlyConnection } from "./row-only-database.ts";
 import { bunLikeSql, fakeBoat, ENCRYPTION_KEY as key, seedDatabase } from "./support.ts";
 
-const database = useMigratedDatabase();
+const database = rowOnlyConnection();
 const manifest = {
   protocol: 1,
   platform: "linux",
@@ -26,7 +27,7 @@ const manifest = {
   runtime: { sha256: "a".repeat(64), bytes: 1 },
   harnesses: { claude: { files: [{ path: "bin/claude" }] } },
 };
-const unexpected = async () => {
+const unexpected = () => {
   throw Error("Unexpected operation");
 };
 
@@ -37,6 +38,7 @@ test.each([
   "expired",
   "revoked",
   "spent",
+  "replaced",
   "cap",
   "version",
   "lender",
@@ -45,7 +47,7 @@ test.each([
   "at exchange",
   "after enrolment",
 ])("ordinary Modal launch credit %s", async (scenario) => {
-  const db = database();
+  const db = await database();
   const sql = bunLikeSql(db);
   const {
     people: { org, owner, member },
@@ -108,7 +110,12 @@ test.each([
     await db.query("update account_credit_requests set used_percent=granted_percent where id=$1", [credit!.grant]);
   if (scenario === "revoked") await credit!.revoke();
   if (scenario === "cap") await credit!.cap();
-  if (scenario === "version") await db.query("update credentials set version=version+1 where id=$1", [account.id]);
+  if (scenario === "replaced") {
+    await credit!.revoke();
+    await approveLaunchCredit(sql, org, owner, userId, account.id, account.version);
+  }
+  if (scenario === "version")
+    await db.query("update credentials set value_enc=decode('00','hex') where id=$1", [account.id]);
   if (scenario === "lender" || scenario === "borrower")
     await db.query("delete from members where org_id=$1 and user_id=$2", [org, scenario === "lender" ? owner : userId]);
   const effects: string[] = [];
@@ -117,7 +124,10 @@ test.each([
   const machine = {
     sandboxId: "physical",
     getTags: async () => tags,
-    poll: async () => null,
+    poll: async () => (effects.includes("terminate") ? 0 : null),
+    async terminate() {
+      effects.push("terminate");
+    },
     async exec(args: string[]) {
       if (args[0] === "bash") return { wait: async () => 0 };
       if (args.includes("/opt/armada/runtime-bun/bun")) {
@@ -153,7 +163,15 @@ test.each([
           async close() {},
         },
         async wait() {
-          if (scenario === "at exchange") await credit!.revoke();
+          if (scenario === "at exchange") {
+            await credit!.revoke();
+            try {
+              await enrolments.enrol(ticket);
+            } catch (error) {
+              if (error instanceof RuntimeEnrolmentDenied) effects.push("denied");
+            }
+            return 0;
+          }
           await enrolments.enrol(ticket);
           effects.push("enrolled");
           if (scenario === "after enrolment") await credit!.revoke();
@@ -177,46 +195,49 @@ test.each([
     },
   } as unknown as ModalMachineOptions["client"];
   const credentials = launchCredentials(store, key);
-  const modal = createModalLaunchJob(
-    sql,
-    key,
-    async () => ({
-      client,
-      appName: "test",
-      binding,
-      deploymentId: "deployment",
-      modalCredential: async () => management,
-      close() {},
-    }),
-    async (sandbox) => ({
-      ...(await runtimeConfigurationWithVariables(
-        sql,
-        {
-          actor,
-          sandbox,
-          credentials: await credentials.resolve(actor, sandbox.harness, account.id, account.version),
-          manifest,
-          architecture: "x64",
-        },
-        "modal",
-        "modal_runtime_empty_v1",
-      )),
-      ownerId: userId,
-      serverUrl: "https://armada.invalid",
-      ...modalLaunchTicketGuard(sandbox),
-    }),
-  );
-  const jobs = createJobsStore(sql, key);
-  const worker = crypto.randomUUID();
-  const job = (await jobs.claim("launch", worker, 30, 1))!;
-  expect(job.sandbox_id).toBe(id);
-  const launch = createLaunchJob(createLaunchResolver(sql, jobs, { modal: { ordinary: modal.run } }));
-  const result = await launch.run(job, {
-    signal: new AbortController().signal,
-    canDispatch: async (tx) => (await jobs.inspect(job, worker, tx)) === "dispatch",
-    handoffGeneration: unexpected,
+  const open = async () => ({
+    client,
+    resolveRuntimeTicket: unexpected,
+    appName: "test",
+    binding,
+    deploymentId: "deployment",
+    modalCredential: async () => management,
+    close() {},
   });
-  await jobs.complete(job, worker, result);
+  const modal = createModalLaunchJob(sql, key, open, async (sandbox) => ({
+    ...(await runtimeConfigurationWithVariables(
+      sql,
+      {
+        actor,
+        sandbox,
+        credentials: await credentials.resolve(actor, sandbox.harness, account.id, account.version),
+        manifest,
+        architecture: "x64",
+      },
+      "modal",
+      "modal_runtime_empty_v1",
+    )),
+    ownerId: userId,
+    serverUrl: "https://armada.invalid",
+    ...modalLaunchTicketGuard(sandbox),
+  }));
+  const jobs = createJobsStore(sql, key);
+  const launch = createLaunchJob(createLaunchResolver(sql, jobs, { modal: { ordinary: modal.run } }));
+  const runner = createJobsRunner(
+    jobs,
+    { launch },
+    () => {},
+    () => () => {},
+  );
+  await runner.reconcileOne(new AbortController().signal);
+  await runner.drain();
+  const states = async () =>
+    (
+      await db.query("select kind,state from jobs where sandbox_id=$1 and kind in ('launch','delete') order by kind", [
+        id,
+      ])
+    ).rows;
+
   const success = ["approved", "direct", "org", "after enrolment"].includes(scenario);
   expect(effects).toEqual(
     success
@@ -224,8 +245,24 @@ test.each([
       : scenario === "after create"
         ? ["create"]
         : scenario === "at exchange"
-          ? ["create", "bootstrap"]
+          ? ["create", "bootstrap", "denied"]
           : [],
   );
-  if (success) expect(result.status).toBe("done");
+  if (success) expect(await states()).toEqual([{ kind: "launch", state: "done" }]);
+  if (scenario === "after create") {
+    expect(await states()).toEqual([
+      { kind: "delete", state: "queued" },
+      { kind: "launch", state: "failed" },
+    ]);
+    const cleanup = createModalLaunchCleanupJob(sql, open);
+    const retire = createJobsRunner(
+      jobs,
+      { delete: createLaunchCleanupJob(sql, jobs, { modal: cleanup.run }, cleanup) },
+      () => {},
+      () => () => {},
+    );
+    await retire.reconcileOne(new AbortController().signal);
+    await retire.drain();
+    expect(effects).toEqual(["create", "terminate"]);
+  }
 });

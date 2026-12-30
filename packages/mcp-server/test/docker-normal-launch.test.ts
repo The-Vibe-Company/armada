@@ -4779,7 +4779,7 @@ test.each(["approved", "before dispatch", "after create"] as const)(
       "insert into credentials(id,version,scope,owner_id,kind,value_enc,share_quota_with_org) values($1,2,'user',$2,'claude_oauth',$3,true)",
       [credentialId, f.otherId, await encryptSecret(f.secret, key)],
     );
-    const credit = await approveLaunchCredit(sql, f.actor.orgId, f.otherId, f.actor.userId, credentialId!, 2);
+    const credit = await approveLaunchCredit(sql, f.actor.orgId, f.otherId, f.actor.userId, credentialId, 2);
     const service = f.service(sql, true, 10000, officialImage, true);
     await service.launch(f.caller, f.body);
     if (scenario === "before dispatch") await credit.cap();
@@ -4790,5 +4790,6 @@ test.each(["approved", "before dispatch", "after create"] as const)(
       scenario === "approved" ? ["create", "bootstrap"] : scenario === "before dispatch" ? [] : ["create"],
     );
     expect(Boolean(f.session())).toBe(scenario === "approved");
+    if (scenario === "approved") expect(f.promptReceipts.size).toBe(1);
   },
 );

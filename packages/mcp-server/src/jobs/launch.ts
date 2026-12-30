@@ -9,7 +9,7 @@ export function enqueueLaunch(
   return store.enqueueWithDisposition("launch", ...args);
 }
 
-export const activeLaunchAccount = `exists(
+export const ownedLaunchAccount = `exists(
   select 1 from public.credentials c where c.id=s.credential_id and c.version=s.credential_version
     and c.status='active' and (c.expires_at is null or c.expires_at>clock_timestamp())
     and ((c.scope='org' and c.owner_id=s.org_id) or (c.scope='user' and c.owner_id=s.owner_id))
