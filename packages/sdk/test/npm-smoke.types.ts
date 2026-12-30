@@ -2,6 +2,7 @@ import {
   type ArchiveDurableAgentResponse,
   Armada,
   ArmadaClient,
+  type ArmadaError,
   type CreateDurableAgentRequest,
   type CreateDurableAgentResponse,
   type DeleteDockerSnapshotResult,
@@ -20,6 +21,7 @@ import {
   type SaveWorkInput,
   type SaveWorkResult,
   type SendInput,
+  type SendResult,
   type StopInput,
   type StopResult,
   type UpdateDurableAgentImageRequest,
@@ -79,6 +81,8 @@ export type LogsInputContract = Assert<
 export type LogsOutputContract = Assert<Equal<Awaited<ReturnType<Armada["logs"]>>["queuedPrompt"], unknown>>;
 
 export type SendInputContract = Assert<Equal<Extract<"conversationId" | "conversation_id", keyof SendInput>, never>>;
+export type SendReceipt = Assert<Equal<Awaited<ReturnType<Armada["send"]>>, SendResult>>;
+export type HttpRequestId = Assert<Equal<Pick<ArmadaError, "requestId">, { readonly requestId?: string }>>;
 
 type FullLaunchResult = Exclude<LaunchResult, ModalLaunchReceipt>;
 export type BoatReceiptContract = Assert<Equal<Awaited<ReturnType<typeof boat>>, FullLaunchResult>>;
