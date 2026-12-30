@@ -6,6 +6,7 @@ import {
   PUBLIC_CONTROL_ROUTES,
   skillpackOperations,
   streamSandboxEvents,
+  VIEWER_ACCESS_DENIED,
 } from "@armada/core/contract";
 
 const CONTROL_PREFIX = "/api/v1/";
@@ -377,6 +378,7 @@ async function readControlRefusal(response: Response) {
     const payload: unknown = JSON.parse(new TextDecoder().decode(bytes));
     const error = isRecord(payload) ? payload.error : undefined;
     if (
+      (response.status === 403 && error === VIEWER_ACCESS_DENIED) ||
       (response.status === 503 && error === "temporarily_unavailable") ||
       (response.status === 500 && error === "internal")
     )

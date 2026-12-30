@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { controlRouteKey, operations } from "@armada/core/contract";
+import { controlRouteKey, operations, VIEWER_ACCESS_DENIED } from "@armada/core/contract";
 import { operation } from "../../../../../../../packages/cli/src/operations.ts";
 import { memorySessionStore } from "../../../../../../../packages/cli/src/session.ts";
 import { Armada } from "../../../../../../../packages/sdk/src/index.ts";
@@ -9,6 +9,9 @@ const id = "11111111-1111-4111-8111-111111111111";
 
 for (const operation of ["send", "steer"] as const) {
   test.each([
+    [403, VIEWER_ACCESS_DENIED, VIEWER_ACCESS_DENIED, false],
+    [403, "private diagnostics", "unknown_response", false],
+    [503, VIEWER_ACCESS_DENIED, "unknown_response", true],
     [503, "temporarily_unavailable", "unavailable", false],
     [500, "internal", "internal", true],
     [503, "internal", "unknown_response", true],
