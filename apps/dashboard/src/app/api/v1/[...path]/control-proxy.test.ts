@@ -82,6 +82,31 @@ test("the proxy returns only the server's validated request ID on success and re
   }
 });
 
+test.each(["{", JSON.stringify({ error: "private diagnostics" })])(
+  "steer suppresses an unstructured error even when labeled JSON (%s)",
+  async (body) => {
+    process.env.ARMADA_MCP_URL = "https://armada.test/mcp";
+    const serverId = "cccc3333-3333-4333-8333-333333333333";
+    const response = await forwardControl(
+      new Request("https://dashboard.test/api/v1/sandbox/steer", {
+        method: "POST",
+        headers: { authorization: "Bearer masked" },
+        body: "{}",
+      }),
+      ["sandbox", "steer"],
+      async () =>
+        new Response(body, {
+          status: 503,
+          headers: { "content-type": "application/json", "x-request-id": serverId, "retry-after": "3" },
+        }),
+    );
+    expect(response.status).toBe(503);
+    expect(response.headers.get("x-request-id")).toBe(serverId);
+    expect(response.headers.get("retry-after")).toBe("3");
+    expect(await response.text()).toBe("");
+  },
+);
+
 test("DELETE proxy forwards only the authenticated sandbox deletion shape and organization scope and replay ID", async () => {
   process.env.ARMADA_MCP_URL = "https://armada.test/mcp";
   const id = "11111111-1111-4111-8111-111111111111";

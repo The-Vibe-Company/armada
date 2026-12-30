@@ -636,22 +636,38 @@ test.each([
   expect(paths.filter((path) => path.startsWith("/api/v1/"))).toEqual([`/api/v1/sandbox/${operation}`]);
 });
 
-test("an unreadable response to a runtime send never exposes diagnostics or authorizes a resend", async () => {
-  const { paths } = mockSandboxRead(
-    sandboxRow({ status: "running", runtime_transport: "dialout" }),
-    "running",
-    () => new Response("private diagnostics", { headers: { "x-request-id": secondId } }),
-  );
-  const form = new FormData();
-  form.set("sandbox", firstId);
-  form.set("prompt", "go");
-  form.set(SEND_KEY_FIELD, requestId);
-  const result = await sendToSandbox(null, form);
-  expect(result.ok).toBe(false);
-  expect(isDefiniteComposerRefusal(result)).toBe(false);
-  expect(JSON.stringify(result)).not.toContain("private diagnostics");
-  expect(paths.filter((path) => path.startsWith("/api/v1/"))).toEqual(["/api/v1/sandbox/send"]);
-});
+test.each(["truncated", "disconnected", "outage", "wrong sandbox"] as const)(
+  "runtime send keeps the same key for explicit replay without resubmitting automatically (%s)",
+  async (damage) => {
+    const admitted: unknown[] = [];
+    const receipt = { id: firstId, promptId: requestId, requestId, conversationId: "thread", status: "queued" };
+    const { paths } = mockSandboxRead(
+      sandboxRow({ status: "running", runtime_transport: "dialout" }),
+      "running",
+      (_, init) => {
+        admitted.push(JSON.parse(String(init?.body)));
+        if (admitted.length > 1) return Response.json(receipt);
+        if (damage === "disconnected") throw new TypeError("private diagnostics");
+        if (damage === "outage") return new Response("private diagnostics", { status: 502 });
+        if (damage === "wrong sandbox") return Response.json({ ...receipt, id: secondId });
+        return new Response("private diagnostics", { headers: { "x-request-id": secondId } });
+      },
+    );
+    const form = new FormData();
+    form.set("sandbox", firstId);
+    form.set("prompt", "go");
+    form.set(SEND_KEY_FIELD, requestId);
+    const result = await sendToSandbox(null, form);
+    expect(result.ok).toBe(false);
+    expect(isDefiniteComposerRefusal(result)).toBe(false);
+    expect(JSON.stringify(result)).not.toContain("private diagnostics");
+    expect(paths.filter((path) => path.startsWith("/api/v1/"))).toEqual(["/api/v1/sandbox/send"]);
+    const original = { id: firstId, prompt: "go", request_id: requestId };
+    expect(admitted).toEqual([original]);
+    expect(await sendToSandbox(null, form)).toEqual({ ok: true, message: "Sent.", promptId: requestId });
+    expect(admitted).toEqual([original, original]);
+  },
+);
 
 test("send, steer and interrupt use 1-RTT REST without revalidating while stop still revalidates", async () => {
   const apiCalls: { path: string; body: Record<string, unknown> }[] = [];

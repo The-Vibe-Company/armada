@@ -21,7 +21,10 @@ export function sandboxGateway(control: ReturnType<typeof createControlClient>) 
       return await control.post<unknown>(route, body);
     } catch (error) {
       if (!(error instanceof ControlError)) throw error;
-      throw new GatewayError(describeFailure(error.code)?.hint ?? error.message, error.status, error.code);
+      const unconfirmed = error.outcomeUnknown || (!error.code && (error.status === 408 || (error.status ?? 0) >= 500));
+      const code =
+        unconfirmed && (route === "sandbox/send" || route === "sandbox/steer") ? "outcome_unknown" : error.code;
+      throw new GatewayError(describeFailure(code)?.hint ?? error.message, error.status, code);
     }
   }
 

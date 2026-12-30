@@ -103,9 +103,10 @@ describe("gateway", () => {
   const receipt = {
     id,
     requestId,
-    promptId: "native",
+    promptId: requestId,
     conversationId: "thread",
     status: "queued",
+    statusMessage: "Waiting",
   } satisfies SendResult;
   const steer = {
     id,
@@ -145,9 +146,15 @@ describe("gateway", () => {
   });
 
   test.each([
+    ["generic acknowledgement", { ok: true }],
+    ["id only", { id }],
+    ["missing sandbox", { ...receipt, id: undefined }],
+    ["missing prompt", { ...receipt, promptId: undefined }],
+    ["invalid runtime", { ...receipt, runtime: { kind: "armada", epoch: 1 } }],
+    ["invalid request type", { ...receipt, requestId: 1 }],
     ["missing status", { ...receipt, status: undefined }],
     ["missing conversation", { ...receipt, conversationId: undefined }],
-    ["unknown status", { ...receipt, status: "sent" }],
+    ["unknown status", { ...receipt, status: "accepted" }],
     ["wrong sandbox", { ...receipt, id: requestId }],
     ["wrong request", { ...receipt, requestId: id }],
     ["steer", steer],
@@ -173,6 +180,11 @@ describe("gateway", () => {
   test.each([
     ["send", receipt],
     ["wrong sandbox", { ...steer, id: requestId }],
+    ["missing delivery", { ...steer, delivery: undefined }],
+    ["invalid delivery", { ...steer, delivery: "queued" }],
+    ["missing prompt", { ...steer, promptId: undefined }],
+    ["missing conversation", { ...steer, conversationId: undefined }],
+    ["invalid mode", { ...steer, mode: false }],
     ["missing mode", { ...steer, mode: undefined }],
   ] as const)("steer leaves delivery unconfirmed after one call (%s)", async (_, body) => {
     const { calls, sandbox } = restServer(() => Response.json(body));

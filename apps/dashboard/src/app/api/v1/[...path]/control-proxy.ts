@@ -1,4 +1,4 @@
-import { CONTROL_BODY_MAX_BYTES } from "@armada/core";
+import { CONTROL_BODY_MAX_BYTES, isRecord } from "@armada/core";
 import {
   controlRouteKey,
   isAntigravityLoginPath,
@@ -130,7 +130,7 @@ function fail(status: keyof typeof PROXY_FAILURE_CODE, message: string): Respons
 }
 
 /** Bound raw streamed bytes before decoding/forwarding, including absent/chunked length. */
-async function boundedBody(request: Request, maxBytes: number): Promise<ArrayBuffer | null> {
+async function boundedBody(request: Request | Response, maxBytes: number): Promise<ArrayBuffer | null> {
   if (Number(request.headers.get("content-length") ?? 0) > maxBytes) throw Error("too_large");
   if (!request.body) return null;
   const reader = request.body.getReader();
@@ -357,14 +357,29 @@ async function forwardRequest(
   if (
     response.status >= 400 &&
     (relative === controlRouteKey(operations.sendPrompt.route) ||
-      relative === controlRouteKey(operations.steerSandbox.route)) &&
-    contentType?.split(";")[0]?.trim().toLowerCase() !== "application/json"
+      relative === controlRouteKey(operations.steerSandbox.route))
   ) {
-    await response.body?.cancel().catch(() => {});
+    if (contentType?.split(";")[0]?.trim().toLowerCase() === "application/json") {
+      const refusal = await readControlRefusal(response);
+      if (refusal) return new Response(refusal, { status: response.status, headers });
+    }
+    void response.body?.cancel().catch(() => {});
     headers.delete("content-type");
     return new Response(null, { status: response.status, headers });
   }
   return new Response(response.body, { status: response.status, headers });
+}
+
+async function readControlRefusal(response: Response) {
+  try {
+    const bytes = await boundedBody(response, MAX_BODY_BYTES);
+    if (!bytes) return null;
+    const payload: unknown = JSON.parse(new TextDecoder().decode(bytes));
+    const error = isRecord(payload) ? payload.error : undefined;
+    return isRecord(error) && typeof error.code === "string" && typeof error.message === "string" ? bytes : null;
+  } catch {
+    return null;
+  }
 }
 
 const SANDBOX_OUTPUTS =
