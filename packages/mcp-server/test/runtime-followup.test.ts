@@ -121,7 +121,6 @@ test("uncertain send reconciles the same durable identity/lease; changed input a
       status: "running",
       runtime: { kind: "armada", epoch: f.active.epoch },
     });
-    // The runtime already admitted this command ID, so a payload mismatch leaves its outcome uncertain.
     await expect(callSharedTool(context, "send", { ...input, prompt: "different" })).rejects.toMatchObject({
       code: "outcome_unknown",
     });

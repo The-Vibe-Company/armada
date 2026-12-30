@@ -5907,13 +5907,10 @@ test.each(["expiry", "revoked membership"] as const)(
   },
 );
 
-function firstTurnReceipt(
-  input: Pick<RuntimeFollowupInput, "id" | "request_id">,
-  promptId = input.request_id,
-): SendResult {
+function firstTurnReceipt(input: Pick<RuntimeFollowupInput, "id" | "request_id">, promptId = input.request_id) {
   const { id, request_id: requestId } = input;
   if (!requestId || !promptId) throw new Error("Expected a queued request ID.");
-  return { id, requestId, promptId, conversationId: `first_${requestId}`, status: "running" };
+  return { id, requestId, promptId, conversationId: `first_${requestId}`, status: "running" } satisfies SendResult;
 }
 
 async function turnFixture() {
@@ -6330,9 +6327,9 @@ test("a late runtime acknowledgement resolves an expired sender's uncertain turn
     (
       await f.db.query(
         `select q.state,q.result_enc,q.native_prompt_id,r.account_id,j.state as job
-       from account_turn_queue q join jobs j using(sandbox_id)
-       left join account_agent_reservations r using(sandbox_id)
-       where q.sandbox_id=$1 and q.request_id=$2 and j.kind='turn_dispatch'`,
+         from account_turn_queue q join jobs j using(sandbox_id)
+         left join account_agent_reservations r using(sandbox_id)
+         where q.sandbox_id=$1 and q.request_id=$2 and j.kind='turn_dispatch'`,
         [id, request],
       )
     ).rows;

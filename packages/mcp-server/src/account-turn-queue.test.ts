@@ -201,9 +201,15 @@ async function claimTurn(requestId: string) {
   };
 }
 
-function turnReceipt(input: RuntimeFollowupInput, promptId = input.request_id): SendResult {
+function turnReceipt(input: RuntimeFollowupInput, promptId = input.request_id) {
   if (!input.request_id || !promptId) throw new Error("Expected a queued request ID.");
-  return { id: input.id, requestId: input.request_id, promptId, conversationId: "history", status: "running" };
+  return {
+    id: input.id,
+    requestId: input.request_id,
+    promptId,
+    conversationId: "history",
+    status: "running",
+  } satisfies SendResult;
 }
 
 function sharedRunner(send: DispatchTurn) {
