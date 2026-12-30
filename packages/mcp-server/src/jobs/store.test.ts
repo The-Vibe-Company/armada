@@ -2515,6 +2515,10 @@ test.each(["ack", "refusal", "expiry"])("ordinary %s stop of an enrolled Modal a
   expect((await db.query("select payload_enc is null as ordinary from jobs where kind='stop'")).rows).toEqual([
     { ordinary: true },
   ]);
+  if (mode === "expiry")
+    await db.query(
+      "update jobs set outcome=outcome #- '{modal_machine,entry,durableVolumeMountPath}' where kind='launch'",
+    );
   let interrupted = false;
   const stop = createStopJob(
     sql,
@@ -2523,7 +2527,7 @@ test.each(["ack", "refusal", "expiry"])("ordinary %s stop of an enrolled Modal a
     Date.now,
     async () => {
       const provider = (await resolve()) as ModalProvider;
-      if (mode !== "ack" || interrupted) return provider;
+      if (mode === "refusal" || interrupted) return provider;
       const original = provider.runtimeStopMachine.bind(provider);
       provider.runtimeStopMachine = async (input) => {
         const target = await original(input);
@@ -2541,7 +2545,7 @@ test.each(["ack", "refusal", "expiry"])("ordinary %s stop of an enrolled Modal a
     workers.stop,
   );
   await step(createJobsRunner(jobs, { stop }));
-  if (mode === "ack") {
+  if (mode !== "refusal") {
     expect(interrupted).toBe(true);
     expect((await db.query("select id from jobs where kind='stop' and outcome ? 'output'")).rows).toHaveLength(1);
     await step(createJobsRunner(jobs, { stop }));

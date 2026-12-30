@@ -894,7 +894,7 @@ export function durableWorkers(
     if ("host" in source) throw unavailable();
     const { signal } = context;
     const assertCurrent = async (tx = sql) => {
-      const current = await resolveStopBinding(tx, job);
+      const current = await resolveStopBinding(tx, job, key);
       signal.throwIfAborted();
       if (!current || current.resuming || !sameStopTarget(binding, current)) throw unavailable();
     };

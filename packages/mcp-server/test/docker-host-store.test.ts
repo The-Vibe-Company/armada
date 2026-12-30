@@ -3949,53 +3949,93 @@ async function preCutoverCreate() {
   );
   expect(await store.poll(a.hostToken, a.installationId)).toMatchObject({ ...create, requestId });
   await store.complete(a.hostToken, a.installationId, { requestId, outcome: "completed" });
-  return { ...a, requestId };
+  return { ...a, requestId, create: { ...a.create, requestId } };
 }
 
-test("authenticated pre-cutover expiry survives takeover and releases retained output once", async () => {
-  const a = await preCutoverCreate();
-  const route = createDockerHostRoutes(store, async () => ({ ok: false }));
-  const report = async (installationId = a.installationId) =>
-    (
-      await route(
-        new Request("https://armada.example/api/docker-host/results", {
-          method: "POST",
-          headers: {
-            authorization: `Bearer ${a.hostToken}`,
-            [DOCKER_HOST_PROTOCOL_HEADER]: String(DOCKER_HOST_PROTOCOL),
-          },
-          body: JSON.stringify({ installationId, requestId: a.requestId, expired: true }),
-        }),
-      )
-    )?.status;
-  expect(await report(randomUUID())).toBe(401);
-  expect(await report()).toBe(503);
-  const jobs = createJobsStore(sql, key);
-  const first = (await jobs.claim("stop", randomUUID(), 30, 1))!;
-  await sql.query("update jobs set lease_until='-infinity' where id=$1", [first.id]);
-  expect(await report()).toBe(503);
-  await runDockerStop(sql, key, a.sandboxId);
-  expect(await report()).toBe(200);
-  expect(await report()).toBe(200);
-  expect(await lifecycle(a.sandboxId)).toMatchObject({
-    status: "stopped",
-    status_reason: "expired",
-    stopped_at: expect.any(Date),
-  });
-  expect(await dockerJournal(a.sandboxId, "docker_expiry_observed")).toHaveLength(1);
-  expect(
-    await store.retainedOutputs(
-      a.hostToken,
-      a.installationId,
-      a.requestId,
-      new Response(await stoppedOutputArchive()).body,
-      new AbortController().signal,
-    ),
-  ).toBe(204);
-  expect((await sql.query("select name from sandbox_outputs where sandbox_id=$1", [a.sandboxId])).rows).toEqual([
-    { name: "late.txt" },
-  ]);
-});
+test.each(["create", "bootstrap"])(
+  "authenticated pre-cutover %s expiry survives takeover and releases retained output once",
+  async (operation) => {
+    const a = await preCutoverCreate();
+    const authority = createRuntimeEnrolments(sql, key, { allowDockerIssue: true });
+    const ticket = await authority.issue({ sandboxId: a.sandboxId, ownerId: a.owner.userId, configuration: {} });
+    const requestId = operation === "create" ? a.requestId : await seedHistoricalBootstrap(a, ticket.enrolmentToken);
+    await authority.enrol(ticket.enrolmentToken);
+    const deadline = "2099-01-02T00:00:00.000Z";
+    await store.retentionForHost(a.hostToken, a.installationId, {
+      retentionSeconds: 3600,
+      nextCleanupAt: deadline,
+      deadlines: [{ sandboxId: a.sandboxId, generation: a.generation, deadline }],
+    });
+    const route = createDockerHostRoutes(store, async () => ({ ok: false }));
+    const report = async (installationId = a.installationId) =>
+      (
+        await route(
+          new Request("https://armada.example/api/docker-host/results", {
+            method: "POST",
+            headers: {
+              authorization: `Bearer ${a.hostToken}`,
+              [DOCKER_HOST_PROTOCOL_HEADER]: String(DOCKER_HOST_PROTOCOL),
+            },
+            body: JSON.stringify({ installationId, requestId, expired: true }),
+          }),
+        )
+      )?.status;
+    expect(await report(randomUUID())).toBe(401);
+    expect(await report()).toBe(503);
+    const jobs = createJobsStore(sql, key);
+    const first = (await jobs.claim("stop", randomUUID(), 30, 1))!;
+    const result = await createStopJob(sql, key).run(first, {
+      signal: new AbortController().signal,
+      canDispatch: async () => true,
+      async handoffGeneration() {
+        throw Error("Unexpected expiry handoff");
+      },
+    });
+    expect(result.status).toBe("done");
+    if (operation === "create") {
+      await sql.query("update docker_hosts set installation_id=$2 where id=$1", [a.hostId, randomUUID()]);
+      await expect(jobs.complete(first, first.lease_owner!, result)).rejects.toThrow("Stop settlement target changed.");
+      await sql.query("update docker_hosts set installation_id=$2 where id=$1", [a.hostId, a.installationId]);
+    } else {
+      await sql.query("update docker_host_jobs set request_id=$2 where request_id=$1", [a.requestId, a.generation]);
+      await expect(jobs.complete(first, first.lease_owner!, result)).rejects.toThrow("Stop settlement target changed.");
+      await sql.query("update docker_host_jobs set request_id=$2 where request_id=$1", [a.generation, a.requestId]);
+    }
+    expect((await lifecycle(a.sandboxId))?.stopped_at).toBeNull();
+    await sql.query("update jobs set lease_until='-infinity' where id=$1", [first.id]);
+    expect(await report()).toBe(503);
+    await runDockerStop(sql, key, a.sandboxId);
+    expect(await jobs.complete(first, first.lease_owner!, result)).toBe(false);
+    expect(await report()).toBe(200);
+    expect(await report()).toBe(200);
+    expect(await lifecycle(a.sandboxId)).toMatchObject({
+      status: "stopped",
+      status_reason: "expired",
+      stopped_at: expect.any(Date),
+    });
+    expect(
+      (
+        await sql.query("select 1 from sandboxes where id=$1 and docker_retention_deadline=$2 and deleted_at is null", [
+          a.sandboxId,
+          deadline,
+        ])
+      ).rows,
+    ).toHaveLength(1);
+    expect(await dockerJournal(a.sandboxId, "docker_expiry_observed")).toHaveLength(1);
+    expect(
+      await store.retainedOutputs(
+        a.hostToken,
+        a.installationId,
+        requestId,
+        new Response(await stoppedOutputArchive()).body,
+        new AbortController().signal,
+      ),
+    ).toBe(204);
+    expect((await sql.query("select name from sandbox_outputs where sandbox_id=$1", [a.sandboxId])).rows).toEqual([
+      { name: "late.txt" },
+    ]);
+  },
+);
 
 test("uninstall drains a pre-cutover allocation through stop/delete ACKs before idempotent revocation", async () => {
   const a = await preCutoverCreate();

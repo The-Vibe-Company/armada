@@ -504,6 +504,13 @@ describe.each(["boat", "modal"] as const)("%s resume job", (placement) => {
                   allocated = true;
                   allocations++;
                   await adopt!(generation);
+                  if (scenario.includes("contradictory"))
+                    await f.sql.query(
+                      `update modal_machines set record=record ||
+                      '{"runtimeEvidence":{"version":1,"runtime":"vm","generation":8,"physicalId":"replacement"}}'
+                      where request_key=$1`,
+                      [f.row.id],
+                    );
                   throw Error("Allocation reply lost");
                 }
                 return { sandboxId, generation, machineId: "replacement" };
@@ -765,11 +772,10 @@ describe.each(["boat", "modal"] as const)("%s resume job", (placement) => {
         expect(await lifecycle.reconcileOne()).toBeTrue();
         if (placement === "modal") {
           const replaced = scenario.includes("contradictory");
-          // Controlled corruption after settlement. Historical records can also lack runtimeEvidence.
           if (replaced)
             await f.sql.query(
               `update modal_machines set record=record ||
-            '{"physicalId":"other","runtimeEvidence":{"version":1,"runtime":"vm","generation":8,"physicalId":"replacement"}}'
+            '{"physicalId":"other"}'
             where request_key=$1`,
               [f.row.id],
             );
@@ -783,7 +789,12 @@ describe.each(["boat", "modal"] as const)("%s resume job", (placement) => {
               ({
                 id: "modal",
                 async runtimeStopMachine() {
-                  const machineId = replaced ? "other" : "replacement";
+                  const machineId = (
+                    await f.sql.query<{ id: string }>(
+                      "select record->>'physicalId' as id from modal_machines where request_key=$1",
+                      [f.row.id],
+                    )
+                  ).rows[0]!.id;
                   return {
                     physical: { machineId, generation: 8 },
                     machine: {

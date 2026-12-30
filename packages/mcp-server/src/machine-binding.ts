@@ -7,9 +7,10 @@ import { dockerMachineJobId, parseDockerHostJob } from "../../core/src/docker-ho
 import type { SandboxView } from "./data.ts";
 import type { DockerDurableLaunchPayload } from "./docker-durable-admission.ts";
 import { durableDockerTarget } from "./docker-durable-stop.ts";
+import { createDockerHostStore } from "./docker-host-store.ts";
 import type { Manifest } from "./docker-launch-placement.ts";
 import type { createDockerSandboxService } from "./docker-sandbox-service.ts";
-import { hash } from "./durable-agents-store.ts";
+import { hash, token } from "./durable-agents-store.ts";
 import type { LaunchResolver } from "./jobs/launch.ts";
 import {
   type BoatAuthority,
@@ -385,6 +386,7 @@ export interface StopBinding
     initialized: boolean;
   } | null;
   docker?: Awaited<ReturnType<typeof durableDockerTarget>>;
+  ordinaryModal: boolean;
   allocation: { id: string; generation: number; key: string; stopped: boolean } | null;
   recordId: string;
   resuming: boolean;
@@ -392,12 +394,12 @@ export interface StopBinding
   deadline: number;
   physical: { machineId: string; generation: number } | null;
   journal: StopBinding["physical"];
-  host: (Extract<Placement, { hostId: string }> & { expiryReported: boolean }) | null;
+  host: (Extract<Placement, { hostId: string }> & { expiryReported: boolean; expiryRequest: string | null }) | null;
 }
 
 // WARNING: A stop must still resolve after model account rotation, TTL or dispatch expiry.
-export function resolveStopBinding(sql: Sql, job: Job) {
-  return readStopBinding(sql, job, false);
+export function resolveStopBinding(sql: Sql, job: Job, key: string) {
+  return readStopBinding(sql, job, key, false);
 }
 
 export function sameStopTarget(bound: StopBinding, current: StopBinding) {
@@ -415,6 +417,7 @@ export function sameStopTarget(bound: StopBinding, current: StopBinding) {
   )
     return false;
   return (
+    bound.ordinaryModal === current.ordinaryModal &&
     bound.sandboxId === current.sandboxId &&
     ((bound.host !== null && !bound.actor) || bound.generation === current.generation) &&
     bound.recordId === current.recordId &&
@@ -430,28 +433,31 @@ export function sameStopTarget(bound: StopBinding, current: StopBinding) {
     bound.host?.hostId === current.host?.hostId &&
     bound.host?.installationId === current.host?.installationId &&
     bound.host?.daemonGeneration === current.host?.daemonGeneration &&
+    bound.host?.expiryRequest === current.host?.expiryRequest &&
     bound.host?.expiryReported === current.host?.expiryReported
   );
 }
 
 // WARNING: complete_job checks the live lease and clears its owner before calling commit under the same locks.
-export async function assertStopSettlement(tx: Sql, job: Job, binding: StopBinding) {
+export async function assertStopSettlement(tx: Sql, job: Job, binding: StopBinding, key: string) {
+  if (binding.allocation)
+    await tx.query("select id from public.jobs where id=$1 for share nowait", [binding.allocation.id]);
   if (binding.actor) {
     // WARNING: The job store already locked the sandbox. Never wait behind an actor or host holding the opposite order.
     await tx.query("select id from public.durable_agents where id=$1 for share nowait", [binding.actor.id]);
-    if (binding.host)
-      await tx.query("select id from public.docker_hosts where id=$1 for share nowait", [binding.host.hostId]);
   }
-  const current = await readStopBinding(tx, job, true);
-  if (!current || !sameStopTarget(binding, current) || (binding.allocation && !current.allocation?.stopped))
+  if (binding.host && (binding.actor || binding.host.expiryReported))
+    await tx.query("select id from public.docker_hosts where id=$1 for share nowait", [binding.host.hostId]);
+  const current = await readStopBinding(tx, job, key, true);
+  if (
+    !current ||
+    !sameStopTarget(binding, current) ||
+    (!binding.ordinaryModal && binding.allocation && !current.allocation?.stopped)
+  )
     throw Error("Stop settlement target changed.");
 }
 
-const readStopBinding: (sql: Sql, job: Job, settling: boolean) => Promise<StopBinding | undefined> = async (
-  sql,
-  job,
-  settling,
-) => {
+async function readStopBinding(sql: Sql, job: Job, key: string, settling: boolean) {
   const { sandbox_id: sandboxId, generation, lease_owner: owner } = job;
   if (job.kind !== "stop" || !sandboxId || !generation || !owner) return;
   const { rows } = await sql.query<{
@@ -470,8 +476,23 @@ const readStopBinding: (sql: Sql, job: Job, settling: boolean) => Promise<StopBi
     docker_installation_id: string;
     docker_generation: string;
     expiry_reported: boolean;
+    expiry_request: string | null;
+    ordinary_modal: boolean;
+    dedicated_modal: boolean;
+    actor_token_hash: string;
+    plan: Uint8Array<ArrayBuffer> | null;
+    snapshot: string;
+    app_id: string;
+    environment: string;
+    workspace: string;
   }>(
     `select s.provider,s.org_id,s.owner_id,s.provider_sandbox_id,
+       j.request_owner_id is null and j.payload_enc is not null and
+         j.idem_key::jsonb=jsonb_build_array('internal',s.org_id,'stop',s.id,j.generation,'actor:'||a.id) as dedicated_modal,
+       j.request_owner_id is null and j.payload_enc is null and
+         j.idem_key::jsonb=jsonb_build_array('internal',s.org_id,'stop',s.id,j.generation,'modal-stop') as ordinary_modal,
+       a.actor_token_hash,l.payload_enc as plan,snap.snapshot_id as snapshot,
+       g.modal_app_id as app_id,g.modal_environment as environment,g.modal_workspace as workspace,
        case when a.id is not null then jsonb_build_object('id',a.id,'generation',d.generation,
          'status',a.status,'sandboxStatus',s.status,'currentGeneration',a.generation,'mountPath',a.state_dir,'volumeName',a.volume_name,
          'initialized',a.docker_volume_initialized,'attached',(a.active_sandbox_id=s.id
@@ -485,12 +506,17 @@ const readStopBinding: (sql: Sql, job: Job, settling: boolean) => Promise<StopBi
        case when mm.id is not null then jsonb_build_object('machineId',mm.record->'physicalId','generation',mm.record->'generation') end as journal,
        exists(select 1 from public.members m where m.org_id=s.org_id and m.user_id=s.owner_id) as owner_is_member,
        s.docker_host_id,s.docker_installation_id,s.docker_generation,
+       case when s.docker_host_id is not null and d.actor_id is null and j.request_owner_id is null
+         and j.idem_key::jsonb->>5 ~ '^expiry:[0-9a-f-]{36}$'
+         and j.idem_key::jsonb=jsonb_build_array('internal',s.org_id,'stop',s.id,j.generation,j.idem_key::jsonb->>5)
+         then substr(j.idem_key::jsonb->>5,8) end as expiry_request,
        exists(select 1 from public.docker_machine_bindings b
          where b.host_id=s.docker_host_id and b.installation_id=s.docker_installation_id
            and b.sandbox_id=s.id and b.daemon_generation=s.docker_generation
+           and b.machine_generation between j.generation-case when s.status in ('stopping','stopped','failed') then 1 else 0 end and j.generation
            and s.provider_sandbox_id=concat('armada-',b.installation_id,'-',b.host_id,'-',s.id,'-',b.daemon_generation)
-           and j.request_owner_id is null and j.idem_key::jsonb->>5 ~ '^expiry:[0-9a-f-]{36}$'
-           and j.idem_key::jsonb=jsonb_build_array('internal',s.org_id,'stop',s.id,j.generation,j.idem_key::jsonb->>5)
+           and exists(select 1 from public.docker_hosts h where h.id=b.host_id and h.installation_id=b.installation_id
+             and h.org_id=s.org_id)
        ) as expiry_reported
      from public.jobs j join public.sandboxes s
        on s.id=j.sandbox_id and s.lifecycle_generation=j.generation and s.org_id=j.org_id
@@ -504,16 +530,67 @@ const readStopBinding: (sql: Sql, job: Job, settling: boolean) => Promise<StopBi
        and l.generation in (j.generation,j.generation-1)
        and l.outcome#>>'{modal_machine,entry,machineId}'=s.provider_sandbox_id
        and l.outcome#>>'{modal_machine,entry,durableVolume}'='ready'
-       and l.outcome#>>'{modal_machine,entry,durableVolumeMountPath}'=a.state_dir
-     left join public.modal_machines mm on s.runtime_transport='dialout' and mm.id=s.provider_sandbox_id
-       and mm.org_id=s.org_id and mm.owner_id=s.owner_id
+       and l.outcome#>>'{modal_machine,entry,operation}'='create'
+       and l.outcome#>>'{modal_machine,entry,phase}' in ('allocated','stopping','stopped')
+       and ((l.outcome#>'{modal_machine,entry,durableVolumeMountPath}' is null and l.request_digest=s.id::text
+         and l.generation=1 and not exists(select 1 from public.jobs duplicate
+           where duplicate.kind='launch' and duplicate.sandbox_id=s.id and duplicate.id<>l.id))
+         or l.outcome#>>'{modal_machine,entry,durableVolumeMountPath}'=a.state_dir)
+     left join public.sandbox_source_snapshots snap on l.id is not null and snap.sandbox_id=s.id
+     left join public.goldens g on l.id is not null and g.id=s.golden_id and g.org_id=s.org_id and g.provider=s.provider
+     left join lateral (select id,record from public.modal_machines where s.runtime_transport='dialout'
+       and id=s.provider_sandbox_id and org_id=s.org_id and owner_id=s.owner_id
+       ${settling ? "for share nowait" : ""}) mm on true
      where j.id=$1 and j.kind='stop' and j.sandbox_id=$2 and j.generation=$3 and j.lease_epoch=$5
        and j.lease_owner is not distinct from $4 and ${settling ? "j.state<>'leased'" : "j.state='leased' and j.lease_until>clock_timestamp()"}
-       and s.provider_sandbox_id is not null and s.deleted_at is null and (d.actor_id is null or a.id is not null)`,
+       and s.provider_sandbox_id is not null and s.deleted_at is null and (d.actor_id is null or a.id is not null)
+       and not exists(select 1 from public.jobs other where other.sandbox_id=s.id and other.kind='launch'
+         and other.outcome#>'{modal_machine,entry,durableVolume}' is not null and other.id is distinct from l.id)
+       and not exists(select 1 from (values (mm.record->'runtimeEvidence'),(mm.record->'processBaseline'),
+         (mm.record->'runtimeCheckpoint')) proof(entry)
+         where entry->'generation'=mm.record->'generation' and entry->>'physicalId'<>''
+           and entry->>'physicalId'<>mm.record->>'physicalId')`,
     [job.id, sandboxId, generation, settling ? null : owner, job.lease_epoch],
   );
   const [row] = rows;
   if (rows.length !== 1 || !row || !isSandboxPlacementProvider(row.provider)) return;
+  if (row.actor && !row.docker_host_id) {
+    const { actor, allocation, journal } = row;
+    if (
+      (!row.ordinary_modal && !row.dedicated_modal) ||
+      !allocation?.key ||
+      !row.plan ||
+      !actor.attached ||
+      (row.ordinary_modal && !journal) ||
+      (journal && (journal.machineId !== row.provider_sandbox_id || journal.generation !== allocation.generation))
+    )
+      return;
+    const parsed = modalLaunchPayload.safeParse(JSON.parse(await decryptSecret(row.plan, key)));
+    if (!parsed.success) return;
+    const {
+      durableActor,
+      allocation: { durableVolume },
+      modal,
+      snapshot,
+    } = parsed.data;
+    if (
+      durableActor?.actorId !== actor.id ||
+      durableActor.stateDir !== actor.mountPath ||
+      durableActor.actorToken !== token(key, { id: actor.id, orgId: row.org_id }, actor.generation) ||
+      hash(token(key, { id: actor.id, orgId: row.org_id }, actor.currentGeneration)) !== row.actor_token_hash ||
+      durableVolume?.name !== actor.volumeName ||
+      durableVolume.mountPath !== actor.mountPath ||
+      snapshot !== row.snapshot ||
+      modal.appId !== row.app_id ||
+      modal.workspace !== row.workspace ||
+      modal.environment !== row.environment
+    )
+      return;
+  }
+  const expiryReported =
+    !!row.expiry_request &&
+    (row.expiry_reported ||
+      (await createDockerHostStore(sql, key).frozenExpiry(sandboxId, generation, row.expiry_request, settling)));
   return {
     sandboxId,
     generation,
@@ -523,6 +600,7 @@ const readStopBinding: (sql: Sql, job: Job, settling: boolean) => Promise<StopBi
     ownerId: row.owner_id,
     recordId: row.provider_sandbox_id,
     actor: row.actor,
+    ordinaryModal: row.ordinary_modal,
     allocation: row.allocation,
     docker: row.actor && row.docker_host_id ? await durableDockerTarget(sql, job.id) : undefined,
     resuming: row.resuming,
@@ -535,11 +613,12 @@ const readStopBinding: (sql: Sql, job: Job, settling: boolean) => Promise<StopBi
           hostId: row.docker_host_id,
           installationId: row.docker_installation_id,
           daemonGeneration: row.docker_generation,
-          expiryReported: row.expiry_reported,
+          expiryReported,
+          expiryRequest: row.expiry_request,
         }
       : null,
-  };
-};
+  } satisfies StopBinding;
+}
 
 interface Row {
   org_id: string;
