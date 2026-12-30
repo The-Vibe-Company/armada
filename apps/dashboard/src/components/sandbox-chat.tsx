@@ -1500,10 +1500,7 @@ function ComposerView({
   const [waking, setWaking] = useState(false);
   const [, startTransition] = useTransition();
   const [override, setOverride] = useState(false);
-  /**
-   * The Docker request key of the message not yet accepted: kept only while the same text is sent again unchanged, so
-   * an edited, retyped or later identical message is never mistaken for a retry of an old one.
-   */
+  /** Compare submitted fields, since retyping an unconfirmed message can be an explicit retry. */
   const sendKey = useRef<LaunchKey | null>(null);
   const fieldId = useId();
   const { refusal, wakes } = composerAdmission(
@@ -1553,9 +1550,8 @@ function ComposerView({
       return;
     }
     data.set("prompt", submittedDraft);
-    let submittedKey: LaunchKey | null = null;
-    if (intent === "send") {
-      submittedKey = messageKeyFor(sendKey.current, data);
+    const submittedKey = intent === "send" ? messageKeyFor(sendKey.current, data) : null;
+    if (submittedKey) {
       sendKey.current = submittedKey;
       data.set(SEND_KEY_FIELD, submittedKey.key);
     }
@@ -1600,10 +1596,7 @@ function ComposerView({
         setResult(outcome);
       }
       if (!outcome.ok) {
-        if (untouched && isDefiniteComposerRefusal(outcome)) {
-          if (intent === "send" && submittedKey) sendKey.current = submittedKey;
-          setDraft(submittedDraft);
-        }
+        if (untouched && isDefiniteComposerRefusal(outcome)) setDraft(submittedDraft);
         return;
       }
       sendKey.current = null;
@@ -1692,10 +1685,7 @@ function ComposerView({
         name="prompt"
         rows={1}
         value={draft}
-        onChange={(event) => {
-          sendKey.current = null;
-          setDraft(event.target.value);
-        }}
+        onChange={(event) => setDraft(event.target.value)}
         onKeyDown={onKeyDown}
         placeholder={
           running

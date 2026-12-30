@@ -912,6 +912,46 @@ function holdComposerActions() {
   };
 }
 
+test("SandboxChat reuses an uncertain send key only for an identical explicit retry", async () => {
+  installDom(async () => new Promise<Response>(() => {}));
+  const { sentKeys, resolveSend } = holdComposerActions();
+  const unknown = { ok: false as const, error: drivingFailureMessage({ code: "outcome_unknown", message: "" }, true) };
+  let renderer!: ReactTestRenderer;
+  const field = () => renderer.root.findByType("textarea").props;
+  const edit = (value: string) => act(async () => field().onChange({ target: { value } }));
+  const submit = () => act(async () => field().onKeyDown({ key: "Enter", preventDefault: noop }));
+  try {
+    await act(async () => {
+      renderer = mountChat("33333333-3333-4333-8333-333333333333", "ready", router, (el) =>
+        el.type === "form" ? {} : null,
+      );
+    });
+    await edit("Continue");
+    await submit();
+    await act(async () => resolveSend(unknown));
+    expect(field().value).toBe("");
+    await edit("Con");
+    await edit("Continue");
+    expect(sentKeys).toHaveLength(1);
+    await submit();
+    expect(sentKeys[1]).toBe(sentKeys[0]);
+    await edit("Other work");
+    await act(async () => resolveSend(unknown));
+    expect(field().value).toBe("Other work");
+    await submit();
+    expect(sentKeys[2]).not.toBe(sentKeys[1]);
+    await act(async () => resolveSend({ ok: true, message: "Sent.", promptId: "accepted" }));
+    await edit("Other work");
+    await submit();
+    expect(sentKeys).toHaveLength(4);
+    expect(sentKeys[3]).not.toBe(sentKeys[2]);
+    await act(async () => resolveSend(unknown));
+  } finally {
+    mock.restore();
+    await act(async () => renderer?.unmount());
+  }
+});
+
 test("SandboxChat hydrates synchronously from LRU cache and supports 0ms optimistic send, steer, and interrupt", async () => {
   const sandboxId = "33333333-3333-4333-8333-333333333333";
   setChatCache("org-1", sandboxId, {
