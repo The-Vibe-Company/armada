@@ -73,7 +73,8 @@ test("Modal machine clients are reused per credential slot, invalidated on token
           if (openedInRun) activeController.abort(new Error("stop_before_network"));
           return { rows: [{ id: launchJobId } as T] };
         }
-        if (statement.includes("as deleted")) return { rows: [{ deleted: false } as T] };
+        if (statement.includes("as deleted"))
+          return { rows: [{ deleted: false, provider: "modal", runtime_transport: "dialout" } as T] };
         if (statement.includes("modal_server_apps")) {
           openedInRun = true;
           return {
@@ -174,6 +175,7 @@ test("Modal machine clients are reused per credential slot, invalidated on token
       ...baseJob,
       id: crypto.randomUUID(),
       kind: "delete",
+      lease_owner: crypto.randomUUID(),
       payload: { launchJobId, machineId: "sb-1" },
     };
     const launchWork: Job = {

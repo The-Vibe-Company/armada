@@ -101,7 +101,7 @@ const jobsLane: LaneFactory = ({
   const runner = createJobsRunner(
     jobs,
     {
-      delete: launchCleanupJob ?? modal.launchCleanupJob,
+      delete: launchCleanupJob,
       ...(launchJob ? { launch: launchJob } : {}),
       ...(config.encryptionKey
         ? {

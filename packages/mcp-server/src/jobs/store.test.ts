@@ -38,7 +38,7 @@ import { createSqlData } from "../data.ts";
 import { createGoldenRuntimeEnvironment } from "../golden-runtime-environment.ts";
 import { launchRoute } from "../launch-control.ts";
 import { launchCredentials } from "../launch-credentials.ts";
-import { createLaunchResolver, resolveLaunchBinding } from "../machine-binding.ts";
+import { createLaunchCleanupJob, createLaunchResolver, resolveLaunchBinding } from "../machine-binding.ts";
 import { createModalLaunchAdmission } from "../modal-launch-admission.ts";
 import { controlRoutes } from "../modules.ts";
 import { ordinaryLaunchFingerprint } from "../ordinary-launch-receipts.ts";
@@ -1819,26 +1819,28 @@ async function modalLaunchFixture(
             }));
           },
         };
-    return createJobsRunner(
-      createJobsStore(jobsSql, launchEncryptionKey),
-      {
-        delete: createModalLaunchCleanupJob(
-          jobsSql,
-          async ({ binding, appName, credentialScope, credentialOwnerId }) => {
-            cleanupPreparations++;
-            await atStep?.("cleanup preparation");
-            if (credentialScope !== "user" || credentialOwnerId !== f.people.owner)
-              throw new Error("Wrong credential slot for the registered App");
-            return {
-              ...machine,
-              binding,
-              appName,
-              close() {
-                closedClients++;
-              },
-            };
+    const cleanup = createModalLaunchCleanupJob(
+      jobsSql,
+      async ({ binding, appName, credentialScope, credentialOwnerId }) => {
+        cleanupPreparations++;
+        await atStep?.("cleanup preparation");
+        if (credentialScope !== "user" || credentialOwnerId !== f.people.owner)
+          throw new Error("Wrong credential slot for the registered App");
+        return {
+          ...machine,
+          binding,
+          appName,
+          close() {
+            closedClients++;
           },
-        ),
+        };
+      },
+    );
+    const jobs = createJobsStore(jobsSql, launchEncryptionKey);
+    return createJobsRunner(
+      jobs,
+      {
+        delete: createLaunchCleanupJob(jobsSql, jobs, { modal: cleanup.run }, cleanup),
         launch,
       },
       () => {},
@@ -2079,7 +2081,7 @@ async function modalFirstTurnLane(
     langfuse: { exportJob: { concurrency: 1 } },
     webhooks: {},
     outputs: { drain: async () => {}, captureJob: { concurrency: 1 } },
-    modal: { launchCleanupJob: { concurrency: 1 } },
+    launchCleanupJob: { concurrency: 1 },
   } as unknown as Parameters<LaneFactory>[0])!;
 }
 
@@ -5200,6 +5202,73 @@ async function failedModalLaunchFixture() {
   return fixture;
 }
 
+test.each([
+  ["wrong source owner", "update jobs set request_owner_id=gen_random_uuid() where kind='launch'"],
+  ["wrong source org", "update jobs set org_id=gen_random_uuid() where kind='launch'"],
+  ["wrong cleanup owner", "update jobs set request_owner_id=gen_random_uuid() where kind='delete'"],
+  ["wrong cleanup org", "update jobs set org_id=gen_random_uuid() where kind='delete'"],
+  ["missing source", "delete from jobs where kind='launch'"],
+  ["successful source", "update jobs set state='done' where kind='launch'"],
+  [
+    "conflicting source",
+    `insert into jobs(kind,sandbox_id,generation,org_id,idem_key,request_owner_id,
+     request_digest,state,deadline_at,max_attempts,outcome)
+     select kind,sandbox_id,generation,org_id,'duplicate',request_owner_id,request_digest,state,deadline_at,max_attempts,
+       outcome from jobs where kind='launch'`,
+  ],
+  ["cancelled cleanup", "update sandboxes set stop_requested_at=now()"],
+  ["superseded generation", "update sandboxes set lifecycle_generation=lifecycle_generation+1"],
+  ["missing sandbox", "delete from sandboxes"],
+] as const)("failed launch cleanup refuses %s", async (scenario, change) => {
+  const { f, id, makeRunner, cleanupEffects } = await failedModalLaunchFixture();
+  const stale = scenario === "superseded generation" || scenario === "missing sandbox";
+  if (!stale) await f.db.query(change);
+  const runner = makeRunner(
+    undefined,
+    stale
+      ? {
+          ...f.sql,
+          async transaction(work) {
+            await f.db.query(change);
+            return f.sql.transaction!(work);
+          },
+        }
+      : f.sql,
+  );
+  expect(await runner.reconcileOne(signal)).toBe(true);
+  await runner.drain();
+  expect(cleanupEffects()).toEqual({ terminations: 0, cleanupPreparations: 0 });
+  expect((await f.db.query("select state,outcome->>'reason' as reason from jobs where kind='delete'")).rows).toEqual([
+    { state: "failed", reason: stale ? "stale_generation" : "modal_launch_cleanup_target_changed" },
+  ]);
+  expect(await f.store.claim("delete", crypto.randomUUID(), 30, 1)).toBeUndefined();
+  expect((await f.db.query("select id from sandboxes where id=$1 and stopped_at is not null", [id])).rows).toEqual([]);
+});
+
+test("failed launch cleanup rechecks source ownership at settlement", async () => {
+  const { f, id, jobId, makeRunner, cleanupEffects } = await failedModalLaunchFixture();
+  const sql: Sql = {
+    ...f.sql,
+    transaction: (work) =>
+      f.sql.transaction!((tx) =>
+        work({
+          ...tx,
+          async query<T>(statement: string, params?: unknown[]) {
+            if (statement.includes("public.complete_job") && params?.[4] === "done")
+              await tx.query("update jobs set request_owner_id=gen_random_uuid() where id=$1", [jobId]);
+            return tx.query<T>(statement, params);
+          },
+        }),
+      ),
+  };
+  const runner = makeRunner(undefined, sql);
+  expect(await runner.reconcileOne(signal)).toBe(true);
+  await runner.drain();
+  expect(cleanupEffects().terminations).toBe(1);
+  expect((await f.db.query("select stopped_at from sandboxes where id=$1", [id])).rows).toEqual([{ stopped_at: null }]);
+  expect((await f.db.query("select state from jobs where kind='delete'")).rows).toEqual([{ state: "leased" }]);
+});
+
 test("a replacement Modal cleanup claimant unblocks owner deletion after confirming exit", async () => {
   const { f, id, makeRunner, cleanupEffects } = await failedModalLaunchFixture();
   const data = createSqlData(f.sql)({
@@ -5337,11 +5406,16 @@ test("an interrupted Modal failure handoff rolls back the failure and delete job
     langfuse: { exportJob: { concurrency: 1 } },
     webhooks: {},
     outputs: { enqueueCaptures: async () => {}, drain: async () => {} },
-    modal: {
-      launchCleanupJob: createModalLaunchCleanupJob(f.sql, async () => {
-        throw new Error("Cleanup without an allocation must not open a provider client.");
-      }),
-    },
+    launchCleanupJob: createLaunchCleanupJob(
+      f.sql,
+      f.store,
+      {
+        modal: createModalLaunchCleanupJob(f.sql, async () => {
+          throw new Error("Cleanup without an allocation must not open a provider client.");
+        }).run,
+      },
+      { concurrency: 1 },
+    ),
   } as unknown as Parameters<LaneFactory>[0])!;
   expect(await cleanup.reconcileOne(signal)).toBe(true);
   await cleanup.drain();
@@ -7454,11 +7528,9 @@ test("the registered jobs lane retries a lost seed reply and preserves the sched
     options: { logError: () => {} },
     githubApp: null,
     config: {},
-    modal: {
-      launchCleanupJob: createModalLaunchCleanupJob(sql, async () => {
-        throw new Error("Unexpected Modal cleanup.");
-      }),
-    },
+    launchCleanupJob: createModalLaunchCleanupJob(sql, async () => {
+      throw new Error("Unexpected Modal cleanup.");
+    }),
     langfuse: {
       exportJob: {
         concurrency: 1,
