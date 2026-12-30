@@ -152,36 +152,19 @@ test("job failures identify the fenced attempt without recording private diagnos
   expect(await runner.reconcileOne(tick)).toBe(false);
 });
 
-test("a launch without placement evidence requeues without settling or refunding its attempt", async () => {
-  const f = fixture("launch");
-  const handler = createLaunchJob(async () => undefined, { concurrency: 1, now: () => 0 });
-  const runner = f.runnerFor({ launch: handler });
-  expect(await runner.reconcileOne(tick)).toBe(true);
-  await runner.drain();
-  expect(f.rows[0]).toMatchObject({ terminal: false, due: 1000, attempts: 1 });
-});
-
 test("launch dispatch uses only the resolved adapter and retains concurrency and drain", async () => {
   const f = fixture("launch");
   const events: string[] = [];
-  const handler = createLaunchJob(
-    async () => async (job) => {
-      events.push(job.id);
-      return { status: "done" };
-    },
-    {
-      concurrency: 4,
-      async drain() {
-        events.push("drain");
-      },
-    },
-  );
-  const runner = f.runner(
-    async (job, context) =>
-      handler.run({ ...job, payload: { boat: {} }, outcome: { docker_actor_epoch: "1" } }, context),
-    handler.concurrency,
-    handler,
-  );
+  const run: JobKind["run"] = async (job) => {
+    events.push(job.id);
+    return { status: "done" };
+  };
+  const drain = async () => {
+    events.push("drain");
+  };
+  const handler = createLaunchJob(async () => run, { concurrency: 4, drain });
+  const hints = { payload: { boat: {} }, outcome: { docker_actor_epoch: "1" } };
+  const runner = f.runner((job, ctx) => handler.run({ ...job, ...hints }, ctx), handler.concurrency, handler);
   expect(await runner.reconcileOne(tick)).toBe(true);
   await runner.drain();
   expect(events).toEqual(["one", "drain"]);
@@ -190,22 +173,16 @@ test("launch dispatch uses only the resolved adapter and retains concurrency and
 
 test("a lease lost during launch resolution fences the resolved handler", async () => {
   const f = fixture("launch");
-  const entered = Promise.withResolvers<void>();
-  const release = Promise.withResolvers<void>();
   let dispatched = false;
-  const handler = createLaunchJob(async () => {
-    entered.resolve();
-    await release.promise;
+  const launch = createLaunchJob(async () => {
+    f.advance(30_000);
     return async () => {
       dispatched = true;
       return { status: "done" };
     };
   });
-  const runner = f.runnerFor({ launch: handler });
+  const runner = f.runnerFor({ launch });
   await runner.reconcileOne(tick);
-  await entered.promise;
-  f.advance(30000);
-  release.resolve();
   await runner.drain();
   expect(dispatched).toBe(false);
   expect(f.completed).toEqual([]);

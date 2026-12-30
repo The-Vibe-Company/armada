@@ -62,7 +62,7 @@ import { reservationDatabaseDiagnostic, reservationSql } from "./docker-reservat
 import { createDockerRuntimeLifecycle, projectDockerPromptReceipt } from "./docker-runtime-lifecycle.ts";
 import { createDockerSandboxService, dockerSandboxDenialCode } from "./docker-sandbox-service.ts";
 import { resolveDockerSnapshot } from "./docker-snapshot-data.ts";
-import { enqueueLaunch } from "./jobs/launch.ts";
+import { activeLaunchAccount, enqueueLaunch } from "./jobs/launch.ts";
 import type { Job, JobContext } from "./jobs/runner.ts";
 import { createJobsStore, JOBS_WAKE, recordDockerLaunchEvidence, withJobLease } from "./jobs/store.ts";
 import { admitAccount, preparePoolCandidates, readOrgFailoverPool } from "./launch-account-pool.ts";
@@ -1310,8 +1310,8 @@ export function createDockerLaunchPlacement(sql: Sql, key: string, options: Opti
   async function run(job: Job, context: JobContext) {
     const manifest = job.payload as Manifest;
     const { request } = manifest;
-    const membership = await sql.query<{ role: GoldenActor["role"]; user_id: string }>(
-      `select m.role,m.user_id from public.jobs j join public.sandboxes s on s.id=j.sandbox_id and s.lifecycle_generation=j.generation
+    const membership = await sql.query<{ role: GoldenActor["role"]; user_id: string; authorized: boolean }>(
+      `select m.role,m.user_id,${activeLaunchAccount} as authorized from public.jobs j join public.sandboxes s on s.id=j.sandbox_id and s.lifecycle_generation=j.generation
        join public.members m on m.org_id=j.org_id and m.user_id=j.request_owner_id
        join public.mcp_actor_epochs e on e.org_id=m.org_id and e.user_id=m.user_id
        where j.id=$1 and e.epoch::text=j.outcome->>'docker_actor_epoch' and s.stop_requested_at is null`,
@@ -1406,7 +1406,7 @@ export function createDockerLaunchPlacement(sql: Sql, key: string, options: Opti
       }
       return { status: "fail" as const, reason: "docker_launch_inactive" };
     };
-    if (!role || !(await context.canDispatch())) return settleInactive();
+    if (!role || !membership.rows[0]?.authorized || !(await context.canDispatch())) return settleInactive();
     try {
       const result = await continueRequest(manifest.correlationId, () =>
         observeProviderCall(

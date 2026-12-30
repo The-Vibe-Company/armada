@@ -65,11 +65,9 @@ export const resolveLaunchBinding: (sql: Sql, job: Job) => Promise<MachineBindin
        b.host_id,b.installation_id,b.daemon_generation,h.installation_id=b.installation_id as host_current,
        s.docker_image,s.docker_snapshot_id,j.outcome->>'docker_actor_epoch' as actor_epoch,
        j.outcome->>'docker_issuer_fence' as issuer_fence,j.outcome->'boat_authority' as boat_authority,
-       snap.snapshot_id,s.boat_runtime,s.runtime_transport,g.modal_workspace,app.environment,app.app_id
+       snap.snapshot_id,s.boat_runtime,s.runtime_transport,g.modal_workspace,g.modal_environment as environment,g.modal_app_id as app_id
      from public.jobs j join public.sandboxes s on s.id=j.sandbox_id and s.lifecycle_generation=j.generation
        and s.org_id=j.org_id and s.owner_id=j.request_owner_id
-     left join public.credentials c on c.id=s.credential_id and c.version=s.credential_version
-       and ((c.scope='org' and c.owner_id=s.org_id) or (c.scope='user' and c.owner_id=s.owner_id))
      left join public.durable_agent_sandboxes d on d.sandbox_id=s.id
      left join public.durable_agents a on a.id=d.actor_id and a.org_id=d.org_id and a.org_id=s.org_id
        and a.owner_id=s.owner_id and a.provider=s.provider::text
@@ -81,13 +79,9 @@ export const resolveLaunchBinding: (sql: Sql, job: Job) => Promise<MachineBindin
        and s.provider_sandbox_id=concat('armada-',b.installation_id,'-',b.host_id,'-',s.id,'-',b.daemon_generation)
      left join public.goldens g on g.id=s.golden_id and g.org_id=s.org_id and g.provider=s.provider
      left join public.sandbox_source_snapshots snap on snap.sandbox_id=s.id and g.id is not null
-     left join public.modal_server_apps app on app.org_id=s.org_id and app.environment=g.modal_environment
-       and app.app_id=g.modal_app_id and ((app.authority_scope='org' and app.authority_owner_id=s.org_id)
-         or (app.authority_scope='user' and app.authority_owner_id=s.owner_id))
      where j.id=$1 and j.kind='launch' and j.sandbox_id=$2 and j.generation=$3 and j.state='leased'
        and j.lease_owner=$4 and j.lease_epoch=$5 and j.lease_until>clock_timestamp()
-       and j.payload_enc is not null and (d.actor_id is null or a.id is not null)
-       and (s.credential_id is null or c.id is not null)`,
+       and j.payload_enc is not null and (d.actor_id is null or a.id is not null)`,
     [job.id, sandboxId, generation, owner, job.lease_epoch],
   );
   const [row] = rows;

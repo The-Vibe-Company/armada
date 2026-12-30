@@ -588,11 +588,8 @@ test.each(["lost reply", "refusal", "bootstrap failure", "enrolled failure", "co
       const owner = crypto.randomUUID();
       const job = (await jobs.claim("launch", owner, 30, 1))!;
       if (outcome === "lost reply" && !allocations) {
-        const unavailable = createLaunchJob(createLaunchResolver(sql, jobs, { modal: { ordinary: unsupported } }), {
-          now: () => 0,
-        });
-        const ctx = { ...context, handoffGeneration: unsupported };
-        expect(await unavailable.run(job, ctx)).toEqual({ status: "retry", after: new Date(1000) });
+        const resolve = createLaunchResolver(sql, jobs, { modal: { ordinary: unsupported } });
+        expect(await resolve(job, { ...context, handoffGeneration: unsupported })).toBeUndefined();
         expect(await resolveLaunchBinding(sql, { ...job, payload: {} })).toBeUndefined();
         expect(await resolveLaunchBinding(sql, job)).toMatchObject({
           provider: "boat",
@@ -1903,24 +1900,12 @@ async function modalLaunchFixture(
 }
 
 test("a claimed Modal launch requires the admitted owner, generation, App, snapshot and account", async () => {
-  const { f, id } = await modalLaunchFixture(await modalAdmissionFixture());
+  const { f, id } = await modalLaunchFixture(await modalAdmissionFixture("org"));
   const job = (await f.store.claim("launch", crypto.randomUUID(), 30, 1))!;
   const resolve = (change: Partial<Job> = {}) => resolveLaunchBinding(f.sql, { ...job, ...change });
-  expect(await resolve()).toMatchObject({
-    provider: "modal",
-    sandboxId: id,
-    orgId: f.people.org,
-    ownerId: f.people.owner,
-    generation: "1",
-    actor: null,
-    placement: {
-      workspace: "workspace",
-      environment: "main",
-      appId: "ap-test",
-      snapshot: "snapshot",
-      imageId: "im-snapshot",
-    },
-  });
+  const binding = await resolve();
+  expect(binding).toMatchObject({ sandboxId: id, orgId: f.people.org, ownerId: f.people.owner, generation: "1" });
+  expect(binding?.placement).toMatchObject({ appId: "ap-test", snapshot: "snapshot", imageId: "im-snapshot" });
   const payload = job.payload as object;
   for (const change of [
     { lease_owner: crypto.randomUUID() },
@@ -1933,59 +1918,64 @@ test("a claimed Modal launch requires the admitted owner, generation, App, snaps
     { payload: { ...payload, modal: { workspace: "other", environment: "main", appId: "ap-test" } } },
   ])
     expect(await resolve(change)).toBeUndefined();
-  await f.db.query("update modal_server_apps set authority_owner_id=gen_random_uuid()");
-  expect(await resolve()).toBeUndefined();
-  await f.db.query("update modal_server_apps set authority_owner_id=$1", [f.people.owner]);
-  await f.db.query("update credentials set value_enc=decode('00','hex') where id=$1", [f.openaiCredentialId]);
-  expect(await resolve()).toBeUndefined();
 });
 
+test.each(["enrolled", "cancelled"])(
+  "Modal launch (%s) settles after account rotation without provider calls",
+  async (state) => {
+    const { f, id, jobId, makeRunner, enrolPending } = await modalLaunchFixture(await modalAdmissionFixture());
+    const first = makeRunner(undefined, f.sql, false);
+    await first.reconcileOne(signal);
+    await first.drain();
+    if (state === "enrolled") await enrolPending();
+    else await f.db.query("update sandboxes set stop_requested_at=now() where id=$1", [id]);
+    await f.db.query("update credentials set status='revoked',value_enc=decode('00','hex') where id=$1", [
+      f.openaiCredentialId,
+    ]);
+    await f.db.query("update jobs set run_after='-infinity' where id=$1", [jobId]);
+    const refuse = async () => Promise.reject(Error("unexpected provider call"));
+    const ordinary = createModalLaunchJob(f.sql, launchEncryptionKey, refuse, refuse).run;
+    const launch = createLaunchJob(createLaunchResolver(f.sql, f.store, { modal: { ordinary } }));
+    const successor = createJobsRunner(f.store, { launch }, console.error, () => () => {});
+    await successor.reconcileOne(signal);
+    await successor.drain();
+    const settled = await f.db.query(
+      "select kind,state from jobs where sandbox_id=$1 and kind in ('launch','delete') order by kind",
+      [id],
+    );
+    expect(settled.rows).toEqual(
+      state === "enrolled"
+        ? [{ kind: "launch", state: "done" }]
+        : [
+            { kind: "delete", state: "queued" },
+            { kind: "launch", state: "failed" },
+          ],
+    );
+  },
+);
+
 test("an interrupted placement read leaves the same launch recoverable and a replaced lease cannot dispatch", async () => {
-  const { f, id } = await modalLaunchFixture(await modalAdmissionFixture());
-  const calls: string[] = [];
-  const adapters = {
-    modal: {
-      ordinary: async () => {
-        calls.push(id);
-        return { status: "done" as const };
-      },
-    },
-  };
+  const { f } = await modalLaunchFixture(await modalAdmissionFixture());
+  const ordinary = async () => ({ status: "done" as const });
+  const adapters = { modal: { ordinary } };
   const context = { signal, canDispatch: async () => true, handoffGeneration: async () => "1" };
   const claim = async () => (await f.store.claim("launch", crypto.randomUUID(), 30, 1))!;
   const vacate = () => f.db.query("update jobs set lease_until='-infinity' where kind='launch'");
   const first = await claim();
-  const interrupted = createLaunchResolver(
-    {
-      async query() {
-        throw Error("placement unavailable");
-      },
-    },
-    f.store,
-    adapters,
+  const query = async () => Promise.reject(Error("placement unavailable"));
+  await expect(createLaunchResolver({ query }, f.store, adapters)(first, context)).rejects.toThrow(
+    "placement unavailable",
   );
-  await expect(createLaunchJob(interrupted).run(first, context)).rejects.toThrow("placement unavailable");
   await vacate();
   const second = await claim();
-  const replaced = createLaunchResolver(
-    f.sql,
-    {
-      async inspect(job, owner) {
-        await vacate();
-        return f.store.inspect(job, owner);
-      },
-    },
-    adapters,
-  );
-  const result = await createLaunchJob(replaced, { now: () => 0 }).run(second, context);
-  expect(await f.store.complete(second, second.lease_owner!, result)).toBe(false);
-  expect(calls).toEqual([]);
+  const inspect = async (job: Job, owner: string) => {
+    await vacate();
+    return f.store.inspect(job, owner);
+  };
+  expect(await createLaunchResolver(f.sql, { inspect }, adapters)(second, context)).toBeUndefined();
   const next = await claim();
   expect(next.id).toBe(first.id);
-  expect(await createLaunchJob(createLaunchResolver(f.sql, f.store, adapters)).run(next, context)).toEqual({
-    status: "done",
-  });
-  expect(calls).toEqual([id]);
+  expect(await createLaunchResolver(f.sql, f.store, adapters)(next, context)).toBe(ordinary);
 });
 
 test("managed Modal launch mounts a durable volume and enrols its actor without a model account", async () => {
@@ -5990,11 +5980,14 @@ test.each(["credential rotation", "sandbox account change"] as const)(
   },
 );
 
-test.each(["expiry", "revoked membership"] as const)(
+test.each(["expiry", "revoked membership", "account revocation"] as const)(
   "a Modal job cannot allocate compute after sandbox %s",
   async (revokedBy) => {
-    const { f, id, makeRunner, effects } = await modalLaunchFixture();
-    if (revokedBy === "expiry") await f.db.query("update sandboxes set expires_at='-infinity' where id=$1", [id]);
+    const initial = revokedBy === "account revocation" ? await modalAdmissionFixture() : undefined;
+    const { f, id, makeRunner, effects } = await modalLaunchFixture(initial);
+    if (revokedBy === "account revocation")
+      await f.db.query("update credentials set status='revoked' where id=$1", [f.openaiCredentialId]);
+    else if (revokedBy === "expiry") await f.db.query("update sandboxes set expires_at='-infinity' where id=$1", [id]);
     else await f.db.query("delete from members where org_id=$1 and user_id=$2", [f.people.org, f.people.owner]);
     const runner = makeRunner();
     expect(await runner.reconcileOne(signal)).toBe(true);

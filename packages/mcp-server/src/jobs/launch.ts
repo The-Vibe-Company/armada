@@ -1,3 +1,4 @@
+import { recordOperatorDiagnostic } from "../request-observability.ts";
 import type { Job, JobContext, JobKind } from "./runner.ts";
 import type { createJobsStore } from "./store.ts";
 
@@ -8,6 +9,13 @@ export function enqueueLaunch(
   return store.enqueueWithDisposition("launch", ...args);
 }
 
+export const activeLaunchAccount = `exists(
+  select 1 from public.credentials c where c.id=s.credential_id and c.version=s.credential_version
+    and c.status='active' and (c.expires_at is null or c.expires_at>clock_timestamp())
+    and ((c.scope='org' and c.owner_id=s.org_id) or (c.scope='user' and c.owner_id=s.owner_id))
+)`;
+
+export const LAUNCH_RECONCILE_DELAY_MS = 30_000;
 export type LaunchResolver = (job: Job, context: JobContext) => Promise<JobKind["run"] | undefined>;
 
 export function createLaunchJob(
@@ -20,9 +28,19 @@ export function createLaunchJob(
       context.signal.throwIfAborted();
       const run = await resolve(job, context);
       context.signal.throwIfAborted();
+      if (run) return run(job, context);
+      recordOperatorDiagnostic(
+        "jobs.launch",
+        { errorClass: "LaunchError", message: "Launch placement or adapter unavailable.", stack: [] },
+        {
+          code: "launch_provider_unavailable",
+          sandboxId: job.sandbox_id ?? undefined,
+          operationId: job.id,
+          operationSequence: job.lease_epoch,
+        },
+      );
       // WARNING: Refunding an observation attempt can reopen dispatch after the last grant.
-      if (!run) return { status: "retry", after: new Date((options.now ?? Date.now)() + 1000) };
-      return run(job, context);
+      return { status: "retry", after: new Date((options.now ?? Date.now)() + LAUNCH_RECONCILE_DELAY_MS) };
     },
     ...(options.drain ? { drain: () => options.drain!() } : {}),
   } satisfies JobKind;

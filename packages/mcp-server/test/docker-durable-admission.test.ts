@@ -320,30 +320,28 @@ test("a durable host launch cannot use the ordinary handler when its adapter or 
   const unexpected = async () => {
     throw Error("wrong adapter");
   };
-  const context = {
-    signal: new AbortController().signal,
-    canDispatch: async () => true,
-    handoffGeneration: unexpected,
-  };
-  const launch = createLaunchJob(
-    createLaunchResolver(f.sql, f.jobs, {
-      docker: { ordinary: unexpected },
-      modal: { ordinary: unexpected },
-    }),
-    { now },
-  );
+  const context = { signal: new AbortController().signal, canDispatch: unexpected, handoffGeneration: unexpected };
+  const adapters = { docker: { ordinary: unexpected }, modal: { ordinary: unexpected } };
+  const launch = createLaunchJob(createLaunchResolver(f.sql, f.jobs, adapters), { now });
   const retry = await launch.run(job, context);
-  expect(retry).toEqual({ status: "retry", after: new Date(now() + 1000) });
+  expect(retry).toEqual({ status: "retry", after: new Date(now() + 30_000) });
   expect(await f.jobs.complete(job, worker, retry)).toBe(true);
   expect((await f.db.query("select state,outcome from jobs where kind='launch'")).rows).toEqual([
     { state: "queued", outcome: job.outcome },
   ]);
-  await f.db.query("update jobs set run_after='-infinity',outcome=outcome-'docker_issuer_fence' where kind='launch'");
+  await f.db.query(`update jobs set run_after='-infinity',attempts=max_attempts,deadline_at='-infinity',
+    outcome=outcome-'docker_issuer_fence' where kind='launch'`);
   const next = (await f.jobs.claim("launch", worker, 30, 1))!;
-  expect(await launch.run(next, context)).toEqual(retry);
+  expect(await f.jobs.inspect(next, worker)).toBe("reconcile");
+  const exhausted = await launch.run(next, context);
+  expect(exhausted).toEqual({ status: "retry", after: new Date(now() + 30_000) });
   await f.db.query("update jobs set outcome=$1 where kind='launch'", [job.outcome]);
   await f.db.query("delete from durable_agent_sandboxes where sandbox_id=$1", [id]);
   expect(await resolveLaunchBinding(f.sql, next)).toBeUndefined();
+  expect(await f.jobs.complete(next, worker, exhausted)).toBe(true);
+  expect((await f.db.query("select state,run_after,outcome from jobs where kind='launch'")).rows).toEqual([
+    { state: "queued", run_after: new Date(now() + 30_000), outcome: job.outcome },
+  ]);
 });
 
 test("a second wake cannot take a reserved slot before the first create reaches the mailbox", async () => {

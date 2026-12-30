@@ -4488,6 +4488,8 @@ test.each(["account_full", "incompatible_model"] as const)(
     const server = f.service(sql, true, 10_000, officialImage, true);
     const admitted = await server.launch(f.caller, body);
     expect(admitted.sandbox).toMatchObject({ credentialId: second, credentialVersion: 1, status: "starting" });
+    const claim = (await createJobsStore(sql, key).claim("launch", randomUUID(), 30, 1))!;
+    expect(await resolveLaunchBinding(sql, claim)).toMatchObject({ sandboxId: body.requestId, actor: null });
     const {
       rows: [row],
     } = await db.query<{ request_enc: Uint8Array<ArrayBuffer> }>(
