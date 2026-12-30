@@ -1,7 +1,7 @@
 import { describe, expect, spyOn, test } from "bun:test";
 import { createMemoryAuthStore, sha256Hex } from "@armada/auth";
-import { createSqlVaultStore, type Harness, type Provider } from "@armada/core/server";
-import { createTurnDispatchJob } from "../src/account-turn-dispatch.ts";
+import { createSqlVaultStore, encryptSecret, type Harness, type Provider } from "@armada/core/server";
+import { admitClaimedAccountTurn, createTurnDispatchJob } from "../src/account-turn-dispatch.ts";
 import { createTurnExecutor } from "../src/account-turn-execute.ts";
 import { createAccountTurnQueue } from "../src/account-turn-queue.ts";
 import { dispatchControlCommand } from "../src/control.ts";
@@ -14,8 +14,10 @@ import { controlRoutes } from "../src/modules.ts";
 import { continueRequest } from "../src/request-observability.ts";
 import { createRuntimeCheckpoint, createRuntimeStopCheckpoint } from "../src/runtime-checkpoint.ts";
 import { createRuntimeFollowup } from "../src/runtime-followup.ts";
-import { createRuntimeResume, type RuntimeResumeReceipt } from "../src/runtime-resume.ts";
+import { createRuntimeResume, type RuntimeResumeReceipt, type RuntimeTurnClaim } from "../src/runtime-resume.ts";
 import { createRuntimeServing } from "../src/runtime-serving.ts";
+import { changeStoppedSandboxCredential } from "../src/sandbox-lifecycle.ts";
+import { ResumeTurnDeferred } from "../src/tool-error.ts";
 import { runtimeWakes, SANDBOX_ADMISSION_WAKE } from "../src/wake-bus.ts";
 import { archivedBoat, runBoatStop } from "./boat-stop.fixture.ts";
 import { rowOnlyDatabase } from "./row-only-database.ts";
@@ -112,6 +114,7 @@ describe.each(["boat", "modal"] as const)("historical %s resume receipt", (provi
         values($1,$2,1,2,$3,$4,$5,'gpt-5.4','high','complete',$6::jsonb,now())`,
       [request.id, request.request_id, f.cp.checkpoint.watermark, hash, conversation, JSON.stringify(receipt)],
     );
+    await rotateAccount(f);
     const resume = createRuntimeResume(f.sql, async () => {
       throw Error("Historical receipts never admit another resume.");
     });
@@ -121,7 +124,168 @@ describe.each(["boat", "modal"] as const)("historical %s resume receipt", (provi
     await expect(turns.accept(f.caller, { ...request, model: "changed" })).rejects.toMatchObject({ code: "invalid" });
 
     await expect(resume(f.caller, { ...request, prompt: "changed" })).rejects.toMatchObject({ code: "conflict" });
+    expect((await f.sql.query("select 1 from jobs where sandbox_id=$1", [request.id])).rows).toEqual([]);
+    expect(
+      (await f.sql.query("select 1 from account_agent_reservations where sandbox_id=$1", [request.id])).rows,
+    ).toEqual([]);
   });
+});
+
+async function rotateAccount(f: Awaited<ReturnType<typeof stopped>>) {
+  const { rows } = await f.sql.query<{ version: number }>(
+    "update credentials set value_enc=$2,max_agents=1 where id=$1 returning version",
+    [f.account.id, await encryptSecret("rotated", ENCRYPTION_KEY)],
+  );
+  expect(rows[0]!.version).toBe(f.account.version + 1);
+  await changeStoppedSandboxCredential(f.sql, f.row.id, f.account.id, rows[0]!.version);
+}
+
+async function claimedResume(placement: "boat" | "modal") {
+  const f = await stopped("codex", placement);
+  return configureRuntimeFixture(f, async () => {
+    await rotateAccount(f);
+    const { sql, caller } = f;
+    const request = input(f.row.id);
+    const turns = createAccountTurnQueue(sql, ENCRYPTION_KEY);
+    const jobs = createJobsStore(sql, ENCRYPTION_KEY);
+    const unavailable = async () => {
+      throw Error("Admission cannot execute the restore.");
+    };
+    const service = createResumeJob({
+      sql,
+      key: ENCRYPTION_KEY,
+      commands: f.bridge,
+      turns,
+      provider: unavailable,
+      boat: unavailable,
+      prepare: unavailable,
+      prepareMcp: unavailable,
+      restoreScopedAccess: unavailable,
+    });
+    const found = (await createSqlData(sql)(caller).sandboxes.get(request.id))!;
+    await turns.accept(caller, request, { resumeOnly: true });
+    const worker = crypto.randomUUID();
+    const job = (await jobs.claim("turn_dispatch", worker, 30, 1))!;
+    const claim: RuntimeTurnClaim = {
+      canDispatch: async (tx) => (await jobs.inspect(job, worker, tx)) === "dispatch",
+      handoffGeneration: (handoff) => jobs.handoffGeneration(job, worker, handoff),
+    };
+    expect(await admitClaimedAccountTurn(sql, { job, ...claim })).toHaveProperty("entry");
+    const wake = (target = found, lease = claim) => service.wake(caller, target, request.request_id, lease);
+    const state = async () =>
+      (
+        await sql.query(
+          `select s.status,s.lifecycle_generation::int as generation,t.generation::int as turn,
+        (select count(*)::int from account_agent_reservations r where r.sandbox_id=s.id) as slots,
+        (select count(*)::int from jobs j where j.sandbox_id=s.id and j.kind='resume') as resumes
+       from sandboxes s join jobs t on t.sandbox_id=s.id and t.id=$2 where s.id=$1`,
+          [request.id, job.id],
+        )
+      ).rows[0];
+    return Object.assign(f, { found, claim, job, jobs, turns, request, service, wake, state });
+  });
+}
+
+describe.each(["boat", "modal"] as const)("%s retained admission", (placement) => {
+  const fixture = scopedRuntimeFixture(() => claimedResume(placement), { perTest: true });
+  test("competing requests share one rotated account slot and one claimed successor", async () => {
+    const f = await fixture();
+    const { caller, request, turns, found } = f;
+    const generation = found.lifecycleGeneration!;
+    expect(await f.state()).toEqual({ status: "stopped", generation, turn: generation, slots: 1, resumes: 0 });
+    await expect(f.wake()).rejects.toBeInstanceOf(ResumeTurnDeferred);
+    expect(await turns.accept(caller, request)).toMatchObject({ status: "queued" });
+    await expect(
+      createRuntimeResume(f.sql, f.service.resume)(caller, { ...request, prompt: "changed" }),
+    ).rejects.toMatchObject({ code: "conflict" });
+    expect(await turns.accept(caller, input(request.id), { resumeOnly: true })).toMatchObject({ status: "queued" });
+    await expect(f.wake()).rejects.toThrow("Job cannot admit another generation");
+    expect(await f.state()).toEqual({
+      status: "starting",
+      generation: generation + 1,
+      turn: generation + 1,
+      slots: 1,
+      resumes: 1,
+    });
+    const { rows } = await f.sql.query(
+      "select generation::int, outcome from jobs where kind='resume' and sandbox_id=$1",
+      [request.id],
+    );
+    expect(rows).toMatchObject([
+      {
+        generation: generation + 1,
+        outcome: {
+          requestId: request.request_id,
+          accountId: found.credentialId,
+          accountVersion: found.credentialVersion,
+          checkpoint: {
+            epoch: f.cp.runtime.epoch,
+            target: String(Number(f.cp.runtime.epoch) + 1),
+            watermark: f.cp.checkpoint.watermark,
+          },
+          ...(placement === "boat" ? { boatMachineId: found.providerSandboxId } : {}),
+        },
+      },
+    ]);
+  });
+
+  test("an unrelated host field cannot reroute a golden resume", async () => {
+    const f = await fixture();
+    const decorated = { ...f.found, hostId: crypto.randomUUID() };
+    await expect(f.wake(decorated)).rejects.toBeInstanceOf(ResumeTurnDeferred);
+    expect(await f.state()).toMatchObject({ resumes: 1, slots: 1 });
+  });
+
+  test("losing the turn after recording authority rolls back the entire handoff", async () => {
+    const f = await fixture();
+    const before = await f.state();
+    await expect(
+      f.wake(f.found, {
+        ...f.claim,
+        handoffGeneration: (handoff) =>
+          f.claim.handoffGeneration({
+            ...handoff,
+            async advance(tx, job) {
+              await handoff.advance(tx, job);
+              await tx.query("update jobs set lease_until='-infinity' where id=$1", [job.id]);
+            },
+          }),
+      }),
+    ).rejects.toThrow("Turn admission did not advance");
+    expect(await f.state()).toEqual(before);
+    await expect(f.wake()).rejects.toBeInstanceOf(ResumeTurnDeferred);
+    expect(await f.state()).toMatchObject({ resumes: 1, slots: 1 });
+  });
+
+  test.each(["account", "actor", "predecessor", "successor", "turn"] as const)(
+    "refuses a changed %s before advancing",
+    async (changed) => {
+      const f = await fixture();
+      const { id, orgId, ownerId, credentialId, lifecycleGeneration } = f.found;
+      if (changed === "account")
+        await f.sql.query("update credentials set status='revoked' where id=$1", [credentialId]);
+      if (changed === "actor")
+        await f.sql.query("update mcp_actor_epochs set epoch=epoch+1 where user_id=$1 and org_id=$2", [ownerId, orgId]);
+      if (changed === "successor")
+        await f.jobs.enqueue(
+          "resume",
+          id,
+          lifecycleGeneration! + 1,
+          placement,
+          {},
+          { orgId, maxAttempts: 1, deadline: new Date("2099-01-01") },
+        );
+      if (changed === "turn")
+        await f.sql.query("update account_turn_queue set credential_version=credential_version+1 where sandbox_id=$1", [
+          id,
+        ]);
+      const before = await f.state();
+      await expect(
+        f.wake(changed === "predecessor" ? { ...f.found, providerSandboxId: "other" } : f.found),
+      ).rejects.toMatchObject({ code: changed === "account" ? "not_found" : "conflict" });
+      expect(await f.state()).toEqual(before);
+    },
+  );
 });
 
 describe("Modal retained stop", () => {
