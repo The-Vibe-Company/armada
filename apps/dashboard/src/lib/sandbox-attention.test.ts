@@ -315,13 +315,13 @@ describe("authorized attention history", () => {
   const scope = { at: 1, promptId: "a", conversationId: "current" };
   const interrupted = { ...scope, id: "i", kind: "prompt", text: "Resume", status: "interrupted" } satisfies ChatEvent;
   const archive = { source: "armada-runtime", cursor: "ar1_box_2", olderCursor: "ar1_box_1" };
+  const thread = { status: "ready", statusMessage: null, prompt: null, usage: null };
   const valid = { ...archive, hasMore: false, events: [interrupted] };
   test("an empty archive is conclusive without a cursor", async () => {
     const turn = await readAttentionTurn(reader([]).logs, box);
     expect(turn).toEqual(summarizeEvents([]));
   });
   test("a damaged page cannot justify resend", async () => {
-    const thread = { status: "ready", statusMessage: null, prompt: null, usage: null };
     for (const damage of [
       { hasMore: undefined },
       { hasMore: "false" },
@@ -350,7 +350,7 @@ describe("authorized attention history", () => {
     return Array.from({ length: count }, (_, i) => ({ ...note, id: String(i), data }));
   }
 
-  function reader(events: ChatEvent[], append: ChatEvent[] = []) {
+  function reader(events: ChatEvent[], append: ChatEvent[] = [], metadata = {}) {
     const rows = events.map((event, i) => ({ cursor: `ar1_box_${i + 1}`, event }));
     const cost = { requests: 0, pages: 0, inspected: 0, bytes: 0 };
     const fetcher = async (url: RequestInfo | URL, init?: RequestInit) => {
@@ -372,17 +372,15 @@ describe("authorized attention history", () => {
         const batch = backward ? rows.slice(-500).reverse() : rows.slice(position, position + 500);
         cost.pages++;
         cost.inspected += batch.length;
-        const options = {
-          limit: read.limit!,
-          maxBytes: read.maxBytes ?? 262144,
-          direction: read.direction ?? "forward",
-        };
+        const { limit = 500, maxBytes = 262144, direction = "forward" } = read;
+        const options = { limit, maxBytes, direction };
         page = buildEventPage(batch, options, rows.length > position + 500, "fixture");
         collected.push(...page.events);
         position += page.events.length;
       } while (read.all && page.hasMore && cost.pages < cap);
       const visible = dedupeEvents(collected).filter((e) => e.kind !== "other" || e.type !== "usage_report");
-      const json = JSON.stringify({ ...page, cursor: page.cursor ?? null, source: "armada-runtime", events: visible });
+      const response = { ...page, cursor: page.cursor ?? null, source: "armada-runtime", events: visible };
+      const json = JSON.stringify({ ...response, ...metadata });
       cost.requests++;
       cost.bytes += Buffer.byteLength(json);
       if (backward) for (const event of append) rows.push({ cursor: `ar1_box_${rows.length + 1}`, event });
@@ -488,6 +486,28 @@ describe("authorized attention history", () => {
       const turn = await readAttentionTurn(reader([{ ...interrupted, text }]).logs, box);
       expect(sandboxAttention(box, turn, NOW).resend).toBe(expected);
     }
+  });
+
+  test("a pending Docker receipt leaves the old interruption stale after an archive append", async () => {
+    const statusMessage = "Stored prompt state is incomplete; live data may be stale.";
+    const prompt = { ...scope, state: "interrupted", reason: null };
+    const pending = { settled: false, threadStatus: { ...thread, prompt, statusMessage } };
+    const events = [...notes(3, 132000).map((e) => ({ ...e, type: "item/completed" })), interrupted];
+    const host = { ...box, provider: "docker" as const, runtime_transport: null };
+    const { logs } = reader(events, [queued], pending);
+    expect((await readAttentionTurn(logs, host))?.status).toBe("running");
+    const stale = reader(events, [], pending);
+    expect(await readAttentionTurn(stale.logs, host)).toBeNull();
+    const current = reader(events, [], { settled: false, threadStatus: { ...thread, prompt } });
+    expect((await readAttentionTurn(current.logs, box))?.prompt).toBe("Resume");
+  });
+  test.each([4, 504])("finished after a scoped 90k CJK file change at %i rows supports Continue", async (n) => {
+    const loss = { ...marker, ...scope, data: { originalKind: "other", bytes: 90225 } };
+    const end = { ...interrupted, status: "finished" } as const;
+    const events = [{ ...end, id: "start", status: "running" } as const, loss, ...notes(n - 3), end];
+    const prompt = { ...scope, state: "finished", reason: null };
+    const { logs } = reader(events, [], { settled: true, threadStatus: { ...thread, prompt } });
+    expect(sandboxAttention(box, await readAttentionTurn(logs, box), NOW).attention).toBe("unconcluded");
   });
 
   test("one dense page avoids re-inspecting large records at the old soft byte limit", async () => {
