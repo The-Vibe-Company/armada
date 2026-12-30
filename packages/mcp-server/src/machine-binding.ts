@@ -38,7 +38,7 @@ export interface MachineBinding {
 }
 
 type DockerSandbox = Awaited<ReturnType<ReturnType<typeof createDockerSandboxService>["get"]>>;
-type ResumeTarget = SandboxView | DockerSandbox;
+export type ResumeTarget = SandboxView | DockerSandbox;
 
 export function isHostResume(target: ResumeTarget): target is DockerSandbox {
   return usesHostLaunch(target.provider);
@@ -69,7 +69,7 @@ export async function lockResumeBinding(tx: Sql, expected: ResumeTarget) {
      from public.sandboxes s
      where s.id=$1 and s.owner_id=$2 and s.org_id=$3 and s.credential_id=$4 and s.credential_version=$5
        and s.provider=$6 and s.provider_sandbox_id=$7 and s.lifecycle_generation=$8
-       and s.harness=$9 and s.model=$10 and s.reasoning_effort=$11
+       and s.harness=$9 and s.model is not distinct from $10 and s.reasoning_effort is not distinct from $11
        and s.status='stopped' and s.stopped_at is not null and s.stop_requested_at is null and s.deleted_at is null
        and not s.application_secret_tainted and s.activity_lease_id is null and s.activity_until is null
        and coalesce(s.reconcile_lease_until<=clock_timestamp(),true) and s.expires_at>clock_timestamp()
@@ -126,7 +126,7 @@ export async function lockResumeBinding(tx: Sql, expected: ResumeTarget) {
     taskPromptId: row.task_prompt_id,
     boatMachineId: disk ? row.provider_sandbox_id : undefined,
     ordinaryDockerStop: policy.stopRetention === "container" && row.ordinary_docker_stop,
-    image: policy.stopRetention === "image",
+    capabilities: policy,
   };
 }
 

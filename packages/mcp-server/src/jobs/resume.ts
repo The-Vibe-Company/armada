@@ -31,7 +31,7 @@ import { createDockerLaunchEnvironment } from "../docker-launch-environment.ts";
 import { DockerMachinePending } from "../docker-machine-adapter.ts";
 import { createDockerSandboxService } from "../docker-sandbox-service.ts";
 import { createGoldenRuntimeEnvironment } from "../golden-runtime-environment.ts";
-import { isHostResume, lockResumeBinding } from "../machine-binding.ts";
+import { isHostResume, lockResumeBinding, type ResumeTarget } from "../machine-binding.ts";
 import type { createObservedBoatProvider } from "../observed-boat.ts";
 import { recordOperatorDiagnostic } from "../request-observability.ts";
 import { lockRuntimeAccount } from "../runtime-account-admission.ts";
@@ -64,8 +64,6 @@ import {
   wakeEnrolledSandboxJobs,
   withJobLease,
 } from "./store.ts";
-
-type DockerSandbox = Awaited<ReturnType<ReturnType<typeof createDockerSandboxService>["get"]>>;
 
 type Payload = {
   ownerId: string;
@@ -133,11 +131,14 @@ export function createResumeJob(options: {
   const environment = createGoldenRuntimeEnvironment(sql, key);
   const admitResume = async (
     caller: Caller,
-    found: SandboxView | DockerSandbox,
+    found: ResumeTarget,
     requestId: string,
-    claim?: RuntimeTurnClaim,
-    withoutPrompt = false,
+    admission:
+      | { withoutPrompt: true; readReceipt(tx: Sql): Promise<{ state: string } | undefined> }
+      | { withoutPrompt: false; claim: RuntimeTurnClaim | undefined },
   ) => {
+    const { withoutPrompt } = admission;
+    const claim = withoutPrompt ? undefined : admission.claim;
     if (!HARNESS_CAPABILITIES[found.harness].resume)
       throw new VaultError("unavailable", "This harness cannot resume a stopped conversation.");
     if (!sql.transaction) throw new Error("Resume requires transactional admission.");
@@ -149,19 +150,17 @@ export function createResumeJob(options: {
     let step: Awaited<ReturnType<typeof lockTemplateResume>>;
     const lockAccount = async (tx: Sql) => {
       await lockTurnReceiptWrites(tx);
+      let issuerId: string | undefined;
       if (docker) {
-        await tx.query(
-          `select m.user_id from public.members m join public.docker_hosts h on h.org_id=m.org_id
-           where h.id=$1 and m.user_id in ($2,h.owner_id) order by m.user_id for update of m`,
-          [docker.hostId, caller.userId],
+        const members = await tx.query<{ user_id: string; issuer: boolean }>(
+          `select m.user_id,m.user_id=h.owner_id as issuer from public.members m join public.docker_hosts h on h.org_id=m.org_id
+           where h.id=$1 and h.org_id=$3 and m.user_id in ($2,h.owner_id) order by m.user_id for update of m`,
+          [docker.hostId, caller.userId, found.orgId],
         );
+        if (admission.withoutPrompt && (await admission.readReceipt(tx))) throw conflict();
+        issuerId = members.rows.find((member) => member.issuer)?.user_id;
+        if (!issuerId) throw conflict("The retained Docker host is unavailable.");
       }
-      if (isSandboxProvider(found.provider))
-        await createGoldenRuntimeEnvironment(tx, key).validate(
-          found.provider,
-          { userId: caller.userId, orgId: found.orgId },
-          id,
-        );
       if (claim) step = await lockTemplateResume(tx, id, caller.userId, found.orgId, key);
       await lockRuntimeAccount(
         tx,
@@ -176,12 +175,19 @@ export function createResumeJob(options: {
       if (docker) {
         const host = await tx.query<{ restore_recovery_supported: boolean }>(
           `select restore_recovery_supported from public.docker_hosts where id=$1 and org_id=$2 and installation_id=$3
-             and revoked_at is null and hash is not null and draining_at is null for update`,
-          [docker.hostId, found.orgId, docker.installationId],
+             and owner_id=$4 and revoked_at is null and hash is not null and registration_hash is null
+             and draining_at is null for update`,
+          [docker.hostId, found.orgId, docker.installationId, issuerId],
         );
         if (!host.rows.length) throw conflict("The retained Docker host is unavailable.");
         if (!host.rows[0]?.restore_recovery_supported) throw new DockerHostUpgradeRequired();
         await admitDockerCapacity(tx, docker.hostId);
+      } else if (isSandboxProvider(found.provider)) {
+        await createGoldenRuntimeEnvironment(tx, key).validate(
+          found.provider,
+          { userId: caller.userId, orgId: found.orgId },
+          id,
+        );
       }
     };
     const admit = async (tx: Sql) => {
@@ -226,7 +232,7 @@ export function createResumeJob(options: {
           withoutPrompt,
           binding.ordinaryDockerStop,
           found.orgId,
-          binding.image,
+          binding.capabilities.stopRetention === "image",
           caller.userId,
           found.credentialId,
           found.credentialVersion,
@@ -234,6 +240,7 @@ export function createResumeJob(options: {
       );
       if (!checkpoint || (!conversationId && binding.taskPromptId) || !found.model || !found.reasoningEffort)
         throw conflict("No verified runtime checkpoint and pinned settings are available.");
+      if (!withoutPrompt && !claim) throw conflict("The queued request changed.");
       const intent: Payload = {
         ownerId: caller.userId,
         orgId: found.orgId,
@@ -304,13 +311,8 @@ export function createResumeJob(options: {
     runtimeWakes.notify(JOBS_WAKE);
   };
 
-  const wake = async (
-    caller: Caller,
-    found: SandboxView | DockerSandbox,
-    requestId: string,
-    claim?: RuntimeTurnClaim,
-  ) => {
-    await admitResume(caller, found, requestId, claim);
+  const wake = async (caller: Caller, found: ResumeTarget, requestId: string, claim?: RuntimeTurnClaim) => {
+    await admitResume(caller, found, requestId, { withoutPrompt: false, claim });
     throw new ResumeTurnDeferred();
   };
 
@@ -320,7 +322,7 @@ export function createResumeJob(options: {
       id: string;
       owner_id: string;
       org_id: string;
-      harness: DockerSandbox["harness"];
+      harness: ResumeTarget["harness"];
       status: string;
       status_reason: string | null;
       docker_host_id: string;
@@ -355,10 +357,10 @@ export function createResumeJob(options: {
     if (!supportsDockerHostProtocol(host?.daemon_protocol)) throw new DockerHostUpgradeRequired();
     const sandbox = await createDockerSandboxService(sql).get({ userId: caller.userId, orgId: target.org_id }, id);
     if (sandbox.ownerId !== caller.userId) throw new VaultError("not_found", "No owned Docker resume target.");
-    const readReceipt = async () => {
+    const readReceipt = async (db: Sql = sql) => {
       const {
         rows: [prior],
-      } = await sql.query<{ state: string; reason: string | null }>(
+      } = await db.query<{ state: string; reason: string | null }>(
         `select j.state,j.outcome->>'reason' as reason from public.jobs j join public.sandboxes s on s.id=j.sandbox_id
            join public.members m on m.org_id=s.org_id and m.user_id=s.owner_id
            join public.mcp_actor_epochs e on e.org_id=m.org_id and e.user_id=m.user_id
@@ -382,7 +384,7 @@ export function createResumeJob(options: {
           throw conflict(prior.reason === "disk_full" ? DOCKER_LAUNCH_FAILURE_MESSAGES.disk : "Docker resume failed.");
         if (!prior && !admitted) {
           try {
-            await admitResume(caller, sandbox, requestId, undefined, true);
+            await admitResume(caller, sandbox, requestId, { withoutPrompt: true, readReceipt });
           } catch (error) {
             if (!(error instanceof VaultError) || error.code !== "conflict" || !(await readReceipt())) throw error;
           }

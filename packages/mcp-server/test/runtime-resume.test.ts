@@ -9,7 +9,7 @@ import { createSqlData } from "../src/data.ts";
 import { providerRegistry } from "../src/http.ts";
 import { createResumeJob } from "../src/jobs/resume.ts";
 import { createJobsRunner } from "../src/jobs/runner.ts";
-import { createJobsStore, JOBS_WAKE } from "../src/jobs/store.ts";
+import { createJobsStore, JOBS_WAKE, mergeStopOutcome } from "../src/jobs/store.ts";
 import { controlRoutes } from "../src/modules.ts";
 import { continueRequest } from "../src/request-observability.ts";
 import { createRuntimeCheckpoint, createRuntimeStopCheckpoint } from "../src/runtime-checkpoint.ts";
@@ -176,13 +176,13 @@ async function claimedResume(placement: "boat" | "modal") {
       (
         await sql.query(
           `select s.status,s.lifecycle_generation::int as generation,t.generation::int as turn,
-        (select count(*)::int from account_agent_reservations r where r.sandbox_id=s.id) as slots,
-        (select count(*)::int from jobs j where j.sandbox_id=s.id and j.kind='resume') as resumes
-       from sandboxes s join jobs t on t.sandbox_id=s.id and t.id=$2 where s.id=$1`,
+             (select count(*)::int from account_agent_reservations r where r.sandbox_id=s.id) as slots,
+             (select count(*)::int from jobs j where j.sandbox_id=s.id and j.kind='resume') as resumes
+           from sandboxes s join jobs t on t.sandbox_id=s.id and t.id=$2 where s.id=$1`,
           [request.id, job.id],
         )
       ).rows[0];
-    return Object.assign(f, { found, claim, job, jobs, turns, request, service, wake, state });
+    return Object.assign(f, { found, claim, jobs, turns, request, service, wake, state });
   });
 }
 
@@ -236,6 +236,27 @@ describe.each(["boat", "modal"] as const)("%s retained admission", (placement) =
     expect(await f.state()).toMatchObject({ resumes: 1, slots: 1 });
   });
 
+  test("an unclaimed wake cannot take over a dispatching turn", async () => {
+    const f = await fixture();
+    const before = await f.state();
+    await expect(f.service.wake(f.caller, f.found, f.request.request_id)).rejects.toMatchObject({ code: "conflict" });
+    expect(await f.state()).toEqual(before);
+  });
+
+  test("a competing stop wins before the generation handoff", async () => {
+    const f = await fixture();
+    const { id, lifecycleGeneration, orgId } = f.found;
+    const stop = await f.jobs.enqueue("stop", id, lifecycleGeneration!, placement, null, {
+      orgId,
+      maxAttempts: 1,
+      deadline: new Date("2099-01-01"),
+    });
+    if (placement === "modal") await mergeStopOutcome(f.sql, stop, { output: { inline: [] } });
+    const before = await f.state();
+    await expect(f.wake()).rejects.toMatchObject({ code: "conflict" });
+    expect(await f.state()).toEqual(before);
+  });
+
   test("losing the turn after recording authority rolls back the entire handoff", async () => {
     const f = await fixture();
     const before = await f.state();
@@ -247,6 +268,16 @@ describe.each(["boat", "modal"] as const)("%s retained admission", (placement) =
             ...handoff,
             async advance(tx, job) {
               await handoff.advance(tx, job);
+              const pending = await tx.query(
+                `select r.outcome->>'requestId' as request,s.task_prompt_id,t.generation::text as turn
+                   from jobs t join sandboxes s on s.id=t.sandbox_id and s.lifecycle_generation=t.generation+1
+                   join jobs r on r.sandbox_id=s.id and r.kind='resume' and r.generation=s.lifecycle_generation
+                   where t.id=$1 and s.status='starting'`,
+                [job.id],
+              );
+              expect(pending.rows).toEqual([
+                { request: f.request.request_id, task_prompt_id: null, turn: job.generation },
+              ]);
               await tx.query("update jobs set lease_until='-infinity' where id=$1", [job.id]);
             },
           }),
