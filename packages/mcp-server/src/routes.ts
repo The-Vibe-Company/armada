@@ -37,7 +37,7 @@ export function defineRoutes<Handlers extends Record<string, ControlRouteHandler
   return { module, handlers };
 }
 
-type RegisteredRoute = Route & { module: string };
+type RegisteredRoute = Route & { module: string; operation: string };
 export type ControlRoutes = ReadonlyMap<string, RegisteredRoute>;
 
 export function registerRoutes(modules: readonly ReturnType<typeof defineRoutes>[]) {
@@ -48,7 +48,9 @@ export function registerRoutes(modules: readonly ReturnType<typeof defineRoutes>
       if (owner) throw new Error(`Duplicate control route "${route}" in modules "${owner.module}" and "${module}".`);
       routes.set(
         route,
-        typeof handler === "function" ? { module, methods: ["POST"], handler } : { module, ...handler },
+        typeof handler === "function"
+          ? { module, operation: route, methods: ["POST"], handler }
+          : { module, ...handler, operation: route },
       );
     }
   }

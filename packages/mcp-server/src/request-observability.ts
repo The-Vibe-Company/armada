@@ -5,11 +5,26 @@ import type { StopRefusalEvidence } from "./stop-refusal-evidence.ts";
 
 export const REQUEST_ID_HEADER = "x-request-id";
 type Log = (line: string) => void;
-const current = new AsyncLocalStorage<{ id: string; log: Log | undefined }>();
+type RequestContext = { id: string; log: Log | undefined; operation?: string };
+const current = new AsyncLocalStorage<RequestContext>();
 const stderr: Log = (line) => console.error(line);
 
 export function currentRequestId(): string | undefined {
   return current.getStore()?.id;
+}
+
+/** Keep the outer registration when a viewer or stream dispatches another control request. */
+export function noteControlOperation(operation: string | undefined): void {
+  const request = current.getStore();
+  if (request) request.operation ??= operation ?? "unknown";
+}
+
+function bestEffortLog(write: () => void): void {
+  try {
+    write();
+  } catch {
+    // A diagnostic sink failure cannot change the operation result.
+  }
 }
 
 const serverId = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/;
@@ -28,6 +43,7 @@ function requestLogForStatus(status: number) {
   return console.info;
 }
 
+const requestMethods = new Set(["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]);
 const requestPaths = [
   "/healthz",
   "/mcp",
@@ -57,7 +73,8 @@ export function observeRequest<T extends Response | undefined>(
   request?: Request,
 ) {
   const id = crypto.randomUUID();
-  return current.run({ id, log }, async () => {
+  const context: RequestContext = { id, log };
+  return current.run(context, async () => {
     const started = performance.now();
     let response: T | Response;
     let errorClass: string | undefined;
@@ -70,23 +87,27 @@ export function observeRequest<T extends Response | undefined>(
       response = Response.json({ error: "internal" }, { status: 500 });
     }
     const status = response?.status ?? 101;
-    const requestLog = log ?? requestLogForStatus(status);
-    const pathname = request ? new URL(request.url).pathname : undefined;
-    const artifactDigest =
-      status === 200 && request?.method === "GET" && pathname
-        ? /^\/api\/runtime\/artifacts\/([a-f0-9]{64})$/.exec(pathname)?.[1]
-        : undefined;
-    requestLog(
-      JSON.stringify({
-        event: "http_request",
-        path: pathname && requestPath(pathname),
-        ...(artifactDigest ? { artifactDigest } : {}),
-        requestId: id,
-        status,
-        durationMs: Math.round(performance.now() - started),
-        ...(errorClass ? { errorClass } : {}),
-      }),
-    );
+    bestEffortLog(() => {
+      const requestLog = log ?? requestLogForStatus(status);
+      const pathname = request ? new URL(request.url).pathname : undefined;
+      const artifactDigest =
+        status === 200 && request?.method === "GET" && pathname
+          ? /^\/api\/runtime\/artifacts\/([a-f0-9]{64})$/.exec(pathname)?.[1]
+          : undefined;
+      requestLog(
+        JSON.stringify({
+          event: "http_request",
+          method: request && requestMethods.has(request.method) ? request.method : "unknown",
+          operation: context.operation ?? "unknown",
+          path: pathname && requestPath(pathname),
+          ...(artifactDigest ? { artifactDigest } : {}),
+          requestId: id,
+          status,
+          durationMs: Math.round(performance.now() - started),
+          ...(errorClass ? { errorClass } : {}),
+        }),
+      );
+    });
     if (!response) return response;
     const headers = new Headers(response.headers);
     headers.set(REQUEST_ID_HEADER, id);
@@ -121,7 +142,7 @@ export function recordOperatorDiagnostic(
 ): void {
   const request = current.getStore();
   const log = options.log ?? request?.log ?? stderr;
-  try {
+  bestEffortLog(() => {
     log(
       JSON.stringify({
         event: "operator_failure",
@@ -140,9 +161,7 @@ export function recordOperatorDiagnostic(
         ...diagnostic,
       }),
     );
-  } catch {
-    // A diagnostic sink failure cannot change the operation result.
-  }
+  });
 }
 
 type Provider = "boat" | "modal" | "docker";
@@ -186,23 +205,27 @@ export async function observeProviderCall<T>(
     outcome = verdict === null ? null : verdict ? "ok" : "error";
     return result;
   } catch (error) {
-    const phase = typeof operation === "function" ? operation() : operation;
-    recordOperatorFailure(phase, error, { sandboxId: options.sandboxId?.() });
+    bestEffortLog(() => {
+      const phase = typeof operation === "function" ? operation() : operation;
+      recordOperatorFailure(phase, error, { sandboxId: options.sandboxId?.() });
+    });
     throw error;
   } finally {
     if (outcome !== null) {
-      const name = typeof provider === "function" ? provider() : provider;
-      const log = request.log ?? (outcome === "ok" ? console.info : console.warn);
-      log(
-        JSON.stringify({
-          event: "provider_call",
-          requestId: request.id,
-          ...(name ? { provider: name } : {}),
-          operation: redactForLog(typeof operation === "function" ? operation() : operation),
-          outcome,
-          durationMs: Math.round(performance.now() - started),
-        }),
-      );
+      bestEffortLog(() => {
+        const name = typeof provider === "function" ? provider() : provider;
+        const log = request.log ?? (outcome === "ok" ? console.info : console.warn);
+        log(
+          JSON.stringify({
+            event: "provider_call",
+            requestId: request.id,
+            ...(name ? { provider: name } : {}),
+            operation: redactForLog(typeof operation === "function" ? operation() : operation),
+            outcome,
+            durationMs: Math.round(performance.now() - started),
+          }),
+        );
+      });
     }
   }
 }
