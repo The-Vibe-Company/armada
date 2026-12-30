@@ -1,6 +1,6 @@
 import { settleDetachedModalCollections } from "@armada/provider-modal";
 import type { Route } from "./http.ts";
-import { type defineRoutes, registerRoutes } from "./routes.ts";
+import { type ControlRoutes, type defineRoutes, registerRoutes } from "./routes.ts";
 import type { ServerServices } from "./server-services.ts";
 import { createWorkerServices, extraReaperLanes, type LaneFactory } from "./server-worker-modules.ts";
 import { startServerWorkers } from "./server-workers.ts";
@@ -8,6 +8,7 @@ import { startServerWorkers } from "./server-workers.ts";
 export type MountFactory = (
   services: ServerServices,
   configureRequestTimeout: (request: Request, seconds: number) => void,
+  controlRoutes: ControlRoutes,
 ) => readonly Route[];
 
 type BackgroundWorker = { stop(): void; done: Promise<void> };
@@ -43,18 +44,19 @@ export function registerServer(modules: readonly ServerModule[]) {
   };
   for (const register of modules) register(registry);
   const { mounts, workers, shutdown } = registry;
+  const controlRoutes = registerRoutes(registry.routes);
   return {
-    controlRoutes: registerRoutes(registry.routes),
+    controlRoutes,
     assembleServer(services: ServerServices) {
       const { options, sql } = services;
       return {
         mounts: (configureRequestTimeout: (request: Request, seconds: number) => void) =>
-          mounts.flatMap((mount) => mount(services, configureRequestTimeout)),
+          mounts.flatMap((mount) => mount(services, configureRequestTimeout, controlRoutes)),
         startBeforeListen() {
           for (const start of workers.beforeListen) start(services);
         },
         planWorkers() {
-          const context = createWorkerServices(services);
+          const context = createWorkerServices(services, controlRoutes);
           const resolve = (entries: Map<string, LaneFactory>) =>
             Array.from(entries).flatMap(([name, create]) => {
               const lane = create(context);

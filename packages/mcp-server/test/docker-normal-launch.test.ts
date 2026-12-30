@@ -43,12 +43,8 @@ import { createTurnDispatchJob } from "../src/account-turn-dispatch.ts";
 import { createAccountTurnQueue } from "../src/account-turn-queue.ts";
 import { apiFailureCode } from "../src/api-failure.ts";
 import type { Caller } from "../src/caller.ts";
-import {
-  type ControlOptions,
-  createQueuedSandboxDispatch,
-  dispatchControlCommand,
-  handleControlRequest,
-} from "../src/control.ts";
+import { type ControlOptions, handleControlRequest } from "../src/control.ts";
+import { createQueuedSandboxDispatch, dispatchControlCommand } from "../src/control-dispatch.ts";
 import { createSqlData } from "../src/data.ts";
 import { createDockerBootstrapService } from "../src/docker-bootstrap-service.ts";
 import { createDockerHostRoutes } from "../src/docker-host-routes.ts";
@@ -67,6 +63,7 @@ import { createJobsStore, JOBS_WAKE, recordResumeAuthority } from "../src/jobs/s
 import { readLaunchAccountDefault } from "../src/launch-account-pool.ts";
 import { launchDockerSandbox } from "../src/launch-control.ts";
 import { launchCredentials } from "../src/launch-credentials.ts";
+import { controlRoutes } from "../src/modules.ts";
 import { continueRequest, observeRequest } from "../src/request-observability.ts";
 import { createRuntimeCommands } from "../src/runtime-commands.ts";
 import { createRuntimeEnrolments } from "../src/runtime-enrolment.ts";
@@ -1209,7 +1206,7 @@ test("Docker sends through the production-wired account queue key a legacy body,
   const dockerControls = createDockerSandboxControls(sql, key, { clock: f.clock, sendEnabled: true });
   const { options, bearer, post } = restControl(f, { dockerControls, accountTurns });
   const runner = createJobsRunner(createJobsStore(sql, key), {
-    turn_dispatch: createTurnDispatchJob(sql, key, createQueuedSandboxDispatch(options)),
+    turn_dispatch: createTurnDispatchJob(sql, key, createQueuedSandboxDispatch(controlRoutes, options)),
   });
   const sdk = new Armada({
     token: bearer,
@@ -1302,7 +1299,7 @@ test.each(["rejects", "returns"] as const)(
       const runner = createJobsRunner(
         createJobsStore(sql, key),
         {
-          turn_dispatch: createTurnDispatchJob(sql, key, createQueuedSandboxDispatch(options)),
+          turn_dispatch: createTurnDispatchJob(sql, key, createQueuedSandboxDispatch(controlRoutes, options)),
         },
         undefined,
         () => () => {},
@@ -1374,7 +1371,13 @@ test.each([false, true])(
       expect(admitted.sandbox).toEqual({ id: originalId, status: completed ? "running" : "starting" });
       expect(await post("sandbox/launch", { ...body, org: `normal-launch-${org}` })).toEqual(admitted);
       await expect(
-        dispatchControlCommand("sandbox/launch", f.caller, { ...body, externalRef: "customer:43" }, options),
+        dispatchControlCommand(
+          controlRoutes,
+          "sandbox/launch",
+          f.caller,
+          { ...body, externalRef: "customer:43" },
+          options,
+        ),
       ).rejects.toMatchObject({ code: "conflict" });
       expect(await post("sandbox/list", { org, externalRef: body.externalRef })).toMatchObject({
         sandboxes: [{ id: admitted.sandbox.id, externalRef: body.externalRef }],

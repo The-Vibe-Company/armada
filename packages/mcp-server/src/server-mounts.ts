@@ -1,6 +1,6 @@
 import { githubInstallationAppFromEnv } from "@armada/core/server";
 import { authenticateCaller } from "./caller.ts";
-import { handleControlRequest } from "./control.ts";
+import { dispatchControlRequest } from "./control-dispatch.ts";
 import { createDockerHostInstallRoute } from "./docker-host-install.ts";
 import { createDockerHostRoutes } from "./docker-host-routes.ts";
 import { createDockerHostStore } from "./docker-host-store.ts";
@@ -84,7 +84,9 @@ export const runtimeMounts: MountFactory = (services, configureRequestTimeout) =
   ];
 };
 
-const controlMount: MountFactory = ({ control }) => [(request) => handleControlRequest(request, control)];
+const controlMount: MountFactory = ({ control }, _, controlRoutes) => [
+  (request) => dispatchControlRequest(controlRoutes, request, control),
+];
 
 export const outputMounts: MountFactory = (services) => [
   services.outputs.route(authenticate(services)),

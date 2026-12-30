@@ -1,10 +1,14 @@
 import { expect, test } from "bun:test";
+import { createMemoryAuthStore, generateToken, sha256Hex } from "@armada/auth";
 import { createProviderRegistry } from "@armada/core";
 import { createLangfuse } from "../src/langfuse.ts";
 import { createMcpSandboxProviderResolver } from "../src/mcp-sandbox-provider.ts";
-import { assembleServer } from "../src/modules.ts";
+import { assembleServer, controlRoutes } from "../src/modules.ts";
 import { createOutboundWebhooks } from "../src/outbound-webhooks.ts";
+import { defineRoutes } from "../src/routes.ts";
 import { createSandboxOutputs } from "../src/sandbox-outputs.ts";
+import { controlMountModule } from "../src/server-mounts.ts";
+import { registerServer } from "../src/server-registration.ts";
 import type { ServerServices } from "../src/server-services.ts";
 import { jobsModule, type LaneFactory } from "../src/server-worker-modules.ts";
 import { dockerWakeFixture } from "./docker-wake.fixture.ts";
@@ -25,6 +29,54 @@ const modalCleanup = {
     },
   },
 } satisfies Pick<ServerServices["modal"], "launchCleanupJob">;
+
+async function scopedControl() {
+  const now = () => new Date("2026-11-17T12:00:00Z");
+  const authStore = createMemoryAuthStore();
+  const userId = "owner";
+  const orgId = "selected";
+  authStore.addMembership(userId, { orgId, name: "Selected", role: "member" });
+  authStore.addMembership(userId, { orgId: "other", name: "Other", role: "admin" });
+  const token = generateToken("service");
+  await authStore.insertToken("service", {
+    userId,
+    orgId,
+    hash: await sha256Hex(token),
+    label: "test",
+    createdAt: now().toISOString(),
+  });
+  const request = (path: string, body = {}, method = "POST") =>
+    new Request(`https://example.test/api/v1/${path}`, {
+      method,
+      headers: { authorization: `Bearer ${token}` },
+      body: JSON.stringify(body),
+    });
+  return { control: { authStore, now }, request };
+}
+
+test("control mounts dispatch only their own registered routes, including nested requests", async () => {
+  const { control, request } = await scopedControl();
+  const local = defineRoutes("local", {
+    "probe/{id}": {
+      pattern: /^probe\/[^/]+$/,
+      methods: ["POST"],
+      handler: ({ route, caller }) => ({ route, orgs: caller.orgs }),
+    },
+    "probe/exact": () => ({ exact: true }),
+    nested: {
+      methods: ["POST"],
+      earlyRespond: async (_, __, dispatch) => (await dispatch(request("probe/exact")))!,
+    },
+  });
+  const server = registerServer([controlMountModule, ({ routes }) => routes.push(local)]);
+  const services = { control, options: {} } as unknown as ServerServices;
+  const [mount] = server.assembleServer(services).mounts(() => {});
+  const send = async (path: string) => (await mount!(request(path)))!.json();
+  expect(await send("probe/exact")).toEqual({ exact: true });
+  expect(await send("probe/123")).toEqual({ route: "probe/123", orgs: [{ orgId: "selected", role: "member" }] });
+  expect(await send("nested")).toEqual({ exact: true });
+  expect(await send("token/whoami")).toMatchObject({ error: { code: "unknown_route" } });
+});
 
 test("server assembly preserves worker lane order and isolation", () => {
   const neverCall = async () => {
@@ -118,6 +170,7 @@ test.each(["enabled", "disabled"])(
     const providers = createProviderRegistry({});
     const lane = registeredJobs()({
       ...services,
+      controlRoutes,
       dockerEnabled,
       control: {},
       options: {},
@@ -169,6 +222,7 @@ test("the shared jobs lane claims only configured job kinds", async () => {
     let now = 100_000;
     let captureEnqueues = 0;
     const lane = createLane({
+      controlRoutes,
       githubApp,
       control: { now: () => new Date(now) },
       options: { logError: (message: string) => errors.push(message) },

@@ -1,5 +1,5 @@
 import type { Caller } from "./caller.ts";
-import type { ControlOptions } from "./control.ts";
+import type { ControlOptions } from "./control-options.ts";
 
 export interface ControlRouteContext {
   route: string;
@@ -52,7 +52,9 @@ export function registerRoutes(modules: readonly ReturnType<typeof defineRoutes>
   return routes;
 }
 
-export function matchControlRoute(routes: ReturnType<typeof registerRoutes>, path: string) {
+export type ControlRoutes = ReadonlyMap<string, Route & { module: string }>;
+
+export function matchControlRoute(routes: ControlRoutes, path: string) {
   const exact = routes.get(path);
   if (exact && !exact.pattern) return exact;
   for (const route of routes.values()) {

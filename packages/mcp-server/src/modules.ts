@@ -2,6 +2,7 @@ import { accountBorrowRoutes } from "./account-borrows-control.ts";
 import { accountRoutes } from "./account-control.ts";
 import { antigravityLoginRoutes } from "./antigravity-login-control.ts";
 import { applicationVaultRoutes } from "./application-vault-control.ts";
+import { dispatchControlRequest } from "./control-dispatch.ts";
 import { logRoutes } from "./control-logs.ts";
 import { sandboxToolRoutes } from "./control-tool-routes.ts";
 import { credentialRoutes } from "./credential-control.ts";
@@ -86,3 +87,5 @@ export const { controlRoutes, assembleServer } = registerServer([
   invitationModule,
   routineModule,
 ]);
+
+export const handleControlRequest = dispatchControlRequest.bind(null, controlRoutes);

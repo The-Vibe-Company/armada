@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { createMemoryAuthStore } from "@armada/auth";
 import type { Sql } from "@armada/core";
 import { createSqlMcpRegistry, createSqlVaultStore, encryptSecret, failureDiagnostic } from "@armada/core/server";
-import { createQueuedSandboxDispatch } from "../src/control.ts";
+import { createQueuedSandboxDispatch } from "../src/control-dispatch.ts";
 import { createSqlData } from "../src/data.ts";
 import { createDockerBootstrapService } from "../src/docker-bootstrap-service.ts";
 import { createDockerHostStore } from "../src/docker-host-store.ts";
@@ -11,6 +11,7 @@ import { createDockerRuntimeLifecycle } from "../src/docker-runtime-lifecycle.ts
 import { createDockerSandboxControls } from "../src/docker-sandbox-controls.ts";
 import { createDockerSandboxService } from "../src/docker-sandbox-service.ts";
 import { launchCredentials } from "../src/launch-credentials.ts";
+import { controlRoutes } from "../src/modules.ts";
 import { createRuntimeCommands } from "../src/runtime-commands.ts";
 import { createRuntimeEnrolments, scopedRuntimeSql } from "../src/runtime-enrolment.ts";
 import { createRuntimeEvents } from "../src/runtime-events.ts";
@@ -223,7 +224,7 @@ test.each(["prompt", "readable variables", "MCP health", "MCP configuration", "M
           input.id,
         ])
       ).rows[0]?.configured;
-    const dispatch = createQueuedSandboxDispatch({
+    const dispatch = createQueuedSandboxDispatch(controlRoutes, {
       authStore: createMemoryAuthStore(),
       supabase: { supabaseUrl: "https://unused.test", anonKey: "fixture" },
       store: createSqlVaultStore(sql),
