@@ -21,15 +21,8 @@ export async function approveLaunchCredit(
     eventAt: observed,
     payload: { windows: [{ id: "seven_day", label: "7d", kind: "seven_day", usedPercent: 20, resetsAt }] },
   });
-  const { request } = await api.createCreditRequest(
-    { userId: borrower },
-    {
-      orgId,
-      accountId: id,
-      requestedPercent: 15,
-      windowId: "seven_day",
-    },
-  );
+  const terms = { orgId, accountId: id, requestedPercent: 15, windowId: "seven_day" as const };
+  const { request } = await api.createCreditRequest({ userId: borrower }, terms);
   await api.decideCreditRequest({ userId: lender }, { requestId: request.id, decision: "approve" });
   return {
     grant: request.id,

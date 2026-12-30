@@ -62,12 +62,12 @@ import { reservationDatabaseDiagnostic, reservationSql } from "./docker-reservat
 import { createDockerRuntimeLifecycle, projectDockerPromptReceipt } from "./docker-runtime-lifecycle.ts";
 import { createDockerSandboxService, dockerSandboxDenialCode } from "./docker-sandbox-service.ts";
 import { resolveDockerSnapshot } from "./docker-snapshot-data.ts";
-import { enqueueLaunch, ownedLaunchAccount } from "./jobs/launch.ts";
+import { enqueueLaunch } from "./jobs/launch.ts";
 import type { Job, JobContext } from "./jobs/runner.ts";
 import { createJobsStore, JOBS_WAKE, recordDockerLaunchEvidence, withJobLease } from "./jobs/store.ts";
 import { admitAccount, preparePoolCandidates, readOrgFailoverPool } from "./launch-account-pool.ts";
 import type { launchCredentials } from "./launch-credentials.ts";
-import { borrowedLaunchAllowed } from "./launch-credit.ts";
+import { borrowedLaunchAllowed, ownedLaunchAccount } from "./launch-credit.ts";
 import { recordLaunchStageQuietly } from "./launch-stage-record.ts";
 import { usesHostLaunch } from "./provider-runtime-admission.ts";
 import { isRepositoryAccessRefusal, storedRepositoryAccessMessage } from "./repository-access-refusal.ts";

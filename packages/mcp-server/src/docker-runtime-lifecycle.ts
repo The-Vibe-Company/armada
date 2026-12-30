@@ -122,7 +122,11 @@ export function createDockerRuntimeLifecycle(sql: Sql, key: string) {
          and ((scope='user' and owner_id=$3) or (scope='org' and owner_id=$4)) ${reserveTurn ? "for update" : "for share"}`,
         [snapshot.credentialId, snapshot.credentialVersion, actor.userId, actor.orgId, HARNESS_KINDS[snapshot.harness]],
       );
-      if (!credential.rows.length && !(launch && assertClaim && (await borrowedLaunchAllowed(tx, sandboxId)))) deny();
+      if (
+        !credential.rows.length &&
+        !(launch && assertClaim && (await borrowedLaunchAllowed(tx, sandboxId, reserveTurn)))
+      )
+        deny();
       if (reserveTurn && snapshot.credentialId) await admitAccountCapacity(tx, snapshot.credentialId, sandboxId);
       if (allowPending) {
         const host = await tx.query(

@@ -1,12 +1,19 @@
 import { expect, test } from "bun:test";
+import { sha256Hex } from "@armada/auth";
 import { HARNESSES } from "@armada/core";
 import { modalLaunchReceipt } from "@armada/core/contract";
-import { createSqlVaultStore } from "@armada/core/server";
+import { createSqlVaultStore, resolveBoatKey } from "@armada/core/server";
 import type { ModalMachineOptions } from "@armada/provider-modal";
 import { createSqlData } from "../src/data.ts";
 import { createLaunchJob } from "../src/jobs/launch.ts";
-import { createModalLaunchCleanupJob, createModalLaunchJob, modalLaunchTicketGuard } from "../src/jobs/modal-launch.ts";
-import { createJobsRunner } from "../src/jobs/runner.ts";
+import {
+  boatLaunchPayload,
+  createModalLaunchCleanupJob,
+  createModalLaunchJob,
+  modalLaunchTicketGuard,
+  runModalLaunch,
+} from "../src/jobs/modal-launch.ts";
+import { createJobsRunner, type JobKind } from "../src/jobs/runner.ts";
 import { createJobsStore } from "../src/jobs/store.ts";
 import { launchRoute } from "../src/launch-control.ts";
 import { launchCredentials } from "../src/launch-credentials.ts";
@@ -15,10 +22,10 @@ import { createRuntimeEnrolments, RuntimeEnrolmentDenied } from "../src/runtime-
 import { runtimeConfigurationWithVariables } from "../src/runtime-readable-variables.ts";
 import { approveLaunchCredit } from "./launch-credit.fixture.ts";
 import { modalAdmissionFixture } from "./modal-admission.fixture.ts";
-import { rowOnlyConnection } from "./row-only-database.ts";
-import { bunLikeSql, fakeBoat, ENCRYPTION_KEY as key, seedDatabase } from "./support.ts";
+import { rowOnlyDatabase } from "./row-only-database.ts";
+import { bunLikeSql, fakeBoat, ENCRYPTION_KEY as key } from "./support.ts";
 
-const database = rowOnlyConnection();
+const database = rowOnlyDatabase();
 const manifest = {
   protocol: 1,
   platform: "linux",
@@ -31,6 +38,68 @@ const unexpected = () => {
   throw Error("Unexpected operation");
 };
 
+async function admit(provider: "modal" | "boat", scenario: string) {
+  const {
+    db,
+    people: { org, owner, member },
+  } = await database();
+  const sql = bunLikeSql(db);
+  const userId = scenario === "direct" ? owner : member;
+  const actor = { orgId: org, userId, role: "member" as const };
+  const store = createSqlVaultStore(sql);
+  const binding = { workspace: "workspace", environment: "main", appId: "ap-test" };
+  const account = (
+    await db.query<{ id: string; version: number }>(
+      "select id,version from credentials where owner_id=$1 and kind='claude_oauth'",
+      [scenario === "org" ? org : owner],
+    )
+  ).rows[0]!;
+  const credit =
+    scenario === "direct" || scenario === "org"
+      ? undefined
+      : await approveLaunchCredit(sql, org, owner, userId, account.id, account.version);
+  if (provider === "modal")
+    await db.query(
+      `insert into goldens(org_id,owner_id,name,visibility,provider,modal_workspace,modal_environment,modal_app_id,provider_snapshot_id,config)
+    values($1,$2,'credit','private','modal','workspace','main','ap-test','image',$3)`,
+      [org, userId, { repos: [{ url: "https://github.com/example/web", dir: "web", branch: "main" }], init: [] }],
+    );
+  const admitModalLaunch = await modalAdmissionFixture(
+    sql,
+    key,
+    store,
+    provider === "modal" ? { orgId: org, userId, visibility: "private", binding } : undefined,
+    provider === "modal"
+      ? { ...fakeBoat().provider, id: "modal", harnesses: HARNESSES }
+      : { ...fakeBoat().provider, managementIdentity: async () => ({ scope: "org", ownerId: org }) },
+  );
+  const input = { org, harness: "claude" as const, credentialId: account.id, prompt: "Reply once" };
+  const response = await launchRoute(
+    { data: createSqlData(sql), providerFor: unexpected, store, encryptionKey: key, admitModalLaunch },
+    { via: "service", userId, orgs: [{ orgId: org, role: "member" }] },
+    provider === "modal" ? { ...input, provider, golden: "credit" } : { ...input, provider, golden: "shared" },
+  );
+  const id = modalLaunchReceipt.parse(response).sandbox.id;
+  expect(
+    (
+      await db.query(
+        `select s.owner_id,s.credential_id,s.credential_version,j.state from sandboxes s join jobs j on s.id=j.sandbox_id where s.id=$1 and j.kind='launch'`,
+        [id],
+      )
+    ).rows,
+  ).toEqual([{ owner_id: userId, credential_id: account.id, credential_version: account.version, state: "queued" }]);
+  return { db, sql, org, owner, userId, actor, store, binding, account, credit, id };
+}
+async function run(jobs: ReturnType<typeof createJobsStore>, handlers: Record<string, JobKind>) {
+  const runner = createJobsRunner(
+    jobs,
+    handlers,
+    () => {},
+    () => () => {},
+  );
+  await runner.reconcileOne(new AbortController().signal);
+  await runner.drain();
+}
 test.each([
   "approved",
   "direct",
@@ -47,51 +116,7 @@ test.each([
   "at exchange",
   "after enrolment",
 ])("ordinary Modal launch credit %s", async (scenario) => {
-  const db = await database();
-  const sql = bunLikeSql(db);
-  const {
-    people: { org, owner, member },
-  } = await seedDatabase(db);
-  const userId = scenario === "direct" ? owner : member;
-  const actor = { orgId: org, userId, role: "member" as const };
-  const store = createSqlVaultStore(sql);
-  const binding = { workspace: "workspace", environment: "main", appId: "ap-test" };
-  const account = (
-    await db.query<{ id: string; version: number }>(
-      "select id,version from credentials where owner_id=$1 and kind='claude_oauth'",
-      [scenario === "org" ? org : owner],
-    )
-  ).rows[0]!;
-  const credit =
-    scenario === "direct" || scenario === "org"
-      ? undefined
-      : await approveLaunchCredit(sql, org, owner, userId, account.id, account.version);
-  await db.query(
-    `insert into goldens(org_id,owner_id,name,visibility,provider,modal_workspace,modal_environment,modal_app_id,provider_snapshot_id,config)
-    values($1,$2,'credit','private','modal','workspace','main','ap-test','image',$3)`,
-    [org, userId, { repos: [{ url: "https://github.com/example/web", dir: "web", branch: "main" }], init: [] }],
-  );
-  const admitModalLaunch = await modalAdmissionFixture(
-    sql,
-    key,
-    store,
-    { orgId: org, userId, visibility: "private", binding },
-    { ...fakeBoat().provider, id: "modal", harnesses: HARNESSES },
-  );
-  const response = await launchRoute(
-    { data: createSqlData(sql), providerFor: unexpected, store, encryptionKey: key, admitModalLaunch },
-    { via: "service", userId, orgs: [{ orgId: org, role: "member" }] },
-    { org, provider: "modal", golden: "credit", harness: "claude", credentialId: account.id, prompt: "Reply once" },
-  );
-  const id = modalLaunchReceipt.parse(response).sandbox.id;
-  expect(
-    (
-      await db.query(
-        `select s.owner_id,s.credential_id,s.credential_version,j.state from sandboxes s join jobs j on s.id=j.sandbox_id where s.id=$1 and j.kind='launch'`,
-        [id],
-      )
-    ).rows,
-  ).toEqual([{ owner_id: userId, credential_id: account.id, credential_version: account.version, state: "queued" }]);
+  const { db, sql, org, owner, userId, actor, store, binding, account, credit, id } = await admit("modal", scenario);
   await db.query(
     `insert into modal_server_apps(org_id,authority,authority_scope,authority_owner_id,app_name,app_id,environment)
     values($1,'owner','user',$2,'test','ap-test','main')`,
@@ -223,14 +248,7 @@ test.each([
   }));
   const jobs = createJobsStore(sql, key);
   const launch = createLaunchJob(createLaunchResolver(sql, jobs, { modal: { ordinary: modal.run } }));
-  const runner = createJobsRunner(
-    jobs,
-    { launch },
-    () => {},
-    () => () => {},
-  );
-  await runner.reconcileOne(new AbortController().signal);
-  await runner.drain();
+  await run(jobs, { launch });
   const states = async () =>
     (
       await db.query("select kind,state from jobs where sandbox_id=$1 and kind in ('launch','delete') order by kind", [
@@ -255,14 +273,72 @@ test.each([
       { kind: "launch", state: "failed" },
     ]);
     const cleanup = createModalLaunchCleanupJob(sql, open);
-    const retire = createJobsRunner(
-      jobs,
-      { delete: createLaunchCleanupJob(sql, jobs, { modal: cleanup.run }, cleanup) },
-      () => {},
-      () => () => {},
-    );
-    await retire.reconcileOne(new AbortController().signal);
-    await retire.drain();
+    await run(jobs, { delete: createLaunchCleanupJob(sql, jobs, { modal: cleanup.run }, cleanup) });
     expect(effects).toEqual(["create", "terminate"]);
   }
+});
+
+test("ordinary Boat launch credit retains separate management authority through exchange", async () => {
+  const { sql, store, id, userId, org, account } = await admit("boat", "approved");
+  const { id: credentialId, version: credentialVersion } = account;
+  const management = await resolveBoatKey(store, key, { userId, orgId: org, visibility: "org" });
+  const boat = await sha256Hex(JSON.stringify([management.scope, management.key]));
+  const jobs = createJobsStore(sql, key);
+  const effects: string[] = [];
+  const ordinary: JobKind["run"] = (job, ctx) =>
+    runModalLaunch(
+      sql,
+      key,
+      job,
+      ctx,
+      () => ({
+        boat,
+        bindingRef: job.id,
+        allocation: boatLaunchPayload.parse(job.payload).allocation,
+        canUseModalCredential: async () => true,
+        prepareRuntimeTicket: async () => ({
+          ownerId: userId,
+          configuration: { grant: { expiresAt: 1 } },
+          serverUrl: "https://armada.invalid",
+          artifact: manifest.runtime,
+          cacheDir: "/fixture",
+          ...modalLaunchTicketGuard({
+            id,
+            ownerId: userId,
+            orgId: org,
+            provider: "boat",
+            credentialId,
+            credentialVersion,
+            harness: "claude",
+            status: "starting",
+            visibility: "org",
+            deletedAt: null,
+            stopRequestedAt: null,
+            repositoryDir: null,
+          }),
+        }),
+        machine: (ticket, authorize) => ({
+          async create() {
+            await authorize();
+            effects.push("create");
+            return { sandboxId: id, generation: 1, machineId: "physical" };
+          },
+          async bootstrap(request) {
+            await authorize();
+            const issued = await ticket(request, Date.now() + 3600000);
+            effects.push("bootstrap");
+            await createRuntimeEnrolments(sql, key).enrol(issued!.enrolmentToken);
+            effects.push("enrolled");
+          },
+          observe: unexpected,
+          stop: unexpected,
+          delete: unexpected,
+          resume: unexpected,
+        }),
+      }),
+      "boat",
+    );
+  const launch = createLaunchJob(createLaunchResolver(sql, jobs, { boat: { ordinary } }));
+  await run(jobs, { launch });
+  expect(effects).toEqual(["create", "bootstrap", "enrolled"]);
 });

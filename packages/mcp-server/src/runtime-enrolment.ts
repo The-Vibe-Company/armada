@@ -22,10 +22,9 @@ import {
   durableActorAccountPinsCurrent,
   lockEnrolmentAccounts,
 } from "./durable-agents-accounts.ts";
-import { ownedLaunchAccount } from "./jobs/launch.ts";
 import { resumeDispatchBlocked, resumeTicketMatches } from "./jobs/resume-authority.ts";
 import { dockerLaunchDispatchAllowed, recordDockerEnrolment } from "./jobs/store.ts";
-import { borrowedLaunchAllowed } from "./launch-credit.ts";
+import { borrowedLaunchAllowed, lockOwnedLaunchAccount } from "./launch-credit.ts";
 import { recordLaunchStage } from "./launch-stage-record.ts";
 import { usesHostLaunch } from "./provider-runtime-admission.ts";
 import { runtimeHealthMatches } from "./runtime-health.ts";
@@ -396,7 +395,7 @@ export function createRuntimeEnrolments(
           exists(select 1 from public.jobs where sandbox_id=$1 and generation=$3 and kind='resume') as resuming,
           exists(select 1 from public.jobs j join public.sandboxes s on s.id=j.sandbox_id
             where j.sandbox_id=$1 and j.generation=$3 and j.kind='launch' and s.credential_id is not null
-              and not ${ownedLaunchAccount}) as check_credit
+              and not ${lockOwnedLaunchAccount}) as check_credit
          from public.runtime_enrolments where sandbox_id=$1 and enrolment_hash=$2
          and lifecycle_generation=$3::bigint and enrolment_expires_at>clock_timestamp()
          and ${dockerLaunchDispatchAllowed("$1", "$3")}
@@ -426,13 +425,7 @@ export function createRuntimeEnrolments(
         }>(
           `select j.outcome->>'boat_authority_sha256' as key_digest,s.owner_id,s.org_id,s.source_golden_visibility as visibility,
                   not (j.state in ('queued','leased') and j.deadline_at>clock_timestamp()
-                         and j.attempts<=j.max_attempts and ($3::boolean or exists(
-                           select 1 from public.credentials c
-                           where c.id=s.credential_id and c.version=s.credential_version and c.status='active'
-                             and (c.expires_at is null or c.expires_at>clock_timestamp())
-                             and ((c.scope='org' and c.owner_id=s.org_id) or (c.scope='user' and c.owner_id=s.owner_id))
-                           for share of c nowait
-                         ))) as expired
+                         and j.attempts<=j.max_attempts and ($3::boolean or ${lockOwnedLaunchAccount})) as expired
            from public.jobs j join public.sandboxes s on s.id=j.sandbox_id
            where j.sandbox_id=$1 and j.kind='launch' and j.generation=$2
              and j.payload_enc is not null

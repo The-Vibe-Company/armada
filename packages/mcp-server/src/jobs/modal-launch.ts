@@ -45,7 +45,7 @@ import { durableActorAccountPinsCurrent } from "../durable-agents-accounts.ts";
 import type { createGoldenRuntimeEnvironment } from "../golden-runtime-environment.ts";
 import { admitAccount } from "../launch-account-pool.ts";
 import { launchCredentials } from "../launch-credentials.ts";
-import { borrowedLaunchAllowed } from "../launch-credit.ts";
+import { borrowedLaunchAllowed, ownedLaunchAccount } from "../launch-credit.ts";
 import {
   type ModalLaunchHandoff,
   type ModalLaunchPlacement,
@@ -100,7 +100,7 @@ import {
 } from "../sandbox-lifecycle.ts";
 import { publicSandboxStatusSql } from "../sandbox-readiness.ts";
 import { MODAL_LAUNCH_FAILURE } from "../turns.ts";
-import { enqueueLaunch, LAUNCH_RECONCILE_DELAY_MS, ownedLaunchAccount } from "./launch.ts";
+import { enqueueLaunch, LAUNCH_RECONCILE_DELAY_MS } from "./launch.ts";
 import { modalLaunchSetupTimer, parseModalLaunchWorkspace } from "./modal-launch-setup.ts";
 import { type Job, type JobContext, type JobKind, type JobResult, MODAL_INITIAL_TURN } from "./runner.ts";
 import {

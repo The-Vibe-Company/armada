@@ -4769,7 +4769,7 @@ test("Docker launch yields the shared launch worker slot after bounded inline wa
   expect(offlineTick.result).toMatchObject({ status: "retry", unattempted: true });
 });
 
-test.each(["approved", "before dispatch", "after create"] as const)(
+test.each(["approved", "before dispatch", "before pickup", "after create", "before bootstrap pickup"] as const)(
   "ordinary Docker launch credit %s",
   async (scenario) => {
     const f = await fixture({ harness: "claude" });
@@ -4782,6 +4782,23 @@ test.each(["approved", "before dispatch", "after create"] as const)(
     const credit = await approveLaunchCredit(sql, f.actor.orgId, f.otherId, f.actor.userId, credentialId, 2);
     const service = f.service(sql, true, 10000, officialImage, true);
     await service.launch(f.caller, f.body);
+    if (scenario === "before pickup" || scenario === "before bootstrap pickup") {
+      if (scenario === "before bootstrap pickup") await service.runClaim();
+      f.setDrive(false);
+      await service.runClaim(undefined, true);
+      expect(
+        (
+          await sql.query(
+            "select bound_operation from docker_host_jobs where bound_sandbox_id=$1 and outcome is null",
+            [f.body.requestId],
+          )
+        ).rows,
+      ).toEqual([{ bound_operation: scenario === "before pickup" ? "create" : "bootstrap" }]);
+      await credit.revoke();
+      await f.step();
+      expect(f.jobs.length).toBe(scenario === "before pickup" ? 0 : 1);
+      return;
+    }
     if (scenario === "before dispatch") await credit.cap();
     await service.runClaim();
     if (scenario === "after create") await credit.revoke();
