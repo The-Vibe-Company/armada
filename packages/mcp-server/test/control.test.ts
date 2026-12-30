@@ -19,19 +19,29 @@ import {
 import { modalLaunchReceipt, sandboxCheckOperations, skillpackOperations } from "@armada/core/contract";
 import { createSqlVaultStore, createTemplateService } from "@armada/core/server";
 import type { PGlite } from "@electric-sql/pglite";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import type { AuthIo } from "../../cli/src/auth-commands.ts";
 import { run } from "../../cli/src/run.ts";
-import { type ControlOptions, controlOptionsFromEnv, createSqlData, handleControlRequest } from "../src/index.ts";
+import {
+  type ControlOptions,
+  controlOptionsFromEnv,
+  createArmadaServer,
+  createSqlData,
+  handleControlRequest,
+} from "../src/index.ts";
+import { JOBS_WAKE } from "../src/jobs/store.ts";
 import { launchCredentials } from "../src/launch-credentials.ts";
 import { withBoatManagementIdentity } from "../src/observed-boat.ts";
 import { createProviderMetadata } from "../src/provider-metadata.ts";
 import { createSandboxLogTarget } from "../src/runtime-history.ts";
 import { callSharedTool } from "../src/tool-api.ts";
+import { runtimeWakes } from "../src/wake-bus.ts";
 import { enrolledLaunchPolicy } from "./launch-runtime.fixture.ts";
 import { modalAdmissionFixture } from "./modal-admission.fixture.ts";
 import { publishedFailure, publishedRequest, publishedResponse } from "./published-response.ts";
 import { rowOnlyConnection } from "./row-only-database.ts";
-import { bunLikeSql, fakeBoat } from "./support.ts";
+import { bunLikeSql, call, fakeBoat } from "./support.ts";
 
 const KEY = Buffer.alloc(32, 5).toString("base64");
 const STAN = "11111111-1111-4111-8111-111111111111";
@@ -39,6 +49,33 @@ const ADA = "22222222-2222-4222-8222-222222222222";
 const TOKEN_SECRET = "claude_private_token";
 const AUTH_JSON = '{"tokens":{"access_token":"codex-do-not-leak"}}';
 const controlDatabase = rowOnlyConnection();
+
+// Captured from jobs on 181d235df after public launches with the fixed org and golden IDs below.
+const launchDigests = {
+  boat: "dbbd7f0c94b90769f709768874c39a2728ca01468566b9dd87962f9999137bb5",
+  boatRuntime: "fd4948312cf12aaf11d382a88422ad99ea3ca5f807a9a1c7bcd4ba77540e2c2b",
+  rest: "7553e8a7f25e9fb2f8f39245a2a5170ec72d4aa1e0ab949370705c45ce9214de",
+  explicit: "ab8be7dea525f65e210744a6e8e9c7201272d58a6485843d62fd4867ee4e29bc",
+  mcp: "b970ea98e496e48fd9b188c0be658cc4634432a1fbe4663791f3765f62c06ab2",
+};
+
+async function expectLaunchKey(
+  db: PGlite,
+  sandboxId: string,
+  org: string,
+  key: string,
+  surface: keyof typeof launchDigests,
+) {
+  const { rows } = await db.query("select idem_key, request_digest from jobs where kind='launch' and sandbox_id=$1", [
+    sandboxId,
+  ]);
+  expect(rows).toEqual([
+    {
+      idem_key: JSON.stringify(["request", org, "launch", STAN, JSON.stringify(["ordinary", key])]),
+      request_digest: launchDigests[surface],
+    },
+  ]);
+}
 
 test("Skillpack connection reports only visible metadata and never advertises unsupported authorization", async () => {
   await withServer(async ({ options }) => {
@@ -1080,7 +1117,9 @@ describe("control API", () => {
 
   test("sandbox/launch replays one sandbox per idempotencyKey and refuses a changed request", async () => {
     await withServer(async ({ db, options }) => {
-      const org = (await options.store.createOrg("Keyed", STAN)).id;
+      const org = "33333333-3333-4333-8333-333333333333";
+      await db.query("insert into orgs(id,name) values ($1,'Keyed')", [org]);
+      await options.store.addMember(org, STAN, "admin");
       options.authStore.addMembership(STAN, { orgId: org, name: "Keyed", role: "admin" });
       await db.query("update orgs set boat_api_key_enc = $1 where id = $2", [
         await encryptSecret("server-only-boat-key", KEY),
@@ -1091,7 +1130,7 @@ describe("control API", () => {
         [STAN, await encryptSecret("server-only-model-token", KEY)],
       );
       await db.query(
-        "insert into goldens (org_id, name, visibility, owner_id, boat_snapshot_id, config) values ($1, 'web', 'org', $2, $3, $4::jsonb)",
+        "insert into goldens (id, org_id, name, visibility, owner_id, boat_snapshot_id, config) values ('44444444-4444-4444-8444-444444444444', $1, 'web', 'org', $2, $3, $4::jsonb)",
         [
           org,
           STAN,
@@ -1101,7 +1140,22 @@ describe("control API", () => {
       );
       const boat = fakeBoat();
       const provider = { ...boat.provider, managementIdentity: async () => ({ scope: "org" as const, ownerId: org }) };
-      options.admitModalLaunch = await modalAdmissionFixture(bunLikeSql(db), KEY, options.store, undefined, provider);
+      const sql = bunLikeSql(db);
+      let interrupt = true;
+      const admissionSql: Sql = {
+        ...sql,
+        transaction: (work) =>
+          sql.transaction!(async (tx) => {
+            const result = await work(tx);
+            if (!interrupt) return result;
+            const staged = await tx.query(
+              "select kind from jobs join sandboxes on sandboxes.id=jobs.sandbox_id order by kind",
+            );
+            expect(staged.rows).toEqual([{ kind: "launch" }, { kind: "launch_initial_turn" }]);
+            throw new VaultError("unavailable", "Interrupted before commit.");
+          }),
+      };
+      options.admitModalLaunch = await modalAdmissionFixture(admissionSql, KEY, options.store, undefined, provider);
       const keyed = {
         ...options,
         providerFor: () => provider,
@@ -1130,11 +1184,25 @@ describe("control API", () => {
       const malformed = await call("sandbox/launch", { ...request, ttl_seconds: 60 });
       expect(malformed?.status).toBe(400);
       expect(boat.forks).toHaveLength(0);
-      const first = await call("sandbox/launch", request);
+      let wakes = 0;
+      const unsubscribe = runtimeWakes.subscribe(JOBS_WAKE, () => wakes++);
+      let first: Response | null;
+      try {
+        expect((await call("sandbox/launch", request))?.status).toBe(503);
+        expect((await db.query("select id from jobs")).rows).toEqual([]);
+        expect((await db.query("select id from sandboxes")).rows).toEqual([]);
+        expect(wakes).toBe(0);
+        interrupt = false;
+        first = await call("sandbox/launch", request);
+        expect(wakes).toBe(1);
+      } finally {
+        unsubscribe();
+      }
       expect(first?.status).toBe(202);
       const body = await first!.json();
       const { sandbox: launched } = modalLaunchReceipt.parse(body);
-      expect(launched.status).toBe("starting");
+      expect(body).toEqual({ sandbox: { id: launched.id, status: "starting" } });
+      await expectLaunchKey(db, launched.id, org, request.idempotencyKey, "boat");
       const replay = await call("sandbox/launch", request);
       expect(replay?.status).toBe(200);
       expect(publishedResponse("sandbox/launch").parse(await replay!.json())).toEqual(body);
@@ -1157,6 +1225,12 @@ describe("control API", () => {
         [launched.id, undefined],
       ]);
       expect((await list({ externalRef: "tender:1" }, ADA)).total).toBe(0);
+      const explicit = { ...request, runtimeVersion: 1, boatRuntime: true, idempotencyKey: "boat-runtime-launch" };
+      const runtime = await call("sandbox/launch", explicit);
+      expect(runtime?.status).toBe(200);
+      const receipt = modalLaunchReceipt.parse(await runtime!.json());
+      await expectLaunchKey(db, receipt.sandbox.id, org, explicit.idempotencyKey, "boatRuntime");
+      expect(await (await call("sandbox/launch", explicit))?.json()).toEqual(receipt);
     });
   });
 
@@ -2012,7 +2086,10 @@ test("CLI/API connection checks require the owner and current bound revision, ex
 
 test.each(["rest", "explicit", "mcp"] as const)("public %s Modal launch admits before allocating", async (surface) => {
   await withServer(async ({ db, options }) => {
-    const org = await options.store.createOrg("Modal admission", STAN);
+    const org = { id: "55555555-5555-4555-8555-555555555555", name: "Modal admission" };
+    await db.query("insert into orgs(id,name) values ($1,$2)", [org.id, org.name]);
+    await options.store.addMember(org.id, STAN, "admin");
+    await options.store.addMember(org.id, ADA, "admin");
     options.authStore.addMembership(STAN, { orgId: org.id, name: org.name, role: "admin" });
     await db.query("insert into credentials(scope,owner_id,kind,value_enc) values('user',$1,'openai',$2)", [
       STAN,
@@ -2020,8 +2097,8 @@ test.each(["rest", "explicit", "mcp"] as const)("public %s Modal launch admits b
     ]);
     const binding = { workspace: "workspace", environment: "main", appId: "app" };
     await db.query(
-      `insert into goldens(org_id,owner_id,name,visibility,provider,provider_sandbox_id,provider_snapshot_id,modal_workspace,modal_environment,modal_app_id,config)
-       values($1,$2,'modal-runtime','org','modal','master','image',$3,$4,$5,'{"repos":[{"url":"https://github.com/example/web.git","branch":"main","dir":"web"}],"init":[]}')`,
+      `insert into goldens(id,org_id,owner_id,name,visibility,provider,provider_sandbox_id,provider_snapshot_id,modal_workspace,modal_environment,modal_app_id,config)
+       values('66666666-6666-4666-8666-666666666666',$1,$2,'modal-runtime','org','modal','master','image',$3,$4,$5,'{"repos":[{"url":"https://github.com/example/web.git","branch":"main","dir":"web"}],"init":[]}')`,
       [org.id, STAN, binding.workspace, binding.environment, binding.appId],
     );
     const sql: Sql = { query: (q, v) => db.query(q, v), transaction: (work) => db.transaction((tx) => work(tx)) };
@@ -2037,19 +2114,25 @@ test.each(["rest", "explicit", "mcp"] as const)("public %s Modal launch admits b
       throw Error("Request must not resolve a synchronous provider");
     };
     const body = {
-      org: org.id,
+      org: surface === "mcp" ? "Modal admission" : org.id,
       provider: "modal",
       golden: "modal-runtime",
       harness: "codex",
       prompt: "reply",
+      stopWhenWorkMerged: true,
       idempotencyKey: "modal-admission-probe",
       ...(surface === "explicit" ? { runtimeVersion: 1, modalTransport: "dialout" } : {}),
       ...(surface === "rest" ? { armadaAccessVersion: 1, armadaAccess: { maxActiveChildren: 1 } } : {}),
     };
-    const run = async () => {
+    const run = async (input = body, refusal?: "conflict" | "forbidden") => {
       if (surface === "mcp") {
-        const caller = { userId: STAN, orgs: [{ orgId: org.id, role: "admin" as const }], via: "service" as const };
-        return callSharedTool(
+        const caller = {
+          userId: STAN,
+          orgs: [{ orgId: org.id, role: "admin" as const }],
+          orgNames: { [org.id]: org.name },
+          via: "mcp" as const,
+        };
+        const server = createArmadaServer(
           {
             caller,
             data: options.data!(caller),
@@ -2059,14 +2142,26 @@ test.each(["rest", "explicit", "mcp"] as const)("public %s Modal launch admits b
             },
             launchCredentials: launchCredentials(options.store, KEY),
             exposedSecrets: async () => [],
-            now: () => new Date(),
+            now: () => new Date("2026-11-08T00:00:00Z"),
             sleep: async () => {
               throw Error("No waits");
             },
           },
-          "launch",
-          body,
+          "test",
         );
+        const client = new Client({ name: "test", version: "test" });
+        const [a, b] = InMemoryTransport.createLinkedPair();
+        try {
+          await server.connect(a);
+          await client.connect(b);
+          const reply = await call(client, "launch", input);
+          expect(reply.isError).toBe(Boolean(refusal));
+          if (refusal) expect(reply.text).toContain(`error code: ${refusal}`);
+          return reply.data;
+        } finally {
+          await client.close();
+          await server.close();
+        }
       }
       const reply = await handleControlRequest(
         new Request("https://armada.test/api/v1/sandbox/launch", {
@@ -2074,20 +2169,36 @@ test.each(["rest", "explicit", "mcp"] as const)("public %s Modal launch admits b
           headers: {
             authorization: `Bearer eyJhbGciOiJIUzI1NiJ9.${btoa(JSON.stringify({ sub: STAN })).replace(/=+$/, "")}.sig`,
           },
-          body: JSON.stringify(body),
+          body: JSON.stringify(input),
         }),
         options,
       );
-      expect(reply?.status).toBe(200);
       const result = await reply?.json();
-      publishedResponse("sandbox/launch").parse(result);
+      if (refusal) {
+        expect(reply?.status).toBe(refusal === "conflict" ? 409 : 403);
+        expect(publishedFailure().parse(result)).toMatchObject({ error: { code: refusal } });
+      } else {
+        expect(reply?.status).toBe(200);
+        publishedResponse("sandbox/launch").parse(result);
+      }
       return result;
     };
     if (surface === "rest") options.sandboxArmadaAccess = {} as NonNullable<ControlOptions["sandboxArmadaAccess"]>;
-    const result = modalLaunchReceipt.parse(await run());
-    expect(result.sandbox.status).toBe("starting");
+    const first = await run();
+    const result = modalLaunchReceipt.parse(first);
+    expect(first).toEqual({ sandbox: { id: result.sandbox.id, status: "starting" } });
+    await expectLaunchKey(db, result.sandbox.id, org.id, body.idempotencyKey, surface);
     await db.query("update credentials set status='revoked' where owner_id=$1 and kind='openai'", [STAN]);
     expect(await run()).toEqual(result);
+    await run({ ...body, prompt: "different" }, "conflict");
+    await db.query("update credentials set status='active' where owner_id=$1 and kind='openai'", [STAN]);
+    // Revoke membership after org and golden resolution, before the admission owner reads the receipt.
+    const admit = options.admitModalLaunch;
+    options.admitModalLaunch = async (...args) => {
+      await db.query("delete from members where org_id=$1 and user_id=$2", [org.id, STAN]);
+      return admit(...args);
+    };
+    await run(body, "forbidden");
     expect(host.forks).toHaveLength(0);
     expect(
       (await db.query("select sandbox_id from jobs where kind='launch' and payload_enc is not null")).rows,
