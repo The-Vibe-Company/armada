@@ -287,7 +287,7 @@ test("a throwing lane diagnostic preserves the next jobs wake after a common sel
   });
   const store = createJobsStore(sql);
   const orgId = (await db.query<{ id: string }>("select id from orgs")).rows[0]!.id;
-  await store.enqueue("webhook", null, null, "wake", null, { orgId, maxAttempts: 2 });
+  const id = await store.enqueue("webhook", null, null, "wake", null, { orgId, maxAttempts: 2 });
   const errors: string[] = [];
   const delivered = deferred<void>();
   const runner = createJobsRunner(
@@ -318,4 +318,5 @@ test("a throwing lane diagnostic preserves the next jobs wake after a common sel
     workers.stop();
     await workers.done;
   }
+  expect((await sql.query("select state from jobs where id=$1", [id])).rows).toEqual([{ state: "done" }]);
 });
