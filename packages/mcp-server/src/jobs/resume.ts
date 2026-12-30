@@ -147,6 +147,8 @@ export function createResumeJob(options: {
       throw new VaultError("not_found", "No owned runtime resume target.");
     const docker = isHostResume(found) ? found : undefined;
     if (docker && !options.docker) throw conflict("Docker resume is unavailable.");
+    if (isSandboxProvider(found.provider))
+      await environment.validate(found.provider, { userId: caller.userId, orgId: found.orgId }, id);
     let step: Awaited<ReturnType<typeof lockTemplateResume>>;
     const lockAccount = async (tx: Sql) => {
       await lockTurnReceiptWrites(tx);
@@ -182,12 +184,6 @@ export function createResumeJob(options: {
         if (!host.rows.length) throw conflict("The retained Docker host is unavailable.");
         if (!host.rows[0]?.restore_recovery_supported) throw new DockerHostUpgradeRequired();
         await admitDockerCapacity(tx, docker.hostId);
-      } else if (isSandboxProvider(found.provider)) {
-        await createGoldenRuntimeEnvironment(tx, key).validate(
-          found.provider,
-          { userId: caller.userId, orgId: found.orgId },
-          id,
-        );
       }
     };
     const admit = async (tx: Sql) => {
