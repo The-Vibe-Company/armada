@@ -21,7 +21,12 @@ import { ResumeTurnDeferred } from "../src/tool-error.ts";
 import { runtimeWakes, SANDBOX_ADMISSION_WAKE } from "../src/wake-bus.ts";
 import { archivedBoat, runBoatStop } from "./boat-stop.fixture.ts";
 import { rowOnlyDatabase } from "./row-only-database.ts";
-import { configureRuntimeFixture, runtimeFixture, scopedRuntimeFixture } from "./runtime.fixture.ts";
+import {
+  configureRuntimeFixture,
+  retainedModalFixture,
+  runtimeFixture,
+  scopedRuntimeFixture,
+} from "./runtime.fixture.ts";
 import { runClaimedStop } from "./stop-job.fixture.ts";
 import { ENCRYPTION_KEY, PUBLIC_URL } from "./support.ts";
 
@@ -422,6 +427,7 @@ describe.each(["boat", "modal"] as const)("%s resume job", (placement) => {
 
     const jobs = createJobsStore(f.sql, ENCRYPTION_KEY);
     const firstGeneration = (await createSqlData(f.sql)(f.caller).sandboxes.get(f.row.id))!.lifecycleGeneration!;
+    const adopt = placement === "modal" ? await retainedModalFixture(f.sql, f.row.id) : undefined;
     let allocated = false;
     let allocations = 0;
     let bootstraps = 0;
@@ -449,7 +455,12 @@ describe.each(["boat", "modal"] as const)("%s resume job", (placement) => {
       async provider() {
         return {
           async get() {
-            return { state: "ready", expiresAt: new Date(Date.now() + 86_400_000) };
+            return {
+              id: f.row.providerSandboxId,
+              physicalGeneration: "8",
+              state: "ready",
+              expiresAt: new Date(Date.now() + 86_400_000),
+            };
           },
           async runtimeResumeMachine({ sandboxId, generation, checkpoint, ticket }) {
             expect(checkpoint).toMatchObject(restore);
@@ -459,6 +470,7 @@ describe.each(["boat", "modal"] as const)("%s resume job", (placement) => {
                 if (!allocated) {
                   allocated = true;
                   allocations++;
+                  await adopt!(generation);
                   throw Error("Allocation reply lost");
                 }
                 return { sandboxId, generation, machineId: "replacement" };
@@ -721,8 +733,24 @@ describe.each(["boat", "modal"] as const)("%s resume job", (placement) => {
   });
 });
 
-test("Modal resume skips re-bootstrap after bootstrap_acknowledged and wakes immediately on enrolment", async () => {
+const interruptions = [
+  "enrolment",
+  "expired ACK",
+  "replacement at settlement",
+  "rotation at settlement",
+  "lost lease",
+  "generation",
+  "rotation",
+  "cancel",
+  "unknown restore",
+  "unknown owner",
+  "lost bootstrap reply",
+  "replacement before enrolment",
+];
+test.each(interruptions)("Modal resume reconciles %s against the bound machine", async (cut) => {
   const f = await stopped("codex", "modal");
+  await using resources = new AsyncDisposableStack();
+  resources.defer(f.close);
   const jobs = createJobsStore(f.sql, ENCRYPTION_KEY);
   const turns = createAccountTurnQueue(f.sql, ENCRYPTION_KEY);
   const restore = {
@@ -730,6 +758,14 @@ test("Modal resume skips re-bootstrap after bootstrap_acknowledged and wakes imm
     watermark: f.cp.checkpoint.watermark,
     conversationId: f.first.conversationId!,
   };
+  const adopt = await retainedModalFixture(f.sql, f.row.id);
+  const replace = () =>
+    f.sql.query(`update modal_machines set record=record||'{"physicalId":"other"}' where request_key=$1`, [f.row.id]);
+  const rotate = async () =>
+    f.sql.query("update credentials set value_enc=$2 where id=$1", [
+      f.account.id,
+      await encryptSecret("rotated", ENCRYPTION_KEY),
+    ]);
   let providerCalls = 0,
     resumeCalls = 0,
     bootstrapCalls = 0;
@@ -742,17 +778,42 @@ test("Modal resume skips re-bootstrap after bootstrap_acknowledged and wakes imm
     async provider() {
       providerCalls++;
       return {
-        get: async () => ({ state: "ready", expiresAt: new Date(Date.now() + 86_400_000) }),
+        get: async () => ({
+          id: f.row.providerSandboxId,
+          physicalGeneration: "8",
+          state: "ready",
+          expiresAt: new Date(Date.now() + 86_400_000),
+        }),
         async runtimeResumeMachine({ sandboxId, generation, ticket }) {
           return {
             predecessor: { sandboxId, generation: generation - 1, kind: "image", ref: "retained" },
             async resume() {
               resumeCalls++;
-              return { sandboxId, generation, machineId: "replacement" };
+              if (cut === "unknown restore") throw Error("Restore ownership unknown");
+              if (resumeCalls > 1) return { sandboxId, generation, machineId: "replacement" };
+              const identity = await adopt(generation);
+              if (cut === "lost lease")
+                await f.sql.query("update jobs set lease_owner=$2 where sandbox_id=$1 and kind='resume'", [
+                  sandboxId,
+                  crypto.randomUUID(),
+                ]);
+              if (cut === "rotation") await rotate();
+              if (cut === "cancel")
+                await f.sql.query("update sandboxes set status='stopping',stop_requested_at=now() where id=$1", [
+                  sandboxId,
+                ]);
+              if (cut === "generation")
+                await f.sql.query("update sandboxes set lifecycle_generation=lifecycle_generation+1 where id=$1", [
+                  sandboxId,
+                ]);
+              return identity;
             },
             async bootstrap(request) {
-              ticketToken = (await ticket(request))?.enrolmentToken;
+              const token = (await ticket(request))?.enrolmentToken;
+              if (ticketToken) expect(token === ticketToken).toBeTrue();
+              ticketToken = token;
               bootstrapCalls++;
+              if (cut === "lost bootstrap reply" && bootstrapCalls === 1) throw Error("Lost bootstrap reply");
             },
           };
         },
@@ -792,17 +853,49 @@ test("Modal resume skips re-bootstrap after bootstrap_acknowledged and wakes imm
     const job = (await jobs.claim("resume", owner, 30, 8))!;
     const result = await service.handler.run(job, {
       signal: new AbortController().signal,
-      canDispatch: async (tx) => (await jobs.inspect(job, owner, tx)) === "dispatch",
+      canDispatch: async (tx) => cut === "lost lease" || (await jobs.inspect(job, owner, tx)) === "dispatch",
       handoffGeneration: async () => {
         throw Error("unused");
       },
     });
-    expect(await jobs.complete(job, owner, result)).toBeTrue();
+    if (result.status === "done" && cut.endsWith("at settlement")) {
+      if (cut === "replacement at settlement") await replace();
+      else await rotate();
+      await expect(jobs.complete(job, owner, result)).rejects.toThrow();
+      expect((await f.sql.query("select state from jobs where id=$1", [job.id])).rows).toEqual([{ state: "leased" }]);
+    } else expect(await jobs.complete(job, owner, result)).toBe(!["lost lease", "generation"].includes(cut));
     return result.status;
   };
 
+  if (cut === "unknown owner") await f.sql.query("update modal_machines set owner_id=$1", [f.people.member]);
+  const due = () =>
+    f.sql.query("update jobs set run_after='-infinity' where sandbox_id=$1 and kind='resume'", [f.row.id]);
   expect(await take()).toBe("retry");
-  expect([providerCalls, resumeCalls, bootstrapCalls]).toEqual([1, 1, 1]);
+  if (["lost lease", "generation", "rotation", "cancel", "unknown restore", "unknown owner"].includes(cut)) {
+    expect(bootstrapCalls).toBe(0);
+    expect(resumeCalls).toBe(cut === "unknown owner" ? 0 : 1);
+    expect(
+      (
+        await f.sql.query(
+          `select record->>'recoveryImageId' as image,record#>>'{runtimeCheckpoint,physicalId}' as source from modal_machines`,
+        )
+      ).rows,
+    ).toEqual([{ image: "retained", source: "source" }]);
+    expect(
+      (
+        await f.sql.query(
+          "select 1 from jobs where kind='resume' and (state='done' or outcome ? 'bootstrap_ticket_enc')",
+        )
+      ).rows,
+    ).toEqual([]);
+    return;
+  }
+  if (cut === "lost bootstrap reply") {
+    await due();
+    expect(await take()).toBe("retry");
+  }
+  const calls = cut === "lost bootstrap reply" ? 2 : 1;
+  expect([providerCalls, resumeCalls, bootstrapCalls]).toEqual([calls, calls, calls]);
   expect(
     (
       await f.sql.query(
@@ -812,10 +905,21 @@ test("Modal resume skips re-bootstrap after bootstrap_acknowledged and wakes imm
     ).rows,
   ).toEqual([{ ack: "true" }]);
 
-  await f.sql.query("update public.jobs set run_after='-infinity' where sandbox_id=$1 and kind='resume'", [f.row.id]);
+  if (cut === "expired ACK")
+    await f.sql.query("update runtime_enrolments set enrolment_expires_at=now() where sandbox_id=$1", [f.row.id]);
+  await due();
   expect(await take()).toBe("retry");
-  expect([providerCalls, resumeCalls, bootstrapCalls]).toEqual([1, 1, 1]);
+  expect([providerCalls, resumeCalls, bootstrapCalls]).toEqual([calls, calls, calls]);
 
+  if (cut === "expired ACK") return;
+  if (cut === "replacement before enrolment") {
+    await replace();
+    await expect(f.authority.enrol(ticketToken!)).rejects.toThrow("runtime_enrolment_denied");
+    expect((await f.sql.query("select status from sandboxes where id=$1", [f.row.id])).rows).toEqual([
+      { status: "starting" },
+    ]);
+    return;
+  }
   let wakes = 0;
   const unsubscribe = runtimeWakes.subscribe(JOBS_WAKE, () => void wakes++);
   try {
@@ -829,7 +933,7 @@ test("Modal resume skips re-bootstrap after bootstrap_acknowledged and wakes imm
       ).rows,
     ).toEqual([{ stage: "enrolled" }]);
     expect(await take()).toBe("done");
-    expect([resumeCalls, bootstrapCalls]).toEqual([1, 1]);
+    expect([resumeCalls, bootstrapCalls]).toEqual([calls, calls]);
   } finally {
     unsubscribe();
   }

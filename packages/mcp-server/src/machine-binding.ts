@@ -14,10 +14,12 @@ import {
   lockLaunchCleanupBinding,
   modalLaunchPayload,
 } from "./jobs/modal-launch.ts";
+import { resumeDispatchAuthority, resumeOwnerAuthority } from "./jobs/resume-authority.ts";
 import type { Job, JobKind, JobResult, JobStore } from "./jobs/runner.ts";
 import { withJobLease } from "./jobs/store.ts";
 import { unresolvedResume } from "./modal-launch-handoff.ts";
 import { runtimeBridgeProfile, usesHostLaunch } from "./provider-runtime-admission.ts";
+import { liveRuntime } from "./runtime-enrolment.ts";
 import { requireGenerationHeadroom } from "./sandbox-activity.ts";
 
 type Placement =
@@ -128,6 +130,152 @@ export async function lockResumeBinding(tx: Sql, expected: ResumeTarget) {
     ordinaryDockerStop: policy.stopRetention === "container" && row.ordinary_docker_stop,
     capabilities: policy,
   };
+}
+
+// WARNING: complete_job clears the lease owner and replaces outcome before the settlement callback.
+export async function readResumeBinding(
+  db: Sql,
+  job: Job,
+  input: {
+    ownerId: string;
+    orgId: string;
+    requestId: string;
+    boatMachineId?: string;
+    withoutPrompt?: true;
+    retainedWorkspace?: true;
+  },
+  proof: { epoch: string; target: string; watermark: number },
+  settled?: "done" | "failed",
+) {
+  if (job.kind !== "resume" || !job.lease_owner) return;
+  const authorized = settled
+    ? `j.deadline_at>clock_timestamp() and j.attempts<=j.max_attempts and ${resumeOwnerAuthority("a", "s", settled === "done")}`
+    : resumeDispatchAuthority("j", "s");
+  const { rows } = await db.query<{
+    provider: string;
+    record_id: string;
+    boat_runtime: boolean;
+    runtime_transport: string | null;
+    host_id: string | null;
+    installation: string | null;
+    attached: boolean;
+    host_machine: string | null;
+    deadline_at: Date;
+    expires_at: Date;
+    remaining: number;
+    duration: number;
+    cancelled: boolean;
+    actor_epoch: string;
+    restore_failure: string | null;
+    docker_startup_diagnostic: unknown;
+    boat_restore_dispatched: boolean;
+    boat_restore_authority: string | null;
+    boat_restore_observed: boolean;
+    bootstrap_acknowledged: boolean;
+    ticket: string | null;
+    pending_hash: string | null;
+    enrolled: boolean;
+    source_valid: boolean;
+    image: string | null;
+    source_machine: string | null;
+    source_generation: number;
+    image_valid: boolean;
+    active_machine: string | null;
+    source: unknown;
+  }>(
+    `select s.provider,s.provider_sandbox_id as record_id,s.boat_runtime,s.runtime_transport,
+       s.docker_host_id as host_id,s.docker_installation_id as installation,
+       b.machine_generation=j.generation as attached,d.result_machine_id as host_machine,
+       j.deadline_at,(a.outcome->>'expiresAt')::timestamptz as expires_at,
+       ceil(extract(epoch from ((a.outcome->>'expiresAt')::timestamptz-clock_timestamp())))::double precision as remaining,
+       ceil(extract(epoch from ((a.outcome->>'expiresAt')::timestamptz-j.created_at)))::double precision as duration,
+       a.outcome->>'actorEpoch' as actor_epoch,j.outcome->>'restoreFailure' as restore_failure,
+       j.outcome->'dockerStartupDiagnostic' as docker_startup_diagnostic,
+       coalesce(j.outcome->>'boat_restore_dispatched'='true',false) as boat_restore_dispatched,
+       j.outcome->>'boat_restore_authority' as boat_restore_authority,
+       coalesce(j.outcome->>'boat_restore_observed'='true',false) as boat_restore_observed,
+       coalesce(j.outcome->>'bootstrap_acknowledged'='true',false) as bootstrap_acknowledged,
+       j.outcome->>'bootstrap_ticket_enc' as ticket,
+       case when r.lifecycle_generation=j.generation and r.enrolment_expires_at>clock_timestamp() then r.enrolment_hash end as pending_hash,
+       r.lifecycle_generation=j.generation and r.runtime_hash is not null and r.epoch::text=$11::jsonb->>'target' as enrolled,
+       ((r.runtime_hash is null and (r.epoch+1)::text=$11::jsonb->>'target' and r.lifecycle_generation<=j.generation)
+         or (${liveRuntime("r", "s")} and r.epoch::text=$11::jsonb->>'target'))
+         and ($14::boolean or exists(select 1 from public.runtime_checkpoints c where c.sandbox_id=s.id
+           and c.epoch::text=$11::jsonb->>'epoch' and c.watermark::text=$11::jsonb->>'watermark' and c.completed_at is not null))
+         as source_valid,
+       jsonb_build_array(s.provider,s.docker_host_id,s.docker_installation_id,
+         case when s.docker_host_id is null then s.provider_sandbox_id end,m.scope,m.record->'runtimeCheckpoint',
+         m.record->'recoveryImageId',a.outcome->'actorEpoch',a.outcome->'accountId',a.outcome->'accountVersion',j.deadline_at) as source,
+       m.record->>'recoveryImageId' as image,m.record#>>'{runtimeCheckpoint,physicalId}' as source_machine,
+       (m.record#>>'{runtimeCheckpoint,generation}')::int as source_generation,
+       m.record#>>'{info,id}'=s.provider_sandbox_id and m.record->>'commonRuntime'='true'
+         and m.record#>>'{runtimeCheckpoint,epoch}'=$11::jsonb->>'epoch'
+         and m.record#>>'{runtimeCheckpoint,watermark}'=$11::jsonb->>'watermark'
+         and case when m.record->>'phase'='stopped' then
+           m.record->>'physicalId'=m.record#>>'{runtimeCheckpoint,physicalId}'
+           and m.record->>'generation'=m.record#>>'{runtimeCheckpoint,generation}'
+           and coalesce((m.record->>'runtimeResumeGeneration')::bigint<j.generation,true)
+         else m.record->>'runtimeResumeGeneration'=j.generation::text
+           and (m.record->>'generation')::bigint=(m.record#>>'{runtimeCheckpoint,generation}')::bigint+1
+           and m.record->>'imageId'=m.record->>'recoveryImageId'
+           and m.record->>'phase' in ('reserved','creating','booting','active') end as image_valid,
+       case when m.record->>'phase'='active' then m.record->>'physicalId' end as active_machine,
+       not coalesce(${authorized},false) as cancelled
+     from public.jobs j join public.sandboxes s on s.id=j.sandbox_id and s.lifecycle_generation=j.generation and s.org_id=j.org_id
+     cross join lateral (select coalesce($9::jsonb,j.outcome) as outcome) a
+     left join public.runtime_enrolments r on r.sandbox_id=s.id
+     left join public.modal_machines m on m.id=s.provider_sandbox_id and m.org_id=s.org_id and m.owner_id=s.owner_id
+     left join public.docker_machine_bindings b on b.sandbox_id=s.id and b.host_id=s.docker_host_id
+       and b.installation_id=s.docker_installation_id and b.daemon_generation=s.docker_generation and b.machine_generation<=j.generation
+       and s.provider_sandbox_id=concat('armada-',b.installation_id,'-',b.host_id,'-',s.id,'-',b.daemon_generation)
+     left join public.docker_host_jobs d on d.host_id=b.host_id and d.request_id=b.daemon_generation
+       and d.bound_sandbox_id=s.id and d.bound_actor_id=s.owner_id and d.bound_operation in ('create','restore')
+       and d.outcome='completed' and d.cancelled_at is null
+     where j.id=$1 and j.kind='resume' and s.id=$2 and j.generation=$3 and s.owner_id=$4 and s.org_id=$5
+       and j.lease_epoch=$6 and j.lease_owner is not distinct from $7 and j.state=$8
+       ${settled ? "" : "and j.lease_until>clock_timestamp()"}
+       and j.idem_key::jsonb=jsonb_build_array('internal',s.org_id,'resume',s.id,j.generation,s.provider)
+       and a.outcome->>'requestId'=$10 and a.outcome->'checkpoint'=$11::jsonb
+       and a.outcome->>'boatMachineId' is not distinct from $12 and (a.outcome->>'withoutPrompt')::boolean=$13
+       and not exists(select 1 from public.durable_agent_sandboxes ds where ds.sandbox_id=s.id)`,
+    [
+      job.id,
+      job.sandbox_id,
+      job.generation,
+      input.ownerId,
+      input.orgId,
+      job.lease_epoch,
+      settled ? null : job.lease_owner,
+      settled ?? "leased",
+      settled ? JSON.stringify(job.outcome) : null,
+      input.requestId,
+      JSON.stringify(proof),
+      input.boatMachineId ?? null,
+      !!input.withoutPrompt,
+      !!input.retainedWorkspace,
+    ],
+  );
+  const [row] = rows;
+  if (rows.length !== 1 || !row?.record_id || !isSandboxPlacementProvider(row.provider)) return;
+  const policy = capabilities(row.provider);
+  const docker = policy.launchSource === "host";
+  const disk = policy.stopRetention === "disk";
+  if (
+    !policy.resumeAfterStop ||
+    disk !== row.boat_runtime ||
+    (disk ? row.record_id !== input.boatMachineId : input.boatMachineId) ||
+    docker !== !!row.host_id ||
+    (!docker && (input.withoutPrompt || input.retainedWorkspace))
+  )
+    return;
+  const image = policy.stopRetention === "image";
+  const valid = !!(
+    row.source_valid &&
+    (!image || (row.runtime_transport === "dialout" && row.image_valid && row.image && row.source_machine)) &&
+    (!docker || row.host_machine)
+  );
+  const machineId = docker ? (row.attached ? row.host_machine : null) : disk ? row.record_id : row.active_machine;
+  return { ...row, provider: row.provider, policy, docker, disk, valid, machineId };
 }
 
 export interface StopBinding

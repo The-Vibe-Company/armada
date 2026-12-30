@@ -440,3 +440,23 @@ export async function runtimeFixture(
     },
   };
 }
+
+export async function retainedModalFixture(sql: Sql, id: string) {
+  await sql.query(
+    `insert into modal_machines(scope,org_id,owner_id,visibility,id,request_key,record)
+     select repeat('a',64),s.org_id,s.owner_id,'private',s.provider_sandbox_id,s.id::text,
+       jsonb_build_object('info',jsonb_build_object('id',s.provider_sandbox_id),'phase','stopped',
+         'commonRuntime',true,'generation',7,'physicalId','source','recoveryImageId','retained',
+         'runtimeCheckpoint',jsonb_build_object('generation',7,'physicalId','source','epoch',c.epoch::text,'watermark',c.watermark))
+     from sandboxes s join runtime_checkpoints c on c.sandbox_id=s.id where s.id=$1 and c.completed_at is not null`,
+    [id],
+  );
+  return async (generation: number) => {
+    await sql.query(
+      `update modal_machines set record=record||jsonb_build_object('phase','active','generation',8,
+         'runtimeResumeGeneration',$2::int,'imageId','retained','physicalId','replacement') where request_key=$1`,
+      [id, generation],
+    );
+    return { sandboxId: id, generation, machineId: "replacement" };
+  };
+}

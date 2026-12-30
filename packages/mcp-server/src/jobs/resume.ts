@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import {
   DOCKER_LAUNCH_FAILURE_MESSAGES,
   DockerRetentionEnded,
@@ -6,6 +7,7 @@ import {
   HARNESS_CAPABILITIES,
   isSandboxProvider,
   ProviderError,
+  type SandboxPlacementProviderId,
 } from "@armada/core";
 import { dockerStartupDiagnostic } from "@armada/core/contract";
 import {
@@ -31,7 +33,7 @@ import { createDockerLaunchEnvironment } from "../docker-launch-environment.ts";
 import { DockerMachinePending } from "../docker-machine-adapter.ts";
 import { createDockerSandboxService } from "../docker-sandbox-service.ts";
 import { createGoldenRuntimeEnvironment } from "../golden-runtime-environment.ts";
-import { isHostResume, lockResumeBinding, type ResumeTarget } from "../machine-binding.ts";
+import { isHostResume, lockResumeBinding, type ResumeTarget, readResumeBinding } from "../machine-binding.ts";
 import type { createObservedBoatProvider } from "../observed-boat.ts";
 import { recordOperatorDiagnostic } from "../request-observability.ts";
 import { lockRuntimeAccount } from "../runtime-account-admission.ts";
@@ -54,7 +56,6 @@ import {
 import { ResumeTurnDeferred } from "../tool-error.ts";
 import { runtimeWakes, SANDBOX_ADMISSION_WAKE, waitForTimeout } from "../wake-bus.ts";
 import { createBoatResumeMachine } from "./boat-resume.ts";
-import { resumeDispatchAuthority } from "./resume-authority.ts";
 import type { JobKind, JobResult } from "./runner.ts";
 import {
   JOBS_WAKE,
@@ -451,6 +452,19 @@ export function createResumeJob(options: {
     }
   };
 
+  const adapters: Record<
+    SandboxPlacementProviderId,
+    {
+      disk?: typeof options.boat | undefined;
+      image?: typeof options.provider;
+      host?: typeof options.docker | undefined;
+    }
+  > = {
+    boat: { disk: options.boat },
+    modal: { image: options.provider },
+    docker: { host: options.docker },
+  };
+
   const handler: JobKind = {
     concurrency: 8,
     async run(job, context) {
@@ -460,43 +474,14 @@ export function createResumeJob(options: {
       const generation = Number(generationText);
       const caller: Caller = { userId: input.ownerId, orgs: [{ orgId: input.orgId, role: "member" }], via: "service" };
       const retry = () => ({ status: "retry", after: new Date(Date.now() + 1_000) }) satisfies JobResult;
-      const target = async (db: Sql) =>
-        (
-          await db.query<{
-            deadline_at: Date;
-            expires_at: Date;
-            ttl: number;
-            cancelled: boolean;
-            docker: boolean;
-            actor_epoch: string;
-            restore_failure: string | null;
-            docker_startup_diagnostic: unknown;
-            boat_restore_dispatched: boolean;
-            boat_restore_authority: string | null;
-            boat_restore_observed: boolean;
-            bootstrap_acknowledged: boolean;
-          }>(
-            `select j.deadline_at, (j.outcome->>'expiresAt')::timestamptz as expires_at,
-               case when s.provider='docker' then s.effective_ttl_seconds
-               when s.boat_runtime then
-                 greatest(1,ceil(extract(epoch from ((j.outcome->>'expiresAt')::timestamptz-clock_timestamp())))::integer+$5::integer)
-               else least(86400,greatest(1,ceil(extract(epoch from ((j.outcome->>'expiresAt')::timestamptz-j.created_at)))::integer+120))
-               end as ttl,
-               s.provider='docker' as docker, j.outcome->>'actorEpoch' as actor_epoch,
-               j.outcome->>'restoreFailure' as restore_failure,
-               j.outcome->'dockerStartupDiagnostic' as docker_startup_diagnostic,
-               j.outcome ? 'boat_restore_dispatched' as boat_restore_dispatched,
-               j.outcome->>'boat_restore_authority' as boat_restore_authority,
-               j.outcome ? 'boat_restore_observed' as boat_restore_observed,
-               coalesce((j.outcome->>'bootstrap_acknowledged')::boolean, false) as bootstrap_acknowledged,
-               not coalesce(${resumeDispatchAuthority("j", "s")},false) as cancelled
-             from public.sandboxes s join public.jobs j on j.sandbox_id=s.id and j.generation=s.lifecycle_generation
-             where s.id=$1 and j.id=$2 and s.owner_id=$3 and s.org_id=$4 and (s.provider='docker' or s.boat_runtime or s.runtime_transport='dialout')`,
-            [id, job.id, input.ownerId, input.orgId, SANDBOX_STOP_MARGIN_SECONDS],
-          )
-        ).rows[0];
+      const target = (db: Sql, settled?: "done" | "failed") =>
+        readResumeBinding(db, job, input, resumeProof(input), settled);
       const current = await withJobLease(sql, job, target);
       if (!current) return { ...retry(), unattempted: true };
+      const sameSource = (next: typeof current | undefined) =>
+        next &&
+        isDeepStrictEqual(current.source, next.source) &&
+        (!current.machineId || current.machineId === next.machineId);
       if (current.restore_failure || current.cancelled || !(await context.canDispatch())) {
         return {
           status: "fail",
@@ -510,6 +495,9 @@ export function createResumeJob(options: {
             ...(current.boat_restore_observed ? { boat_restore_observed: true } : {}),
           },
           async commit(tx) {
+            const final = await target(tx, "failed");
+            if (!sameSource(final) || current.record_id !== final?.record_id || current.machineId !== final.machineId)
+              throw conflict();
             if (current.docker) {
               await failDockerStartup(
                 tx,
@@ -519,11 +507,13 @@ export function createResumeJob(options: {
                 DOCKER_LAUNCH_FAILURE_MESSAGES.startup,
                 dockerStartupDiagnostic.safeParse(current.docker_startup_diagnostic).data,
               );
-            } else await stopUnfinishedResume(tx, id, generation, input.boatMachineId !== undefined);
+            } else await stopUnfinishedResume(tx, id, generation, current.disk);
             if (!input.withoutPrompt) await failTurnReceipt(tx, id, input.requestId);
           },
         };
       }
+      const adapter = adapters[current.provider];
+      if (!current.valid || !(adapter.disk || adapter.image || adapter.host)) return retry();
       const signal = AbortSignal.any([
         context.signal,
         AbortSignal.timeout(Math.max(1, new Date(current.deadline_at).getTime() - Date.now())),
@@ -532,12 +522,29 @@ export function createResumeJob(options: {
       const goldenSandbox = current.docker ? null : await createSqlData(sql)(caller).sandboxes.get(id);
       const sandbox = current.docker ? await createDockerSandboxService(sql).get(dockerActor, id) : goldenSandbox;
       if (!sandbox?.model || !sandbox.reasoningEffort || sandbox.lifecycleGeneration !== generation) return retry();
-      const providerId = sandbox.provider;
-      const isBoat = goldenSandbox?.boatRuntime === true;
-      if (isBoat && sandbox.providerSandboxId !== input.boatMachineId) return retry();
-      const guard = async (db: Sql) => {
-        if ((await target(db))?.cancelled !== false || !(await context.canDispatch(db))) throw conflict();
+      const providerId = current.provider;
+      const isBoat = current.disk;
+      if (sandbox.provider !== providerId || sandbox.providerSandboxId !== current.record_id) return retry();
+      let machineId = current.machineId;
+      let publishing = false;
+      const checked = async (db: Sql, settled?: "done") => {
+        const next = await target(db, settled);
+        if (
+          !next?.valid ||
+          !sameSource(next) ||
+          next.cancelled ||
+          next.restore_failure ||
+          (machineId && next.machineId !== machineId) ||
+          (!machineId && current.docker && current.record_id !== next.record_id) ||
+          (publishing && (!next.enrolled || !machineId)) ||
+          (!settled && !(await context.canDispatch(db)))
+        )
+          throw conflict();
         signal.throwIfAborted();
+        return next;
+      };
+      const guard = async (db: Sql) => {
+        await checked(db);
       };
       const checkpoint = {
         epoch: input.source,
@@ -563,17 +570,18 @@ export function createResumeJob(options: {
         }) satisfies JobResult;
       try {
         const isEnrolled = await enrolled();
+        if (current.enrolled && !isEnrolled) return retry();
         if (!isEnrolled && current.bootstrap_acknowledged) {
           return retryWaitingForEnrolment();
         }
-        const boat = isBoat && goldenSandbox ? await options.boat?.(caller, goldenSandbox) : undefined;
+        const boat = goldenSandbox && (await adapter.disk?.(caller, goldenSandbox));
         if (
           boat &&
           current.boat_restore_authority !== null &&
           boat.providerAuthority !== current.boat_restore_authority
         )
           throw conflict("Boat resume authority changed.");
-        const modalProvider = !isBoat && goldenSandbox ? await options.provider(caller, goldenSandbox) : undefined;
+        const modalProvider = goldenSandbox && (await adapter.image?.(caller, goldenSandbox));
         const provider = boat?.host ?? modalProvider;
 
         const verifyCoverage = async (machineId: string) => {
@@ -583,7 +591,13 @@ export function createResumeJob(options: {
           const minimum = new Date(current.expires_at).getTime() + (isBoat ? SANDBOX_STOP_MARGIN_SECONDS * 1000 : 0);
           if (
             (coverage.state !== "ready" && (!isBoat || coverage.state !== "running")) ||
-            (isBoat && (coverage.id !== machineId || coverage.physicalExitConfirmed)) ||
+            coverage.id !== sandbox.providerSandboxId ||
+            coverage.physicalExitConfirmed ||
+            (isBoat
+              ? coverage.id !== machineId ||
+                (boat?.legacyLabels &&
+                  !Object.entries(boat.legacyLabels).every(([name, value]) => coverage.labels[name] === value))
+              : coverage.physicalGeneration !== String(current.source_generation + 1)) ||
             physicalDeadline === undefined ||
             !Number.isFinite(physicalDeadline) ||
             physicalDeadline < minimum
@@ -591,7 +605,26 @@ export function createResumeJob(options: {
             throw conflict("Restored compute does not cover the sandbox lifetime.");
           return physicalDeadline;
         };
-        const docker = current.docker ? await dockerHosts.resumeMachineTarget(dockerActor, job) : undefined;
+        const docker = adapter.host ? await dockerHosts.resumeMachineTarget(dockerActor, job) : undefined;
+        if (
+          docker &&
+          (docker.hostId !== current.host_id ||
+            docker.installationId !== current.installation ||
+            (!current.attached && docker.predecessor.ref !== current.host_machine))
+        )
+          throw conflict();
+        const readTicket = async (saved: string, expected: string | null) => {
+          const descriptor = JSON.parse(await decryptSecret(Buffer.from(saved, "hex"), key)) as Descriptor & {
+            machineId: string;
+          };
+          if (!expected || descriptor.machineId !== expected) throw conflict("Runtime bootstrap machine changed.");
+          return descriptor;
+        };
+        if (current.ticket && !docker) {
+          await readTicket(current.ticket, machineId);
+          if (boat && (!current.boat_restore_dispatched || !current.boat_restore_observed)) throw conflict();
+        }
+        if (!docker && isEnrolled && !current.ticket) throw conflict();
         const resumeConfiguration = (configuration: Record<string, unknown>, physicalDeadline: number) => ({
           ...configuration,
           grant: { ...(configuration.grant as object), expiresAt: physicalDeadline },
@@ -615,27 +648,25 @@ export function createResumeJob(options: {
           },
           async authorize() {
             await boat?.authorize();
-            await guard(sql);
+            const next = await checked(sql);
+            if (next.enrolled || next.bootstrap_acknowledged) throw conflict();
           },
           async ticket(request: Ticket) {
             if (await enrolled()) return null;
-            const saved = (
-              await sql.query<{ ticket: string | null }>(
-                "select outcome->>'bootstrap_ticket_enc' as ticket from public.jobs where id=$1",
-                [job.id],
-              )
-            ).rows[0]?.ticket;
-            if (saved) {
-              const descriptor = JSON.parse(await decryptSecret(Buffer.from(saved, "hex"), key)) as Descriptor & {
-                machineId: string;
-              };
-              if (descriptor.machineId !== request.machineId) throw conflict("Runtime bootstrap machine changed.");
-              if (boat) await verifyCoverage(request.machineId);
+            if (request.sandboxId !== id || request.generation !== generation || request.machineId !== machineId)
+              throw conflict();
+            const next = await checked(sql);
+            if (next.bootstrap_acknowledged || next.enrolled) throw conflict();
+            if (next.ticket) {
+              const descriptor = await readTicket(next.ticket, machineId);
+              if (createHash("sha256").update(descriptor.enrolmentToken).digest("hex") !== next.pending_hash)
+                throw conflict();
+              if (!docker) await verifyCoverage(request.machineId);
               return descriptor;
             }
-            if (docker ? !options.docker : !goldenSandbox) throw conflict();
+            if (docker ? !adapter.host : !goldenSandbox) throw conflict();
             const { configuration, serverUrl, artifact, cacheDir } = docker
-              ? await options.docker!.prepareResume(dockerActor, id)
+              ? await adapter.host!.prepareResume(dockerActor, id)
               : await options.prepare(goldenSandbox!);
             const descriptor = { serverUrl, artifact, cacheDir };
             const physicalDeadline = docker?.expiresAt ?? (await verifyCoverage(request.machineId));
@@ -693,12 +724,13 @@ export function createResumeJob(options: {
             hostId: docker.hostId,
             installationId: docker.installationId,
             async canDispatch(tx: Sql) {
-              return (await target(tx))?.cancelled === false && (await context.canDispatch(tx));
+              await guard(tx);
+              return true;
             },
           };
           const prepared = docker.queued
             ? undefined
-            : await options.docker?.prepareResume(dockerActor, id).catch(() => undefined);
+            : await adapter.host?.prepareResume(dockerActor, id).catch(() => undefined);
           const startup =
             prepared?.credentialId && prepared.credentialVersion !== undefined
               ? {
@@ -718,39 +750,65 @@ export function createResumeJob(options: {
             predecessor: docker.predecessor,
             signal,
           });
+          machineId = identity.machineId;
+          await guard(sql);
+          const observation = await dockerHosts.machine(scope).observe({ ...identity, signal });
+          if (observation.kind !== "present" || observation.phase === "stopped" || observation.phase === "stopping")
+            throw new DockerMachinePending("unknown");
           const descriptor = await binding.ticket({ ...identity, bindingRef: job.id });
           if (descriptor) {
             const { serverUrl, artifact, enrolmentToken } = descriptor;
-            await dockerHosts
-              .machine({ ...scope, bootstrapDescriptor: { serverUrl, artifact, enrolmentToken } })
-              .bootstrap({
-                ...identity,
-                bindingRef: createHash("sha256").update(descriptor.enrolmentToken).digest("hex"),
-                signal,
-              });
+            const bindingRef = createHash("sha256").update(enrolmentToken).digest("hex");
+            if (observation.receipt?.operation === "bootstrap") {
+              if (observation.receipt.bindingRef !== bindingRef) throw conflict();
+            } else
+              await dockerHosts
+                .machine({ ...scope, bootstrapDescriptor: { serverUrl, artifact, enrolmentToken } })
+                .bootstrap({ ...identity, bindingRef, signal });
           }
           if (!(await enrolled())) {
             await binding.write((tx) => recordResumeBootstrapAcknowledged(tx, job.id));
             return retryWaitingForEnrolment();
           }
         } else if (!isEnrolled) {
-          if (!machine) throw conflict();
+          if (
+            !machine ||
+            machine.predecessor.sandboxId !== id ||
+            machine.predecessor.generation !== generation - 1 ||
+            machine.predecessor.kind !== current.policy.stopRetention ||
+            machine.predecessor.ref !== (isBoat ? current.record_id : current.image)
+          )
+            throw conflict();
           await guard(sql);
           const identity = await machine.resume({
             sandboxId: id,
             generation,
             size: null,
-            computeTtlSeconds: current.ttl,
+            computeTtlSeconds: Math.min(
+              current.policy.maxTtlSeconds,
+              Math.max(1, isBoat ? current.remaining + SANDBOX_STOP_MARGIN_SECONDS : current.duration + 120),
+            ),
             predecessor: machine.predecessor,
             signal,
           });
-          if (identity.sandboxId !== id || identity.generation !== generation) throw conflict();
-          await machine.bootstrap({ ...identity, bindingRef: job.id, signal });
+          if (identity.sandboxId !== id || identity.generation !== generation || !identity.machineId) throw conflict();
+          machineId = identity.machineId;
+          const restored = await checked(sql);
+          if (!restored.enrolled && !restored.bootstrap_acknowledged)
+            await machine.bootstrap({ ...identity, bindingRef: job.id, signal });
           if (!(await enrolled())) {
             await binding.write((tx) => recordResumeBootstrapAcknowledged(tx, job.id));
             return retryWaitingForEnrolment();
           }
         }
+        publishing = true;
+        const live = await checked(sql);
+        if (
+          !live.ticket ||
+          (boat && (!live.boat_restore_observed || live.boat_restore_authority !== boat.providerAuthority))
+        )
+          throw conflict();
+        await readTicket(live.ticket, machineId);
         await agent.health(signal, input.retainedWorkspace ? undefined : checkpoint, {
           expectedEpoch: input.target,
           assertClaim: guard,
@@ -768,7 +826,8 @@ export function createResumeJob(options: {
         await options.prepareGitHub?.(caller, id, guard);
         await options.prepareMcp(caller, id, signal, guard);
         await options.restoreScopedAccess(input.ownerId, id, input.target, generationText, signal, guard);
-        if (boat) await verifyCoverage(sandbox.providerSandboxId);
+        await boat?.authorize();
+        if (!docker) await verifyCoverage(machineId!);
         await guard(sql);
         return {
           status: "done",
@@ -778,6 +837,7 @@ export function createResumeJob(options: {
             ...(input.withoutPrompt ? { withoutPrompt: true, actorEpoch: current.actor_epoch } : {}),
           },
           async commit(tx) {
+            await checked(tx, "done");
             await restoreResumeSchedule(tx, id);
             if (!input.withoutPrompt) await resetResumeTurn(tx, id, input.requestId, generationText);
           },
