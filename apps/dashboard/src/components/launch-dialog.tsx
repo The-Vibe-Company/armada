@@ -33,7 +33,7 @@ import { CONNECTION_CHOICE_FIELD, type McpConnection } from "@/lib/connections";
 import { createDockerLaunchKey } from "@/lib/docker-launch";
 import { DOCKER_HOST_LABEL, dockerHostGroup, sandboxProviderLabel } from "@/lib/labels";
 import { composerChips, launchHoldIds, MISSING_LAUNCH_START } from "@/lib/launch-composer";
-import { LAUNCH_KEY_FIELD, type LaunchKey, launchKeyFor, snapshotSubmission } from "@/lib/launch-key";
+import { LAUNCH_KEY_FIELD, type LaunchKey, launchKeyFor } from "@/lib/launch-key";
 import { initialLaunchSelection, type LaunchStartTarget, launchHarnessForSource } from "@/lib/launch-picker";
 import {
   embeddedSnapshotParams,
@@ -42,6 +42,7 @@ import {
   launchRepositoryStarts,
   launchRepositoryTemplates,
 } from "@/lib/launch-repositories";
+import { createSnapshotAction } from "@/lib/launch-submission";
 import { policyHasDefaults } from "@/lib/machine-size";
 import {
   accountLowQuotaWindow,
@@ -260,7 +261,8 @@ export function LaunchStart(
       };
   const fallbackId = fallback.id;
   const [selected, setSelected] = useState(fallbackId);
-  const snapshotKey = useRef<LaunchKey | null>(null);
+  // Keep the last submission across snapshot picker remounts until this dialog closes.
+  const [submitSnapshot] = useState(() => createSnapshotAction(launchFromGolden));
   const [formKey, setFormKey] = useState(fallbackId);
   const selectedTarget = useRef(fallback);
   const startRoot = useRef<HTMLDivElement>(null);
@@ -548,7 +550,7 @@ export function LaunchStart(
         ) : (
           <LaunchForm
             key={formKey}
-            snapshotKey={snapshotKey}
+            submitSnapshot={submitSnapshot}
             viewer={options?.viewerId}
             goldenId={target.sourceId ?? target.id}
             golden={target.golden}
@@ -598,7 +600,7 @@ export function LaunchStart(
 
 /** Mounted with the dialog, so every opening starts from the defaults. */
 function LaunchForm({
-  snapshotKey,
+  submitSnapshot,
   viewer,
   goldenId,
   golden,
@@ -626,7 +628,7 @@ function LaunchForm({
   onTask,
   launchBlockedReason,
   loadingError,
-}: LaunchProps & { snapshotKey: React.RefObject<LaunchKey | null>; viewer: string | undefined; goldenId: string }) {
+}: LaunchProps & { submitSnapshot: typeof launchFromGolden; viewer: string | undefined; goldenId: string }) {
   const id = useId();
   const offeredHarnesses = (harnesses ?? HARNESSES).filter((id) => runtimeHarnessSupported(provider, id));
   const [harness, setHarness] = useState<Harness>(
@@ -722,15 +724,7 @@ function LaunchForm({
   return (
     <div ref={root}>
       <ActionForm
-        action={
-          fromHost
-            ? launchFromDockerSnapshot
-            : (previous, data) => {
-                // Only a submission can advance identity. Reading FormData while editing must not discard a retry key.
-                snapshotKey.current = snapshotSubmission(snapshotKey.current, data);
-                return launchFromGolden(previous, data);
-              }
-        }
+        action={fromHost ? launchFromDockerSnapshot : submitSnapshot}
         focusError
         renderContent={(result) => (
           <>
