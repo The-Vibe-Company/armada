@@ -413,18 +413,8 @@ describe("Modal retained stop", () => {
 
 describe.each(["boat", "modal"] as const)("%s resume job", (placement) => {
   const fixture = scopedRuntimeFixture(() => stopped("codex", placement), { perTest: true });
-  const scenarios =
-    placement === "boat"
-      ? ([
-          "recovered",
-          "expired",
-          "owner stop",
-          "credential retry",
-          "exhausted",
-          "lock refusal",
-          "replaced lease",
-        ] as const)
-      : (["recovered", "expired", "exhausted", "lock refusal", "replaced lease"] as const);
+  const scenarios = ["recovered", "expired", "exhausted", "lock refusal", "replaced lease"];
+  if (placement === "boat") scenarios.push("owner stop", "credential retry");
   test.each([...scenarios])("reconciles resume across %s", async (scenario) => {
     const f = await fixture();
     const expired = scenario === "expired";

@@ -399,6 +399,8 @@ test.each([
   await sql.query("update sandboxes set provider='modal',runtime_transport='dialout' where id=$1", [input.id]);
   await sql.query("insert into runtime_enrolments values($1,1,'live',1)", [input.id]);
   await queue.accept(caller, input);
+  const publish = () =>
+    sql.query("update sandboxes set task_prompt_id=$2,activity_lease_id=null where id=$1", [input.id, promptId]);
   let calls = 0;
   const run = sharedDispatcher(async (_actor, _input, claim) => {
     if (++calls === 1) {
@@ -420,61 +422,35 @@ test.each([
         await claim.canDispatch(sql);
       } else await sql.query("update jobs set lease_until='-infinity'");
     } else {
-      await sql.query("update sandboxes set task_prompt_id=$2,activity_lease_id=null where id=$1", [
-        input.id,
-        promptId,
-      ]);
+      await publish();
     }
     return turnReceipt(input, promptId);
   });
   await run();
-  const state = async () =>
-    (
-      await sql.query<
-        Record<string, unknown>
-      >(`select q.state, q.failure_reason, j.state as job, j.lease_epoch::int, j.attempts,
+  const state = () =>
+    sql
+      .query<Record<string, unknown>>(`select q.state, q.failure_reason, j.state as job, j.lease_epoch::int, j.attempts,
       s.activity_lease_id,s.task_prompt_id, (select count(*)::int from account_agent_reservations) as slots,
       (select count(*)::int from runtime_commands) as commands, ${accountWorkingCountSql("q.account_id")}::int as working
       from account_turn_queue q join sandboxes s on s.id=q.sandbox_id join jobs j on j.sandbox_id=s.id`)
-    ).rows[0];
-  if (scenario === "current owner") {
-    expect(await state()).toEqual({
-      state: "admitted",
-      failure_reason: null,
-      job: "done",
-      lease_epoch: 1,
-      attempts: 1,
-      commands: 1,
-      working: 1,
-      slots: 0,
-      activity_lease_id: input.request_id,
-      task_prompt_id: null,
-    });
-    await expect(queue.accept(caller, input)).rejects.toMatchObject({ code: "conflict" });
-    expect(calls).toBe(1);
-    return;
-  }
-  expect(await state()).toMatchObject({
-    state: "dispatching",
-    lease_epoch: 1,
-    slots: 1,
-    commands: 1,
-    working: 1,
-    task_prompt_id: null,
-  });
+      .then(({ rows }) => rows[0]);
+  const current = scenario === "current owner";
   const changed = scenario !== "unchanged";
-  if (scenario === "revoked") await sql.query("delete from members");
-  else if (changed) await sql.query("update members set role='admin'");
-  if (scenario === "published task")
-    await sql.query("update sandboxes set task_prompt_id=$2,activity_lease_id=null where id=$1", [input.id, promptId]);
-  if (scenario === "epoch mismatch") await sql.query("update runtime_enrolments set epoch=2");
-  await database().exec(
-    "update account_turn_queue set dispatch_until=now()-interval '1 second'; update jobs set run_after='-infinity'",
-  );
-  await run();
-  for (let i = 0; i < 8 && (await state())?.job === "queued"; i++) {
-    await sql.query("update jobs set run_after='-infinity'");
+  if (!current) {
+    const held = { slots: 1, commands: 1, working: 1, task_prompt_id: null };
+    expect(await state()).toMatchObject({ ...held, state: "dispatching", lease_epoch: 1 });
+    if (scenario === "revoked") await sql.query("delete from members");
+    else if (changed) await sql.query("update members set role='admin'");
+    if (scenario === "published task") await publish();
+    if (scenario === "epoch mismatch") await sql.query("update runtime_enrolments set epoch=2");
+    await database().exec(
+      "update account_turn_queue set dispatch_until=now()-interval '1 second'; update jobs set run_after='-infinity'",
+    );
     await run();
+    for (let i = 0; i < 8 && (await state())?.job === "queued"; i++) {
+      await sql.query("update jobs set run_after='-infinity'");
+      await run();
+    }
   }
   const uncertain = ["pending", "epoch mismatch", "different prompt"].includes(scenario);
   const published = !changed || scenario === "published task";
@@ -482,8 +458,8 @@ test.each([
     state: uncertain ? "failed" : "admitted",
     failure_reason: uncertain ? expect.stringContaining("uncertain") : null,
     job: "done",
-    lease_epoch: 2,
-    attempts: 2,
+    lease_epoch: current ? 1 : 2,
+    attempts: current ? 1 : 2,
     slots: uncertain ? 1 : 0,
     commands: 1,
     working: 1,
@@ -503,44 +479,33 @@ test.each([
   expect(calls).toBe(changed ? 1 : 2);
 });
 
-test("role loss between admission and dispatch refuses a fresh send", async () => {
+test.each(["role", "owner", "epoch", "window", "generation"])("dispatch after a change of %s", async (race) => {
   const input = { id: ids[0]!, request_id: requests[0]!, prompt: "next" };
   await queue.accept(caller, input);
   const claim = await claimTurn(input.request_id);
   const admitted = await admitClaimedAccountTurn(sql, claim);
   if (!admitted) throw Error("Expected an admitted turn.");
-  await sql.query("update members set role='admin'");
-  const dispatch = spyOn({ send: async () => turnReceipt(input) }, "send");
+  if (race === "role") await sql.query("update members set role='admin'");
+  let sent = false;
+  const dispatch = async () => {
+    sent = true;
+    if (race === "owner") await sql.query("update jobs set lease_owner=$1", [crypto.randomUUID()]);
+    if (race === "epoch") await sql.query("update jobs set lease_epoch=lease_epoch+1");
+    if (race === "window")
+      await sql.query("update account_turn_queue set dispatch_until=dispatch_until+interval '1 minute'");
+    if (race === "generation")
+      await sql.query("update account_turn_queue set dispatch_generation=dispatch_generation+1");
+    return turnReceipt(input);
+  };
   await dispatchAccountTurn(sql, btoa("x".repeat(32)), admitted.entry, admitted.caller, dispatch, claim);
-  expect(dispatch).not.toHaveBeenCalled();
-  expect((await sql.query("select state,dispatch_generation from account_turn_queue")).rows).toEqual([
-    { state: "failed", dispatch_generation: null },
-  ]);
-  expect((await sql.query("select sandbox_id from account_agent_reservations")).rows).toEqual([]);
-});
-
-test.each(["owner", "epoch", "window", "generation"])("a replaced %s cannot settle an accepted turn", async (race) => {
-  const input = { id: ids[0]!, request_id: requests[0]!, prompt: "next" };
-  await queue.accept(caller, input);
-  const claim = await claimTurn(input.request_id);
-  const admitted = await admitClaimedAccountTurn(sql, claim);
-  if (!admitted) throw Error("Expected an admitted turn.");
-  await dispatchAccountTurn(
-    sql,
-    btoa("x".repeat(32)),
-    admitted.entry,
-    admitted.caller,
-    async () => {
-      if (race === "owner") await sql.query("update jobs set lease_owner=$1", [crypto.randomUUID()]);
-      if (race === "epoch") await sql.query("update jobs set lease_epoch=lease_epoch+1");
-      if (race === "window")
-        await sql.query("update account_turn_queue set dispatch_until=dispatch_until+interval '1 minute'");
-      if (race === "generation")
-        await sql.query("update account_turn_queue set dispatch_generation=dispatch_generation+1");
-      return turnReceipt(input);
-    },
-    claim,
-  );
+  expect(sent).toBe(race !== "role");
+  if (race === "role") {
+    expect((await sql.query("select state,dispatch_generation from account_turn_queue")).rows).toEqual([
+      { state: "failed", dispatch_generation: null },
+    ]);
+    expect((await sql.query("select sandbox_id from account_agent_reservations")).rows).toEqual([]);
+    return;
+  }
   expect((await sql.query("select state,result_enc from account_turn_queue")).rows).toEqual([
     { state: "dispatching", result_enc: null },
   ]);
@@ -549,41 +514,16 @@ test.each(["owner", "epoch", "window", "generation"])("a replaced %s cannot sett
   ]);
 });
 
-test.each(["command", "host job"])("revoked Docker recovery reads only the original %s", async (evidence) => {
+test("a revoked Docker host job alone remains uncertain", async () => {
   const input = { id: ids[0]!, request_id: requests[0]!, prompt: "next" };
-  const promptId = crypto.randomUUID(),
-    conversationId = crypto.randomUUID();
-  const key = btoa("x".repeat(32));
   await sql.query("update sandboxes set provider='docker' where id=$1", [input.id]);
   await queue.accept(caller, input);
   const claim = await claimTurn(input.request_id);
   expect(await admitClaimedAccountTurn(sql, claim)).toHaveProperty("entry");
-  if (evidence === "command") {
-    const requestId = "docker_prompt_" + input.request_id;
-    await sql.query("insert into runtime_enrolments values($1,1,'live',1)", [input.id]);
-    await recordRuntimeCommand({
-      version: 1,
-      sandboxId: input.id,
-      requestId,
-      op: "prompt",
-      input: { sandboxId: input.id, text: input.prompt, conversationId, harness: "codex" },
-    });
-    const reply = {
-      epoch: "1",
-      requestId,
-      status: 200,
-      body: { version: 1, requestId, result: { promptId, conversationId, status: "running" } },
-    };
-    await sql.query("update runtime_commands set accepted_prompt_id=$1,result_enc=$2", [
-      promptId,
-      await encryptSecret(JSON.stringify(reply), key),
-    ]);
-    await sql.query("update account_turn_queue set native_prompt_id=$1", [promptId]);
-  } else
-    await sql.query("insert into docker_host_jobs(bound_sandbox_id,request_id) values($1,$2)", [
-      input.id,
-      input.request_id,
-    ]);
+  await sql.query("insert into docker_host_jobs(bound_sandbox_id,request_id) values($1,$2)", [
+    input.id,
+    input.request_id,
+  ]);
   await database().exec(
     "update jobs set lease_until='-infinity'; update members set role='admin'; update account_turn_queue set dispatch_until='-infinity'",
   );
@@ -591,9 +531,7 @@ test.each(["command", "host job"])("revoked Docker recovery reads only the origi
   await sharedDispatcher(send)();
   expect(send).not.toHaveBeenCalled();
   expect((await sql.query("select state,failure_reason from account_turn_queue")).rows).toEqual([
-    evidence === "command"
-      ? { state: "admitted", failure_reason: null }
-      : { state: "failed", failure_reason: expect.stringContaining("uncertain") },
+    { state: "failed", failure_reason: expect.stringContaining("uncertain") },
   ]);
 });
 

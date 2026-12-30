@@ -35,6 +35,7 @@ import { apiFailureCode } from "./api-failure.ts";
 import type { Caller } from "./caller.ts";
 import { DataError } from "./data-error.ts";
 import { type Job, type JobKind, MODAL_INITIAL_TURN } from "./jobs/runner.ts";
+import { createJobsStore } from "./jobs/store.ts";
 import { type LaunchAuthority, launchAuthorityCurrent } from "./jobs/template-launch-authority.ts";
 import { usesHostLaunch } from "./provider-runtime-admission.ts";
 import { continueRequest, noteTurnOutcome, recordOperatorDiagnostic } from "./request-observability.ts";
@@ -74,7 +75,11 @@ type AdmissionEntry = DispatchEntry & {
   state: string;
 };
 
-type TurnClaim = { job: Job; canDispatch(tx?: Sql): Promise<boolean> };
+function identity(q: AdmissionEntry) {
+  return [q.sequence, q.org_id, q.owner_id, q.actor_epoch, q.dispatch_generation, q.input_enc];
+}
+
+type TurnClaim = { job: Job; reconcileOnly?: boolean; canDispatch(tx?: Sql): Promise<boolean> };
 
 class TurnAdmissionLeaseLost extends Error {}
 
@@ -95,7 +100,7 @@ export async function admitClaimedAccountTurn(
       from public.account_turn_queue q where q.sandbox_id=$1 and q.request_id=$2 and q.state in ('queued','dispatching')`,
     [sandboxId, requestId],
   );
-  if (!candidate) return null;
+  if (!candidate || (claim.reconcileOnly && candidate.state !== "dispatching")) return null;
   const result = await admitAccountTurn(sql, candidate, claim, clock, options?.key);
   if (!result || !("pause" in result)) return result;
   if (!options?.pause) throw new VaultError("unavailable", "Template account pause is unavailable.");
@@ -188,12 +193,8 @@ async function acceptedCommand(tx: Sql, entry: AdmissionEntry, key: string) {
 async function settleAcceptedCommand(tx: Sql, entry: AdmissionEntry, key: string) {
   const receipt = await acceptedCommand(tx, entry, key);
   if (!receipt) return false;
-  await publishAccountTurnReceipt(
-    tx,
-    entry.sandbox_id,
-    entry.request_id,
-    await encryptSecret(JSON.stringify(receipt), key),
-  );
+  const sealed = await encryptSecret(JSON.stringify(receipt), key);
+  await publishAccountTurnReceipt(tx, entry.sandbox_id, entry.request_id, sealed);
   return true;
 }
 
@@ -243,7 +244,7 @@ async function admitAccountTurn(
           and j.idem_key::jsonb->>5=q.request_id::text
       where q.sandbox_id=$1 and q.request_id=$2 and q.state=$3 and q.account_id=$4 and q.credential_version=$5
       and q.sequence=$9 and q.org_id=$10 and q.owner_id=$11 and q.actor_epoch=$12
-      and q.dispatch_until is not distinct from $13::timestamptz and q.dispatch_generation is not distinct from $14::bigint and q.input_enc=$15
+      and q.dispatch_generation is not distinct from $13::bigint and q.input_enc=$14 and q.dispatch_until is not distinct from $15::timestamptz
       and (q.state<>'queued' or not ${TURN_LIFECYCLE_WAITING})
       and (not $6::boolean or not exists(select 1 from public.account_turn_queue earlier where
         earlier.sandbox_id=q.sandbox_id and earlier.state='queued' and earlier.sequence<q.sequence))
@@ -257,16 +258,16 @@ async function admitAccountTurn(
           !!policy,
           claim.job.id,
           claim.job.lease_epoch,
-          candidate.sequence,
-          candidate.org_id,
-          candidate.owner_id,
-          candidate.actor_epoch,
+          ...identity(candidate),
           candidate.window,
-          candidate.dispatch_generation,
-          candidate.input_enc,
         ],
       );
       if (!current.rows.length) return null;
+      if (claim.reconcileOnly) {
+        if (key && current.rows[0]!.expired) await settleAcceptedCommand(tx, candidate, key);
+        if (!(await claim.canDispatch(tx))) throw new TurnAdmissionLeaseLost();
+        return null;
+      }
       const valid = await tx.query<{
         id: string;
         runtime: boolean;
@@ -429,7 +430,23 @@ export function createTurnDispatchJob(
     concurrency: 32,
     async run(job, context) {
       const { sandboxId, requestId } = turnJobRequest(job);
-      if (!(await context.canDispatch()))
+      if (!(await context.canDispatch())) {
+        const owner = job.lease_owner;
+        if (owner && !context.signal.aborted) {
+          const store = createJobsStore(sql);
+          const canDispatch = async (tx?: Sql) =>
+            !context.signal.aborted && (await store.inspect(job, owner, tx)) === "reconcile";
+          const recovery = { job, canDispatch, reconcileOnly: true };
+          await admitClaimedAccountTurn(sql, recovery, now, { key, signal: context.signal });
+          const saved = await sql.query(
+            "select 1 from public.account_turn_queue where sandbox_id=$1 and request_id=$2 and state='admitted'",
+            [sandboxId, requestId],
+          );
+          if (saved.rows.length) {
+            noteTurnOutcome("admitted");
+            return { status: "done" };
+          }
+        }
         return {
           status: "fail",
           reason: TURN_DISPATCH_BUDGET_EXPIRED,
@@ -454,6 +471,7 @@ export function createTurnDispatchJob(
             if (rows[0]) noteTurnOutcome(rows[0].uncertain ? "uncertain" : "denied");
           },
         };
+      }
       const claim = { job, canDispatch: context.canDispatch, handoffGeneration: context.handoffGeneration };
       const admitted = await admitClaimedAccountTurn(sql, claim, now, { key, pause, signal: context.signal });
       if (admitted) await dispatchAccountTurn(sql, key, admitted.entry, admitted.caller, dispatch, claim);
@@ -486,8 +504,11 @@ export function createTurnDispatchJob(
 export function publishAccountTurnReceipt(tx: Sql, sandboxId: string, requestId: string, result: Uint8Array) {
   return tx.query(
     `with admitted as (update public.account_turn_queue set state='admitted',result_enc=$3,failure_reason=null
-        where sandbox_id=$1 and request_id=$2 and state='dispatching' returning sandbox_id,account_id)
+        where sandbox_id=$1 and request_id=$2 and state='dispatching' returning sandbox_id,account_id,native_prompt_id)
       delete from public.account_agent_reservations r using admitted a where r.sandbox_id=a.sandbox_id and r.account_id=a.account_id
+        and not exists(select 1 from public.sandboxes s where s.id=a.sandbox_id and s.status='running'
+          and s.activity_lease_id is null and a.native_prompt_id is not null and s.task_prompt_id is distinct from a.native_prompt_id
+          and not exists(select 1 from public.runtime_idle_turns t where t.sandbox_id=s.id and t.prompt_id=a.native_prompt_id and t.settled))
         and not exists(select 1 from public.account_turn_queue other where other.sandbox_id=a.sandbox_id and other.request_id<>$2 and other.state='dispatching')`,
     [sandboxId, requestId, result],
   );
@@ -518,25 +539,20 @@ async function settleAccountTurn<T>(
            and s.lifecycle_generation=j.generation
          where q.sandbox_id=$1 and q.request_id=$2 and q.state='dispatching'
            and q.dispatch_until=$3::timestamptz and q.dispatch_until>clock_timestamp()
-           and q.sequence=$4 and q.org_id=$5 and q.owner_id=$6 and q.actor_epoch=$7 and q.account_id=$8
-           and j.id=$9 and j.lease_epoch=$10 and j.org_id=q.org_id and j.kind='turn_dispatch'
+           and q.sequence=$4 and q.org_id=$5 and q.owner_id=$6 and q.actor_epoch=$7 and q.account_id=$10
+           and j.id=$11 and j.lease_epoch=$12 and j.org_id=q.org_id and j.kind='turn_dispatch'
            and j.idem_key::jsonb->>5=q.request_id::text
-           and (q.dispatch_generation=$11 or (q.dispatch_generation is null and (s.stopped_at is not null or s.deleted_at is not null)))
-           and q.credential_version=$12 and q.input_enc=$13 for update of q`,
+           and (q.dispatch_generation=$8 or (q.dispatch_generation is null and (s.stopped_at is not null or s.deleted_at is not null)))
+           and q.credential_version=$13 and q.input_enc=$9 for update of q`,
         [
           entry.sandbox_id,
           entry.request_id,
           entry.dispatch_until,
-          entry.sequence,
-          entry.org_id,
-          entry.owner_id,
-          entry.actor_epoch,
+          ...identity(entry),
           entry.account_id,
           entry.jobId,
           entry.leaseEpoch,
-          entry.dispatch_generation,
           entry.credential_version,
-          entry.input_enc,
         ],
       );
       if (!receipt.rows[0]) return;
@@ -629,19 +645,10 @@ export async function dispatchAccountTurn(
         `select 1 from public.members m join public.mcp_actor_epochs e using(org_id,user_id)
         join public.sandboxes s on s.org_id=m.org_id and s.owner_id=m.user_id
         join public.account_turn_queue q on q.sandbox_id=s.id and q.org_id=m.org_id and q.owner_id=m.user_id
-        where m.org_id=$1 and m.user_id=$2 and e.epoch=$3 and s.id=$4 and q.request_id=$5 and q.sequence=$6
-          and q.state='dispatching' and q.dispatch_until=$7 and q.dispatch_until>clock_timestamp()
-          and q.actor_epoch=e.epoch and q.dispatch_generation=$8`,
-        [
-          entry.org_id,
-          entry.owner_id,
-          entry.actor_epoch,
-          sandboxId,
-          requestId,
-          entry.sequence,
-          entry.dispatch_until,
-          entry.dispatch_generation,
-        ],
+        where q.sequence=$1 and m.org_id=$2 and m.user_id=$3 and e.epoch=$4 and q.dispatch_generation=$5
+          and q.input_enc=$6 and s.id=$7 and q.request_id=$8 and q.actor_epoch=e.epoch
+          and q.state='dispatching' and q.dispatch_until=$9 and q.dispatch_until>clock_timestamp()`,
+        [...identity(entry), sandboxId, requestId, entry.dispatch_until],
       );
       if (!rows.length) throw new VaultError("forbidden", "Turn authority changed.");
     };
