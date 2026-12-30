@@ -37,6 +37,7 @@ import type { Caller } from "../caller.ts";
 import { readLogs } from "../control-logs.ts";
 import { callRestSend } from "../control-tool-routes.ts";
 import { createSqlData } from "../data.ts";
+import { hash } from "../durable-agents-store.ts";
 import { createGoldenRuntimeEnvironment } from "../golden-runtime-environment.ts";
 import { launchRoute } from "../launch-control.ts";
 import { launchCredentials } from "../launch-credentials.ts";
@@ -2071,6 +2072,21 @@ test("managed Modal launch mounts a durable volume and enrols its actor without 
       durableVolume: { name: "actor-state", mountPath: actor.stateDir },
     },
   });
+  await f.db.query(
+    `insert into durable_agents(id,org_id,owner_id,golden_id,external_ref,provider,entrypoint,volume_name,
+       actor_token_hash,status,generation,active_sandbox_id,state_dir)
+     values($1,$2,$3,$4,'fixture','modal',$5,'actor-state',$6,'waking',1,$7,$8)`,
+    [
+      actor.actorId,
+      f.people.org,
+      f.people.owner,
+      initial.input.sandbox.goldenId,
+      JSON.stringify(actor.entrypoint),
+      hash(actor.actorToken),
+      id,
+      actor.stateDir,
+    ],
+  );
   const runner = makeRunner(undefined, f.sql, false);
   expect(await runner.reconcileOne(signal)).toBe(true);
   await runner.drain();

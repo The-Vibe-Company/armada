@@ -1,8 +1,10 @@
 import { expect, test } from "bun:test";
-import { decryptSecret, encryptSecret } from "@armada/core/server";
+import { durableAgentOperations } from "@armada/core/contract";
+import { createSqlVaultStore, createTemplateService, decryptSecret, encryptSecret } from "@armada/core/server";
 import { createModalMachine, type ModalMachineOptions, scopeKey } from "@armada/provider-modal";
 import { NotFoundError } from "modal";
 import { createSqlData } from "../src/data.ts";
+import { durableRoutes } from "../src/durable-agents-control.ts";
 import {
   durableWorkers,
   MAX_EVENT_DELIVERIES,
@@ -20,7 +22,7 @@ import { prepareDurableActorRuntime } from "../src/runtime-launch-environment.ts
 import { transitionSandbox } from "../src/sandbox-lifecycle.ts";
 import { deleteSandboxWithActivity } from "../src/sandbox-rest-controls.ts";
 import { rowOnlyDatabase } from "./row-only-database.ts";
-import { bunLikeSql, ENCRYPTION_KEY, PUBLIC_URL } from "./support.ts";
+import { bunLikeSql, ENCRYPTION_KEY, fakeBoat, harness, PUBLIC_URL } from "./support.ts";
 
 const seeded = rowOnlyDatabase();
 type Connect = NonNullable<Parameters<typeof durableWorkers>[2]>;
@@ -34,7 +36,8 @@ async function fixture({
   call?: RuntimeCall;
   now?: () => number;
 } = {}) {
-  const { db, people, sharedGoldenId } = await seeded();
+  const data = await seeded();
+  const { db, people, sharedGoldenId } = data;
   const sql = bunLikeSql(db);
   const config = { encryptionKey: ENCRYPTION_KEY, publicUrl: PUBLIC_URL };
   const jobs = createJobsStore(sql, config.encryptionKey);
@@ -95,6 +98,31 @@ async function fixture({
     owner,
     read,
     concurrency: workers[DURABLE_WAKE].concurrency,
+    async archiveAsOwner() {
+      const { auth, token, admitBoat } = await harness({}, data);
+      const route = durableRoutes({
+        sql,
+        jobs,
+        config,
+        dockerEnabled: false,
+        templates: createTemplateService(sql, ENCRYPTION_KEY),
+        handlerOptions: { authStore: auth, supabase: { supabaseUrl: PUBLIC_URL, anonKey: "anon" } },
+        control: {
+          store: createSqlVaultStore(sql),
+          encryptionKey: ENCRYPTION_KEY,
+          providerFor: fakeBoat().providerFor,
+          admitModalLaunch: admitBoat,
+          data: createSqlData(sql),
+        },
+      });
+      const response = await route(
+        new Request(PUBLIC_URL + durableAgentOperations.create.route.path + "/" + actor.id + "/archive", {
+          method: "POST",
+          headers: { authorization: "Bearer " + (await token(people.owner)) },
+        }),
+      );
+      expect(response?.status).toBe(200);
+    },
   };
 }
 
@@ -606,7 +634,7 @@ async function alarmWake({ spoof = false, healthy = true, generation = 0 } = {})
     },
     canDispatch: async (tx?: typeof sql) => (await jobs.inspect(job, owner, tx)) === "dispatch",
   });
-  const prepare = async () => {
+  const prepare = async (at?: (step: "volume" | "create" | "prepare") => Promise<void>) => {
     const launch = (await claim("launch"))!;
     const current = await read();
     const id = current.activeSandboxId!;
@@ -623,44 +651,64 @@ async function alarmWake({ spoof = false, healthy = true, generation = 0 } = {})
     const effects: string[] = [];
     let tags: unknown;
     let running = false;
+    let visible = true;
+    const physical = {
+      sandboxId: "physical",
+      getTags: async () => tags,
+      poll: async () => (running ? null : 0),
+      async terminate() {
+        effects.push("terminate");
+        running = false;
+      },
+    };
     const client = {
       apps,
       images: { fromId: async () => ({ imageId: "im-snapshot" }) },
-      volumes: { fromName: async () => ({ withMountOptions: () => ({}) }) },
+      volumes: {
+        fromName: async (name: string) => {
+          if (name === "fixture-volume") await at?.("volume");
+          return { withMountOptions: () => ({}) };
+        },
+      },
       sandboxes: {
         experimentalCreate: async (_app: unknown, _image: unknown, options: { tags: unknown }) => {
           effects.push("create");
           tags = options.tags;
-          return { sandboxId: "physical" };
+          await at?.("create");
+          return physical;
         },
-        fromId: async () => ({
-          sandboxId: "physical",
-          getTags: async () => tags,
-          poll: async () => (running ? null : 0),
-        }),
+        fromName: async () => {
+          effects.push("observe");
+          if (!visible) throw new NotFoundError("Missing compute");
+          return physical;
+        },
+        fromId: async () => physical,
       },
     } as unknown as ModalMachineOptions["client"];
     const binding = { appId: "ap-test", workspace: "workspace", environment: "main" };
     const machine = { client, binding, appName: "test", deploymentId: "test", resolveRuntimeTicket: async () => null };
     const interrupt = () => Promise.reject(Error("Interrupted before enrolment"));
-    const plan = () => ({
-      machine,
-      bindingRef: launch.id,
-      modalCredential: async () => credential,
-      prepareRuntimeTicket: () => {
-        effects.push("ticket");
-        return interrupt();
-      },
-      allocation,
-      computeExpiresAt: new Date("2100-01-01"),
-      placement: {
-        scope: { orgId: actor.orgId, userId: f.people.owner, visibility: "private" as const, binding },
-        sourceVisibility: "private" as const,
-        snapshot: "snapshot",
-        imageId: "im-snapshot",
-        managementAuthority: { credentialScope: "user" as const, credentialOwnerId: f.people.owner },
-      },
-    });
+    const plan = async () => {
+      await at?.("prepare");
+      return {
+        machine,
+        bindingRef: launch.id,
+        modalCredential: async () => credential,
+        prepareRuntimeTicket: () => {
+          effects.push("ticket");
+          return interrupt();
+        },
+        allocation,
+        computeExpiresAt: new Date("2100-01-01"),
+        placement: {
+          scope: { orgId: actor.orgId, userId: f.people.owner, visibility: "private" as const, binding },
+          sourceVisibility: "private" as const,
+          snapshot: "snapshot",
+          imageId: "im-snapshot",
+          managementAuthority: { credentialScope: "user" as const, credentialOwnerId: f.people.owner },
+        },
+      };
+    };
     const resolver = createLaunchResolver(sql, jobs, {
       modal: { durable: (job, ctx) => runModalLaunch(sql, ENCRYPTION_KEY, job, ctx, plan) },
     });
@@ -682,6 +730,9 @@ async function alarmWake({ spoof = false, healthy = true, generation = 0 } = {})
       effects,
       machine,
       interrupt,
+      hide: () => {
+        visible = false;
+      },
       setRunning: (value: boolean) => {
         running = value;
       },
@@ -709,18 +760,44 @@ async function alarmWake({ spoof = false, healthy = true, generation = 0 } = {})
   return { f, event, delivered, step, fail, diagnostic, removed, prepare, context };
 }
 
-test.each(["before", "journal", "bound", "selected"] as const)("archive during launch at %s", async (phase) => {
+test.each([
+  ["before", false, []],
+  ["journal", true, []],
+  ["bound", true, []],
+  ["selected", false, []],
+  ["fresh", false, []],
+  ["prepare", false, []],
+  ["volume", false, []],
+  ["create", true, ["create"]],
+  ["late", true, ["observe"]],
+  ["absent", false, ["observe", "observe"]],
+] as const)("archive during launch at %s", async (phase, allocated, expectedEffects) => {
   const { f, step, removed, prepare, context } = await alarmWake();
-  const { launch, allocate, resolver, run, effects, machine } = await prepare();
-  const allocated = phase === "journal" || phase === "bound";
-  await allocate(phase === "journal" ? "journal" : allocated);
+  const late = phase === "late" || phase === "absent";
+  let successor: Job | undefined;
+  const { launch, allocate, resolver, run, effects, machine, setRunning, hide } = await prepare(async (point) => {
+    if (point !== phase && !(late && point === "create")) return;
+    await archive(f);
+    if (late) {
+      await f.db.query(
+        "update jobs set lease_until='-infinity', attempts=max_attempts,deadline_at=now()-interval '1 minute' where kind='launch'",
+      );
+      successor = (await f.claim("launch"))!;
+    }
+  });
+  await allocate(phase === "journal" ? "journal" : phase === "bound");
   const selected = await resolver(launch, context(launch));
   if (typeof selected !== "function") throw Error("Missing current wake");
+  if (phase === "bound") expect(effects).toEqual(["create", "ticket"]);
   effects.length = 0;
-  await archive(f);
-  expect(await f.read()).toMatchObject({ status: "archived", generation: 2, activeSandboxId: launch.sandbox_id });
-  let job = launch;
-  if (phase !== "selected") {
+  if (late) {
+    await expect(run(launch)).rejects.toThrow("receipt changed");
+    expect(effects).toEqual(["create"]);
+    effects.length = 0;
+    if (phase === "absent") hide();
+  } else if (!["create", "volume", "prepare"].includes(phase)) await f.archiveAsOwner();
+  let job = successor ?? launch;
+  if (["before", "bound", "journal"].includes(phase)) {
     await f.db.query(
       "update jobs set attempts=max_attempts, deadline_at='-infinity',lease_until='-infinity' where id=$1",
       [launch.id],
@@ -729,8 +806,20 @@ test.each(["before", "journal", "bound", "selected"] as const)("archive during l
     expect(job.attempts).toBe(4);
     expect(await run(launch)).toMatchObject({ status: "fail", reason: "lease_lost" });
   }
+  if (phase === "absent") {
+    const uncertain = await run(job);
+    expect(uncertain).toMatchObject({ status: "retry", outcome: "modal_launch_reconciling" });
+    expect(await f.jobs.complete(job, f.owner, uncertain)).toBe(true);
+    expect(await f.claim("delete")).toBeUndefined();
+    await f.db.query(
+      "update jobs set run_after='-infinity',deadline_at=now()-interval '20 minutes' where kind='launch'",
+    );
+    job = (await f.claim("launch"))!;
+  }
   const result = phase === "selected" ? await selected(job, context(job)) : await run(job);
-  expect(effects).toEqual([]);
+  expect(await f.read()).toMatchObject({ status: "archived", generation: 2, activeSandboxId: launch.sandbox_id });
+  expect(effects).toEqual([...expectedEffects]);
+  effects.length = 0;
   expect(result).toMatchObject({ status: "fail", reason: "modal_launch_failed" });
   expect(await f.jobs.complete(job, f.owner, result)).toBe(true);
   const cleanup = (await f.claim("delete"))!;
@@ -741,9 +830,13 @@ test.each(["before", "journal", "bound", "selected"] as const)("archive during l
     { kind: "delete", state: "leased" },
     { kind: "launch", state: "failed" },
   ]);
+  await step();
+  expect((await f.read()).activeSandboxId).toBe(launch.sandbox_id);
   expect(removed).toEqual([]);
+  setRunning(allocated);
   const exit = await runFailedModalLaunchDelete(f.sql, cleanup, context(cleanup), async () => machine);
   expect(exit.status).toBe("done");
+  expect(effects).toEqual(allocated ? ["terminate"] : []);
   expect(await f.jobs.complete(cleanup, f.owner, exit)).toBe(true);
   expect(
     (
@@ -756,6 +849,71 @@ test.each(["before", "journal", "bound", "selected"] as const)("archive during l
   if ((await f.read()).activeSandboxId) await step();
   expect(await f.read()).toMatchObject({ status: "archived", generation: 2, activeSandboxId: null });
   expect(removed).toEqual(["fixture-volume"]);
+});
+
+test.each([
+  ["missing attachment", "delete from durable_agent_sandboxes"],
+  ["missing source", "delete from sandbox_source_snapshots"],
+  ["changed source", "update sandbox_source_snapshots set snapshot_id='replacement'"],
+  ["changed volume", "update durable_agents set volume_name='replacement'"],
+  ["newer actor", "update durable_agents set generation=generation+1"],
+  ["detached actor", "update durable_agents set active_sandbox_id=null"],
+  [
+    "different owner",
+    "update durable_agents set owner_id=(select id from auth.users where id<>durable_agents.owner_id limit 1)",
+  ],
+  [
+    "conflicting machine",
+    `update jobs set outcome=jsonb_set(outcome,'{modal_machine,entry,machineId}','"other"') where kind='launch'`,
+  ],
+] as const)("archived launch refuses %s before selection and after it", async (scenario, change) => {
+  const { f, prepare, context } = await alarmWake();
+  const { launch, allocate, resolver, effects } = await prepare();
+  await allocate(scenario === "conflicting machine" ? true : "journal");
+  effects.length = 0;
+  await archive(f);
+  expect(await resolveLaunchBinding(f.sql, launch)).toMatchObject({ current: false, actor: { generation: 1 } });
+  const selected = await resolver(launch, context(launch));
+  if (typeof selected !== "function") throw Error("Missing reconciliation handler");
+  await f.db.query(change);
+  expect(await resolver(launch, context(launch))).toBeUndefined();
+  expect((await selected(launch, context(launch))).status).toBe("retry");
+  expect(effects).toEqual([]);
+  expect(await f.claim("delete")).toBeUndefined();
+});
+
+test("a rotated wake token alone never grants launch or archive authority", async () => {
+  const { f, prepare, context } = await alarmWake();
+  const { launch, resolver, effects } = await prepare();
+  await f.db.query("update durable_agents set actor_token_hash=$1", [hash("rotated")]);
+  expect(await resolver(launch, context(launch))).toBeUndefined();
+  expect(effects).toEqual([]);
+});
+
+test.each(["settlement", "cleanup"])("a newer attachment fences archived launch %s", async (stage) => {
+  const { f, prepare, context, removed } = await alarmWake();
+  const { launch, allocate, run, machine, effects } = await prepare();
+  await allocate("journal");
+  await archive(f);
+  effects.length = 0;
+  const result = await run(launch);
+  expect(result.status).toBe("fail");
+  if (stage === "cleanup") expect(await f.jobs.complete(launch, f.owner, result)).toBe(true);
+  await f.db.query("update durable_agents set generation=generation+1");
+  if (stage === "settlement") {
+    await expect(f.jobs.complete(launch, f.owner, result)).rejects.toThrow("attachment changed");
+    expect(await f.claim("delete")).toBeUndefined();
+  } else {
+    const cleanup = (await f.claim("delete"))!;
+    const exit = await runFailedModalLaunchDelete(f.sql, cleanup, context(cleanup), async () => {
+      effects.push("open");
+      return machine;
+    });
+    expect(exit).toMatchObject({ status: "fail", reason: "modal_launch_cleanup_target_changed" });
+  }
+  expect(effects).toEqual([]);
+  expect(removed).toEqual([]);
+  expect(await f.read()).toMatchObject({ generation: 3, activeSandboxId: launch.sandbox_id });
 });
 
 test.each(["bound", "journal", "absent"] as const)(
