@@ -2,6 +2,8 @@ import { isDeepStrictEqual } from "node:util";
 import { isSandboxPlacementProvider, type SandboxPlacementProviderId, type Sql } from "@armada/core";
 import { capabilities, type MachineCapabilities } from "@armada/core/machine-capabilities";
 import { RUNTIME_STARTUP_FAILURES } from "@armada/core/runtime";
+import { decryptSecret } from "@armada/core/server";
+import { dockerMachineJobId, parseDockerHostJob } from "../../core/src/docker-host-job.ts";
 import type { SandboxView } from "./data.ts";
 import type { DockerDurableLaunchPayload } from "./docker-durable-admission.ts";
 import { durableDockerTarget } from "./docker-durable-stop.ts";
@@ -16,7 +18,7 @@ import {
   modalLaunchPayload,
 } from "./jobs/modal-launch.ts";
 import type { Payload as ResumePayload } from "./jobs/resume.ts";
-import { resumeOwnerAuthority, resumeStartupFailure } from "./jobs/resume-authority.ts";
+import { resumeOwnerAuthority, resumeReceiptMatches, resumeStartupFailure } from "./jobs/resume-authority.ts";
 import type { Job, JobKind, JobResult, JobStore } from "./jobs/runner.ts";
 import { withJobLease } from "./jobs/store.ts";
 import { unresolvedResume } from "./modal-launch-handoff.ts";
@@ -134,12 +136,72 @@ export async function lockResumeBinding(tx: Sql, expected: ResumeTarget) {
   };
 }
 
+async function fusedRestoreForCleanup(db: Sql, job: Job, actorEpoch: string, key: string, ticket: string) {
+  const { rows } = await db.query<{
+    replacement: string;
+    current: string;
+    machine: string;
+    input_enc: Uint8Array<ArrayBuffer>;
+  }>(
+    `select b.daemon_generation as replacement,s.docker_generation as current,h.result_machine_id as machine,h.input_enc
+     from public.sandboxes s join public.docker_hosts host on host.id=s.docker_host_id
+       and host.org_id=s.org_id and host.installation_id=s.docker_installation_id
+     join public.docker_machine_bindings b on b.sandbox_id=s.id and b.machine_generation=$2
+       and b.host_id=host.id and b.installation_id=host.installation_id
+     join public.docker_host_jobs h on h.request_id=b.daemon_generation and h.host_id=b.host_id
+       and h.bound_sandbox_id=s.id and h.bound_operation='restore' and h.bound_actor_id=s.owner_id
+       and h.bound_actor_epoch::text=$3 and h.outcome='completed' and h.cancelled_at is null
+     where s.id=$1 and s.lifecycle_generation=$2 and h.result_machine_id is not null
+     for share of host,b,h nowait`,
+    [job.sandbox_id, job.generation, actorEpoch],
+  );
+  const row = rows[0];
+  if (rows.length !== 1 || !row) return;
+  const { replacement, current, machine } = row;
+  const saved = JSON.parse(await decryptSecret(row.input_enc, key));
+  if (saved.bound !== 1 || saved.runnerJobId !== job.id || saved.lifecycleGeneration !== job.generation) return;
+  const restore = parseDockerHostJob({ ...saved.job, requestId: replacement });
+  if (
+    restore.operation !== "restore" ||
+    restore.request.sandboxId !== job.sandbox_id ||
+    restore.request.generation !== replacement
+  )
+    return;
+  const predecessor = restore.predecessor.request.generation;
+  if (current !== predecessor && current !== replacement) return;
+  const bootstrapId = dockerMachineJobId(replacement, "bootstrap");
+  const {
+    rows: [proof],
+  } = await db.query<{ input_enc: Uint8Array<ArrayBuffer> }>(
+    `select boot.input_enc from public.sandboxes s join public.docker_machine_bindings b
+       on b.sandbox_id=s.id and b.host_id=s.docker_host_id and b.installation_id=s.docker_installation_id
+       and b.machine_generation<$2 and b.daemon_generation=$3
+     join public.docker_host_jobs source on source.request_id=b.daemon_generation and source.host_id=b.host_id
+       and source.bound_sandbox_id=s.id and source.bound_actor_id=s.owner_id and source.bound_operation in ('create','restore')
+       and source.outcome='completed' and source.cancelled_at is null and source.result_machine_id=$4
+     join public.docker_host_jobs boot on boot.request_id=$5 and boot.host_id=b.host_id
+       and boot.bound_sandbox_id=s.id and boot.bound_operation='bootstrap' and boot.bound_actor_id=s.owner_id
+       and boot.bound_actor_epoch::text=$6 and boot.outcome='completed' and boot.cancelled_at is null
+     where s.id=$1 for share of b,source,boot nowait`,
+    [job.sandbox_id, job.generation, predecessor, restore.predecessor.machineId, bootstrapId, actorEpoch],
+  );
+  if (!proof) return;
+  const companion = JSON.parse(await decryptSecret(proof.input_enc, key));
+  const boot = parseDockerHostJob({ ...companion.job, requestId: bootstrapId });
+  if (companion.bound !== 1 || boot.operation !== "bootstrap" || !isDeepStrictEqual(boot.request, restore.request))
+    return;
+  const issued = JSON.parse(await decryptSecret(Buffer.from(ticket, "hex"), key));
+  if (!isDeepStrictEqual(issued, { ...boot.bootstrap, machineId: machine })) return;
+  return { machine, predecessor, replacement };
+}
+
 // WARNING: complete_job clears the lease owner and replaces outcome before the settlement callback.
 export async function readResumeBinding(
   db: Sql,
   job: Job,
   input: ResumePayload,
   proof: { epoch: string; target: string; watermark: number },
+  key: string,
   settled?: "done" | "failed",
 ) {
   if (job.kind !== "resume" || !job.lease_owner) return;
@@ -169,7 +231,8 @@ export async function readResumeBinding(
     enrolled: boolean;
     source_valid: boolean;
     checkpoint_valid: boolean;
-    startup_failure: string | null;
+    startup_failure: { id: string; deferred: boolean } | null;
+    restore_delivered: boolean | null;
     image: string | null;
     source_machine: string | null;
     source_generation: number;
@@ -191,6 +254,7 @@ export async function readResumeBinding(
        coalesce(a.outcome->>'boat_restore_observed'='true',false) as boat_restore_observed,
        coalesce(a.outcome->>'bootstrap_acknowledged'='true',false) as bootstrap_acknowledged,
        a.outcome->>'bootstrap_ticket_enc' as ticket,
+       case when a.outcome->'restoreDelivered'='true'::jsonb then ${resumeReceiptMatches()} end as restore_delivered,
        case when r.lifecycle_generation=j.generation and r.enrolment_expires_at>clock_timestamp() then r.enrolment_hash end as pending_hash,
        r.lifecycle_generation=j.generation and r.runtime_hash is not null and r.epoch::text=$11::jsonb->>'target' as enrolled,
        ${liveRuntime("r", "s")} as live,
@@ -199,7 +263,9 @@ export async function readResumeBinding(
          then ${resumeStartupFailure()} end as startup_failure,
        ((r.runtime_hash is null and (r.epoch+1)::text=$11::jsonb->>'target' and r.lifecycle_generation<=j.generation
            and (s.status<>'failed' or not exists(select 1 from public.sandbox_transitions t
-             where t.sandbox_id=s.id and t.generation=j.generation and t.actor='runtime_enrolment' and t.code='runtime_enrolled')))
+             where t.sandbox_id=s.id and t.generation=j.generation and
+               ((t.actor='runtime_enrolment' and t.code='runtime_enrolled')
+                or (t.actor='lifecycle_runner' and t.code=any($15::text[]) and t.to_status='failed')))))
          or (s.status<>'failed' and r.runtime_hash is not null and r.lifecycle_generation=j.generation and r.epoch::text=$11::jsonb->>'target'))
          as source_valid,
        ($14::boolean or exists(select 1 from public.runtime_checkpoints c where c.sandbox_id=s.id
@@ -285,13 +351,23 @@ export async function readResumeBinding(
   );
   const machineId = docker ? (row.attached ? row.host_machine : null) : disk ? row.record_id : row.active_machine;
   const valid = bound && row.source_valid;
+  let fused: Awaited<ReturnType<typeof fusedRestoreForCleanup>>;
+  if (docker && (row.startup_failure?.deferred || (!row.attached && row.ticket && row.cancelled))) {
+    if (!bound || !row.restore_delivered || !row.ticket) return;
+    try {
+      fused = await fusedRestoreForCleanup(db, job, row.actor_epoch, key, row.ticket);
+    } catch {
+      return;
+    }
+    if (!fused || (machineId && machineId !== fused.machine)) return;
+  }
   const startupFailure =
     bound &&
-    machineId &&
+    (machineId || fused) &&
     (!disk || (row.boat_restore_dispatched && row.boat_restore_observed && row.boat_restore_authority))
-      ? row.startup_failure
+      ? row.startup_failure?.id
       : null;
-  return { ...row, provider: row.provider, policy, docker, disk, valid, machineId, startupFailure };
+  return { ...row, provider: row.provider, policy, docker, disk, valid, machineId, startupFailure, fused };
 }
 
 export interface StopBinding

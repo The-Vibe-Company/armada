@@ -44,6 +44,7 @@ import type { RuntimeMcp } from "../runtime-mcp.ts";
 import type { RuntimeResumeInput, RuntimeResumeReceipt, RuntimeTurnClaim } from "../runtime-resume.ts";
 import type { RestoreScopedRuntimeAccess } from "../sandbox-armada-access.ts";
 import {
+  adoptDockerRestoreForCleanup,
   failDockerStartup,
   pendingModalStopOutput,
   prepareResumeGeneration,
@@ -474,7 +475,7 @@ export function createResumeJob(options: {
       const caller: Caller = { userId: input.ownerId, orgs: [{ orgId: input.orgId, role: "member" }], via: "service" };
       const retry = () => ({ status: "retry", after: new Date(Date.now() + 1_000) }) satisfies JobResult;
       const target = (db: Sql, settled?: "done" | "failed") =>
-        readResumeBinding(db, job, input, resumeProof(input), settled);
+        readResumeBinding(db, job, input, resumeProof(input), key, settled);
       const current = await withJobLease(sql, job, target);
       const readTicket = async (saved: string, expected: string | null) => {
         const descriptor = JSON.parse(await decryptSecret(Buffer.from(saved, "hex"), key)) as Descriptor & {
@@ -490,7 +491,7 @@ export function createResumeJob(options: {
       if (current.startupFailure || current.restore_failure || current.cancelled || !(await context.canDispatch())) {
         if (current.ticket) {
           try {
-            await readTicket(current.ticket, current.machineId);
+            if (!current.fused) await readTicket(current.ticket, current.machineId);
           } catch {
             return unresolved();
           }
@@ -514,9 +515,24 @@ export function createResumeJob(options: {
               current.record_id !== final.record_id ||
               current.machineId !== final.machineId ||
               current.ticket !== final.ticket ||
+              current.fused?.replacement !== final.fused?.replacement ||
+              current.fused?.predecessor !== final.fused?.predecessor ||
+              current.fused?.machine !== final.fused?.machine ||
               current.restore_failure !== final.restore_failure ||
               current.startupFailure !== final.startupFailure ||
               (current.valid && !final.valid)
+            )
+              throw conflict();
+            if (
+              final.fused &&
+              !final.attached &&
+              !(await adoptDockerRestoreForCleanup(
+                tx,
+                id,
+                generation,
+                final.fused.predecessor,
+                final.fused.replacement,
+              ))
             )
               throw conflict();
             if (!current.startupFailure) {

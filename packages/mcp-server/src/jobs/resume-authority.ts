@@ -70,7 +70,8 @@ export async function resumeTicketMatches(tx: Sql, id: string, key: string, toke
 
 // WARNING: A revoked hash at the target epoch is settlement evidence only with the matching lifecycle transition.
 export function resumeStartupFailure() {
-  return `(select t.id::text from public.sandbox_transitions t
+  return `(select jsonb_build_object('id',t.id::text,'deferred',t.from_status='starting')
+    from public.sandbox_transitions t
     join public.sandbox_transitions admission on admission.sandbox_id=t.sandbox_id
       and admission.generation=t.generation and admission.id<t.id
       and admission.actor='resume_admission' and admission.code='runtime_resume_job_admitted'
@@ -78,12 +79,18 @@ export function resumeStartupFailure() {
     where t.sandbox_id=s.id and t.generation=j.generation and t.to_status='failed'
       and t.actor='lifecycle_runner' and t.code=any($15::text[])
       and not exists(select 1 from public.sandbox_transitions newer where newer.sandbox_id=s.id and newer.id>t.id)
-      and t.from_status in ('ready','running') and exists(
+      and ((t.from_status='starting' and s.docker_host_id is not null and not exists(
+        select 1 from public.sandbox_transitions prior where prior.sandbox_id=s.id and prior.id>admission.id and prior.id<t.id))
+        or (t.from_status in ('ready','running') and exists(
         select 1 from public.sandbox_transitions enrolled where enrolled.sandbox_id=s.id
           and enrolled.generation=j.generation and enrolled.id between admission.id and t.id
           and enrolled.actor='runtime_enrolment' and enrolled.code='runtime_enrolled'
-          and enrolled.from_status='starting' and enrolled.to_status='ready')
-      and a.outcome->>'accountId'=s.credential_id::text and a.outcome->>'accountVersion'=s.credential_version::text
+          and enrolled.from_status='starting' and enrolled.to_status='ready')))
+      and ${resumeReceiptMatches()})`;
+}
+
+export function resumeReceiptMatches() {
+  return `(a.outcome->>'accountId'=s.credential_id::text and a.outcome->>'accountVersion'=s.credential_version::text
       and a.outcome->>'actorEpoch' is not null
       and ($13 or exists(select 1 from public.account_turn_queue q
         where q.sandbox_id=s.id and q.request_id::text=$10 and q.org_id=s.org_id and q.owner_id=s.owner_id
