@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import type { SendResult } from "@armada/core/contract";
 import {
   ACCOUNT_WORKING_PREDICATE,
   accountCapacityModelSql,
@@ -13,6 +14,7 @@ import {
 } from "@armada/core/server";
 import { hasTemplatePause } from "./account-template-pause.ts";
 import { hasTemplateSteps } from "./account-template-turn.ts";
+import { dispatchTurn, requireSendResult, type TurnContext } from "./account-turn-execute.ts";
 import {
   IDLE_STOP_PENDING,
   LAUNCH_PENDING,
@@ -34,8 +36,20 @@ import { queuedPromptAliases } from "./queued-prompt-ids.ts";
 import { currentRequestId } from "./request-observability.ts";
 import type { RuntimeFollowupInput } from "./runtime-followup.ts";
 import { historicalRuntimeResumeReceipt } from "./runtime-resume-receipts.ts";
-import { sandboxControlRefusal } from "./sandbox-control-refusal.ts";
+import { checkSandboxControl, sandboxControlRefusal } from "./sandbox-control-refusal.ts";
 import { ToolError } from "./tool-error.ts";
+
+export async function admitTurn(
+  context: TurnContext & { accountTurns?: Pick<AccountTurnQueue, "accept"> },
+  input: RuntimeFollowupInput,
+) {
+  await checkSandboxControl(context, input.id, "send");
+  if (context.accountTurns) {
+    const accepted = await context.accountTurns.accept(context.caller, input);
+    if (accepted !== null) return accepted;
+  }
+  return dispatchTurn(context, input, "direct");
+}
 
 type Entry = {
   model: string | null;
@@ -383,7 +397,11 @@ export function createAccountTurnQueue(sql: Sql, key: string) {
       return saved;
     });
   }
-  async function accept(caller: Caller, input: RuntimeFollowupInput, { resumeOnly = false } = {}) {
+  const accept: (
+    caller: Caller,
+    input: RuntimeFollowupInput,
+    options?: { resumeOnly?: boolean },
+  ) => Promise<SendResult | null> = async (caller, input, { resumeOnly = false } = {}) => {
     const requestId = input.request_id?.toLowerCase() ?? randomUUID();
     const entry = await persist(
       caller,
@@ -399,7 +417,11 @@ export function createAccountTurnQueue(sql: Sql, key: string) {
     });
     if (!entry) return null;
     if ("historical" in entry) return entry.historical;
-    if (entry.result_enc) return JSON.parse(await decryptSecret(entry.result_enc, key));
+    if (entry.result_enc) {
+      const receipt: unknown = JSON.parse(await decryptSecret(entry.result_enc, key));
+      requireSendResult(receipt);
+      return receipt;
+    }
     if (entry.state === "failed" && entry.failure_reason === UNCERTAIN_DISPATCH_MESSAGE)
       throw new VaultError("conflict", "Dispatch receipt uncertain. Check status with the original request ID.");
     if (entry.state === "failed")
@@ -409,10 +431,10 @@ export function createAccountTurnQueue(sql: Sql, key: string) {
       requestId,
       promptId: requestId,
       conversationId: entry.conversation_id,
-      status: "queued" as const,
+      status: "queued",
       statusMessage: await waitingMessage(entry.account_id, input.id, entry.request_id),
     };
-  }
+  };
   return {
     accept,
     async acceptInitialLaunch(

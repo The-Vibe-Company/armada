@@ -2958,7 +2958,7 @@ test.each(["acknowledgement lost", "promptless takeover", "secret revoked", "san
     ]);
     if (scenario === "acknowledgement lost") {
       const [initial] = await turns();
-      const followUp = await sendFollowUp();
+      const followUp = sandboxOperations.sendPrompt.output.parse(await sendFollowUp());
       const { rows } = await db.query(
         "select request_id from account_turn_queue where sandbox_id=$1 order by sequence",
         [id],

@@ -19,6 +19,7 @@ import {
 } from "./account-turn-dispatch.ts";
 import { createAccountTurnQueue } from "./account-turn-queue.ts";
 import type { Caller } from "./caller.ts";
+import { createSqlData } from "./data.ts";
 import { createJobsRunner, type Job } from "./jobs/runner.ts";
 import { createJobsStore } from "./jobs/store.ts";
 import { currentRequestId, observeRequest } from "./request-observability.ts";
@@ -48,6 +49,7 @@ beforeAll(async () => {
   connection = new PGlite();
   await database().exec(`create table credentials(id uuid primary key,name text,max_agents int,version int,status text,expires_at timestamptz,scope text,owner_id uuid);
     create table orgs(id uuid primary key);
+    create table orchestrators(sandbox_id uuid);
     create table template_launch_requests(sandbox_id uuid,manifest jsonb,template_id uuid);
     create table launch_templates(id uuid primary key);
     create table account_api_budgets(id uuid,account_id uuid,template_id uuid,cap_usd numeric,frequency text,reset_anchor timestamptz);
@@ -210,6 +212,41 @@ function turnReceipt(input: RuntimeFollowupInput, promptId = input.request_id) {
     conversationId: "history",
     status: "running",
   } satisfies SendResult;
+}
+
+function sendFixture(actor = caller, turns = queue) {
+  const calls: string[] = [];
+  const unexpected = async () => {
+    throw new Error("Unexpected service call during admission");
+  };
+  const context: ToolContext = {
+    caller: actor,
+    provider: unexpected,
+    launchCredentials: { resolve: unexpected },
+    exposedSecrets: unexpected,
+    sleep: unexpected,
+    data: createSqlData(sql)(actor),
+    now: () => new Date(0),
+    accountTurns: {
+      ...turns,
+      async accept(...args) {
+        calls.push("accept");
+        return turns.accept(...args);
+      },
+    },
+    dockerControls: {
+      async invoke(_actor: Caller, name: string) {
+        calls.push(name);
+        return { handled: false as const };
+      },
+    },
+    async runtimeSend() {
+      calls.push("runtime");
+      throw new Error("Unexpected runtime delivery");
+    },
+    logError() {},
+  };
+  return { context, calls, send: (input: RuntimeFollowupInput) => callSharedTool(context, "send", { ...input }) };
 }
 
 function sharedRunner(send: DispatchTurn) {
@@ -452,7 +489,12 @@ test("a later shared claim cannot bypass the first eligible account receipt", as
   const first = ids[0]!;
   const later = ids[1]!;
   const requestId = requests[0]!;
-  for (const id of [first, later]) await queue.accept(caller, { id, request_id: requestId, prompt: "next" });
+  const { send, calls } = sendFixture();
+  for (const id of [first, later]) {
+    const result = await send({ id, request_id: requestId, prompt: "next" });
+    expect(sandboxOperations.sendPrompt.output.parse(result)).toMatchObject({ id, status: "queued" });
+  }
+  expect(calls).toEqual(["accept", "accept"]);
   await sql.query("update jobs set run_after='infinity' where sandbox_id=$1", [first]);
   const claim = await claimTurn(requestId);
   expect(claim.job.sandbox_id).toBe(later);
@@ -852,6 +894,83 @@ test("a shared successor cancelling an in-flight dispatch keeps the model charge
   await successor();
   expect(dispatched).toEqual([first.request_id, second.request_id]);
   expect(await queue.status(caller, second.id, second.request_id)).toEqual({ nativePromptId: "actual_next" });
+});
+
+test("send checks the selected organization and current visibility before queue acceptance", async () => {
+  const input = { id: ids[0]!, request_id: requests[0]!, prompt: "next" };
+  const outside = sendFixture({ ...caller, orgs: [{ orgId: ids[2]!, role: "member" }] });
+  await expect(outside.send(input)).rejects.toMatchObject({ code: "not_found" });
+  expect(outside.calls).toEqual([]);
+
+  const current = sendFixture();
+  await sql.query("delete from members where user_id=$1", [owner]);
+  try {
+    await expect(current.send(input)).rejects.toMatchObject({ code: "not_found" });
+    expect(current.calls).toEqual([]);
+  } finally {
+    await sql.query("insert into members values($1,$2,'member')", [org, owner]);
+  }
+});
+
+test("send refuses an unbound runtime and preserves terminal guidance before routing controls", async () => {
+  const input = { id: ids[0]!, request_id: requests[0]!, prompt: "next" };
+  const { send, context, calls } = sendFixture();
+  await sql.query("update sandboxes set provider='modal',credential_id=null where id=$1", [input.id]);
+  try {
+    await expect(send(input)).rejects.toMatchObject({ code: "credential_binding_required" });
+    await sql.query("update sandboxes set status='failed' where id=$1", [input.id]);
+    await expect(send(input)).rejects.toMatchObject({ code: "sandbox_terminal" });
+    await sql.query("update sandboxes set status='stopped',credential_id=$2 where id=$1", [input.id, account]);
+    await expect(callSharedTool(context, "steer", { id: input.id, text: "redirect" })).rejects.toMatchObject({
+      code: "sandbox_terminal",
+    });
+    expect(calls).toEqual([]);
+    expect(await send(input)).toMatchObject({ status: "queued" });
+    expect(calls).toEqual(["accept"]);
+  } finally {
+    await sql.query("update sandboxes set credential_id=$2 where id=$1", [input.id, account]);
+  }
+});
+
+test("send replay rechecks the credential version and actor epoch without direct delivery", async () => {
+  const input = { id: ids[0]!, request_id: requests[0]!, prompt: "next" };
+  const { send, calls } = sendFixture();
+  expect(await send(input)).toMatchObject({ status: "queued" });
+  await sql.query("update credentials set version=2 where id=$1", [account]);
+  try {
+    await expect(send(input)).rejects.toMatchObject({ code: "not_found" });
+  } finally {
+    await sql.query("update credentials set version=1 where id=$1", [account]);
+  }
+  await sql.query("update mcp_actor_epochs set epoch=2 where user_id=$1", [owner]);
+  await expect(send(input)).rejects.toMatchObject({ code: "conflict" });
+  expect(calls).toEqual(["accept", "accept", "accept"]);
+  expect((await sql.query("select request_id from account_turn_queue")).rows).toEqual([
+    { request_id: input.request_id },
+  ]);
+  expect(await admitClaimedAccountTurn(sql, await claimTurn(input.request_id))).toBeNull();
+  expect(await queue.status(caller, input.id, input.request_id)).toMatchObject({ failed: true });
+});
+
+test("a lost queue reply ends the send and identical replay finds the committed job", async () => {
+  const input = { id: ids[0]!, request_id: requests[0]!, prompt: "next" };
+  const interrupted = createAccountTurnQueue(
+    {
+      ...sql,
+      async transaction(work) {
+        await sql.transaction!(work);
+        throw new VaultError("unavailable", "Queue reply lost.");
+      },
+    },
+    btoa("x".repeat(32)),
+  );
+  const first = sendFixture(caller, interrupted);
+  await expect(first.send(input)).rejects.toMatchObject({ code: "dependency_unavailable" });
+  expect(first.calls).toEqual(["accept"]);
+  const retry = sendFixture();
+  expect(await retry.send(input)).toMatchObject({ status: "queued", requestId: input.request_id });
+  expect(retry.calls).toEqual(["accept"]);
+  expect((await sql.query("select kind from jobs")).rows).toEqual([{ kind: "turn_dispatch" }]);
 });
 
 test("a send ineligible for the account queue reaches Docker directly and still requires a complete receipt", async () => {
