@@ -1,13 +1,14 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { gzipSync } from "node:zlib";
 import { createMemoryAuthStore } from "@armada/auth";
-import { createSqlVaultStore, encryptSecret } from "@armada/core/server";
+import { createSqlVaultStore, encryptSecret, type Sql } from "@armada/core/server";
 import { dispatchControlCommand } from "../src/control.ts";
 import { createSqlData } from "../src/data.ts";
 import { createJobsStore } from "../src/jobs/store.ts";
 import { controlRoutes } from "../src/modules.ts";
 import { createRuntimeProvider, type RuntimeWorkProvider } from "../src/runtime-provider.ts";
-import { preserveBeforeStop, readWorkRecovery } from "../src/work-preservation.ts";
+import { transitionSandbox } from "../src/sandbox-lifecycle.ts";
+import { preserveBeforeStop, readWorkRecovery, replaceHostWorkRecovery } from "../src/work-preservation.ts";
 import { closeableFixture } from "./closeable.fixture.ts";
 import { reuseCollectorKeyPair } from "./fixtures/recovery-exec.ts";
 import { migratedDatabase } from "./migrated-database.ts";
@@ -45,7 +46,7 @@ beforeAll(fixture.setup);
 afterAll(fixture.close);
 const sharedDatabase = fixture.get;
 
-test("recovery authorizes a Docker archive without a golden, live host or provider", async () => {
+async function seedDockerRecovery(status: "failed" | "stopped" | "ready") {
   const { db, people } = sharedDatabase();
   const sql = bunLikeSql(db);
   const host = crypto.randomUUID(),
@@ -56,12 +57,14 @@ test("recovery authorizes a Docker archive without a golden, live host or provid
   await db.query(
     `insert into docker_hosts(id,org_id,owner_id,registration_expires_at,installation_id,hash)
        values($1,$2,$3,now()-interval '1 day',$4,$5)`,
-    [host, people.org, people.member, installation, "7".repeat(64)],
+    [host, people.org, people.member, installation, host.replaceAll("-", "").repeat(2)],
   );
-  await db.query(
+  const inserted = await db.query<{ generation: number }>(
     `insert into sandboxes(id,org_id,owner_id,provider,provider_sandbox_id,harness,status,
-       docker_host_id,docker_installation_id,docker_generation,docker_image,expires_at)
-       values($1,$2,$3,'docker',$4,'codex','failed',$5,$6,$7,$8,now()+interval '1 hour')`,
+       docker_host_id,docker_installation_id,docker_generation,docker_image,expires_at,stopped_at)
+       values($1,$2,$3,'docker',$4,'codex',$9::sandbox_status,$5,$6,$7,$8,now()+interval '1 hour',
+         case when $9='stopped' then now() end)
+       returning lifecycle_generation::int as generation`,
     [
       id,
       people.org,
@@ -71,14 +74,96 @@ test("recovery authorizes a Docker archive without a golden, live host or provid
       installation,
       generation,
       `ubuntu@sha256:${"a".repeat(64)}`,
+      status,
     ],
   );
   const archive = Buffer.from("sample").toString("base64");
+  const encrypted = await encryptSecret(archive, ENCRYPTION_KEY);
   await db.query("insert into sandbox_work_recovery(id,sandbox_id,archive_enc) values($1,$2,$3)", [
     recoveryId,
     id,
-    await encryptSecret(archive, ENCRYPTION_KEY),
+    encrypted,
   ]);
+  const query = `select s.status,r.id,r.archive_enc from sandboxes s
+    left join sandbox_work_recovery r on r.sandbox_id=s.id where s.id=$1`;
+  const state = async (connection = sql) => (await connection.query(query, [id])).rows;
+  const openSnapshot = async (tx: Sql) => {
+    await tx.query(`declare prior_recovery cursor for ${query}`, [id]);
+    return async () => (await tx.query("fetch all from prior_recovery")).rows;
+  };
+  const before = [{ status, id: recoveryId, archive_enc: encrypted }];
+  return {
+    db,
+    sql,
+    people,
+    id,
+    archive,
+    recoveryId,
+    generation: inserted.rows[0]!.generation,
+    before,
+    state,
+    openSnapshot,
+  };
+}
+
+test("a conflicting deletion keeps recovery and an applied deletion purges it only on commit", async () => {
+  const { sql, id, generation, before, state, openSnapshot } = await seedDockerRecovery("stopped");
+  const remove = (tx: Sql, expectedGeneration: number) =>
+    transitionSandbox(tx, {
+      sandboxId: id,
+      expectedGeneration,
+      fromStates: ["stopped", "failed"],
+      toState: "deleted",
+      actor: "delete_job",
+      code: "docker_delete_completed",
+      effects: [],
+    });
+  const deleted = [{ status: "deleted", id: null, archive_enc: null }];
+  expect(await sql.transaction!((tx) => remove(tx, generation + 1))).toEqual({ kind: "conflict" });
+  expect(await state()).toEqual(before);
+  await expect(
+    sql.transaction!(async (tx) => {
+      const readSnapshot = await openSnapshot(tx);
+      expect(await remove(tx, generation)).toEqual({ kind: "applied", generation });
+      expect(await state(tx)).toEqual(deleted);
+      expect(await readSnapshot()).toEqual(before);
+      throw new Error("interrupted after deletion");
+    }),
+  ).rejects.toThrow("interrupted after deletion");
+  expect(await state()).toEqual(before);
+  expect(await sql.transaction!((tx) => remove(tx, generation))).toEqual({ kind: "applied", generation });
+  expect(await state()).toEqual(deleted);
+});
+
+test("host replacement rolls back between removal and insertion and publishes only on commit", async () => {
+  const { sql, id, before, state, openSnapshot } = await seedDockerRecovery("ready");
+  const next = await encryptSecret(Buffer.from("replacement").toString("base64"), ENCRYPTION_KEY);
+  await expect(
+    sql.transaction!(async (tx) => {
+      const interrupted: Sql = {
+        async query<T>(statement: string, params?: unknown[]) {
+          if (statement.includes("insert into public.sandbox_work_recovery")) {
+            expect(await state(tx)).toEqual([{ status: "ready", id: null, archive_enc: null }]);
+            throw new Error("interrupted after removal");
+          }
+          return tx.query<T>(statement, params);
+        },
+      };
+      await replaceHostWorkRecovery(interrupted, id, next);
+    }),
+  ).rejects.toThrow("interrupted after removal");
+  expect(await state()).toEqual(before);
+  const saved = await sql.transaction!(async (tx) => {
+    const readSnapshot = await openSnapshot(tx);
+    const result = await replaceHostWorkRecovery(tx, id, next);
+    expect(await readSnapshot()).toEqual(before);
+    return result;
+  });
+  expect(await state()).toEqual([{ status: "ready", id: saved.recovery_id, archive_enc: next }]);
+});
+
+test("recovery authorizes a Docker archive without a golden, live host or provider", async () => {
+  const { db, people, sql, id, recoveryId, archive } = await seedDockerRecovery("failed");
   const options = {
     authStore: createMemoryAuthStore(),
     store: createSqlVaultStore(sql),

@@ -67,7 +67,6 @@ import { SANDBOX_DELETION_MANAGED, SANDBOX_VISIBLE } from "./sandbox-visibility.
 import { type StopRefusalEvidence, stopRefusalEvidence } from "./stop-refusal-evidence.ts";
 import { INTERRUPTED_LAUNCH_REASON, isFailedModalLaunch, MODAL_LAUNCH_FAILURE } from "./turns.ts";
 import { deferTransactionWake, eventFeedWakeKey, runtimeWakes } from "./wake-bus.ts";
-import { purgeWorkRecovery } from "./work-preservation.ts";
 
 export type DockerSandboxRow = {
   id: string;
@@ -412,6 +411,10 @@ export function recordWorkRecovery(
     select $7::uuid,id,$8::bytea from accepted returning id`,
     [id, ...fence, stopToken, note, recoveryId, encrypted],
   );
+}
+
+export async function purgeWorkRecovery(tx: Sql, id: string) {
+  await tx.query("delete from public.sandbox_work_recovery where sandbox_id=$1", [id]);
 }
 
 export function recordCleanWork(sql: Sql, id: string, fence: StopFence, stopToken: string | null) {

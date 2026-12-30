@@ -13,6 +13,7 @@ import type { RuntimeWorkProvider } from "./runtime-provider.ts";
 import {
   COMPLETE_PRESERVATION,
   NOTE_FENCE,
+  purgeWorkRecovery,
   recordCleanWork,
   recordWorkRecovery,
   STOP_EPOCH,
@@ -368,10 +369,6 @@ async function captureAndStore(
       );
   }
   return "pending";
-}
-
-export async function purgeWorkRecovery(sql: Sql, id: string) {
-  await sql.query("delete from public.sandbox_work_recovery where sandbox_id=$1", [id]);
 }
 
 export async function replaceHostWorkRecovery(tx: Sql, id: string, encrypted: Uint8Array) {
