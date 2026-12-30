@@ -460,3 +460,7 @@ export async function retainedModalFixture(sql: Sql, id: string) {
     return { sandboxId: id, generation, machineId: "replacement" };
   };
 }
+
+export function restoredModalInfo(id: string) {
+  return { id, physicalGeneration: "8", state: "ready", expiresAt: new Date(Date.now() + 86_400_000) };
+}

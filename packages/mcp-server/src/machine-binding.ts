@@ -14,6 +14,7 @@ import {
   lockLaunchCleanupBinding,
   modalLaunchPayload,
 } from "./jobs/modal-launch.ts";
+import type { Payload as ResumePayload } from "./jobs/resume.ts";
 import { resumeDispatchAuthority, resumeOwnerAuthority } from "./jobs/resume-authority.ts";
 import type { Job, JobKind, JobResult, JobStore } from "./jobs/runner.ts";
 import { withJobLease } from "./jobs/store.ts";
@@ -136,14 +137,7 @@ export async function lockResumeBinding(tx: Sql, expected: ResumeTarget) {
 export async function readResumeBinding(
   db: Sql,
   job: Job,
-  input: {
-    ownerId: string;
-    orgId: string;
-    requestId: string;
-    boatMachineId?: string;
-    withoutPrompt?: true;
-    retainedWorkspace?: true;
-  },
+  input: ResumePayload,
   proof: { epoch: string; target: string; watermark: number },
   settled?: "done" | "failed",
 ) {
@@ -181,7 +175,8 @@ export async function readResumeBinding(
     source_generation: number;
     image_valid: boolean;
     active_machine: string | null;
-    source: unknown;
+    source: string;
+    live: boolean;
   }>(
     `select s.provider,s.provider_sandbox_id as record_id,s.boat_runtime,s.runtime_transport,
        s.docker_host_id as host_id,s.docker_installation_id as installation,
@@ -198,14 +193,15 @@ export async function readResumeBinding(
        j.outcome->>'bootstrap_ticket_enc' as ticket,
        case when r.lifecycle_generation=j.generation and r.enrolment_expires_at>clock_timestamp() then r.enrolment_hash end as pending_hash,
        r.lifecycle_generation=j.generation and r.runtime_hash is not null and r.epoch::text=$11::jsonb->>'target' as enrolled,
+       ${liveRuntime("r", "s")} as live,
        ((r.runtime_hash is null and (r.epoch+1)::text=$11::jsonb->>'target' and r.lifecycle_generation<=j.generation)
-         or (${liveRuntime("r", "s")} and r.epoch::text=$11::jsonb->>'target'))
+         or (r.runtime_hash is not null and r.lifecycle_generation=j.generation and r.epoch::text=$11::jsonb->>'target'))
          and ($14::boolean or exists(select 1 from public.runtime_checkpoints c where c.sandbox_id=s.id
            and c.epoch::text=$11::jsonb->>'epoch' and c.watermark::text=$11::jsonb->>'watermark' and c.completed_at is not null))
          as source_valid,
        jsonb_build_array(s.provider,s.docker_host_id,s.docker_installation_id,
          case when s.docker_host_id is null then s.provider_sandbox_id end,m.scope,m.record->'runtimeCheckpoint',
-         m.record->'recoveryImageId',a.outcome->'actorEpoch',a.outcome->'accountId',a.outcome->'accountVersion',j.deadline_at) as source,
+         m.record->'recoveryImageId',a.outcome->'actorEpoch',a.outcome->'accountId',a.outcome->'accountVersion',j.deadline_at)::text as source,
        m.record->>'recoveryImageId' as image,m.record#>>'{runtimeCheckpoint,physicalId}' as source_machine,
        (m.record#>>'{runtimeCheckpoint,generation}')::int as source_generation,
        m.record#>>'{info,id}'=s.provider_sandbox_id and m.record->>'commonRuntime'='true'

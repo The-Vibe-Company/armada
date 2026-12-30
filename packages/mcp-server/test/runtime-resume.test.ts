@@ -23,6 +23,7 @@ import { archivedBoat, runBoatStop } from "./boat-stop.fixture.ts";
 import { rowOnlyDatabase } from "./row-only-database.ts";
 import {
   configureRuntimeFixture,
+  restoredModalInfo,
   retainedModalFixture,
   runtimeFixture,
   scopedRuntimeFixture,
@@ -455,12 +456,7 @@ describe.each(["boat", "modal"] as const)("%s resume job", (placement) => {
       async provider() {
         return {
           async get() {
-            return {
-              id: f.row.providerSandboxId,
-              physicalGeneration: "8",
-              state: "ready",
-              expiresAt: new Date(Date.now() + 86_400_000),
-            };
+            return restoredModalInfo(f.row.providerSandboxId);
           },
           async runtimeResumeMachine({ sandboxId, generation, checkpoint, ticket }) {
             expect(checkpoint).toMatchObject(restore);
@@ -733,17 +729,16 @@ describe.each(["boat", "modal"] as const)("%s resume job", (placement) => {
   });
 });
 
+const interruptedRestore = ["lost lease", "generation", "rotation", "cancel", "unknown restore", "unknown owner"];
 const interruptions = [
   "enrolment",
   "expired ACK",
+  "exhausted conflict",
+  "exhausted missing proof",
+  "exhausted missing record",
   "replacement at settlement",
   "rotation at settlement",
-  "lost lease",
-  "generation",
-  "rotation",
-  "cancel",
-  "unknown restore",
-  "unknown owner",
+  ...interruptedRestore,
   "lost bootstrap reply",
   "replacement before enrolment",
 ];
@@ -778,12 +773,7 @@ test.each(interruptions)("Modal resume reconciles %s against the bound machine",
     async provider() {
       providerCalls++;
       return {
-        get: async () => ({
-          id: f.row.providerSandboxId,
-          physicalGeneration: "8",
-          state: "ready",
-          expiresAt: new Date(Date.now() + 86_400_000),
-        }),
+        get: async () => restoredModalInfo(f.row.providerSandboxId),
         async runtimeResumeMachine({ sandboxId, generation, ticket }) {
           return {
             predecessor: { sandboxId, generation: generation - 1, kind: "image", ref: "retained" },
@@ -867,27 +857,36 @@ test.each(interruptions)("Modal resume reconciles %s against the bound machine",
     return result.status;
   };
 
+  if (cut.startsWith("exhausted")) {
+    if (cut.endsWith("record")) await f.sql.query("delete from modal_machines");
+    await f.sql.query(
+      `update jobs set attempts=max_attempts,deadline_at=now(),
+      outcome=case $1::text when 'exhausted conflict' then jsonb_set(outcome,'{checkpoint,target}','"99"')
+        when 'exhausted missing proof' then outcome-'checkpoint' else outcome end where kind='resume'`,
+      [cut],
+    );
+    expect(await take()).toBe("retry");
+    const proof = cut.endsWith("conflict") ? "99" : cut.endsWith("record") ? "2" : null;
+    const { rows } =
+      await f.sql.query(`select state, attempts>max_attempts as spent, outcome#>>'{checkpoint,target}' as proof,
+      run_after>=deadline_at+interval '30 seconds' as delayed from jobs where kind='resume'`);
+    expect(rows).toEqual([{ state: "queued", spent: true, proof, delayed: true }]);
+    expect(providerCalls).toBe(0);
+    return;
+  }
   if (cut === "unknown owner") await f.sql.query("update modal_machines set owner_id=$1", [f.people.member]);
   const due = () =>
     f.sql.query("update jobs set run_after='-infinity' where sandbox_id=$1 and kind='resume'", [f.row.id]);
   expect(await take()).toBe("retry");
-  if (["lost lease", "generation", "rotation", "cancel", "unknown restore", "unknown owner"].includes(cut)) {
+  if (interruptedRestore.includes(cut)) {
     expect(bootstrapCalls).toBe(0);
     expect(resumeCalls).toBe(cut === "unknown owner" ? 0 : 1);
-    expect(
-      (
-        await f.sql.query(
-          `select record->>'recoveryImageId' as image,record#>>'{runtimeCheckpoint,physicalId}' as source from modal_machines`,
-        )
-      ).rows,
-    ).toEqual([{ image: "retained", source: "source" }]);
-    expect(
-      (
-        await f.sql.query(
-          "select 1 from jobs where kind='resume' and (state='done' or outcome ? 'bootstrap_ticket_enc')",
-        )
-      ).rows,
-    ).toEqual([]);
+    const { rows } = await f.sql.query(
+      `select record->>'recoveryImageId' as image,record#>>'{runtimeCheckpoint,physicalId}' as source,
+       state,outcome ? 'bootstrap_ticket_enc' as ticket from modal_machines cross join jobs where kind='resume'`,
+    );
+    const state = ["lost lease", "generation"].includes(cut) ? "leased" : "queued";
+    expect(rows).toEqual([{ image: "retained", source: "source", state, ticket: false }]);
     return;
   }
   if (cut === "lost bootstrap reply") {

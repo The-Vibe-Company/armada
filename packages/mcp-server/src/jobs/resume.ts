@@ -1,5 +1,4 @@
 import { createHash } from "node:crypto";
-import { isDeepStrictEqual } from "node:util";
 import {
   DOCKER_LAUNCH_FAILURE_MESSAGES,
   DockerRetentionEnded,
@@ -66,7 +65,7 @@ import {
   withJobLease,
 } from "./store.ts";
 
-type Payload = {
+export type Payload = {
   ownerId: string;
   orgId: string;
   requestId: string;
@@ -477,11 +476,10 @@ export function createResumeJob(options: {
       const target = (db: Sql, settled?: "done" | "failed") =>
         readResumeBinding(db, job, input, resumeProof(input), settled);
       const current = await withJobLease(sql, job, target);
-      if (!current) return { ...retry(), unattempted: true };
+      if (!current || (!current.valid && !current.restore_failure))
+        return { status: "retry", after: new Date(Date.now() + 30_000) };
       const sameSource = (next: typeof current | undefined) =>
-        next &&
-        isDeepStrictEqual(current.source, next.source) &&
-        (!current.machineId || current.machineId === next.machineId);
+        next?.source === current.source && (!current.machineId || current.machineId === next.machineId);
       if (current.restore_failure || current.cancelled || !(await context.canDispatch())) {
         return {
           status: "fail",
@@ -513,7 +511,7 @@ export function createResumeJob(options: {
         };
       }
       const adapter = adapters[current.provider];
-      if (!current.valid || !(adapter.disk || adapter.image || adapter.host)) return retry();
+      if (!(adapter.disk || adapter.image || adapter.host)) return retry();
       const signal = AbortSignal.any([
         context.signal,
         AbortSignal.timeout(Math.max(1, new Date(current.deadline_at).getTime() - Date.now())),
@@ -536,7 +534,7 @@ export function createResumeJob(options: {
           next.restore_failure ||
           (machineId && next.machineId !== machineId) ||
           (!machineId && current.docker && current.record_id !== next.record_id) ||
-          (publishing && (!next.enrolled || !machineId)) ||
+          (publishing && (!next.live || !next.enrolled || !machineId)) ||
           (!settled && !(await context.canDispatch(db)))
         )
           throw conflict();

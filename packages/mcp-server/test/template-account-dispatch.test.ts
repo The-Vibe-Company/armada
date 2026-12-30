@@ -5,7 +5,7 @@ import { createTemplatePause } from "../src/account-template-pause.ts";
 import { createTurnDispatchJob } from "../src/account-turn-dispatch.ts";
 import { createResumeJob } from "../src/jobs/resume.ts";
 import { rowOnlyDatabase } from "./row-only-database.ts";
-import { configureRuntimeFixture, retainedModalFixture } from "./runtime.fixture.ts";
+import { configureRuntimeFixture, restoredModalInfo, retainedModalFixture } from "./runtime.fixture.ts";
 import { runClaimedStop } from "./stop-job.fixture.ts";
 import { ENCRYPTION_KEY, PUBLIC_URL } from "./support.ts";
 import { templateTurnFixture } from "./template-turn.fixture.ts";
@@ -100,12 +100,7 @@ test("a message held behind a turn checkpoints once, resumes its conversation on
       async provider() {
         return {
           async get() {
-            return {
-              id: row.providerSandboxId,
-              physicalGeneration: "8",
-              state: "ready",
-              expiresAt: new Date(Date.now() + 86_400_000),
-            };
+            return restoredModalInfo(row.providerSandboxId);
           },
           async runtimeResumeMachine({ sandboxId, generation, ticket }) {
             return {
