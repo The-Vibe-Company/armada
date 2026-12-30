@@ -47,7 +47,9 @@ The SDK validates each `SendResult` against the published send response schema. 
 | Wrong turn | A complete receipt for another sandbox or a different supplied request ID produces `unknown_response`. |
 | Unreadable body | A connection failure while reading a successful response produces `transport_error` with status `0`. |
 
-For each unconfirmed success above, `ArmadaError.outcomeUnknown` is `true`. The SDK never resends the prompt automatically. Check sandbox status and logs before deciding whether to replay it.
+`steer` validates the published `SteerResult` for the requested sandbox, ignoring UUID case. Both `in-place` and `restart` delivery require `promptId`, `conversationId` and a `mode` field. The mode can be a string or `null`. A different sandbox, missing field or malformed receipt produces `unknown_response`. An unreadable success produces `transport_error` with status `0`.
+
+For either operation, an unconfirmed success sets `ArmadaError.outcomeUnknown` to `true`. The SDK never retries either mutation automatically. Check sandbox status and logs before deciding whether to replay it.
 
 `send` to a Docker sandbox uses the shared `SendInput`. For Docker, `model` and `reasoning_effort` are refused with `invalid_request` before anything is queued, because a Docker sandbox keeps the model and effort chosen at launch. The prompt is queued durably under `request_id`, a lowercase UUID: supply one to retry uncertain delivery with the same `request_id` and identical input, and use a new one for a new turn. When `request_id` is omitted the server generates one (the receipt's `requestId`), so a retry without it queues the prompt again; a caller-supplied key is required for a safe replay.
 
@@ -71,7 +73,7 @@ default. Pass `cursor` into the next call. The request timeout bounds `follow`.
 
 `ArmadaError` exposes a typed `code`, HTTP `status`, optional original `serverCode`, `outcomeUnknown`, and `retryAfterSeconds` when the server asked for a delay. Recognized server codes come from the operation contract and shared API failures. Codes with a dedicated help message use the core’s safe text. Unknown codes are preserved separately; untrusted server messages and details never enter errors. A transport failure (including a connection that fails or times out while a successful response body is being read) is `transport_error`; a successful JSON endpoint response that is not a JSON object is `unknown_response`. A transport failure or server failure during a mutation can mean the operation was accepted: inspect status/receipts before retrying.
 
-The optional `ArmadaError.requestId` is a string for tracing a single HTTP request with support. It comes only from a single lowercase UUID in the response's `X-Request-Id` header. A missing or malformed header leaves it undefined. Keep the original send `request_id` separately for replay. Never substitute the HTTP correlation ID for it.
+The optional `ArmadaError.requestId` is a string for tracing a single HTTP request with support. It comes only from a single lowercase UUID in the response's `X-Request-Id` header. A missing or malformed header leaves it undefined. Keep the original `request_id` for send or runtime steer separately for replay. Never substitute the HTTP correlation ID for it.
 
 New API work can be refused with `budget_exhausted` when either the account or template limit has been reached, `budget_unavailable` for an invalid budget period or `pricing_unknown` when model pricing or recorded usage is incomplete. These are definite admission refusals (HTTP 409). Review the budget in the dashboard or select an eligible subscription.
 

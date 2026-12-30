@@ -15,6 +15,7 @@ import {
   type DockerLaunchInput,
   type SandboxStatus,
   type SendResult,
+  type SteerResult,
   verifyWebhookSignature,
 } from "../src/index.ts";
 
@@ -115,6 +116,7 @@ const direct = {
 const queued = {
   ...direct,
   requestId: sendInput.request_id,
+  promptId: sendInput.request_id,
   status: "queued",
   statusMessage: "Waiting",
 } satisfies SendResult;
@@ -128,6 +130,11 @@ test.each([
   ["queued with a generated request ID", { id: sendInput.id, prompt: sendInput.prompt }, queued],
   ["queued without a request ID", sendInput, { ...direct, status: "queued" }],
   ["direct without a request ID", sendInput, direct],
+  [
+    "direct with the original request ID",
+    { ...sendInput, request_id: sendInput.request_id.toUpperCase() },
+    { ...direct, requestId: sendInput.request_id.toUpperCase() },
+  ],
   [
     "direct with runtime evidence",
     sendInput,
@@ -169,24 +176,75 @@ test.each([
   expect(inspect(error)).not.toContain("private");
 });
 
+const steerInput = { id: sendInput.id, text: "Redirect", request_id: sendInput.request_id };
+const steerReceipt = {
+  id: steerInput.id,
+  promptId: "native",
+  conversationId: "thread",
+  delivery: "in-place",
+  mode: "steer",
+} satisfies SteerResult;
+
 test.each([
-  ["truncated JSON", "unknown_response", 200],
-  ["unreadable body", "transport_error", 0],
-] as const)("send preserves uncertainty and HTTP correlation on %s", async (_, code, status) => {
-  const fetch = mock(async () => {
-    const body =
-      code === "transport_error"
-        ? new ReadableStream({ start: (controller) => controller.error(new TypeError("connection reset")) })
-        : "{";
-    return new Response(body, { headers: { "X-Request-Id": httpId } });
+  ["ordinary direct", { id: steerInput.id, text: steerInput.text }, steerReceipt],
+  [
+    "remapped prompt with normalized sandbox ID",
+    { ...steerInput, id: steerInput.id.toUpperCase() },
+    { ...steerReceipt, promptId: steerInput.request_id, delivery: "restart", mode: null },
+  ],
+] as const)("steer accepts %s and preserves the wire input", async (_, input, receipt) => {
+  const fetch = mock(async (_url: string | URL | Request, init?: RequestInit) => {
+    expect(JSON.parse(String(init?.body))).toEqual(input);
+    return Response.json({ ...receipt, extra: "ignored" });
   });
-  const client = new Armada({ token: "test", fetch, readRetries: 3 });
-  await expect(client.send(sendInput)).rejects.toMatchObject({ code, status, outcomeUnknown: true, requestId: httpId });
+  expect(await new Armada({ token: "test", fetch }).steer(input)).toEqual(receipt);
   expect(fetch).toHaveBeenCalledTimes(1);
 });
 
 test.each([
+  ["another sandbox", { ...steerReceipt, id: sendInput.request_id }],
+  ["a remapped prompt for another sandbox", { ...steerReceipt, id: httpId, promptId: steerInput.request_id }],
+  ["missing sandbox", { ...steerReceipt, id: undefined }],
+  ["missing prompt", { ...steerReceipt, promptId: undefined }],
+  ["missing conversation", { ...steerReceipt, conversationId: undefined }],
+  ["missing mode", { ...steerReceipt, mode: undefined }],
+  ["invalid mode", { ...steerReceipt, mode: false }],
+  ["missing delivery", { ...steerReceipt, delivery: undefined }],
+  ["invalid delivery", { ...steerReceipt, delivery: "queued" }],
+] as const)("steer treats %s as unconfirmed without retrying", async (_, receipt) => {
+  const fetch = mock(async () => Response.json(receipt, { headers: { "X-Request-Id": httpId } }));
+  const client = new Armada({ token: "test", fetch, readRetries: 3 });
+  await expect(client.steer(steerInput)).rejects.toMatchObject({
+    code: "unknown_response",
+    status: 200,
+    outcomeUnknown: true,
+    requestId: httpId,
+  });
+  expect(fetch).toHaveBeenCalledTimes(1);
+});
+
+for (const operation of ["send", "steer"] as const) {
+  test.each([
+    ["truncated JSON", "unknown_response", 200],
+    ["unreadable body", "transport_error", 0],
+  ] as const)(`${operation} preserves uncertainty and HTTP correlation on %s`, async (_, code, status) => {
+    const fetch = mock(async () => {
+      const body =
+        code === "transport_error"
+          ? new ReadableStream({ start: (controller) => controller.error(new TypeError("connection reset")) })
+          : "{";
+      return new Response(body, { headers: { "X-Request-Id": httpId } });
+    });
+    const client = new Armada({ token: "test", fetch, readRetries: 3 });
+    const result = operation === "send" ? client.send(sendInput) : client.steer(steerInput);
+    await expect(result).rejects.toMatchObject({ code, status, outcomeUnknown: true, requestId: httpId });
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+}
+
+test.each([
   ["a server UUID", httpId, httpId],
+  ["uppercase UUID", httpId.toUpperCase(), undefined],
   ["untrusted text", "private proxy text", undefined],
   ["multiple IDs", `${httpId}, ${httpId}`, undefined],
   ["no HTTP ID", undefined, undefined],
@@ -214,6 +272,17 @@ test.each([
   const client = new Armada({ token: "test", fetch, readRetries: 3 });
   await expect(client.send(sendInput)).rejects.toMatchObject({ code, status, outcomeUnknown, requestId: httpId });
   expect(fetch).toHaveBeenCalledTimes(1);
+});
+
+test("steer preserves a definite refusal without trusting a proxy header or retrying", async () => {
+  const fetch = mock(async () =>
+    Response.json({ error: { code: "no_running_turn" } }, { status: 409, headers: { "X-Request-Id": "private" } }),
+  );
+  const client = new Armada({ token: "test", fetch, readRetries: 3 });
+  const error = await client.steer(steerInput).catch((e: unknown) => e);
+  expect(fetch).toHaveBeenCalledTimes(1);
+  expect(error).toMatchObject({ code: "no_running_turn", status: 409, outcomeUnknown: false });
+  expect(error).not.toHaveProperty("requestId");
 });
 
 test("service-token methods use the REST routes and preserve wire field names", async () => {

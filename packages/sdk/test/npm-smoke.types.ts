@@ -22,6 +22,7 @@ import {
   type SaveWorkResult,
   type SendInput,
   type SendResult,
+  type SteerResult,
   type StopInput,
   type StopResult,
   type UpdateDurableAgentImageRequest,
@@ -82,6 +83,7 @@ export type LogsOutputContract = Assert<Equal<Awaited<ReturnType<Armada["logs"]>
 
 export type SendInputContract = Assert<Equal<Extract<"conversationId" | "conversation_id", keyof SendInput>, never>>;
 export type SendReceipt = Assert<Equal<Awaited<ReturnType<Armada["send"]>>, SendResult>>;
+export type SteerReceipt = Assert<Equal<Awaited<ReturnType<Armada["steer"]>>, SteerResult>>;
 export type HttpRequestId = Assert<Equal<Pick<ArmadaError, "requestId">, { readonly requestId?: string }>>;
 
 type FullLaunchResult = Exclude<LaunchResult, ModalLaunchReceipt>;

@@ -352,7 +352,17 @@ export class Armada {
     return this.#sandboxes.interrupt<InterruptResult>(input, options);
   }
   steer(input: SteerInput, options?: RequestOptions) {
-    return this.#sandboxes.steer<SteerResult>(input, options);
+    const { route, readOnly, output } = sandboxOperations.steerSandbox;
+    const { id } = input;
+    return this.requestJson<SteerResult>(
+      route.path,
+      () => jsonPost(input),
+      readOnly,
+      options,
+      undefined,
+      output,
+      (receipt) => receipt.id.toLowerCase() === id.toLowerCase(),
+    );
   }
   exec(input: ExecInput, options?: RequestOptions) {
     return this.#sandboxes.exec<ExecResult>(
