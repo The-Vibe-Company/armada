@@ -5,14 +5,14 @@ import {
   type TemplateService,
   VaultError,
 } from "@armada/core/server";
-import type { ControlOptions } from "./control.ts";
+import type { ControlOptions } from "./control-options.ts";
 import type { DataSource } from "./data.ts";
-import { launchTemplate, templateRuntime } from "./launch-control.ts";
 import { observeRoutinePrompt } from "./routine-observer.ts";
+import { launchTemplate, type TemplateLaunchOptions, templateRuntime } from "./template-launch.ts";
 
 interface ServerRoutineOptions {
   sql: Sql;
-  control: Parameters<typeof templateRuntime>[0] & Pick<ControlOptions, "dockerControls" | "accountTurns">;
+  control: TemplateLaunchOptions & Pick<ControlOptions, "dockerControls" | "accountTurns">;
   templates: TemplateService;
   providers: ProviderRegistry;
   data: DataSource;
@@ -55,7 +55,7 @@ export function createServerRoutineScheduler({ sql, control, templates, provider
       const caller = { userId: actor.userId, orgs: [{ orgId, role: member.role }], via: "service" as const };
       const runtime = templateRuntime(control, caller);
       if (!runtime) throw new VaultError("unavailable", "Routine launch runtime unavailable.");
-      const authorize = async (tx: Sql = sql) => {
+      const authorize = async (tx: Sql) => {
         const grant = (
           await tx.query(
             `select m.user_id from public.routine_runs run

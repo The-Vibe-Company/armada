@@ -1,6 +1,6 @@
 import { VaultError } from "@armada/core/server";
-import { templateRuntime } from "./launch-control.ts";
 import { type ControlRouteContext, defineRoutes } from "./routes.ts";
+import { templateRuntime } from "./template-launch.ts";
 
 function command(operation: string) {
   return ({ caller, body, options }: ControlRouteContext) => {

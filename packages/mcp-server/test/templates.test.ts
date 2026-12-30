@@ -14,9 +14,10 @@ import {
   type TemplateRuntime,
 } from "@armada/core/server";
 import { resetMigratedDatabaseRows } from "../../../scripts/test-support/migrated-database.ts";
-import { type ControlOptions, handleControlRequest, templateRuntime } from "../src/control.ts";
+import { type ControlOptions, handleControlRequest } from "../src/control.ts";
 import { createSqlData } from "../src/data.ts";
 import { launchCredentials } from "../src/launch-credentials.ts";
+import { templateRuntime } from "../src/template-launch.ts";
 import { enrolledLaunchPolicy } from "./launch-runtime.fixture.ts";
 import { useMigratedDatabase } from "./migrated-database.ts";
 import { modalAdmissionFixture } from "./modal-admission.fixture.ts";

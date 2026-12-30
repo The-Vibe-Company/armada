@@ -102,5 +102,3 @@ export { authenticatedControlCaller } from "./control-caller.ts";
 export { controlOptionsFromEnv } from "./control-config.ts";
 
 export type { GoldenJson } from "./golden-control.ts";
-
-export { templateRuntime } from "./launch-control.ts";
