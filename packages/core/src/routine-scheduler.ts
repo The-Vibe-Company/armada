@@ -2,6 +2,7 @@ import type { ApplicationVaultActor } from "./application-vault.ts";
 import type { Sql } from "./golden-store.ts";
 import { advanceRoutineSchedule, parseRoutineSchedule } from "./routine-schedule.ts";
 import { routineLaunchRefusal } from "./routines.ts";
+import { TemplateLaunchRefusal } from "./template-refusal.ts";
 import { VaultError } from "./vault-error.ts";
 
 export interface RoutineLaunchAdmission {
@@ -204,8 +205,7 @@ export function createRoutineScheduler(sql: Sql, runtime: RoutineSchedulerRuntim
         undefined,
         signal.aborted ? "launch_uncertain" : "launch_failed",
         !signal.aborted && error instanceof VaultError
-          ? (routineLaunchRefusal(/^Template launch refused: ([a-z_]+)\.$/.exec(error.message)?.[1]) ??
-              routineLaunchRefusal(error.code))
+          ? ((error instanceof TemplateLaunchRefusal ? routineLaunchRefusal(error.reason) : null) ?? error.code)
           : null,
       );
     }

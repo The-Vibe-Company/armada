@@ -12,13 +12,13 @@ import type { LaunchOptions, LaunchRequest, LaunchStores } from "./golden-launch
 import { GOLDEN_SELECT, type GoldenRow, mapGoldenRow, type Sql } from "./golden-store.ts";
 import { isHarness, METERED_CREDENTIAL_KINDS, runtimeHarnessSupported } from "./harnesses.ts";
 import { LaunchError } from "./launch-error.ts";
-import { assertLaunchSecretBindings, LaunchSecretRefusal, resolveLaunchSecrets } from "./launch-secrets.ts";
+import { assertLaunchSecretBindings, resolveLaunchSecrets } from "./launch-secrets.ts";
 import { resolveLaunchVariables } from "./launch-variables.ts";
 import { capabilities } from "./machine-capabilities.ts";
 import { parseMachineSize } from "./machine-size.ts";
 import { MAX_MCP_CONNECTIONS } from "./mcp-launch-selection.ts";
 import { resolveModelChoice } from "./models.ts";
-import { PRIVATE_SKILL_FAILURES } from "./private-skill-error.ts";
+import { PRIVATE_SKILL_FAILURES, type PrivateSkillFailure } from "./private-skill-error.ts";
 import { parseReadableVariableBindings, validateReadableVariables } from "./readable-variables.ts";
 import { isExternalRef } from "./sandbox.ts";
 import { isSandboxPlacementProvider } from "./sandbox-provider.ts";
@@ -26,6 +26,7 @@ import { createSkillDefaultsService } from "./skill-defaults.ts";
 import { skillRefusalMessage } from "./skill-diagnostics.ts";
 import { mergeSkillPins } from "./skill-merge.ts";
 import { validateSkillPins } from "./skillpack.ts";
+import { isTemplateRefusalReason, TemplateLaunchRefusal, type TemplateRefusalReason } from "./template-refusal.ts";
 import type { LaunchTemplate, TemplateDefinition } from "./templates.ts";
 import { VaultError, type VaultErrorCode } from "./vault-error.ts";
 
@@ -122,8 +123,8 @@ function usesHostPlacement(
 ): definition is Extract<TemplateDefinition, { goldenId: null }> {
   return capabilities(definition.provider).launchSource === "host";
 }
-function unavailable(reason = "reference_unavailable"): never {
-  throw new VaultError("conflict", `Template launch refused: ${reason}.`);
+function unavailable(reason: TemplateRefusalReason = "reference_unavailable"): never {
+  throw new TemplateLaunchRefusal(reason);
 }
 function object(input: unknown): Record<string, unknown> {
   if (!input || typeof input !== "object" || Array.isArray(input)) invalid();
@@ -154,18 +155,16 @@ function canonical(input: unknown): string {
       .join(",")}}`;
   return JSON.stringify(input);
 }
-function refusalReason(error: unknown): string | undefined {
+function refusalReason(error: unknown): TemplateRefusalReason | PrivateSkillFailure | undefined {
   for (let current = error, depth = 0; current instanceof Error && depth < 4; current = current.cause, depth++) {
+    if (current instanceof TemplateLaunchRefusal) return current.reason;
     if (current instanceof LaunchError && current.skillFailure) return current.skillFailure.reason;
     // Public installs predate typed private-install diagnostics. Accept only their
     // closed classifications, never guest output or arbitrary exception messages.
     const skill = /^Skillpack installation failed: (skillpack_[a-z_]+)\./.exec(current.message)?.[1];
-    if (skill && ([...PRIVATE_SKILL_FAILURES, "skillpack_skill_unavailable"] as readonly string[]).includes(skill))
-      return skill;
-    if (current instanceof VaultError) {
-      const match = /^Template launch refused: ([a-z_]+)\.$/.exec(current.message);
-      if (match) return match[1];
-    }
+    if (skill === "skillpack_skill_unavailable") return skill;
+    const failure = PRIVATE_SKILL_FAILURES.find((reason) => reason === skill);
+    if (failure) return failure;
   }
   return undefined;
 }
@@ -964,9 +963,17 @@ export function createTemplateService(sql: Sql, encryptionKey?: string) {
       row.result?.code === "conflict" &&
       (row.reason === "secret_unavailable" || row.reason === "secret_version_changed")
     )
-      throw new LaunchSecretRefusal(row.reason);
-    if (!runtime.scheduled && row.state === "failed" && row.result?.vaultCode && typeof row.result.message === "string")
+      throw new TemplateLaunchRefusal(row.reason);
+    if (
+      !runtime.scheduled &&
+      row.state === "failed" &&
+      row.result?.vaultCode &&
+      typeof row.result.message === "string"
+    ) {
+      if (row.result.vaultCode === "conflict" && isTemplateRefusalReason(row.reason))
+        throw new TemplateLaunchRefusal(row.reason, row.result.message);
       throw new VaultError(row.result.vaultCode as VaultErrorCode, row.result.message);
+    }
     const output = row.result ?? {
       requestId: row.id,
       state: row.state,

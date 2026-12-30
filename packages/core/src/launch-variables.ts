@@ -1,5 +1,6 @@
 import type { Sql } from "./golden-store.ts";
 import { type ReadableVariableBinding, validateReadableVariables } from "./readable-variables.ts";
+import { TemplateLaunchRefusal } from "./template-refusal.ts";
 import { VaultError } from "./vault-error.ts";
 
 /** Under launch admission's transaction: copy readable values once, never secret ciphertext.
@@ -20,10 +21,8 @@ export async function resolveLaunchVariables(
         [binding.variableId, actor.orgId, actor.userId],
       )
     ).rows[0];
-    if (!row || (orgOnly && row.scope !== "org"))
-      throw new VaultError("conflict", "Template launch refused: variable_unavailable.");
-    if (row.version !== binding.version)
-      throw new VaultError("conflict", "Template launch refused: variable_version_changed.");
+    if (!row || (orgOnly && row.scope !== "org")) throw new TemplateLaunchRefusal("variable_unavailable");
+    if (row.version !== binding.version) throw new TemplateLaunchRefusal("variable_version_changed");
     values[binding.key] = row.value;
   }
   try {

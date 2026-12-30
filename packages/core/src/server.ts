@@ -160,6 +160,7 @@ export {
   snapshotBaselineInstall,
 } from "./snapshot-baseline.ts";
 export { shellQuote, sshStdinCheckout } from "./ssh-executor.ts";
+export { TemplateLaunchRefusal, type TemplateRefusalReason } from "./template-refusal.ts";
 export {
   createTemplateService,
   DockerTemplateAdmissionRefused,
