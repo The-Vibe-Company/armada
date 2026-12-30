@@ -82,6 +82,27 @@ test("the proxy returns only the server's validated request ID on success and re
   }
 });
 
+test("typed send refusals retain public rate limit details without extra diagnostics", async () => {
+  process.env.ARMADA_MCP_URL = "https://armada.test/mcp";
+  const details = { window: "minute", retryAfterSeconds: 30 };
+  const error = { code: "rate_limited", message: "Wait.", details };
+  const response = await forwardControl(
+    new Request("https://dashboard.test/api/v1/sandbox/send", {
+      method: "POST",
+      headers: { authorization: "Bearer masked" },
+      body: "{}",
+    }),
+    ["sandbox", "send"],
+    async () =>
+      Response.json(
+        { extra: "private", error: { ...error, diagnostic: "private", details: { ...details, extra: "private" } } },
+        { status: 429 },
+      ),
+  );
+  expect(response.status).toBe(429);
+  expect(await response.json()).toEqual({ error });
+});
+
 test.each(["{", JSON.stringify({ error: "private diagnostics" })])(
   "steer suppresses an unstructured error even when labeled JSON (%s)",
   async (body) => {

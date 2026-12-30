@@ -19,7 +19,7 @@ import {
 import { readTemplateUsage } from "@/app/actions/template-usage";
 import { GET as getSandboxEvents } from "@/app/api/sandboxes/[id]/events/route";
 import { SandboxAttention } from "@/components/sandbox-attention";
-import { clearChatCache, setChatCache } from "@/lib/chat-cache";
+import { clearChatCache, setChatCache, trackChatDraftSubmission } from "@/lib/chat-cache";
 import { isDefiniteComposerRefusal, SEND_KEY_FIELD, UNCONFIRMED_ACTION } from "@/lib/composer";
 import { type ModelAccount, parseAccount } from "@/lib/model-accounts";
 import type { Database } from "@/lib/supabase/types";
@@ -635,6 +635,44 @@ test.each([
   expect(isDefiniteComposerRefusal(result)).toBe(false);
   expect(paths.filter((path) => path.startsWith("/api/v1/"))).toEqual([`/api/v1/sandbox/${operation}`]);
 });
+
+for (const operation of ["send", "steer"] as const) {
+  test.each([
+    [503, "temporarily_unavailable", true],
+    [409, { code: "credential_binding_required", message: "private" }, true],
+    [503, null, false],
+    [503, "private temporarily_unavailable", false],
+    [503, { code: "unavailable", message: "temporarily_unavailable" }, false],
+    [503, { code: "temporarily_unavailable", message: "private" }, false],
+    [500, "internal", false],
+    [500, "temporarily_unavailable", false],
+    [503, { code: "outcome_unknown", message: "private" }, false],
+    [0, null, false],
+  ] as const)(
+    `direct ${operation} decides whether to restore an untouched draft for %i %j`,
+    async (status, error, restore) => {
+      const { paths } = mockSandboxRead(
+        sandboxRow({ status: "running", runtime_transport: "dialout" }),
+        "running",
+        () => {
+          if (!status) throw new TypeError("private disconnect");
+          return error ? Response.json({ error }, { status }) : new Response("{", { status });
+        },
+      );
+      const form = new FormData();
+      form.set("sandbox", firstId);
+      form.set("prompt", "continue");
+      form.set(SEND_KEY_FIELD, requestId);
+      const untouched = trackChatDraftSubmission(selected.org.id, firstId);
+      const outcome = await (operation === "send" ? sendToSandbox : steerSandbox)(null, form);
+      expect(outcome.ok).toBe(false);
+      expect(untouched()).toBe(true);
+      expect(isDefiniteComposerRefusal(outcome)).toBe(restore);
+      expect(JSON.stringify(outcome)).not.toContain("private");
+      expect(paths.filter((path) => path.startsWith("/api/v1/"))).toEqual([`/api/v1/sandbox/${operation}`]);
+    },
+  );
+}
 
 test.each(["truncated", "disconnected", "outage", "wrong sandbox"] as const)(
   "runtime send keeps the same key for explicit replay without resubmitting automatically (%s)",

@@ -1,4 +1,4 @@
-import { CONTROL_BODY_MAX_BYTES, isRecord } from "@armada/core";
+import { CONTROL_BODY_MAX_BYTES, githubHydrationPhase, isRecord, providerRateLimitDetails } from "@armada/core";
 import {
   controlRouteKey,
   isAntigravityLoginPath,
@@ -361,7 +361,7 @@ async function forwardRequest(
   ) {
     if (contentType?.split(";")[0]?.trim().toLowerCase() === "application/json") {
       const refusal = await readControlRefusal(response);
-      if (refusal) return new Response(refusal, { status: response.status, headers });
+      if (refusal) return Response.json(refusal, { status: response.status, headers });
     }
     void response.body?.cancel().catch(() => {});
     headers.delete("content-type");
@@ -376,10 +376,45 @@ async function readControlRefusal(response: Response) {
     if (!bytes) return null;
     const payload: unknown = JSON.parse(new TextDecoder().decode(bytes));
     const error = isRecord(payload) ? payload.error : undefined;
-    return isRecord(error) && typeof error.code === "string" && typeof error.message === "string" ? bytes : null;
+    if (
+      (response.status === 503 && error === "temporarily_unavailable") ||
+      (response.status === 500 && error === "internal")
+    )
+      return { error };
+    if (!isRecord(error) || typeof error.code !== "string" || typeof error.message !== "string") return null;
+    const { code, message, details } = error;
+    const reason = code === "conflict" && error.reason === "credential_busy" ? error.reason : undefined;
+    return { error: { code, message, reason, details: controlRefusalDetails(code, details) } };
   } catch {
     return null;
   }
+}
+
+function controlRefusalDetails(code: string, details: unknown) {
+  if (!isRecord(details)) return;
+  if (code === "rate_limited") return providerRateLimitDetails(details);
+  if (code === "github_hydration_failed") {
+    const phase = githubHydrationPhase(details.phase);
+    return phase ? { phase } : undefined;
+  }
+  if (code === "outcome_unknown" && details.keepSource === true)
+    return {
+      keepSource: true,
+      sourceSandboxId:
+        typeof details.sourceSandboxId === "string" && UUID.test(details.sourceSandboxId)
+          ? details.sourceSandboxId
+          : undefined,
+    };
+  if (typeof details.reason === "string" && /^(skillpack|helper)_[a-z_]+$/.test(details.reason))
+    return {
+      reason: details.reason,
+      action: details.action === "rebuild_golden" ? details.action : undefined,
+      stage:
+        typeof details.stage === "string" &&
+        ["credential", "auth", "install", "receipt", "transport"].includes(details.stage)
+          ? details.stage
+          : undefined,
+    };
 }
 
 const SANDBOX_OUTPUTS =

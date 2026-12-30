@@ -85,7 +85,9 @@ async function gatewayFor(id: string) {
  * recovered on this page, not with the CLI command the server's own message names.
  */
 function drivingFailure(error: GatewayError, owner: boolean, keyedSend = false): ActionResult {
-  return fail(drivingFailureMessage(error, owner, keyedSend));
+  if (error.status === 503 && error.code === "temporarily_unavailable")
+    return fail("Armada could not accept your message. Try again in a few seconds.");
+  return fail(drivingFailureMessage(error, owner, keyedSend && (error.status ?? 0) < 500));
 }
 
 export async function execSandbox(_previous: ActionResult | null, data: FormData): Promise<ActionResult> {

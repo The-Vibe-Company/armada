@@ -101,6 +101,12 @@ export function createControlClient(options: Options) {
     if (response.status === 401) throw new ControlError("The Armada server refused this session. Sign in again.", 401);
     if (!response.ok) {
       const failure = isRecord(parsed) ? parsed.error : undefined;
+      if ((route === "sandbox/send" || route === "sandbox/steer") && response.status === 503) {
+        if (failure === "temporarily_unavailable")
+          throw new ControlError("Armada is temporarily unavailable.", 503, failure);
+        if (isRecord(failure) && failure.code === "temporarily_unavailable")
+          throw new ControlError(controlFallback(503), 503, "outcome_unknown");
+      }
       if (isRecord(failure) && typeof failure.message === "string")
         throw new ControlError(
           failure.message,
