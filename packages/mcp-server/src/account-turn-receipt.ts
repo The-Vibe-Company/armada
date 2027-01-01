@@ -5,7 +5,6 @@ import { releaseRefusedActivity, restoreFirstConversation } from "./sandbox-life
 export type CommandEntry = {
   sandbox_id: string;
   request_id: string;
-  input_enc: Uint8Array<ArrayBuffer>;
   dispatch_generation: string | null;
 };
 

@@ -140,7 +140,7 @@ async function settleCommand(tx: Sql, entry: AdmissionEntry, key: string) {
 
 async function settleFailedTurns(tx: Sql, sandboxId: string, generation: string, key: string) {
   const { rows } = await tx.query<CommandEntry & { failure_reason: string }>(
-    `select q.sandbox_id,q.request_id,q.dispatch_generation::text,q.input_enc,q.failure_reason
+    `select q.sandbox_id,q.request_id,q.dispatch_generation::text,q.failure_reason
      from public.account_turn_queue q
      where q.sandbox_id=$1 and q.dispatch_generation=$2 and q.state='failed'
        and q.failure_reason in ($3,$4) and q.result_enc is null
@@ -424,7 +424,7 @@ export function createTurnDispatchJob(
             const {
               rows: [turn],
             } = await tx.query<CommandEntry & { state: string }>(
-              `select q.sandbox_id,q.request_id,q.input_enc,q.dispatch_generation::text,q.state
+              `select q.sandbox_id,q.request_id,q.dispatch_generation::text,q.state
                from public.account_turn_queue q join public.jobs j
                  on j.sandbox_id=q.sandbox_id and j.org_id=q.org_id and j.kind='turn_dispatch'
                  and j.idem_key::jsonb->>5=q.request_id::text

@@ -9,7 +9,7 @@ import {
   failureDiagnostic,
 } from "@armada/core/server";
 import { AccountCapacityRefusal, admitAccountCapacity, checkAccountLimits } from "../src/account-capacity.ts";
-import { createTurnDispatchJob } from "../src/account-turn-dispatch.ts";
+import { admitClaimedAccountTurn, createTurnDispatchJob } from "../src/account-turn-dispatch.ts";
 import { createTurnExecutor } from "../src/account-turn-execute.ts";
 import { createAccountTurnQueue } from "../src/account-turn-queue.ts";
 import { createSqlCredentialList } from "../src/credential-list-sql.ts";
@@ -1141,6 +1141,7 @@ async function lostRuntimeTurn(
   const input = f.input();
   const next = other.input();
   let checkpointFailed = false;
+  let stopRejected = false;
   let calls = 0;
   const execute = createTurnExecutor(createSqlData(sql), { runtimeSend: f.send });
   const worker = createJobsRunner(createJobsStore(sql, ENCRYPTION_KEY), {
@@ -1160,7 +1161,9 @@ async function lostRuntimeTurn(
           },
           "stop",
           { id },
-        ).catch(() => {});
+        ).catch(() => {
+          stopRejected = true;
+        });
         return result;
       }
       try {
@@ -1218,7 +1221,7 @@ async function lostRuntimeTurn(
         [id],
       )
     ).rows;
-  if (cancel) expect(checkpointFailed).toBe(true);
+  if (cancel) expect(checkpointFailed && stopRejected).toBe(true);
   const accepted = {
     native_prompt_id: prompt.promptId,
     accepted_prompt_id: prompt.promptId,
@@ -1438,10 +1441,50 @@ test.each([true, false])("draining writer leaves a durable ACK, initial=%s", asy
   expect(await turn.receipt()).toMatchObject([
     { state: "failed", published: false, native_prompt_id: native, accepted_prompt_id: native },
   ]);
+  if (initial) {
+    const store = createJobsStore(sql, ENCRYPTION_KEY);
+    const owner = randomUUID();
+    const job = await store.claim("turn_dispatch", owner, 30, 32);
+    if (!job) throw Error("Expected a successor claim");
+    let lost = false;
+    await admitClaimedAccountTurn(
+      sql,
+      {
+        job,
+        async canDispatch(tx) {
+          if (
+            tx &&
+            (
+              await tx.query("select 1 from account_turn_queue where request_id=$1 and state='admitted'", [
+                input.request_id,
+              ])
+            ).rows.length
+          ) {
+            lost = true;
+            return false;
+          }
+          return (await store.inspect(job, owner, tx)) === "dispatch";
+        },
+      },
+      Date.now,
+      { key: ENCRYPTION_KEY, signal: new AbortController().signal },
+    );
+    expect(lost).toBe(true);
+    expect(await turn.receipt()).toMatchObject([{ state: "failed", published: false }]);
+    expect((await sql.query("select conversation_ids from sandboxes where id=$1", [input.id])).rows).toEqual([
+      { conversation_ids: [] },
+    ]);
+    await sql.query("update jobs set lease_until='-infinity' where id=$1", [job.id]);
+  }
   await turn.run();
+  expect(await queue.accept(f.caller, input)).toMatchObject({ promptId: native, conversationId });
+  expect(await turn.receipt()).toMatchObject([{ state: "admitted", published: true, task_prompt_id: null }]);
+  await turn.counts(1);
   expect(f.starts).toHaveLength(initial ? 1 : 2);
   await turn.blocked();
   await turn.finish();
+  await turn.counts(0);
+  await f.deliverDroppedReply();
   await sql.query("update jobs set run_after='-infinity' where sandbox_id=$1 and state='queued'", [input.id]);
   await turn.run();
   expect(f.journal.prompts().filter((p) => p.request.text === successor.prompt)).toMatchObject([{ conversationId }]);

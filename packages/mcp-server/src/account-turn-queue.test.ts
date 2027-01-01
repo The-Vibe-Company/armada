@@ -1680,6 +1680,13 @@ test("only a matching late runtime acceptance resolves an uncertain public turn 
   expect(await queue.publicPromptIds(caller, id.toUpperCase(), [native])).toEqual(new Map([[native, request_id]]));
   await expect(queue.accept(caller, input)).rejects.toThrow("uncertain");
   expect((await sql.query("select request_id from runtime_commands")).rows).toHaveLength(1);
+  await sql.query(
+    `insert into runtime_commands(sandbox_id,request_id,epoch,request_enc)
+     select sandbox_id,$1,epoch,request_enc from runtime_commands`,
+    [`docker_prompt_${request_id}`],
+  );
+  expect(await queue.status(caller, id, request_id)).toMatchObject({ failed: true });
+  expect(await queue.publicPromptIds(caller, id, [native])).toEqual(new Map());
 });
 
 test("cutover waits for a live native dispatch window before settling uncertainty", async () => {

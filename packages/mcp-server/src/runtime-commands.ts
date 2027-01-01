@@ -208,7 +208,7 @@ async function settleLateCommand(tx: Sql, sandboxId: string, requestId: string, 
   const {
     rows: [turn],
   } = await tx.query<CommandEntry>(
-    `select sandbox_id,request_id,input_enc,dispatch_generation::text from public.account_turn_queue
+    `select sandbox_id,request_id,dispatch_generation::text from public.account_turn_queue
        where sandbox_id=$1 and request_id=$2 and state='failed' and failure_reason=$3
          and dispatch_generation is not null for update`,
     [sandboxId, requestId, UNCERTAIN_DISPATCH_MESSAGE],
