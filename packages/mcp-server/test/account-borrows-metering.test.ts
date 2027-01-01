@@ -9,6 +9,7 @@ import { createSqlCredentialList } from "../src/credential-list-sql.ts";
 import { createDockerSandboxService } from "../src/docker-sandbox-service.ts";
 import { resumeDispatchAuthority } from "../src/jobs/resume-authority.ts";
 import { lockRuntimeAccount } from "../src/runtime-account-admission.ts";
+import { transitionSandbox } from "../src/sandbox-lifecycle.ts";
 import { useMigratedDatabase } from "./migrated-database.ts";
 import { ENCRYPTION_KEY } from "./support.ts";
 
@@ -305,6 +306,18 @@ test("token-weight fallback normalizes Claude cached and cacheWrite tokens equal
     cacheWriteTokens: 100_000,
     outputTokens: 0,
   });
+  const [active] = await q<{ id: string }>("select id from sandboxes where owner_id=$1", [bob]);
+  expect(
+    await transitionSandbox(sql, {
+      sandboxId: active!.id,
+      expectedGeneration: 1,
+      fromStates: ["ready"],
+      toState: "failed",
+      actor: "lifecycle_runner",
+      code: "repository_access_refused",
+      effects: [],
+    }),
+  ).toMatchObject({ kind: "applied" });
   await snap(50, tick());
   expect(await usedPct(reqId)).toBe(20);
 });

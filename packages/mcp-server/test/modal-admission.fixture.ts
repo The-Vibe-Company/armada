@@ -13,6 +13,7 @@ export async function modalAdmissionFixture(
   vault: VaultStore,
   scope: Scope | undefined,
   host: Provider | NonNullable<LaunchOptions["modalRuntimeDefault"]>["provider"],
+  credentials = launchCredentials(vault, key),
 ) {
   if (scope) {
     const scopeId = scopeKey(scope);
@@ -37,7 +38,7 @@ export async function modalAdmissionFixture(
           throw Error("Request must not bootstrap compute");
         },
       },
-      credentials: launchCredentials(vault, key),
+      credentials,
       connections: mcp.connections,
       provider: typeof host === "function" ? host : async () => host,
     },

@@ -99,3 +99,31 @@ export async function seedCreditAccount(sql: Sql, key: string, owner: string, ki
   );
   return id;
 }
+
+export async function snapshotUsage(sql: Sql, id: string, version: number, usedPercent: number) {
+  const eventAt = Date.now() + (usedPercent - 25) * 1000;
+  await recordAccountQuotaSnapshot(sql, {
+    id,
+    version,
+    source: "claude_rate_limit",
+    eventAt,
+    observedAt: new Date(eventAt).toISOString(),
+    payload: {
+      windows: [
+        {
+          id: "seven_day",
+          label: "7d",
+          kind: "seven_day",
+          usedPercent,
+          resetsAt: new Date(eventAt + 86400000).toISOString(),
+        },
+      ],
+    },
+  });
+  return (
+    await sql.query(
+      "select used_percent::float8 as used from account_credit_requests where account_id=$1 and last_observed_used_percent=$2",
+      [id, usedPercent],
+    )
+  ).rows;
+}
