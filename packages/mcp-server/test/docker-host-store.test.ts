@@ -628,6 +628,130 @@ test("durable cleanup cannot renew a cancelled stop after its dispatch budget", 
   expect((await lifecycle(a.sandboxId))?.stopped_at).toBeNull();
 });
 
+test.each(["attachment", "mount", "incarnation", "machine", "command", "installation"] as const)(
+  "durable stop rechecks the %s after the delete ACK and before settlement",
+  async (change) => {
+    const { a, run, poll, complete, request } = await durableStopFixture();
+    const { sandboxId, actorId } = a;
+    expect(await request(1)).toBe("pending");
+    await run();
+    await complete((await poll())!.requestId);
+    await run();
+    const removal = (await poll())!;
+    expect(removal.operation).toBe("delete");
+    await complete(removal.requestId);
+    const raced: Sql = {
+      query: sql.query,
+      async transaction(work) {
+        if (change === "attachment")
+          await sql.query("update durable_agents set active_sandbox_id=null where id=$1", [actorId]);
+        if (change === "mount")
+          await sql.query("update durable_agents set state_dir='/changed' where id=$1", [actorId]);
+        if (change === "installation")
+          await sql.query("update docker_hosts set installation_id=gen_random_uuid() where id=$1", [a.hostId]);
+        if (change === "incarnation")
+          await createDockerMachineGenerationBindings(sql, a).bind({ sandboxId, generation: 2 });
+        if (change === "machine")
+          await sql.query("update docker_host_jobs set result_machine_id=null where request_id=$1", [a.generation]);
+        if (change === "command")
+          await sql.query("update docker_host_jobs set outcome='failed',cancelled_at=now() where request_id=$1", [
+            removal.requestId,
+          ]);
+        return sql.transaction!(work);
+      },
+    };
+    try {
+      await expect(run(raced)).rejects.toThrow("Stop settlement target changed.");
+      expect((await lifecycle(sandboxId))?.stopped_at).toBeNull();
+      expect(await a.volume()).toBe(true);
+      expect((await sql.query("select state from jobs where sandbox_id=$1 and kind='stop'", [sandboxId])).rows).toEqual(
+        [{ state: "leased" }],
+      );
+    } finally {
+      await sql.query("delete from jobs where sandbox_id=$1 and kind='stop'", [sandboxId]);
+    }
+  },
+);
+
+test("durable stop keeps the mount through cancellation, late create success and an offline host", async () => {
+  const a = await partialFixture();
+  const { sandboxId } = a;
+  await store.enqueueStop(a.owner, sandboxId, randomUUID());
+  expect(await a.evidence()).toBe("uncertain");
+  expect(await a.reportAllocation()).toBe(200);
+  await sql.query("update docker_hosts set last_seen_at='2000-01-01' where id=$1", [a.hostId]);
+  const run = () => runDockerStop(sql, key, sandboxId);
+  for (const operation of ["stop", "delete"]) {
+    expect((await run()).status).toBe("retry");
+    expect((await run()).status).toBe("retry");
+    expect((await lifecycle(sandboxId))?.stopped_at).toBeNull();
+    expect(await a.volume()).toBe(true);
+    expect((await sql.query("select active_sandbox_id from durable_agents where id=$1", [a.actorId])).rows).toEqual([
+      { active_sandbox_id: sandboxId },
+    ]);
+    const command = (await a.poll())!;
+    expect(command).toMatchObject({ operation, request: a.creation!.request });
+    expect(await a.report(command.requestId)).toBe(200);
+  }
+  expect((await run()).status).toBe("done");
+  expect(await a.volume()).toBe(true);
+  expect(await a.poll()).toBeNull();
+});
+
+test("durable stop checks the original mounted path before creating a command", async () => {
+  const { a, request, run, poll } = await durableStopFixture();
+  expect(await request(1)).toBe("pending");
+  await sql.query("update durable_agents set state_dir='/changed' where id=$1", [a.actorId]);
+  expect(await run()).toMatchObject({ status: "fail", reason: "stop_authority_changed" });
+  expect(await poll()).toBeNull();
+  expect(await a.volume()).toBe(true);
+});
+
+test("a durable removal cannot inherit a stop after losing its handoff", async () => {
+  const { a, run, poll, complete } = await durableStopFixture();
+  const original = await store.enqueueStop(a.owner, a.sandboxId, randomUUID());
+  await run();
+  await complete((await poll())!.requestId);
+  await sql.query("update jobs set deadline_at=now() where id=$1", [original]);
+  expect((await run()).status).toBe("done");
+  await sql.query("update jobs set outcome=outcome-'docker_removal_job' where id=$1", [original]);
+  expect(await run()).toMatchObject({ status: "fail", reason: "stop_authority_changed" });
+  expect(await poll()).toBeNull();
+  expect((await lifecycle(a.sandboxId))?.stopped_at).toBeNull();
+  expect(await a.volume()).toBe(true);
+});
+
+test("a cancelled worker cannot hand a late stop ACK to a removal job", async () => {
+  const { a, run, poll, complete } = await durableStopFixture();
+  const original = await store.enqueueStop(a.owner, a.sandboxId, randomUUID());
+  await run();
+  const stop = (await poll())!;
+  await sql.query("update jobs set deadline_at=now(),run_after=now() where id=$1", [original]);
+  await complete(stop.requestId);
+  const jobs = createJobsStore(sql, key);
+  const worker = randomUUID();
+  const job = (await jobs.claim("stop", worker, 30, 1))!;
+  const controller = new AbortController();
+  const result = await createStopJob(sql, key).run(job, {
+    signal: controller.signal,
+    canDispatch: async (tx) => (await jobs.inspect(job, worker, tx)) === "dispatch",
+    handoffGeneration: (handoff) => jobs.handoffGeneration(job, worker, handoff),
+  });
+  expect(result.status).toBe("done");
+  controller.abort(new Error("Cancelled stop"));
+  try {
+    await expect(jobs.complete(job, worker, result)).rejects.toThrow("Cancelled stop");
+    expect((await sql.query("select state from jobs where sandbox_id=$1 and kind='stop'", [a.sandboxId])).rows).toEqual(
+      [{ state: "leased" }],
+    );
+    expect((await lifecycle(a.sandboxId))?.stopped_at).toBeNull();
+    expect(await a.volume()).toBe(true);
+    expect(await poll()).toBeNull();
+  } finally {
+    await sql.query("delete from jobs where sandbox_id=$1 and kind='stop'", [a.sandboxId]);
+  }
+});
+
 test("a manual durable stop follows its pending removal through handoff, replay and the final receipt", async () => {
   const { a, run, poll, complete, request } = await durableStopFixture();
   const { owner, sandboxId } = a;

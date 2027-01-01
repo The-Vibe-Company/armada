@@ -24,6 +24,7 @@ import {
 } from "./durable-agents-store.ts";
 import { admitModalLaunch, type ModalLaunchAdmission } from "./jobs/modal-launch.ts";
 import { DURABLE_ALARM, DURABLE_WAKE, type Job, type JobContext, type JobKind, type JobResult } from "./jobs/runner.ts";
+import type { BoundStopHandler } from "./jobs/stop.ts";
 import {
   dockerStopPending,
   durableDockerDispatchBudget,
@@ -31,6 +32,7 @@ import {
   resetLaterWakeAttempts,
   wakeExitedArchive,
 } from "./jobs/store.ts";
+import { resolveStopBinding, sameStopTarget } from "./machine-binding.ts";
 import { usesHostLaunch } from "./provider-runtime-admission.ts";
 import { readRuntimeCommandSuccess } from "./runtime-commands.ts";
 import { liveRuntime, scopedRuntimeSql } from "./runtime-enrolment.ts";
@@ -432,6 +434,7 @@ export function durableWorkers(
     signal: AbortSignal,
     journal: ModalMachineJournal,
     work: (machine: ReturnType<typeof createModalMachine>) => Promise<T>,
+    assertTarget?: () => Promise<void>,
   ) {
     const binding = golden.modal!;
     const { rows } = await sql.query<{ app_name: string }>(
@@ -448,6 +451,7 @@ export function durableWorkers(
       maxThrottleWaitSecs: 0,
       grpcMiddleware: [
         async function* (call, options) {
+          await assertTarget?.();
           const bounded = { ...options, signal, retries: 0 };
           return yield* call.next(call.request, bounded);
         },
@@ -867,38 +871,56 @@ export function durableWorkers(
         return done;
       }),
   };
-  const stop = (ordinary: JobKind) =>
-    ({
-      ...ordinary,
-      async run(job, context) {
-        const payload = job.payload as { durableActor?: Wake; allocation: string } | null;
-        if (!payload?.durableActor) return ordinary.run(job, context);
-        const actor = await store.read(sql, payload.durableActor);
-        if (!actor || !job.generation || actor.activeSandboxId !== job.sandbox_id) return done;
-        const sandbox = await sandboxRow(sql, actor);
-        const failed = sandbox?.status === "failed";
-        if (failed && sandbox.stopped_at) return done;
-        if (!sandbox?.machine || (!failed && sandbox.status !== "stopping")) return retry();
-        const source = await durableSource(sql, actor.orgId, actor.ownerId, actor, true);
-        if ("host" in source) throw unavailable();
-        const { golden } = source;
-        const journal = jobs.modalDurableVolumeJournal(job, payload.allocation);
-        const request = {
-          sandboxId: sandbox.id,
-          generation: Number(job.generation) - (failed ? 0 : 1),
-          machineId: sandbox.machine,
-          signal: context.signal,
-        };
-        await withMachine(golden, actor.ownerId, context.signal, journal, async (machine) => {
-          if (await context.canDispatch()) await machine.stop({ ...request, retain: false });
-          else {
-            const observed = await machine.observe(request);
-            if (observed.kind === "unknown" || observed.receipt?.operation !== "stop") throw unavailable();
-          }
-        });
-        const status = failed ? "failed" : "stopping";
-        return { ...done, commit: (tx) => settleModalStop(tx, sandbox.id, job.generation!, status, false) };
+  const stop: BoundStopHandler = async (job, context, binding) => {
+    const { actor: owner, allocation, sandboxId, generation, orgId, recordId } = binding;
+    const payload = job.payload as { durableActor: Wake; allocation: string } | null;
+    if (!owner || binding.host || payload?.durableActor?.id !== owner.id || payload.durableActor.orgId !== orgId)
+      return { status: "fail", reason: "stop_authority_changed" };
+    const actor = await store.read(sql, { id: owner.id, orgId });
+    if (!actor || actor.activeSandboxId !== sandboxId || actor.generation !== owner.currentGeneration) return retry();
+    const sandbox = await sandboxRow(sql, actor);
+    const failed = sandbox?.status === "failed";
+    if (failed && sandbox.stopped_at) return done;
+    if (
+      !allocation ||
+      !allocation.key ||
+      allocation.id !== payload.allocation ||
+      sandbox?.allocation !== allocation.id ||
+      sandbox.machine !== recordId ||
+      (!failed && sandbox.status !== "stopping")
+    )
+      return retry();
+    const source = await durableSource(sql, orgId, binding.ownerId, actor, true);
+    if ("host" in source) throw unavailable();
+    const { signal } = context;
+    const assertCurrent = async (tx = sql) => {
+      const current = await resolveStopBinding(tx, job);
+      signal.throwIfAborted();
+      if (!current || current.resuming || !sameStopTarget(binding, current)) throw unavailable();
+    };
+    const journal = jobs.modalDurableVolumeJournal(job, allocation.id, assertCurrent);
+    const request = { sandboxId, generation: allocation.generation, machineId: recordId, signal };
+    await withMachine(
+      source.golden,
+      binding.ownerId,
+      signal,
+      journal,
+      async (machine) => {
+        const dispatch = await context.canDispatch();
+        await assertCurrent();
+        if (dispatch) await machine.stop({ ...request, retain: false });
+        else {
+          const observed = await machine.observe(request);
+          if (observed.kind === "unknown" || observed.receipt?.operation !== "stop") throw unavailable();
+        }
       },
-    }) satisfies JobKind;
+      assertCurrent,
+    );
+    signal.throwIfAborted();
+    return {
+      ...done,
+      commit: (tx) => settleModalStop(tx, sandboxId, generation, failed ? "failed" : "stopping", false),
+    };
+  };
   return { [DURABLE_WAKE]: wake, [DURABLE_ALARM]: alarm, stop };
 }

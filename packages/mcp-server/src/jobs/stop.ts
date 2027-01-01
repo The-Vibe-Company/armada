@@ -32,8 +32,7 @@ export interface DockerStopIntent {
   captureUntil: number;
 }
 type DockerExpiry = { expired: true; orgId: string };
-type DurableStopHandler = (job: Job, context: JobContext, intent: DurableDockerStop) => Promise<JobResult>;
-type BoundStopHandler = (job: Job, context: JobContext, binding: StopBinding) => Promise<JobResult>;
+export type BoundStopHandler = (job: Job, context: JobContext, binding: StopBinding) => Promise<JobResult>;
 export function createStopJob(
   sql: Sql,
   key: string,
@@ -42,15 +41,56 @@ export function createStopJob(
   resolveModal?: (sandboxId: string) => Promise<Provider>,
   deploymentId = "",
   resolveBoat?: Parameters<typeof createBoatStop>[4],
+  durableModal?: BoundStopHandler,
 ) {
   const boatStop = createBoatStop(sql, key, deploymentId, now, resolveBoat);
   const hosts = createDockerHostStore(sql, key);
   const jobs = createJobsStore(sql, key);
-  const runDurable: DurableStopHandler = async (job, context, intent) => {
-    const sandboxId = job.sandbox_id!;
-    const generation = job.generation!;
-    const { hostId, installationId, orgId, daemonGeneration } = intent;
-    const actor = { userId: intent.ownerId, orgId };
+  const runDurable: BoundStopHandler = async (job, context, binding) => {
+    const { sandboxId, generation, orgId, ownerId, host, docker, actor: durable } = binding;
+    const intent = job.payload as DurableDockerStop | null;
+    if (
+      !host ||
+      !docker ||
+      !durable ||
+      !intent ||
+      intent.durableDocker !== durable.id ||
+      intent.orgId !== orgId ||
+      intent.ownerId !== ownerId ||
+      intent.hostId !== host.hostId ||
+      intent.installationId !== host.installationId ||
+      intent.daemonGeneration !== host.daemonGeneration ||
+      intent.machineGeneration !== docker.machineGeneration ||
+      !!intent.removeOnly !== !!docker.removalSource ||
+      ("machineId" in intent
+        ? !docker.machineId || intent.machineId !== docker.machineId
+        : intent.pendingCreate?.actorGeneration !== durable.generation)
+    )
+      return { status: "fail", reason: "stop_authority_changed" };
+    const { hostId, installationId, daemonGeneration } = host;
+    const actor = { userId: ownerId, orgId };
+    const canDispatch = async (tx: Sql) => {
+      const allowed = await context.canDispatch(tx);
+      const current = await resolveStopBinding(tx, job);
+      context.signal.throwIfAborted();
+      if (!current || !sameStopTarget(binding, current)) throw new DockerMachinePending("unknown");
+      return allowed;
+    };
+    const assertEvidence = async (tx: Sql, operation?: "stop" | "delete") => {
+      const command = operation && docker.commands?.[operation];
+      if (
+        operation &&
+        (!command ||
+          command.cancelled ||
+          command.outcome !== "completed" ||
+          command.hostId !== hostId ||
+          command.ownerId !== ownerId ||
+          (docker.ownerEpoch !== null && command.epoch !== docker.ownerEpoch))
+      )
+        throw new Error("Docker backing stop target changed.");
+      if ("pendingCreate" in intent && !(await lockCancelledDockerLaunch(tx, sandboxId, intent)))
+        throw new Error("Docker backing stop target changed.");
+    };
     let dispatched: boolean | undefined;
     let handoff = false;
     let undispatched = false;
@@ -58,13 +98,13 @@ export function createStopJob(
       hostId,
       installationId,
       durable: {
-        id: intent.durableDocker,
+        id: durable.id,
         lifecycle: generation,
         jobId: job.id,
         daemonGeneration,
         async dispatch(tx, operation, retry) {
           if (intent.removeOnly && operation !== "delete") throw new DockerHostDenied();
-          dispatched = await context.canDispatch(tx);
+          dispatched = await canDispatch(tx);
           handoff = !dispatched && operation === "delete" && !retry && !intent.removeOnly;
           return dispatched;
         },
@@ -75,14 +115,16 @@ export function createStopJob(
         "machineId" in intent
           ? intent
           : await hosts.reconcilePendingStop(job, intent, async (tx) => {
-              dispatched = await context.canDispatch(tx);
+              dispatched = await canDispatch(tx);
               return dispatched;
             });
       if (!allocation || allocation === "unknown") throw new DockerHostDenied();
       if (allocation === "pending") throw new DockerMachinePending("pending");
       if (typeof allocation === "string") undispatched = allocation === "undispatched";
       else {
-        const target = { sandboxId, generation: Number(intent.machineGeneration), machineId: allocation.machineId };
+        if (!docker.machineId || allocation.machineId !== docker.machineId)
+          return { status: "retry", after: new Date(now() + 2000), unattempted: true };
+        const target = { sandboxId, generation: Number(docker.machineGeneration), machineId: docker.machineId };
         if (await machine.stop({ ...target, retain: false, signal: context.signal }))
           return { status: "fail", reason: "stop_retention_unexpected" };
       }
@@ -94,6 +136,7 @@ export function createStopJob(
         return {
           status: "done",
           async commit(tx) {
+            await assertEvidence(tx, "stop");
             const requestId = `remove:${daemonGeneration}`;
             const removal: DurableDockerStop = { ...intent, removeOnly: true };
             const options = durableStopOptions(orgId, now);
@@ -112,11 +155,10 @@ export function createStopJob(
       status: "done",
       outcome: undispatched ? { docker_undispatched: daemonGeneration } : { docker_removed: daemonGeneration },
       async commit(tx) {
+        await assertEvidence(tx, undispatched ? undefined : "delete");
         const result = await recordDockerCleanupReceipt(tx, sandboxId, Number(generation), "stop");
         if (result.kind === "conflict") throw new Error("Docker backing stop target changed.");
         if (undispatched && "pendingCreate" in intent) {
-          if (!(await lockCancelledDockerLaunch(tx, sandboxId, intent)))
-            throw new Error("Docker backing stop target changed.");
           await recordDockerLaunchEvidence(tx, intent.pendingCreate.launchId, {
             docker_undispatched: daemonGeneration,
           });
@@ -310,6 +352,10 @@ export function createStopJob(
     };
   };
 
+  const durableOperations: Partial<Record<StopBinding["provider"], BoundStopHandler | undefined>> = {
+    docker: runDurable,
+    modal: durableModal,
+  };
   const operations: Record<StopBinding["provider"], BoundStopHandler> = {
     boat(job, context, binding) {
       return boatStop(job, {
@@ -329,20 +375,9 @@ export function createStopJob(
     modal: runModal,
     async docker(job, context, binding) {
       const { sandboxId, generation, orgId, host } = binding;
-      const intent = job.payload as DockerStopIntent | DockerExpiry | DurableDockerStop | null;
-      if (!host || !intent || typeof intent !== "object") return { status: "fail", reason: "stop_intent_missing" };
-      if ("durableDocker" in intent) return runDurable(job, context, intent);
-      const expired = "expired" in intent;
-      if (
-        binding.actor ||
-        (expired
-          ? !intent.expired || !host.expiryReported || intent.orgId !== orgId
-          : intent.actor?.orgId !== orgId ||
-            intent.hostId !== host.hostId ||
-            intent.installationId !== host.installationId ||
-            (intent.daemonGeneration !== undefined && intent.daemonGeneration !== host.daemonGeneration))
-      )
-        return { status: "fail", reason: "stop_authority_changed" };
+      if (!host || !job.payload || typeof job.payload !== "object")
+        return { status: "fail", reason: "stop_intent_missing" };
+      const expired = host.expiryReported;
       const finish = (retentionLost = false) =>
         ({
           status: "done",
@@ -368,7 +403,21 @@ export function createStopJob(
             await enqueueStopOutput(tx, jobs, sandboxId, orgId, expired ? generation : settled.generation);
           },
         }) satisfies JobResult;
-      if (expired) return finish();
+      if (expired) {
+        const report = job.payload as DockerExpiry;
+        if (report.expired !== true || report.orgId !== orgId || "durableDocker" in report)
+          return { status: "fail", reason: "stop_authority_changed" };
+        return finish();
+      }
+      const intent = job.payload as DockerStopIntent;
+      if (
+        "expired" in intent ||
+        intent.actor?.orgId !== orgId ||
+        intent.hostId !== host.hostId ||
+        intent.installationId !== host.installationId ||
+        (intent.daemonGeneration !== undefined && intent.daemonGeneration !== host.daemonGeneration)
+      )
+        return { status: "fail", reason: "stop_authority_changed" };
       const { signal } = context;
       const retry = (delay = 2_000) => ({ status: "retry", after: new Date(now() + delay) }) satisfies JobResult;
       const deadlineFailure = {
@@ -464,17 +513,22 @@ export function createStopJob(
       context.signal.throwIfAborted();
       if (!binding) return { status: "fail", reason: "stop_target_changed" };
       if (!binding.host) {
-        if (binding.actor || job.payload !== null) return { status: "fail", reason: "stop_target_changed" };
+        if (!binding.actor && job.payload !== null) return { status: "fail", reason: "stop_target_changed" };
         if (binding.resuming) return { status: "retry", after: new Date(now() + 1_000), unattempted: true };
       }
-      const result = await operations[binding.provider](job, context, binding);
+      const operation = binding.actor ? durableOperations[binding.provider] : operations[binding.provider];
+      if (!operation || (binding.actor && (!binding.actor.attached || !binding.capabilities.durableVolume)))
+        return { status: "fail", reason: "stop_authority_changed" };
+      const result = await operation(job, context, binding);
       const commit = result.commit;
-      if (!commit || binding.actor) return result;
+      if (!commit) return result;
       return {
         ...result,
         async commit(tx) {
           await assertStopSettlement(tx, job, binding);
+          if (binding.actor) context.signal.throwIfAborted();
           await commit(tx);
+          if (binding.actor) context.signal.throwIfAborted();
         },
       };
     },

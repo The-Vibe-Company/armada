@@ -972,7 +972,7 @@ export function createJobsStore(sql: Sql, encryptionKey?: string) {
       }
       return modalMachineJournal(job, job.id, undefined, () => undefined, "{modal_machine}", createIfAuthorized);
     },
-    modalDurableVolumeJournal(job: Job, allocationJobId = job.id) {
+    modalDurableVolumeJournal(job: Job, allocationJobId = job.id, assertTarget?: (tx: Sql) => Promise<void>) {
       const wake = job.kind === DURABLE_WAKE && allocationJobId === job.id;
       if ((!wake && (job.kind !== "stop" || allocationJobId === job.id)) || !job.sandbox_id || !job.generation)
         throw new Error("Modal durable volume journal requires a wake or stop claim.");
@@ -991,6 +991,7 @@ export function createJobsStore(sql: Sql, encryptionKey?: string) {
                )) for update of allocation`,
             [job.id, allocationJobId, wake, DURABLE_WAKE],
           );
+          await assertTarget?.(tx);
           return rows.length > 0;
         },
         () => undefined,
@@ -1224,7 +1225,11 @@ export function createJobsStore(sql: Sql, encryptionKey?: string) {
     enqueueWithDisposition: typeof enqueueWithDisposition;
     enqueueOutputCaptures: () => Promise<void>;
     modalLaunchJournal: (job: Job, createIfAuthorized?: AuthorizeJournalCreate) => ModalMachineJournal;
-    modalDurableVolumeJournal: (job: Job, allocationJobId?: string) => ModalMachineJournal;
+    modalDurableVolumeJournal: (
+      job: Job,
+      allocationJobId?: string,
+      assertTarget?: (tx: Sql) => Promise<void>,
+    ) => ModalMachineJournal;
     modalFailedLaunchJournal: (
       job: Job,
       launchJobId: string,

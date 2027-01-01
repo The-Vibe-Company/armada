@@ -1,6 +1,8 @@
+import { isDeepStrictEqual } from "node:util";
 import { isSandboxPlacementProvider, type SandboxPlacementProviderId, type Sql } from "@armada/core";
 import { capabilities, type MachineCapabilities } from "@armada/core/machine-capabilities";
 import type { DockerDurableLaunchPayload } from "./docker-durable-admission.ts";
+import { durableDockerTarget } from "./docker-durable-stop.ts";
 import type { Manifest } from "./docker-launch-placement.ts";
 import { hash } from "./durable-agents-store.ts";
 import type { LaunchResolver } from "./jobs/launch.ts";
@@ -33,10 +35,20 @@ export interface MachineBinding {
 }
 
 export interface StopBinding
-  extends Pick<
-    MachineBinding,
-    "orgId" | "ownerId" | "sandboxId" | "generation" | "provider" | "capabilities" | "actor"
-  > {
+  extends Pick<MachineBinding, "orgId" | "ownerId" | "sandboxId" | "generation" | "provider" | "capabilities"> {
+  actor: {
+    id: string;
+    generation: number;
+    currentGeneration: number;
+    status: string;
+    sandboxStatus: string;
+    attached: boolean;
+    mountPath: string;
+    volumeName: string;
+    initialized: boolean;
+  } | null;
+  docker?: Awaited<ReturnType<typeof durableDockerTarget>>;
+  allocation: { id: string; generation: number; key: string; stopped: boolean } | null;
   recordId: string;
   resuming: boolean;
   ownerIsMember: boolean;
@@ -67,13 +79,17 @@ export function sameStopTarget(bound: StopBinding, current: StopBinding) {
     return false;
   return (
     bound.sandboxId === current.sandboxId &&
-    (bound.host !== null || bound.generation === current.generation) &&
+    ((bound.host !== null && !bound.actor) || bound.generation === current.generation) &&
     bound.recordId === current.recordId &&
     bound.orgId === current.orgId &&
     bound.ownerId === current.ownerId &&
     bound.provider === current.provider &&
     Object.is(bound.deadline, current.deadline) &&
-    !current.actor &&
+    isDeepStrictEqual(bound.actor, current.actor) &&
+    isDeepStrictEqual(bound.docker, current.docker) &&
+    bound.allocation?.id === current.allocation?.id &&
+    bound.allocation?.generation === current.allocation?.generation &&
+    bound.allocation?.key === current.allocation?.key &&
     bound.host?.hostId === current.host?.hostId &&
     bound.host?.installationId === current.host?.installationId &&
     bound.host?.daemonGeneration === current.host?.daemonGeneration &&
@@ -83,8 +99,15 @@ export function sameStopTarget(bound: StopBinding, current: StopBinding) {
 
 // WARNING: complete_job checks the live lease and clears its owner before calling commit under the same locks.
 export async function assertStopSettlement(tx: Sql, job: Job, binding: StopBinding) {
+  if (binding.actor) {
+    // WARNING: The job store already locked the sandbox. Never wait behind an actor or host holding the opposite order.
+    await tx.query("select id from public.durable_agents where id=$1 for share nowait", [binding.actor.id]);
+    if (binding.host)
+      await tx.query("select id from public.docker_hosts where id=$1 for share nowait", [binding.host.hostId]);
+  }
   const current = await readStopBinding(tx, job, true);
-  if (!current || !sameStopTarget(binding, current)) throw Error("Stop settlement target changed.");
+  if (!current || !sameStopTarget(binding, current) || (binding.allocation && !current.allocation?.stopped))
+    throw Error("Stop settlement target changed.");
 }
 
 const readStopBinding: (sql: Sql, job: Job, settling: boolean) => Promise<StopBinding | undefined> = async (
@@ -99,8 +122,8 @@ const readStopBinding: (sql: Sql, job: Job, settling: boolean) => Promise<StopBi
     org_id: string;
     owner_id: string;
     provider_sandbox_id: string;
-    actor_id: string | null;
-    actor_generation: number;
+    actor: StopBinding["actor"];
+    allocation: StopBinding["allocation"];
     resuming: boolean;
     owner_is_member: boolean;
     deadline_at: Date;
@@ -111,7 +134,16 @@ const readStopBinding: (sql: Sql, job: Job, settling: boolean) => Promise<StopBi
     docker_generation: string;
     expiry_reported: boolean;
   }>(
-    `select s.provider,s.org_id,s.owner_id,s.provider_sandbox_id,d.actor_id,d.generation as actor_generation,
+    `select s.provider,s.org_id,s.owner_id,s.provider_sandbox_id,
+       case when a.id is not null then jsonb_build_object('id',a.id,'generation',d.generation,
+         'status',a.status,'sandboxStatus',s.status,'currentGeneration',a.generation,'mountPath',a.state_dir,'volumeName',a.volume_name,
+         'initialized',a.docker_volume_initialized,'attached',(a.active_sandbox_id=s.id
+           and a.generation=d.generation+case when a.status='archived' then 1 else 0 end
+           and not exists(select 1 from public.durable_agent_sandboxes newer
+             where newer.actor_id=a.id and newer.generation>d.generation)) is true) end as actor,
+       case when l.id is not null then jsonb_build_object('id',l.id,'generation',l.generation,
+         'key',l.outcome#>>'{modal_machine,key}','stopped',l.outcome#>>'{modal_machine,entry,phase}'='stopped'
+           and l.outcome#>>'{modal_machine,entry,retain}'='false') end as allocation,
        ${unresolvedResume("s")} as resuming,j.deadline_at,j.outcome->'modal_physical' as physical,
        case when mm.id is not null then jsonb_build_object('machineId',mm.record->'physicalId','generation',mm.record->'generation') end as journal,
        exists(select 1 from public.members m where m.org_id=s.org_id and m.user_id=s.owner_id) as owner_is_member,
@@ -126,11 +158,21 @@ const readStopBinding: (sql: Sql, job: Job, settling: boolean) => Promise<StopBi
      from public.jobs j join public.sandboxes s
        on s.id=j.sandbox_id and s.lifecycle_generation=j.generation and s.org_id=j.org_id
      left join public.durable_agent_sandboxes d on d.sandbox_id=s.id
+     left join public.durable_agents a on a.id=d.actor_id and a.org_id=d.org_id and a.org_id=s.org_id
+       and a.owner_id=s.owner_id and a.provider=s.provider::text
+       and a.docker_host_id is not distinct from s.docker_host_id
+       and a.docker_installation_id is not distinct from s.docker_installation_id
+     left join public.jobs l on a.id is not null and s.runtime_transport='dialout' and l.sandbox_id=s.id
+       and l.org_id=s.org_id and l.kind='launch' and l.state='done' and l.request_owner_id=s.owner_id
+       and l.generation in (j.generation,j.generation-1)
+       and l.outcome#>>'{modal_machine,entry,machineId}'=s.provider_sandbox_id
+       and l.outcome#>>'{modal_machine,entry,durableVolume}'='ready'
+       and l.outcome#>>'{modal_machine,entry,durableVolumeMountPath}'=a.state_dir
      left join public.modal_machines mm on s.runtime_transport='dialout' and mm.id=s.provider_sandbox_id
        and mm.org_id=s.org_id and mm.owner_id=s.owner_id
      where j.id=$1 and j.kind='stop' and j.sandbox_id=$2 and j.generation=$3 and j.lease_epoch=$5
        and j.lease_owner is not distinct from $4 and ${settling ? "j.state<>'leased'" : "j.state='leased' and j.lease_until>clock_timestamp()"}
-       and s.provider_sandbox_id is not null and s.deleted_at is null`,
+       and s.provider_sandbox_id is not null and s.deleted_at is null and (d.actor_id is null or a.id is not null)`,
     [job.id, sandboxId, generation, settling ? null : owner, job.lease_epoch],
   );
   const [row] = rows;
@@ -143,7 +185,9 @@ const readStopBinding: (sql: Sql, job: Job, settling: boolean) => Promise<StopBi
     orgId: row.org_id,
     ownerId: row.owner_id,
     recordId: row.provider_sandbox_id,
-    actor: row.actor_id ? { id: row.actor_id, generation: row.actor_generation } : null,
+    actor: row.actor,
+    allocation: row.allocation,
+    docker: row.actor && row.docker_host_id ? await durableDockerTarget(sql, job.id) : undefined,
     resuming: row.resuming,
     ownerIsMember: row.owner_is_member,
     deadline: new Date(row.deadline_at).getTime(),

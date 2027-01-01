@@ -8,6 +8,7 @@ import { durableRoutes } from "../src/durable-agents-control.ts";
 import { durableWorkers, requestDurableIdle } from "../src/durable-agents-jobs.ts";
 import { durableStore } from "../src/durable-agents-store.ts";
 import { DURABLE_WAKE, type Job, type JobKind, type JobResult } from "../src/jobs/runner.ts";
+import { createStopJob } from "../src/jobs/stop.ts";
 import { createJobsStore } from "../src/jobs/store.ts";
 import { recordRuntimeStartupFailure } from "../src/sandbox-lifecycle.ts";
 import { rowOnlyDatabase } from "./row-only-database.ts";
@@ -122,8 +123,8 @@ async function setup() {
     () => clock,
     connect,
   );
-  const ordinaryStop = { concurrency: 1, run: unexpected } satisfies JobKind;
-  const kinds: Record<string, JobKind> = { [DURABLE_WAKE]: workers[DURABLE_WAKE], stop: workers.stop(ordinaryStop) };
+  const stop = createStopJob(sql, key, undefined, () => clock, unexpected, deploymentId, unexpected, workers.stop);
+  const kinds: Record<string, JobKind> = { [DURABLE_WAKE]: workers[DURABLE_WAKE], stop };
   const worker = crypto.randomUUID();
   const claim = async (kind: string, concurrency = 1) => (await jobs.claim(kind, worker, 30, concurrency))!;
   const run = (job: Job) =>
@@ -180,6 +181,7 @@ async function setup() {
       intent: "fixture",
       machineId,
       durableVolume: "ready",
+      durableVolumeMountPath: "/data/actor",
     };
     const launch = await claim("launch");
     expect(launch.sandbox_id).toBe(sandboxId);
@@ -333,3 +335,30 @@ for (const ending of ["draining", "archived"] as const)
     });
     expect(f.modal.deletedVolumes).toEqual(ending === "archived" ? [`armada-actor-${created.id}`] : []);
   });
+
+test("durable Modal stop refuses unavailable observation and a successor before settlement", async () => {
+  const f = await setup();
+  const actor = await f.create(f.healthy);
+  await f.event(actor.id, "stop-race-event-key");
+  await f.step(DURABLE_WAKE);
+  await f.step(DURABLE_WAKE);
+  const sandbox = (await f.actorRow(actor.id)).active_sandbox_id as string;
+  await f.allocate(sandbox);
+  await f.failRuntime(sandbox);
+  await f.step(DURABLE_WAKE);
+  const job = await f.claim("stop");
+  expect(await f.run({ ...job, payload: { durableDocker: actor.id } })).toMatchObject({
+    status: "fail",
+    reason: "stop_authority_changed",
+  });
+  await f.db.query("update jobs set attempts=max_attempts+1 where id=$1", [job.id]);
+  await expect(f.run(job)).rejects.toThrow("unavailable");
+  expect(f.modal.terminations).toBe(0);
+  await f.db.query("update jobs set attempts=1 where id=$1", [job.id]);
+  const result = await f.run(job);
+  expect(f.modal.terminations).toBe(1);
+  await f.db.query("update durable_agents set generation=generation+1 where id=$1", [actor.id]);
+  await expect(f.finish(job, result)).rejects.toThrow("Stop settlement target changed.");
+  expect(await f.sandboxRow(sandbox)).toMatchObject({ stopped: false });
+  expect(f.modal.deletedVolumes).toEqual([]);
+});

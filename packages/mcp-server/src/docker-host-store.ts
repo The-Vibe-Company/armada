@@ -955,9 +955,11 @@ export function createDockerHostStore(sql: Sql, key: string) {
         : undefined;
     if (durableVolume === "exhausted") throw new DockerLaunchExhausted();
     const original = (
-      await tx.query<StoredJob & { actor_id: string | null }>(
-        `select j.*,d.actor_id from public.docker_host_jobs j
-         left join public.durable_agent_sandboxes d on d.sandbox_id=j.bound_sandbox_id where j.bound_sandbox_id=$1
+      await tx.query<StoredJob & { actor_id: string | null; state_dir: string | null }>(
+        `select j.*,d.actor_id,a.state_dir from public.docker_host_jobs j
+         left join public.durable_agent_sandboxes d on d.sandbox_id=j.bound_sandbox_id
+         left join public.durable_agents a on a.id=d.actor_id and a.org_id=d.org_id
+         where j.bound_sandbox_id=$1
          and (bound_operation='create' or (bound_operation='restore' and request_id=$2 and outcome='completed'
            and cancelled_at is null))
          order by (bound_operation='restore') desc limit 1`,
@@ -996,7 +998,9 @@ export function createDockerHostStore(sql: Sql, key: string) {
       original.host_id !== row.docker_host_id ||
       (saved.request.durableVolume?.actorId ?? null) !== original.actor_id ||
       (original.actor_id &&
-        (original.bound_actor_id !== row.owner_id || original.request_id !== row.docker_generation)) ||
+        (original.bound_actor_id !== row.owner_id ||
+          original.request_id !== row.docker_generation ||
+          saved.request.durableVolume?.mountPath !== original.state_dir)) ||
       (durableVolume && saved.request.durableVolume?.mountPath !== durableVolume.mountPath) ||
       (saved.operation !== "create" && saved.operation !== "restore") ||
       saved.request.sandboxId !== row.id ||
