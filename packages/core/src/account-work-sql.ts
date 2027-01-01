@@ -8,9 +8,6 @@ function eligibleSandbox(sandbox: string) {
     and ${sandbox}.status in ('starting','ready','running','stopping')`;
 }
 
-// The runtime records acceptance before either the task or the queue receipt is
-// published. Look up only the latest accepted prompt in this incarnation, then
-// check settlement so a finished successor cannot uncover an older prompt.
 function unpublishedRuntimeWork(sandbox: string) {
   return `exists(
     select 1 from public.runtime_enrolments e
@@ -24,7 +21,9 @@ function unpublishedRuntimeWork(sandbox: string) {
     join public.account_turn_queue turn on turn.sandbox_id=e.sandbox_id
       and turn.request_id=substring(accepted.request_id from
         '^(?:follow_|docker_prompt_|resume_)([0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12})$')::uuid
-    where e.sandbox_id=${sandbox}.id and e.lifecycle_generation=${sandbox}.lifecycle_generation
+    where e.sandbox_id=${sandbox}.id
+      and (e.lifecycle_generation=${sandbox}.lifecycle_generation
+        or (${sandbox}.status='stopping' and e.lifecycle_generation=${sandbox}.lifecycle_generation-1))
       and turn.dispatch_generation=e.lifecycle_generation and turn.state in ('dispatching','admitted')
       and turn.account_id=${sandbox}.credential_id and turn.credential_version=${sandbox}.credential_version
       and turn.org_id=${sandbox}.org_id and turn.owner_id=${sandbox}.owner_id

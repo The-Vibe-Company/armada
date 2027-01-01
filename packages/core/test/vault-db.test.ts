@@ -1222,8 +1222,8 @@ describe("accepted runtime work without task publication", () => {
     const account = await mutateCredentialAccount(store, KEY, people.stan, {
       action: "set",
       scope: "user",
-      kind: "opencode",
-      value: "fixture",
+      kind: "codex_auth",
+      value: AUTH_JSON,
     });
     const sandbox = crypto.randomUUID();
     const request = crypto.randomUUID();
@@ -1255,11 +1255,13 @@ describe("accepted runtime work without task publication", () => {
       select sandbox_id,account_id,model from account_turn_queue`);
     const accept = async () => {
       await db.query(
-        `insert into runtime_commands(sandbox_id,request_id,epoch,request_enc,result_enc,accepted_prompt_id)
-         values($1,'follow_'||$2,2,'request','result',$3)`,
+        `with accepted as (
+          insert into runtime_commands(sandbox_id,request_id,epoch,request_enc,result_enc,accepted_prompt_id)
+          values($1,'follow_'||$2::uuid,2,'request','result',$3) returning sandbox_id,accepted_prompt_id
+        ) update account_turn_queue q set native_prompt_id=a.accepted_prompt_id::text
+          from accepted a where q.sandbox_id=a.sandbox_id and q.request_id=$2`,
         [sandbox, request, prompt],
       );
-      await db.query("update account_turn_queue set native_prompt_id=$1", [prompt]);
     };
     const check = async (count: number) => {
       const [credential] = await store.listCredentials("user", people.stan);
@@ -1314,4 +1316,154 @@ describe("accepted runtime work without task publication", () => {
       });
     });
   }
+
+  test("unrelated ready and running sandboxes wait for the accepted slot without consuming it", async () => {
+    await withVault(async (ctx) => {
+      const { accept, check, cleanup, publish, settle } = await setup(ctx);
+      await accept();
+      await cleanup();
+      await publish();
+      await ctx.db.exec(`update credentials set max_agents=1;
+        insert into sandboxes(org_id,owner_id,harness,status,provider,provider_sandbox_id,runtime_transport,golden_id,
+          credential_id,credential_version,model,reasoning_effort,expires_at)
+        select org_id,owner_id,harness,other::sandbox_status,provider,other,runtime_transport,golden_id,
+          credential_id,credential_version,model,reasoning_effort,now()+interval '1 day'
+          from sandboxes cross join unnest(array['ready','running']) other;
+        insert into account_turn_queue(sandbox_id,request_id,account_id,owner_id,org_id,actor_epoch,credential_version,
+          input_hash,input_enc,conversation_id,model)
+        select id,gen_random_uuid(),credential_id,owner_id,org_id,1,credential_version,'hash','input','next','turn-model'
+          from sandboxes where provider_sandbox_id in ('ready','running')`);
+      await check(1);
+      expect((await ctx.store.listCredentials("user", ctx.people.stan))[0]).toMatchObject({
+        waitingAgents: 2,
+        modelCounts: { "turn-model": { waitingAgents: 2 } },
+      });
+      await settle();
+      await check(0);
+      expect((await ctx.store.listCredentials("user", ctx.people.stan))[0]?.waitingAgents).toBe(0);
+    });
+  });
+
+  test("a terminal event before the receipt prevents a later charge", async () => {
+    await withVault(async (ctx) => {
+      const { accept, check, cleanup, publish, settle } = await setup(ctx);
+      await accept();
+      await cleanup();
+      await check(1);
+      await settle();
+      await check(0);
+      await publish();
+      await check(0);
+    });
+  });
+
+  test("a published task and a reservation for the same prompt still use one slot", async () => {
+    await withVault(async (ctx) => {
+      const { accept, check, cleanup, publish, settle, prompt } = await setup(ctx);
+      await accept();
+      await ctx.db.query("update sandboxes set task_prompt_id=$1,status='running'", [prompt]);
+      await ctx.db.exec(`insert into account_agent_reservations(sandbox_id,account_id,model)
+        select sandbox_id,account_id,model from account_turn_queue on conflict do nothing`);
+      await check(1);
+      await cleanup();
+      await publish();
+      await ctx.db.exec("delete from runtime_commands");
+      await check(1);
+      await settle();
+      await check(0);
+    });
+  });
+
+  test("only matched current dispatch evidence can fill the gap", async () => {
+    await withVault(async (ctx) => {
+      const { db } = ctx;
+      const { accept, check, cleanup, publish } = await setup(ctx);
+      await cleanup();
+      await check(0);
+      await publish();
+      await check(0);
+      await accept();
+      await check(1);
+      for (const change of [
+        "update runtime_commands set result_enc=null",
+        "update runtime_commands set accepted_prompt_id=null",
+        "update runtime_commands set accepted_prompt_id=gen_random_uuid()",
+        "update runtime_commands set request_id='follow_'||gen_random_uuid()",
+        "update runtime_commands set request_id='follow_bad_id'",
+        "update runtime_commands set epoch=1",
+        "update runtime_enrolments set lifecycle_generation=2",
+        "update sandboxes set lifecycle_generation=4",
+        "update sandboxes set status='stopping',stop_requested_at=now(),lifecycle_generation=5",
+        "update account_turn_queue set dispatch_generation=2",
+        "update account_turn_queue set credential_version=2",
+        "update account_turn_queue set state='queued'",
+        "update account_turn_queue set owner_id=gen_random_uuid()",
+        "delete from account_turn_queue",
+        "delete from runtime_enrolments",
+      ]) {
+        await db.exec("begin");
+        try {
+          await db.exec(change);
+          const { rows } = await db.query(
+            `select ${accountWorkingCountSql("credentials.id")}::int as agents,
+              ${accountWorkingCountSql("credentials.id", "null::uuid", "'turn-model'")}::int as model from credentials`,
+          );
+          expect(rows, change).toEqual([{ agents: 0, model: 0 }]);
+        } finally {
+          await db.exec("rollback");
+        }
+      }
+      await mutateCredentialAccount(ctx.store, KEY, ctx.people.ada, {
+        action: "set",
+        scope: "user",
+        kind: "codex_auth",
+        value: AUTH_JSON,
+      });
+      await db.query("update account_turn_queue set account_id=(select id from credentials where owner_id=$1)", [
+        ctx.people.ada,
+      ]);
+      expect(
+        (await db.query(`select id from credentials where ${accountWorkingCountSql("credentials.id")}>0`)).rows,
+      ).toEqual([]);
+    });
+  });
+
+  test("a settled successor supersedes missing idle evidence for a prior prompt", async () => {
+    await withVault(async (ctx) => {
+      const { accept, check, cleanup, publish } = await setup(ctx);
+      await accept();
+      await cleanup();
+      await publish();
+      await ctx.db.exec(`insert into account_turn_queue(sandbox_id,request_id,account_id,owner_id,org_id,actor_epoch,
+          credential_version,input_hash,input_enc,conversation_id,state,dispatch_generation,model,native_prompt_id,result_enc)
+        select sandbox_id,gen_random_uuid(),account_id,owner_id,org_id,actor_epoch,credential_version,
+          input_hash,input_enc,conversation_id,state,dispatch_generation,'successor',gen_random_uuid()::text,result_enc
+        from account_turn_queue;
+        insert into runtime_commands(sandbox_id,request_id,epoch,request_enc,result_enc,accepted_prompt_id)
+        select sandbox_id,'follow_'||request_id,2,'request','result',native_prompt_id::uuid
+          from account_turn_queue where model='successor'`);
+      expect((await ctx.store.listCredentials("user", ctx.people.stan))[0]).toMatchObject({
+        runningAgents: 1,
+        modelCounts: { "turn-model": { runningAgents: 0 }, successor: { runningAgents: 1 } },
+      });
+      await ctx.db.exec(`insert into runtime_idle_turns select sandbox_id,native_prompt_id,true
+        from account_turn_queue where model='successor'`);
+      await check(0);
+    });
+  });
+
+  test("a stop request retains the charge until physical exit", async () => {
+    await withVault(async (ctx) => {
+      const { accept, check, cleanup, publish } = await setup(ctx);
+      await accept();
+      await cleanup();
+      await publish();
+      await ctx.db.exec("update sandboxes set status='stopping',stop_requested_at=now(),lifecycle_generation=4");
+      await check(1);
+      await ctx.db.exec("update sandboxes set status='stopped',stopped_at=now()");
+      await check(0);
+      await ctx.db.exec("update sandboxes set status='deleted',deleted_at=now(),stopped_at=null");
+      await check(0);
+    });
+  });
 });
