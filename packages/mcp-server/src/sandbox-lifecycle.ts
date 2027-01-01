@@ -206,21 +206,23 @@ export async function restoreFirstConversation(
   requestId: string,
   epoch: string,
   promptId: string,
+  conversationId: string,
 ) {
   await tx.query(
-    `update public.sandboxes s set conversation_ids=array['first_'||$2::text]
+    `update public.sandboxes s set conversation_ids=array[$5]::text[]
      from public.account_turn_queue q
      join public.runtime_enrolments e on e.sandbox_id=q.sandbox_id and e.lifecycle_generation=q.dispatch_generation
      join public.runtime_commands c on c.sandbox_id=e.sandbox_id and c.epoch=e.epoch
      where s.id=$1 and cardinality(s.conversation_ids)=0 and s.task_prompt_id is null
-       and q.sandbox_id=s.id and q.request_id=$2::uuid and q.state='dispatching'
+       and q.sandbox_id=s.id and q.request_id=$2::uuid and q.state='admitted'
        and q.org_id=s.org_id and q.owner_id=s.owner_id and q.dispatch_generation=s.lifecycle_generation
        and q.account_id=s.credential_id and q.credential_version=s.credential_version
-       and e.epoch=$3 and c.request_id='follow_'||q.request_id::text
+       and e.epoch=$3 and ((c.request_id='follow_'||q.request_id::text and $5='first_'||q.request_id::text)
+         or c.request_id='docker_prompt_'||q.request_id::text)
        and c.result_enc is not null and c.accepted_prompt_id::text=q.native_prompt_id and q.native_prompt_id=$4
        and not exists(select 1 from public.runtime_commands newer where newer.sandbox_id=s.id
          and newer.epoch=c.epoch and newer.sequence>c.sequence and newer.accepted_prompt_id is not null)`,
-    [sandboxId, requestId, epoch, promptId],
+    [sandboxId, requestId, epoch, promptId, conversationId],
   );
 }
 

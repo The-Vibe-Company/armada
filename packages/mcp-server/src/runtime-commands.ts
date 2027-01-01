@@ -1,10 +1,14 @@
 import type { RunnerRequest } from "@armada/agent-runtime";
 import { PROMPT_STATUSES, type Sql } from "@armada/core";
+import { sandboxOperations } from "@armada/core/contract";
 import { decryptSecret, encryptSecret } from "@armada/core/server";
+import { type CommandEntry, publishCommand } from "./account-turn-receipt.ts";
+import { RUNTIME_LANE, UNCERTAIN_DISPATCH_MESSAGE } from "./account-turn-recovery.ts";
 import { UUID } from "./control-input.ts";
 import type { Route } from "./http.ts";
 import { dockerStopPending } from "./jobs/store.ts";
 import { lockOwnedLaunchAccount } from "./launch-credit.ts";
+import { usesHostLaunch } from "./provider-runtime-admission.ts";
 import {
   currentRequestId,
   noteAdmission,
@@ -111,6 +115,101 @@ export function readDockerPromptReceipt(reply: RuntimeCommandReply, epoch: strin
     status
   )
     return { promptId, conversationId, status };
+}
+
+// WARNING: Replaying a send can acquire activity or publish a task under revoked authority.
+export async function commandOutcome(tx: Sql, entry: CommandEntry, key: string, late = false) {
+  const { rows } = await tx.query<{
+    request_id: string;
+    epoch: string;
+    request_enc: Uint8Array<ArrayBuffer>;
+    result_enc: Uint8Array<ArrayBuffer>;
+    native_prompt_id: string | null;
+    provider: string;
+    conversation_ids: string[];
+  }>(
+    `select c.request_id,c.epoch::text,c.request_enc,c.result_enc,c.accepted_prompt_id::text as native_prompt_id,s.provider,s.conversation_ids
+    from public.account_turn_queue q join public.sandboxes s on s.id=q.sandbox_id
+    join public.runtime_enrolments e on e.sandbox_id=s.id and e.lifecycle_generation=s.lifecycle_generation
+    join public.runtime_commands c on c.sandbox_id=s.id and c.epoch=e.epoch
+    where q.sandbox_id=$1 and q.request_id=$2 and q.state=$3 and ${RUNTIME_LANE}
+      and q.account_id=s.credential_id and q.credential_version=s.credential_version
+      and q.org_id=s.org_id and q.owner_id=s.owner_id and q.dispatch_generation=s.lifecycle_generation
+      and c.request_id in ('docker_prompt_'||q.request_id::text,'follow_'||q.request_id::text)
+      and c.result_enc is not null and (c.accepted_prompt_id::text is not distinct from q.native_prompt_id
+        or (q.state='failed' and q.native_prompt_id is null))`,
+    [entry.sandbox_id, entry.request_id, late ? "failed" : "dispatching"],
+  );
+  const command = rows[0];
+  if (!command || rows.length !== 1) return;
+  try {
+    const saved = JSON.parse(await decryptSecret(entry.input_enc, key));
+    const request = JSON.parse(await decryptSecret(command.request_enc, key));
+    const reply = JSON.parse(await decryptSecret(command.result_enc, key));
+    const host = usesHostLaunch(command.provider);
+    const conversation = request.input.conversationId ?? (host ? reply.body?.result?.conversationId : undefined);
+    if (command.request_id !== (host ? "docker_prompt_" : "follow_") + entry.request_id) return;
+    if (
+      saved.id.toLowerCase() !== entry.sandbox_id ||
+      saved.request_id !== entry.request_id ||
+      request.version !== 1 ||
+      request.op !== "prompt" ||
+      request.requestId !== command.request_id ||
+      request.sandboxId !== entry.sandbox_id ||
+      request.input.sandboxId !== entry.sandbox_id ||
+      request.input.text !== saved.prompt ||
+      (command.conversation_ids.length > 0 && conversation !== command.conversation_ids.at(-1)) ||
+      (!host && !command.conversation_ids.length && request.input.conversationId !== `first_${entry.request_id}`)
+    )
+      return;
+    if (
+      command.native_prompt_id === null &&
+      reply.epoch === command.epoch &&
+      reply.requestId === command.request_id &&
+      reply.status === 409 &&
+      (reply.body?.error === "conversation_busy" || reply.body?.error === "native_auth_writer_busy") &&
+      (Object.keys(reply.body).length === 1 ||
+        (host &&
+          reply.body.version === 1 &&
+          reply.body.requestId === command.request_id &&
+          Object.keys(reply.body).length === 3))
+    )
+      return "busy";
+    const read = host ? readDockerPromptReceipt : readRuntimeCommandSuccess;
+    const accepted = read(reply, command.epoch, command.request_id);
+    if (
+      !accepted ||
+      accepted.promptId !== command.native_prompt_id ||
+      (request.input.conversationId !== undefined && request.input.conversationId !== accepted.conversationId)
+    )
+      return;
+    const receipt = sandboxOperations.sendPrompt.output.safeParse({
+      id: entry.sandbox_id,
+      requestId: entry.request_id,
+      promptId: accepted.promptId,
+      conversationId: accepted.conversationId,
+      status: accepted.status,
+      runtime: { kind: "armada", epoch: command.epoch },
+    });
+    if (receipt.success) return receipt.data;
+  } catch {
+    return undefined;
+  }
+}
+
+async function settleLateCommand(tx: Sql, sandboxId: string, requestId: string, key: string) {
+  const {
+    rows: [turn],
+  } = await tx.query<CommandEntry>(
+    `select sandbox_id,request_id,input_enc,dispatch_generation::text from public.account_turn_queue
+       where sandbox_id=$1 and request_id=$2 and state='failed' and failure_reason=$3
+         and dispatch_generation is not null for update`,
+    [sandboxId, requestId, UNCERTAIN_DISPATCH_MESSAGE],
+  );
+  if (!turn) return false;
+  const receipt = await commandOutcome(tx, turn, key, true);
+  if (receipt) await publishCommand(tx, turn, key, receipt, true);
+  return true;
 }
 
 function requestId(value: unknown): value is string {
@@ -534,7 +633,11 @@ export function createRuntimeCommands(
       const queued = /^(?:follow_|docker_prompt_|resume_)([a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12})$/i.exec(
         row.request_id,
       );
-      if (queued && typeof result?.promptId === "string" && reply.status >= 200 && reply.status < 300) {
+      const late =
+        queued?.[1] &&
+        !row.request_id.startsWith("resume_") &&
+        (await settleLateCommand(tx, scope.sandboxId, queued[1], key));
+      if (!late && queued && typeof result?.promptId === "string" && reply.status >= 200 && reply.status < 300) {
         await tx.query(
           `update public.account_turn_queue set native_prompt_id=coalesce(native_prompt_id,$3)
            where sandbox_id=$1 and request_id=$2::uuid`,
