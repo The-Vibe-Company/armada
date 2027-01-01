@@ -19,6 +19,7 @@ import {
   type Sql,
   setCredential,
 } from "@armada/core/server";
+import { createBoatMachine } from "@armada/provider-boat";
 import {
   createModalProvider,
   createSqlModalStore,
@@ -61,18 +62,14 @@ import { runtimeConfigurationWithVariables } from "../runtime-readable-variables
 import { createRuntimeServing } from "../runtime-serving.ts";
 import { createSandboxArmadaAccess } from "../sandbox-armada-access.ts";
 import { extendSandbox } from "../sandbox-extend.ts";
-import {
-  createSandboxLifecycle,
-  enqueueBoatStop,
-  failRepositoryAccessLaunch,
-  requestBoatLaunchFailure,
-} from "../sandbox-lifecycle.ts";
+import { createSandboxLifecycle, enqueueBoatStop, failRepositoryAccessLaunch } from "../sandbox-lifecycle.ts";
 import { createSandboxOutputs } from "../sandbox-outputs.ts";
 import { deleteSandboxWithActivity } from "../sandbox-rest-controls.ts";
 import type { LaneFactory } from "../server-worker-modules.ts";
 import { sqlOver } from "../sql.ts";
 import { callSharedTool } from "../tool-api.ts";
 import { runtimeWakes } from "../wake-bus.ts";
+import { boatLaunchJobs } from "./boat-launch.ts";
 import { createLaunchJob } from "./launch.ts";
 import {
   admitModalLaunch as admitModalLaunchWithMcp,
@@ -541,10 +538,334 @@ async function modalAdmissionFixture(visibility: "org" | "private" = "private", 
   return { ...f, input };
 }
 
-test.each(["lost reply", "refusal", "bootstrap failure", "enrolled failure", "completed failure"] as const)(
+const placementCases = [
+  "membership loss",
+  "missing membership",
+  "membership loss before stop",
+  "placement deadline",
+  "placement recovery",
+  "placement cancellation",
+  "placement lease loss",
+  "uncertain stop",
+] as const;
+
+async function checkBoatPlacement(
+  scenario: (typeof placementCases)[number],
+  { sql, db, people }: Awaited<ReturnType<typeof fixture>>,
+  sandboxId: string,
+  deploymentId: string,
+  path: string,
+  labels: Record<string, string>,
+) {
+  const jobs = createJobsStore(sql, ENCRYPTION_KEY);
+  const removeMembership = () =>
+    db.query("delete from members where org_id=$1 and user_id=$2", [people.org, people.owner]);
+  const expire = () =>
+    db.query("update jobs set lease_until='-infinity' where sandbox_id=$1 and kind='delete'", [sandboxId]);
+  const calls: string[] = [];
+  const account = "GET /api/v1/me";
+  const read = `GET ${path}`;
+  const stop = `POST ${path}/stop`;
+  const unavailable = () => Response.json({}, { status: 503 });
+  const production = boatLaunchJobs({
+    sql,
+    encryptionKey: ENCRYPTION_KEY,
+    deploymentId,
+    fetch: (async (url: string, init?: RequestInit) => {
+      const request = `${init?.method} ${new URL(String(url)).pathname}`;
+      calls.push(request);
+      if (request === account) {
+        if (scenario === "placement cancellation") runner.stopAdmission?.();
+        if (scenario === "placement lease loss") await expire();
+        if (scenario === "placement deadline")
+          await db.query("update jobs set deadline_at='-infinity' where sandbox_id=$1 and kind='delete'", [sandboxId]);
+        if (scenario.startsWith("placement") && calls.length === 1) return unavailable();
+        return Response.json({ user: { id: "account" } });
+      }
+      if (request === read) {
+        if (scenario === "membership loss") return unavailable();
+        if (scenario === "membership loss before stop" && calls.length === 3) await removeMembership();
+        return Response.json({
+          sandbox: { id: "boat-worker", labels, state: calls.includes(stop) ? "archived" : "running" },
+        });
+      }
+      if (request === stop && scenario === "placement recovery") return Response.json({});
+      return unavailable();
+    }) as typeof fetch,
+    prepareTicket: async () => {
+      throw Error("Unexpected ticket");
+    },
+  });
+  const worker = createLaunchCleanupJob(sql, jobs, { boat: production.cleanup }, { concurrency: 1 });
+  const complete = spyOn(jobs, "complete");
+  const runner = createJobsRunner(jobs, { delete: worker });
+  const snapshot = async () =>
+    (
+      await db.query<Record<string, unknown>>(
+        `select j.id,j.state,j.attempts,j.max_attempts,j.deadline_at::text,j.outcome->>'reason' as reason,s.stopped_at
+         from jobs j join sandboxes s on s.id=j.sandbox_id where s.id=$1 and j.kind='delete'`,
+        [sandboxId],
+      )
+    ).rows;
+  const [initial] = await snapshot();
+  const claim = async () => {
+    expect(await runner.reconcileOne(signal)).toBe(true);
+    await runner.drain();
+  };
+  const due = () => db.query("update jobs set run_after=now() where sandbox_id=$1 and kind='delete'", [sandboxId]);
+  if (scenario === "missing membership") await removeMembership();
+  await claim();
+  if (scenario === "membership loss before stop") {
+    expect(calls).toEqual([account, read, read]);
+    expect(await snapshot()).toEqual([{ ...initial, state: "leased", attempts: 1 }]);
+    await expire();
+    await claim();
+    expect(await snapshot()).toEqual([{ ...initial, attempts: 2 }]);
+    await due();
+    await claim();
+    expect(await snapshot()).toEqual([
+      { ...initial, state: "failed", attempts: 3, reason: "modal_launch_cleanup_unconfirmed" },
+    ]);
+    expect(calls).toEqual([account, read, read]);
+  } else if (
+    scenario === "placement cancellation" ||
+    scenario === "placement lease loss" ||
+    scenario === "uncertain stop"
+  ) {
+    expect(complete).not.toHaveBeenCalled();
+    expect(await snapshot()).toEqual([{ ...initial, state: "leased", attempts: 1 }]);
+    if (scenario !== "uncertain stop") {
+      expect(calls).toEqual([account]);
+      return;
+    }
+    expect(calls).toEqual([account, read, read, stop]);
+    await expire();
+    await db.query("update jobs set deadline_at='-infinity' where sandbox_id=$1 and kind='delete'", [sandboxId]);
+    await claim();
+    expect(await snapshot()).toEqual([
+      { ...initial, deadline_at: "-infinity", state: "done", attempts: 2, stopped_at: expect.anything() },
+    ]);
+    expect(calls).toEqual([account, read, read, stop, account, read]);
+  } else if (scenario === "placement deadline") {
+    expect(await snapshot()).toEqual([
+      {
+        ...initial,
+        deadline_at: "-infinity",
+        state: "failed",
+        attempts: 1,
+        reason: "modal_launch_cleanup_unconfirmed",
+      },
+    ]);
+    expect(calls).toEqual([account]);
+  } else {
+    expect(await snapshot()).toEqual([{ ...initial, attempts: 1 }]);
+    if (scenario === "membership loss") {
+      expect(calls).toEqual([account, read]);
+      await removeMembership();
+    }
+    await due();
+    await claim();
+    if (scenario === "placement recovery") {
+      expect(await snapshot()).toEqual([{ ...initial, state: "done", attempts: 2, stopped_at: expect.anything() }]);
+      expect(calls).toEqual([account, account, read, read, stop, read]);
+    } else {
+      expect(await snapshot()).toEqual([{ ...initial, attempts: 2 }]);
+      await due();
+      await claim();
+      expect(await snapshot()).toEqual([
+        { ...initial, state: "failed", attempts: 3, reason: "modal_launch_cleanup_unconfirmed" },
+      ]);
+      expect(calls).toEqual(scenario === "membership loss" ? [account, read] : []);
+    }
+  }
+  expect(await runner.reconcileOne(signal)).toBe(false);
+}
+
+const retries = [
+  ...placementCases,
+  "transient observation",
+  "permanent unknown",
+  "different machine",
+  "wrong provider ID",
+  "changed source",
+  "absent",
+  "already stopped",
+  "expired authority",
+  "spent attempts",
+  "expired unknown",
+  "expired stopped",
+] as const;
+
+async function checkBoatCleanup(
+  scenario: (typeof retries)[number],
+  fixtureData: Awaited<ReturnType<typeof fixture>>,
+  machine: { sandboxId: string; generation: number; machineId: string },
+) {
+  const { sql, db, people } = fixtureData;
+  const { sandboxId, generation, machineId } = machine;
+  const jobs = createJobsStore(sql, ENCRYPTION_KEY);
+  const data = createSqlData(sql)({
+    userId: people.owner,
+    orgs: [{ orgId: people.org, role: "member" }],
+    via: "service",
+  });
+  const unexpected = async () => {
+    throw Error("Unexpected provider operation");
+  };
+  const remove = () => deleteSandboxWithActivity(data.sandboxes, { resolve: unexpected }, sandboxId);
+  const deploymentId = "fixture";
+  const labels = {
+    armada: "sandbox",
+    "armada.deployment": await sha256Hex(deploymentId),
+    "armada.machine": await sha256Hex(JSON.stringify([deploymentId, sandboxId, generation])),
+    "armada.deployment_id": deploymentId,
+    sandbox: sandboxId,
+    generation: String(generation),
+  };
+  const calls: string[] = [];
+  const path = `/api/v1/sandboxes/${machineId}`;
+  const placement = placementCases.find((value) => value === scenario);
+  if (placement) return checkBoatPlacement(placement, fixtureData, sandboxId, deploymentId, path, labels);
+  const transport = (async (url: string, init?: RequestInit) => {
+    const request = `${init?.method} ${new URL(url).pathname}`;
+    calls.push(request);
+    if (request === `POST ${path}/stop`) return Response.json({});
+    if (request !== `GET ${path}`) return unexpected();
+    if (calls.length === 1 || scenario === "permanent unknown" || scenario === "expired unknown")
+      return Response.json({}, { status: 503 });
+    if (scenario === "absent") return Response.json({ code: "not_found" }, { status: 404 });
+    const archived =
+      scenario === "already stopped" || scenario === "expired stopped" || calls.includes(`POST ${path}/stop`);
+    const id = scenario === "wrong provider ID" ? "other" : machineId;
+    return Response.json({ sandbox: { id, labels, state: archived ? "archived" : "running" } });
+  }) as typeof fetch;
+  let firstClaim: Job | undefined;
+  const worker = createLaunchCleanupJob(
+    sql,
+    jobs,
+    {
+      boat: (job, context) => {
+        firstClaim ??= job;
+        return runFailedModalLaunchDelete(sql, job, context, undefined, {
+          encryptionKey: ENCRYPTION_KEY,
+          open: async (authorize) => {
+            const adapter = createBoatMachine(
+              { apiKey: "fixture", deploymentId, fetch: transport },
+              fakeBoat().provider,
+              unexpected,
+              authorize,
+            );
+            return {
+              ...adapter,
+              async observe(target) {
+                const result = await adapter.observe(target);
+                if (scenario === "different machine" && result.kind === "present")
+                  return { ...result, machine: { ...machine, machineId: "other" } };
+                return result;
+              },
+              async delete(target) {
+                expect(target).toMatchObject({ ...machine, scope: "physical-only" });
+                await adapter.delete(target);
+              },
+            };
+          },
+        });
+      },
+    },
+    { concurrency: 1 },
+  );
+  const runner = createJobsRunner(jobs, { delete: worker });
+  async function claim() {
+    expect(await runner.reconcileOne(signal)).toBe(true);
+    await runner.drain();
+  }
+  const readCleanup = async () =>
+    (
+      await db.query<Record<string, unknown>>(
+        `select id,state,attempts,max_attempts,deadline_at::text,outcome->>'reason' as reason
+         from jobs where sandbox_id=$1 and kind='delete'`,
+        [sandboxId],
+      )
+    ).rows;
+  const [initial] = await readCleanup();
+  expect({ ...initial }).toMatchObject({
+    state: "queued",
+    attempts: 0,
+    max_attempts: 3,
+    deadline_at: expect.any(String),
+  });
+  const checkExit = async (confirmed: boolean) => {
+    expect(
+      (await db.query("select status,status_reason,stopped_at from sandboxes where id=$1", [sandboxId])).rows,
+    ).toEqual([
+      { status: "failed", status_reason: "modal_launch_failed", stopped_at: confirmed ? expect.anything() : null },
+    ]);
+    if (!confirmed) await expect(remove()).rejects.toThrow("exit is unconfirmed");
+  };
+  const due = () => db.query("update jobs set run_after=now() where sandbox_id=$1 and kind='delete'", [sandboxId]);
+  await claim();
+  expect(calls).toEqual([`GET ${path}`]);
+  await checkExit(false);
+  expect(await readCleanup()).toEqual([{ ...initial, attempts: 1 }]);
+  expect(await runner.reconcileOne(signal)).toBe(false);
+
+  if (scenario === "changed source")
+    await db.query(
+      "update jobs set outcome=jsonb_set(outcome,'{evidence,modal_machine,entry,machineId}','\"other\"') where sandbox_id=$1 and kind='launch'",
+      [sandboxId],
+    );
+  if (scenario.startsWith("expired"))
+    await db.query("update jobs set deadline_at='-infinity' where sandbox_id=$1 and kind='delete'", [sandboxId]);
+  await due();
+  if (scenario === "spent attempts") {
+    for (const attempts of [2, 3]) {
+      const abandoned = await jobs.claim("delete", crypto.randomUUID(), 30, 1);
+      expect(abandoned?.attempts).toBe(attempts);
+      await db.query("update jobs set lease_until='-infinity' where id=$1", [abandoned?.id]);
+    }
+  }
+  const [before] = await readCleanup();
+  await claim();
+  const exhausted = scenario === "permanent unknown" || scenario === "wrong provider ID";
+  if (exhausted) {
+    expect(await readCleanup()).toEqual([{ ...initial, attempts: 2 }]);
+    await checkExit(false);
+    await due();
+    await claim();
+  }
+
+  const confirmed = ["transient observation", "absent", "already stopped", "expired stopped"].includes(scenario);
+  const final = {
+    ...before,
+    state: confirmed ? "done" : "failed",
+    attempts: scenario === "spent attempts" ? 4 : exhausted ? 3 : 2,
+    reason: confirmed
+      ? null
+      : scenario === "changed source"
+        ? "modal_launch_cleanup_target_changed"
+        : "modal_launch_cleanup_unconfirmed",
+  };
+  expect(await readCleanup()).toEqual([final]);
+  await checkExit(confirmed);
+  expect(await runner.reconcileOne(signal)).toBe(false);
+  if (exhausted) expect(await createSandboxLifecycle(sql, unexpected).reconcileOne(signal)).toBe(false);
+  if (!firstClaim) throw Error("Missing initial cleanup claim");
+  expect(await worker.run(firstClaim, { signal, canDispatch: unexpected, handoffGeneration: unexpected })).toEqual({
+    status: "fail",
+    reason: "lease_lost",
+  });
+  if (confirmed) expect(await remove()).toEqual({ id: sandboxId, status: "deleted" });
+  expect(await readCleanup()).toEqual([final]);
+  const get = `GET ${path}`;
+  if (scenario === "transient observation") expect(calls).toEqual([get, get, get, `POST ${path}/stop`, get]);
+  else expect(calls).toEqual(Array(scenario === "changed source" ? 1 : exhausted ? 3 : 2).fill(get));
+}
+
+test.each(["lost reply", "refusal", "bootstrap failure", "enrolled failure", "completed failure", ...retries] as const)(
   "Boat successor after %s",
   async (outcome) => {
-    const { db, sql, input, people } = await modalAdmissionFixture();
+    const admission = await modalAdmissionFixture();
+    const { db, sql, input, people } = admission;
     const golden = (
       await db.query<{ id: string; provider_snapshot_id: string }>(
         "select id,provider_snapshot_id from goldens where owner_id=$1 and provider='boat'",
@@ -667,10 +988,17 @@ test.each(["lost reply", "refusal", "bootstrap failure", "enrolled failure", "co
     await vacate();
     await run();
     if (!delayedTicket) throw Error("Boat bootstrap did not receive a ticket.");
-    if (outcome === "bootstrap failure") {
-      expect(await requestBoatLaunchFailure(sql, sandboxId, "1")).toBe(true);
+    if (outcome !== "lost reply" && outcome !== "enrolled failure" && outcome !== "completed failure") {
+      const request = new Request("https://armada.test/api/runtime/progress", {
+        method: "POST",
+        headers: { authorization: `Bearer ${delayedTicket}` },
+        body: JSON.stringify({ stage: "bootstrap_failed" }),
+      });
+      const report = await createRuntimeProgress(enrolments, ENCRYPTION_KEY)(request);
+      expect(report?.status).toBe(200);
       await db.query("update jobs set run_after=now() where sandbox_id=$1 and kind='launch'", [sandboxId]);
       await run();
+      if (outcome !== "bootstrap failure") return checkBoatCleanup(outcome, admission, machine);
       expect((await db.query("select kind from jobs where sandbox_id=$1 and kind='delete'", [sandboxId])).rows).toEqual(
         [{ kind: "delete" }],
       );
@@ -710,7 +1038,6 @@ test.each(["lost reply", "refusal", "bootstrap failure", "enrolled failure", "co
       const owner = crypto.randomUUID();
       const cleanup = (await jobs.claim("delete", owner, 30, 1))!;
       let stops = 0;
-      let ambiguous = true;
       const worker = createLaunchCleanupJob(
         sql,
         jobs,
@@ -724,7 +1051,7 @@ test.each(["lost reply", "refusal", "bootstrap failure", "enrolled failure", "co
                 resume: unsupported,
                 stop: unsupported,
                 bootstrap: unsupported,
-                observe: async () => (ambiguous ? { kind: "unknown" } : { kind: "present", machine, phase: "running" }),
+                observe: async () => ({ kind: "present", machine, phase: "running" }),
                 async delete(target) {
                   await authorize();
                   expect(target).toMatchObject({ ...machine, scope: "physical-only" });
@@ -742,9 +1069,6 @@ test.each(["lost reply", "refusal", "bootstrap failure", "enrolled failure", "co
           reason: "modal_launch_cleanup_target_changed",
         });
       }
-      expect(await runCleanup()).toEqual({ status: "fail", reason: "modal_launch_cleanup_unconfirmed" });
-      expect(stops).toBe(0);
-      ambiguous = false;
       const result = await runCleanup();
       await jobs.complete(cleanup, owner, result);
       expect((await db.query("select stopped_at from sandboxes where id=$1", [sandboxId])).rows).toEqual([
