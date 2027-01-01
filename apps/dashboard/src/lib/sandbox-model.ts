@@ -85,7 +85,7 @@ export function refreshTurnWait(
     return { ...turn, rateLimit: null };
 
   const startedAt = wait.retryAt - wait.delayMs;
-  const matchesTurn = (event: ChatEvent) => event.promptIdSource !== "native" && event.promptId === promptId;
+  const matchesTurn = (event: ChatEvent) => !event.promptIdIsRuntimeScoped && event.promptId === promptId;
   const marker = events.findLastIndex(
     (event) =>
       matchesTurn(event) && event.kind === "other" && event.type === "armada/modelRateLimit" && event.at === startedAt,

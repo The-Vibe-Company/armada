@@ -29,7 +29,7 @@ function parseFrame(rawData: unknown, lastEventId: string) {
   const sequence = typeof parsed.sequence === "string" ? parsed.sequence : null;
   if (parsed.kind === "runtime_event") {
     const event = normalizeEvent(parsed.event) ?? undefined;
-    if (event?.promptId) event.promptIdSource = "native";
+    if (event?.promptId) event.promptIdIsRuntimeScoped = true;
     return { id, sequence, kind: "runtime_event", ...(event ? { event } : {}) } satisfies ChatStreamFrame;
   }
   if (parsed.kind === "transition") {
