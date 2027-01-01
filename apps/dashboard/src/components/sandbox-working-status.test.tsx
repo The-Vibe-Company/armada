@@ -1121,6 +1121,7 @@ test.each([
   "older",
   "late refusal",
   "host",
+  "model mismatch",
   "edited",
   "other id",
   "uncertain",
@@ -1209,6 +1210,28 @@ test.each([
             ...turnModelEvidence([], { promptId: "native", requestedModel: null, complete: true }),
           }),
     };
+    if (scenario === "model mismatch") {
+      prompt = {
+        ...prompt,
+        reason: "model_selection_mismatch",
+        ...turnModelEvidence(
+          [
+            {
+              kind: "message",
+              id: "answer",
+              at: 3,
+              promptId: "native",
+              text: "Done",
+              model: "actual",
+              partial: false,
+              tools: [],
+            },
+          ],
+          { promptId: "native", requestedModel: "requested", complete: true },
+        ),
+      };
+      expect(prompt.modelSelectionReason).toBe("model_selection_mismatch");
+    }
     await act(async () => {
       if (scenario === "older")
         await renderer.root

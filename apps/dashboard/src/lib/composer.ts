@@ -1,5 +1,11 @@
-import { API_FAILURE_HELP, planLimitFromMessage, promptFailureReason, sandboxControlRefusal } from "@armada/core";
-import { sandboxOperations } from "@armada/core/contract";
+import {
+  API_FAILURE_HELP,
+  PROMPT_STATUSES,
+  planLimitFromMessage,
+  promptFailureReason,
+  sandboxControlRefusal,
+} from "@armada/core";
+import type { SandboxStatus } from "@armada/core/contract";
 import { describeFailure } from "./failure.ts";
 import { type LaunchKey, launchKeyFor } from "./launch-key.ts";
 import { type ModelFields, OTHER_MODEL } from "./model-choice.ts";
@@ -110,10 +116,15 @@ function queueRefusal(reason: string) {
 
 export type SendResolution = "delivered" | "rejected";
 
-export function sendResolution(value: unknown, statusMessage: unknown) {
-  const result = sandboxOperations.sandboxStatus.output.shape.prompt.safeParse(value);
-  if (!result.success || !result.data) return;
-  const prompt = result.data;
+type PromptFields = Partial<Record<keyof NonNullable<SandboxStatus["prompt"]>, unknown>>;
+
+function nullableString(value: unknown) {
+  return value === null || typeof value === "string";
+}
+
+export function sendResolution(prompt: PromptFields, statusMessage: unknown) {
+  if (!PROMPT_STATUSES.some((state) => state === prompt.state)) return;
+  if (!nullableString(prompt.conversationId) || !nullableString(prompt.reason)) return;
   if (prompt.state === "running" && prompt.reason !== null) return;
   if (prompt.state !== "failed") return "delivered";
   if (!prompt.reason?.trim()) return;
@@ -121,7 +132,14 @@ export function sendResolution(value: unknown, statusMessage: unknown) {
     if (queueRefusal(prompt.reason)) return "rejected";
     return;
   }
-  if (prompt.rateLimit !== undefined && prompt.requestedModel !== undefined && prompt.observedModel !== undefined)
+  if (
+    nullableString(prompt.requestedModel) &&
+    nullableString(prompt.observedModel) &&
+    (prompt.modelSelectionReason === null ||
+      prompt.modelSelectionReason === "model_selection_mismatch" ||
+      prompt.modelSelectionReason === "model_selection_unverified") &&
+    nullableString(prompt.modelSelectionMessage)
+  )
     return "delivered";
   if (
     statusMessage === null &&
