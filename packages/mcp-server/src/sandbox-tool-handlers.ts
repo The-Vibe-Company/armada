@@ -1,6 +1,7 @@
 import { sandboxOperations } from "@armada/core/contract";
 import { LaunchError, redact, type SandboxStatus, VaultError } from "@armada/core/server";
 import * as z from "zod";
+import { admitTurn } from "./account-turn-queue.ts";
 import { CREDENTIAL_BINDING_GUIDANCE } from "./credential-binding.ts";
 import type { SandboxView, ServerSandboxPatch } from "./data.ts";
 import { DataError } from "./data-error.ts";
@@ -21,6 +22,7 @@ import {
   SandboxStopTargetChanged,
 } from "./runtime-reconciliation-conflict.ts";
 import { requireGenerationHeadroom } from "./sandbox-activity.ts";
+import { visibleSandbox } from "./sandbox-control-refusal.ts";
 import { refuseConversationSelector } from "./sandbox-conversation.ts";
 
 import { ToolError } from "./tool-error.ts";
@@ -40,12 +42,8 @@ export function configureTools(
 ) {
   const { caller, data } = context;
 
-  const visible = async (sandboxId: string) => {
-    const found = await data.sandboxes.get(sandboxId);
-    if (!found) throw new ToolError("not_found", `No sandbox with id '${sandboxId}' that you can see.`);
-    return found;
-  };
-  const { register, tool } = createToolRegistration(context, surface, visible, bind);
+  const visible = (sandboxId: string) => visibleSandbox(data, sandboxId);
+  const { register, tool } = createToolRegistration(context, surface, bind);
 
   if (onlyTool === "list") {
     registerListTool(context, tool);
@@ -107,23 +105,7 @@ export function configureTools(
     return { id: args.id, taskOutcome: args.outcome };
   });
 
-  async function sendSandbox(args: import("./runtime-followup.ts").RuntimeFollowupInput) {
-    if (context.accountTurns) {
-      const queued = await context.accountTurns.accept(caller, args);
-      if (queued) return queued;
-    }
-    return dispatchSandbox(args);
-  }
-
-  async function dispatchSandbox(args: import("./runtime-followup.ts").RuntimeFollowupInput) {
-    const routed = await context.dockerControls?.invoke(caller, "send", { ...args });
-    if (routed?.handled) return routed.result as import("@armada/core").PromptReceipt & { id: string };
-    await visible(args.id);
-    if (!context.runtimeSend) throw new ToolError("unsupported", "Runtime follow-up is unavailable.");
-    return context.runtimeSend(caller, args);
-  }
-
-  const sendTool = tool("send", sandboxOperations.sendPrompt.tool, sendSandbox, true);
+  const sendTool = tool("send", sandboxOperations.sendPrompt.tool, (args) => admitTurn(context, args), true);
 
   const steerTool = tool(
     "steer",

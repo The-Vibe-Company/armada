@@ -12,6 +12,7 @@ import {
 } from "@armada/core/server";
 import { GitHubBroker } from "../../agent-runtime/src/github-broker.ts";
 import { createTurnDispatchJob } from "../src/account-turn-dispatch.ts";
+import { dispatchTurn } from "../src/account-turn-execute.ts";
 import { createAccountTurnQueue } from "../src/account-turn-queue.ts";
 import { UNCERTAIN_DISPATCH_MESSAGE } from "../src/account-turn-recovery.ts";
 import { createSqlData } from "../src/data.ts";
@@ -265,7 +266,7 @@ test("losing the shared lease during follow-up admission rolls back activity bef
   try {
     const request = f.input();
     await expect(
-      f.send(f.caller, request, {
+      dispatchTurn(f.context, request, {
         async canDispatch(tx) {
           const { rows } = await (tx ?? f.sql).query(
             "select id from public.sandboxes where id=$1 and activity_lease_id=$2",

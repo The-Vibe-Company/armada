@@ -1,12 +1,8 @@
-import { VaultError } from "@armada/core/server";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import type * as z from "zod";
-import { CREDENTIAL_BINDING_GUIDANCE } from "./credential-binding.ts";
-import type { SandboxView } from "./data.ts";
 import { validateLogPagination } from "./event-pagination.ts";
-import { requiresCredentialBinding } from "./provider-runtime-admission.ts";
-import { sandboxControlRefusal } from "./sandbox-control-refusal.ts";
+import { checkSandboxControl } from "./sandbox-control-refusal.ts";
 import { ResumeTurnDeferred, ToolError } from "./tool-error.ts";
 import { errorResult } from "./tool-failure.ts";
 import type { ToolContext } from "./tools.ts";
@@ -59,13 +55,8 @@ export function registerTool<In extends ToolInput, Out extends ToolInput>(
   );
 }
 
-export function createToolRegistration(
-  context: ToolContext,
-  surface: "mcp" | "rest",
-  visible: (sandboxId: string) => Promise<SandboxView>,
-  register: ToolBinding,
-) {
-  const { caller, data } = context;
+export function createToolRegistration(context: ToolContext, surface: "mcp" | "rest", register: ToolBinding) {
+  const { caller } = context;
   const tool = <In extends ToolInput, Out extends ToolInput>(
     name: string,
     config: ToolContract<In, Out>,
@@ -74,21 +65,8 @@ export function createToolRegistration(
   ) => {
     const invoke: (args: ToolArgs<In>) => Promise<CallToolResult> = async (args) => {
       try {
-        if (["send", "steer", "exec", "interrupt"].includes(name)) {
-          const input = args as Record<string, unknown>;
-          const found = data.sandboxes.controlState
-            ? await data.sandboxes.controlState(input.id as string)
-            : await visible(input.id as string);
-          if (!found) throw new ToolError("not_found", `No sandbox with id '${input.id}' that you can see.`);
-          if (
-            requiresCredentialBinding(found.provider) &&
-            !found.credentialId &&
-            !sandboxControlRefusal(found, context.now(), "send")
-          )
-            throw new VaultError("credential_binding_required", CREDENTIAL_BINDING_GUIDANCE);
-          const refusal = sandboxControlRefusal(found, context.now(), name);
-          if (refusal) throw new ToolError("sandbox_terminal", refusal);
-        }
+        if (["steer", "exec", "interrupt"].includes(name))
+          await checkSandboxControl(context, (args as { id: string }).id, name);
         if (
           name === "stop" &&
           !(args as Record<string, unknown>).only_if_idle &&

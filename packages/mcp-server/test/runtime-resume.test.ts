@@ -13,7 +13,7 @@ import { controlRoutes } from "../src/modules.ts";
 import { continueRequest } from "../src/request-observability.ts";
 import { createRuntimeCheckpoint, createRuntimeStopCheckpoint } from "../src/runtime-checkpoint.ts";
 import { createRuntimeFollowup } from "../src/runtime-followup.ts";
-import { createRuntimeResume } from "../src/runtime-resume.ts";
+import { createRuntimeResume, type RuntimeResumeReceipt } from "../src/runtime-resume.ts";
 import { createRuntimeServing } from "../src/runtime-serving.ts";
 import { runtimeWakes, SANDBOX_ADMISSION_WAKE } from "../src/wake-bus.ts";
 import { archivedBoat, runBoatStop } from "./boat-stop.fixture.ts";
@@ -104,7 +104,7 @@ describe.each(["boat", "modal"] as const)("historical %s resume receipt", (provi
       resumed: true,
       runtime: { kind: "armada", epoch: "2" },
       sourceCheckpoint: { epoch: "1", watermark: f.cp.checkpoint.watermark },
-    };
+    } satisfies RuntimeResumeReceipt;
     await f.sql.query(
       `insert into public.runtime_resumes(sandbox_id,request_id,source_epoch,target_epoch,watermark,request_hash,
         conversation_id,model,reasoning_effort,phase,receipt,verified_at)
@@ -114,7 +114,7 @@ describe.each(["boat", "modal"] as const)("historical %s resume receipt", (provi
     const resume = createRuntimeResume(f.sql, async () => {
       throw Error("Historical receipts never admit another resume.");
     });
-    expect(await resume(f.caller, request)).toEqual(receipt as Awaited<ReturnType<typeof resume>>);
+    expect(await resume(f.caller, request)).toEqual(receipt);
     const turns = createAccountTurnQueue(f.sql, ENCRYPTION_KEY);
     expect(await turns.accept(f.caller, request)).toEqual(receipt);
     await expect(turns.accept(f.caller, { ...request, model: "changed" })).rejects.toMatchObject({ code: "invalid" });

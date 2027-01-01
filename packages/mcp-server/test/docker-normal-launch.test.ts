@@ -2246,7 +2246,7 @@ test("stop after accepted starting launch bypasses queued startup and settles wi
     request_id: randomUUID(),
     prompt: "Cancel this queued send",
   });
-  const queuedId = accepted.promptId as string;
+  const queuedId = sandboxOperations.sendPrompt.output.parse(accepted).promptId;
   const rest = restControl(f, { dockerControls: controls, accountTurns });
   expect(await rest.post("sandbox/stop", { id: f.body.requestId })).toMatchObject({
     id: f.body.requestId,
