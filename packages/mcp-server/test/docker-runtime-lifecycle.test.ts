@@ -23,7 +23,12 @@ import { createDockerSandboxService } from "../src/docker-sandbox-service.ts";
 import { createJobsRunner } from "../src/jobs/runner.ts";
 import { createJobsStore } from "../src/jobs/store.ts";
 import { launchCredentials } from "../src/launch-credentials.ts";
-import { pruneExpiredSandboxHistory } from "../src/retention-maintenance.ts";
+import { createOutboundWebhooks } from "../src/outbound-webhooks.ts";
+import {
+  pruneExpiredSandboxHistory,
+  retentionMaintenanceJob,
+  seedRetentionMaintenance,
+} from "../src/retention-maintenance.ts";
 import { RuntimeCheckpointRejected } from "../src/runtime-checkpoint.ts";
 import { createRuntimeCommands } from "../src/runtime-commands.ts";
 import { createRuntimeEnrolments, scopedRuntimeSql } from "../src/runtime-enrolment.ts";
@@ -1454,6 +1459,52 @@ test.each([
   },
 );
 
+test.each([true, false])("webhook retry across exhaustion keeps identity, conflict=%s", async (conflict) => {
+  await using resources = new AsyncDisposableStack();
+  const turn = await lostRuntimeTurn(resources, "modal", true, false, true);
+  const { sql, f, input } = turn;
+  const { org, owner } = f.people;
+  await sql.query(
+    "insert into outbound_webhook_endpoints(org_id,url,secret_enc) values($1,'https://receiver.example/events',$2)",
+    [org, await encryptSecret("fixture", ENCRYPTION_KEY)],
+  );
+  await turn.expire(false);
+  await sql.query("update jobs set attempts=8 where sandbox_id=$1 and kind='turn_dispatch'", [input.id]);
+  if (conflict) await sql.query("update sandboxes set conversation_ids=array['other'] where id=$1", [input.id]);
+  await f.deliverDroppedReply();
+  await turn.finish();
+  const sent: unknown[] = [];
+  const worker = createOutboundWebhooks(sql, ENCRYPTION_KEY, "https://armada.example", {
+    now: () => Date.UTC(2099, 1, 1),
+    async send(_url, body) {
+      sent.push(JSON.parse(body));
+      return 503;
+    },
+  });
+  const store = createJobsStore(sql, ENCRYPTION_KEY);
+  const attempt = async () => {
+    await sql.query("update jobs set run_after='-infinity' where kind='webhook'");
+    await sql.query("update outbound_webhook_deliveries set next_attempt_at='2000-01-01'");
+    const job = (await store.claim("webhook", owner, 30, 1))!;
+    const result = await worker.run(job, { signal: new AbortController().signal, canDispatch: async () => true });
+    expect(await store.complete(job, owner, result)).toBeTrue();
+    return job.id;
+  };
+  expect(await turn.receipt()).toMatchObject([{ state: "dispatching", published: false }]);
+  const before = await deliveryIds(sql, org, owner);
+  const id = await attempt();
+  await turn.run();
+  expect(await turn.receipt()).toMatchObject([{ state: conflict ? "failed" : "admitted" }]);
+  expect(await attempt()).toBe(id);
+  const promptId = conflict ? turn.accepted.native_prompt_id : input.request_id;
+  expect(before).toEqual([promptId]);
+  expect(await deliveryIds(sql, org, owner)).toEqual(before);
+  expect(sent).toMatchObject([
+    { id, promptId },
+    { id, promptId },
+  ]);
+});
+
 async function drainingWriter(resources: AsyncDisposableStack, initial: boolean) {
   const turn = await lostRuntimeTurn(resources, "modal", initial, false, true);
   const { sql, f, queue, input } = turn;
@@ -1480,6 +1531,7 @@ test.each([
   "owner stop",
   "replacement epoch",
   "retention conflict",
+  "retention missing reply",
   "retention match",
 ])("draining receipt preserves identity across %s", async (surface) => {
   await using resources = new AsyncDisposableStack();
@@ -1540,8 +1592,14 @@ test.each([
       expect(await deliveryIds(sql, org, owner)).toContain(native);
     }
     if (surface.startsWith("retention")) {
-      const conflict = surface === "retention conflict";
-      if (conflict) await sql.query("update sandboxes set conversation_ids=array['other'] where id=$1", [input.id]);
+      const conflict = surface !== "retention match";
+      if (surface === "retention missing reply")
+        await sql.query("update runtime_commands set result_enc=null where sandbox_id=$1 and request_id=$2", [
+          input.id,
+          `follow_${input.request_id}`,
+        ]);
+      else if (conflict)
+        await sql.query("update sandboxes set conversation_ids=array['other'] where id=$1", [input.id]);
       const delivery = await sql.query(
         "update outbound_webhook_deliveries set delivered_at=now() where payload->>'promptId'=$1 returning id",
         [native],
@@ -1564,10 +1622,28 @@ test.each([
         expect(await deliveryIds(sql, org, owner)).toEqual(before);
         expect(await turn.receipt()).toMatchObject([{ native_prompt_id: native, accepted_prompt_id: native }]);
       }
-      const result = await pruneExpiredSandboxHistory(sql, new Date(now.getTime() - 3 * day), {
-        now,
-        encryptionKey: ENCRYPTION_KEY,
-      });
+      const store = createJobsStore(sql, ENCRYPTION_KEY);
+      await seedRetentionMaintenance(store);
+      const job = (await store.claim("maintenance", owner, 30, 1))!;
+      const sweep = async (encryptionKey?: string) => {
+        const reports: string[] = [];
+        await retentionMaintenanceJob(
+          sql,
+          undefined,
+          () => {},
+          () => now,
+          { encryptionKey, report: (line) => reports.push(line) },
+        ).run(job);
+        return JSON.parse(reports[0]!);
+      };
+      if (!conflict) {
+        for (const unavailable of [undefined, key]) {
+          expect(await sweep(unavailable)).toMatchObject({ failures: 1, history: null });
+          expect(await turn.receipt()).toMatchObject([{ native_prompt_id: native, accepted_prompt_id: native }]);
+          expect(await deliveryIds(sql, org, owner)).toEqual(before);
+        }
+      }
+      const { history: result } = await sweep(ENCRYPTION_KEY);
       expect(result.candidates).toBe(1);
       expect(
         (await sql.query("select id from outbound_webhook_deliveries where payload->>'promptId'=$1", [native])).rows,

@@ -49,7 +49,7 @@ export async function pruneRuntimeCommandsBatch(sql: Sql, sandboxIds: readonly s
     const rejected = [];
     for (const row of rows) {
       const { sandbox_id, request_id, native_prompt_id } = row;
-      if (native_prompt_id && !(await validatedNativeId(row, key)))
+      if (native_prompt_id && !(await validatedNativeId(row, key, "prune")))
         rejected.push({ sandbox_id, request_id, native_prompt_id });
     }
     await discardRejectedAliases(tx, rejected);

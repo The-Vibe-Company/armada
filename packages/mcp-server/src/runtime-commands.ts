@@ -174,12 +174,21 @@ export async function commandOutcome(
   if (rows[0]) return readCommandOutcome(rows[0], key);
 }
 
-export async function readCommandOutcome(command: CommandEvidence, key: string) {
+export async function readCommandOutcome(command: CommandEvidence, key: string, purpose: "read" | "prune" = "read") {
   if (!command.unambiguous || !command.reply_enc || !command.matches_native) return;
+  let inputText: string, requestText: string, replyText: string;
   try {
-    const saved = JSON.parse(await decryptSecret(command.input_enc, key));
-    const request = JSON.parse(await decryptSecret(command.request_enc, key));
-    const reply = JSON.parse(await decryptSecret(command.reply_enc, key));
+    inputText = await decryptSecret(command.input_enc, key);
+    requestText = await decryptSecret(command.request_enc, key);
+    replyText = await decryptSecret(command.reply_enc, key);
+  } catch (error) {
+    if (purpose === "prune") throw error;
+    return;
+  }
+  try {
+    const saved = JSON.parse(inputText);
+    const request = JSON.parse(requestText);
+    const reply = JSON.parse(replyText);
     const host = usesHostLaunch(command.provider);
     const conversation = request.input.conversationId ?? (host ? reply.body?.result?.conversationId : undefined);
     if (command.command_id !== (host ? "docker_prompt_" : "follow_") + command.request_id) return;

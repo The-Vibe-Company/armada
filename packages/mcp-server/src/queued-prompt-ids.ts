@@ -16,10 +16,17 @@ export const LATE_PROOF = `left join lateral (
    left join lateral (${commandEvidence("projection")}) evidence on true
  ) proof on true`;
 
-export async function validatedNativeId(row: PromptMapping, key: string | undefined) {
+export async function validatedNativeId(
+  row: PromptMapping,
+  key: string | undefined,
+  purpose: "read" | "prune" = "read",
+) {
   if (!row.native_prompt_id || !row.late_followup) return row.native_prompt_id;
-  if (!key) return null;
-  const receipt = await readCommandOutcome(row, key);
+  if (!key) {
+    if (purpose === "prune" && row.reply_enc) throw new Error("Prompt evidence key unavailable.");
+    return null;
+  }
+  const receipt = await readCommandOutcome(row, key, purpose);
   return receipt && receipt !== "busy" && receipt.promptId === row.native_prompt_id ? receipt.promptId : null;
 }
 
