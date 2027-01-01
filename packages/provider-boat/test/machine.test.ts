@@ -18,7 +18,8 @@ function fixture(stopOptions: Pick<Parameters<typeof createBoatMachine>[0], "sto
         if (init?.method === "GET") {
           const scoped = [...rows.values()].filter(({ account }) => account === bindingId);
           if (!id) return Response.json({ sandboxes: scoped.map(({ sandbox }) => sandbox) });
-          if (row?.account === bindingId) return Response.json({ sandbox: row.sandbox });
+          if (row?.account === bindingId)
+            return Response.json({ ok: true, type: "sandbox.info", sandbox: row.sandbox });
           return Response.json({ error: "missing" }, { status: 404 });
         }
         if (action === "stop" && row && id) {
@@ -138,13 +139,32 @@ test("a resumed Boat stop receipts the logical generation and replays without an
 const marker = "PRIVATE_FIXTURE_DETAIL";
 const target = { sandboxId: "12345678-1234-4321-8765-123456789abc", generation: 3, machineId: "machine-1" };
 const labels = { armada: "sandbox", sandbox: target.sandboxId, org: "org", owner: "owner", extra: marker };
-const running = { body: { sandbox: sandbox({ id: target.machineId, labels, state: "running", name: marker }) } };
-const pending = { body: { sandbox: { ...running.body.sandbox, stop: { status: "pending", error: marker } } } };
+const info = { ok: true, type: "sandbox.info" };
+const running = {
+  body: { ...info, sandbox: sandbox({ id: target.machineId, labels, state: "running", name: marker }) },
+};
+const pending = {
+  body: {
+    ...info,
+    sandbox: {
+      ...running.body.sandbox,
+      state: "archiving",
+      stop: {
+        id: marker,
+        status: "pending",
+        requestedAt: "2026-11-09T09:59:00Z",
+        lastAttemptAt: null,
+        endedAt: null,
+        error: null,
+      },
+    },
+  },
+};
 const accepted = {
   status: 202,
   body: { ok: true, type: "sandbox.stopping", id: target.machineId, status: "stopping", detail: marker },
 };
-const archived = { body: { sandbox: retainedSandbox({ id: target.machineId, labels }) } };
+const archived = { body: { ...info, sandbox: retainedSandbox({ id: target.machineId, labels }) } };
 const unavailable = errorBody(503, "unavailable", marker);
 
 function stopFixture(replies: Reply[], authorize = async () => {}) {
@@ -177,7 +197,10 @@ function stopFixture(replies: Reply[], authorize = async () => {}) {
       return lines.map((line) => JSON.parse(line));
     },
     checkCalls(methods: string[]) {
-      expect(boat.requests.map(({ method }) => method)).toEqual(methods);
+      const path = `/api/v1/sandboxes/${target.machineId}`;
+      expect(boat.requests.map(({ method, path }) => [method, path])).toEqual(
+        methods.map((method) => [method, method === "POST" ? `${path}/stop` : path]),
+      );
       expect(boat.remaining()).toBe(0);
       expect(boat.sleeps).toEqual([]);
     },
@@ -237,6 +260,123 @@ test("Boat stop keeps checking archive after a contradictory action response", a
   expect(summaries()).toEqual([summary("attempted", "running")]);
 });
 
+const failing = { body: { ...info, sandbox: { ...running.body.sandbox, stop: { status: "failing", error: marker } } } };
+
+test.each([
+  { reason: "resume", change: { type: "sandbox.resuming", status: "resuming" } },
+  { reason: "missing fields", change: { type: undefined, status: undefined } },
+  { reason: "unknown type", change: { type: marker } },
+  { reason: "wrong status", change: { status: "resuming" } },
+  { reason: "negative", change: { ok: false } },
+  { reason: "interrupt", change: { conversationId: marker } },
+  { reason: "fork", change: { giftLimitNotice: marker } },
+  { reason: "wrong machine", change: { sandbox: { ...running.body.sandbox, id: marker } } },
+  { reason: "missing labels", change: { sandbox: { ...running.body.sandbox, labels: undefined } } },
+  {
+    reason: "wrong generation",
+    change: { sandbox: { ...running.body.sandbox, labels: { ...labels, generation: "1" } } },
+  },
+  { reason: "superseded", change: { sandbox: { ...running.body.sandbox, stop: { status: "superseded" } } } },
+])("Boat stop records only an attempt for $reason before a 503", async ({ change }) => {
+  const action = { ...accepted, body: { ...accepted.body, ...change } };
+  const { machine, checkCalls, exits, summaries } = stopFixture([running, action, unavailable]);
+  await expect(machine.stop({ ...target, retain: false })).rejects.toMatchObject({ code: "unavailable", status: 503 });
+  checkCalls(["GET", "POST", "GET"]);
+  expect(exits).toEqual([]);
+  expect(summaries()).toEqual([summary("attempted", "unconfirmed")]);
+});
+
+test("Boat stop confirms a later archive independently of an incomplete action", async () => {
+  const { machine, checkCalls, exits, summaries } = stopFixture([
+    running,
+    { body: { ok: true, id: target.machineId } },
+    archived,
+  ]);
+  expect(await machine.stop({ ...target, retain: false })).toBeNull();
+  checkCalls(["GET", "POST", "GET"]);
+  expect(exits).toEqual([[3, new Date("2026-11-09T10:00:00Z")]]);
+  expect(summaries()).toEqual([summary("attempted", "confirmed")]);
+});
+
+test("Boat stop acknowledges a matching stop action independently of a negative archive GET", async () => {
+  const action = { ...accepted, body: { ...accepted.body, sandbox: pending.body.sandbox } };
+  const { machine, checkCalls, exits, summaries } = stopFixture([
+    running,
+    action,
+    { body: { ...archived.body, ok: false } },
+  ]);
+  expect(await machine.stop({ ...target, retain: false })).toBeNull();
+  checkCalls(["GET", "POST", "GET"]);
+  expect(exits).toEqual([[3, new Date("2026-11-09T10:00:00Z")]]);
+  expect(summaries()).toEqual([summary("acknowledged", "unconfirmed")]);
+});
+
+test.each([
+  { next: "503", reply: unavailable, archive: "unconfirmed" },
+  { next: "failing", reply: failing, archive: "failing" },
+  { next: "archived", reply: archived, archive: "confirmed" },
+])(
+  "Boat stop observes an existing failing stop followed by $next without dispatch",
+  async ({ next, reply, archive }) => {
+    const { machine, checkCalls, exits, summaries } = stopFixture([failing, reply]);
+    const result = machine.stop({ ...target, retain: false });
+    if (next === "503") await expect(result).rejects.toMatchObject({ code: "unavailable", status: 503 });
+    else if (next === "failing") await expect(result).rejects.toThrow("Boat stop is not confirmed.");
+    else expect(await result).toBeNull();
+    checkCalls(["GET", "GET"]);
+    expect(exits).toEqual(next === "archived" ? [[2, new Date("2026-11-09T10:00:00Z")]] : []);
+    expect(summaries()).toEqual([summary("already_failing", archive)]);
+  },
+);
+
+test.each([
+  { read: "archive", expected: summary("not_dispatched", "unconfirmed", "usable") },
+  { read: "retention", expected: summary("not_dispatched", "already_archived", "unconfirmed") },
+])("Boat stop discounts only the negative $read GET while preserving the disk receipt", async ({ read, expected }) => {
+  const negative = { body: { ...archived.body, ok: false } };
+  const { machine, checkCalls, exits, summaries } = stopFixture(
+    read === "archive" ? [negative, archived] : [archived, negative],
+  );
+  expect(await machine.stop({ ...target, retain: true })).toEqual({
+    sandboxId: target.sandboxId,
+    generation: target.generation,
+    kind: "disk",
+    ref: target.machineId,
+  });
+  checkCalls(["GET", "GET"]);
+  expect(exits).toEqual([[1, new Date("2026-11-09T10:00:00Z")]]);
+  expect(summaries()).toEqual([expected]);
+});
+
+test("Boat stop cannot confirm either read from incomplete or unrelated envelopes", async () => {
+  const { machine, checkCalls, exits, summaries } = stopFixture([
+    { body: { sandbox: archived.body.sandbox } },
+    { body: { ...archived.body, type: "sandbox.error" } },
+  ]);
+  expect(await machine.stop({ ...target, retain: true })).toMatchObject({ kind: "disk", ref: target.machineId });
+  checkCalls(["GET", "GET"]);
+  expect(exits).toEqual([[1, new Date("2026-11-09T10:00:00Z")]]);
+  expect(summaries()).toEqual([summary("not_dispatched", "unconfirmed", "unconfirmed")]);
+});
+
+test("Boat physical deletion does not emit a machine stop summary", async () => {
+  const machine = fixture().adapter({ deploymentId: "deployment", bindingId: "account" }, undefined);
+  const created = await machine.create({
+    sandboxId: target.sandboxId,
+    generation: target.generation,
+    source: { kind: "snapshot", ref: "golden" },
+    size: null,
+    computeTtlSeconds: 60,
+  });
+  const log = spyOn(console, "info");
+  try {
+    await machine.delete({ ...created, scope: "physical-only" });
+    expect(log).not.toHaveBeenCalled();
+  } finally {
+    log.mockRestore();
+  }
+});
+
 test.each([
   {
     next: "running",
@@ -283,7 +423,7 @@ test.each([
 
 test("Boat stop separates archive callbacks from pending, unverified and usable retention even with a throwing sink", async () => {
   const snapshot = (lastSnapshotStatus: string) => ({
-    body: { sandbox: { ...archived.body.sandbox, lastSnapshotStatus } },
+    body: { ...info, sandbox: { ...archived.body.sandbox, lastSnapshotStatus } },
   });
   const { machine, checkCalls, exits, summaries } = stopFixture([
     running,
