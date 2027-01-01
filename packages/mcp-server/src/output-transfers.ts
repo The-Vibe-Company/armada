@@ -66,8 +66,21 @@ type Transfer = { id: string; received: number; digest: string | null };
 type Skipped = "too_large" | "sandbox_limit" | "org_limit";
 export type PublishedFile = { name: string; size: number; skipped?: Skipped; digest?: string; transfer_id?: string };
 
-const UNSTAGED_TRANSFER = `not exists(select 1 from public.jobs j where j.sandbox_id=t.sandbox_id and j.kind='stop'
-  and j.outcome #> '{output,files}' @> jsonb_build_array(jsonb_build_object('transfer_id',t.id)))`;
+const STAGED_TRANSFER = `select 1 from public.jobs j where j.sandbox_id=t.sandbox_id and j.kind='stop'
+  and j.outcome #> '{output,files}' @> jsonb_build_array(jsonb_build_object('transfer_id',t.id))`;
+const UNSTAGED_TRANSFER = `not exists(${STAGED_TRANSFER})`;
+
+const RECLAIMABLE_TRANSFER = `t.progress_at<now()-interval '15 minutes'
+  and not exists(select 1 from public.sandbox_outputs o where o.sandbox_id=t.sandbox_id and o.transfer_id=t.id)
+  and not exists(${STAGED_TRANSFER}
+    and not exists(
+      select 1 from public.jobs p
+      where j.org_id=s.org_id and j.state in ('done','failed')
+        and p.sandbox_id=j.sandbox_id and p.org_id=j.org_id and p.kind='outputs_capture'
+        and p.generation is null and p.state='failed' and p.attempts>p.max_attempts
+        and p.outcome->>'reason'='outputs_capture_dispatch_unavailable'
+        and p.idem_key=format('["internal","%s","outputs_capture","%s",null,"%s"]',j.org_id,j.sandbox_id,j.id)
+    ))`;
 
 export async function collectOutputTransfers(
   sql: Sql,
@@ -315,18 +328,16 @@ export async function remainingOutputOrgBytes(tx: Sql, orgId: string): Promise<n
   const stale = await tx.query<{ id: string }>(
     `select t.id from public.sandbox_output_transfers t
       join public.sandboxes s on s.id=t.sandbox_id
-      where s.org_id=$1 and t.progress_at<now()-interval '15 minutes'
-      and ${UNSTAGED_TRANSFER}
-      and not exists(select 1 from public.sandbox_outputs o where o.sandbox_id=t.sandbox_id and o.transfer_id=t.id)
+      where s.org_id=$1 and ${RECLAIMABLE_TRANSFER}
       for update of t skip locked`,
     [orgId],
   );
   if (stale.rows.length) {
-    // Recheck published references with the locks held and a fresh PostgreSQL snapshot.
+    // Recheck eligibility with the locks held and a fresh PostgreSQL snapshot.
     await tx.query(
-      `delete from public.sandbox_output_transfers t where t.id=any($1::uuid[]) and ${UNSTAGED_TRANSFER}
-        and not exists(select 1 from public.sandbox_outputs o where o.sandbox_id=t.sandbox_id and o.transfer_id=t.id)`,
-      [stale.rows.map(({ id }) => id)],
+      `delete from public.sandbox_output_transfers t using public.sandboxes s
+       where t.id=any($1::uuid[]) and t.sandbox_id=s.id and s.org_id=$2 and ${RECLAIMABLE_TRANSFER}`,
+      [stale.rows.map(({ id }) => id), orgId],
     );
   }
   const usage = (

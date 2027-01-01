@@ -1,4 +1,5 @@
 import { expect, spyOn, test } from "bun:test";
+import { OUTPUT_MAX_ORG_BYTES } from "@armada/core";
 import {
   OutputCollectionError,
   type OutputFile,
@@ -7,7 +8,14 @@ import {
   type Sql,
 } from "@armada/core/server";
 import { createJobsStore, JOBS_WAKE } from "../src/jobs/store.ts";
-import { captureFinalOutputs, createSandboxOutputs } from "../src/sandbox-outputs.ts";
+import { remainingOutputOrgBytes } from "../src/output-transfers.ts";
+import { settleModalStop, transitionSandbox } from "../src/sandbox-lifecycle.ts";
+import {
+  captureFinalOutputs,
+  createSandboxOutputs,
+  enqueueStopOutput,
+  stageStopOutputs,
+} from "../src/sandbox-outputs.ts";
 import { startServerWorkers } from "../src/server-workers.ts";
 import { runtimeWakes } from "../src/wake-bus.ts";
 import { outputJobFixture } from "./output-job.fixture.ts";
@@ -965,6 +973,370 @@ test("worker shutdown finishes while a cancelled sample's provider read is still
   expect((await db.query(`select 1 from sandbox_outputs where sandbox_id=$1`, [id])).rows).toHaveLength(0);
   expect(state.reads).toBe(1);
 });
+
+async function stagedModalStop(alreadyPublished = false) {
+  const { db, people, sql, stalled } = await stalledModalFixture();
+  const id = stalled[0]!;
+  await admitStop(sql, id, "stopping");
+  const jobs = createJobsStore(sql, KEY);
+  const owner = crypto.randomUUID();
+  const orgId = people.org;
+  const stopId = await jobs.enqueue("stop", id, 2, "stop", null, {
+    orgId,
+    maxAttempts: 3,
+    deadline: new Date("2099-01-01"),
+  });
+  const stop = (await jobs.claim("stop", owner, 30, 1))!;
+  expect(stop.id).toBe(stopId);
+  const bytes = Buffer.alloc(32769, 42);
+  bytes[32768] = 7;
+  const reader = {
+    listOutputEntries: async () => [{ name: "last.txt", size: bytes.length, revision: "1:2:3:4" }],
+    readOutputChunk: async ({ chunk }: Parameters<NonNullable<Provider["readOutputChunk"]>>[0]) =>
+      bytes.subarray(chunk.offset, chunk.offset + 32768),
+  };
+  if (alreadyPublished) await captureFinalOutputs(sql, reader, id, { key: KEY });
+  await stageStopOutputs(
+    sql,
+    KEY,
+    stop,
+    {
+      signal: signal(),
+      handoffGeneration: (handoff) => jobs.handoffGeneration(stop, owner, handoff),
+      canDispatch: async (tx) => (await jobs.inspect(stop, owner, tx)) === "dispatch",
+    },
+    reader,
+    12000,
+  );
+  const transfer = (
+    await db.query<{ id: string }>(`select outcome #>> '{output,files,0,transfer_id}' as id from jobs where id=$1`, [
+      stopId,
+    ])
+  ).rows[0]!.id;
+  expect(transfer).toBeString();
+  const settle = (retentionLost: boolean, rollback = false) =>
+    jobs.complete(stop, owner, {
+      status: "done",
+      async commit(tx) {
+        await settleModalStop(tx, id, "2", "stopping", retentionLost);
+        await enqueueStopOutput(tx, jobs, id, orgId, 2);
+        if (rollback) throw Error("interrupt settlement");
+      },
+    });
+  const service = outputJobFixture(sql, KEY, async () => ({}));
+  const claimOutput = async () => {
+    const worker = crypto.randomUUID();
+    const output = (await jobs.claim("outputs_capture", worker, 30, 2))!;
+    expect(output.payload).toEqual({ stoppedJobId: stopId, sourceGeneration: "2" });
+    const result = await service.captureJob.run(output, {
+      signal: signal(),
+      canDispatch: async () => (await jobs.inspect(output, worker)) === "dispatch",
+    });
+    return { id: output.id, result, complete: (completion = result) => jobs.complete(output, worker, completion) };
+  };
+  const failPublication = async () => {
+    await db.query("update jobs set attempts=max_attempts where kind='outputs_capture'");
+    const terminal = await claimOutput();
+    expect(terminal.result.status).toBe("fail");
+    expect(await terminal.complete()).toBe(true);
+    return terminal.id;
+  };
+  const publish = async () => {
+    const claim = await claimOutput();
+    expect(claim.result.status).toBe("done");
+    expect(await claim.complete()).toBe(true);
+  };
+  const expire = (jobId: string) => db.query("update jobs set lease_until='-infinity' where id=$1", [jobId]);
+  const age = (minutes: number) =>
+    db.query("update sandbox_output_transfers set progress_at=now()-$2*interval '1 minute' where id=$1", [
+      transfer,
+      minutes,
+    ]);
+  const charged = async () =>
+    OUTPUT_MAX_ORG_BYTES - (await sql.transaction!((tx) => remainingOutputOrgBytes(tx, orgId)));
+  const route = routeFor(service, people.owner, orgId);
+  const read = () => route(new Request(`https://armada.example/api/v1/sandboxes/${id}/outputs/last.txt`));
+  return {
+    db,
+    sql,
+    id,
+    bytes,
+    transfer,
+    settle,
+    publish,
+    read,
+    claimOutput,
+    failPublication,
+    expire,
+    age,
+    charged,
+    jobs,
+    orgId,
+    stopId,
+  };
+}
+
+for (const lost of [true, false]) {
+  test(`staged chunks publish after Modal exit with retention ${lost ? "lost" : "confirmed"}`, async () => {
+    const { db, id, bytes, transfer, settle, publish, read } = await stagedModalStop();
+    expect(await settle(lost)).toBe(true);
+    expect(
+      (await db.query("select status, stopped_at is not null as exited from sandboxes where id=$1", [id])).rows,
+    ).toEqual([{ status: lost ? "failed" : "stopped", exited: true }]);
+    expect((await db.query("select state from jobs where kind='outputs_capture'")).rows).toEqual([{ state: "queued" }]);
+    await publish();
+    expect((await db.query("select transfer_id from sandbox_outputs")).rows).toEqual([{ transfer_id: transfer }]);
+    expect(Buffer.from(await (await read())!.arrayBuffer())).toEqual(bytes);
+  });
+}
+
+for (const lost of [true, false]) {
+  test(`quota reclaims a draining writer's exhausted publication after retention ${lost ? "loss" : "success"}`, async () => {
+    const { db, bytes, settle, claimOutput, expire, age, charged, transfer, stopId } = await stagedModalStop();
+    expect(await settle(lost)).toBe(true);
+    let last = await claimOutput();
+    for (let attempt = 1; attempt <= 8; attempt++) {
+      expect(last.result.status).toBe("done");
+      await expire(last.id);
+      if (attempt < 8) last = await claimOutput();
+    }
+    const terminal = await claimOutput();
+    expect(terminal.result).toMatchObject({ status: "fail", reason: "outputs_capture_dispatch_unavailable" });
+    expect(await last.complete()).toBe(false);
+    expect(await terminal.complete({ status: "fail", reason: "outputs_capture_dispatch_unavailable" })).toBe(true);
+    expect(
+      (await db.query("select state, attempts, outcome->>'reason' as reason from jobs where kind='outputs_capture'"))
+        .rows,
+    ).toEqual([{ state: "failed", attempts: 9, reason: "outputs_capture_dispatch_unavailable" }]);
+    expect(
+      (await db.query("select outcome #>> '{output,files,0,transfer_id}' as id from jobs where id=$1", [stopId])).rows,
+    ).toEqual([{ id: transfer }]);
+    expect((await db.query("select 1 from sandbox_outputs")).rows).toBeEmpty();
+    await age(14);
+    expect(await charged()).toBe(bytes.length);
+    await age(20);
+    expect(await charged()).toBe(0);
+    expect((await db.query("select 1 from sandbox_output_chunks")).rows).toBeEmpty();
+  });
+}
+
+test("only a committed publication failure releases the staged transfer", async () => {
+  const { db, bytes, settle, claimOutput, expire, age, charged } = await stagedModalStop();
+  expect(await settle(true)).toBe(true);
+  await db.query("update jobs set attempts=max_attempts where kind='outputs_capture'");
+  await age(20);
+  const first = await claimOutput();
+  expect(first.result.status).toBe("fail");
+  await expect(
+    first.complete({
+      ...first.result,
+      async commit(tx) {
+        await first.result.commit?.(tx);
+        throw Error("interrupt terminal failure");
+      },
+    }),
+  ).rejects.toThrow("interrupt terminal failure");
+  expect(await charged()).toBe(bytes.length);
+  await expire(first.id);
+  const successor = await claimOutput();
+  expect(await first.complete()).toBe(false);
+  expect(await charged()).toBe(bytes.length);
+  expect(await successor.complete()).toBe(true);
+  expect(await charged()).toBe(0);
+});
+
+test("another failed job with the same payload cannot release an eligible publisher's chunks", async () => {
+  const { db, id, jobs, orgId, stopId, bytes, settle, claimOutput, expire, age, charged, publish, read } =
+    await stagedModalStop();
+  expect(await settle(false)).toBe(true);
+  const current = await claimOutput();
+  const other = await jobs.enqueue(
+    "outputs_capture",
+    id,
+    null,
+    "other",
+    { stoppedJobId: stopId, sourceGeneration: "2" },
+    { orgId, maxAttempts: 1 },
+  );
+  await db.query("update jobs set attempts=max_attempts where id=$1", [other]);
+  const unrelated = await claimOutput();
+  expect(unrelated.id).toBe(other);
+  expect(unrelated.result.status).toBe("fail");
+  expect(await unrelated.complete()).toBe(true);
+  await age(20);
+  await expire(current.id);
+  expect(await charged()).toBe(bytes.length);
+  expect(await current.complete()).toBe(false);
+  await publish();
+  expect(Buffer.from(await (await read())!.arrayBuffer())).toEqual(bytes);
+});
+
+test("a failed publication cannot retire a still leased stop's capture", async () => {
+  const { sql, jobs, id, orgId, bytes, failPublication, age, charged } = await stagedModalStop();
+  await enqueueStopOutput(sql, jobs, id, orgId, 2);
+  await failPublication();
+  await age(20);
+  expect(await charged()).toBe(bytes.length);
+});
+
+test("taint purges the transfer before an exhausted publisher commits", async () => {
+  const { db, id, settle, claimOutput, charged } = await stagedModalStop();
+  expect(await settle(true)).toBe(true);
+  await db.query("update jobs set attempts=max_attempts where kind='outputs_capture'");
+  const terminal = await claimOutput();
+  expect(terminal.result.status).toBe("fail");
+  await db.query("update sandboxes set application_secret_tainted=true where id=$1", [id]);
+  expect(await charged()).toBe(0);
+  expect(await terminal.complete()).toBe(true);
+  expect((await db.query("select 1 from sandbox_output_chunks")).rows).toBeEmpty();
+  expect((await db.query("select 1 from sandbox_outputs")).rows).toBeEmpty();
+});
+
+test("terminal publication failure preserves an already published revision", async () => {
+  const { bytes, settle, failPublication, age, charged, read } = await stagedModalStop(true);
+  expect(await settle(true)).toBe(true);
+  await failPublication();
+  await age(20);
+  expect(await charged()).toBe(bytes.length);
+  expect(Buffer.from(await (await read())!.arrayBuffer())).toEqual(bytes);
+});
+
+for (const mismatch of ["sandbox", "organization", "reason", "attempts"] as const) {
+  test(`quota keeps staged chunks when terminal publication evidence has the wrong ${mismatch}`, async () => {
+    const { db, settle, failPublication, age, charged, bytes } = await stagedModalStop();
+    expect(await settle(true)).toBe(true);
+    const publisher = await failPublication();
+    if (mismatch === "sandbox") await db.query("update jobs set sandbox_id=gen_random_uuid() where id=$1", [publisher]);
+    if (mismatch === "organization")
+      await db.query("update jobs set org_id=gen_random_uuid() where id=$1", [publisher]);
+    if (mismatch === "reason") await db.query("update jobs set outcome='{}' where id=$1", [publisher]);
+    if (mismatch === "attempts") await db.query("update jobs set attempts=max_attempts where id=$1", [publisher]);
+    await age(20);
+    expect(await charged()).toBe(bytes.length);
+  });
+}
+
+test("a failed publisher cannot release a queued stop's shared or newer transfer", async () => {
+  const { db, id, stopId, settle, failPublication, age, charged, bytes } = await stagedModalStop();
+  expect(await settle(false)).toBe(true);
+  await failPublication();
+  await age(20);
+  const newer = crypto.randomUUID();
+  await db.query(
+    `with revision as (
+       insert into sandbox_output_transfers(id,sandbox_id,name,revision,size,scan,progress_at)
+       values($1,$2,'last.txt','1:2:3:5',7,now(),now()-interval '20 minutes') returning id
+     )
+     insert into jobs(sandbox_id,org_id,generation,kind,idem_key,state,max_attempts,deadline_at,outcome)
+     select j.sandbox_id,j.org_id,4,'stop','next','queued',1,now()+interval '1 hour',
+       jsonb_insert(j.outcome,'{output,files,0}',jsonb_build_object('transfer_id',revision.id))
+     from jobs j cross join revision where j.id=$3`,
+    [newer, id, stopId],
+  );
+  expect(await charged()).toBe(bytes.length + 7);
+  await db.query("update jobs set outcome=outcome #- '{output,files,1}' where idem_key='next'");
+  expect(await charged()).toBe(7);
+  expect((await db.query("select id from sandbox_output_transfers")).rows).toEqual([{ id: newer }]);
+});
+
+test("quota rechecks progress after locking an exhausted transfer", async () => {
+  const { sql, orgId, settle, failPublication, age, bytes, transfer } = await stagedModalStop();
+  expect(await settle(true)).toBe(true);
+  await failPublication();
+  await age(20);
+  let refreshed = false;
+  const remaining = await sql.transaction!((tx) =>
+    remainingOutputOrgBytes(
+      {
+        async query<T>(query: string, params?: unknown[]) {
+          const result = await tx.query<T>(query, params);
+          if (query.includes("for update of t skip locked")) {
+            await tx.query("update sandbox_output_transfers set progress_at=now() where id=$1", [transfer]);
+            refreshed = true;
+          }
+          return result;
+        },
+      },
+      orgId,
+    ),
+  );
+  expect(refreshed).toBe(true);
+  expect(remaining).toBe(OUTPUT_MAX_ORG_BYTES - bytes.length);
+});
+
+test("authenticated callers have no direct access to staged chunks or cleanup", async () => {
+  const { db } = await stagedModalStop();
+  expect(
+    (
+      await db.query(`select
+    has_table_privilege('authenticated','public.sandbox_output_transfers','select') as transfers,
+    has_table_privilege('authenticated','public.sandbox_output_chunks','select') as chunks,
+    has_function_privilege('authenticated','public.discard_stopped_output_transfers()','execute') as cleanup`)
+    ).rows,
+  ).toEqual([{ transfers: false, chunks: false, cleanup: false }]);
+});
+
+test("a rolled back exit leaves the complete staged capture for settlement", async () => {
+  const { db, id, transfer, settle, publish } = await stagedModalStop();
+  await expect(settle(true, true)).rejects.toThrow("interrupt settlement");
+  expect((await db.query("select status,stopped_at from sandboxes where id=$1", [id])).rows).toEqual([
+    { status: "stopping", stopped_at: null },
+  ]);
+  expect((await db.query("select id from jobs where kind='outputs_capture'")).rows).toBeEmpty();
+  expect((await db.query("select 1 from sandbox_output_chunks where transfer_id=$1", [transfer])).rows).toHaveLength(2);
+  expect(await settle(true)).toBe(true);
+  expect(await settle(true)).toBe(false);
+  await publish();
+  expect((await db.query("select transfer_id from sandbox_outputs")).rows).toEqual([{ transfer_id: transfer }]);
+});
+
+test("a later exit protects only the earlier stop with a pending publication", async () => {
+  const { db, id, transfer, settle, publish } = await stagedModalStop();
+  expect(await settle(false)).toBe(true);
+  await db.query("update sandboxes set status='stopping', stopped_at=null, lifecycle_generation=4 where id=$1", [id]);
+  await db.query(
+    `with stale as (
+       insert into sandbox_output_transfers(sandbox_id,name,revision,size,scan)
+       values($1,'stale.txt','1:2:3:4',1,now()) returning id
+     )
+     insert into jobs(sandbox_id,org_id,generation,kind,idem_key,state,max_attempts,deadline_at,outcome)
+     select s.id,s.org_id,3,'stop','stale','done',1,now(),
+       jsonb_build_object('output',jsonb_build_object('files',jsonb_build_array(jsonb_build_object('transfer_id',stale.id))))
+     from sandboxes s cross join stale where s.id=$1`,
+    [id],
+  );
+  await db.query(
+    `insert into sandbox_output_transfers(sandbox_id,name,revision,size,scan)
+    values($1,'orphan.txt','1:2:3:4',1,now())`,
+    [id],
+  );
+  await db.query("update sandboxes set status='stopped', stopped_at=now() where id=$1", [id]);
+  expect((await db.query("select id from sandbox_output_transfers")).rows).toEqual([{ id: transfer }]);
+  await publish();
+  expect((await db.query("select transfer_id from sandbox_outputs")).rows).toEqual([{ transfer_id: transfer }]);
+});
+
+for (const boundary of ["taint", "delete"]) {
+  test(`pending stop publication cannot bypass ${boundary}`, async () => {
+    const { db, sql, id, settle, publish } = await stagedModalStop();
+    expect(await settle(true)).toBe(true);
+    if (boundary === "taint") await db.query("update sandboxes set application_secret_tainted=true where id=$1", [id]);
+    else
+      await transitionSandbox(sql, {
+        sandboxId: id,
+        expectedGeneration: 2,
+        fromStates: ["failed"],
+        toState: "deleted",
+        actor: "delete_job",
+        code: "sandbox_deleted",
+        effects: [],
+      });
+    expect((await db.query("select id from sandbox_output_transfers")).rows).toBeEmpty();
+    expect((await db.query("select 1 from sandbox_output_chunks")).rows).toBeEmpty();
+    await publish();
+    expect((await db.query("select 1 from sandbox_outputs")).rows).toBeEmpty();
+  });
+}
 
 test("a failed chunk read resumes from durable progress and publishes a ranged download", async () => {
   const { db, people, id, sql } = await fixture();
