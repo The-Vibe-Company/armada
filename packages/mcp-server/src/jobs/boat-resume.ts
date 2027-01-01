@@ -68,6 +68,7 @@ export function createBoatResumeMachine(
         if (!(await recordBoatRestoreDispatch(tx, jobId, binding.providerAuthority)))
           throw Error("Boat resume was already dispatched.");
       });
+      await binding.authorize();
       request.signal?.throwIfAborted();
       await host.resumeRuntime(
         machineId,

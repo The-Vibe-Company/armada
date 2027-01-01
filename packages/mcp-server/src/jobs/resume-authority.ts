@@ -1,9 +1,19 @@
+import { decryptSecret, type Sql } from "@armada/core/server";
 import { activeBorrowGrantSql } from "../account-borrows.ts";
 
 export function resumeDispatchAuthority(job: string, sandbox: string, pendingTicket = false) {
   return `(${job}.attempts<=${job}.max_attempts and ${job}.deadline_at>clock_timestamp()
     ${pendingTicket ? `and ${job}.state in ('queued','leased')` : `and ${job}.state='leased' and ${job}.lease_until>clock_timestamp()`}
-    and ${sandbox}.status in ('starting','ready') and ${sandbox}.stop_requested_at is null and ${sandbox}.deleted_at is null
+    and ${resumeOwnerAuthority(job, sandbox)})`;
+}
+
+export function resumeOwnerAuthority(job: string, sandbox: string, phase?: "dispatch" | "done" | "failed") {
+  const handoff = phase
+    ? `q.org_id=${sandbox}.org_id and q.owner_id=${sandbox}.owner_id and q.account_id=${sandbox}.credential_id
+        and q.credential_version=${sandbox}.credential_version and q.dispatch_generation=${sandbox}.lifecycle_generation-1
+        and q.queued_generation=q.dispatch_generation and`
+    : "";
+  return `(${sandbox}.status in ('starting','ready') and ${sandbox}.stop_requested_at is null and ${sandbox}.deleted_at is null
     and not (${sandbox}.provider='docker' and (exists(select 1 from public.durable_agent_sandboxes d where d.sandbox_id=${sandbox}.id)
       or exists(select 1 from public.jobs stop
       where stop.sandbox_id=${sandbox}.id and stop.generation=${sandbox}.lifecycle_generation
@@ -19,9 +29,10 @@ export function resumeDispatchAuthority(job: string, sandbox: string, pendingTic
       and c.version::text=${job}.outcome->>'accountVersion' and c.status='active'
       and (c.expires_at is null or c.expires_at>clock_timestamp())
       and ((c.scope='org' and c.owner_id=${sandbox}.org_id) or (c.scope='user' and c.owner_id=${sandbox}.owner_id)
-        or ${activeBorrowGrantSql("c", `${sandbox}.owner_id`, `${sandbox}.org_id`, "clock_timestamp()")}))
+        or ${activeBorrowGrantSql("c", `${sandbox}.owner_id`, `${sandbox}.org_id`, "clock_timestamp()")}) ${phase === "done" ? "for share of c nowait" : ""})
     and ((${sandbox}.provider='docker' and ${job}.outcome->>'withoutPrompt'='true') or exists(select 1 from public.account_turn_queue q where q.sandbox_id=${sandbox}.id
       and q.request_id::text=${job}.outcome->>'requestId' and
+        ${handoff}
         q.state='dispatching' and q.actor_epoch::text=${job}.outcome->>'actorEpoch')))`;
 }
 
@@ -29,4 +40,30 @@ export function resumeDispatchBlocked(sandboxId: string, pendingTicket = false) 
   return `exists(select 1 from public.jobs j join public.sandboxes s
     on s.id=j.sandbox_id and s.lifecycle_generation=j.generation
     where s.id=${sandboxId} and j.kind='resume' and not coalesce(${resumeDispatchAuthority("j", "s", pendingTicket)},false))`;
+}
+
+export async function resumeTicketMatches(tx: Sql, id: string, key: string, token: string) {
+  const { rows } = await tx.query<{ ticket: string | null; machine: string | null }>(
+    `select j.outcome->>'bootstrap_ticket_enc' as ticket, case when
+       j.org_id=s.org_id and j.idem_key::jsonb=jsonb_build_array('internal',s.org_id,'resume',s.id,j.generation,s.provider)
+       and c.completed_at is not null and c.watermark::text=j.outcome#>>'{checkpoint,watermark}'
+       and (e.epoch+1)::text=j.outcome#>>'{checkpoint,target}' then
+       case when s.boat_runtime and s.provider_sandbox_id=j.outcome->>'boatMachineId'
+         and j.outcome->>'boat_restore_observed'='true' then s.provider_sandbox_id
+       when s.runtime_transport='dialout' and m.record->>'phase'='active'
+         and m.record->>'runtimeResumeGeneration'=j.generation::text and m.record->>'imageId'=m.record->>'recoveryImageId'
+         and (m.record->>'generation')::bigint=(m.record#>>'{runtimeCheckpoint,generation}')::bigint+1
+         and m.record#>>'{runtimeCheckpoint,epoch}'=c.epoch::text and m.record#>>'{runtimeCheckpoint,watermark}'=c.watermark::text
+         then m.record->>'physicalId' end end as machine
+     from public.jobs j join public.sandboxes s on s.id=j.sandbox_id and s.lifecycle_generation=j.generation
+     join public.runtime_enrolments e on e.sandbox_id=s.id
+     left join public.runtime_checkpoints c on c.sandbox_id=s.id and c.epoch::text=j.outcome#>>'{checkpoint,epoch}'
+     left join public.modal_machines m on m.id=s.provider_sandbox_id and m.org_id=s.org_id and m.owner_id=s.owner_id
+     where s.id=$1 and j.kind='resume'`,
+    [id],
+  );
+  const [row] = rows;
+  if (rows.length !== 1 || !row?.ticket || !row.machine) return false;
+  const saved = JSON.parse(await decryptSecret(Buffer.from(row.ticket, "hex"), key));
+  return saved.machineId === row.machine && saved.enrolmentToken === token;
 }

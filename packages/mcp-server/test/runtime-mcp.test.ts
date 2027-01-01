@@ -24,7 +24,12 @@ import { createRuntimeMcp } from "../src/runtime-mcp.ts";
 import { createRuntimeResume } from "../src/runtime-resume.ts";
 import { createRuntimeSelfFinish } from "../src/sandbox-finish.ts";
 import { rowOnlyDatabase } from "./row-only-database.ts";
-import { configureRuntimeFixture, runtimeFixture, scopedRuntimeFixture } from "./runtime.fixture.ts";
+import {
+  configureRuntimeFixture,
+  retainedModalFixture,
+  runtimeFixture,
+  scopedRuntimeFixture,
+} from "./runtime.fixture.ts";
 import { ENCRYPTION_KEY, PUBLIC_URL } from "./support.ts";
 
 const sharedDatabase = rowOnlyDatabase();
@@ -258,6 +263,7 @@ async function resumeWithJob(
   request: Parameters<ReturnType<typeof createRuntimeResume>>[1],
 ) {
   const turns = createAccountTurnQueue(f.sql, ENCRYPTION_KEY);
+  const adopt = f.row.provider === "modal" ? await retainedModalFixture(f.sql, f.row.id) : undefined;
   const resumeJob = createResumeJob({
     turns,
     sql: f.sql,
@@ -269,6 +275,7 @@ async function resumeWithJob(
           return {
             id,
             name: "replacement",
+            physicalGeneration: "8",
             state: "ready",
             providerState: "ready",
             labels: {},
@@ -279,7 +286,7 @@ async function resumeWithJob(
           return {
             predecessor: { sandboxId, generation: generation - 1, kind: "image", ref: "retained" },
             async resume() {
-              return { sandboxId, generation, machineId: "replacement" };
+              return adopt!(generation);
             },
             async bootstrap(identity) {
               const descriptor = await ticket(identity);

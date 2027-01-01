@@ -5,7 +5,7 @@ import { createTemplatePause } from "../src/account-template-pause.ts";
 import { createTurnDispatchJob } from "../src/account-turn-dispatch.ts";
 import { createResumeJob } from "../src/jobs/resume.ts";
 import { rowOnlyDatabase } from "./row-only-database.ts";
-import { configureRuntimeFixture } from "./runtime.fixture.ts";
+import { configureRuntimeFixture, restoredModalInfo, retainedModalFixture } from "./runtime.fixture.ts";
 import { runClaimedStop } from "./stop-job.fixture.ts";
 import { ENCRYPTION_KEY, PUBLIC_URL } from "./support.ts";
 import { templateTurnFixture } from "./template-turn.fixture.ts";
@@ -91,6 +91,7 @@ test("a message held behind a turn checkpoints once, resumes its conversation on
     expect(await f.run()).toBe("retry");
     expect(await f.state()).toMatchObject({ status: "starting", credential_id: f.subscription, model: f.model });
     let token: string | undefined;
+    const adopt = await retainedModalFixture(sql, id);
     const service = createResumeJob({
       sql,
       key: ENCRYPTION_KEY,
@@ -99,13 +100,13 @@ test("a message held behind a turn checkpoints once, resumes its conversation on
       async provider() {
         return {
           async get() {
-            return { state: "ready", expiresAt: new Date(Date.now() + 86_400_000) };
+            return restoredModalInfo(row.providerSandboxId);
           },
           async runtimeResumeMachine({ sandboxId, generation, ticket }) {
             return {
               predecessor: { sandboxId, generation: generation - 1, kind: "image", ref: "retained" },
               async resume() {
-                return { sandboxId, generation, machineId: "replacement" };
+                return adopt(generation);
               },
               async bootstrap(request) {
                 token = (await ticket(request))?.enrolmentToken;

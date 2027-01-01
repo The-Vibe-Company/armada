@@ -22,7 +22,7 @@ import {
   durableActorAccountPinsCurrent,
   lockEnrolmentAccounts,
 } from "./durable-agents-accounts.ts";
-import { resumeDispatchBlocked } from "./jobs/resume-authority.ts";
+import { resumeDispatchBlocked, resumeTicketMatches } from "./jobs/resume-authority.ts";
 import { dockerLaunchDispatchAllowed, recordDockerEnrolment } from "./jobs/store.ts";
 import { recordLaunchStage } from "./launch-stage-record.ts";
 import { usesHostLaunch } from "./provider-runtime-admission.ts";
@@ -384,8 +384,9 @@ export function createRuntimeEnrolments(
       const { durable } = sandbox;
       const actorId = durable?.actorId;
       const row = (
-        await tx.query<{ configuration_enc: Uint8Array<ArrayBuffer> | null; ticket_expiry: string }>(
-          `select case when $5::boolean then configuration_enc end as configuration_enc,enrolment_expires_at::text as ticket_expiry
+        await tx.query<{ configuration_enc: Uint8Array<ArrayBuffer> | null; ticket_expiry: string; resuming: boolean }>(
+          `select case when $5::boolean then configuration_enc end as configuration_enc,enrolment_expires_at::text as ticket_expiry,
+          exists(select 1 from public.jobs where sandbox_id=$1 and generation=$3 and kind='resume') as resuming
          from public.runtime_enrolments where sandbox_id=$1 and enrolment_hash=$2
          and lifecycle_generation=$3::bigint and enrolment_expires_at>clock_timestamp()
          and ${dockerLaunchDispatchAllowed("$1", "$3")}
@@ -397,6 +398,12 @@ export function createRuntimeEnrolments(
       if (!row) throw new RuntimeEnrolmentDenied();
       if (!supported) return new RuntimeProtocolUnsupported(sandbox.id);
       if (!row.configuration_enc) throw new RuntimeEnrolmentDenied();
+      if (
+        row.resuming &&
+        !usesHostLaunch(sandbox.provider) &&
+        !(await resumeTicketMatches(tx, sandbox.id, encryptionKey, enrolmentToken))
+      )
+        throw new RuntimeEnrolmentDenied();
       if (sandbox.hint && !Buffer.from(sandbox.hint).equals(row.configuration_enc)) denyAccounts("stale");
       if (sandbox.boat_runtime && sandbox.status === "starting") {
         const { rows } = await tx.query<{

@@ -1775,13 +1775,15 @@ test.each([
   "revoked host issuer",
   "queued send",
   "ordinary retained stop",
+  "ordinary queued send",
   "full host",
   "fused resume",
   "fused resume with late enrolment",
   "fused resume failed",
 ] as const)(
   "Docker %s admits one shared resume and pins the checkpoint, or refuses before any transition",
-  async (scenario) => {
+  async (mode) => {
+    const scenario = mode === "ordinary queued send" ? "ordinary retained stop" : mode;
     const a = await prepareRestore(undefined, false, false);
     const requestId = randomUUID();
     await sql.query("delete from public.jobs where sandbox_id=$1", [a.sandboxId]);
@@ -1968,7 +1970,7 @@ test.each([
       return;
     }
     let receipts: Promise<unknown> | undefined;
-    if (scenario === "queued send") {
+    if (mode.endsWith("queued send")) {
       await queue.accept(caller, input);
       expect(await run("turn_dispatch", dispatch)).toBe("retry");
     } else {
