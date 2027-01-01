@@ -2096,6 +2096,85 @@ test.each(["settled", "contended", "active only"] as const)(
   },
 );
 
+async function unreadableHolds(resources: AsyncDisposableStack, stale: RuntimeFixture, count: number) {
+  resources.defer(() => stale.close());
+  await stale.runner.close();
+  await stale.runner.flushOutbox();
+  await stale.sql.query(
+    `with unreadable as (
+       insert into account_turn_queue(sandbox_id,request_id,account_id,owner_id,org_id,actor_epoch,credential_version,
+         input_hash,input_enc,conversation_id,model,state,dispatch_generation,failure_reason,native_prompt_id)
+       select s.id,gen_random_uuid(),s.credential_id,s.owner_id,s.org_id,e.epoch,s.credential_version,
+         repeat('a',64),decode('00','hex'),$2,s.model,'failed',s.lifecycle_generation,$3,s.task_prompt_id
+       from sandboxes s join mcp_actor_epochs e on e.org_id=s.org_id and e.user_id=s.owner_id
+       cross join generate_series(1,$4::int) where s.id=$1 returning *
+     ) insert into runtime_commands(sandbox_id,request_id,epoch,request_enc,result_enc,accepted_prompt_id)
+       select sandbox_id,'follow_'||request_id,1,input_enc,decode('00','hex'),native_prompt_id::uuid from unreadable`,
+    [stale.row.id, stale.first.conversationId, UNCERTAIN_DISPATCH_MESSAGE, count],
+  );
+  return stale.row.id;
+}
+
+test("cross-sandbox FIFO starts the available middle step despite a held predecessor and low-quota tail", async () => {
+  await using resources = new AsyncDisposableStack();
+  const seeded = await runtimeDatabase();
+  const other = await runtimeFixture(seeded, "modal", "codex", true);
+  resources.defer(() => other.close());
+  const { sql, account } = other;
+  const hold = async () =>
+    unreadableHolds(
+      resources,
+      await runtimeFixture(seeded, "modal", "codex", false, undefined, {
+        goldenId: other.row.goldenId,
+        providerSandboxId: randomUUID(),
+      }),
+      1,
+    );
+  const first = await hold(),
+    second = await hold();
+  await sql.query("update credentials set max_agents=2 where id=$1", [account.id]);
+  const template = await configureTemplateTurn(other, "three");
+  await template.quota(50);
+  await template.queue.accept(other.caller, other.input());
+  const locks: string[] = [];
+  const held: Sql = {
+    ...sql,
+    transaction: (work) =>
+      sql.transaction!((tx) =>
+        work({
+          async query<T>(statement: string, params?: unknown[]) {
+            const result = await tx.query<T>(statement, params);
+            if (statement.includes("for update of s,q nowait")) {
+              const ids = result.rows.map((row) => (row as { sandbox_id: string }).sandbox_id);
+              locks.push(...ids);
+              if (ids.includes(first)) throw Object.assign(Error("first predecessor locked"), { code: "55P03" });
+            }
+            return result;
+          },
+        }),
+      ),
+  };
+  const handler = createTurnDispatchJob(held, ENCRYPTION_KEY, (actor, prompt, job) =>
+    other.send(actor, prompt, job, { fromQueue: true }),
+  );
+  for (const epoch of ["1", "2"]) {
+    const claim = await template.claim();
+    expect(claim.job.lease_epoch).toBe(epoch);
+    const result = await handler.run(claim.job, { ...claim, signal: new AbortController().signal });
+    expect(await template.jobs.complete(claim.job, claim.worker, result)).toBeTrue();
+    if (epoch === "1") {
+      expect(locks).toEqual([first]);
+      expect(result.status).toBe("retry");
+      await sql.query("update jobs set run_after='-infinity' where id=$1", [claim.job.id]);
+    }
+  }
+  expect(locks).toEqual([first, second]);
+  expect(other.starts).toHaveLength(1);
+  expect((await sql.query(`select ${accountWorkingCountSql("$1")}::int as total`, [account.id])).rows).toEqual([
+    { total: 2 },
+  ]);
+});
+
 test.each(["ordinary", "valid tail", "unreadable only", "late valid head"] as const)(
   "cross-sandbox FIFO bounds inspection with %s",
   async (mode) => {
@@ -2107,21 +2186,7 @@ test.each(["ordinary", "valid tail", "unreadable only", "late valid head"] as co
     await sql.query("update credentials set max_agents=2 where id=$1", [f.account.id]);
     const template = mode === "ordinary" ? undefined : await configureTemplateTurn(other);
     await template?.quota(50);
-    const stale = await turn.open(false);
-    resources.defer(() => stale.close());
-    await stale.runner.close();
-    await stale.runner.flushOutbox();
-    await sql.query(
-      `with unreadable as (
-       insert into account_turn_queue(sandbox_id,request_id,account_id,owner_id,org_id,actor_epoch,credential_version,
-         input_hash,input_enc,conversation_id,model,state,dispatch_generation,failure_reason,native_prompt_id)
-       select $1,gen_random_uuid(),account_id,owner_id,org_id,actor_epoch,credential_version,
-         input_hash,input_enc,conversation_id,model,state,dispatch_generation,failure_reason,$2
-       from account_turn_queue cross join generate_series(1,$4::int) where sandbox_id=$3 returning *
-     ) insert into runtime_commands(sandbox_id,request_id,epoch,request_enc,result_enc,accepted_prompt_id)
-       select sandbox_id,'follow_'||request_id,1,input_enc,decode('00','hex'),native_prompt_id::uuid from unreadable`,
-      [stale.row.id, stale.first.promptId, input.id, mode === "valid tail" || mode === "ordinary" ? 4 : 1],
-    );
+    await unreadableHolds(resources, await turn.open(false), mode === "valid tail" || mode === "ordinary" ? 4 : 1);
     if (mode === "late valid head") {
       await sql.query("update jobs set run_after='-infinity' where sandbox_id=$1 and state='queued'", [turn.next.id]);
       const claim = await template!.claim();

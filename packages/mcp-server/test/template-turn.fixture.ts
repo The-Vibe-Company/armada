@@ -14,7 +14,7 @@ export async function templateTurnFixture(database: Parameters<typeof runtimeFix
 
 export function configureTemplateTurn(
   f: Awaited<ReturnType<typeof runtimeFixture>>,
-  order: "single" | "subscription" | "api" = "subscription",
+  order: "single" | "subscription" | "api" | "three" = "subscription",
 ) {
   return configureRuntimeFixture(f, async () => {
     const { sql, db, people, caller, account, row, bridge } = f;
@@ -42,7 +42,16 @@ export function configureTemplateTurn(
         { credentialId: account.id, credentialVersion: account.version },
       ],
     };
-    if (order === "api") definition.accountSteps.reverse();
+    if (order === "api" || order === "three") definition.accountSteps.reverse();
+    if (order === "three") {
+      const middle = crypto.randomUUID();
+      await db.query(
+        "insert into credentials(id,scope,owner_id,kind,name,value_enc) select $1,scope,owner_id,kind,'Middle',value_enc from credentials where id=$2",
+        [middle, account.id],
+      );
+      definition.accountSteps.splice(1, 0, { credentialId: middle, credentialVersion: 1 });
+      await db.query("update sandboxes set credential_id=$2,credential_version=1 where id=$1", [row.id, middle]);
+    }
     if (order === "single") definition.accountSteps.shift();
     await db.query(
       "insert into launch_templates(id,org_id,owner_id,scope,name) values($1,$2,$3,'personal','Ordered')",

@@ -14,11 +14,12 @@ import { dockerPoolOpenCodeModel } from "./docker-launch-account.ts";
 import { readPoolAccounts } from "./launch-account-pool.ts";
 import { launchCredentials } from "./launch-credentials.ts";
 
+type ConfirmCapacity = () => Promise<{ pending: boolean } | undefined>;
+
 export type RecoverTemplateCapacity = (
   accountId: string,
   model: string | undefined,
-  mixed: boolean,
-) => Promise<{ settled: boolean; pending: boolean } | undefined>;
+) => Promise<{ settled: boolean; pending: boolean; confirm?: ConfirmCapacity } | undefined>;
 
 export async function selectTemplateAccount(
   tx: Sql,
@@ -96,33 +97,45 @@ export async function selectTemplateAccount(
   }
   const facts = {
     now: budgets.now,
-    candidates,
     allowOrgScope: true,
     canWait: sandboxId !== null,
     ...(budgets.template ? { templateBudget: budgets.template } : {}),
   };
-  const mixed =
-    !!recover &&
-    steps.some((step) => chooseTemplateAccount(harness, definition.model, [step], facts).kind === "refuse");
+  const confirmations: ConfirmCapacity[] = [];
   let pending = false;
-  let decision = chooseTemplateAccount(harness, definition.model, steps, facts);
-  while (decision.kind === "account") {
-    const { credentialId, model } = decision;
-    const row = visible.get(credentialId)!;
-    try {
-      await checkAccountLimits(tx, row, credentialId, sandboxId, model, async (limit) => {
-        const result = await recover?.(credentialId, limit, mixed);
-        pending ||= !!result?.pending;
-        return !!result?.settled;
-      });
-      return { index: decision.skips.length, ...decision };
-    } catch (error) {
-      if (!(error instanceof AccountCapacityRefusal)) throw error;
-      const candidate = candidates.get(credentialId)!;
-      candidates.set(credentialId, { ...candidate, fullModels: new Set([...(candidate.fullModels ?? []), model]) });
-      decision = chooseTemplateAccount(harness, definition.model, steps, facts);
+  const select = async (inspect?: RecoverTemplateCapacity) => {
+    const available = new Map(candidates);
+    const choose = () => chooseTemplateAccount(harness, definition.model, steps, { ...facts, candidates: available });
+    let decision = choose();
+    while (decision.kind === "account") {
+      const { credentialId, model } = decision;
+      const row = visible.get(credentialId)!;
+      try {
+        await checkAccountLimits(tx, row, credentialId, sandboxId, model, async (limit) => {
+          const result = await inspect?.(credentialId, limit);
+          if (result?.confirm) confirmations.push(result.confirm);
+          pending ||= !!result?.pending;
+          return !!result?.settled;
+        });
+        break;
+      } catch (error) {
+        if (!(error instanceof AccountCapacityRefusal)) throw error;
+        const candidate = available.get(credentialId)!;
+        available.set(credentialId, { ...candidate, fullModels: new Set([...(candidate.fullModels ?? []), model]) });
+        decision = choose();
+      }
     }
+    return decision;
+  };
+  let decision = await select(recover);
+  for (const confirm of confirmations) {
+    if (decision.kind !== "refuse" || pending) break;
+    const result = await confirm();
+    if (!result) continue;
+    pending = result.pending;
+    decision = await select();
   }
+  if (decision.kind === "account") return { index: decision.skips.length, ...decision };
   if (pending || decision.kind === "wait")
     throw new AccountCapacityRefusal("account_full", "Waiting for a template account slot.");
   const reasons = decision.skips.map(({ reason }) => reason);

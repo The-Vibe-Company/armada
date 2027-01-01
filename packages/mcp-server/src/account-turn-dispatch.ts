@@ -193,11 +193,10 @@ async function settleFailedTurn(tx: Sql, turn: FailedTurn, key: string, receipt:
 async function settleIdleCapacity(
   tx: Sql,
   waiter: string,
-  key: string,
   epoch: string,
   accountId: string,
   model: string | undefined,
-  mixed: boolean,
+  settle: (turn: FailedTurn) => Promise<boolean>,
 ) {
   const lockHolds = (exclude: string | null) =>
     tx.query<FailedTurn & { sequence: string; count: number }>(
@@ -239,13 +238,19 @@ async function settleIdleCapacity(
     );
   const [turn] = (await lockHolds(null)).rows;
   if (!turn) return;
-  if (await settleIdleHold(tx, turn, key)) return { settled: true, pending: turn.count > 1 };
-  if (!mixed || turn.count === 1) return;
+  if (await settle(turn)) return { settled: true, pending: turn.count > 1 };
+  if (turn.count === 1) return;
   if (BigInt(epoch) < turn.count) return { settled: false, pending: true };
-  // WARNING: An earlier lease can predate the ACK or lose a lock. Confirm the remaining holds before a terminal mixed refusal.
-  for (const other of (await lockHolds(turn.sequence)).rows) {
-    if (await settleIdleHold(tx, other, key)) return { settled: true, pending: other.count > 1 };
-  }
+  // WARNING: An earlier lease can predate the ACK or lose a lock. Confirm only before a terminal mixed refusal.
+  return {
+    settled: false,
+    pending: false,
+    async confirm() {
+      for (const other of (await lockHolds(turn.sequence)).rows) {
+        if (await settle(other)) return { pending: other.count > 1 };
+      }
+    },
+  };
 }
 
 async function settleIdleHold(tx: Sql, turn: FailedTurn, key: string) {
@@ -418,24 +423,16 @@ async function admitAccountTurn(
       if (!recovering && busy.rows.length) return null;
       const target = valid.rows[0]!;
       const inspected = new Set<string>();
-      const recover = async (accountId: string, model: string | undefined, mixed = false) => {
+      const recover = async (accountId: string, model: string | undefined) => {
         const limit = JSON.stringify([accountId, model]);
         if (!key || inspected.has(limit)) return;
         inspected.add(limit);
-        const result = await settleIdleCapacity(
-          tx,
-          candidate.sandbox_id,
-          key,
-          claim.job.lease_epoch,
-          accountId,
-          model,
-          mixed,
-        );
-        if (result?.settled) {
+        return settleIdleCapacity(tx, candidate.sandbox_id, claim.job.lease_epoch, accountId, model, async (turn) => {
+          if (!(await settleIdleHold(tx, turn, key))) return false;
           settled = true;
           await guardAdmission();
-        }
-        return result;
+          return true;
+        });
       };
       let changing = false;
       if (policy) {
