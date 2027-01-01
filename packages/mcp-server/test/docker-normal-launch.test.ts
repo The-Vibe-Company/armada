@@ -31,6 +31,7 @@ import {
   decryptSecret,
   encryptSecret,
   SNAPSHOT_BASELINE_VERSION,
+  TemplateLaunchRefusal,
   type TemplateRuntime,
 } from "@armada/core/server";
 import { dockerLaunchBody } from "../../../apps/dashboard/src/lib/docker-launch.ts";
@@ -3273,6 +3274,65 @@ test("a Docker routine settles the scheduled occurrence from its shared launch r
   });
   expect(await counts(f)).toMatchObject({ sandboxes: 1, claims: 1, jobs: 2 });
 });
+
+test.each(["Variable changed.", "Skillpack installation failed: skillpack_install_nonzero."])(
+  "Docker template replay preserves the typed variable refusal under %s",
+  async (message) => {
+    const f = await fixture();
+    const db = database();
+    const templates = createTemplateService(sql, key);
+    const stores = createSqlData(sql)(f.caller);
+    const org = f.actor.orgId;
+    const variableId = await seedPersonalVariable(org, f.actor.userId, "APP_REGION", "offline");
+    const variables = [{ key: "APP_REGION", variableId, version: 1 }];
+    const { item } = await templates.command(f.caller, "create", {
+      org,
+      scope: "personal",
+      name: "variable-refusal",
+      definition: { provider: "docker", hostId: f.hostId, harness: "codex", variables },
+    });
+    const input = { org, id: (item as { id: string }).id, requestKey: "variable-refusal", prompt: f.body.prompt };
+    let attempts = 0;
+    const runtime: TemplateRuntime = {
+      stores: { goldens: stores.goldens, sandboxes: stores.sandboxes, credentials },
+      launchDocker: async (body, admission) => {
+        attempts++;
+        f.body.requestId = body.requestId as typeof f.body.requestId;
+        await db.query("update public.readable_variables set version=2 where id=$1", [variableId]);
+        return f.service().launch(f.caller, body, {
+          ...admission,
+          async beforeReserve(tx) {
+            try {
+              await admission.beforeReserve(tx);
+            } catch (error) {
+              if (error instanceof TemplateLaunchRefusal) error.message = message;
+              throw error;
+            }
+          },
+        });
+      },
+    };
+    const launch = () => templates.command(f.caller, "launch", input, runtime);
+    const first = await launch();
+    const replay = await launch();
+    expect(replay).toEqual(first);
+    expect(attempts).toBe(1);
+    expect(await counts(f)).toEqual({ sandboxes: 0, claims: 0, jobs: 0, commands: 0 });
+    expect(f.jobs).toHaveLength(0);
+    expect(first).toMatchObject({
+      state: "failed",
+      id: f.body.requestId,
+      message,
+      manifest: { variableProvenance: variables },
+    });
+    const stored = await db.query(
+      "select id, state, reason, result from template_launch_requests where org_id=$1 and actor_id=$2 and client_key=$3",
+      [org, f.actor.userId, input.requestKey],
+    );
+    expect(stored.rows).toEqual([{ id: first.requestId, state: "failed", reason: first.reason, result: first }]);
+    expect([first.reason, replay.reason]).toEqual(["variable_version_changed", "variable_version_changed"]);
+  },
+);
 
 test.each(["lost_response", "superseded_refusal"])("Docker template replay after %s", async (scenario) => {
   const f = await fixture();

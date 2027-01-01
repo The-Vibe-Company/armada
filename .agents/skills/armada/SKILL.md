@@ -16,6 +16,8 @@ Most CLI commands (sandbox, snapshot, template, host, account, org, `whoami`, an
 `logout`) emit JSON automatically when stdout is piped or redirected; pass `--json`
 explicitly in interactive terminals (and on `armada login` or `armada port-forward`). On failure,
 parse the final stderr line for `error.code`, `error.message`, and `error.hint`.
+If a launch reports `borrowed_credit_unsupported`, select your own model account
+or an organization account before retrying.
 For sandbox controls, HTTP 404 `not_found` means missing or inaccessible.
 For HTTP 409 `sandbox_not_ready` check status first. For `no_running_turn`,
 steer only after a new turn starts.

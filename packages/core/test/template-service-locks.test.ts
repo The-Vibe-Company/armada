@@ -235,6 +235,11 @@ test.each(["secret_version_changed", "variable_unavailable"] as const)(
   },
 );
 
+const installMessage = "Skillpack installation failed: skillpack_install_nonzero.";
+const skillFailure = { reason: "skillpack_credential_missing", stage: "credential" } as const;
+const typedInstall = new core.LaunchError("start_failed", "Launch failed.", { skillFailure });
+const twiceWrappedInstall = new Error("wrapper", { cause: new Error("wrapper", { cause: typedInstall }) });
+
 test.each([
   ["conflict", new core.VaultError("conflict", "Template launch refused: secret_unavailable.")],
   [
@@ -243,16 +248,32 @@ test.each([
       cause: new TemplateLaunchRefusal("variable_version_changed", "Check this variable."),
     }),
   ],
+  ["skillpack_credential_missing", typedInstall],
   [
     "skillpack_credential_missing",
-    new core.LaunchError("start_failed", "Launch failed.", {
-      skillFailure: { reason: "skillpack_credential_missing", stage: "credential" },
-    }),
+    new core.LaunchError("start_failed", installMessage, { cause: twiceWrappedInstall }),
   ],
   [
     "skillpack_install_nonzero",
-    new core.LaunchError("start_failed", "Skillpack installation failed: skillpack_install_nonzero."),
+    new core.LaunchError("start_failed", installMessage, {
+      cause: new Error("wrapper", { cause: twiceWrappedInstall }),
+    }),
   ],
+  [
+    "skillpack_credential_missing",
+    new core.LaunchError("start_failed", installMessage, {
+      skillFailure,
+      cause: new TemplateLaunchRefusal("variable_unavailable"),
+    }),
+  ],
+  ["skillpack_install_nonzero", new core.LaunchError("start_failed", installMessage)],
+  [
+    "skillpack_skill_unavailable",
+    new core.LaunchError("start_failed", "Skillpack installation failed: skillpack_skill_unavailable.", {
+      cause: new Error(installMessage),
+    }),
+  ],
+  ["start_failed", new core.LaunchError("start_failed", "Launch failed.", { cause: new Error("unclassified") })],
   ["start_failed", new core.LaunchError("start_failed", "Skillpack installation failed: skillpack_unknown.")],
 ] as const)("scheduled template admission records the reason %s", async (reason, error) => {
   const db = createRecordingSql();

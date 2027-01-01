@@ -34,6 +34,9 @@ type BudgetFailures = "budget_exhausted" | "budget_unavailable" | "pricing_unkno
 export type BudgetFailureCodes = Assert<Equal<Extract<FailureCode, BudgetFailures>, BudgetFailures>>;
 const code: FailureCode = "outcome_unknown";
 export type ContractFailureCode = Assert<Equal<Extract<FailureCode, "provider_mismatch">, "provider_mismatch">>;
+export type BorrowedCreditFailure = Assert<
+  Equal<Extract<FailureCode, "borrowed_credit_unsupported">, "borrowed_credit_unsupported">
+>;
 export type UnknownCodesExcluded = Assert<Equal<Extract<"arbitrary_failure", FailureCode>, never>>;
 
 const client = new Armada({ token: code });
