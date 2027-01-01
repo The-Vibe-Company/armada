@@ -366,6 +366,94 @@ function ambiguousHistory(page: NonNullable<ReturnType<typeof parseAttentionPage
   });
 }
 
+type HistoryPage = NonNullable<ReturnType<typeof parseAttentionPage>>;
+
+function historical(id: unknown, ids: string[]) {
+  return typeof id === "string" && ids.includes(id) && id !== ids.at(-1);
+}
+
+// WARNING: Receipt IDs can change between reads and private upserts disappear after deduplication.
+function confirmedAliases(first: HistoryPage, full: HistoryPage, ids: string[], turn: TurnSummary) {
+  const byId = new Map(full.events.map((event, index) => [event.id, index]));
+  let lastPosition = -1;
+  const aliases = new Map<string, string>();
+  const owners = new Map<string, string>();
+  for (const seen of first.events) {
+    if (historical(seen.conversationId, ids)) continue;
+    if (seen.kind === "other" && seen.type !== "event_truncated" && !seen.promptId) continue;
+    const index = byId.get(seen.id);
+    if (index === undefined) return null;
+    const current = full.events[index];
+    if (!current || seen.kind !== current.kind || seen.conversationId !== current.conversationId) return null;
+    if (seen.kind === "prompt" && current.kind === "prompt" && seen.text && seen.text !== current.text) return null;
+    if (seen.kind === "other" && current.kind === "other" && seen.type !== current.type) return null;
+    if (!seen.promptId || !current.promptId) {
+      if (seen.promptId !== current.promptId) return null;
+      continue;
+    }
+    if (seen.kind === "prompt" && current.promptId === turn.promptId) {
+      if (index < lastPosition && (seen.status === "running" || seen.status === "queued")) return null;
+      lastPosition = Math.max(lastPosition, index);
+    }
+    const alias = aliases.get(seen.promptId);
+    const owner = owners.get(current.promptId);
+    if ((alias && alias !== current.promptId) || (owner && owner !== seen.promptId)) return null;
+    aliases.set(seen.promptId, current.promptId);
+    owners.set(current.promptId, seen.promptId);
+  }
+  return aliases;
+}
+
+function conflictsWithTurn(
+  page: HistoryPage,
+  full: HistoryPage,
+  turn: TurnSummary,
+  ids: string[],
+  aliases?: Map<string, string>,
+) {
+  const prompt = page.threadStatus?.prompt;
+  if (prompt == null) return page.settled === false;
+  if (!isRecord(prompt)) return true;
+  if (historical(prompt.conversationId, ids)) return false;
+  if (prompt.reason != null && typeof prompt.reason !== "string") return true;
+  if (typeof prompt.promptId !== "string" || !prompt.promptId.trim()) return true;
+  const alias = aliases?.get(prompt.promptId);
+  if (!alias && aliases && Array.from(aliases.values()).includes(prompt.promptId)) return true;
+  const id = alias ?? prompt.promptId;
+  if (prompt.conversationId != null && prompt.conversationId !== ids.at(-1)) return true;
+  if (prompt.state === "finished" || prompt.state === "interrupted" || prompt.state === "failed")
+    return (
+      id !== turn.promptId &&
+      (page.settled === false ||
+        !full.events.some(
+          (event) => event.kind === "prompt" && event.promptId === id && event.conversationId === prompt.conversationId,
+        ))
+    );
+  if (prompt.state !== "running" && prompt.state !== "queued") return true;
+  if (id !== turn.promptId || !prompt.conversationId || full.source !== "armada-runtime") return true;
+
+  // WARNING: latestPromptEvent ranks clocks, which can run backward within a turn.
+  const seen = aliases && new Map(page.events.map((event) => [event.id, event]));
+  let anchored = false;
+  let latestByClock: Extract<ChatEvent, { kind: "prompt" }> | undefined;
+  let last: typeof latestByClock;
+  let newResolution = false;
+  for (const event of full.events) {
+    if (event.kind !== "prompt" || event.conversationId !== prompt.conversationId) continue;
+    const previous = seen?.get(event.id);
+    if (previous) anchored = true;
+    if (event.promptId !== id) continue;
+    last = event;
+    if (!latestByClock || event.at >= latestByClock.at) latestByClock = event;
+    newResolution =
+      anchored &&
+      (!previous || (previous.kind === "prompt" && (previous.status === "queued" || previous.status === "running")));
+  }
+  if (!last || last.status !== turn.status || !latestByClock) return true;
+  if (newResolution) return false;
+  return latestByClock.status !== prompt.state && !(latestByClock.status === "queued" && prompt.state === "running");
+}
+
 export function createAttentionReader({
   readLogsOperation,
   MAX_LOG_PAGES,
@@ -382,43 +470,47 @@ export function createAttentionReader({
     const raw = await logs(id, null, { direction: "backward", limit: PAGE_LIMIT, maxBytes: 1_048_576 });
     const first = parsePage(raw, PAGE_LIMIT);
     if (first?.source !== "armada-runtime") return null;
-    if (first.cursor === null && first.olderCursor === undefined) return first;
+    if (first.cursor === null && first.olderCursor === undefined) return { page: first, first: null };
     if (!first.cursor?.trim() || !first.olderCursor?.trim()) return null;
-    if (!first.hasMore && first.threadStatus?.statusMessage !== INCOMPLETE_PROMPT) return first;
+    if (!first.hasMore && first.threadStatus?.statusMessage !== INCOMPLETE_PROMPT) return { page: first, first: null };
     // WARNING: Only the server can deduplicate before filtering and resolve public prompt IDs for the entire read.
     const full = await readForwardHistory(logs, id, true);
-    return full?.source === first.source && full.cursor?.trim() && full.olderCursor === undefined ? full : null;
+    return full?.source === first.source && full.cursor?.trim() && full.olderCursor === undefined
+      ? { page: full, first }
+      : null;
   }
 
   return async function readAttentionTurn(logs: Logs, sandbox: AttentionSandbox) {
     if (!needsAttentionTurn(sandbox)) return null;
     const { id } = sandbox;
     const conversation = sandbox.conversation_ids.at(-1);
-    const page =
+    const history =
       conversationReadDirection(sandbox, "history") === "backward"
         ? await readRuntimeHistory(logs, id)
-        : await readForwardHistory(logs, id, false);
-    if (!page || sandbox.conversation_ids.at(-1) !== conversation) return null;
+        : { page: await readForwardHistory(logs, id, false), first: null };
+    if (!history?.page || sandbox.conversation_ids.at(-1) !== conversation) return null;
+    const { page, first } = history;
     const turn = summarizeEvents(page.events, conversation);
     if (turn.status === "failed" && !isRecoverableReason(turn.reason)) return turn;
     if (ambiguousHistory(page, sandbox.conversation_ids, turn)) return null;
     if (page.threadStatus?.statusMessage === INCOMPLETE_PROMPT && turn.status !== "running") return null;
-    const prompt = page.threadStatus?.prompt;
+
     if (
       (sandbox.status === "running" || sandbox.status === "ready") &&
-      (page.runtimeFailure || (page.threadStatus && !["ready", "running"].includes(page.threadStatus.status)))
+      [first, page].some(
+        (read) =>
+          read?.runtimeFailure || (read?.threadStatus && !["ready", "running"].includes(read.threadStatus.status)),
+      )
     )
       return null;
-    if (
-      turn.status !== "running" &&
-      isRecord(prompt) &&
-      (prompt.state === "running" || prompt.state === "queued") &&
-      (!conversation ||
-        !prompt.conversationId ||
-        prompt.conversationId === conversation ||
-        !sandbox.conversation_ids.includes(String(prompt.conversationId)))
-    )
-      return null;
+    if (turn.status !== "running") {
+      const ids = sandbox.conversation_ids;
+      if (conflictsWithTurn(page, page, turn, ids)) return null;
+      if (first) {
+        const aliases = confirmedAliases(first, page, ids, turn);
+        if (!aliases || conflictsWithTurn(first, page, turn, ids, aliases)) return null;
+      }
+    }
     return turn;
   };
 }
