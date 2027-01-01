@@ -36,8 +36,8 @@ test.each(["reference-transaction", "pre-push"])(
   },
 );
 
-test("a push the ledger cannot attribute leaves a gap even after its tracking ref is pruned", () => {
-  for (const path of ["url", "remote", "no reflog, no verify", "narrow refspec"] as const) {
+for (const path of ["url", "remote", "no reflog, no verify", "narrow refspec"] as const) {
+  test(`an unattributed push leaves a ledger gap despite tracking ref pruning (${path})`, () => {
     const { work, push, read, prune } = launch();
     push("merged");
     if (path === "url") push("escaped", "", "../remote.git");
@@ -50,8 +50,8 @@ test("a push the ledger cannot attribute leaves a gap even after its tracking re
     }
     if (path === "no reflog, no verify") prune("escaped");
     expect([path, read().split("\n")[0]]).toEqual([path, "!untracked"]);
-  }
-});
+  });
+}
 
 test("the repository's own hooks keep running, with their input and exit status, beside the ledger", () => {
   const root = tempRoot();

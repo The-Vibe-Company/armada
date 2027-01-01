@@ -1080,10 +1080,8 @@ test("Docker startup refusals keep their hidden cause for operators only", async
 });
 
 const runtimeDatabase = rowOnlyDatabase();
-async function failedStop(
-  f: Awaited<ReturnType<typeof runtimeFixture>>,
-  queue: ReturnType<typeof createAccountTurnQueue>,
-) {
+type RuntimeFixture = Awaited<ReturnType<typeof runtimeFixture>>;
+async function failedStop(f: RuntimeFixture, queue: ReturnType<typeof createAccountTurnQueue>) {
   let checkpointFailed = false;
   const runtimeStopCheckpoint = async () => {
     checkpointFailed = true;
@@ -1589,7 +1587,6 @@ test.each(["modal", "boat"] as const)(
     await turn.run();
     expect(f.starts).toHaveLength(2);
     await expect(queue.accept(f.caller, input)).rejects.toThrow("cancelled");
-
     expect(f.journal.prompts().map((p) => p.conversationId)).toEqual(Array(2).fill(`first_${input.request_id}`));
     await identities();
     await turn.observe(true);
