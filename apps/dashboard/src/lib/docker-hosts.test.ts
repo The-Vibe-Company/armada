@@ -267,6 +267,17 @@ test("host action recovery distinguishes unavailable setup, ownership and uncert
   expect(dockerHostActionFailure(409, "launch")).toContain("capacity and model account");
 });
 
+test("borrowed credit guidance requires a typed 422 on the launch action", () => {
+  const code = "borrowed_credit_unsupported";
+  for (const action of ["register", "limits", "revoke"] as const) {
+    expect(dockerHostActionFailure(422, action, code)).toBe(dockerHostActionFailure(422, action));
+  }
+  expect(dockerHostActionFailure(403, "launch", code)).toContain("permission");
+  expect(dockerHostActionFailure(422, "launch", "credential_refused", code)).toBe(
+    dockerHostActionFailure(422, "launch"),
+  );
+});
+
 test("retention observations preserve explicit nulls and zero while malformed values exclude a host", () => {
   const fields = { retentionSeconds: 0, retentionOverrideSeconds: null, nextCleanupAt: "2026-11-14T12:00:00Z" };
   const parse = (fields: Record<string, unknown>) =>
