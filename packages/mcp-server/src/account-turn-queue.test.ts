@@ -390,6 +390,7 @@ test.each([
   "pending",
   "epoch mismatch",
   "different prompt",
+  "unknown reply",
   "revoked",
   "current owner",
   "published task",
@@ -415,7 +416,10 @@ test.each([
           epoch: "1",
           requestId,
           status: 200,
-          body: { version: 1, requestId, result: { promptId, conversationId: "history", status: "running" } },
+          body:
+            scenario === "unknown reply"
+              ? { version: 1, requestId, error: "request_outcome_unknown", message: "conversation_busy" }
+              : { version: 1, requestId, result: { promptId, conversationId: "history", status: "running" } },
         });
       if (scenario === "current owner") {
         await sql.query("update members set role='admin'");
@@ -453,7 +457,7 @@ test.each([
         await run();
       }
     }
-    const uncertain = ["pending", "epoch mismatch", "different prompt"].includes(scenario);
+    const uncertain = ["pending", "epoch mismatch", "different prompt", "unknown reply"].includes(scenario);
     const published = !changed || scenario === "published task";
     expect(await state()).toEqual({
       state: uncertain ? "failed" : "admitted",

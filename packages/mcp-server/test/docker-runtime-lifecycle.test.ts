@@ -604,7 +604,16 @@ async function finishPrompt(
   expect(response?.status).toBe(200);
 }
 
-const takeoverModes = ["changed role", "last attempt", "pending", "contended", "contended pending"];
+const takeoverModes = [
+  "changed role",
+  "last attempt",
+  "pending",
+  "contended",
+  "contended pending",
+  "window crossing",
+  "ack at completion",
+  "lost lease",
+];
 test.each(takeoverModes)("Docker takeover charges through idle with %s", async (mode) => {
   const f = await fixture(),
     session = await ready(f);
@@ -629,16 +638,52 @@ test.each(takeoverModes)("Docker takeover charges through idle with %s", async (
       throw Object.assign(Error("membership lock unavailable"), { code: "55P03" });
     }
   });
-  const runner = createJobsRunner(createJobsStore(sql, key), {
-    turn_dispatch: createTurnDispatchJob(dispatchSql, key, async () => {
-      sends++;
-      await service.prompt(f.actor, id, { requestId: request_id, text: prompt });
-      if (!mode.endsWith("pending"))
-        await complete(session, { promptId, conversationId: randomUUID(), status: "running" });
-      await sql.query("update jobs set lease_until='-infinity' where sandbox_id=$1", [id]);
-      throw Error("lost worker");
-    }),
-  });
+  const acknowledge = () => complete(session, { promptId, conversationId: randomUUID(), status: "running" });
+  const lateAck = mode === "ack at completion" || mode === "lost lease";
+  let crossing = false;
+  const store = createJobsStore(
+    {
+      ...sql,
+      transaction: (work) =>
+        sql.transaction!((tx) =>
+          work({
+            query: (query, params) =>
+              tx.query(
+                crossing
+                  ? query.replaceAll(
+                      "q.dispatch_until>clock_timestamp()",
+                      "q.dispatch_until>(clock_timestamp()+interval '16 minutes')",
+                    )
+                  : query,
+                params,
+              ),
+          }),
+        ),
+    },
+    key,
+  );
+  const runner = createJobsRunner(
+    {
+      ...store,
+      async complete(job, owner, result) {
+        if (job.attempts === 9) {
+          crossing = mode === "window crossing";
+          if (lateAck) await acknowledge();
+          if (mode === "lost lease") await sql.query("update jobs set lease_until='-infinity' where id=$1", [job.id]);
+        }
+        return store.complete(job, owner, result);
+      },
+    },
+    {
+      turn_dispatch: createTurnDispatchJob(dispatchSql, key, async () => {
+        sends++;
+        await service.prompt(f.actor, id, { requestId: request_id, text: prompt });
+        if (!mode.endsWith("pending") && !lateAck) await acknowledge();
+        await sql.query("update jobs set lease_until='-infinity' where sandbox_id=$1", [id]);
+        throw Error("lost worker");
+      }),
+    },
+  );
   const run = async () => {
     expect(await runner.reconcileOne(new AbortController().signal)).toBe(true);
     await runner.drain();
@@ -658,7 +703,8 @@ test.each(takeoverModes)("Docker takeover charges through idle with %s", async (
   const charge = { slots: 1, working: 1, model: 1, task_prompt_id: null, activity_lease_id: null };
   expect(await counts()).toMatchObject({ ...charge, state: "dispatching" });
   await sql.query("update members set role='admin' where org_id=$1 and user_id=$2", [orgId, userId]);
-  await sql.query("update account_turn_queue set dispatch_until='-infinity' where sandbox_id=$1", [id]);
+  if (mode !== "window crossing")
+    await sql.query("update account_turn_queue set dispatch_until='-infinity' where sandbox_id=$1", [id]);
   const contended = mode.startsWith("contended");
   if (contended) {
     contend = true;
@@ -686,7 +732,15 @@ test.each(takeoverModes)("Docker takeover charges through idle with %s", async (
     await expect(compete()).rejects.toMatchObject({ reason: "account_full" });
     return;
   }
-  const completed = { job: "done", attempts: contended ? 10 : mode === "last attempt" ? 9 : 2, failure_reason: null };
+  if (mode === "lost lease") {
+    expect(await counts()).toMatchObject({ ...charge, state: "dispatching", job: "leased" });
+    await run();
+  }
+  const completed = {
+    job: "done",
+    attempts: contended || mode === "lost lease" ? 10 : mode === "changed role" ? 2 : 9,
+    failure_reason: null,
+  };
   expect(await counts()).toEqual({ ...charge, ...completed, state: "admitted", status: "running" });
   await expect(compete()).rejects.toMatchObject({ code: "conflict" });
   await finishPrompt(f, session, promptId, prompt);
@@ -1056,12 +1110,13 @@ async function lostRuntimeTurn(
   const input = f.input();
   const next = other.input();
   let calls = 0;
+  const execute = createTurnExecutor(createSqlData(sql), { runtimeSend: f.send });
   const worker = createJobsRunner(createJobsStore(sql, ENCRYPTION_KEY), {
     turn_dispatch: createTurnDispatchJob(sql, ENCRYPTION_KEY, async (caller, turn, claim) => {
       if (turn.id === next.id) return other.send(caller, turn, claim, { fromQueue: true });
       calls++;
       try {
-        return await f.send(caller, turn, claim, { fromQueue: true });
+        return await execute(caller, turn, claim);
       } finally {
         if (calls === 1)
           await sql.query("update jobs set lease_until='-infinity' where sandbox_id=$1 and kind='turn_dispatch'", [id]);
@@ -1196,6 +1251,56 @@ test.each([
   },
 );
 
+test.each([
+  { provider: "boat", initial: true, changed: true },
+  { provider: "modal", initial: true, changed: true },
+  { provider: "modal", initial: true, changed: false },
+  { provider: "modal", initial: false, changed: true },
+] as const)(
+  "concurrent $provider successor after lost publication, initial=$initial changed=$changed",
+  async ({ provider, initial, changed }) => {
+    await using resources = new AsyncDisposableStack();
+    const turn = await lostRuntimeTurn(resources, provider, initial);
+    const { sql, f, queue, other, next } = turn;
+    await turn.expire(changed);
+    await turn.observe();
+    await turn.run();
+    const successor = f.input();
+    await queue.accept(f.caller, successor);
+    await turn.run();
+    await f.runner.flushOutbox();
+    await queue.accept(other.caller, next);
+    await turn.run();
+    expect(other.starts).toHaveLength(0);
+    expect(f.starts).toHaveLength(initial ? 1 : 2);
+    await turn.counts(1, 1);
+    const conversation = initial ? `first_${turn.input.request_id}` : f.first.conversationId;
+    expect(
+      (
+        await sql.query(
+          `select q.state,q.dispatch_generation,s.conversation_ids,s.activity_lease_id,
+       exists(select 1 from account_agent_reservations r where r.sandbox_id=s.id) as reserved
+     from account_turn_queue q join sandboxes s on s.id=q.sandbox_id where q.sandbox_id=$1 and q.request_id=$2`,
+          [successor.id, successor.request_id],
+        )
+      ).rows,
+    ).toEqual([
+      {
+        state: "failed",
+        dispatch_generation: null,
+        conversation_ids: [conversation],
+        activity_lease_id: null,
+        reserved: false,
+      },
+    ]);
+    await turn.finish();
+    await turn.counts(0);
+    await sql.query("update jobs set run_after='-infinity' where sandbox_id=$1 and kind='turn_dispatch'", [next.id]);
+    await turn.run();
+    expect(other.starts).toHaveLength(1);
+  },
+);
+
 test("a terminal event before runtime acknowledgement cannot reopen capacity during takeover", async () => {
   await using resources = new AsyncDisposableStack();
   const turn = await lostRuntimeTurn(resources, "modal", true, true);
@@ -1229,6 +1334,12 @@ test("a terminal event before runtime acknowledgement cannot reopen capacity dur
     expect(await turn.receipt()).toEqual([{ ...accepted, state: "admitted", published: true }]);
     await turn.counts(0);
   }
+  const followup = f.input("continue after idle");
+  await turn.queue.accept(f.caller, followup);
+  await turn.run();
+  expect(f.starts).toHaveLength(2);
+  expect(f.journal.prompts().map((p) => p.conversationId)).toEqual(Array(2).fill(`first_${input.request_id}`));
+  await turn.counts(0);
 });
 
 test("confirmed physical exit releases an unpublished turn and its old generation stays free", async () => {
