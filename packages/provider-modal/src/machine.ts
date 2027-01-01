@@ -59,6 +59,25 @@ function digest(value: unknown) {
   return createHash("sha256").update(JSON.stringify(value)).digest("hex");
 }
 
+export function modalAllocationIntent(
+  operation: RecordEntry["operation"],
+  {
+    source,
+    size,
+    computeTtlSeconds,
+    durableVolume,
+  }: Pick<Create, "source" | "size" | "computeTtlSeconds" | "durableVolume">,
+) {
+  return digest([
+    operation,
+    source.kind,
+    source.ref,
+    size,
+    computeTtlSeconds,
+    ...(durableVolume ? [durableVolume.name, durableVolume.mountPath] : []),
+  ]);
+}
+
 function conflict(message: string) {
   return refusal("conflict", message);
 }
@@ -312,14 +331,7 @@ export function createModalMachine(options: ModalMachineOptions) {
     )
       throw refusal("invalid_request", "Invalid Modal machine allocation.");
     if (durableVolume) validateDurableVolume(durableVolume);
-    const intent = digest([
-      operation,
-      source.kind,
-      source.ref,
-      size,
-      computeTtlSeconds,
-      ...(durableVolume ? [durableVolume.name, durableVolume.mountPath] : []),
-    ]);
+    const intent = modalAllocationIntent(operation, request);
     let entry = await journal.read(key(request));
     if (entry && entry.intent !== intent) throw conflict("Modal allocation intent differs from the original request.");
     let sandbox: Sandbox | undefined;
