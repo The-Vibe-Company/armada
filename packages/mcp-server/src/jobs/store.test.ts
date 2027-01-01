@@ -27,6 +27,7 @@ import {
   createSqlModalStore,
   type ModalMachineOptions,
   type ModalProvider,
+  modalAllocationIntent,
   modalDeploymentId,
   prepareFilesystemSnapshot,
   scopeKey,
@@ -50,6 +51,7 @@ import { launchRoute } from "../launch-control.ts";
 import { launchCredentials } from "../launch-credentials.ts";
 import { createLaunchCleanupJob, createLaunchResolver, resolveLaunchBinding } from "../machine-binding.ts";
 import { createModalLaunchAdmission } from "../modal-launch-admission.ts";
+import { modalPhysicalKey } from "../modal-launch-handoff.ts";
 import { controlRoutes } from "../modules.ts";
 import { ordinaryLaunchFingerprint } from "../ordinary-launch-receipts.ts";
 import { continueRequest } from "../request-observability.ts";
@@ -2500,12 +2502,12 @@ async function actorStop(mode: string) {
     const { allocation: p } = JSON.parse(await decryptSecret(saved!.payload_enc, key));
     const wrong =
       mode === "key"
-        ? ["ap-test", modalDeploymentId("main", PUBLIC_URL), id, 2]
-        : ["create", p.source.kind, p.source.ref, p.size, p.computeTtlSeconds, p.durableVolume.name, "/wrong"];
+        ? modalPhysicalKey("ap-test", modalDeploymentId("main", PUBLIC_URL), id, 2)
+        : modalAllocationIntent("create", { ...p, durableVolume: { ...p.durableVolume, mountPath: "/wrong" } });
     await db.query("update jobs set outcome=jsonb_set(outcome,$2::text[],to_jsonb($3::text)) where id=$1", [
       launch.jobId,
       mode === "key" ? "{modal_machine,key}" : "{modal_machine,entry,intent}",
-      hash(JSON.stringify(wrong)),
+      wrong,
     ]);
   }
   let interrupted = false;

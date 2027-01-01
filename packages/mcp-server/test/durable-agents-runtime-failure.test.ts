@@ -1,5 +1,4 @@
 import { expect, test } from "bun:test";
-import { createHash } from "node:crypto";
 import { durableAgentOperations as ops } from "@armada/core/contract";
 import { createSqlVaultStore, createTemplateService } from "@armada/core/server";
 import { createModalMachine, type ModalMachineOptions, modalDeploymentId, scopeKey } from "@armada/provider-modal";
@@ -12,6 +11,7 @@ import { DURABLE_WAKE, type Job, type JobKind, type JobResult } from "../src/job
 import { createStopJob } from "../src/jobs/stop.ts";
 import { createJobsStore } from "../src/jobs/store.ts";
 import { resolveStopBinding } from "../src/machine-binding.ts";
+import { modalPhysicalKey } from "../src/modal-launch-handoff.ts";
 import { recordRuntimeStartupFailure } from "../src/sandbox-lifecycle.ts";
 import { rowOnlyDatabase } from "./row-only-database.ts";
 import { bunLikeSql, ENCRYPTION_KEY, fakeBoat, harness, PUBLIC_URL } from "./support.ts";
@@ -75,10 +75,6 @@ async function setup() {
   const [healthy, broken] = [await golden("snap-healthy"), await golden("snap-broken")];
 
   const deploymentId = modalDeploymentId(binding.environment, PUBLIC_URL);
-  const machineKey = (sandboxId: string, generation: number) =>
-    createHash("sha256")
-      .update(JSON.stringify([binding.appId, deploymentId, sandboxId, generation]))
-      .digest("hex");
   const machines = new Map<string, { sandboxId: string; generation: number; exited: boolean }>();
   const modal = { terminations: 0, deletedVolumes: [] as string[] };
   const connect = (() => ({
@@ -92,7 +88,7 @@ async function setup() {
             armada_deployment: deploymentId,
             armada_sandbox: machine.sandboxId,
             armada_generation: String(machine.generation),
-            armada_machine_key: machineKey(machine.sandboxId, machine.generation),
+            armada_machine_key: modalPhysicalKey(binding.appId, deploymentId, machine.sandboxId, machine.generation),
           }),
           poll: async () => (machine.exited ? 0 : null),
           async terminate(options?: { wait?: boolean }) {
@@ -364,6 +360,10 @@ test("durable Modal stop refuses unavailable observation and a successor before 
     "update jobs set payload_enc=null, outcome=outcome #- '{modal_machine,entry,durableVolumeMountPath}' where kind='launch'",
     "update jobs set outcome=outcome #- '{modal_machine,entry,machineId}' where kind='launch'",
     "update jobs set outcome=outcome #- '{modal_machine,entry,durableVolume}' where kind='launch'",
+    "update jobs set outcome=outcome #- '{modal_machine,entry,intent}' where kind='launch'",
+    "update jobs set outcome=jsonb_set(outcome,'{modal_machine,entry,operation}','\"resume\"') where kind='launch'",
+    "update sandbox_source_snapshots set snapshot_id='replacement'",
+    `update jobs set outcome=jsonb_set(outcome,'{modal_machine,key}','"${modalPhysicalKey(binding.appId, "other", sandbox, 1)}"') where kind='launch'`,
     "update jobs set generation=generation+2 where kind='launch'",
     "delete from durable_agent_sandboxes",
     "update durable_agent_sandboxes set generation=generation+1",

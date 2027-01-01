@@ -3,7 +3,7 @@ import { isSandboxPlacementProvider, type SandboxPlacementProviderId, type Sql }
 import { capabilities, type MachineCapabilities } from "@armada/core/machine-capabilities";
 import { RUNTIME_STARTUP_FAILURES } from "@armada/core/runtime";
 import { decryptSecret } from "@armada/core/server";
-import { modalDeploymentId } from "@armada/provider-modal";
+import { modalAllocationIntent, modalDeploymentId } from "@armada/provider-modal";
 import { dockerMachineJobId, parseDockerHostJob } from "../../core/src/docker-host-job.ts";
 import type { SandboxView } from "./data.ts";
 import type { DockerDurableLaunchPayload } from "./docker-durable-admission.ts";
@@ -388,7 +388,7 @@ export interface StopBinding
   } | null;
   docker?: Awaited<ReturnType<typeof durableDockerTarget>>;
   ordinaryModal: boolean;
-  allocation: { id: string; generation: number; key: string; stopped: boolean } | null;
+  allocation: { id: string; generation: number; key: string; intent: string; stopped: boolean } | null;
   recordId: string;
   resuming: boolean;
   ownerIsMember: boolean;
@@ -431,6 +431,7 @@ export function sameStopTarget(bound: StopBinding, current: StopBinding) {
     bound.allocation?.id === current.allocation?.id &&
     bound.allocation?.generation === current.allocation?.generation &&
     bound.allocation?.key === current.allocation?.key &&
+    bound.allocation?.intent === current.allocation?.intent &&
     bound.host?.hostId === current.host?.hostId &&
     bound.host?.installationId === current.host?.installationId &&
     bound.host?.daemonGeneration === current.host?.daemonGeneration &&
@@ -501,6 +502,7 @@ async function readStopBinding(sql: Sql, job: Job, key: string, settling: boolea
            and not exists(select 1 from public.durable_agent_sandboxes newer
              where newer.actor_id=a.id and newer.generation>d.generation)) is true) end as actor,
        case when l.id is not null then jsonb_build_object('id',l.id,'generation',l.generation,
+         'intent',l.outcome#>>'{modal_machine,entry,intent}',
          'key',l.outcome#>>'{modal_machine,key}','stopped',l.outcome#>>'{modal_machine,entry,phase}'='stopped'
            and l.outcome#>>'{modal_machine,entry,retain}'='false') end as allocation,
        ${unresolvedResume("s")} as resuming,j.deadline_at,j.outcome->'modal_physical' as physical,
@@ -533,9 +535,10 @@ async function readStopBinding(sql: Sql, job: Job, key: string, settling: boolea
        and l.outcome#>>'{modal_machine,entry,durableVolume}'='ready'
        and l.outcome#>>'{modal_machine,entry,operation}'='create'
        and l.outcome#>>'{modal_machine,entry,phase}' in ('allocated','stopping','stopped')
-       and ((l.outcome#>'{modal_machine,entry,durableVolumeMountPath}' is null and l.request_digest=s.id::text
-         and l.generation=1 and not exists(select 1 from public.jobs duplicate
-           where duplicate.kind='launch' and duplicate.sandbox_id=s.id and duplicate.id<>l.id))
+       and l.generation=1 and l.request_digest=s.id::text
+       and not exists(select 1 from public.jobs duplicate
+         where duplicate.kind='launch' and duplicate.sandbox_id=s.id and duplicate.id<>l.id)
+       and (l.outcome#>'{modal_machine,entry,durableVolumeMountPath}' is null
          or l.outcome#>>'{modal_machine,entry,durableVolumeMountPath}'=a.state_dir)
      left join public.sandbox_source_snapshots snap on l.id is not null and snap.sandbox_id=s.id
      left join public.goldens g on l.id is not null and g.id=s.golden_id and g.org_id=s.org_id and g.provider=s.provider
@@ -574,6 +577,7 @@ async function readStopBinding(sql: Sql, job: Job, key: string, settling: boolea
     if (
       durableActor.actorId !== actor.id ||
       modalPhysicalKey(modal.appId, deployment, sandboxId, allocation.generation) !== allocation.key ||
+      modalAllocationIntent("create", { ...plan, durableVolume: plan.durableVolume }) !== allocation.intent ||
       durableActor.stateDir !== actor.mountPath ||
       durableActor.actorToken !== token(key, { id: actor.id, orgId: row.org_id }, actor.generation) ||
       hash(token(key, { id: actor.id, orgId: row.org_id }, actor.currentGeneration)) !== row.actor_token_hash ||
