@@ -1,6 +1,6 @@
 import { afterEach, expect, mock, spyOn, test } from "bun:test";
 import { MODEL_CATALOG, promptFailureReason, turnModelEvidence } from "@armada/core";
-import type { SandboxStatus } from "@armada/core/contract";
+import { type SandboxStatus, sandboxOperations } from "@armada/core/contract";
 import { AppRouterContext, type AppRouterInstance } from "next/dist/shared/lib/app-router-context.shared-runtime";
 import { PathnameContext, SearchParamsContext } from "next/dist/shared/lib/hooks-client-context.shared-runtime";
 import { useContext, useEffect } from "react";
@@ -14,6 +14,7 @@ import { clearChatCache, deleteChatCache, getChatDraft, setChatCache, setChatDra
 import { drivingFailureMessage, SEND_KEY_FIELD, STEER_NO_RUNNING_TURN } from "@/lib/composer";
 import * as dockerHosts from "@/lib/data/docker-hosts";
 import * as providerSetup from "@/lib/data/provider-setup";
+import { readSandboxConversation } from "@/lib/data/sandbox-conversation";
 import * as sandboxInventory from "@/lib/data/sandbox-inventory";
 import * as sandboxesData from "@/lib/data/sandboxes";
 import * as selectedOrg from "@/lib/data/selected-org";
@@ -651,6 +652,7 @@ function chatTree(
   initialStatus: "ready" | "running",
   routerOverride: AppRouterInstance,
   currentConversation: string | null = "c1",
+  harness: "claude" | "codex" = "claude",
 ) {
   return (
     <AppRouterContext.Provider value={routerOverride}>
@@ -665,7 +667,7 @@ function chatTree(
           currentConversation={currentConversation ?? undefined}
           initialStatus={initialStatus}
           live
-          harness="claude"
+          harness={harness}
           catalog={MODEL_CATALOG}
           launchedModel={null}
           configured
@@ -968,6 +970,7 @@ function replayComposer(renderer: ReactTestRenderer) {
   const field = () => renderer.root.findByType("textarea").props;
   return {
     field,
+    enter: () => act(async () => field().onKeyDown({ key: "Enter", preventDefault: noop })),
     edit: (value: string) => act(async () => field().onChange({ target: { value } })),
     send: () =>
       act(async () => {
@@ -980,20 +983,39 @@ function replayComposer(renderer: ReactTestRenderer) {
   };
 }
 
-function installReplayAction() {
+function installReplayAction(provider: "docker" | "modal" = "docker") {
   const sendAction = sandboxActions.sendToSandbox;
+  const steerAction = sandboxActions.steerSandbox;
   /* oxlint-disable landmines-testing/no-test-doubles -- Supply the hidden sandbox input and viewer context for the real action in the DOM-free renderer. */
   spyOn(sandboxActions, "sendToSandbox").mockImplementation((prev, data) => {
     data.set("sandbox", replaySandbox);
     return sendAction(prev, data);
   });
+  spyOn(sandboxActions, "steerSandbox").mockImplementation((prev, data) => {
+    data.set("sandbox", replaySandbox);
+    return steerAction(prev, data);
+  });
   spyOn(viewer, "requireViewer").mockResolvedValue({ id: "owner", email: "owner@example.test", token: "viewer" });
   spyOn(env, "mcpUrl").mockReturnValue("https://dashboard.test");
-  spyOn(supabase, "createClient").mockResolvedValue({} as supabase.Supabase);
+  spyOn(viewer, "readViewer").mockResolvedValue({ id: "owner", email: "owner@example.test", token: "viewer" });
+  spyOn(selectedOrg, "selectedOrganization").mockResolvedValue({
+    org: { id: "org-1", name: "Org", created_at: "2026-01-01" },
+    role: "admin",
+  });
+  const query = {
+    select: () => query,
+    eq: () => query,
+    maybeSingle: async () => ({ data: { provider, runtime_transport: "dialout", harness: "codex", status: "ready" } }),
+  };
+  spyOn(supabase, "createClient").mockResolvedValue({
+    from: () => query,
+    rpc: async () => ({ data: "ready" }),
+  } as unknown as supabase.Supabase);
   spyOn(sandboxesData, "getSandbox").mockResolvedValue({
     id: replaySandbox,
     owner_id: "owner",
-    provider: "docker",
+    provider,
+    runtime_transport: "dialout",
     durableBacking: "ordinary",
   } as sandboxesData.SandboxDetail);
   /* oxlint-enable landmines-testing/no-test-doubles */
@@ -1060,6 +1082,313 @@ test.each(["history first", "refusal first", "edited after refusal", "different 
 const expired = "Queued prompt could not start before its dispatch budget expired.";
 const uncertain = "Dispatch outcome uncertain; inspect sandbox history before resending.";
 
+function dockerReads(failLogs = false) {
+  const cursors: (string | null)[] = [];
+  const targets: string[] = [];
+  const live: { prompt?: SandboxStatus["prompt"]; events: ReturnType<typeof promptEvent>[] } = { events: [] };
+  const receipt: { prompt: SandboxStatus["prompt"]; statusMessage: string | null } = {
+    prompt: null,
+    statusMessage: null,
+  };
+  async function read(input: RequestInfo | URL, init?: RequestInit) {
+    const url = new URL(String(input));
+    const metadata = {
+      status: "ready",
+      statusMessage: receipt.statusMessage,
+      prompt: sandboxOperations.sandboxStatus.output.shape.prompt.parse(receipt.prompt),
+    };
+    if (url.pathname.endsWith("/sandbox/status")) {
+      targets.push(JSON.parse(String(init?.body)).prompt_id);
+      return Response.json(metadata);
+    }
+    if (url.pathname.endsWith("/logs/read")) {
+      const cursor = JSON.parse(String(init?.body)).cursor ?? null;
+      cursors.push(cursor);
+      if (failLogs && receipt.prompt) return new Response(null, { status: 502 });
+      const threadStatus =
+        live.prompt !== undefined
+          ? { status: live.prompt ? "running" : "ready", statusMessage: null, prompt: live.prompt }
+          : receipt.statusMessage
+            ? { status: "ready", statusMessage: null, prompt: null }
+            : metadata;
+      return Response.json({
+        threadStatus,
+        cursor: cursor ?? `ar1_${replaySandbox}_0`,
+        olderCursor: cursor === "start" ? "earlier" : "start",
+        hasMore: !cursor,
+        events: live.events,
+      });
+    }
+    const { body, status } = await readSandboxConversation(
+      replaySandbox,
+      url.searchParams.get("cursor"),
+      url.pathname.endsWith("/history") ? "history" : "follow",
+      url.searchParams.get("pending"),
+    );
+    return Response.json(body, { status });
+  }
+  return { read, receipt, cursors, targets, live };
+}
+
+const dispatchPending = "Prompt dispatch is pending; inspect status before sending another request.";
+const phaseFailure = promptFailureReason("turn_start_failed:turn_start");
+
+test.each([
+  ["recorded", "finished", "enter"],
+  ["recorded", "interrupted", "send"],
+  ["recorded", "failed", "older"],
+  ["other", "finished", "send"],
+  ["pending", "finished", "enter"],
+  ["recorded", "different", "send"],
+  ["pending", "failed", "enter"],
+  ["finished", "other", "send"],
+  ["recorded", "other", "enter"],
+  ["recorded", "uncertain", "send"],
+  ["rejected", "finished", "enter"],
+] as const)("Docker reconciles targeted %s and live %s on %s", async (target, thread, action) => {
+  const { read, receipt, live, targets, cursors } = dockerReads();
+  const keys: string[] = [];
+  const { documentEvents } = installDom(async (input, init) => {
+    if (!String(input).endsWith("/sandbox/send")) return read(input, init);
+    keys.push(JSON.parse(String(init?.body)).request_id);
+    if (keys.length === 2) return Response.json({ error: "temporarily_unavailable" }, { status: 503 });
+    throw new TypeError("lost reply");
+  });
+  installReplayAction();
+  const streams = installChatStreams();
+  let renderer!: ReactTestRenderer;
+  try {
+    await act(async () => {
+      renderer = mountChat(replaySandbox, "ready", router, (el) => (el.type === "form" ? {} : null));
+    });
+    await act(async () => streams[0]!.onopen!());
+    const { edit, field, enter, send } = replayComposer(renderer);
+    await edit("Continue");
+    await enter();
+    const first = keys[0]!;
+    await edit("Continue");
+    await enter();
+    expect(keys).toEqual([first, first]);
+    expect(field().value).toBe("Continue");
+    await act(async () => {
+      const event = { ...promptEvent("native", "finished"), id: "1" };
+      streams[0]!.onmessage!({
+        lastEventId: "1",
+        data: JSON.stringify({ id: "1", sandboxId: replaySandbox, sequence: "1", kind: "runtime_event", event }),
+      });
+    });
+    const matching = { promptId: first, conversationId: "c1", reason: null };
+    const other = { ...matching, promptId: "other", state: "running" } as const;
+    if (target === "recorded")
+      receipt.statusMessage = "Live details did not answer within 2 seconds; showing recorded state.";
+    if (target === "other") receipt.prompt = other;
+    if (target === "finished") receipt.prompt = { ...matching, state: "finished" };
+    if (target === "pending") {
+      receipt.statusMessage = dispatchPending;
+      receipt.prompt = { ...matching, state: "running", reason: dispatchPending };
+    }
+    if (target === "rejected") {
+      receipt.statusMessage = expired;
+      receipt.prompt = { ...matching, state: "failed", reason: expired };
+    }
+    live.prompt =
+      thread === "different"
+        ? { ...other, state: "finished" }
+        : thread === "other"
+          ? other
+          : thread === "uncertain"
+            ? { ...matching, state: "failed", reason: uncertain }
+            : { ...matching, state: thread, reason: thread === "failed" ? phaseFailure : null };
+    await act(async () => {
+      if (action === "older")
+        await renderer.root
+          .findAllByType("button")
+          .find((b) => b.children.includes("Load older messages"))!
+          .props.onClick();
+      else documentEvents.dispatchEvent(new Event("visibilitychange"));
+    });
+    expect(targets).toEqual([first]);
+    expect(cursors).toEqual([null, `ar1_${replaySandbox}_0`, action === "older" ? "start" : `ar1_${replaySandbox}_1`]);
+    const unresolved =
+      thread === "different" ||
+      target === "rejected" ||
+      thread === "uncertain" ||
+      (target === "recorded" && thread === "other");
+    expect(JSON.stringify(renderer.toJSON()).includes("Armada could not accept your message")).toBe(unresolved);
+    expect(field().value).toBe(unresolved ? "Continue" : "");
+    expect(renderer.root.findAllByProps({ title: "Interrupt · Esc" }).length > 0).toBe(thread === "other");
+    await edit("Continue");
+    if (action === "enter") await enter();
+    else await send();
+    expect(keys).toHaveLength(3);
+    expect(keys[2] === first).toBe(unresolved);
+  } finally {
+    mock.restore();
+    await act(async () => renderer?.unmount());
+  }
+});
+
+test.each(["accepted", "lost", "rate limit", "queue", "different"])(
+  "Docker and dialout retain applicable targeted diagnostics (%s)",
+  async (scenario) => {
+    const { read, receipt, live, targets } = dockerReads();
+    const waiting = "Prompt accepted; waiting for the current sandbox turn or dispatch to finish.";
+    const queue = scenario === "queue";
+    const rate = scenario === "rate limit";
+    const rateLimit = {
+      message: "Waiting for quota",
+      retryCount: 1,
+      totalWaitMs: 1000,
+      delayMs: 1000,
+      retryAt: 2000,
+      waiting: true,
+    };
+    const different = queue || scenario === "different";
+    let key = "";
+    const { documentEvents } = installDom(async (input, init) => {
+      if (!String(input).endsWith("/sandbox/send")) return read(input, init);
+      key = JSON.parse(String(init?.body)).request_id;
+      const prompt = { promptId: key, conversationId: "c1", reason: null, state: "finished" } as const;
+      live.prompt = {
+        ...prompt,
+        promptId: different ? "other" : key,
+        state: different || rate ? "running" : "finished",
+      };
+      receipt.statusMessage = queue ? waiting : null;
+      if (queue) receipt.prompt = { ...prompt, state: "running", reason: waiting };
+      else if (rate) receipt.prompt = { ...prompt, state: "running", rateLimit };
+      else
+        receipt.prompt = {
+          ...prompt,
+          state: "failed",
+          requestedModel: "requested",
+          observedModel: "actual",
+          reason: "model_selection_mismatch",
+          modelSelectionReason: "model_selection_mismatch",
+          modelSelectionMessage: "Mismatch",
+        };
+      if (scenario === "lost") throw new TypeError("lost reply");
+      return Response.json({ ...prompt, id: replaySandbox, requestId: key, status: "queued" });
+    });
+    installReplayAction(queue ? "docker" : "modal");
+    const streams = installChatStreams();
+    let renderer!: ReactTestRenderer;
+    try {
+      await act(async () => {
+        renderer = mountChat(replaySandbox, "ready", router, (el) => (el.type === "form" ? {} : null));
+      });
+      await act(async () => streams[0]!.onopen!());
+      const { edit, send } = replayComposer(renderer);
+      await edit("Continue");
+      await send();
+      if (scenario === "lost")
+        await act(async () => {
+          documentEvents.dispatchEvent(new Event("visibilitychange"));
+        });
+      expect(targets.filter(Boolean)).toEqual([key]);
+      const page = JSON.stringify(renderer.toJSON());
+      expect(page.includes("The agent used a different model")).toBe(!different && !rate);
+      expect(page.includes("Waiting for quota")).toBe(rate);
+      expect(page.includes(waiting)).toBe(queue);
+      expect(renderer.root.findAllByProps({ title: "Interrupt · Esc" }).length > 0).toBe(different || rate);
+    } finally {
+      mock.restore();
+      await act(async () => renderer?.unmount());
+    }
+  },
+);
+
+test.each([
+  [dispatchPending, "idle", "retry", "enter"],
+  [dispatchPending, "idle", "retry", "send"],
+  [dispatchPending, "idle", "edited", "enter"],
+  [dispatchPending, "active", "retry", "enter"],
+  [dispatchPending, "active", "edited", "enter"],
+  ["Dispatch cancelled by confirmed stop.", "active", "edited", "enter"],
+  [uncertain, "active", "edited", "enter"],
+  [phaseFailure, "active", "edited", "enter"],
+  [uncertain, "metadata", "edited", "enter"],
+  [uncertain, "active", "retry", "send"],
+  [phaseFailure, "active", "edited", "send"],
+] as const)("Docker receipt %s keeps %s controls for %s draft via %s", async (reason, activity, draft, action) => {
+  const { read, receipt, targets, live, cursors } = dockerReads();
+  const calls: string[] = [];
+  const { documentEvents } = installDom(async (input, init) => {
+    if (String(input).endsWith("/sandbox/send")) {
+      calls.push(JSON.parse(String(init?.body)).request_id);
+      if (calls.length === 2) return Response.json({ error: "temporarily_unavailable" }, { status: 503 });
+      throw new TypeError("lost reply");
+    }
+    if (String(input).endsWith("/sandbox/steer")) {
+      calls.push("steer:" + JSON.parse(String(init?.body)).text);
+      return Response.json({
+        id: replaySandbox,
+        promptId: "other",
+        conversationId: "c1",
+        delivery: "restart",
+        mode: null,
+      });
+    }
+    return read(input, init);
+  });
+  installReplayAction();
+  const tree = () => chatTree(replaySandbox, "ready", router, "c1", "codex");
+  let renderer!: ReactTestRenderer;
+  try {
+    await act(async () => {
+      renderer = create(tree(), { createNodeMock: (el) => (el.type === "form" ? {} : null) });
+    });
+    const { edit, field, enter, send } = replayComposer(renderer);
+    await edit("Continue");
+    await enter();
+    const first = calls[0]!;
+    await edit("Continue");
+    await enter();
+    expect(first).toMatch(/^[0-9a-f-]{36}$/);
+    expect(calls).toEqual([first, first]);
+    expect(field().value).toBe("Continue");
+    if (draft === "edited") await edit("Adjust");
+    const running = activity !== "idle";
+    live.prompt = running ? { promptId: "other", conversationId: "c1", state: "running", reason: null } : null;
+    if (activity === "active") live.events.push({ ...promptEvent("other"), text: "Other work" });
+    receipt.statusMessage = reason === phaseFailure ? null : reason;
+    receipt.prompt = {
+      promptId: first,
+      conversationId: "c1",
+      state: reason === dispatchPending ? "running" : "failed",
+      reason,
+    };
+    await act(async () => {
+      documentEvents.dispatchEvent(new Event("visibilitychange"));
+    });
+    await act(async () => renderer.update(tree()));
+    expect(cursors).toEqual([null, `ar1_${replaySandbox}_0`]);
+    expect(targets).toEqual([first]);
+    expect(field().value).toBe(draft === "edited" ? "Adjust" : "Continue");
+    const buttons = renderer.root.findAllByType("button").map(({ props }) => props);
+    const steer = buttons.some((props) => props["aria-label"] === "Steer (restarts turn)" && !props.disabled);
+    const interrupt = buttons.some((props) => props.title === "Interrupt · Esc" && !props.disabled);
+    if (action === "send") await send();
+    else await enter();
+    expect(calls).toHaveLength(3);
+    if (draft === "retry") expect(calls[2]).toBe(first);
+    else if (running && action === "enter") expect(calls[2]).toBe("steer:Adjust");
+    else {
+      expect(calls[2]).toMatch(/^[0-9a-f-]{36}$/);
+      expect(calls[2]).not.toBe(first);
+    }
+    expect({ steer, interrupt }).toEqual({ steer: running, interrupt: running });
+    if (running && action === "enter" && draft === "edited") {
+      await edit("Continue");
+      await enter();
+      expect(calls[3]).toBe(reason === phaseFailure ? "steer:Continue" : first);
+    }
+  } finally {
+    mock.restore();
+    await act(async () => renderer?.unmount());
+  }
+});
+
 test.each([
   [expired, true],
   ["The account API budget has been reached. It resets at 2027-01-02T00:00:00.000Z.", true],
@@ -1076,16 +1405,9 @@ test.each([
   [expired + " " + uncertain, false],
 ] as const)("SandboxChat reconciles lost admission with queue failure %s", async (reason, rejected) => {
   const keys: string[] = [];
-  let prompt: SandboxStatus["prompt"] = null;
+  const { read, receipt, targets } = dockerReads();
   const { documentEvents } = installDom(async (input, init) => {
-    if (!String(input).endsWith("/sandbox/send"))
-      return Response.json({
-        status: "ready",
-        statusMessage: prompt?.reason ?? null,
-        prompt,
-        events: [],
-        hasMore: false,
-      });
+    if (!String(input).endsWith("/sandbox/send")) return read(input, init);
     keys.push(JSON.parse(String(init?.body)).request_id);
     throw new TypeError("lost reply");
   });
@@ -1100,16 +1422,22 @@ test.each([
     await send();
     const first = keys[0]!;
     await act(async () => {
-      prompt = { promptId: first, conversationId: "c1", state: "failed", reason };
+      receipt.statusMessage = reason;
+      receipt.prompt = { promptId: first, conversationId: "c1", state: "failed", reason };
       documentEvents.dispatchEvent(new Event("visibilitychange"));
     });
     expect(JSON.stringify(renderer.toJSON())).not.toContain("Sent.");
     const draft = field().value;
+    expect(targets).toEqual([first]);
+    await act(async () => {
+      documentEvents.dispatchEvent(new Event("visibilitychange"));
+    });
     await edit("Continue");
     await send();
     expect(keys).toHaveLength(2);
     expect(keys[1] !== first).toBe(rejected);
     expect(draft).toBe(rejected ? "Continue" : "");
+    expect(targets).toEqual(rejected ? [first] : [first, first]);
   } finally {
     mock.restore();
     await act(async () => renderer?.unmount());
@@ -1121,6 +1449,14 @@ test.each([
   "older",
   "late refusal",
   "host",
+  "phase",
+  "phase before refusal",
+  "phase edited",
+  "phase other id",
+  "phase lookalike",
+  "older expiry",
+  "older phase",
+  "expiry with failed logs",
   "model mismatch",
   "edited",
   "other id",
@@ -1133,28 +1469,17 @@ test.each([
   const keys: string[] = [];
   const delayed = Promise.withResolvers<Response>();
   const prefix = `ar1_${replaySandbox}_`;
-  let prompt: SandboxStatus["prompt"] = null;
-  let statusMessage: string | null = null;
-  const cursors: (string | null)[] = [];
+  const { read, receipt, cursors, targets } = dockerReads(scenario === "expiry with failed logs");
+  const phase = scenario.includes("phase");
+  const host = phase || scenario === "host";
+  const nativeReason = phase ? "turn_start_failed:turn_start" : "harness_failed";
   const { documentEvents } = installDom(async (input, init) => {
     if (String(input).endsWith("/sandbox/send")) {
       keys.push(JSON.parse(String(init?.body)).request_id);
       if (keys.length === 2) return delayed.promise;
       throw new TypeError("lost reply");
     }
-    const cursor = new URL(String(input)).searchParams.get("cursor");
-    cursors.push(cursor);
-    const older = cursor === "start";
-    return Response.json({
-      status: "ready",
-      statusMessage,
-      prompt,
-      backward: !cursor || older,
-      cursor: cursor ?? prefix + "0",
-      olderCursor: older ? "earlier" : "start",
-      hasMore: !cursor,
-      events: older ? [promptEvent("other", "finished")] : [],
-    });
+    return read(input, init);
   });
   installReplayAction();
   const streams = installChatStreams();
@@ -1173,13 +1498,13 @@ test.each([
     expect(keys).toEqual([first, first]);
     const refusal = () =>
       act(async () => delayed.resolve(Response.json({ error: "temporarily_unavailable" }, { status: 503 })));
-    const late = scenario === "late refusal" || scenario === "expired";
+    const late = scenario === "phase before refusal" || scenario === "late refusal" || scenario === "expired";
     const guidance = "Armada could not accept your message. Try again in a few seconds.";
     if (!late) {
       await refusal();
       expect(JSON.stringify(renderer.toJSON())).toContain(guidance);
     }
-    const edited = scenario === "edited" || scenario === "edited before expiry";
+    const edited = scenario === "phase edited" || scenario === "edited" || scenario === "edited before expiry";
     if (edited) await edit("Next");
     await act(async () => {
       for (const [index, status] of ["queued", "running", "failed"].entries()) {
@@ -1187,7 +1512,7 @@ test.each([
         const event = {
           ...promptEvent("native", status),
           id,
-          ...(status === "failed" ? { reason: "harness_failed" } : {}),
+          ...(status === "failed" ? { reason: nativeReason } : {}),
         };
         streams[0]!.onmessage!({
           lastEventId: id,
@@ -1195,15 +1520,27 @@ test.each([
         });
       }
     });
-    const rejected = scenario === "expired" || scenario === "late expiry" || scenario === "edited before expiry";
-    const unresolved = scenario === "uncertain" || scenario === "other id" || scenario === "missing evidence";
-    statusMessage = rejected ? expired : scenario === "uncertain" ? uncertain : null;
-    prompt = {
-      promptId: scenario === "other id" ? "other" : first,
-      conversationId: statusMessage || scenario === "host" ? "c1" : null,
+    const rejected =
+      scenario === "expiry with failed logs" ||
+      scenario === "older expiry" ||
+      scenario === "expired" ||
+      scenario === "late expiry" ||
+      scenario === "edited before expiry";
+    const other = scenario === "other id" || scenario === "phase other id";
+    const unresolved =
+      scenario === "phase lookalike" || other || scenario === "uncertain" || scenario === "missing evidence";
+    const statusMessage = rejected ? expired : scenario === "uncertain" ? uncertain : null;
+    receipt.statusMessage = statusMessage;
+    receipt.prompt = {
+      promptId: other ? "native" : first,
+      conversationId: statusMessage || host ? "c1" : null,
       state: "failed",
-      reason: statusMessage ?? (scenario === "missing evidence" ? null : promptFailureReason("harness_failed")),
-      ...(statusMessage || scenario === "host" || scenario === "missing evidence"
+      reason:
+        statusMessage ??
+        (scenario === "missing evidence"
+          ? null
+          : promptFailureReason(nativeReason) + (scenario === "phase lookalike" ? " Extra." : "")),
+      ...(statusMessage || host || scenario === "missing evidence"
         ? {}
         : {
             rateLimit: null,
@@ -1211,8 +1548,8 @@ test.each([
           }),
     };
     if (scenario === "model mismatch") {
-      prompt = {
-        ...prompt,
+      receipt.prompt = {
+        ...receipt.prompt,
         reason: "model_selection_mismatch",
         ...turnModelEvidence(
           [
@@ -1230,17 +1567,17 @@ test.each([
           { promptId: "native", requestedModel: "requested", complete: true },
         ),
       };
-      expect(prompt.modelSelectionReason).toBe("model_selection_mismatch");
+      expect(receipt.prompt.modelSelectionReason).toBe("model_selection_mismatch");
     }
     await act(async () => {
-      if (scenario === "older")
+      if (scenario.startsWith("older"))
         await renderer.root
           .findAllByType("button")
           .find((b) => b.children.includes("Load older messages"))!
           .props.onClick();
       else documentEvents.dispatchEvent(new Event("visibilitychange"));
     });
-    expect(cursors.at(-1)).toBe(scenario === "older" ? "start" : prefix + "3");
+    expect(cursors.at(-1)).toBe(scenario.startsWith("older") ? "start" : prefix + "3");
     if (late) await refusal();
     const expected = edited ? "Next" : unresolved || rejected ? "Continue" : "";
     expect(field().value).toBe(expected);
@@ -1252,6 +1589,7 @@ test.each([
     await send();
     expect(keys).toHaveLength(3);
     expect(keys[2] === first).toBe(unresolved);
+    expect(targets).toEqual([first]);
   } finally {
     mock.restore();
     await act(async () => renderer?.unmount());
