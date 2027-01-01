@@ -369,7 +369,8 @@ test("direct runtime send requires a complete receipt for the requested turn", a
       const invalidSend = mock(async () => result as Awaited<ReturnType<typeof f.send>>);
       const damaged = { ...context, runtimeSend: invalidSend };
       await expect(callRestSend(damaged, turn)).rejects.toMatchObject({ code: "internal", status: 503, message });
-      expect(invalidSend.mock.calls).toEqual([[f.caller, turn]]);
+      expect(invalidSend).toHaveBeenCalledTimes(1);
+      expect(invalidSend).toHaveBeenCalledWith(f.caller, turn);
     }
     expect(runtimeSend).toHaveBeenCalledTimes(1);
     expect((await f.sql.query("select request_id from account_turn_queue")).rows).toEqual([]);

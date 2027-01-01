@@ -1,6 +1,7 @@
 import { API_FAILURE_STATUS, type CredentialKind, type Harness } from "@armada/core";
 import { sandboxOperations } from "@armada/core/contract";
 import {
+  ACCOUNT_ACTIVE_WORK_PREDICATE,
   decryptSecret,
   encryptSecret,
   failureDiagnostic,
@@ -413,7 +414,7 @@ async function admitAccountTurn(
     .catch((error: unknown) => {
       const lockError = error as { errno?: string; code?: string } | null;
       if (error instanceof TurnAdmissionLeaseLost) return null;
-      // An exhausted claim would fail the receipt on null. Leave an uninspected turn to the jobs owner.
+      // WARNING: Returning null on contention lets an exhausted claim fail an uninspected receipt.
       if (!claim.reconcileOnly && (lockError?.errno ?? lockError?.code) === "55P03") return null;
       throw error;
     });
@@ -509,6 +510,10 @@ export function publishAccountTurnReceipt(tx: Sql, sandboxId: string, requestId:
         where sandbox_id=$1 and request_id=$2 and state='dispatching' returning sandbox_id,account_id,native_prompt_id)
       delete from public.account_agent_reservations r using admitted a where r.sandbox_id=a.sandbox_id and r.account_id=a.account_id
         and not exists(select 1 from public.sandboxes s where s.id=a.sandbox_id and s.status='running'
+          -- Ordinary runtime idle can settle without a status write when the task was never published.
+          -- Once execution evidence owns the charge, a retained reservation would outlive that turn.
+          and not ((s.boat_runtime is true or s.runtime_transport is not distinct from 'dialout')
+            and (${ACCOUNT_ACTIVE_WORK_PREDICATE}))
           and s.activity_lease_id is null and a.native_prompt_id is not null and s.task_prompt_id is distinct from a.native_prompt_id
           and not exists(select 1 from public.runtime_idle_turns t where t.sandbox_id=s.id and t.prompt_id=a.native_prompt_id and t.settled))
         and not exists(select 1 from public.account_turn_queue other where other.sandbox_id=a.sandbox_id and other.request_id<>$2 and other.state='dispatching')`,
