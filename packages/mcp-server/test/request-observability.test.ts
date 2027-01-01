@@ -1,4 +1,5 @@
 import { describe, expect, jest, spyOn, test } from "bun:test";
+import type { Sql } from "@armada/core";
 import { decryptSecret } from "@armada/core/server";
 import { carryPausedTurns } from "../src/account-template-pause.ts";
 import { createTurnDispatchJob } from "../src/account-turn-dispatch.ts";
@@ -12,6 +13,7 @@ import { createJobsRunner, type Job } from "../src/jobs/runner.ts";
 import { createJobsStore } from "../src/jobs/store.ts";
 import { continueRequest, observeProvider, observeProviderCall, observeRequest } from "../src/request-observability.ts";
 import { type ControlRoutes, defineRoutes, registerRoutes } from "../src/routes.ts";
+import { runtimeTransaction, scopedRuntimeSql } from "../src/runtime-enrolment.ts";
 import { transitionSandbox } from "../src/sandbox-lifecycle.ts";
 import { controlMountModule } from "../src/server-mounts.ts";
 import { registerServer } from "../src/server-registration.ts";
@@ -372,6 +374,63 @@ describe("accepted operation correlation", () => {
     },
   );
 
+  test.each(["savepoint", "outer", "commit"] as const)(
+    "nested turn settlement follows its transaction (%s)",
+    async (end) => {
+      const { sql, id, send } = await turnFixture();
+      expect((await send()).status).toBe(202);
+      await sql.query("delete from account_turn_queue where sandbox_id=$1", [id]);
+      const lines: string[] = [];
+      const log = throwingSink(lines);
+      const read = async (db: Sql) =>
+        (await db.query("select state,lease_epoch::text epoch from jobs where sandbox_id=$1", [id])).rows;
+      const outer = sql.transaction!(async (tx) => {
+        await tx.query("savepoint claim_turn");
+        const scoped = scopedRuntimeSql(end === "outer" ? runtimeTransaction(tx) : tx);
+        if (end === "outer")
+          scoped.transaction = async () => {
+            await tx.query("savepoint receipt_lock");
+            try {
+              await tx.query("do $$ begin raise lock_not_available; end $$");
+              throw new Error("expected lock failure");
+            } catch (error) {
+              await tx.query("rollback to savepoint receipt_lock");
+              throw error;
+            }
+          };
+        const runner = createJobsRunner(
+          createJobsStore(scoped, ENCRYPTION_KEY),
+          {
+            turn_dispatch: {
+              concurrency: 1,
+              async run() {
+                throw new Error("unexpected dispatch");
+              },
+            },
+          },
+          log,
+          () => () => {},
+          log,
+        );
+        expect(await runner.reconcileOne(new AbortController().signal)).toBe(true);
+        await runner.drain();
+        expect(await read(tx)).toEqual([{ state: end === "outer" ? "queued" : "done", epoch: "1" }]);
+        if (end === "outer") throw new Error("outer rollback");
+        if (end === "savepoint") await tx.query("rollback to savepoint claim_turn");
+        await tx.query("release savepoint claim_turn");
+        expect(lines.map((line) => JSON.parse(line).event)).toEqual(["job_attempt"]);
+      });
+      if (end === "outer") await expect(outer).rejects.toThrow("outer rollback");
+      else await outer;
+      expect(await read(sql)).toEqual([
+        end === "commit" ? { state: "done", epoch: "1" } : { state: "queued", epoch: "0" },
+      ]);
+      expect(lines.map((line) => JSON.parse(line).event)).toEqual(
+        end === "commit" ? ["job_attempt", "job_committed"] : ["job_attempt"],
+      );
+    },
+  );
+
   test.each(["admitted", "failed", "lost", "rollback"] as const)(
     "a replacement observes the fenced receipt settlement (%s)",
     async (scenario) => {
@@ -617,6 +676,46 @@ describe("accepted operation correlation", () => {
       );
     },
   );
+
+  test("a scoped completion rolled back before the runner observes it stays unconfirmed", async () => {
+    const { db, people } = await database();
+    const sql = bunLikeSql(db);
+    const id = await createJobsStore(sql).enqueue("webhook", null, null, "nested", null, {
+      orgId: people.org,
+      maxAttempts: 2,
+    });
+    const lines: string[] = [];
+    const log = throwingSink(lines);
+    await sql.transaction!(async (tx) => {
+      const store = createJobsStore(scopedRuntimeSql(tx));
+      const runner = createJobsRunner(
+        {
+          ...store,
+          async complete(...args) {
+            await tx.query("savepoint delivery");
+            const completed = await store.complete(...args);
+            await tx.query("rollback to savepoint delivery");
+            return completed;
+          },
+        },
+        {
+          webhook: {
+            concurrency: 1,
+            async run() {
+              return { status: "done" };
+            },
+          },
+        },
+        log,
+        () => () => {},
+        log,
+      );
+      expect(await runner.reconcileOne(new AbortController().signal)).toBe(true);
+      await runner.drain();
+    });
+    expect((await sql.query("select state from jobs where id=$1", [id])).rows).toEqual([{ state: "leased" }]);
+    expect(lines.map((line) => JSON.parse(line).event)).toEqual(["job_attempt"]);
+  });
 
   test("an aborted webhook claim remains leased until takeover and records only interruption", async () => {
     const { db, people } = await database();

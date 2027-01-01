@@ -68,7 +68,7 @@ export function recordJobAdmission(db: Sql, operationId: string, generation: num
 }
 
 type TurnOutcome = "admitted" | "deferred" | "denied" | "uncertain";
-type JobCommit = { pending?: Sql };
+type JobCommit = { pending?: { write?: () => void } };
 
 export type ClaimSettlement = JobCommit & {
   generation?: string;
@@ -121,10 +121,12 @@ export function noteTurnOutcome(outcome: TurnOutcome) {
 export function trackJobCommit(tx: Sql, target: JobCommit | undefined = attempts.getStore()) {
   if (!target) return;
   // WARNING: A scoped transaction can return before its outer owner commits or rolls back.
+  const pending: NonNullable<JobCommit["pending"]> = {};
   const confirm = () => {
     delete target.pending;
+    pending.write?.();
   };
-  if (deferTransactionLog(tx, confirm)) target.pending = tx;
+  if (deferTransactionLog(tx, confirm)) target.pending = pending;
 }
 
 export function recordJobOutcome(
@@ -148,7 +150,8 @@ export function recordJobOutcome(
         }),
       );
     });
-  if (!committed || !pending || !deferTransactionLog(pending, write)) write();
+  if (committed && pending) pending.write = write;
+  else write();
 }
 
 /**

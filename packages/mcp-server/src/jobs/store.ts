@@ -633,7 +633,6 @@ export function createJobsStore(sql: Sql, encryptionKey?: string) {
              where ${fence} and (j.generation = $4 or $5::boolean) returning j.id`,
             [...claim, retiring],
           );
-          // A carried turn can miss the generation fence while still leased. Let inspect decide ownership.
           if (!rows.length) return { job };
           if (!receipt) return { job, settlement: settled({ outcome: "done" }) };
           const turnOutcome = receipt.state === "admitted" ? "admitted" : receipt.uncertain ? "uncertain" : "denied";
