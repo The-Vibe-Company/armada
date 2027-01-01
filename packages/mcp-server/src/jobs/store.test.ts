@@ -2397,7 +2397,10 @@ test.each([
   "stopping",
   "stopped",
   "allocation",
+  "last attempt allocation",
   "takeover",
+  "expired takeover",
+  "restored during hold",
   "settlement",
 ])("ordinary %s stop of an enrolled Modal actor", actorStop);
 async function actorStop(mode: string) {
@@ -2507,7 +2510,9 @@ async function actorStop(mode: string) {
     const caller: Caller = { via: "service", userId: people.owner, orgs: [{ orgId: people.org, role: "member" }] };
     return serving(host.provider, (await control.data(caller).sandboxes.get(id))!, caller, host.captureRuntimeWork);
   };
-  const dispute = mode === "allocation" || mode === "takeover";
+  const expired = mode === "expired takeover" || mode === "restored during hold";
+  const takeover = mode === "takeover" || expired;
+  const dispute = mode === "allocation" || mode === "last attempt allocation" || takeover;
   const checkpoint = mode === "ack" || dispute;
   if (mode === "expiry") {
     await db.query("update sandboxes set expires_at=now()-interval '1 second', reconcile_after=now() where id=$1", [
@@ -2581,7 +2586,7 @@ async function actorStop(mode: string) {
       const target = await original(input);
       const dispatch = target.machine.stop;
       target.machine.stop = async (request) => {
-        if (mode === "takeover") await dispatch(request);
+        if (takeover) await dispatch(request);
         interrupted = true;
         await db.query("update jobs set lease_until='-infinity' where kind='stop'");
         throw Error("Lost stop lease");
@@ -2617,7 +2622,6 @@ async function actorStop(mode: string) {
     expect(interrupted).toBe(true);
     expect((await db.query("select id from jobs where kind='stop' and outcome ? 'output'")).rows).toHaveLength(1);
     if (dispute) {
-      const takeover = mode === "takeover";
       expect(launch.cleanupEffects().terminations).toBe(takeover ? 1 : 0);
       const replace = (restore: boolean) =>
         takeover
@@ -2626,8 +2630,30 @@ async function actorStop(mode: string) {
               [restore ? "physical" : "replacement"],
             )
           : db.query("update jobs set id=$1 where kind='launch'", [restore ? launch.jobId : crypto.randomUUID()]);
+      if (mode === "last attempt allocation")
+        await db.query("update jobs set attempts=max_attempts-1 where kind='stop'");
+      if (mode === "expired takeover") await db.query("update jobs set attempts=max_attempts where kind='stop'");
+      if (expired) await db.query("update jobs set deadline_at='2000-01-01' where kind='stop'");
+      const evidence = async () =>
+        (await db.query("select id,generation,deadline_at,attempts,max_attempts,outcome from jobs where kind='stop'"))
+          .rows;
       await replace(false);
+      if (mode === "restored during hold") {
+        const worker = crypto.randomUUID();
+        const job = (await jobs.claim("stop", worker, 30, 1))!;
+        const result = await stop.run(job, {
+          signal,
+          canDispatch: async (tx) => (await jobs.inspect(job, worker, tx)) === "dispatch",
+          handoffGeneration: (handoff) => jobs.handoffGeneration(job, worker, handoff),
+        });
+        await replace(true);
+        await expect(jobs.complete(job, worker, result)).rejects.toThrow("Stop dispute changed.");
+        await db.query("update jobs set lease_until='-infinity' where kind='stop'");
+        await replace(false);
+      }
+      const staged = await evidence();
       await step(createJobsRunner(jobs, { stop }));
+      expect(await evidence()).toEqual(staged);
       expect(
         (
           await db.query(
@@ -2649,8 +2675,22 @@ async function actorStop(mode: string) {
       expect(launch.cleanupEffects().terminations).toBe(takeover ? 1 : 0);
       expect(launch.retentionEffects().checkpoints).toBe(takeover ? 1 : 0);
       expect((await db.query("select id from jobs where kind='outputs_capture'")).rows).toBeEmpty();
+      if (expired) {
+        const held = await db.query(
+          `select s.lifecycle_error,s.reconcile_after='infinity' as held,j.run_after>now()+interval '1 year' as parked
+           from jobs j join sandboxes s on s.id=j.sandbox_id where j.kind='stop'`,
+        );
+        expect(held.rows).toEqual([
+          { lifecycle_error: expect.stringContaining("Operator cleanup required"), held: true, parked: true },
+        ]);
+        expect(await jobs.claim("stop", crypto.randomUUID(), 30, 1)).toBeUndefined();
+      }
       await replace(true);
-      await db.query("update jobs set run_after='-infinity' where kind='stop'");
+      await db.transaction(async (tx) => {
+        if (expired)
+          await tx.query("update sandboxes set lifecycle_error=null,reconcile_after=now() where id=$1", [id]);
+        await tx.query("update jobs set run_after=now() where kind='stop' and sandbox_id=$1", [id]);
+      });
     }
     await step(createJobsRunner(jobs, { stop }));
   }

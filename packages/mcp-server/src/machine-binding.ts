@@ -401,7 +401,7 @@ export interface StopBinding
 // WARNING: A stop must still resolve after model account rotation, TTL or dispatch expiry.
 export async function resolveStopBinding(sql: Sql, job: Job, key: string) {
   const binding = await resolveStopClaim(sql, job, key);
-  return binding === "disputed" ? undefined : binding;
+  return binding && "disputed" in binding ? undefined : binding;
 }
 
 export function resolveStopClaim(sql: Sql, job: Job, key: string) {
@@ -458,11 +458,17 @@ export async function assertStopSettlement(tx: Sql, job: Job, binding: StopBindi
   const current = await readStopBinding(tx, job, key, true);
   if (
     !current ||
-    current === "disputed" ||
+    "disputed" in current ||
     !sameStopTarget(binding, current) ||
     (!binding.ordinaryModal && binding.allocation && !current.allocation?.stopped)
   )
     throw Error("Stop settlement target changed.");
+}
+
+export async function assertDisputedStop(tx: Sql, job: Job, key: string, deadline: number) {
+  const current = await readStopBinding(tx, job, key, true);
+  if (!current || !("disputed" in current) || !Object.is(current.deadline, deadline))
+    throw Error("Stop dispute changed.");
 }
 
 async function readStopBinding(sql: Sql, job: Job, key: string, settling: boolean) {
@@ -578,7 +584,9 @@ async function readStopBinding(sql: Sql, job: Job, key: string, settling: boolea
   const [row] = rows;
   if (rows.length !== 1 || !row || !isSandboxPlacementProvider(row.provider)) return;
   if (row.actor && !row.docker_host_id && !row.actor.attached) return;
-  const disputed = row.ordinary_modal && row.physical && row.staged ? "disputed" : undefined;
+  const deadline = new Date(row.deadline_at).getTime();
+  const disputed =
+    row.ordinary_modal && row.physical && row.staged ? { disputed: true, sandboxId, generation, deadline } : undefined;
   if (
     row.contradictory ||
     (row.physical &&
@@ -639,7 +647,7 @@ async function readStopBinding(sql: Sql, job: Job, key: string, settling: boolea
     docker: row.actor && row.docker_host_id ? await durableDockerTarget(sql, job.id) : undefined,
     resuming: row.resuming,
     ownerIsMember: row.owner_is_member,
-    deadline: new Date(row.deadline_at).getTime(),
+    deadline,
     physical: row.physical,
     journal: row.journal,
     host: row.docker_host_id

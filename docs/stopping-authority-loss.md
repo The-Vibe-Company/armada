@@ -11,6 +11,14 @@ This does not grant the removed owner any new authority. Do not restore membersh
 borrow another user's credentials, create a replacement machine, or discover a
 machine by a mutable name to clear this condition.
 
+A staged Modal stop also enters this hold if allocation or physical identity
+evidence still conflicts at the dispatch deadline. Check the shared stop job
+lease and preserve its staged outputs, checkpoint and original physical identity.
+While evidence conflicts, leave the hold in place and escalate to the original
+provider/account operator. Once the original binding is verified and the conflict
+is resolved, follow the procedure below. Requeueing after expiry permits only
+observation and settlement.
+
 ## Trusted operator procedure
 
 This procedure requires an authorized infrastructure operator; it is not a user API
