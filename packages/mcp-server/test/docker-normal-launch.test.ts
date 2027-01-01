@@ -5041,3 +5041,35 @@ test.each(["legacy create", "rotated create", "rotated bootstrap"] as const)(
     expect(await pending()).toEqual([]);
   },
 );
+
+test.each(["starting", "deleted", "failed then deleted"])(
+  "an unstarted Docker launch stays out of quota attribution when %s",
+  async (scenario) => {
+    const f = await fixture({ harness: "claude" });
+    const service = f.service(sql, true, 10000, officialImage, true);
+    await service.launch(f.caller, f.body);
+    const id = await previousWriter(f);
+    const sandboxId = f.body.requestId;
+    const read = (pct: number) => snapshotUsage(sql, id, 2, pct);
+    const status = async () => (await sql.query("select status from sandboxes where id=$1", [sandboxId])).rows;
+    const remove = async () => {
+      await hosts.enqueueCleanup(f.actor, sandboxId, { requestId: randomUUID(), operation: "delete" });
+      await f.step();
+      expect(await status()).toEqual([{ status: "deleted" }]);
+    };
+    if (scenario === "starting") {
+      expect(await status()).toEqual([{ status: "starting" }]);
+      expect(await read(25)).toEqual([{ used: 0 }]);
+    }
+    await service.runClaim();
+    expect(await status()).toEqual([{ status: "failed" }]);
+    if (scenario === "deleted") await remove();
+    if (scenario !== "starting") expect(await read(25)).toEqual([{ used: 0 }]);
+    if (scenario === "failed then deleted") await remove();
+    expect(await read(30)).toEqual([{ used: 0 }]);
+    expect(f.native).toHaveLength(0);
+    expect(f.jobs.map((job) => (job as { operation: string }).operation)).toEqual(
+      scenario === "starting" ? [] : ["delete"],
+    );
+  },
+);
