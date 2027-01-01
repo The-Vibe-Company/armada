@@ -1,6 +1,19 @@
-import { CREDENTIAL_KINDS, PROMPT_STATUSES } from "@armada/core";
+import { CREDENTIAL_KINDS } from "@armada/core";
+import { sandboxOperations } from "@armada/core/contract";
 
-export function validApiReceipt(path: string, value: unknown): boolean {
+export function parseApiReceipt(path: string, value: unknown) {
+  const { sendPrompt, steerSandbox } = sandboxOperations;
+  if (path === sendPrompt.route.path || path === steerSandbox.route.path) {
+    const operation = path === sendPrompt.route.path ? sendPrompt : steerSandbox;
+    const receipt = operation.output.safeParse(value);
+    if (!receipt.success) return null;
+    const { id, promptId, conversationId } = receipt.data;
+    return id && promptId && conversationId ? receipt.data : null;
+  }
+  return validApiReceipt(path, value) ? value : null;
+}
+
+function validApiReceipt(path: string, value: unknown): boolean {
   if (!record(value)) return false;
   const text = (key: string) => typeof value[key] === "string" && value[key] !== "";
   const bool = (key: string) => typeof value[key] === "boolean";
@@ -18,10 +31,6 @@ export function validApiReceipt(path: string, value: unknown): boolean {
     }
     case "/api/v1/sandbox/stop":
       return text("id") && typeof value.status === "string" && ["stopping", "stopped", "failed"].includes(value.status);
-    case "/api/v1/sandbox/send":
-      return text("id") && text("promptId") && text("conversationId") && member(value.status, PROMPT_STATUSES);
-    case "/api/v1/sandbox/steer":
-      return text("id") && text("promptId") && text("conversationId");
     case "/api/v1/sandbox/interrupt":
       return text("id") && value.interrupted === true;
     case "/api/v1/sandbox/exec":

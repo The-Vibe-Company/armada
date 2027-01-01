@@ -7,7 +7,7 @@ import {
   TEMPLATE_REFUSAL_HELP,
 } from "@armada/core";
 import type { commandClient } from "@armada/sdk/commands";
-import { validApiReceipt } from "./api-receipts.ts";
+import { parseApiReceipt } from "./api-receipts.ts";
 import { sandboxFailure } from "./sandbox-errors.ts";
 
 export class ArmadaApiError extends AuthError {
@@ -46,6 +46,9 @@ const ACCOUNT_LIST_PATH = "/api/v1/creds/list";
 const TEMPLATE_LAUNCH_UNKNOWN =
   "Template launch outcome unknown. Retry with the same template ID, request key and body; never use a new key while the outcome is unknown.";
 
+export const INVALID_SUCCESS_RECEIPT =
+  "Armada returned an invalid success receipt. The operation may have been accepted; inspect its state before retrying. For sandbox operations, run armada info <id> or armada ls. Do not replay a mutation blindly.";
+
 export function decodeApiResponse(
   result: SdkCommandResponse,
   path: string,
@@ -82,20 +85,15 @@ export function decodeApiResponse(
   )
     throw new ArmadaApiError("unavailable", response.status, TEMPLATE_LAUNCH_UNKNOWN);
   if (response.ok) {
-    const valid = validApiReceipt(path, payload);
-    if (!valid && path === ACCOUNT_LIST_PATH)
+    const receipt = parseApiReceipt(path, payload);
+    if (receipt === null && path === ACCOUNT_LIST_PATH)
       throw new ArmadaApiError(
         "unavailable",
         response.status,
         `POST ${ACCOUNT_LIST_PATH} returned an invalid account list. Run armada account ls again.`,
       );
-    if (!valid)
-      throw new ArmadaApiError(
-        "unavailable",
-        response.status,
-        "Armada returned an invalid success receipt. The operation may have been accepted; inspect its state before retrying. For sandbox operations, run armada info <id> or armada ls. Do not replay a mutation blindly.",
-      );
-    return payload;
+    if (receipt === null) throw new ArmadaApiError("unavailable", response.status, INVALID_SUCCESS_RECEIPT);
+    return receipt;
   }
   if (response.status === 409 && failureCode === "host_full")
     throw new ArmadaApiError(

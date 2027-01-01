@@ -1,5 +1,7 @@
 import { AuthError } from "@armada/auth";
 import { GoldenError } from "@armada/core";
+import type { SendResult, SteerResult } from "@armada/core/contract";
+import { INVALID_SUCCESS_RECEIPT } from "../api-responses.ts";
 import { acceptedOptions, flag, parseArgs, single, uuid } from "../args.ts";
 import { isFullUuid, isUuidPrefix, readCurrentSandbox, resolveSandboxReference } from "../current-sandbox.ts";
 import { type ArmadaCommandClient, createSdkCommandClient } from "../sdk-session.ts";
@@ -61,7 +63,9 @@ Example: armada prompt SANDBOX_UUID --steer -- "Focus on the failing test"
     );
     if (steer) {
       const { sandboxes } = await client();
-      auth.out(`${JSON.stringify(await sandboxes.steer({ id, org, text }), null, 2)}\n`);
+      const receipt = await sandboxes.steer<SteerResult>({ id, org, text });
+      if (receipt.id.toLowerCase() !== id.toLowerCase()) throw new AuthError(INVALID_SUCCESS_RECEIPT, "unavailable");
+      auth.out(`${JSON.stringify(receipt, null, 2)}\n`);
       return 0;
     }
 
@@ -70,8 +74,16 @@ Example: armada prompt SANDBOX_UUID --steer -- "Focus on the failing test"
     const signal = AbortSignal.timeout(660_000);
     const result = await client()
       .then(({ sandboxes }) =>
-        sandboxes.send({ id, org, prompt: text, request_id, model, reasoning_effort: effort }, { signal }),
+        sandboxes.send<SendResult>({ id, org, prompt: text, request_id, model, reasoning_effort: effort }, { signal }),
       )
+      .then((receipt) => {
+        if (
+          receipt.id.toLowerCase() !== id.toLowerCase() ||
+          (receipt.requestId !== undefined && receipt.requestId !== requestId && receipt.requestId !== request_id)
+        )
+          throw new AuthError(INVALID_SUCCESS_RECEIPT, "unavailable");
+        return receipt;
+      })
       .catch((error: unknown) => {
         if (error instanceof AuthError)
           error.message += ` Send request ID: ${request_id}. Keep it with the original input when investigating uncertain delivery.`;

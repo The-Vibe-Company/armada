@@ -5,6 +5,7 @@ export function failureHint(error: unknown, argv: readonly string[], token: bool
   const failure = error as { code?: string; serverCode?: string; message?: string };
   const message = failure.message ?? "";
   const code = failure.serverCode ?? failure.code;
+  if (code === "borrowed_credit_unsupported") return "";
   if (code === "unauthorized")
     return token ? "Next step: check or replace ARMADA_TOKEN.\n" : "Next step: run armada login.\n";
   if (/\b(run armada|inspect armada|ask an administrator|request.key|request.id|before retrying)\b/i.test(message))
