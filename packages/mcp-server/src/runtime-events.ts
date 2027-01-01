@@ -18,6 +18,7 @@ import { UUID } from "./control-input.ts";
 import { createSqlData } from "./data.ts";
 import { durableChildCompleted } from "./durable-agents-children.ts";
 import type { Route } from "./http.ts";
+import { observeTriggerJobs } from "./request-observability.ts";
 import { type createRuntimeEnrolments, RuntimeEnrolmentDenied, runtimeTransaction } from "./runtime-enrolment.ts";
 import { runtimeHttpFailure } from "./runtime-http-failure.ts";
 import { projectRuntimeIdle } from "./runtime-idle-evidence.ts";
@@ -284,8 +285,18 @@ export function createRuntimeEvents(
           [scope.sandboxId, promptId, retryAt === null ? null : new Date(retryAt).toISOString()],
         );
       }
-      for (const item of fresh) {
-        if (item.kind === "prompt" && item.promptId && ["finished", "failed", "interrupted"].includes(item.status)) {
+      const terminal = fresh.filter(
+        (item) => item.kind === "prompt" && item.promptId && isFinalPromptStatus(item.status),
+      );
+      const admissions = terminal.length
+        ? await observeTriggerJobs(
+            tx,
+            scope.sandboxId,
+            terminal.map((item) => item.promptId!),
+          )
+        : undefined;
+      for (const item of terminal) {
+        if (item.kind === "prompt") {
           await tx.query("select public.enqueue_webhook_turn($1::uuid,$2,$3)", [
             scope.sandboxId,
             item.promptId,
@@ -294,6 +305,7 @@ export function createRuntimeEvents(
           await durableChildCompleted(tx, key, scope.sandboxId, item.status, item.reason);
         }
       }
+      await admissions?.();
       await recordAccountExhaustion(tx, scope.sandboxId, fresh);
       await recordAccountQuota(tx, scope.sandboxId, fresh);
       await projectRuntimeIdle(tx, scope.sandboxId, key, initialAck, fresh, ack);

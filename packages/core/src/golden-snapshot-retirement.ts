@@ -272,16 +272,18 @@ export async function enqueueGoldenRetirement(
   old: Proof,
   next: Proof,
   review?: { receipt: string; userId: string },
+  onInsert?: (tx: Sql, id: string) => void,
 ): Promise<void> {
   if (old.snapshot === next.snapshot) throw new GoldenError("conflict", "Saved revision names cannot be reused.");
-  await sql.query(
+  const id = randomUUID();
+  const { rows } = await sql.query<{ id: string }>(
     `insert into public.golden_snapshot_retirements
-    (golden_id,provider,backend_id,old_snapshot,new_snapshot,publication_id,replacement_id,review_receipt,reviewed_by)
-    values($1,$2,$3,$4,$5,$6,$7,$8,$9) on conflict(provider,backend_id,old_snapshot) do update
+    (id,golden_id,provider,backend_id,old_snapshot,new_snapshot,publication_id,replacement_id,review_receipt,reviewed_by)
+    values($10,$1,$2,$3,$4,$5,$6,$7,$8,$9) on conflict(provider,backend_id,old_snapshot) do update
     set review_receipt=coalesce(golden_snapshot_retirements.review_receipt,excluded.review_receipt),
       reviewed_by=coalesce(golden_snapshot_retirements.reviewed_by,excluded.reviewed_by)
     where not golden_snapshot_retirements.sealed and golden_snapshot_retirements.new_snapshot=excluded.new_snapshot
-      and golden_snapshot_retirements.publication_id=excluded.publication_id and golden_snapshot_retirements.replacement_id=excluded.replacement_id`,
+      and golden_snapshot_retirements.publication_id=excluded.publication_id and golden_snapshot_retirements.replacement_id=excluded.replacement_id returning id`,
     [
       next.golden_id,
       next.provider,
@@ -292,8 +294,12 @@ export async function enqueueGoldenRetirement(
       next.id,
       review?.receipt ?? null,
       review?.userId ?? null,
+      id,
     ],
   );
+  try {
+    if (rows[0]?.id === id) onInsert?.(sql, id);
+  } catch {}
 }
 
 export interface GoldenSnapshotRetirementOptions {
@@ -331,6 +337,7 @@ export class GoldenSnapshotRetirements {
     limit: number,
     enqueue = false,
     receipts: string[] = [],
+    onInsert?: (tx: Sql, id: string) => void,
   ) {
     const r = (
       await this.options.sql.query<GoldenRow & { role: "admin" | "member" }>(
@@ -340,7 +347,14 @@ export class GoldenSnapshotRetirements {
       )
     ).rows[0];
     if (!r) throw new GoldenError("not_found", "No such golden.");
-    return this.reconcile({ userId, orgId: r.org_id, role: r.role }, mapGoldenRow(r), limit, enqueue, receipts);
+    return this.reconcile(
+      { userId, orgId: r.org_id, role: r.role },
+      mapGoldenRow(r),
+      limit,
+      enqueue,
+      receipts,
+      onInsert,
+    );
   }
   private async protection(sql: Sql, c: Candidate): Promise<string | null> {
     if (
@@ -678,6 +692,7 @@ export class GoldenSnapshotRetirements {
     limit: number,
     enqueue = false,
     receipts: string[] = [],
+    onInsert?: (tx: Sql, id: string) => void,
   ): Promise<{ results: Report[] }> {
     if (!Number.isInteger(limit) || limit < 1 || limit > 50)
       throw new GoldenError("invalid_config", "limit must be 1–50.");
@@ -965,6 +980,7 @@ export class GoldenSnapshotRetirements {
                 await recordGoldenPublication(tx, oldProof),
                 await recordGoldenPublication(tx, nextProof),
                 { receipt: report.receipt!, userId: actor.userId },
+                onInsert,
               );
             });
         }

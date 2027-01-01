@@ -8,6 +8,7 @@ import type { CallerResult } from "./caller.ts";
 import type { Route } from "./http.ts";
 import type { Job, JobResult } from "./jobs/runner.ts";
 import { queuedPromptAliases } from "./queued-prompt-ids.ts";
+import { recordTriggerAdmission } from "./request-observability.ts";
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const WEBHOOK_EVENT_TYPE = /^[a-z][a-z0-9._-]{0,63}$/;
@@ -120,15 +121,16 @@ async function deliver(url: URL, body: string, headers: Record<string, string>, 
 }
 
 export async function enqueueDurableActorWebhook(sql: Sql, orgId: string, actorId: string, event: SelfEmitRequest) {
-  await sql.query(
+  const { rows } = await sql.query<{ id: string }>(
     `insert into public.outbound_webhook_deliveries (id,endpoint_id,payload)
      select delivery.id,e.id,jsonb_build_object('id',delivery.id,'type','durable.actor.event',
        'orgId',e.org_id,'actorId',$2::uuid,'occurredAt',clock_timestamp(),'event',$3::jsonb)
      from public.outbound_webhook_endpoints e cross join lateral
        (select gen_random_uuid() as id where e.id is not null) delivery
-     where e.org_id=$1 and e.enabled and (e.event_types is null or 'durable.actor.event' = any(e.event_types))`,
+     where e.org_id=$1 and e.enabled and (e.event_types is null or 'durable.actor.event' = any(e.event_types)) returning id`,
     [orgId, actorId, JSON.stringify(event)],
   );
+  for (const row of rows) recordTriggerAdmission(sql, row.id);
 }
 
 export function createOutboundWebhooks(

@@ -36,6 +36,7 @@ import {
   remainingOutputOrgBytes,
 } from "./output-transfers.ts";
 import { usesHostLaunch } from "./provider-runtime-admission.ts";
+import { observeTriggerJobs } from "./request-observability.ts";
 import { claimOutputFailure, markOutputCollectorSupported } from "./sandbox-lifecycle.ts";
 
 // Native and enrolled-runtime Boat/Modal sandboxes: providers read the declared directory through
@@ -357,6 +358,7 @@ async function publishInlineOutputs(tx: Sql, id: string, scan: string, orgId: st
     ).rows[0]?.bytes ?? 0;
   if (payload.reduce((total, file) => total + file.size, 0) > Math.max(0, remaining) + existing)
     throw new OutputCollectionError("output_limit");
+  const admissions = await observeTriggerJobs(tx, id, "output");
   await tx.query(
     `with incoming as (select * from jsonb_to_recordset($2::jsonb) as f(name text,digest text,size integer,content text)),
     removed as (delete from public.sandbox_outputs where sandbox_id=$1 and name not in(select name from incoming))
@@ -367,6 +369,7 @@ async function publishInlineOutputs(tx: Sql, id: string, scan: string, orgId: st
     where sandbox_outputs.digest is distinct from excluded.digest`,
     [id, JSON.stringify(payload)],
   );
+  await admissions?.();
   await recordOutputPublication(tx, id, scan);
 }
 

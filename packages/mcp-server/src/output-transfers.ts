@@ -7,6 +7,7 @@ import {
   type OutputEntry,
 } from "@armada/core";
 import { decryptSecret, encryptSecret, OutputCollectionError, type Provider, type Sql } from "@armada/core/server";
+import { observeTriggerJobs } from "./request-observability.ts";
 
 type ChunkedOutputReader = Required<Pick<Provider, "listOutputEntries" | "readOutputChunk">> &
   Pick<Provider, "outputReadBytes" | "outputReadConcurrency">;
@@ -281,6 +282,7 @@ export async function publishOutputTransfers(
   files: PublishedFile[],
   retainedGeneration?: string,
 ) {
+  const admissions = await observeTriggerJobs(tx, id, "output");
   await tx.query(
     `with incoming as (select * from jsonb_to_recordset($2::jsonb)
        as f(name text,size bigint,digest text,transfer_id uuid,skipped text)),
@@ -296,6 +298,7 @@ export async function publishOutputTransfers(
        is distinct from (excluded.transfer_id,excluded.skipped,excluded.size)`,
     [id, JSON.stringify(files)],
   );
+  await admissions?.();
   await tx.query(
     `delete from public.sandbox_output_transfers t where t.sandbox_id=$1 and t.scan<=$2::timestamptz and ${UNSTAGED_TRANSFER}
       and not exists(select 1 from public.sandbox_outputs o where o.sandbox_id=t.sandbox_id and o.transfer_id=t.id)`,

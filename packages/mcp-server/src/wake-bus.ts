@@ -295,7 +295,7 @@ export function shareTransactionLogs(tx: Sql, wrapper: Sql) {
 
 export function noteLogSavepoint(query: Sql["query"], text: string) {
   const command =
-    /^\s*(savepoint|rollback\s+to(?:\s+savepoint)?|release(?:\s+savepoint)?)\s+([a-z_][a-z0-9_]{0,62})\s*(?:;\s*)?$/i.exec(
+    /^\s*(savepoint|rollback\s+to(?:\s+savepoint)?|release(?:\s+savepoint)?)\s+("?)([a-z_][a-z0-9_$]{0,62})\2\s*(?:;\s*)?$/i.exec(
       text,
     );
   if (!command) return;
@@ -303,7 +303,7 @@ export function noteLogSavepoint(query: Sql["query"], text: string) {
   if (!pending) return;
   const { logs, savepoints } = pending;
   const action = command[1]!.toLowerCase();
-  const name = command[2]!.toLowerCase();
+  const name = command[2] ? command[3]! : command[3]!.toLowerCase();
   if (action === "savepoint") {
     savepoints.push({ name, offset: logs.length });
     return;
@@ -325,6 +325,10 @@ export function collectTransactionWakes(tx: Sql) {
     for (const key of keys) runtimeWakes.notify(key);
     for (const log of logs) log();
   };
+}
+
+export function hasTransactionLogs(tx: Sql) {
+  return transactionLogs.has(tx.query);
 }
 
 export function deferTransactionLog(tx: Sql, log: () => void) {

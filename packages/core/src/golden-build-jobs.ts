@@ -125,6 +125,7 @@ export class GoldenBuildJobs {
     input: Input,
     idempotencyKey: string,
     additions?: readonly string[],
+    onInsert?: (tx: Sql, id: string) => void,
   ): Promise<GoldenBuildStatus> {
     if (!/^[A-Za-z0-9_-]{16,128}$/.test(idempotencyKey))
       throw new GoldenError(
@@ -277,7 +278,7 @@ export class GoldenBuildJobs {
       if (!reservation && PROVIDER_LIMITS[providerId].defaultGoldenCapacity !== undefined)
         throw new GoldenError("conflict", "Boat durable builds require a capacity reservation.");
       const id = randomUUID();
-      return (
+      const inserted = (
         await sql.query<Job>(
           "insert into public.golden_build_jobs(id,org_id,owner_id,visibility,idempotency_key,request_hash,payload_enc,reservation_id,name,golden_id,provider,expected_snapshot_id,revision_known) values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,true) returning *",
           [
@@ -296,6 +297,10 @@ export class GoldenBuildJobs {
           ],
         )
       ).rows[0]!;
+      try {
+        onInsert?.(sql, inserted.id);
+      } catch {}
+      return inserted;
     });
     return this.dto(job, input.name);
   }

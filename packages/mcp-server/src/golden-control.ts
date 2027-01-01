@@ -26,6 +26,7 @@ import type { ControlOptions } from "./control.ts";
 import { scopedOrg, selectedCaller } from "./control-caller.ts";
 import { optional, required, UUID } from "./control-input.ts";
 import { launchActor } from "./launch-control.ts";
+import { recordTriggerAdmission } from "./request-observability.ts";
 import { measureRequestPhase } from "./request-timing.ts";
 import { type ControlRouteContext, defineRoutes } from "./routes.ts";
 import { ToolApiError } from "./tool-api.ts";
@@ -112,6 +113,8 @@ export async function createGoldenRoute(options: GoldenControlOptions, caller: C
       ...(setup !== undefined ? { setup } : {}),
     },
     required(body, "idempotencyKey"),
+    undefined,
+    recordTriggerAdmission,
   );
 }
 
@@ -163,6 +166,7 @@ export async function updateGoldenRoute(
     },
     required(body, "idempotencyKey"),
     additions,
+    recordTriggerAdmission,
   );
 }
 
@@ -265,6 +269,7 @@ async function goldenRetirement({ route, caller, body, options }: ControlRouteCo
     body.limit === undefined ? 20 : Number(body.limit),
     route.endsWith("reconcile"),
     body.receipts === undefined ? [] : (body.receipts as string[]),
+    recordTriggerAdmission,
   );
 }
 
