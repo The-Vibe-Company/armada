@@ -196,10 +196,12 @@ async function settleIdleCapacity(
   key: string,
   epoch: string,
   accountId: string,
-  model?: string,
+  model: string | undefined,
+  mixed: boolean,
 ) {
-  const { rows } = await tx.query<FailedTurn & { pending: boolean }>(
-    `with holds as (
+  const lockHolds = (exclude: string | null) =>
+    tx.query<FailedTurn & { sequence: string; count: number }>(
+      `with holds as (
        select array_agg(q.sequence order by q.sequence) as ids from public.sandboxes s
        join public.account_turn_queue q on q.sandbox_id=s.id and q.account_id=s.credential_id
        join public.credentials c on c.id=q.account_id and c.version=q.credential_version
@@ -214,10 +216,10 @@ async function settleIdleCapacity(
          and q.failure_reason in ($3,$4) and q.native_prompt_id is not null
          and ($5::text is null or ${accountCapacityModelSql("c", "q.model")}=${accountCapacityModelSql("c", "$5::text")})
      ), chosen as (
-       select ids[1+($6::bigint-1)%cardinality(ids)] as sequence,
-         $6::bigint < cardinality(ids) as pending from holds
+       select unnest(case when $7::bigint is null then array[ids[1+($6::bigint-1)%cardinality(ids)]]
+         else array_remove(ids,$7) end) as sequence, cardinality(ids) as count from holds
      )
-     select q.sandbox_id,q.request_id,q.dispatch_generation::text,q.failure_reason,chosen.pending
+     select q.sandbox_id,q.request_id,q.dispatch_generation::text,q.failure_reason,q.sequence::text,chosen.count
      from chosen join public.account_turn_queue q using(sequence)
      join public.sandboxes s on s.id=q.sandbox_id and s.owner_id=q.owner_id and s.org_id=q.org_id
        and s.credential_id=q.account_id and s.credential_version=q.credential_version
@@ -233,10 +235,20 @@ async function settleIdleCapacity(
        and s.status in ('ready','running') and s.stopped_at is null and s.deleted_at is null
        and s.stop_requested_at is null and s.activity_lease_id is null and s.expires_at>now()
      for update of s,q nowait for share of m,a,c nowait`,
-    [accountId, waiter, UNCERTAIN_DISPATCH_MESSAGE, CANCELLED_TURN_MESSAGE, model ?? null, epoch],
-  );
-  const turn = rows[0];
-  if (!turn) return false;
+      [accountId, waiter, UNCERTAIN_DISPATCH_MESSAGE, CANCELLED_TURN_MESSAGE, model ?? null, epoch, exclude],
+    );
+  const [turn] = (await lockHolds(null)).rows;
+  if (!turn) return;
+  if (await settleIdleHold(tx, turn, key)) return { settled: true, pending: turn.count > 1 };
+  if (!mixed || turn.count === 1) return;
+  if (BigInt(epoch) < turn.count) return { settled: false, pending: true };
+  // WARNING: An earlier lease can predate the ACK or lose a lock. Confirm the remaining holds before a terminal mixed refusal.
+  for (const other of (await lockHolds(turn.sequence)).rows) {
+    if (await settleIdleHold(tx, other, key)) return { settled: true, pending: other.count > 1 };
+  }
+}
+
+async function settleIdleHold(tx: Sql, turn: FailedTurn, key: string) {
   // WARNING: A pre-lock snapshot can miss renewed activity or a concurrent runtime event.
   const idle = await tx.query(
     `select 1 from public.sandboxes s
@@ -255,9 +267,9 @@ async function settleIdleCapacity(
     [turn.sandbox_id, turn.request_id],
   );
   const receipt = idle.rows.length && (await commandOutcome(tx, turn, key, true));
-  if (!receipt || receipt === "busy") return turn.pending ? "pending" : false;
+  if (!receipt || receipt === "busy") return false;
   await settleFailedTurn(tx, turn, key, receipt);
-  return "settled";
+  return true;
 }
 
 async function admitAccountTurn(
@@ -406,12 +418,20 @@ async function admitAccountTurn(
       if (!recovering && busy.rows.length) return null;
       const target = valid.rows[0]!;
       const inspected = new Set<string>();
-      const recover = async (accountId: string, model?: string) => {
+      const recover = async (accountId: string, model: string | undefined, mixed = false) => {
         const limit = JSON.stringify([accountId, model]);
-        if (!key || inspected.has(limit)) return false;
+        if (!key || inspected.has(limit)) return;
         inspected.add(limit);
-        const result = await settleIdleCapacity(tx, candidate.sandbox_id, key, claim.job.lease_epoch, accountId, model);
-        if (result === "settled") {
+        const result = await settleIdleCapacity(
+          tx,
+          candidate.sandbox_id,
+          key,
+          claim.job.lease_epoch,
+          accountId,
+          model,
+          mixed,
+        );
+        if (result?.settled) {
           settled = true;
           await guardAdmission();
         }
@@ -472,7 +492,7 @@ async function admitAccountTurn(
             candidate.account_id,
             candidate.sandbox_id,
             candidate.model ?? undefined,
-            policy ? undefined : async (model) => (await recover(candidate.account_id, model)) === "settled",
+            policy ? undefined : async (model) => !!(await recover(candidate.account_id, model))?.settled,
           );
         else if (recovering)
           await tx.query(

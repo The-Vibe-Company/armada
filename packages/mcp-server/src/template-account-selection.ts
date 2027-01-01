@@ -14,7 +14,11 @@ import { dockerPoolOpenCodeModel } from "./docker-launch-account.ts";
 import { readPoolAccounts } from "./launch-account-pool.ts";
 import { launchCredentials } from "./launch-credentials.ts";
 
-export type RecoverTemplateCapacity = (accountId: string, model?: string) => Promise<"settled" | "pending" | false>;
+export type RecoverTemplateCapacity = (
+  accountId: string,
+  model: string | undefined,
+  mixed: boolean,
+) => Promise<{ settled: boolean; pending: boolean } | undefined>;
 
 export async function selectTemplateAccount(
   tx: Sql,
@@ -82,7 +86,7 @@ export async function selectTemplateAccount(
         throw error;
       }
     } else models.push(...requested.map((step) => step.model ?? definition.model));
-    const base = { ...candidate, models, fullModels: new Set<string>() };
+    const base = { ...candidate, models };
     candidates.set(
       row.id,
       metered
@@ -97,7 +101,9 @@ export async function selectTemplateAccount(
     canWait: sandboxId !== null,
     ...(budgets.template ? { templateBudget: budgets.template } : {}),
   };
-  // Credential locks are acquired by id. Inspect capacity in policy order only for eligible steps.
+  const mixed =
+    !!recover &&
+    steps.some((step) => chooseTemplateAccount(harness, definition.model, [step], facts).kind === "refuse");
   let pending = false;
   let decision = chooseTemplateAccount(harness, definition.model, steps, facts);
   while (decision.kind === "account") {
@@ -105,9 +111,9 @@ export async function selectTemplateAccount(
     const row = visible.get(credentialId)!;
     try {
       await checkAccountLimits(tx, row, credentialId, sandboxId, model, async (limit) => {
-        const result = await recover?.(credentialId, limit);
-        pending ||= result === "pending";
-        return result === "settled";
+        const result = await recover?.(credentialId, limit, mixed);
+        pending ||= !!result?.pending;
+        return !!result?.settled;
       });
       return { index: decision.skips.length, ...decision };
     } catch (error) {

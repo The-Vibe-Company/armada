@@ -2024,17 +2024,20 @@ test("cross-sandbox FIFO skips recovery for an uncontested different model", asy
   ).toEqual([{ dispatch_generation: "1" }]);
 });
 
-test("cross-sandbox FIFO cannot borrow a second owner's authority after revocation", async () => {
-  await using resources = new AsyncDisposableStack();
-  const turn = await onlyOtherWaiting(resources, false, false, null);
-  const { sql, f, input, other } = turn;
-  await persistDrainingAck(f, input, turn.accepted.native_prompt_id);
-  await turn.finish();
-  await sql.query("delete from members where org_id=$1 and user_id=$2", [f.people.org, f.people.owner]);
-  await turn.retry();
-  expect(other.starts).toHaveLength(0);
-  expect(await turn.receipt()).toMatchObject([{ state: "failed", published: false }]);
-});
+test.each([false, true])(
+  "cross-sandbox FIFO cannot borrow a second owner's authority after revocation, template=%s",
+  async (template) => {
+    await using resources = new AsyncDisposableStack();
+    const turn = await onlyOtherWaiting(resources, false, false, null, template);
+    const { sql, f, input, other } = turn;
+    await persistDrainingAck(f, input, turn.accepted.native_prompt_id);
+    await turn.finish();
+    await sql.query("delete from members where org_id=$1 and user_id=$2", [f.people.org, f.people.owner]);
+    await turn.retry();
+    expect(other.starts).toHaveLength(0);
+    expect(await turn.receipt()).toMatchObject([{ state: "failed", published: false }]);
+  },
+);
 
 test.each(["settled", "contended", "active only"] as const)(
   "cross-sandbox FIFO mixed quota and capacity with %s work",
@@ -2093,7 +2096,7 @@ test.each(["settled", "contended", "active only"] as const)(
   },
 );
 
-test.each(["ordinary", "valid tail", "unreadable only"] as const)(
+test.each(["ordinary", "valid tail", "unreadable only", "late valid head"] as const)(
   "cross-sandbox FIFO bounds inspection with %s",
   async (mode) => {
     await using resources = new AsyncDisposableStack();
@@ -2102,10 +2105,8 @@ test.each(["ordinary", "valid tail", "unreadable only"] as const)(
     await persistDrainingAck(f, input, turn.accepted.native_prompt_id);
     await turn.finish();
     await sql.query("update credentials set max_agents=2 where id=$1", [f.account.id]);
-    if (mode !== "ordinary") {
-      const template = await configureTemplateTurn(other);
-      await template.quota(50);
-    }
+    const template = mode === "ordinary" ? undefined : await configureTemplateTurn(other);
+    await template?.quota(50);
     const stale = await turn.open(false);
     resources.defer(() => stale.close());
     await stale.runner.close();
@@ -2119,19 +2120,35 @@ test.each(["ordinary", "valid tail", "unreadable only"] as const)(
        from account_turn_queue cross join generate_series(1,$4::int) where sandbox_id=$3 returning *
      ) insert into runtime_commands(sandbox_id,request_id,epoch,request_enc,result_enc,accepted_prompt_id)
        select sandbox_id,'follow_'||request_id,1,input_enc,decode('00','hex'),native_prompt_id::uuid from unreadable`,
-      [stale.row.id, stale.first.promptId, input.id, mode === "unreadable only" ? 1 : 4],
+      [stale.row.id, stale.first.promptId, input.id, mode === "valid tail" || mode === "ordinary" ? 4 : 1],
     );
+    if (mode === "late valid head") {
+      await sql.query("update jobs set run_after='-infinity' where sandbox_id=$1 and state='queued'", [turn.next.id]);
+      const claim = await template!.claim();
+      expect(claim.job.lease_epoch).toBe("2");
+      const before = turn.inspections();
+      const admitted = await admitClaimedAccountTurn(sql, claim, Date.now, {
+        key: ENCRYPTION_KEY,
+        signal: new AbortController().signal,
+      });
+      expect(admitted?.entry.request_id).toBe(turn.next.request_id);
+      expect(turn.inspections() - before).toBe(2);
+      expect(await turn.receipt()).toMatchObject([{ state: "admitted", published: true }]);
+      return;
+    }
     await sql.query("update account_turn_queue set sequence=default where sandbox_id=$1", [input.id]);
     if (mode === "unreadable only") {
       await sql.query("update runtime_commands set result_enc=request_enc where sandbox_id=$1", [input.id]);
+      const before = turn.inspections();
       for (let n = 0; n < 6; n++) {
         await turn.retry();
-        if ((await turn.queue.status(other.caller, turn.next.id, turn.next.request_id)).failed) break;
+        if ((await turn.queue.status(other.caller, turn.next.id, turn.next.request_id))?.failed) break;
       }
       expect(await turn.queue.status(other.caller, turn.next.id, turn.next.request_id)).toMatchObject({
         failed: true,
         message: expect.stringContaining("threshold"),
       });
+      expect(turn.inspections() - before).toBe(2);
       expect(other.starts).toHaveLength(0);
       expect((await sql.query(`select ${accountWorkingCountSql("$1")}::int as total`, [f.account.id])).rows).toEqual([
         { total: 2 },
@@ -2148,7 +2165,7 @@ test.each(["ordinary", "valid tail", "unreadable only"] as const)(
   },
 );
 
-test.each(["unused fallback", "lost lease", "abort", "switch"] as const)(
+test.each(["unused fallback", "lost lease", "abort", "live claim", "budget refusal"] as const)(
   "cross-sandbox FIFO ordered switch with %s",
   async (mode) => {
     await using resources = new AsyncDisposableStack();
@@ -2168,6 +2185,12 @@ test.each(["unused fallback", "lost lease", "abort", "switch"] as const)(
       template.model,
     ]);
     await queue.accept(other.caller, next);
+    if (mode === "budget refusal") {
+      await template.quota(50);
+      await sql.query("insert into account_api_budgets(account_id,cap_usd,frequency) values ($1,0,'never')", [
+        f.account.id,
+      ]);
+    }
     const claim = await template.claim();
     const abort = new AbortController();
     let lookup = false,
@@ -2177,6 +2200,7 @@ test.each(["unused fallback", "lost lease", "abort", "switch"] as const)(
       if (unused && statement.includes("for update of s,q nowait"))
         throw Object.assign(Error("fallback locked"), { code: "55P03" });
       if (statement.includes("as can_restore")) {
+        expect(checks).toBe(1);
         lookup = true;
         if (mode === "abort") abort.abort();
       }
@@ -2203,20 +2227,26 @@ test.each(["unused fallback", "lost lease", "abort", "switch"] as const)(
     );
     await handler.run(claim.job, { ...claim, canDispatch, signal: abort.signal });
     expect(other.starts).toHaveLength(unused ? 1 : 0);
-    expect(lookup).toBe(!unused);
-    expect(checks).toBeGreaterThanOrEqual(unused ? 0 : 2);
+    if (mode === "budget refusal")
+      expect(await queue.status(other.caller, next.id, next.request_id)).toMatchObject({
+        failed: true,
+        message: expect.stringContaining("account API budget"),
+      });
+    const switching = !unused && mode !== "budget refusal";
+    expect(lookup).toBe(switching);
+    expect(checks).toBe(switching ? 2 : 0);
     expect(await turn.receipt()).toMatchObject([
-      { state: mode === "switch" ? "admitted" : "failed", published: mode === "switch" },
+      { state: mode === "live claim" ? "admitted" : "failed", published: mode === "live claim" },
     ]);
-    expect(pauses).toBe(mode === "switch" ? 1 : 0);
+    expect(pauses).toBe(mode === "live claim" ? 1 : 0);
   },
 );
 
-test.each(["settled", "recount", "abort"] as const)(
+test.each(["settled", "recount", "abort", "template recount"] as const)(
   "cross-sandbox FIFO rolls back settlement on claim loss at %s",
   async (phase) => {
     await using resources = new AsyncDisposableStack();
-    const turn = await onlyOtherWaiting(resources, false, false, 2);
+    const turn = await onlyOtherWaiting(resources, false, false, 2, phase === "template recount");
     const { sql, input, f, next, other } = turn;
     await persistDrainingAck(f, input, turn.accepted.native_prompt_id);
     await turn.finish();
