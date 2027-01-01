@@ -9,7 +9,7 @@ import { optional } from "./control-input.ts";
 import type { ControlOptions } from "./control-options.ts";
 import { fail } from "./control-response.ts";
 import { registeredControlRoutes } from "./control-routes.ts";
-import { recordOperatorFailure } from "./request-observability.ts";
+import { noteControlOperation, recordOperatorFailure } from "./request-observability.ts";
 import { RequestTiming, withRequestTiming } from "./request-timing.ts";
 import { type ControlRoutes, matchControlRoute } from "./routes.ts";
 import { rejectUnroutedViewerRequest } from "./viewer-control.ts";
@@ -32,6 +32,7 @@ export async function dispatchControlRequest(
   if (!url.pathname.startsWith(CONTROL_PREFIX)) return null;
   const route = url.pathname.slice(CONTROL_PREFIX.length);
   const registered = matchControlRoute(controlRoutes, route);
+  noteControlOperation(registered?.operation);
   const dispatch = (next: Request) => dispatchControlRequest(controlRoutes, next, options);
   if (registered && "earlyRespond" in registered) return registered.earlyRespond(request, options, dispatch);
   const refusal = await rejectUnroutedViewerRequest(request, options, dispatch);

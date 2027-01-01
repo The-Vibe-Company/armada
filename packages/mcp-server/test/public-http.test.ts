@@ -268,7 +268,14 @@ test.each([
       const requestId = refused.headers.get("x-request-id");
       expect(requestId).toBeTruthy();
       expect(lines.map((line) => JSON.parse(line))).toEqual([
-        { event: "http_request", requestId, status: 413, durationMs: expect.any(Number) },
+        {
+          event: "http_request",
+          method: "POST",
+          operation: "unknown",
+          requestId,
+          status: 413,
+          durationMs: expect.any(Number),
+        },
       ]);
       const accepted = await post(1);
       expect(accepted.status).toBe(200);
