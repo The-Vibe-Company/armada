@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { type FailureDiagnostic, failureDiagnostic, type Sql } from "@armada/core/server";
 import { redactForLog } from "./log.ts";
 import type { StopRefusalEvidence } from "./stop-refusal-evidence.ts";
-import { deferTransactionLog } from "./wake-bus.ts";
+import { deferTransactionLog, hasTransactionLogs } from "./wake-bus.ts";
 
 export const REQUEST_ID_HEADER = "x-request-id";
 type Log = (line: string) => void;
@@ -76,7 +76,7 @@ export async function observeTriggerJobs(
   sandboxId: string,
   source: "status" | "output" | "report" | readonly string[],
 ) {
-  if (!currentRequestId()) return;
+  if (!currentRequestId() || !hasTransactionLogs(tx)) return;
   const turns = typeof source !== "string";
   const types = turns
     ? ["turn.finished", "turn.failed"]
@@ -85,30 +85,42 @@ export async function observeTriggerJobs(
       : source === "output"
         ? ["sandbox.output.available"]
         : ["agent.report.ready", "agent.report.blocked"];
+  const exportJobs = turns
+    ? `and d.payload->>'promptId'=any($3::text[])
+      union all
+      select j.id, j.xmin from public.sandboxes s cross join unnest($3::text[]) as p(prompt)
+      join public.jobs j on j.idem_key=jsonb_build_array('internal',s.org_id,'langfuse_export',s.id,null,p.prompt)::text
+      where s.id=$1::uuid and j.kind='langfuse_export' and j.sandbox_id=s.id`
+    : "";
+  // WARNING: A visible in-progress row can belong to a savepoint with its own xmin.
   async function read() {
     try {
       await tx.query("savepoint admission_read");
-      const { rows } = await tx.query<{ id: string }>(
-        `select d.id from public.outbound_webhook_deliveries d
-         where d.next_attempt_at=now() and d.delivered_at is null and d.attempts<5
-           and d.xmin=pg_current_xact_id_if_assigned()::xid
-           and d.payload->>'sandboxId'=$1::uuid::text and d.payload->>'type'=any($2::text[])
-         ${
-           turns
-             ? `and d.payload->>'promptId'=any($3::text[])
-         union all
-         select j.id from public.langfuse_turn_exports r
-           join public.jobs j on j.idem_key=jsonb_build_array('internal',r.org_id,'langfuse_export',r.sandbox_id,null,r.prompt_id)::text
-         where r.sandbox_id=$1::uuid and r.prompt_id=any($3::text[]) and r.completed_at is null
-           and r.xmin=pg_current_xact_id_if_assigned()::xid and j.xmin=r.xmin and j.kind='langfuse_export'`
-             : ""
-         }`,
-        turns ? [sandboxId, types, source] : [sandboxId, types],
-      );
-      await tx.query("release savepoint admission_read");
-      return new Set(rows.map((row) => row.id));
+      try {
+        const { rows } = await tx.query<{ id: string }>(
+          `with candidates(id,writer) as materialized (
+             select d.id,d.xmin from public.outbound_webhook_deliveries d
+             where d.next_attempt_at=now() and d.delivered_at is null and d.attempts<5
+               and d.payload->>'sandboxId'=$1::uuid::text and d.payload->>'type'=any($2::text[])
+             ${exportJobs}
+           )
+           select id from candidates cross join (
+             select pg_current_xact_id_if_assigned()::text::bigint as top_id
+           ) owner
+           where writer=pg_current_xact_id_if_assigned()::xid
+              or (writer::text::bigint > (top_id & 4294967295)
+                  and pg_xact_status(((top_id & ~4294967295::bigint) | writer::text::bigint)::text::xid8)='in progress')`,
+          turns ? [sandboxId, types, source] : [sandboxId, types],
+        );
+
+        return new Set(rows.map((row) => row.id));
+      } catch {
+        await tx.query("rollback to savepoint admission_read");
+      } finally {
+        await tx.query("release savepoint admission_read");
+      }
     } catch {
-      await tx.query("rollback to savepoint admission_read").catch(() => {});
+      return;
     }
   }
   const before = await read();
@@ -116,6 +128,22 @@ export async function observeTriggerJobs(
   return async () => {
     for (const id of (await read()) ?? []) if (!before.has(id)) recordTriggerAdmission(tx, id);
   };
+}
+
+export async function observeCommittedReport(sql: Sql, id: string, writer: string, started: string) {
+  if (!currentRequestId() || !writer || !started || hasTransactionLogs(sql)) return;
+  try {
+    const { rows } = await sql.query<{ id: string }>(
+      `select id from public.outbound_webhook_deliveries
+       where next_attempt_at=$3::timestamptz and delivered_at is null and attempts<5
+         and xmin=$2::xid and pg_current_xact_id_if_assigned() is null
+         and payload->>'sandboxId'=$1::uuid::text and payload->>'type' in ('agent.report.ready','agent.report.blocked')`,
+      [id, writer, started],
+    );
+    for (const row of rows) recordJobAdmission(sql, row.id, null, true);
+  } catch {
+    return;
+  }
 }
 
 type TurnOutcome = "admitted" | "deferred" | "denied" | "uncertain";

@@ -297,7 +297,9 @@ export class GoldenBuildJobs {
           ],
         )
       ).rows[0]!;
-      onInsert?.(sql, inserted.id);
+      try {
+        onInsert?.(sql, inserted.id);
+      } catch {}
       return inserted;
     });
     return this.dto(job, input.name);

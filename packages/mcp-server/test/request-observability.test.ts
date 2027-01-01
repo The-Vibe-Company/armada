@@ -1,26 +1,31 @@
 import { describe, expect, jest, spyOn, test } from "bun:test";
 import type { Sql } from "@armada/core";
-import { decryptSecret } from "@armada/core/server";
+import { createSqlVaultStore, decryptSecret } from "@armada/core/server";
 import { carryPausedTurns } from "../src/account-template-pause.ts";
 import { createTurnDispatchJob } from "../src/account-turn-dispatch.ts";
 import { accountTurnInputDigest, createAccountTurnQueue } from "../src/account-turn-queue.ts";
 import type { Caller } from "../src/caller.ts";
+import { handleControlRequest } from "../src/control.ts";
 import { registeredControlRoutes } from "../src/control-routes.ts";
 import { callRestSend } from "../src/control-tool-routes.ts";
 import { createSqlData } from "../src/data.ts";
-import { createHandler } from "../src/http.ts";
+import { createHandler, providerRegistry } from "../src/http.ts";
 import { createJobsRunner, type Job } from "../src/jobs/runner.ts";
 import { createJobsStore } from "../src/jobs/store.ts";
+import { enqueueDurableActorWebhook } from "../src/outbound-webhooks.ts";
 import { continueRequest, observeProvider, observeProviderCall, observeRequest } from "../src/request-observability.ts";
 import { type ControlRoutes, defineRoutes, registerRoutes } from "../src/routes.ts";
 import { createRuntimeEnrolments, runtimeTransaction, scopedRuntimeSql } from "../src/runtime-enrolment.ts";
 import { createRuntimeEvents } from "../src/runtime-events.ts";
 import { transitionSandbox } from "../src/sandbox-lifecycle.ts";
+import { captureFinalOutputs } from "../src/sandbox-outputs.ts";
 import { controlMountModule } from "../src/server-mounts.ts";
 import { registerServer } from "../src/server-registration.ts";
 import type { ServerServices } from "../src/server-services.ts";
+import { sqlOver } from "../src/sql.ts";
+import { shareTransactionLogs } from "../src/wake-bus.ts";
 import { rowOnlyDatabase } from "./row-only-database.ts";
-import { bunLikeSql, ENCRYPTION_KEY } from "./support.ts";
+import { bunLikeSql, ENCRYPTION_KEY, harness, PUBLIC_URL } from "./support.ts";
 
 test.each([
   ["HTTP request", (work: () => Promise<Response>) => observeRequest(work)],
@@ -286,7 +291,7 @@ describe("accepted operation correlation", () => {
           body: JSON.stringify(input),
         }),
       );
-    return { db, sql, id, input, send, context, caller, lines, log };
+    return { db, sql, id, input, send, context, caller, lines, log, people };
   }
 
   test.each(["cancel", "lock", "expiry", "replacement"] as const)(
@@ -432,6 +437,52 @@ describe("accepted operation correlation", () => {
     },
   );
 
+  test.each(["CLAIM_TURN", '"claim_turn"', '"Claim_Turn"'])(
+    "savepoint shadow %s retains only committed evidence",
+    async (name) => {
+      const { db, people } = await database();
+      const sql = bunLikeSql(db);
+      const lines: string[] = [];
+      const log = throwingSink(lines);
+      const kept = name !== '"Claim_Turn"';
+      await sql.transaction!(async (tx) => {
+        await tx.query("SAVEPOINT claim_turn");
+        const store = createJobsStore(scopedRuntimeSql(tx));
+        const admit = (key: string) =>
+          continueRequest(
+            crypto.randomUUID(),
+            () => store.enqueue("webhook", null, null, key, null, { orgId: people.org, maxAttempts: 2 }),
+            log,
+          );
+        await admit("first");
+        const runner = createJobsRunner(
+          store,
+          {
+            webhook: {
+              concurrency: 1,
+              async run() {
+                return { status: "done" };
+              },
+            },
+          },
+          log,
+          undefined,
+          log,
+        );
+        expect(await runner.reconcileOne(new AbortController().signal)).toBe(true);
+        await runner.drain();
+        await tx.query(`SAVEPOINT ${name}`);
+        await admit("discard");
+        await tx.query("ROLLBACK TO claim_turn");
+        expect(lines.map((line) => JSON.parse(line).event)).toEqual(["job_attempt"]);
+      });
+      expect((await db.query("select state from jobs")).rows).toEqual(kept ? [{ state: "done" }] : []);
+      expect(lines.map((line) => JSON.parse(line).event)).toEqual(
+        kept ? ["job_attempt", "job_admitted", "job_committed"] : ["job_attempt"],
+      );
+    },
+  );
+
   async function subscriptions() {
     const f = await turnFixture();
     await f.db.query(
@@ -446,22 +497,150 @@ describe("accepted operation correlation", () => {
     };
   }
 
+  test("actor deliveries share the original owner through savepoint rollback and wrapper reuse", async () => {
+    const { sql, db, id, caller, admissions, log } = await subscriptions();
+    const orgId = caller.orgs[0]!.orgId;
+    const emit = (tx: Sql) => enqueueDurableActorWebhook(tx, orgId, id, { type: "update", payload: "private" });
+    const owner = crypto.randomUUID();
+    await sql.transaction!(async (tx) => {
+      const scoped = scopedRuntimeSql(tx);
+      await tx.query("savepoint discarded");
+      await continueRequest(crypto.randomUUID(), () => emit(scoped), log);
+      await tx.query("rollback to discarded");
+      await tx.query("release discarded");
+      await continueRequest(owner, () => emit(runtimeTransaction(scoped)), log);
+      expect(admissions()).toEqual([]);
+    });
+    const jobs = (await db.query<{ id: string }>("select id from jobs")).rows;
+    await sql.transaction!(emit);
+    await sql.transaction!((tx) => continueRequest(crypto.randomUUID(), () => emit({ query: tx.query.bind(tx) }), log));
+    expect((await db.query("select id from jobs")).rows).toHaveLength(9);
+    expect(jobs).toHaveLength(3);
+    expect(admissions()).toHaveLength(3);
+    expect(admissions()).toEqual(
+      expect.arrayContaining(
+        jobs.map(({ id }) => ({ event: "job_admitted", operationId: id, requestId: owner, generation: null })),
+      ),
+    );
+  });
+
+  test("ordinary enqueue keeps the first request through conflict, claim and outer rollback", async () => {
+    const { sql, caller, admissions, log } = await subscriptions();
+    const options = { orgId: caller.orgs[0]!.orgId, maxAttempts: 2 };
+    const insert = (db: Sql) => createJobsStore(db).enqueue("webhook", null, null, "private", null, options);
+    await expect(
+      sql.transaction!(async (tx) => {
+        await continueRequest(crypto.randomUUID(), () => insert(scopedRuntimeSql(tx)), log);
+        expect(admissions()).toEqual([]);
+        throw Error("rollback");
+      }),
+    ).rejects.toThrow("rollback");
+    const requestId = crypto.randomUUID();
+    const operationId = await continueRequest(requestId, () => insert(sql), log);
+    const claimed = await createJobsStore(sql).claim("webhook", crypto.randomUUID(), 60, 1);
+    expect(claimed?.id).toBe(operationId);
+    expect(await continueRequest(crypto.randomUUID(), () => insert(sql), log)).toBe(operationId);
+    expect(admissions()).toEqual([{ event: "job_admitted", requestId, operationId, generation: null }]);
+  });
+
+  test("a lost commit reply cannot turn a delivery retry into an admission", async () => {
+    const { db, caller, log, admissions } = await subscriptions();
+    const lost = sqlOver({
+      unsafe: async () => {
+        throw Error("outside transaction");
+      },
+      begin: async (work) => {
+        await db.transaction((tx) => work({ unsafe: async (q, args) => (await tx.query(q, args)).rows }));
+        throw Error("lost response");
+      },
+    });
+    const insert = (tx: Sql) =>
+      createJobsStore(tx).enqueue("webhook", null, null, "private", null, {
+        orgId: caller.orgs[0]!.orgId,
+        maxAttempts: 2,
+      });
+    await expect(continueRequest(crypto.randomUUID(), () => lost.transaction!(insert), log)).rejects.toThrow(
+      "lost response",
+    );
+    await continueRequest(crypto.randomUUID(), () => insert(bunLikeSql(db)), log);
+    expect((await db.query("select id from jobs")).rows).toHaveLength(1);
+    expect(admissions()).toEqual([]);
+  });
+
+  test("report retries and unchanged output captures do not repeat trigger admissions", async () => {
+    const { sql, db, caller, id, log, admissions } = await subscriptions();
+    await db.query("update sandboxes set task_prompt_id='p' where id=$1", [id]);
+    const report = (db: Sql) => createSqlData(db)(caller).sandboxes.reportTaskOutcome!(id, "p", { state: "ready" });
+    const capture = () =>
+      captureFinalOutputs(sql, { readOutputs: async () => [{ name: "a.txt", bytes: new Uint8Array([1]) }] }, id, {
+        key: ENCRYPTION_KEY,
+      });
+    for (const work of [() => report(sql), capture]) {
+      const requestId = crypto.randomUUID();
+      await continueRequest(requestId, work, log);
+      await continueRequest(crypto.randomUUID(), work, log);
+      expect(admissions().filter((e) => e.requestId === requestId)).toHaveLength(3);
+    }
+    expect(admissions()).toHaveLength(6);
+    expect((await db.query("select id from jobs where kind='webhook'")).rows).toHaveLength(6);
+  });
+
+  test("a second request inside a savepoint cannot relabel earlier report deliveries", async () => {
+    const { sql, db, caller, id, log, admissions } = await subscriptions();
+    await db.query("update sandboxes set task_prompt_id='p' where id=$1", [id]);
+    const owner = crypto.randomUUID();
+    await sql.transaction!(async (tx) => {
+      await tx.query("savepoint report");
+      const report = () =>
+        createSqlData(scopedRuntimeSql(tx))(caller).sandboxes.reportTaskOutcome!(id, "p", { state: "ready" });
+      await continueRequest(owner, report, log);
+      await continueRequest(crypto.randomUUID(), report, log);
+      await tx.query('release "report"');
+      expect(admissions()).toEqual([]);
+    });
+    expect(admissions().map((e) => e.requestId)).toEqual([owner, owner, owner]);
+  });
+
+  test("failed admission evidence leaves the writer able to commit", async () => {
+    const { sql, db, caller, id, log, admissions } = await subscriptions();
+    await db.query("update sandboxes set task_prompt_id='p' where id=$1", [id]);
+    let failed = false;
+    await sql.transaction!(async (tx) => {
+      const wrapper = shareTransactionLogs(tx, {
+        query: (q, args) => {
+          if (q.includes("d.next_attempt_at=now()")) {
+            failed = true;
+            return tx.query("select 1/0");
+          }
+          return tx.query(q, args);
+        },
+      });
+      await continueRequest(
+        crypto.randomUUID(),
+        () => createSqlData(wrapper)(caller).sandboxes.reportTaskOutcome!(id, "p", { state: "ready" }),
+        log,
+      );
+    });
+    expect(failed).toBe(true);
+    expect(admissions()).toEqual([]);
+    expect((await db.query("select id from jobs")).rows).toHaveLength(3);
+  });
+
   test("deletion fanout waits for the outer owner and excludes rollback", async () => {
-    const { sql, db, log, admissions } = await subscriptions();
+    const { sql, db, people, log, admissions } = await subscriptions();
     const sandboxId = crypto.randomUUID();
     await db.query(
       `insert into sandboxes(id,org_id,owner_id,boat_id,golden_id,harness,status,stopped_at)
       select $1,org_id,owner_id,$1::uuid::text,golden_id,harness,'stopped',now() from sandboxes limit 1`,
       [sandboxId],
     );
-    const requestId = crypto.randomUUID();
-    const remove = (rollback: boolean) =>
-      sql.transaction!((tx) =>
-        runtimeTransaction(tx).transaction!(async (inner) => {
-          const result = await continueRequest(
-            requestId,
+    await expect(
+      sql.transaction!(async (tx) => {
+        const inner = await runtimeTransaction(tx).transaction!((scope) =>
+          continueRequest(
+            crypto.randomUUID(),
             () =>
-              transitionSandbox(inner, {
+              transitionSandbox(scope, {
                 sandboxId,
                 expectedGeneration: 1,
                 fromStates: ["stopped", "failed"],
@@ -471,16 +650,53 @@ describe("accepted operation correlation", () => {
                 effects: [],
               }),
             log,
-          );
-          expect(admissions()).toEqual([]);
-          if (rollback) throw Error("outer rollback");
-          return result.kind;
-        }),
-      );
-    await expect(remove(true)).rejects.toThrow("outer rollback");
+          ),
+        );
+        expect(inner.kind).toBe("applied");
+        expect((await tx.query("select id from jobs")).rows).toHaveLength(3);
+        expect(admissions()).toEqual([]);
+        throw Error("outer rollback");
+      }),
+    ).rejects.toThrow("outer rollback");
     expect((await db.query("select id from jobs")).rows).toEqual([]);
     expect(admissions()).toEqual([]);
-    expect(await remove(false)).toBe("applied");
+    const server = await harness({}, { db, people });
+    let requestId: string | null;
+    try {
+      const store = createSqlVaultStore(sql);
+      server.boat.provider.delete = async () => ({ status: "deleted" });
+      const token = await server.token(people.owner);
+      const remove = () =>
+        observeRequest(
+          async () =>
+            (await handleControlRequest(
+              new Request(PUBLIC_URL + "/api/v1/sandboxes/" + sandboxId, {
+                method: "DELETE",
+                headers: { authorization: "Bearer " + token },
+              }),
+              {
+                authStore: server.auth,
+                store,
+                encryptionKey: ENCRYPTION_KEY,
+                data: createSqlData(sql),
+                supabase: { supabaseUrl: "https://project.supabase.co", anonKey: "anon" },
+                providers: providerRegistry({
+                  vault: store,
+                  encryptionKey: ENCRYPTION_KEY,
+                  providerFor: server.boat.providerFor,
+                  runtimeProviderFor: async () => server.boat.provider,
+                }),
+              },
+            ))!,
+          log,
+        );
+      const first = await remove();
+      expect(await first.json()).toEqual({ id: sandboxId, status: "deleted" });
+      requestId = first.headers.get("x-request-id");
+      expect((await remove()).status).toBe(200);
+    } finally {
+      await server.close();
+    }
     const jobs = (await db.query<{ id: string }>("select id from jobs where kind='webhook'")).rows;
     expect(jobs).toHaveLength(3);
     expect(admissions()).toHaveLength(3);

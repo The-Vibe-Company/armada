@@ -286,8 +286,7 @@ export function createRuntimeEvents(
         );
       }
       const terminal = fresh.filter(
-        (item) =>
-          item.kind === "prompt" && item.promptId && ["finished", "failed", "interrupted"].includes(item.status),
+        (item) => item.kind === "prompt" && item.promptId && isFinalPromptStatus(item.status),
       );
       const admissions = terminal.length
         ? await observeTriggerJobs(

@@ -297,7 +297,9 @@ export async function enqueueGoldenRetirement(
       id,
     ],
   );
-  if (rows[0]?.id === id) onInsert?.(sql, id);
+  try {
+    if (rows[0]?.id === id) onInsert?.(sql, id);
+  } catch {}
 }
 
 export interface GoldenSnapshotRetirementOptions {

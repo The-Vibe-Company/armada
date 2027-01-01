@@ -56,7 +56,7 @@ import {
   usesDiskStopJob,
   usesHostLaunch,
 } from "./provider-runtime-admission.ts";
-import { observeTriggerJobs, recordOperatorFailure } from "./request-observability.ts";
+import { observeCommittedReport, observeTriggerJobs, recordOperatorFailure } from "./request-observability.ts";
 import { dispatchableRuntimeCommand } from "./runtime-authority-extension.ts";
 import { pruneRuntimeCommandsBatch, pruneRuntimeEventsBatch } from "./runtime-history-prune.ts";
 import { unsettledRuntimeCommands } from "./runtime-idle-evidence.ts";
@@ -601,7 +601,7 @@ export async function transitionSandbox(tx: Sql, input: SandboxTransition) {
   if (!result) throw new Error("Sandbox transition did not return a result.");
   if (!result.applied) return { kind: "conflict" } satisfies SandboxTransitionResult;
   if (result.generation === null) throw new Error("Applied sandbox transition did not return a generation.");
-  await admissions?.();
+  if (admissions) await admissions();
   if (input.toState === "deleted") await purgeWorkRecovery(tx, input.sandboxId);
   const wakeKey = eventFeedWakeKey(input.sandboxId);
   if (!deferTransactionWake(tx, wakeKey)) runtimeWakes.notify(wakeKey);
@@ -2460,7 +2460,8 @@ export async function reportSandboxTaskOutcome(
   outcome: TaskOutcome,
   expectedGeneration?: number,
 ) {
-  const result = await sql.query(
+  const admissions = await observeTriggerJobs(sql, id, "report");
+  const result = await sql.query<{ writer: string; started: string }>(
     `update public.sandboxes s set task_outcome=$5::text::jsonb,
        pull_request_reports=(s.pull_request_reports - (s.lifecycle_generation::text || ':' || $4::text)) ||
          case when $5::text::jsonb->>'state'='ready' and ($5::text::jsonb ? 'prNumber' or $5::text::jsonb ? 'prUrl')
@@ -2473,10 +2474,13 @@ export async function reportSandboxTaskOutcome(
      and s.status not in ('starting','deleted')
      and (s.status<>'running' or (s.provider='docker' and s.stop_requested_at is null
        and exists(select 1 from public.runtime_idle_turns where sandbox_id=s.id and prompt_id=$4 and settled)))
-     returning s.id`,
+     returning s.id, s.xmin::text as writer, now()::text as started`,
     [...scope, id, promptId, JSON.stringify(outcome), expectedGeneration ?? null],
   );
-  if (!result.rows.length) throw new DataError("The turn changed or this sandbox is not reportable.");
+  const row = result.rows[0];
+  if (!row) throw new DataError("The turn changed or this sandbox is not reportable.");
+  if (admissions) await admissions();
+  else await observeCommittedReport(sql, id, row.writer, row.started);
 }
 
 type Report = { prNumber?: number; prUrl?: string };
