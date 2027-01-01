@@ -75,20 +75,21 @@ const toMs = (v: string | Date | null | undefined) =>
 
 const ALLOW_SQL = `select window_id as "windowId",granted_percent::float8 as "grantedPercent",baseline_used_percent::float8 as "baselineUsedPercent" from public.account_credit_requests where account_id=$1 and account_version=$2 and org_id=$3 and borrower_id=$4 and status='approved' and revoked_at is null and expires_at>$5::timestamptz and granted_percent is not null and used_percent<granted_percent for share`;
 const METER_GRANTS_SQL = `select id,borrower_id as "borrowerId",window_id as "windowId",granted_percent::float8 as "grantedPercent",baseline_used_percent::float8 as "baselineUsedPercent",used_percent::float8 as "usedPercent",last_observed_used_percent::float8 as "lastObservedUsedPercent",coalesce(last_attributed_at,decided_at,created_at) as since from public.account_credit_requests where account_id=$1 and account_version=$2 and status='approved' and revoked_at is null and expires_at>$3::timestamptz and granted_percent is not null order by id for update`;
-// A launch can be claimed repeatedly before readiness. Preserve fallback once a prompt
-// could have been issued, even if its receipt or metering has not arrived yet.
+const UNSTARTED_LAUNCH_SQL = `s.task_prompt_id is null
+  and coalesce(s.usage_turns->>'turnCount','0')='0'
+  and coalesce(s.usage_turns->'turns','[]'::jsonb)='[]'::jsonb
+  and s.status not in ('ready','running')
+  and coalesce((
+    select t.from_status='starting' from public.sandbox_transitions t
+    where t.sandbox_id=s.id order by t.id limit 1),
+    s.status='starting' and s.lifecycle_generation=1 and exists(
+      select 1 from public.jobs j where j.sandbox_id=s.id and j.generation=1 and j.kind='launch'))
+  and not exists(
+    select 1 from public.sandbox_transitions t where t.sandbox_id=s.id
+      and t.to_status in ('ready','running'))`;
 const METER_SB_SQL = `select owner_id as "ownerId",harness::text as harness,created_at as "createdAt",stopped_at as "stoppedAt",deleted_at as "deletedAt",last_observed_at as "lastObservedAt",usage_turns as "usageTurns" from public.sandboxes s
   where credential_id=$1 and credential_version=$2
-    and not (s.usage_turns is null and s.task_prompt_id is null
-      and s.status not in ('ready','running')
-      and coalesce((
-        select t.from_status='starting' from public.sandbox_transitions t
-        where t.sandbox_id=s.id order by t.id limit 1),
-        s.status='starting' and s.lifecycle_generation=1 and exists(
-          select 1 from public.jobs j where j.sandbox_id=s.id and j.generation=1 and j.kind='launch'))
-      and not exists(
-        select 1 from public.sandbox_transitions t where t.sandbox_id=s.id
-          and t.to_status in ('ready','running')))
+    and not (${UNSTARTED_LAUNCH_SQL})
     and ((deleted_at is null and stopped_at is null) or stopped_at>=$3::timestamptz or deleted_at>=$3::timestamptz or last_observed_at>=$3::timestamptz or created_at>=$3::timestamptz)`;
 const METER_UPD_SQL = `update public.account_credit_requests set used_percent=$2,baseline_used_percent=coalesce(baseline_used_percent,$3),last_observed_used_percent=$3,last_attributed_at=$4::timestamptz,status=case when $5::boolean then 'exhausted' else status end,updated_at=$4::timestamptz where id=$1 and status='approved'`;
 

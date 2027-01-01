@@ -7,8 +7,6 @@ const selectedAccount = `select 1 from public.credentials c where ${ownedAccount
 export const ownedLaunchAccount = `exists(${selectedAccount})`;
 export const lockOwnedLaunchAccount = `exists(${selectedAccount} for share of c nowait)`;
 
-// Sharing can change scope and principal during planning. Check current ownership
-// with ownedAccount under lock and at consumption, independently of the launch identity.
 export const launchAccountBinding = `(select jsonb_build_object(
     'job',j.id,'generation',j.generation::text,'machine',s.provider_sandbox_id,'allocation',s.docker_generation,
     'owner',s.owner_id,'org',s.org_id,'kind',a.kind,
