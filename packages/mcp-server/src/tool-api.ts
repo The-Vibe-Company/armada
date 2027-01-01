@@ -1,9 +1,11 @@
 import {
   API_FAILURE_STATUS,
   type ApiFailureCode,
+  GitHubHydrationError,
   type GitHubHydrationPhase,
   githubHydrationPhase,
-  type LaunchError,
+  LaunchError,
+  ProviderError,
   type ProviderRateLimitDetails,
   providerRateLimitDetails,
 } from "@armada/core";
@@ -86,8 +88,32 @@ import { sandboxOperations } from "@armada/core/contract";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { INTERNAL_FAILURE_MESSAGE } from "./control-response.ts";
 import { boundedSandboxCall } from "./sandbox-call.ts";
-import { refuseConversationSelector, SINGLE_CONVERSATION_GUIDANCE } from "./sandbox-conversation.ts";
+import { describeToolFailure, logToolFailure } from "./tool-failure.ts";
 import { bindRestTool, type ToolContext } from "./tools.ts";
+
+export function validatedToolInput<T extends Record<string, unknown>>(name: string, input: z.ZodSafeParseResult<T>) {
+  if (!input.success) {
+    const details = input.error.issues.map((issue) => `${issue.message} at ${issue.path.join(".")}`).join("\n");
+    throw new ToolApiError("internal", `Input validation error: Invalid arguments for tool ${name}: ${details}`);
+  }
+  // Organization scope was selected from the original body. Tool handlers never receive it.
+  const { org: _org, ...toolInput } = input.data;
+  return toolInput;
+}
+
+export function restToolFailure(error: unknown, name: string, logError?: ToolContext["logError"]) {
+  const { code, message } = describeToolFailure(error);
+  logToolFailure(error, name, code, logError);
+  const details =
+    error instanceof GitHubHydrationError
+      ? error.details
+      : error instanceof ProviderError && code === "rate_limited"
+        ? providerRateLimitDetails({ ...error.details, retryAfterSeconds: error.retryAfterSeconds })
+        : error instanceof LaunchError && error.reason
+          ? launchDetails.safeParse({ reason: error.reason, action: error.action, stage: error.stage }).data
+          : undefined;
+  return new ToolApiError(code, message, details, { cause: error });
+}
 
 function parseSandboxToolInput(name: string, body: Record<string, unknown>) {
   const operation = Object.values(sandboxOperations).find((entry) => entry.toolName === name);
@@ -100,13 +126,6 @@ export async function callSharedTool(
   args: Record<string, unknown>,
   parsed = parseSandboxToolInput(name, args),
 ) {
-  if (name === "send") {
-    try {
-      refuseConversationSelector(args);
-    } catch {
-      throw new ToolApiError("conflict", SINGLE_CONVERSATION_GUIDANCE);
-    }
-  }
   if ((name === "steer" || name === "interrupt") && Object.hasOwn(args, "conversation_id"))
     throw new ToolApiError("invalid_request", "Turn controls target the sandbox by ID. Omit conversation_id.");
   const measure: NonNullable<ToolContext["measure"]> = context.measure ?? ((_phase, work) => work());
@@ -122,12 +141,7 @@ export async function callSharedTool(
     invoke = async () => {
       const input =
         parsed ?? (config.input instanceof z.ZodObject ? config.input : z.object(config.input)).safeParse(args);
-      if (!input.success) {
-        const details = input.error.issues.map((issue) => `${issue.message} at ${issue.path.join(".")}`).join("\n");
-        throw new ToolApiError("internal", `Input validation error: Invalid arguments for tool ${name}: ${details}`);
-      }
-      // Organization scope was selected from the original body. Tool handlers never receive it.
-      const { org: _org, ...toolInput } = input.data;
+      const toolInput = validatedToolInput(name, input);
       const result = await run(toolInput as Parameters<typeof run>[0]);
       if (
         !result.isError &&

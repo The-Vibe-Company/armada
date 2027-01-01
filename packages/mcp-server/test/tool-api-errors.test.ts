@@ -1,5 +1,6 @@
 import { expect, spyOn, test } from "bun:test";
 import { LaunchError, ProviderError } from "@armada/core";
+import { callRestSend } from "../src/control-tool-routes.ts";
 import { callSharedTool, ToolApiError } from "../src/tool-api.ts";
 import type { ToolContext } from "../src/tools.ts";
 
@@ -126,7 +127,7 @@ test.each([
   const provider = spyOn(ctx, "provider");
 
   await expect(
-    callSharedTool(ctx, "send", { id: "sandbox", prompt: "Continue", conversation_id: requested }),
+    callRestSend(ctx, { id: "sandbox", prompt: "Continue", conversation_id: requested }),
   ).rejects.toMatchObject({
     code: "conflict",
     status: 409,

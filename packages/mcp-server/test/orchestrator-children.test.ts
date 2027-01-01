@@ -1,4 +1,5 @@
 import { expect, mock, spyOn, test } from "bun:test";
+import { ORCHESTRATOR_SCOPED_PATH, scopedRestOperations } from "@armada/core/contract";
 import { createSqlVaultStore, DelegatedAuthority, encryptSecret, type Sql } from "@armada/core/server";
 import { insertSandboxFixture } from "../../core/test/sandbox.fixture.ts";
 import { createTurnDispatchJob } from "../src/account-turn-dispatch.ts";
@@ -20,6 +21,7 @@ import {
   RuntimeReconciliationConflict,
 } from "../src/runtime-reconciliation-conflict.ts";
 import { createSandboxChildren, type SandboxChildExecutor } from "../src/sandbox-access-children.ts";
+import { createSandboxScopedGateway } from "../src/sandbox-access-scoped-gateway.ts";
 import { createSandboxAccessServices } from "../src/sandbox-access-services.ts";
 import { runtimeWakes, SANDBOX_ADMISSION_WAKE } from "../src/wake-bus.ts";
 import { archivedBoat, runBoatStop } from "./boat-stop.fixture.ts";
@@ -462,8 +464,28 @@ test("own children support independent target receipts while unrelated children 
     }
     const [first, second] = readyChildren;
     if (!first || !second) throw Error("owned child missing");
-    const one = await children.message(token, "same-key", first, "first ticket");
-    expect(one.state).toBe("succeeded");
+    const scoped = createSandboxScopedGateway(children, authority);
+    const call = async (name: string, args: object) => {
+      const response = await scoped(
+        new Request(`https://armada.example${ORCHESTRATOR_SCOPED_PATH}/mcp`, {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${token}`,
+            accept: "application/json, text/event-stream",
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }),
+        }),
+      );
+      if (!response) throw new Error("Missing scoped MCP response");
+      return response;
+    };
+    expect((await call("send", { id: first, prompt: "owner operation" })).status).toBe(403);
+    const args = { idempotencyKey: "same-key", sandboxId: first, text: "first ticket" };
+    expect((await call("message", { ...args, steer: true })).status).toBe(400);
+    const message = (await (await call("message", args)).json()) as { result: { structuredContent: unknown } };
+    const { result: one } = scopedRestOperations.message.output.parse(message.result.structuredContent);
+    expect(one).toMatchObject({ state: "succeeded", sandboxId: first });
     expect((await children.message(token, "same-key", second, "second ticket")).state).toBe("succeeded");
     expect(await children.message(token, "same-key", first, "first ticket")).toEqual(one);
     expect(messages).toEqual([first, second]);
@@ -473,6 +495,11 @@ test("own children support independent target receipts while unrelated children 
     await expect(children.stop(token, "stop-parent", parent.id)).rejects.toThrow("authority");
     await db.query("delete from members where org_id=$1 and user_id=$2", [p.org, p.owner]);
     await expect(children.read(token, second)).rejects.toThrow("authority");
+    const denied = await call("message", { ...args, idempotencyKey: "after-revocation" });
+    expect(await denied.json()).toMatchObject({
+      result: { isError: true, content: [{ type: "text", text: "scoped_authority_denied" }] },
+    });
+    expect(messages).toEqual([first, second]);
   } finally {
     await close();
   }
@@ -1201,7 +1228,6 @@ test("read-only delegated scope cannot override the launch method through untrus
 
 test("production scoped MCP/API gateway uses epoch child authority and never owner dispatch", async () => {
   const { close, sql, p, id, parent, authority, token, selection } = await fixture("ready");
-  const { ORCHESTRATOR_SCOPED_PATH } = await import("@armada/core/contract");
   const { Client } = await import("@modelcontextprotocol/sdk/client/index.js");
   const { StreamableHTTPClientTransport } = await import("@modelcontextprotocol/sdk/client/streamableHttp.js");
   const boat = fakeBoat();
@@ -1298,7 +1324,7 @@ test("production scoped MCP/API gateway uses epoch child authority and never own
     if (!readResponse) throw new Error("Scoped read did not dispatch.");
     expect(readResponse.status).toBe(200);
     expect(publishedResponse("orchestrator-tools/read").safeParse(await readResponse.json()).success).toBe(true);
-    for (const method of ["exec", "credentials", "admin", "owner", "token_create"])
+    for (const method of ["send", "steer", "exec", "credentials", "admin", "owner", "token_create"])
       expect((await api(method, {})).status).toBe(403);
     expect((await api("wait_record", { kind: "child", reference: receipt.sandboxId })).status).toBe(503);
     const denied = await api("read", { sandboxId: unrelated.id });
@@ -1350,6 +1376,8 @@ test("production scoped MCP/API gateway uses epoch child authority and never own
       (await reader.callTool({ name: "launch", arguments: { idempotencyKey: "read-scope-cannot-launch", selection } }))
         .isError,
     ).toBe(true);
+    const message = { idempotencyKey: "read-scope-cannot-message", sandboxId: receipt.sandboxId, text: "Continue" };
+    expect((await reader.callTool({ name: "message", arguments: message })).isError).toBe(true);
     expect((await client.callTool({ name: "read", arguments: { sandboxId: receipt.sandboxId } })).isError).toBe(true); // old epoch
     await sql.query("delete from members where org_id=$1 and user_id=$2", [p.org, p.owner]);
     expect((await reader.callTool({ name: "read", arguments: { sandboxId: receipt.sandboxId } })).isError).toBe(true);

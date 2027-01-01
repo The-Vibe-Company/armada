@@ -14,12 +14,12 @@ import { run } from "../../cli/src/run.ts";
 import { memorySessionStore } from "../../cli/src/session.ts";
 import { createAccountTurnQueue } from "../src/account-turn-queue.ts";
 import { type ControlOptions, handleControlRequest } from "../src/control.ts";
+import { callRestSend } from "../src/control-tool-routes.ts";
 import { createSqlData } from "../src/data.ts";
 import { providerRegistry } from "../src/http.ts";
 import { createResumeJob } from "../src/jobs/resume.ts";
 import { createRuntimeCheckpoint, RuntimeCheckpointRejected } from "../src/runtime-checkpoint.ts";
 import { createRuntimeFollowup } from "../src/runtime-followup.ts";
-import { callSharedTool } from "../src/tool-api.ts";
 import { rowOnlyDatabase } from "./row-only-database.ts";
 import { runtimeFixture } from "./runtime.fixture.ts";
 import { runClaimedStop } from "./stop-job.fixture.ts";
@@ -334,7 +334,7 @@ test("sandbox deletion authorizes live owners/admins, fences activity, and prese
     deletion = request(raced);
     const admission = await Promise.race([started, deletion]);
     if (admission) throw Error(`Delete returned ${admission.status} before acquiring its lease.`);
-    await expect(callSharedTool(context, "send", input("resume"))).rejects.toMatchObject({
+    await expect(callRestSend(context, input("resume"))).rejects.toMatchObject({
       code: "conflict",
       message: "Resume requires the admitted retained stop.",
     });

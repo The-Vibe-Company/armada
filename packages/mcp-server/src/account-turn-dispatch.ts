@@ -495,9 +495,7 @@ export async function dispatchAccountTurn(
     const result = await continueRequest(correlationId, () =>
       boundedSandboxCall(() => dispatch(caller, input.data, guarded)),
     );
-    requireSendResult(result);
-    if (result.id.toLowerCase() !== sandboxId || (result.requestId !== undefined && result.requestId !== requestId))
-      throw new ToolError("internal", "Send receipt does not match the claimed turn.");
+    requireSendResult(result, { id: sandboxId, request_id: requestId });
     phase = "publish_receipt";
     const resultEnc = await encryptSecret(JSON.stringify(result), key);
     await settleAccountTurn(sql, entry, claim, (tx) =>

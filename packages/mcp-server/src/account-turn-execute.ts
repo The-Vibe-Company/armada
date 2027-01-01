@@ -13,9 +13,22 @@ export type TurnContext = Pick<ControlOptions, "dockerControls" | "runtimeSend">
   now(): Date;
 };
 
-export function requireSendResult(value: unknown): asserts value is SendResult {
-  if (!sandboxOperations.sendPrompt.output.safeParse(value).success)
-    throw new ToolError("internal", "Output validation error for tool send.");
+export function requireSendResult(
+  value: unknown,
+  input?: Pick<RuntimeFollowupInput, "id" | "request_id">,
+): asserts value is SendResult {
+  const receipt = sandboxOperations.sendPrompt.output.safeParse(value);
+  if (!receipt.success) throw new ToolError("internal", "Output validation error for tool send.");
+  if (!input) return;
+  const { id, requestId } = receipt.data;
+  if (
+    id.toLowerCase() !== input.id.toLowerCase() ||
+    (requestId !== undefined &&
+      input.request_id !== undefined &&
+      requestId !== input.request_id &&
+      requestId !== input.request_id.toLowerCase())
+  )
+    throw new ToolError("internal", "Send receipt does not match the requested turn.");
 }
 
 export const dispatchTurn: (
