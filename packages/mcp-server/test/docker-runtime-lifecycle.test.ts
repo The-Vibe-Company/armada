@@ -11,6 +11,7 @@ import { createDockerRuntimeLifecycle } from "../src/docker-runtime-lifecycle.ts
 import { createDockerSandboxControls } from "../src/docker-sandbox-controls.ts";
 import { createDockerSandboxService } from "../src/docker-sandbox-service.ts";
 import { launchCredentials } from "../src/launch-credentials.ts";
+import { controlRoutes } from "../src/modules.ts";
 import { createRuntimeCommands } from "../src/runtime-commands.ts";
 import { createRuntimeEnrolments, scopedRuntimeSql } from "../src/runtime-enrolment.ts";
 import { createRuntimeEvents } from "../src/runtime-events.ts";
@@ -223,7 +224,7 @@ test.each(["prompt", "readable variables", "MCP health", "MCP configuration", "M
           input.id,
         ])
       ).rows[0]?.configured;
-    const dispatch = createQueuedSandboxDispatch({
+    const dispatch = createQueuedSandboxDispatch(controlRoutes, {
       authStore: createMemoryAuthStore(),
       supabase: { supabaseUrl: "https://unused.test", anonKey: "fixture" },
       store: createSqlVaultStore(sql),

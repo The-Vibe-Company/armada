@@ -2,10 +2,12 @@ import { describe, expect, spyOn, test } from "bun:test";
 import { sandboxCheckOperations } from "@armada/core/contract";
 import { createSqlVaultStore, encryptSecret, type GitHubRuntimeConfiguration, type Sql } from "@armada/core/server";
 import { GitHubBroker } from "../../agent-runtime/src/github-broker.ts";
-import { type ControlOptions, dispatchControlCommand } from "../src/control.ts";
+import type { ControlOptions } from "../src/control.ts";
+import { dispatchControlCommand } from "../src/control.ts";
 import { dockerLaunchRequestHash } from "../src/docker-launch-identity.ts";
 import { enqueueLaunch } from "../src/jobs/launch.ts";
 import { createJobsStore, recordDockerLaunchEvidence } from "../src/jobs/store.ts";
+import { controlRoutes } from "../src/modules.ts";
 import { continueRequest } from "../src/request-observability.ts";
 import { createRuntimeCheckpoint } from "../src/runtime-checkpoint.ts";
 import { createRuntimeEnrolments } from "../src/runtime-enrolment.ts";
@@ -342,6 +344,7 @@ test("GitHub preflight returns the verified repository and connection identity",
     const golden = (await f.db.query<{ name: string }>("select name from goldens where id=$1", [f.row.goldenId]))
       .rows[0]!;
     const result = await dispatchControlCommand(
+      controlRoutes,
       "sandbox/github-preflight-v1",
       f.caller,
       { org: f.people.org, golden: golden.name, repository: "example/web", runtimeVersion: 1 },

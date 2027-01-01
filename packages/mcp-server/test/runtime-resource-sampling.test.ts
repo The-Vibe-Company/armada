@@ -7,6 +7,7 @@ import { insertSandboxFixture } from "../../core/test/sandbox.fixture.ts";
 import { dispatchControlCommand } from "../src/control.ts";
 import { createSqlData } from "../src/data.ts";
 import { installModalLaunchHandoff } from "../src/modal-launch-handoff.ts";
+import { controlRoutes } from "../src/modules.ts";
 import { createRuntimeCommands } from "../src/runtime-commands.ts";
 import { createRuntimeEnrolments } from "../src/runtime-enrolment.ts";
 import { createRuntimeResourceSampler } from "../src/runtime-resource-sampling.ts";
@@ -154,7 +155,8 @@ async function fixture() {
     now,
   };
   const advice = async () =>
-    ((await dispatchControlCommand("sandbox/advice", caller, { id }, options)) as ResourceAdviceResponse).advice;
+    ((await dispatchControlCommand(controlRoutes, "sandbox/advice", caller, { id }, options)) as ResourceAdviceResponse)
+      .advice;
   return {
     sample,
     sql,

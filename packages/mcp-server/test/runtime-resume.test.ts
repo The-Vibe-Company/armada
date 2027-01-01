@@ -9,6 +9,7 @@ import { providerRegistry } from "../src/http.ts";
 import { createResumeJob } from "../src/jobs/resume.ts";
 import { createJobsRunner } from "../src/jobs/runner.ts";
 import { createJobsStore, JOBS_WAKE } from "../src/jobs/store.ts";
+import { controlRoutes } from "../src/modules.ts";
 import { continueRequest } from "../src/request-observability.ts";
 import { createRuntimeCheckpoint, createRuntimeStopCheckpoint } from "../src/runtime-checkpoint.ts";
 import { createRuntimeFollowup } from "../src/runtime-followup.ts";
@@ -188,7 +189,7 @@ describe("Modal retained stop", () => {
           createRuntimeCheckpoint(f.sql, ENCRYPTION_KEY, f.bridge),
         ),
       };
-      const stop = () => dispatchControlCommand("sandbox/stop", f.caller, { id: f.row.id }, controls);
+      const stop = () => dispatchControlCommand(controlRoutes, "sandbox/stop", f.caller, { id: f.row.id }, controls);
       expect(await stop()).toMatchObject({ status: "stopping" });
       const resolve = async () => providers.resolve((await controls.data(f.caller).sandboxes.get(f.row.id))!, f.caller);
       if (recover) {
@@ -335,7 +336,7 @@ describe.each(["boat", "modal"] as const)("%s resume job", (placement) => {
       turn_dispatch: createTurnDispatchJob(
         f.sql,
         ENCRYPTION_KEY,
-        createQueuedSandboxDispatch({
+        createQueuedSandboxDispatch(controlRoutes, {
           authStore: createMemoryAuthStore(),
           supabase: { supabaseUrl: "https://unused.test", anonKey: "fixture" },
           store: createSqlVaultStore(f.sql),
@@ -584,7 +585,7 @@ test("Modal resume skips re-bootstrap after bootstrap_acknowledged and wakes imm
     turn_dispatch: createTurnDispatchJob(
       f.sql,
       ENCRYPTION_KEY,
-      createQueuedSandboxDispatch({
+      createQueuedSandboxDispatch(controlRoutes, {
         authStore: createMemoryAuthStore(),
         supabase: { supabaseUrl: "https://unused.test", anonKey: "fixture" },
         store: createSqlVaultStore(f.sql),

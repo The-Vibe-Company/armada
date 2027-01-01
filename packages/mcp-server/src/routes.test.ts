@@ -1,10 +1,11 @@
 import { expect, test } from "bun:test";
 import { type EventsRequest, eventPageOptions, MAX_SANDBOX_EXTENSION_TTL_SECONDS } from "@armada/core";
-import { type ControlOptions, dispatchControlCommand } from "./control.ts";
+import type { ControlOptions } from "./control.ts";
+import { dispatchControlCommand } from "./control.ts";
 import { readVaultControlBody } from "./control-body.ts";
 import { controlFailureResponse } from "./control-errors.ts";
 import { controlRoutes } from "./modules.ts";
-import { defineRoutes, registerRoutes } from "./routes.ts";
+import { defineRoutes, matchControlRoute, registerRoutes } from "./routes.ts";
 import { ToolApiError } from "./tool-api.ts";
 
 test("registered command routes preserve their HTTP methods and names", () => {
@@ -174,6 +175,13 @@ test("registered command routes preserve their HTTP methods and names", () => {
   `);
 });
 
+test("registered paths resolve to their owning module only", () => {
+  expect(matchControlRoute(controlRoutes, "token/whoami")?.module).toBe("token");
+  expect(matchControlRoute(controlRoutes, "sandboxes/abc")?.module).toBe("sandbox REST");
+  expect(matchControlRoute(controlRoutes, "sandboxes/abc/relay-ticket")?.module).toBe("relay");
+  expect(matchControlRoute(controlRoutes, "sandboxes/abc/unknown")).toBeUndefined();
+});
+
 test("registry construction rejects duplicate routes with both module names", () => {
   const first = defineRoutes("first", { "sandbox/list": () => null });
   const second = defineRoutes("second", { "sandbox/list": () => null });
@@ -220,7 +228,7 @@ test.each([
     { id: "sandbox", request_id: "42ec79bb-0baa-452e-a5c8-0a788e16e880", runtimeVersion: 1, prompt: "" },
   ],
 ] as const)("%s keeps its REST validation code and refuses before touching sandbox data", async (route, body) => {
-  const error = await dispatchControlCommand(route, caller, body, options).catch((reason) => reason);
+  const error = await dispatchControlCommand(controlRoutes, route, caller, body, options).catch((reason) => reason);
   if (!(error instanceof ToolApiError)) throw new Error("Expected a REST validation refusal.", { cause: error });
   expect(error.message).toContain("Input validation error");
   const response = controlFailureResponse(error);
@@ -257,7 +265,7 @@ test.each([
   const preflight = () => {
     throw new Error("Invalid input reached the preflight service.");
   };
-  const error = await dispatchControlCommand(route, caller, body, {
+  const error = await dispatchControlCommand(controlRoutes, route, caller, body, {
     ...options,
     runtimeMcp: { preflight } as unknown as NonNullable<ControlOptions["runtimeMcp"]>,
     runtimeGitHub: { preflight } as unknown as NonNullable<ControlOptions["runtimeGitHub"]>,
@@ -272,9 +280,13 @@ test.each([
   [{ ttlSeconds: Number.MAX_SAFE_INTEGER + 1 }, "invalid"],
   [{ ttlSeconds: MAX_SANDBOX_EXTENSION_TTL_SECONDS + 1 }, "extension_maximum"],
 ] as const)("sandbox extension keeps the lifetime refusal for %j", async (body, code) => {
-  const error = await dispatchControlCommand("sandbox/extend", caller, { id: "sandbox", ...body }, options).catch(
-    (reason) => reason,
-  );
+  const error = await dispatchControlCommand(
+    controlRoutes,
+    "sandbox/extend",
+    caller,
+    { id: "sandbox", ...body },
+    options,
+  ).catch((reason) => reason);
   const response = controlFailureResponse(error);
   expect(response.status).toBe(400);
   expect(await response.json()).toMatchObject({ error: { code } });
@@ -292,6 +304,7 @@ test.each([
   [{ cursor: 42 }, "cursor must be text."],
 ] as const)("REST logs preserve the invalid refusal for %j", async (body, message) => {
   const error = await dispatchControlCommand(
+    controlRoutes,
     "logs/read",
     caller,
     { id: "sandbox", ...body },
@@ -313,15 +326,21 @@ test.each([
 });
 
 test("REST logs leave out-of-range numbers to provider pagination validation", async () => {
-  const error = await dispatchControlCommand("logs/read", caller, JSON.parse('{"id":"sandbox","limit":1e400}'), {
-    ...options,
-    logs: async () => ({
-      providerSandboxId: "provider-sandbox",
-      provider: {
-        events: (request: EventsRequest) => eventPageOptions(request, "modal"),
-      } as never,
-    }),
-  }).catch((reason) => reason);
+  const error = await dispatchControlCommand(
+    controlRoutes,
+    "logs/read",
+    caller,
+    JSON.parse('{"id":"sandbox","limit":1e400}'),
+    {
+      ...options,
+      logs: async () => ({
+        providerSandboxId: "provider-sandbox",
+        provider: {
+          events: (request: EventsRequest) => eventPageOptions(request, "modal"),
+        } as never,
+      }),
+    },
+  ).catch((reason) => reason);
   const response = controlFailureResponse(error);
   expect(response.status).toBe(400);
   expect(await response.json()).toMatchObject({ error: { code: "invalid_request" } });

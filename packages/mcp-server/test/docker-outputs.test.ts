@@ -15,6 +15,7 @@ import { dockerLaunchRequestHash } from "../src/docker-launch-identity.ts";
 import { captureDockerStopOutputs, createDockerOutputReader } from "../src/docker-outputs.ts";
 import { enqueueLaunch } from "../src/jobs/launch.ts";
 import { createJobsStore, recordDockerLaunchEvidence } from "../src/jobs/store.ts";
+import { controlRoutes } from "../src/modules.ts";
 import { observeRequest } from "../src/request-observability.ts";
 import { createRuntimeCommands } from "../src/runtime-commands.ts";
 import { createRuntimeEnrolments } from "../src/runtime-enrolment.ts";
@@ -319,7 +320,13 @@ test("the owner API validates a Docker save and serves the same archive with no 
       saveGitWork: createGitWorkSaver(f.sql, ENCRYPTION_KEY, f.clock),
     };
     const run = (body: object, userId = f.caller.userId) =>
-      dispatchControlCommand("sandbox/save-work", { ...f.caller, userId }, { id: f.id, ...body }, options);
+      dispatchControlCommand(
+        controlRoutes,
+        "sandbox/save-work",
+        { ...f.caller, userId },
+        { id: f.id, ...body },
+        options,
+      );
     await expect(run({ directories: ["extra"] })).rejects.toMatchObject({ code: "invalid" });
     await expect(run({}, f.people.admin)).rejects.toMatchObject({ code: "not_found" });
     await expect(run({ id: crypto.randomUUID() })).rejects.toMatchObject({ code: "not_found" });
@@ -328,6 +335,7 @@ test("the owner API validates a Docker save and serves the same archive with no 
     if (published.status !== "saved") throw Error("missing save");
     await createDockerHostStore(f.sql, ENCRYPTION_KEY).revoke({ orgId: f.people.org, userId: f.people.admin }, f.host);
     const recovery = await dispatchControlCommand(
+      controlRoutes,
       "sandbox/recovery",
       f.caller,
       { id: f.id, recovery_id: published.recovery_id },

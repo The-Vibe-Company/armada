@@ -8,25 +8,31 @@ import { controlFailureResponse } from "./control-errors.ts";
 import { optional } from "./control-input.ts";
 import type { ControlOptions } from "./control-options.ts";
 import { fail } from "./control-response.ts";
-import { controlRoutes } from "./modules.ts";
+import { registeredControlRoutes } from "./control-routes.ts";
 import { recordOperatorFailure } from "./request-observability.ts";
 import { RequestTiming, withRequestTiming } from "./request-timing.ts";
-import { matchControlRoute } from "./routes.ts";
+import { type ControlRoutes, matchControlRoute } from "./routes.ts";
 import { rejectUnroutedViewerRequest } from "./viewer-control.ts";
 
 export const CONTROL_PREFIX = "/api/v1/";
 export type { ConfiguredControlOptions, ControlOptions } from "./control-options.ts";
 
+export const handleControlRequest = dispatchControlRequest.bind(null, registeredControlRoutes);
+
 /**
  * Dispatches the control API using the registered HTTP methods and authentication policies.
  * Returns null for paths outside the control API. No request body, token or credential value is logged.
  */
-export async function handleControlRequest(request: Request, options: ControlOptions): Promise<Response | null> {
+export async function dispatchControlRequest(
+  controlRoutes: ControlRoutes,
+  request: Request,
+  options: ControlOptions,
+): Promise<Response | null> {
   const url = new URL(request.url);
   if (!url.pathname.startsWith(CONTROL_PREFIX)) return null;
   const route = url.pathname.slice(CONTROL_PREFIX.length);
   const registered = matchControlRoute(controlRoutes, route);
-  const dispatch = (next: Request) => handleControlRequest(next, options);
+  const dispatch = (next: Request) => dispatchControlRequest(controlRoutes, next, options);
   if (registered && "earlyRespond" in registered) return registered.earlyRespond(request, options, dispatch);
   const refusal = await rejectUnroutedViewerRequest(request, options, dispatch);
   if (refusal) return refusal;
@@ -43,7 +49,7 @@ async function timedControlRequest(
   request: Request,
   options: ControlOptions & { timing: RequestTiming },
   route: string,
-  registered: ReturnType<typeof controlRoutes.get>,
+  registered: ReturnType<typeof matchControlRoute>,
 ): Promise<Response> {
   const timing = options.timing;
   const methods: readonly string[] = registered?.methods ?? ["POST"];
@@ -73,6 +79,7 @@ async function timedControlRequest(
 }
 
 export async function dispatchControlCommand(
+  controlRoutes: ControlRoutes,
   route: string,
   caller: Caller,
   body: Record<string, unknown>,
@@ -85,10 +92,11 @@ export async function dispatchControlCommand(
   return unknownControlCommand(route, caller, body, options);
 }
 
-export function createQueuedSandboxDispatch(options: ControlOptions) {
+export function createQueuedSandboxDispatch(controlRoutes: ControlRoutes, options: ControlOptions) {
   const { accountTurns: _queue, dockerControls, runtimeSend, ...unqueued } = options;
   const dispatch: DispatchTurn = (caller, input, claim) =>
     dispatchControlCommand(
+      controlRoutes,
       "sandbox/send",
       caller,
       { ...input },

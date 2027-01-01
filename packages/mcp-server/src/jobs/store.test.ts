@@ -33,6 +33,7 @@ import { createGoldenRuntimeEnvironment } from "../golden-runtime-environment.ts
 import { launchRoute } from "../launch-control.ts";
 import { launchCredentials } from "../launch-credentials.ts";
 import { createModalLaunchAdmission } from "../modal-launch-admission.ts";
+import { controlRoutes } from "../modules.ts";
 import { ordinaryLaunchFingerprint } from "../ordinary-launch-receipts.ts";
 import { observeGoldenLaunch } from "../request-timing.ts";
 import { retentionMaintenanceJob, seedRetentionMaintenance } from "../retention-maintenance.ts";
@@ -1972,6 +1973,7 @@ async function modalFirstTurnLane(
       },
     },
     options: { logError: () => {} },
+    controlRoutes,
     control: { sandboxArmadaAccess },
     langfuse: { exportJob: { concurrency: 1 } },
     webhooks: {},
@@ -2399,7 +2401,7 @@ test("the Modal launch prompt dispatches its own receipt through the account wor
   });
   const runtimeSend = createRuntimeFollowup(f.sql, launchEncryptionKey, commands);
   const caller = { userId: f.people.owner, orgs: [{ orgId: f.people.org, role: "member" }], via: "service" } as const;
-  const dispatch = createQueuedSandboxDispatch({
+  const dispatch = createQueuedSandboxDispatch(controlRoutes, {
     authStore: createMemoryAuthStore(),
     supabase: { supabaseUrl: "https://unused.test", anonKey: "fixture" },
     store: createSqlVaultStore(f.sql),
@@ -5229,6 +5231,7 @@ test("an interrupted Modal failure handoff rolls back the failure and delete job
   expect((await f.db.query("select status from sandboxes where id=$1", [id])).rows).toEqual([{ status: "failed" }]);
   const factory = await registeredJobsLane();
   const cleanup = factory({
+    controlRoutes,
     sql: f.sql,
     jobs: createJobsStore(f.sql, launchEncryptionKey),
     config: {},
@@ -7248,7 +7251,6 @@ test("a failed completion transaction replays the same job and preserves its pri
 });
 
 async function registeredJobsLane() {
-  await import("../modules.ts");
   const { jobsModule } = await import("../server-worker-modules.ts");
   const managed = new Map<string, LaneFactory>();
   jobsModule({ workers: { managed } } as Parameters<typeof jobsModule>[0]);
@@ -7261,6 +7263,7 @@ test("the registered jobs lane retries a lost seed reply and preserves the sched
   let purges = 0;
   let seeds = 0;
   const services = {
+    controlRoutes,
     jobs: {
       ...store,
       async enqueue(...args: Parameters<typeof store.enqueue>) {
