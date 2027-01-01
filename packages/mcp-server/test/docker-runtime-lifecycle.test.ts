@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
-import type { Sql } from "@armada/core";
+import { DOCKER_HOST_PROTOCOL, type Sql } from "@armada/core";
 import {
   accountWorkingCountSql,
   createSqlMcpRegistry,
@@ -43,7 +43,7 @@ import { callSharedTool } from "../src/tool-api.ts";
 import { ResumeTurnDeferred } from "../src/tool-error.ts";
 import { archivedBoat, runBoatStop } from "./boat-stop.fixture.ts";
 import { fixtureMachineId, pollMachineBootstrap, queueMachineCreate } from "./docker-create.fixture.ts";
-import { queueMailboxStop } from "./docker-stop.fixture.ts";
+import { queueMailboxStop, runDockerStop } from "./docker-stop.fixture.ts";
 import { useMigratedDatabase } from "./migrated-database.ts";
 import { rowOnlyDatabase } from "./row-only-database.ts";
 import { deliveryIds, persistDrainingAck, runtimeFixture, runtimeFixtureGolden } from "./runtime.fixture.ts";
@@ -618,6 +618,138 @@ async function finishPrompt(
   );
   expect(response?.status).toBe(200);
 }
+
+test.each([true, false])(
+  "Docker retained resume preserves webhook identity, cancelled before stop=%s",
+  async (cancel) => {
+    const f = await fixture();
+    const session = await ready(f);
+    const { id } = f.sandbox;
+    await using resources = new AsyncDisposableStack();
+    resources.defer(async () => {
+      await sql.query("delete from jobs where sandbox_id=$1", [id]);
+    });
+    const { orgId, userId } = f.actor;
+    const caller = { userId, via: "service" as const, orgs: [{ orgId, role: "member" as const }] };
+    const queue = createAccountTurnQueue(sql, key);
+    const jobs = createJobsStore(sql, key);
+    const worker = randomUUID();
+    const admit = async (prompt: string) => {
+      const request_id = randomUUID();
+      await queue.accept(caller, { id, request_id, prompt });
+      const job = (await jobs.claim("turn_dispatch", worker, 30, 1))!;
+      const claim: RuntimeTurnClaim = {
+        canDispatch: async (tx) => (await jobs.inspect(job, worker, tx)) === "dispatch",
+        handoffGeneration: (handoff) => jobs.handoffGeneration(job, worker, handoff),
+      };
+      expect(await admitClaimedAccountTurn(sql, { job, ...claim })).toHaveProperty("entry");
+      return { job, claim, request_id };
+    };
+    const { attempt, sent } = await webhookRetry(sql, orgId, userId, key);
+    const send = async () => {
+      const { job, request_id } = await admit("continue");
+      const native = randomUUID();
+      await service.prompt(f.actor, id, { requestId: request_id, text: "continue" });
+      await complete(session, { promptId: native, conversationId: randomUUID(), status: "running" });
+      await finishPrompt(f, session, native, "continue");
+      expect(await deliveryIds(sql, orgId, userId, key)).toEqual([request_id]);
+      return { job, promptId: request_id, delivery: await attempt() };
+    };
+    let turn = cancel ? await send() : undefined;
+    const unavailable = async () => {
+      throw Error("Unexpected operation");
+    };
+    const dockerControls = createDockerSandboxControls(sql, key, {
+      clock: {
+        now: Date.now,
+        async wait() {
+          await runDockerStop(sql, key, id);
+          const stop = await hosts.poll(f.hostToken, f.installationId);
+          if (stop?.operation !== "stop") throw Error("Expected retained stop");
+          await hosts.complete(f.hostToken, f.installationId, {
+            requestId: stop.requestId,
+            outcome: "completed",
+            machineId: fixtureMachineId,
+          });
+          expect(await runDockerStop(sql, key, id)).toMatchObject({ status: "done" });
+        },
+      },
+    });
+    await callSharedTool(
+      {
+        caller,
+        data: createSqlData(sql)(caller),
+        dockerControls,
+        accountTurns: {
+          ...queue,
+          async cancelQueued(actor, sandbox) {
+            await queue.cancelQueued(actor, sandbox);
+            if (!cancel) turn = await send();
+          },
+        },
+        provider: unavailable,
+        launchCredentials: bootstrapOptions.credentials,
+        exposedSecrets: unavailable,
+        now: () => new Date(),
+        sleep: unavailable,
+      },
+      "stop",
+      { id },
+    );
+    const { job, promptId, delivery } = turn!;
+    await jobs.retireStale(job, worker, undefined);
+    expect(
+      (
+        await sql.query("select state,dispatch_generation,failure_reason from account_turn_queue where request_id=$1", [
+          promptId,
+        ])
+      ).rows,
+    ).toEqual([
+      {
+        state: "failed",
+        dispatch_generation: null,
+        failure_reason: cancel ? "Queued prompt was cancelled." : "Dispatch cancelled by confirmed stop.",
+      },
+    ]);
+    await sql.query("update docker_hosts set daemon_protocol=$2,restore_recovery_supported=true where id=$1", [
+      f.hostId,
+      DOCKER_HOST_PROTOCOL,
+    ]);
+    const resume = createResumeJob({
+      sql,
+      key,
+      commands,
+      turns: queue,
+      provider: unavailable,
+      prepare: unavailable,
+      docker: { prepareResume: unavailable },
+      prepareMcp: unavailable,
+      restoreScopedAccess: unavailable,
+    });
+    const { request_id, claim } = await admit("successor");
+    const found = await reservations.get(f.actor, id);
+    await expect(resume.wake(caller, found, request_id, claim)).rejects.toBeInstanceOf(ResumeTurnDeferred);
+    expect(
+      (
+        await sql.query(
+          "select status,stopped_at,exists(select 1 from runtime_checkpoints where sandbox_id=$1) as checkpoint from sandboxes where id=$1",
+          [id],
+        )
+      ).rows,
+    ).toEqual([{ status: "starting", stopped_at: null, checkpoint: false }]);
+    expect(await attempt()).toBe(delivery);
+    const listing = await deliveryIds(sql, orgId, userId, key);
+    expect(await pruneRuntimeCommandsBatch(sql, [id], 5000, key)).toBeGreaterThan(0);
+    expect({ sent, listing, pruned: await deliveryIds(sql, orgId, userId, key) }).toMatchObject({
+      sent: [
+        { id: delivery, promptId },
+        { id: delivery, promptId },
+      ],
+      listing: [promptId],
+      pruned: [promptId],
+    });
+  },
+);
 
 test("Docker host acceptance keeps its unpublished identity during owner stop", async () => {
   const f = await fixture();
@@ -1476,21 +1608,20 @@ async function ownerStop({ f, queue, sql, input }: Awaited<ReturnType<typeof los
   expect(stopped.rows).toEqual([{ status: "stopping", generation: "2" }]);
 }
 
-async function webhookRetry({ sql, f }: Awaited<ReturnType<typeof lostRuntimeTurn>>) {
-  const { org, owner } = f.people;
+async function webhookRetry(sql: Sql, org: string, owner: string, encryptionKey = ENCRYPTION_KEY) {
   await sql.query(
     "insert into outbound_webhook_endpoints(org_id,url,secret_enc,event_types) values($1,'https://receiver.example/events',$2,array['turn.finished'])",
-    [org, await encryptSecret("fixture", ENCRYPTION_KEY)],
+    [org, await encryptSecret("fixture", encryptionKey)],
   );
   const sent: unknown[] = [];
-  const worker = createOutboundWebhooks(sql, ENCRYPTION_KEY, "https://armada.example", {
+  const worker = createOutboundWebhooks(sql, encryptionKey, "https://armada.example", {
     now: () => Date.UTC(2099, 1, 1),
     async send(_url, body) {
       sent.push(JSON.parse(body));
       return sent.length === 1 ? 503 : 204;
     },
   });
-  const store = createJobsStore(sql, ENCRYPTION_KEY);
+  const store = createJobsStore(sql, encryptionKey);
   const attempt = async () => {
     await sql.query("update jobs set run_after='-infinity' where kind='webhook'");
     await sql.query("update outbound_webhook_deliveries set next_attempt_at='2000-01-01'");
@@ -1512,7 +1643,7 @@ test.each([
   const turn = await lostRuntimeTurn(resources, "modal", true, false, true);
   const { sql, f, input } = turn;
   const { org, owner } = f.people;
-  const { attempt, sent } = await webhookRetry(turn);
+  const { attempt, sent } = await webhookRetry(sql, org, owner);
   await turn.expire(false);
   await sql.query("update jobs set attempts=8 where sandbox_id=$1 and kind='turn_dispatch'", [input.id]);
   if (conflict) await sql.query("update sandboxes set conversation_ids=array['other'] where id=$1", [input.id]);
@@ -1556,7 +1687,7 @@ test.each([
   const turn = await lostRuntimeTurn(resources, "boat", true, false, true);
   const { sql, f, input, queue } = turn;
   const { org, owner } = f.people;
-  const { attempt, sent } = await webhookRetry(turn);
+  const { attempt, sent } = await webhookRetry(sql, org, owner);
   await turn.expire(false);
   await f.deliverDroppedReply(async (reply) => {
     const body = reply.body as { version?: number; result: { conversationId: string } };
@@ -1733,7 +1864,7 @@ test.each(["owner", "rebind"] as const)("retained resume after %s keeps prior de
   const turn = await lostRuntimeTurn(resources, "boat", false, false, true);
   const { sql, f, input, queue } = turn;
   const { org, owner } = f.people;
-  const { attempt, sent } = await webhookRetry(turn);
+  const { attempt, sent } = await webhookRetry(sql, org, owner);
   await turn.expire(false);
   await f.deliverDroppedReply();
   await turn.finish();
@@ -1822,7 +1953,7 @@ test("delivery and status reject a changed live credential version", async () =>
   const { turn, native } = await drainingWriter(resources, true);
   const { sql, f, input, queue } = turn;
   const { org, owner } = f.people;
-  await webhookRetry(turn);
+  await webhookRetry(sql, org, owner);
   await turn.finish();
   expect(await deliveryIds(sql, org, owner)).toEqual([input.request_id]);
   await sql.query("update account_turn_queue set credential_version=credential_version+1 where request_id=$1", [
