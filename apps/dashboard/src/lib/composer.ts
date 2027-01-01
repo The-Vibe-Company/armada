@@ -114,6 +114,32 @@ function queueRefusal(reason: string) {
   );
 }
 
+const FAILURE_PHASES = [
+  "authentication",
+  "session_restore",
+  "model_selection",
+  "session_start",
+  "turn_start",
+  "initialization",
+];
+const PHASE_FAILURES = new Set(
+  [
+    "rate_limited",
+    "usage_limit_exceeded",
+    "context_window_exceeded",
+    "output_limit_exceeded",
+    "reasoning_only",
+    "harness_failed",
+    "authentication_failed",
+    "model_unavailable",
+    "model_selection_failed",
+    "session_restore_failed",
+    "session_start_failed",
+    "turn_start_failed",
+    "harness_initialization_failed",
+  ].flatMap((code) => FAILURE_PHASES.map((phase) => promptFailureReason(`${code}:${phase}`))),
+);
+
 export type SendResolution = "delivered" | "rejected";
 
 type PromptFields = Partial<Record<keyof NonNullable<SandboxStatus["prompt"]>, unknown>>;
@@ -143,7 +169,9 @@ export function sendResolution(prompt: PromptFields, statusMessage: unknown) {
     return "delivered";
   if (
     statusMessage === null &&
-    (prompt.reason === promptFailureReason(prompt.reason) || planLimitFromMessage(prompt.reason))
+    (prompt.reason === promptFailureReason(prompt.reason) ||
+      PHASE_FAILURES.has(prompt.reason) ||
+      planLimitFromMessage(prompt.reason))
   )
     return "delivered";
 }

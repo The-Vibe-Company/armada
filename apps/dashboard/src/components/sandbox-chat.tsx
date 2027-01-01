@@ -226,10 +226,16 @@ export function SandboxChat(props: Props) {
   const router = useRouter();
   const setThreadState = useContext(ThreadStateSetterContext);
   /** Compare submitted fields, since retyping an unconfirmed message can be an explicit retry. */
-  const sendKey = useRef<(LaunchKey & { resolve: (resolution: SendResolution) => void }) | null>(null);
+  const sendKey = useRef<(LaunchKey & { unconfirmed: boolean; resolve: (resolution: SendResolution) => void }) | null>(
+    null,
+  );
   const beginSend = useCallback((data: FormData, resolve: (resolution: SendResolution) => void) => {
     const submitted = messageKeyFor(sendKey.current, data);
-    sendKey.current = { ...submitted, resolve };
+    sendKey.current = {
+      ...submitted,
+      resolve,
+      unconfirmed: submitted.key === sendKey.current?.key && sendKey.current.unconfirmed,
+    };
     return submitted.key;
   }, []);
   const resolveSend = useCallback((id: unknown, resolution: SendResolution) => {
@@ -253,6 +259,10 @@ export function SandboxChat(props: Props) {
     [resolveSend],
   );
   const pendingRuntimePrompt = useRef<string | undefined>(undefined);
+  const unconfirmedRequest = useCallback(() => {
+    const submitted = sendKey.current;
+    return props.pinnedModel && submitted?.unconfirmed ? submitted.key : undefined;
+  }, [props.pinnedModel]);
   const [initialCache] = useState(() => getChatCache(orgId, sandboxId));
   const [outbox, setOutbox] = useState<PendingMessage[]>([]);
   const [history, setHistory] = useState<ChatHistory>(() => initialCache?.history ?? initialChatHistory);
@@ -381,7 +391,7 @@ export function SandboxChat(props: Props) {
       const path = loaded && cursorBefore ? "events" : "history";
       const url = new URL(`/api/sandboxes/${sandboxId}/${path}`, window.location.origin);
       if (cursorBefore) url.searchParams.set("cursor", cursorBefore);
-      const oldestPending = pendingRuntimePrompt.current;
+      const oldestPending = pendingRuntimePrompt.current ?? unconfirmedRequest();
       if (oldestPending) url.searchParams.set("pending", oldestPending);
       const controller = new AbortController();
       session.controller = controller;
@@ -453,7 +463,7 @@ export function SandboxChat(props: Props) {
         if (session.controller === controller) session.controller = null;
       }
     },
-    [applyMetadata, isCurrent, observePrompt, router, sandboxId],
+    [applyMetadata, isCurrent, observePrompt, router, sandboxId, unconfirmedRequest],
   );
 
   const loadOlder = useCallback(async () => {
@@ -464,6 +474,8 @@ export function SandboxChat(props: Props) {
     try {
       const url = new URL(`/api/sandboxes/${sandboxId}/history`, window.location.origin);
       url.searchParams.set("cursor", boundary);
+      const pending = unconfirmedRequest();
+      if (pending) url.searchParams.set("pending", pending);
       const response = await fetch(url, { cache: "no-store" });
       const body: unknown = await response.json();
       if (!isCurrent(session)) return;
@@ -481,7 +493,7 @@ export function SandboxChat(props: Props) {
     } finally {
       setLoadingOlder(false);
     }
-  }, [isCurrent, loadingOlder, observePrompt, observeStatus, sandboxId]);
+  }, [isCurrent, loadingOlder, observePrompt, observeStatus, sandboxId, unconfirmedRequest]);
 
   const drainBufferedFrames = useCallback(
     (session: PollSession) => {
@@ -842,8 +854,11 @@ export function SandboxChat(props: Props) {
     });
   }, []);
   const onSendSettled = useCallback(
-    (requestId: string, promptId: string | undefined) => {
+    (requestId: string, outcome: ActionResult & { promptId?: string | undefined }) => {
+      const promptId = outcome.ok ? (outcome.promptId ?? requestId) : undefined;
       if (promptId) resolveSend(requestId, "delivered");
+      else if (sendKey.current?.key === requestId && !isDefiniteComposerRefusal(outcome))
+        sendKey.current.unconfirmed = true;
       setOutbox((current) =>
         current.flatMap((message) => {
           if (message.requestId !== requestId) return [message];
@@ -1505,7 +1520,7 @@ function ComposerView({
   onDone: () => void;
   beginSend: (data: FormData, resolve: (resolution: SendResolution) => void) => string;
   onSending: (message: PendingMessage) => void;
-  onSendSettled: (requestId: string, promptId: string | undefined) => void;
+  onSendSettled: (requestId: string, outcome: ActionResult & { promptId?: string | undefined }) => void;
 }) {
   const form = useRef<HTMLFormElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -1636,7 +1651,7 @@ function ComposerView({
         outcome = { ok: false, error: UNCONFIRMED_ACTION };
       }
       if (resolution === "rejected") outcome = rejected;
-      if (requestId) onSendSettled(requestId, outcome.ok ? (outcome.promptId ?? requestId) : undefined);
+      if (requestId) onSendSettled(requestId, outcome);
       const untouched = submission?.();
       setPending(null);
       setWaking(false);
