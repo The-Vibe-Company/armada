@@ -1268,7 +1268,7 @@ export function createJobsStore(sql: Sql, encryptionKey?: string) {
       };
       if (job.kind === "turn_dispatch" || job.kind === "resume" || job.kind === "stop")
         return (await withLockedJobGeneration(job, owner, complete)) ?? false;
-      const confirmLaunch = job.kind === "launch" && result.status === "done" && result.confirmLaunch;
+      const confirmLaunch = job.kind === "launch" && result.status !== "fail" && result.confirmLaunch;
       // WARNING: Lock the sandbox before reading evidence or a retry can overwrite a concurrent enrolment.
       const durableRetry =
         job.kind === "launch" &&
