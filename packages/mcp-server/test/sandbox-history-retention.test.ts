@@ -1,8 +1,8 @@
 import { expect, test } from "bun:test";
 import type { SandboxStatus, Sql } from "@armada/core";
 import { pruneEventLogBatch } from "../src/event-feed.ts";
+import { pruneExpiredSandboxHistory } from "../src/retention-maintenance.ts";
 import { pruneRuntimeCommandsBatch, pruneRuntimeEventsBatch } from "../src/runtime-history-prune.ts";
-import { pruneExpiredSandboxHistory } from "../src/sandbox-lifecycle.ts";
 import { rowOnlyDatabase } from "./row-only-database.ts";
 
 const sharedDatabase = rowOnlyDatabase();

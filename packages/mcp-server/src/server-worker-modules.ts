@@ -145,6 +145,7 @@ const jobsLane: LaneFactory = ({
       golden_build: createGoldenBuildJob(goldenBuilds),
       langfuse_export: langfuse.exportJob,
       maintenance: retentionMaintenanceJob(sql, control.applicationVault, options.logError, undefined, {
+        encryptionKey: config.encryptionKey,
         eventRetentionHours: config.eventRetentionHours,
         jobRetentionDays: config.jobRetentionDays,
       }),

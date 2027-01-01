@@ -1,19 +1,26 @@
 import type { ApplicationVault, Sql } from "@armada/core/server";
 import { DEFAULT_EVENT_RETENTION_HOURS, DEFAULT_JOB_RETENTION_DAYS } from "./config.ts";
 import { pruneCompletedDockerHostJobs } from "./docker-host-store.ts";
+import { pruneEventLogBatch } from "./event-feed.ts";
 import type { Job, JobResult } from "./jobs/runner.ts";
 import { type createJobsStore, pruneCompletedJobs, rescheduleRecurringJob } from "./jobs/store.ts";
 import { pruneMcpInvalidations } from "./mcp-http-integration.ts";
 import { pruneCompletedWebhookDeliveries } from "./outbound-webhooks.ts";
 import { pruneExpiredSandboxOutputs } from "./output-transfers.ts";
 import { pruneResourceObservations } from "./resource-store.ts";
-import { pruneExpiredSandboxHistory } from "./sandbox-lifecycle.ts";
+import { pruneRuntimeCommandsBatch, pruneRuntimeEventsBatch } from "./runtime-history-prune.ts";
+import {
+  expiredSandboxHistoryBatch,
+  markSandboxHistoryPruned,
+  type SandboxHistoryPruneResult,
+} from "./sandbox-lifecycle.ts";
 
 const INTERVAL_MS = 10 * 60_000;
 const HOUR_MS = 3_600_000;
 const DAY_MS = 86_400_000;
 
 export interface RetentionMaintenanceOptions {
+  encryptionKey?: string | undefined;
   eventRetentionHours?: number;
   jobRetentionDays?: number;
   report?: (line: string) => void;
@@ -51,7 +58,9 @@ export function retentionMaintenanceJob(
         Promise.resolve().then(() => vault?.purgeExpired()),
         Promise.resolve().then(() => pruneResourceObservations(sql, cutoff)),
         Promise.resolve().then(() => pruneMcpInvalidations(sql, cutoff)),
-        Promise.resolve().then(() => pruneExpiredSandboxHistory(sql, eventCutoff, { now: cutoff })),
+        Promise.resolve().then(() =>
+          pruneExpiredSandboxHistory(sql, eventCutoff, { now: cutoff, encryptionKey: options?.encryptionKey }),
+        ),
         Promise.resolve().then(() => pruneExpiredSandboxOutputs(sql, eventCutoff, cutoff)),
         Promise.resolve().then(() => pruneCompletedJobs(sql, jobCutoff, cutoff)),
         Promise.resolve().then(() => pruneCompletedDockerHostJobs(sql, jobCutoff)),
@@ -75,4 +84,38 @@ export function retentionMaintenanceJob(
       return { status: "retry", after, commit: (tx) => rescheduleRecurringJob(tx, job, after) };
     },
   };
+}
+
+export async function pruneExpiredSandboxHistory(
+  sql: Sql,
+  cutoff: Date,
+  options?: { now?: Date; sandboxBatchLimit?: number; rowBatchLimit?: number; encryptionKey?: string | undefined },
+) {
+  const { candidateIds, rowBatchLimit, nowIso } = await expiredSandboxHistoryBatch(sql, cutoff, options);
+  if (!candidateIds.length)
+    return {
+      candidates: 0,
+      runtimeEventsDeleted: 0,
+      runtimeCommandsDeleted: 0,
+      eventLogDeleted: 0,
+      sandboxesMarkedPruned: 0,
+    } satisfies SandboxHistoryPruneResult;
+  const runtimeEventsDeleted = await pruneRuntimeEventsBatch(sql, candidateIds, rowBatchLimit);
+  const runtimeCommandsDeleted = await pruneRuntimeCommandsBatch(
+    sql,
+    candidateIds,
+    rowBatchLimit,
+    options?.encryptionKey,
+  );
+  const eventLogDeleted = await pruneEventLogBatch(sql, candidateIds, rowBatchLimit);
+
+  const sandboxesMarkedPruned = await markSandboxHistoryPruned(sql, candidateIds, nowIso);
+
+  return {
+    candidates: candidateIds.length,
+    runtimeEventsDeleted,
+    runtimeCommandsDeleted,
+    eventLogDeleted,
+    sandboxesMarkedPruned,
+  } satisfies SandboxHistoryPruneResult;
 }

@@ -1,4 +1,6 @@
 import type { Sql } from "@armada/core";
+import { discardRejectedAliases, FOLLOWUP_COMMAND, UNPUBLISHED_FOLLOWUP } from "./account-turn-recovery.ts";
+import { LATE_PROOF, type PromptMapping, validatedNativeId } from "./queued-prompt-ids.ts";
 
 export async function pruneRuntimeEventsBatch(sql: Sql, sandboxIds: readonly string[], limit = 5000) {
   if (!sandboxIds.length) return 0;
@@ -20,22 +22,46 @@ export async function pruneRuntimeEventsBatch(sql: Sql, sandboxIds: readonly str
   return Number(rows[0]?.deleted ?? 0);
 }
 
-export async function pruneRuntimeCommandsBatch(sql: Sql, sandboxIds: readonly string[], limit = 5000) {
+export async function pruneRuntimeCommandsBatch(sql: Sql, sandboxIds: readonly string[], limit = 5000, key?: string) {
   if (!sandboxIds.length) return 0;
   if (!Number.isSafeInteger(limit) || limit < 1) throw new RangeError("limit must be a positive safe integer");
-  const { rows } = await sql.query<{ deleted: number }>(
-    `with doomed as (
-       select ctid from public.runtime_commands
-       where sandbox_id = any($1::uuid[])
-       limit $2
-     ),
-     deleted as (
-       delete from public.runtime_commands
-       where ctid in (select ctid from doomed)
-       returning 1
-     )
-     select count(*)::int as deleted from deleted`,
-    [sandboxIds, limit],
-  );
-  return Number(rows[0]?.deleted ?? 0);
+  const prune = async (tx: Sql) => {
+    const { rows } = await tx.query<PromptMapping & { deleted: number }>(
+      `with batch as (
+         select ctid as tid,sandbox_id,request_id,epoch from public.runtime_commands
+         where sandbox_id = any($1::uuid[])
+         limit $2
+       ), doomed as (
+         select coalesce(stale.ctid,b.tid) as ctid from batch b
+         left join public.runtime_enrolments e on e.sandbox_id=b.sandbox_id and e.epoch=b.epoch
+         left join public.runtime_commands stale on stale.sandbox_id=e.sandbox_id and stale.epoch<>e.epoch
+           and stale.request_id=case
+             when starts_with(b.request_id,'follow_') then 'docker_prompt_'||substr(b.request_id,8)
+             when starts_with(b.request_id,'docker_prompt_') then 'follow_'||substr(b.request_id,15)
+           end and stale.ctid not in (select tid from batch)
+       ), deleted as (
+         delete from public.runtime_commands
+         where ctid in (select ctid from doomed)
+         returning sandbox_id,request_id
+       ), mappings as (
+         select q.sandbox_id,q.request_id,q.native_prompt_id,proof.*
+         from deleted c join public.account_turn_queue q on ${FOLLOWUP_COMMAND}
+         join public.sandboxes s on s.id=q.sandbox_id
+         ${LATE_PROOF}
+         where ${UNPUBLISHED_FOLLOWUP}
+       )
+       select totals.deleted,m.* from (select count(*)::int as deleted from deleted) totals
+       left join mappings m on true`,
+      [sandboxIds, limit],
+    );
+    const rejected = [];
+    for (const row of rows) {
+      const { sandbox_id, request_id, native_prompt_id } = row;
+      if (native_prompt_id && !(await validatedNativeId(row, key, "prune")))
+        rejected.push({ sandbox_id, request_id, native_prompt_id });
+    }
+    await discardRejectedAliases(tx, rejected);
+    return Number(rows[0]?.deleted ?? 0);
+  };
+  return sql.transaction ? sql.transaction(prune) : prune(sql);
 }

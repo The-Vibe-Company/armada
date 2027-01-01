@@ -33,7 +33,6 @@ import { DataError } from "./data-error.ts";
 import { isDockerPromptRefusal } from "./docker-prompt-refusal.ts";
 import type { DurableHostSource } from "./durable-agents-source.ts";
 import type { Actor } from "./durable-agents-store.ts";
-import { pruneEventLogBatch } from "./event-feed.ts";
 import type { Job } from "./jobs/runner.ts";
 import {
   createJobsStore,
@@ -59,7 +58,6 @@ import {
 } from "./provider-runtime-admission.ts";
 import { currentRequestId, observeTriggerJobs, recordOperatorFailure } from "./request-observability.ts";
 import { dispatchableRuntimeCommand } from "./runtime-authority-extension.ts";
-import { pruneRuntimeCommandsBatch, pruneRuntimeEventsBatch } from "./runtime-history-prune.ts";
 import { unsettledRuntimeCommands } from "./runtime-idle-evidence.ts";
 import { expiredRuntimeRead } from "./runtime-reads.ts";
 import { SandboxStopTargetChanged } from "./runtime-reconciliation-conflict.ts";
@@ -2692,7 +2690,7 @@ export interface SandboxHistoryPruneResult {
   sandboxesMarkedPruned: number;
 }
 
-export async function pruneExpiredSandboxHistory(
+export async function expiredSandboxHistoryBatch(
   sql: Sql,
   cutoff: Date,
   options?: { now?: Date; sandboxBatchLimit?: number; rowBatchLimit?: number },
@@ -2729,20 +2727,10 @@ export async function pruneExpiredSandboxHistory(
   ).rows;
 
   const candidateIds = candidateRows.map((row) => row.id);
-  if (!candidateIds.length) {
-    return {
-      candidates: 0,
-      runtimeEventsDeleted: 0,
-      runtimeCommandsDeleted: 0,
-      eventLogDeleted: 0,
-      sandboxesMarkedPruned: 0,
-    } satisfies SandboxHistoryPruneResult;
-  }
+  return { candidateIds, nowIso, rowBatchLimit };
+}
 
-  const runtimeEventsDeleted = await pruneRuntimeEventsBatch(sql, candidateIds, rowBatchLimit);
-  const runtimeCommandsDeleted = await pruneRuntimeCommandsBatch(sql, candidateIds, rowBatchLimit);
-  const eventLogDeleted = await pruneEventLogBatch(sql, candidateIds, rowBatchLimit);
-
+export async function markSandboxHistoryPruned(sql: Sql, candidateIds: string[], nowIso: string) {
   const marked = await sql.query<{ id: string }>(
     `update public.sandboxes s set events_pruned_at = $2::timestamptz
      where s.id = any($1::uuid[]) and s.events_pruned_at is null and s.status in ('stopped', 'failed', 'deleted')
@@ -2760,11 +2748,5 @@ export async function pruneExpiredSandboxHistory(
     [candidateIds, nowIso],
   );
 
-  return {
-    candidates: candidateIds.length,
-    runtimeEventsDeleted,
-    runtimeCommandsDeleted,
-    eventLogDeleted,
-    sandboxesMarkedPruned: marked.rows.length,
-  } satisfies SandboxHistoryPruneResult;
+  return marked.rows.length;
 }
