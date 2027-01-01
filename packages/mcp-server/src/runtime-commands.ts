@@ -139,24 +139,36 @@ function queuedInGeneration(generation: string) {
     )))`;
 }
 
-const RETAINED_COMMAND = `q.state='failed' and q.dispatch_generation is null and c.epoch<=e.epoch
+// A stopped credential change advances generation without a state transition.
+// Only a completed checkpoint matching the next resume can bridge that gap.
+// Physical stop can clear dispatch_generation before the worker retires.
+const RETAINED_COMMAND = `q.dispatch_generation is null and c.epoch<=e.epoch
   and exists(
     select 1 from public.sandbox_transitions stopped
     join public.sandbox_transitions wake on wake.sandbox_id=stopped.sandbox_id and wake.id>stopped.id
       and wake.generation>stopped.generation and wake.generation<=s.lifecycle_generation
       and wake.actor='resume_admission' and wake.code='runtime_resume_job_admitted' and wake.to_status='starting'
+    left join public.runtime_checkpoints checkpoint on checkpoint.sandbox_id=stopped.sandbox_id
+      and checkpoint.epoch=c.epoch and checkpoint.completed_at between c.created_at and stopped.at
     where stopped.sandbox_id=q.sandbox_id and stopped.actor='lifecycle_runner'
       and stopped.to_status='stopped' and c.created_at<=stopped.at
       and ${queuedInGeneration("stopped.generation-1")}
-      and ((stopped.code='owner_stop_settled' and exists(
-        select 1 from public.runtime_checkpoints checkpoint where checkpoint.sandbox_id=stopped.sandbox_id
-          and checkpoint.epoch=c.epoch and checkpoint.completed_at between c.created_at and stopped.at
-      )) or (stopped.code='docker_stop_completed' and wake.generation=stopped.generation+1 and exists(
-        select 1 from public.jobs j where j.sandbox_id=wake.sandbox_id and j.org_id=q.org_id
-          and j.kind='resume' and j.generation=wake.generation
-          and coalesce(j.outcome->'evidence',j.outcome)#>>'{checkpoint,epoch}'=c.epoch::text
-          and coalesce(j.outcome->'evidence',j.outcome)#>>'{checkpoint,target}'=(c.epoch+1)::text
-      )))
+      and ((stopped.code='owner_stop_settled' and q.state='failed' and checkpoint.epoch is not null)
+        or (stopped.code='docker_stop_completed' and wake.from_status='stopped'
+          and (q.state='failed' or (q.state='dispatching' and exists(
+            select 1 from public.runtime_idle_turns t
+            where t.sandbox_id=q.sandbox_id and t.prompt_id=q.native_prompt_id and t.settled
+          )))
+          and not exists(select 1 from public.sandbox_transitions intervening
+            where intervening.sandbox_id=stopped.sandbox_id and intervening.id>stopped.id and intervening.id<wake.id)
+          and exists(
+            select 1 from public.jobs j
+            cross join lateral (select coalesce(j.outcome->'evidence',j.outcome)->'checkpoint' as proof) resume
+            where j.sandbox_id=wake.sandbox_id and j.org_id=q.org_id and j.kind='resume' and j.generation=wake.generation
+              and resume.proof->>'epoch'=c.epoch::text and resume.proof->>'target'=(c.epoch+1)::text
+              and ((checkpoint.epoch is null and wake.generation=stopped.generation+1)
+                or resume.proof->>'watermark'=checkpoint.watermark::text)
+          )))
       and not exists(select 1 from public.sandbox_transitions prior
         where prior.sandbox_id=stopped.sandbox_id and prior.id<stopped.id and prior.at>c.created_at
           and prior.to_status='starting')
