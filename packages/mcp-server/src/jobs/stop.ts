@@ -551,7 +551,11 @@ export function createStopJob(
   const disputedStop = (job: Job, binding: StopDispute) => {
     const current = now();
     if (binding.deadline > current) {
-      const delay = binding.deadline - current > 30_000 ? 30_000 : 1_000;
+      const slowRetry = 30_000;
+      const dispatchRetry = 1_000;
+      const checkpointBudget = 1_000;
+      const remainingAfterSlowRetry = binding.deadline - current - slowRetry;
+      const delay = remainingAfterSlowRetry >= dispatchRetry + checkpointBudget ? slowRetry : dispatchRetry;
       return { status: "retry", after: new Date(current + delay), unattempted: true } satisfies JobResult;
     }
     const hold = modalStopHold(binding.sandboxId, binding.generation);

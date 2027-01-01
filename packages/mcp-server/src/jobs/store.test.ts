@@ -2790,6 +2790,10 @@ test.each([
   ["archive", 10_000, 1_000],
   ["archive during write", 10_000, 1_000],
   ["late", 30_000, 1_000],
+  ["initial", 30_500, 1_000],
+  ["late", 30_500, 1_000],
+  ["late", 31_000, 1_000],
+  ["initial", 32_000, 30_000],
   ["initial", 60_000, 30_000],
   ["late", 60_000, 30_000],
   ["persistent", 1_000, 1_000],
@@ -2855,7 +2859,7 @@ test.each([
     output: { files: [{ name: "last.txt", transfer_id: expect.any(String) }] },
   });
   const start = staged!.deadline_at.getTime() - remaining;
-  const left = archive ? 1 : 2;
+  const left = archive || remaining === 30_500 ? 1 : 2;
   await db.query("update jobs set attempts=max_attempts-$1 where kind='stop'", [left]);
   try {
     setSystemTime(start);
