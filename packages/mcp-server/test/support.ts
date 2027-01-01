@@ -428,7 +428,7 @@ export function bunLikeSql(db: PGlite, onQuery?: (text: string) => void): Sql {
         return (await connection.query(text, params as unknown[], { parsers: { 2951: (value) => value } })).rows;
       },
     }) satisfies SqlDriver;
-  return sqlOver({ ...driver(db), begin: (work) => db.transaction((tx) => work(driver(tx))) });
+  return sqlOver({ ...driver(db), ownsCommit: true, begin: (work) => db.transaction((tx) => work(driver(tx))) });
 }
 
 interface HarnessOptions {

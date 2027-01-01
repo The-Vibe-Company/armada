@@ -4,7 +4,7 @@ import { type FailureDiagnostic, failureDiagnostic, type Sql } from "@armada/cor
 import { redactForLog } from "./log.ts";
 import type { StopRefusalEvidence } from "./stop-refusal-evidence.ts";
 import { ResumeTurnDeferred } from "./tool-error.ts";
-import { deferTransactionLog, hasTransactionLogs } from "./wake-bus.ts";
+import { deferTransactionLog, hasTransactionLogs, withAdmissionRead } from "./wake-bus.ts";
 
 export const REQUEST_ID_HEADER = "x-request-id";
 type Log = (line: string) => void;
@@ -94,7 +94,7 @@ export async function observeTriggerJobs(
       where s.id=$1::uuid and j.kind='langfuse_export' and j.sandbox_id=s.id`
     : "";
   // WARNING: A visible in-progress row can belong to a savepoint with its own xmin.
-  async function read() {
+  async function read(tx: Sql) {
     await tx.query("savepoint admission_read");
     let ids: Set<string> | undefined;
     try {
@@ -121,10 +121,12 @@ export async function observeTriggerJobs(
     await tx.query("release savepoint admission_read");
     return ids;
   }
-  const before = await read();
+  // WARNING: Reports already hold the connection through both reads and the update. Reentry would deadlock.
+  const snapshot = () => (source === "report" ? read(tx) : withAdmissionRead(tx, read));
+  const before = await snapshot();
   if (!before) return;
   return async () => {
-    for (const id of (await read()) ?? []) if (!before.has(id)) recordTriggerAdmission(tx, id);
+    for (const id of (await snapshot()) ?? []) if (!before.has(id)) recordTriggerAdmission(tx, id);
   };
 }
 

@@ -63,9 +63,10 @@ import { expiredRuntimeRead } from "./runtime-reads.ts";
 import { SandboxStopTargetChanged } from "./runtime-reconciliation-conflict.ts";
 import { requireGenerationHeadroom } from "./sandbox-activity.ts";
 import { SANDBOX_DELETION_MANAGED, SANDBOX_VISIBLE } from "./sandbox-visibility.ts";
+import { queryReport, withReportTransaction } from "./sql.ts";
 import { type StopRefusalEvidence, stopRefusalEvidence } from "./stop-refusal-evidence.ts";
 import { INTERRUPTED_LAUNCH_REASON, isFailedModalLaunch, MODAL_LAUNCH_FAILURE } from "./turns.ts";
-import { deferTransactionWake, eventFeedWakeKey, hasTransactionLogs, runtimeWakes } from "./wake-bus.ts";
+import { deferTransactionWake, eventFeedWakeKey, runtimeWakes } from "./wake-bus.ts";
 
 export type DockerSandboxRow = {
   id: string;
@@ -2495,9 +2496,12 @@ export async function reportSandboxTaskOutcome(
   outcome: TaskOutcome,
   expectedGeneration?: number,
 ) {
+  const requestId = currentRequestId();
   async function write(tx: Sql) {
-    const admissions = await observeTriggerJobs(tx, id, "report");
-    const result = await tx.query(
+    const result = await queryReport(
+      tx,
+      requestId,
+      id,
       `update public.sandboxes s set task_outcome=$5::text::jsonb,
        pull_request_reports=(s.pull_request_reports - (s.lifecycle_generation::text || ':' || $4::text)) ||
          case when $5::text::jsonb->>'state'='ready' and ($5::text::jsonb ? 'prNumber' or $5::text::jsonb ? 'prUrl')
@@ -2514,11 +2518,9 @@ export async function reportSandboxTaskOutcome(
       [...scope, id, promptId, JSON.stringify(outcome), expectedGeneration ?? null],
     );
     if (!result.rows.length) throw new DataError("The turn changed or this sandbox is not reportable.");
-    await admissions?.();
   }
   // WARNING: A worker reservation can change delivery xmin immediately after commit.
-  if (currentRequestId() && !hasTransactionLogs(sql) && sql.transaction) return sql.transaction(write);
-  return write(sql);
+  return requestId ? withReportTransaction(sql, write) : write(sql);
 }
 
 type Report = { prNumber?: number; prUrl?: string };
