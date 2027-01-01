@@ -1860,12 +1860,28 @@ async function abortOwnerCheckpoint({ f, queue, input, sql }: LostTurn) {
   expect((await sql.query("select 1 from runtime_checkpoints where sandbox_id=$1", [input.id])).rows).toEqual([]);
 }
 
+async function expectBlockedAdmission({ sql, next }: LostTurn) {
+  const store = createJobsStore(sql, ENCRYPTION_KEY);
+  const owner = randomUUID();
+  const job = await store.claim("turn_dispatch", owner, 30, 32);
+  if (!job) throw Error("Expected a waiting job");
+  expect(job.sandbox_id).toBe(next.id);
+  const canDispatch = async (tx?: Sql) => (await store.inspect(job, owner, tx)) === "dispatch";
+  const admitted = await admitClaimedAccountTurn(sql, { job, canDispatch }, Date.now, {
+    key: ENCRYPTION_KEY,
+    signal: new AbortController().signal,
+  });
+  expect(admitted).toBeNull();
+  expect(await store.complete(job, owner, { status: "retry", unattempted: true, after: new Date(0) })).toBeTrue();
+}
+
 async function onlyOtherWaiting(
   resources: AsyncDisposableStack,
   cancelled: boolean,
   committed: boolean,
   maxAgents: 1 | 2 | null,
   template = false,
+  admissionOnly = false,
 ) {
   const turn = await lostRuntimeTurn(resources, "modal", true, false, !committed, false, maxAgents === null);
   const { sql, f, input, queue, next, other } = turn;
@@ -1882,7 +1898,8 @@ async function onlyOtherWaiting(
     JSON.stringify(maxAgents === 1 ? { other: 1 } : { "gpt-5.4": 1, other: 1 }),
   ]);
   await queue.accept(other.caller, next);
-  await turn.run();
+  if (admissionOnly) await expectBlockedAdmission(turn);
+  else await turn.run();
   expect(other.starts).toHaveLength(0);
   await turn.counts(1, 1);
   const retry = async () => {
@@ -1907,12 +1924,14 @@ test.each([
   "cross-sandbox FIFO releases $mode, idle first=$idleFirst, max agents=$maxAgents, template=$template",
   async ({ mode, idleFirst, maxAgents, template }) => {
     await using resources = new AsyncDisposableStack();
+    const modelOnly = maxAgents === null && !template;
     const turn = await onlyOtherWaiting(
       resources,
       mode !== "exhausted",
       mode === "committed then cancelled",
       maxAgents,
       template,
+      modelOnly,
     );
     const { sql, f, input, other, accepted, next, queue } = turn;
     const acknowledge = async () => {
@@ -1921,7 +1940,8 @@ test.each([
     };
     if (idleFirst) await turn.finish();
     else await acknowledge();
-    await turn.retry();
+    if (modelOnly) await expectBlockedAdmission(turn);
+    else await turn.retry();
     expect(other.starts).toHaveLength(0);
     await turn.counts(1, 1);
     if (idleFirst) await acknowledge();
@@ -2179,7 +2199,7 @@ test.each(["ordinary", "valid tail", "unreadable only", "late valid head"] as co
   "cross-sandbox FIFO bounds inspection with %s",
   async (mode) => {
     await using resources = new AsyncDisposableStack();
-    const turn = await onlyOtherWaiting(resources, false, false, 1);
+    const turn = await onlyOtherWaiting(resources, false, false, 1, false, mode === "ordinary");
     const { sql, f, input, other } = turn;
     await persistDrainingAck(f, input, turn.accepted.native_prompt_id);
     await turn.finish();
@@ -2222,7 +2242,8 @@ test.each(["ordinary", "valid tail", "unreadable only", "late valid head"] as co
     }
     for (let n = 0; n < 4; n++) {
       const before = turn.inspections();
-      await turn.retry();
+      if (mode === "ordinary" && n < 3) await expectBlockedAdmission(turn);
+      else await turn.retry();
       expect(turn.inspections() - before).toBe(1);
       expect(turn.searches()).toBe(n + 2);
       expect(other.starts).toHaveLength(n === 3 ? 1 : 0);
