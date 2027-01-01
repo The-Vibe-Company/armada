@@ -301,10 +301,11 @@ test("stale ownership and uncertain confirmation never reserve an attempt or sen
   expect(await listing()).toEqual([[delivery, request]]);
 });
 
-test.each(["sandbox", "delivery"])("a changed %s version rolls back the whole prune", async (change) => {
+test.each(["sandbox", "delivery", "revocation"])("a changed %s version rolls back the whole prune", async (change) => {
   const { sql, endpoint, enqueue, delivery, native, listing } = await fixture();
   await endpoint();
   await enqueue();
+  if (change === "revocation") await sql.query("update runtime_commands set result_enc=null");
   const prune = sql.transaction!((tx) =>
     currentSweep({
       async query<T>(text: string, args?: unknown[]) {

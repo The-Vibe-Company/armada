@@ -148,20 +148,14 @@ type Decision = Pick<PromptMapping, "sandbox_id" | "request_id"> & {
   delivery_id?: string;
 };
 
-export async function recordWebhookDecisions(
-  tx: Sql,
-  decisions: Decision[],
-  source: "projection" | "prune",
-  job?: Job,
-) {
+export async function recordWebhookDecisions(tx: Sql, decisions: Decision[], job?: Job) {
   if (!decisions.length) return;
-  const projecting = source === "projection";
+  const projecting = decisions[0]?.delivery_id !== undefined;
   const valid = projecting
     ? `proof.late_followup and a.version=${proofVersion}`
     : `a.version=${TURN_VERSION} and (not a.accepted or not exists(select 1 from public.runtime_commands c where ${FOLLOWUP_COMMAND}))`;
-  const result = await tx.query<{ applied: boolean }>(
-    `with targets as materialized (
-       select d.id,d.ctid as tid,d.endpoint_id,a.accepted,case when a.accepted then ${aliasTuple} end as alias,
+  const statement = `with targets as materialized (
+       select d.id,d.ctid as tid,d.endpoint_id,case when a.accepted then ${aliasTuple} end as alias,
          q.result_enc is not null and a.accepted as published,(${UNPUBLISHED_FOLLOWUP} and ${valid}) as valid
        from jsonb_to_recordset($1::jsonb) as a(sandbox_id uuid,request_id uuid,native_prompt_id text,
          version text,accepted boolean,delivery_id uuid)
@@ -175,11 +169,14 @@ export async function recordWebhookDecisions(
          and j.kind='webhook' and j.state='leased' and j.lease_epoch=$2 and j.lease_owner=$3 and j.lease_until>clock_timestamp())
      ), updated as (
        update public.outbound_webhook_deliveries d set confirmed_prompt_alias=t.alias from targets t
-       where t.valid and d.id=t.id and d.endpoint_id=t.endpoint_id and (not t.accepted or d.ctid=t.tid)
+       where t.valid and d.id=t.id and d.endpoint_id=t.endpoint_id and d.ctid=t.tid
        returning d.id
-     ) select t.published or u.id is not null as applied from targets t left join updated u using(id)`,
-    [JSON.stringify(decisions), job?.lease_epoch ?? null, job?.lease_owner ?? null],
-  );
+     ) select t.published or u.id is not null as applied,t.valid and u.id is null as contested
+       from targets t left join updated u using(id)`;
+  const args = [JSON.stringify(decisions), job?.lease_epoch ?? null, job?.lease_owner ?? null];
+  const apply = () => tx.query<{ applied: boolean; contested: boolean }>(statement, args);
+  const initial = await apply();
+  const result = projecting && initial.rows.some((r) => r.contested) ? await apply() : initial;
   if ((projecting && result.rows.length !== decisions.length) || result.rows.some((r) => !r.applied))
     throw Error("Webhook evidence changed.");
 }
@@ -237,7 +234,7 @@ export function createOutboundWebhooks(
       }
     }
     if (decisions.length) {
-      const confirm = (tx: Sql) => recordWebhookDecisions(tx, decisions, "projection", job);
+      const confirm = (tx: Sql) => recordWebhookDecisions(tx, decisions, job);
       await (sql.transaction ? sql.transaction(confirm) : confirm(sql));
     }
     for (const [id, d] of deliveries) {

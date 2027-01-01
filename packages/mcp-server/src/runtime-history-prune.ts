@@ -70,7 +70,7 @@ export async function pruneRuntimeCommandsBatch(sql: Sql, sandboxIds: readonly s
       if (!accepted) rejected.push(alias);
       if (!accepted || row.removed === row.command_id) decisions.push({ ...alias, accepted, version: row.version });
     }
-    await recordWebhookDecisions(tx, decisions, "prune");
+    await recordWebhookDecisions(tx, decisions);
     await discardRejectedAliases(tx, rejected);
     return Number(rows[0]?.deleted ?? 0);
   };
