@@ -63,6 +63,7 @@ import { createJobsStore, JOBS_WAKE, recordResumeAuthority } from "../src/jobs/s
 import { readLaunchAccountDefault } from "../src/launch-account-pool.ts";
 import { launchDockerSandbox } from "../src/launch-control.ts";
 import { launchCredentials } from "../src/launch-credentials.ts";
+import { createLaunchResolver, resolveLaunchBinding } from "../src/machine-binding.ts";
 import { controlRoutes } from "../src/modules.ts";
 import { continueRequest, observeRequest } from "../src/request-observability.ts";
 import { createRuntimeCommands } from "../src/runtime-commands.ts";
@@ -484,8 +485,8 @@ async function fixture(
       github,
       mcp: mcp(target),
     });
-    const handler = createLaunchJob({ docker: launch.run });
     const jobs = createJobsStore(sql, key);
+    const handler = createLaunchJob(createLaunchResolver(target, jobs, { docker: { ordinary: launch.run } }), clock);
     const workerId = randomUUID();
     async function runClaim(canDispatch = async (_tx?: Sql) => true, stopAfterBootstrap = false) {
       const job = await jobs.claim("launch", workerId, 30, 1);
@@ -670,6 +671,25 @@ test("an initial actor epoch reserves a CLI-session Docker launch without weaken
     f.actor.userId,
   ]);
   await rejected(service.launch(f.caller, f.body), "not_found");
+});
+
+test("ordinary Docker requires the physical generation and cannot adopt a durable fence", async () => {
+  const f = await fixture();
+  await f.service(sql, true, 10_000, officialImage, true).launch(f.caller, f.body);
+  const job = (await createJobsStore(sql, key).claim("launch", randomUUID(), 30, 1))!;
+  const resolve = () => resolveLaunchBinding(sql, job);
+  expect(await resolve()).toMatchObject({
+    provider: "docker",
+    actor: null,
+    sandboxId: f.body.requestId,
+    orgId: f.actor.orgId,
+    placement: { hostId: f.hostId, installationId: f.installationId },
+  });
+  await sql.query(`update jobs set outcome=outcome||'{"docker_issuer_fence":"other"}' where id=$1`, [job.id]);
+  expect(await resolve()).toBeUndefined();
+  await sql.query("update jobs set outcome=outcome-'docker_issuer_fence' where id=$1", [job.id]);
+  await sql.query("delete from docker_machine_bindings where sandbox_id=$1", [job.sandbox_id]);
+  expect(await resolve()).toBeUndefined();
 });
 
 test("normal launch drives create, bootstrap, health and one first prompt, seals its claim and replays current metadata", async () => {
@@ -4468,6 +4488,8 @@ test.each(["account_full", "incompatible_model"] as const)(
     const server = f.service(sql, true, 10_000, officialImage, true);
     const admitted = await server.launch(f.caller, body);
     expect(admitted.sandbox).toMatchObject({ credentialId: second, credentialVersion: 1, status: "starting" });
+    const claim = (await createJobsStore(sql, key).claim("launch", randomUUID(), 30, 1))!;
+    expect(await resolveLaunchBinding(sql, claim)).toMatchObject({ sandboxId: body.requestId, actor: null });
     const {
       rows: [row],
     } = await db.query<{ request_enc: Uint8Array<ArrayBuffer> }>(

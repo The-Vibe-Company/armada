@@ -37,7 +37,7 @@ import { createDatabaseReadiness } from "./database-readiness.ts";
 import { requireDatabaseSchema } from "./database-schema.ts";
 import { deviceLoginFromConfig } from "./device-login-control.ts";
 import { createDockerBootstrapService } from "./docker-bootstrap-service.ts";
-import { createDockerDurableLaunch } from "./docker-durable-launch.ts";
+import { createDockerDurableLaunch, inactiveDockerDurableLaunch } from "./docker-durable-launch.ts";
 import { createDockerLaunchPlacement } from "./docker-launch-placement.ts";
 import { createDockerOutputReader } from "./docker-outputs.ts";
 import { createDockerSandboxControls } from "./docker-sandbox-controls.ts";
@@ -55,6 +55,7 @@ import { createJobsStore } from "./jobs/store.ts";
 import { createLangfuse } from "./langfuse.ts";
 import { configureHostLaunch, launchDockerSandbox } from "./launch-control.ts";
 import { launchCredentials } from "./launch-credentials.ts";
+import { createLaunchResolver } from "./machine-binding.ts";
 import { createMcpHttpIntegration } from "./mcp-http-integration.ts";
 import { createMcpSandboxProviderResolver } from "./mcp-sandbox-provider.ts";
 import { createModalArtifactCache } from "./modal-artifact-cache.ts";
@@ -705,12 +706,18 @@ export async function createServerServices(
     delegatedAccess,
     modelAuth,
     modal,
-    launchJob: createLaunchJob({
-      modal: modalJob,
-      ...(boatJobs ? { boat: boatJobs.launch } : {}),
-      ...(dockerPlacement ? { docker: dockerPlacement.run } : {}),
-      dockerDurable: createDockerDurableLaunch(sql, config, dockerManifest),
-    }),
+    launchJob: createLaunchJob(
+      createLaunchResolver(sql, jobs, {
+        modal: { ordinary: modalJob.run, durable: modalJob.run },
+        ...(boatJobs ? { boat: { ordinary: boatJobs.launch } } : {}),
+        docker: {
+          ...(dockerPlacement ? { ordinary: dockerPlacement.run } : {}),
+          durable: createDockerDurableLaunch(sql, config, dockerManifest),
+          inactive: inactiveDockerDurableLaunch,
+        },
+      }),
+      modalJob,
+    ),
     resumeJob: resume.handler,
     launchCleanupJob,
     modalArtifactCache: warmModalArtifacts,

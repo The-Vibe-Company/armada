@@ -152,14 +152,40 @@ test("job failures identify the fenced attempt without recording private diagnos
   expect(await runner.reconcileOne(tick)).toBe(false);
 });
 
-test("a Boat launch stays fenced when the claiming worker cannot serve Boat", async () => {
+test("launch dispatch uses only the resolved adapter and retains concurrency and drain", async () => {
   const f = fixture("launch");
-  const handler = createLaunchJob({ modal: { concurrency: 1, run: async () => ({ status: "done" }) } });
-  const runner = f.runner((job, context) => handler.run({ ...job, payload: { boat: {} } }, context));
+  const events: string[] = [];
+  const run: JobKind["run"] = async (job) => {
+    events.push(job.id);
+    return { status: "done" };
+  };
+  const drain = async () => {
+    events.push("drain");
+  };
+  const handler = createLaunchJob(async () => run, { concurrency: 4, drain });
+  const hints = { payload: { boat: {} }, outcome: { docker_actor_epoch: "1" } };
+  const runner = f.runner((job, ctx) => handler.run({ ...job, ...hints }, ctx), handler.concurrency, handler);
   expect(await runner.reconcileOne(tick)).toBe(true);
   await runner.drain();
+  expect(events).toEqual(["one", "drain"]);
+  expect(f.claims[0]?.limits).toEqual([4]);
+});
+
+test("a lease lost during launch resolution fences the resolved handler", async () => {
+  const f = fixture("launch");
+  let dispatched = false;
+  const launch = createLaunchJob(async () => {
+    f.advance(30_000);
+    return async () => {
+      dispatched = true;
+      return { status: "done" };
+    };
+  });
+  const runner = f.runnerFor({ launch });
+  await runner.reconcileOne(tick);
+  await runner.drain();
+  expect(dispatched).toBe(false);
   expect(f.completed).toEqual([]);
-  expect(await runner.reconcileOne(tick)).toBe(false);
 });
 
 test("the jobs lane admits two due initial turns while a sibling lane and the first turn are in flight", async () => {

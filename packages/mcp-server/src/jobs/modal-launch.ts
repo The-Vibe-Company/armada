@@ -97,7 +97,7 @@ import {
 } from "../sandbox-lifecycle.ts";
 import { publicSandboxStatusSql } from "../sandbox-readiness.ts";
 import { MODAL_LAUNCH_FAILURE } from "../turns.ts";
-import { enqueueLaunch } from "./launch.ts";
+import { activeLaunchAccount, enqueueLaunch, LAUNCH_RECONCILE_DELAY_MS } from "./launch.ts";
 import { modalLaunchSetupTimer, parseModalLaunchWorkspace } from "./modal-launch-setup.ts";
 import { type Job, type JobContext, type JobKind, type JobResult, MODAL_INITIAL_TURN } from "./runner.ts";
 import {
@@ -1094,7 +1094,7 @@ function boatAuthorityPayload(payload: unknown) {
     ? { boat: boatLaunchPayload.parse(payload).boat }
     : {};
 }
-const launchPayload = launchAllocation.extend({
+export const modalLaunchPayload = launchAllocation.extend({
   allocation: launchAllocation.shape.allocation.extend({
     durableVolume: z.strictObject({ name: z.string().min(1), mountPath: z.string().min(1) }).optional(),
   }),
@@ -1138,7 +1138,7 @@ export function createModalLaunchJob(
       let machine: Awaited<ReturnType<typeof openMachine>> | undefined;
       try {
         return await runModalLaunch(sql, encryptionKey, job, context, async () => {
-          const payload = launchPayload.safeParse(job.payload);
+          const payload = modalLaunchPayload.safeParse(job.payload);
           if (!payload.success) throw new Error("Invalid Modal launch payload.");
           const {
             allocation: { durableVolume, ...allocation },
@@ -1245,7 +1245,6 @@ export function createModalLaunchJob(
 
 export const CREATE_ABSENCE_GRACE_MS = 15 * 60_000;
 const RECONCILING_ALLOCATION = "modal_launch_reconciling";
-const RECONCILE_DELAY_MS = 30_000;
 const ENROLMENT_RETRY_DELAY_MS = 1_000;
 const DELETE_DISPATCH_BUDGET_MS = 5 * 60_000;
 
@@ -1544,7 +1543,7 @@ export async function runModalLaunch(
   ) {
     return {
       status: "retry",
-      after: new Date(now() + RECONCILE_DELAY_MS),
+      after: new Date(now() + LAUNCH_RECONCILE_DELAY_MS),
       outcome: RECONCILING_ALLOCATION,
     } satisfies JobResult;
   }
@@ -1648,11 +1647,7 @@ async function dispatchModalLaunch(
        join public.jobs j on j.id=$2 and ${ownership}
        join public.members m on m.org_id=s.org_id and m.user_id=s.owner_id
        where s.id=$1 and s.provider='boat' and ${eligible}
-         and exists(
-           select 1 from public.credentials c where c.id=s.credential_id and c.version=s.credential_version
-             and c.status='active' and (c.expires_at is null or c.expires_at>clock_timestamp())
-             and ((c.scope='org' and c.owner_id=s.org_id) or (c.scope='user' and c.owner_id=s.owner_id))
-         ) for share of m`,
+         and ${activeLaunchAccount} for share of m`,
       [sandboxId, job.id],
     );
     if (row && (await plan.canUseModalCredential(tx)) && (await canDispatch(tx)) && (await launchAuthorized(tx)))
@@ -1673,6 +1668,7 @@ async function dispatchModalLaunch(
          ) as owner_member
          from locked_sandbox s join locked_job j on ${ownership}
          where ${eligible} and s.provider='modal' and j.lease_until>clock_timestamp()
+           and (s.credential_id is null or ${activeLaunchAccount})
        ), credential as materialized (
          select expires_at from public.credentials
          where id=$6 and version=$7 and kind='modal' and scope=$8 and owner_id=$9 and status='active'

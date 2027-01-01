@@ -211,7 +211,7 @@ const CURRENT_DOCKER_PROMPT_COMMAND = `(s.provider = 'docker' and exists(
 export function queryWithJobLease<T>(sql: Sql, job: Job, statement: string, params: unknown[] = []) {
   return sql.query<T>(
     `with locked_sandbox as materialized (
-       select id, org_id, owner_id, provider, runtime_transport, boat_runtime,
+       select id, org_id, owner_id, provider, runtime_transport, boat_runtime, credential_id, credential_version,
               provider_sandbox_id, stop_requested_at, deleted_at, expires_at, status
        from public.sandboxes where id=$1 and lifecycle_generation=$2 for update
      ), locked_job as materialized (

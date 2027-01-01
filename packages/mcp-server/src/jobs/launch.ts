@@ -1,4 +1,5 @@
-import type { JobKind } from "./runner.ts";
+import { recordOperatorDiagnostic } from "../request-observability.ts";
+import type { Job, JobContext, JobKind } from "./runner.ts";
 import type { createJobsStore } from "./store.ts";
 
 export function enqueueLaunch(
@@ -8,19 +9,41 @@ export function enqueueLaunch(
   return store.enqueueWithDisposition("launch", ...args);
 }
 
-type Run = JobKind["run"];
-export function createLaunchJob(handlers: { modal?: JobKind; boat?: Run; docker?: Run; dockerDurable?: Run }) {
+export const activeLaunchAccount = `exists(
+  select 1 from public.credentials c where c.id=s.credential_id and c.version=s.credential_version
+    and c.status='active' and (c.expires_at is null or c.expires_at>clock_timestamp())
+    and ((c.scope='org' and c.owner_id=s.org_id) or (c.scope='user' and c.owner_id=s.owner_id))
+)`;
+
+export const LAUNCH_RECONCILE_DELAY_MS = 30_000;
+export type LaunchResolver = (job: Job, context: JobContext) => Promise<JobKind["run"] | "lost" | "stale" | undefined>;
+
+export function createLaunchJob(
+  resolve: LaunchResolver,
+  options: Partial<Pick<JobKind, "concurrency" | "drain">> & { now?: () => number } = {},
+) {
   return {
-    concurrency: handlers.modal?.concurrency ?? 8,
+    concurrency: options.concurrency ?? 8,
     async run(job, context) {
-      const { outcome, payload } = job;
-      const docker = typeof outcome === "object" && outcome !== null && "docker_actor_epoch" in outcome;
-      const dockerRun = docker && "docker_issuer_fence" in outcome ? handlers.dockerDurable : handlers.docker;
-      const boat = typeof payload === "object" && payload !== null && "boat" in payload;
-      const run = docker ? dockerRun : boat ? handlers.boat : handlers.modal?.run;
-      if (!run && boat && !docker) throw new Error("Boat launch worker is unavailable.");
-      return run?.(job, context) ?? { status: "fail", reason: "launch_provider_unavailable" };
+      context.signal.throwIfAborted();
+      const run = await resolve(job, context);
+      context.signal.throwIfAborted();
+      if (run === "stale" || run === "lost")
+        return { status: "fail", reason: run === "stale" ? "stale_generation" : "lease_lost" };
+      if (run) return run(job, context);
+      recordOperatorDiagnostic(
+        "jobs.launch",
+        { errorClass: "LaunchError", message: "Launch placement or adapter unavailable.", stack: [] },
+        {
+          code: "launch_provider_unavailable",
+          sandboxId: job.sandbox_id ?? undefined,
+          operationId: job.id,
+          operationSequence: job.lease_epoch,
+        },
+      );
+      // WARNING: Refunding an observation attempt can reopen dispatch after the last grant.
+      return { status: "retry", after: new Date((options.now ?? Date.now)() + LAUNCH_RECONCILE_DELAY_MS) };
     },
-    ...(handlers.modal?.drain ? { drain: () => handlers.modal!.drain!() } : {}),
+    ...(options.drain ? { drain: () => options.drain!() } : {}),
   } satisfies JobKind;
 }

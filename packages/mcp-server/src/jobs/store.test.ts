@@ -38,6 +38,7 @@ import { createSqlData } from "../data.ts";
 import { createGoldenRuntimeEnvironment } from "../golden-runtime-environment.ts";
 import { launchRoute } from "../launch-control.ts";
 import { launchCredentials } from "../launch-credentials.ts";
+import { createLaunchResolver, resolveLaunchBinding } from "../machine-binding.ts";
 import { createModalLaunchAdmission } from "../modal-launch-admission.ts";
 import { controlRoutes } from "../modules.ts";
 import { ordinaryLaunchFingerprint } from "../ordinary-launch-receipts.ts";
@@ -69,6 +70,7 @@ import { sqlOver } from "../sql.ts";
 import { callSharedTool } from "../tool-api.ts";
 import { runtimeWakes } from "../wake-bus.ts";
 import { createBoatStop } from "./boat-stop.ts";
+import { createLaunchJob } from "./launch.ts";
 import {
   admitModalLaunch as admitModalLaunchWithMcp,
   CREATE_ABSENCE_GRACE_MS,
@@ -585,6 +587,15 @@ test.each(["lost reply", "refusal", "bootstrap failure", "enrolled failure", "co
     async function run() {
       const owner = crypto.randomUUID();
       const job = (await jobs.claim("launch", owner, 30, 1))!;
+      if (outcome === "lost reply" && !allocations) {
+        const resolve = createLaunchResolver(sql, jobs, { modal: { ordinary: unsupported } });
+        expect(await resolve(job, { ...context, handoffGeneration: unsupported })).toBeUndefined();
+        expect(await resolveLaunchBinding(sql, { ...job, payload: {} })).toBeUndefined();
+        expect(await resolveLaunchBinding(sql, job)).toMatchObject({
+          provider: "boat",
+          placement: { authority: { scope: "user", backendId: "account" } },
+        });
+      }
       const plan = () => ({
         boat: boatKeyDigest,
         bindingRef: job.id,
@@ -628,7 +639,12 @@ test.each(["lost reply", "refusal", "bootstrap failure", "enrolled failure", "co
           delete: unsupported,
         }),
       });
-      await jobs.complete(job, owner, await runModalLaunch(sql, ENCRYPTION_KEY, job, context, plan, "boat"));
+      const launch = createLaunchJob(
+        createLaunchResolver(sql, jobs, {
+          boat: { ordinary: (claimed, ctx) => runModalLaunch(sql, ENCRYPTION_KEY, claimed, ctx, plan, "boat") },
+        }),
+      );
+      await jobs.complete(job, owner, await launch.run(job, { ...context, handoffGeneration: unsupported }));
     }
     const vacate = () =>
       db.query(
@@ -1882,6 +1898,85 @@ async function modalLaunchFixture(
     enrolPending: (authority = enrolments) => authority.enrol(enrolmentToken),
   };
 }
+
+test("a claimed Modal launch requires the admitted owner, generation, App, snapshot and account", async () => {
+  const { f, id } = await modalLaunchFixture(await modalAdmissionFixture("org"));
+  const job = (await f.store.claim("launch", crypto.randomUUID(), 30, 1))!;
+  const resolve = (change: Partial<Job> = {}) => resolveLaunchBinding(f.sql, { ...job, ...change });
+  const binding = await resolve();
+  expect(binding).toMatchObject({ sandboxId: id, orgId: f.people.org, ownerId: f.people.owner, generation: "1" });
+  expect(binding?.placement).toMatchObject({ appId: "ap-test", snapshot: "snapshot", imageId: "im-snapshot" });
+  const payload = job.payload as object;
+  for (const change of [
+    { lease_owner: crypto.randomUUID() },
+    { lease_epoch: "0" },
+    { sandbox_id: crypto.randomUUID() },
+    { generation: "2" },
+    { payload: null },
+    { payload: { ...payload, boat: {} } },
+    { payload: { ...payload, snapshot: "other" } },
+    { payload: { ...payload, modal: { workspace: "other", environment: "main", appId: "ap-test" } } },
+  ])
+    expect(await resolve(change)).toBeUndefined();
+});
+
+test.each(["enrolled", "cancelled"])(
+  "Modal launch (%s) settles after account rotation without provider calls",
+  async (state) => {
+    const { f, id, jobId, makeRunner, enrolPending } = await modalLaunchFixture(await modalAdmissionFixture());
+    const first = makeRunner(undefined, f.sql, false);
+    await first.reconcileOne(signal);
+    await first.drain();
+    if (state === "enrolled") await enrolPending();
+    else await f.db.query("update sandboxes set stop_requested_at=now() where id=$1", [id]);
+    await f.db.query("update credentials set status='revoked',value_enc=decode('00','hex') where id=$1", [
+      f.openaiCredentialId,
+    ]);
+    await f.db.query("update jobs set run_after='-infinity' where id=$1", [jobId]);
+    const refuse = async () => Promise.reject(Error("unexpected provider call"));
+    const ordinary = createModalLaunchJob(f.sql, launchEncryptionKey, refuse, refuse).run;
+    const launch = createLaunchJob(createLaunchResolver(f.sql, f.store, { modal: { ordinary } }));
+    const successor = createJobsRunner(f.store, { launch }, console.error, () => () => {});
+    await successor.reconcileOne(signal);
+    await successor.drain();
+    const settled = await f.db.query(
+      "select kind,state from jobs where sandbox_id=$1 and kind in ('launch','delete') order by kind",
+      [id],
+    );
+    expect(settled.rows).toEqual(
+      state === "enrolled"
+        ? [{ kind: "launch", state: "done" }]
+        : [
+            { kind: "delete", state: "queued" },
+            { kind: "launch", state: "failed" },
+          ],
+    );
+  },
+);
+
+test("an interrupted placement read leaves the same launch recoverable and a replaced lease cannot dispatch", async () => {
+  const { f } = await modalLaunchFixture(await modalAdmissionFixture());
+  const ordinary = async () => ({ status: "done" as const });
+  const adapters = { modal: { ordinary } };
+  const context = { signal, canDispatch: async () => true, handoffGeneration: async () => "1" };
+  const claim = async () => (await f.store.claim("launch", crypto.randomUUID(), 30, 1))!;
+  const vacate = () => f.db.query("update jobs set lease_until='-infinity' where kind='launch'");
+  const first = await claim();
+  const query = async () => Promise.reject(Error("placement unavailable"));
+  await expect(createLaunchResolver({ query }, f.store, adapters)(first, context)).rejects.toThrow(
+    "placement unavailable",
+  );
+  await vacate();
+  const second = await claim();
+  const inspect = async (job: Job, owner: string) => {
+    await vacate();
+    return f.store.inspect(job, owner);
+  };
+  expect(await createLaunchResolver(f.sql, { inspect }, adapters)(second, context)).toBe("lost");
+  const next = await claim();
+  expect(next.id).toBe(first.id);
+  expect(await createLaunchResolver(f.sql, f.store, adapters)(next, context)).toBe(ordinary);
+});
 
 test("managed Modal launch mounts a durable volume and enrols its actor without a model account", async () => {
   const initial = await modalAdmissionFixture();
@@ -5885,11 +5980,14 @@ test.each(["credential rotation", "sandbox account change"] as const)(
   },
 );
 
-test.each(["expiry", "revoked membership"] as const)(
+test.each(["expiry", "revoked membership", "account revocation"] as const)(
   "a Modal job cannot allocate compute after sandbox %s",
   async (revokedBy) => {
-    const { f, id, makeRunner, effects } = await modalLaunchFixture();
-    if (revokedBy === "expiry") await f.db.query("update sandboxes set expires_at='-infinity' where id=$1", [id]);
+    const initial = revokedBy === "account revocation" ? await modalAdmissionFixture() : undefined;
+    const { f, id, makeRunner, effects } = await modalLaunchFixture(initial);
+    if (revokedBy === "account revocation")
+      await f.db.query("update credentials set status='revoked' where id=$1", [f.openaiCredentialId]);
+    else if (revokedBy === "expiry") await f.db.query("update sandboxes set expires_at='-infinity' where id=$1", [id]);
     else await f.db.query("delete from members where org_id=$1 and user_id=$2", [f.people.org, f.people.owner]);
     const runner = makeRunner();
     expect(await runner.reconcileOne(signal)).toBe(true);
