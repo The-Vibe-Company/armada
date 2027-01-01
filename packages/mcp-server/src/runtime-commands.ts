@@ -139,9 +139,6 @@ function queuedInGeneration(generation: string) {
     )))`;
 }
 
-// A stopped credential change advances generation without a state transition.
-// Only a completed checkpoint matching the next resume can bridge that gap.
-// Physical stop can clear dispatch_generation before the worker retires.
 const RETAINED_COMMAND = `q.dispatch_generation is null and c.epoch<=e.epoch
   and exists(
     select 1 from public.sandbox_transitions stopped

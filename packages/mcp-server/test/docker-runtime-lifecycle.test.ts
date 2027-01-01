@@ -747,7 +747,6 @@ test.each([
       f.hostId,
       DOCKER_HOST_PROTOCOL,
     ]);
-    // End the direct request after the admission commit, before the readiness wait.
     const admitted = new Error("Resume committed");
     const resume = createResumeJob({
       sql: direct
