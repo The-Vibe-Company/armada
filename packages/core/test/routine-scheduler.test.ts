@@ -1,6 +1,12 @@
 import { expect, test } from "bun:test";
 import type { Sql } from "../src/golden-store.ts";
-import { createRoutineScheduler } from "../src/routine-scheduler.ts";
+import {
+  assertLaunchSecretBindings,
+  createRoutineScheduler,
+  resolveLaunchSecrets,
+  resolveLaunchVariables,
+  TemplateLaunchRefusal,
+} from "../src/server.ts";
 import { VaultError } from "../src/vault-error.ts";
 
 const run = {
@@ -54,13 +60,36 @@ async function failure(
   return { reason: settled[3], claim: settled[4], sandbox: settled[5], refusal: settled[8] };
 }
 
-test("pre-claim admission refusal is retained without arbitrary exception text", async () => {
-  expect(await failure(new VaultError("conflict", "Template launch refused: variable_version_changed."))).toEqual({
-    reason: "launch_failed",
-    claim: null,
-    sandbox: null,
-    refusal: "variable_version_changed",
-  });
+test.each([
+  ["secret_unavailable", false],
+  ["secret_version_changed", true],
+  ["variable_unavailable", false],
+  ["variable_version_changed", true],
+] as const)("pre-claim %s survives a wording change", async (reason, changed) => {
+  const sql = { query: async () => ({ rows: changed ? [{ version: 2 }] : [] }) } as Sql;
+  const actor = { userId: run.owner_id, orgId: run.org_id };
+  const binding = { key: "SETTING", version: 1 };
+  const secrets = [{ ...binding, secretId: "secret" }];
+  const attempts = reason.startsWith("secret_")
+    ? [() => assertLaunchSecretBindings(sql, actor, secrets), () => resolveLaunchSecrets(sql, actor, secrets)]
+    : [() => resolveLaunchVariables(sql, actor, [{ ...binding, variableId: "variable" }])];
+  for (const attempt of attempts) {
+    const error = await attempt().catch((error: unknown) => error);
+    if (!(error instanceof VaultError)) throw Error("Expected a vault refusal.");
+    expect(error.code).toBe("conflict");
+    expect(error.message).toBe(`Template launch refused: ${reason}.`);
+    const expected = { reason: "launch_failed", claim: null, sandbox: null, refusal: reason };
+    expect(await failure(error)).toEqual(expected);
+    error.message = "The binding needs attention.";
+    expect(await failure(error)).toEqual(expected);
+  }
+});
+
+test("generic pre-claim errors use only allowlisted codes, even with matching refusal text", async () => {
+  expect((await failure(new TemplateLaunchRefusal("external_ref_unavailable"))).refusal).toBe("conflict");
+  expect(
+    (await failure(new VaultError("conflict", "Template launch refused: variable_version_changed."))).refusal,
+  ).toBe("conflict");
   for (const code of ["missing_credential", "credential_refused", "credential_busy"] as const)
     expect((await failure(new VaultError(code, "private_value"))).refusal).toBe(code);
   for (const error of [
