@@ -178,9 +178,12 @@ export async function recordWebhookDecisions(tx: Sql, decisions: Decision[], job
   if (!decisions.length) return retained;
   const projecting = decisions[0]?.delivery_id !== undefined;
   const keep = remainder("a.observed", "a.unambiguous");
+  // A stale-only prune can retain a positive even when validation found no
+  // eligible command. Fence it against new arrivals just like a fresh positive.
   const valid = projecting
     ? `proof.late_followup and not ${keep} and a.version=${proofVersion}`
-    : `a.version=${TURN_VERSION} and (not a.accepted or not exists(select 1 from public.runtime_commands c where ${FOLLOWUP_COMMAND}))`;
+    : `a.version=${TURN_VERSION} and (not (a.accepted or ${keep})
+        or not exists(select 1 from public.runtime_commands c where ${FOLLOWUP_COMMAND}))`;
   const statement = `with targets as materialized (
        select d.id,d.ctid as tid,d.endpoint_id,q.sandbox_id,q.request_id,
          case when ${keep} then d.confirmed_prompt_alias
@@ -201,7 +204,8 @@ export async function recordWebhookDecisions(tx: Sql, decisions: Decision[], job
        update public.outbound_webhook_deliveries d set confirmed_prompt_alias=t.alias from targets t
        where t.valid and d.id=t.id and d.endpoint_id=t.endpoint_id and d.ctid=t.tid
        returning d.id
-     ) select t.sandbox_id,t.request_id,t.alias->'accepted'='true'::jsonb as accepted,t.published or u.id is not null as applied,t.valid and u.id is null as contested
+     ) select t.sandbox_id,t.request_id,coalesce(t.alias->'accepted'='true'::jsonb,false) as accepted,
+         t.published or u.id is not null as applied,t.valid and u.id is null as contested
        from targets t left join updated u using(id)`;
   const args = [JSON.stringify(decisions), job?.lease_epoch ?? null, job?.lease_owner ?? null];
   const apply = () =>
@@ -272,7 +276,7 @@ export function createOutboundWebhooks(
         if (native) published.set(`${sandbox_id}:${native}`, request_id);
       } else if (native_prompt_id) {
         const accepted =
-          r.unproven || (r.remainder && key)
+          r.unproven || (r.late_followup && r.remainder && key)
             ? r.confirmed
             : !!(await validatedNativeId(r, key, key ? "prune" : "read"));
         if (accepted) aliases.set(id, request_id);
