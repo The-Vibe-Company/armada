@@ -214,7 +214,7 @@ export async function restoreFirstConversation(
      join public.runtime_enrolments e on e.sandbox_id=q.sandbox_id and e.lifecycle_generation=q.dispatch_generation
      join public.runtime_commands c on c.sandbox_id=e.sandbox_id and c.epoch=e.epoch
      where s.id=$1 and cardinality(s.conversation_ids)=0 and s.task_prompt_id is null
-       and q.sandbox_id=s.id and q.request_id=$2::uuid and q.state in ('dispatching','failed')
+       and q.sandbox_id=s.id and q.request_id=$2::uuid and q.state='admitted'
        and q.org_id=s.org_id and q.owner_id=s.owner_id and q.dispatch_generation=s.lifecycle_generation
        and q.account_id=s.credential_id and q.credential_version=s.credential_version
        and e.epoch=$3 and ((c.request_id='follow_'||q.request_id::text and $5='first_'||q.request_id::text)

@@ -349,6 +349,7 @@ export async function runtimeFixture(
     },
     authority,
     bridge,
+    agent,
     send,
     context,
     input,

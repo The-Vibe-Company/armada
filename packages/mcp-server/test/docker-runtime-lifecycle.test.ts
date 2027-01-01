@@ -730,6 +730,11 @@ test.each(takeoverModes)("Docker takeover charges through idle with %s", async (
       failure_reason: expect.stringContaining("uncertain"),
     });
     await expect(compete()).rejects.toMatchObject({ reason: "account_full" });
+    await acknowledge();
+    expect(await counts()).toMatchObject({ state: "admitted", working: 1, model: 1, task_prompt_id: null });
+    await finishPrompt(f, session, promptId, prompt);
+    expect(await counts()).toMatchObject({ slots: 0, working: 0, model: 0 });
+    await compete();
     return;
   }
   if (mode === "lost lease") {
@@ -1312,6 +1317,10 @@ test.each([
     if (late) {
       expect(await turn.receipt()).toMatchObject([{ state: "failed", native_prompt_id: null }]);
       await f.deliverDroppedReply();
+      expect(await queue.accept(f.caller, input)).toMatchObject({
+        promptId: turn.accepted.native_prompt_id,
+        conversationId: conversation,
+      });
       expect(await queue.status(f.caller, input.id, input.request_id)).toEqual({
         nativePromptId: turn.accepted.native_prompt_id,
       });
@@ -1374,6 +1383,22 @@ test.each([
   },
 );
 
+test("a late first ACK cannot claim a different conversation", async () => {
+  await using resources = new AsyncDisposableStack();
+  const turn = await lostRuntimeTurn(resources, "modal", true, false, true);
+  const { sql, f, queue, input } = turn;
+  await turn.expire(false);
+  await sql.query("update jobs set attempts=8 where sandbox_id=$1 and kind='turn_dispatch'", [input.id]);
+  await turn.run();
+  await sql.query("update sandboxes set conversation_ids=array['other'] where id=$1", [input.id]);
+  await f.deliverDroppedReply();
+  expect(await queue.status(f.caller, input.id, input.request_id)).toMatchObject({ failed: true });
+  expect(
+    (await sql.query("select conversation_ids,task_prompt_id from sandboxes where id=$1", [input.id])).rows,
+  ).toEqual([{ conversation_ids: ["other"], task_prompt_id: null }]);
+  await turn.blocked();
+});
+
 test.each([
   { provider: "modal", exclusiveNativeAuth: false, atCompletion: false },
   { provider: "boat", exclusiveNativeAuth: false, atCompletion: true },
@@ -1384,9 +1409,10 @@ test.each([
   async ({ provider, exclusiveNativeAuth, atCompletion }) => {
     const seeded = await runtimeDatabase();
     const goldenId = await runtimeFixtureGolden(seeded.db, seeded.people, provider);
+    const providerSandboxId = randomUUID();
     const f = await runtimeFixture(seeded, provider, "codex", true, undefined, {
       goldenId,
-      providerSandboxId: randomUUID(),
+      providerSandboxId,
       exclusiveNativeAuth,
     });
     await using resources = new AsyncDisposableStack();
@@ -1394,34 +1420,21 @@ test.each([
     const hold = Promise.withResolvers<"finished">();
     resources.defer(() => hold.resolve("finished"));
     f.hold(hold.promise);
-    const { sql, active } = f;
+    const { sql } = f;
     const input = f.input();
     const { id, request_id } = input;
-    const started = await f.runner.handle(
-      new Request("http://runtime/v1", {
-        method: "POST",
-        headers: { "x-armada-runner-grant": active.runtimeToken },
-        body: JSON.stringify({
-          version: 1,
-          op: "prompt",
-          sandboxId: id,
-          requestId: randomUUID(),
-          input: {
-            sandboxId: id,
-            harness: "codex",
-            text: "racing prompt",
-            conversationId: exclusiveNativeAuth ? randomUUID() : `first_${request_id}`,
-            cwd: f.root,
-          },
-        }),
-      }),
-    );
-    expect(started.status).toBe(200);
+    await f.agent.prompt({
+      sandboxId: providerSandboxId,
+      harness: "codex",
+      text: "racing prompt",
+      conversationId: exclusiveNativeAuth ? randomUUID() : `first_${request_id}`,
+    });
     const queue = createAccountTurnQueue(sql, ENCRYPTION_KEY);
     await queue.accept(f.caller, input);
     await sql.query("update jobs set attempts=7 where sandbox_id=$1 and kind='turn_dispatch'", [id]);
     const store = createJobsStore(sql, ENCRYPTION_KEY);
     const execute = createTurnExecutor(createSqlData(sql), { runtimeSend: f.send });
+    const outcomes: unknown[] = [];
     let sends = 0;
     const runner = createJobsRunner(
       {
@@ -1441,6 +1454,12 @@ test.each([
           }
         }),
       },
+      undefined,
+      undefined,
+      (line) => {
+        const record = JSON.parse(line);
+        if (record.event === "job_committed") outcomes.push(record);
+      },
     );
     const run = async () => {
       expect(await runner.reconcileOne(new AbortController().signal)).toBe(true);
@@ -1451,6 +1470,7 @@ test.each([
     await sql.query("update account_turn_queue set dispatch_until='-infinity' where sandbox_id=$1", [id]);
     await run();
     expect(sends).toBe(1);
+    expect(outcomes).toMatchObject([{ outcome: "done", turnOutcome: "denied" }]);
     expect(
       (
         await sql.query(
