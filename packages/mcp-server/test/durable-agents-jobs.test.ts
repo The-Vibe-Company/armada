@@ -640,7 +640,10 @@ async function alarmWake({ spoof = false, healthy = true, generation = 0 } = {})
     },
     canDispatch: async (tx?: typeof sql) => (await jobs.inspect(job, owner, tx)) === "dispatch",
   });
-  const prepare = async (at?: (step: "volume" | "lookup" | "create" | "prepare") => Promise<void>) => {
+  const prepare = async (
+    at?: (step: "volume" | "lookup" | "create" | "prepare") => Promise<void>,
+    physicalId = "physical",
+  ) => {
     const launch = (await claim("launch"))!;
     const current = await read();
     const id = current.activeSandboxId!;
@@ -659,7 +662,7 @@ async function alarmWake({ spoof = false, healthy = true, generation = 0 } = {})
     let running = false;
     let visible = true;
     const physical = {
-      sandboxId: "physical",
+      sandboxId: physicalId,
       getTags: async () => tags,
       poll: async () => (running ? null : 0),
       async terminate() {
@@ -777,7 +780,7 @@ async function alarmWake({ spoof = false, healthy = true, generation = 0 } = {})
 async function retainedWake() {
   const fixture = await alarmWake();
   const { f, prepare, step, storage } = fixture;
-  const first = await prepare();
+  const first = await prepare(undefined, "first-physical");
   await first.allocate(true);
   expect(await f.jobs.complete(first.launch, f.owner, { status: "done" })).toBe(true);
   await boot(f, first.launch.sandbox_id!);
@@ -886,6 +889,74 @@ test.each([false, true])("archive after fresh volume intent lost authorization, 
     await finishVolumeArchive(fixture, worker, successor, await run(successor));
   } else await finishVolumeArchive(fixture, worker, launch, result);
   expect(effects).toEqual([]);
+});
+
+test.each(["retained", "missing"])("a live second wake never replaces %s state", async (state) => {
+  const { prepare, storage } = await retainedWake();
+  if (state === "missing") storage.clear();
+  const calls: string[] = [];
+  const worker = await prepare(async (point) => {
+    if (point === "volume" || point === "lookup") calls.push(point);
+  });
+  if (state === "retained") {
+    await worker.allocate(true);
+    expect(worker.effects).toEqual(["create", "ticket"]);
+  } else {
+    expect((await worker.run(worker.launch)).status).toBe("fail");
+    expect(storage.size).toBe(0);
+    expect(worker.effects).not.toContain("create");
+  }
+  expect(calls).toEqual(["lookup"]);
+});
+
+test.each(["unknown", "legacy", "recovered"])("prior volume intent remains fenced when %s", async (scenario) => {
+  const fixture = scenario === "legacy" ? await retainedWake() : await alarmWake();
+  const { f, prepare, storage, removed, step } = fixture;
+  let creates = 0;
+  const worker = await prepare(async (point) => {
+    if (point === "volume") {
+      creates++;
+      throw Error("Uncertain volume result");
+    }
+  });
+  const { launch, run, effects, machine } = worker;
+  if (scenario === "legacy") {
+    const { allocation } = launch.payload as { allocation: ModalLaunchAllocation };
+    const original = createModalMachine({ ...machine, journal: f.jobs.modalLaunchJournal(launch) });
+    await expect(
+      original.create({ ...allocation, sandboxId: launch.sandbox_id!, generation: Number(launch.generation) }),
+    ).rejects.toThrow("Uncertain volume result");
+    expect(storage.has("fixture-volume")).toBe(true);
+  } else await expect(run(launch)).rejects.toThrow("Uncertain volume result");
+  await f.db.query("update jobs set lease_until='-infinity' where id=$1", [launch.id]);
+  const takeover = (await f.claim("launch"))!;
+  if (scenario === "recovered") {
+    storage.add("fixture-volume");
+    await expect(run(takeover)).rejects.toThrow("Interrupted before enrolment");
+    expect(effects).toEqual(["create", "ticket"]);
+    expect(creates).toBe(1);
+    return;
+  }
+  const unresolved = await run(takeover);
+  expect(unresolved).toMatchObject({ status: "retry", outcome: "modal_launch_reconciling" });
+  expect(await f.jobs.complete(takeover, f.owner, unresolved)).toBe(true);
+  await f.archiveAsOwner();
+  await f.db.query("update jobs set deadline_at=now()-interval '1 day' where id=$1", [launch.id]);
+  for (let attempt = 0; attempt < 3; attempt++) {
+    await f.db.query("update jobs set run_after='-infinity' where id=$1", [launch.id]);
+    const next = (await f.claim("launch"))!;
+    expect(next.outcome).toMatchObject({ modal_machine: { entry: { durableVolume: "provisioning", revision: 1 } } });
+    const pending = await run(next);
+    expect(pending).toMatchObject({ status: "retry", outcome: "modal_launch_reconciling" });
+    expect(await f.jobs.complete(next, f.owner, pending)).toBe(true);
+    expect(await f.claim("launch")).toBeUndefined();
+  }
+  await step();
+  expect(await f.claim("delete")).toBeUndefined();
+  expect((await f.read()).activeSandboxId).toBe(launch.sandbox_id);
+  expect(creates).toBe(1);
+  expect(effects).toEqual([]);
+  expect(removed).toEqual([]);
 });
 
 test.each([
