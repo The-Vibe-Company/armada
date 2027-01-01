@@ -15,10 +15,10 @@ import { changeDurableImage } from "./durable-agents-image.ts";
 import { requestDurableIdle } from "./durable-agents-jobs.ts";
 import { type Actor, durableStore, unavailable } from "./durable-agents-store.ts";
 import type { Route } from "./http.ts";
-import { templateRuntime } from "./launch-control.ts";
 import { enqueueDurableActorWebhook } from "./outbound-webhooks.ts";
 import { usesHostLaunch } from "./provider-runtime-admission.ts";
 import type { ServerServices } from "./server-services.ts";
+import { launchTemplate, templateRuntime } from "./template-launch.ts";
 
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 const invalid = () => new VaultError("invalid", "Invalid durable agent request.");
@@ -45,7 +45,7 @@ type Services = Pick<ServerServices, "jobs" | "templates" | "dockerEnabled"> & {
   sql: Sql;
   config: Pick<ServerServices["config"], "encryptionKey">;
   handlerOptions: Parameters<typeof authenticatedControlCaller>[1];
-  control: Parameters<typeof templateRuntime>[0] & Omit<ControlOptions, "authStore" | "supabase">;
+  control: Omit<ControlOptions, "authStore" | "supabase">;
 };
 export function durableRoutes({ sql, config, jobs, handlerOptions, control, templates, dockerEnabled }: Services) {
   const key = config.encryptionKey;
@@ -107,7 +107,7 @@ export function durableRoutes({ sql, config, jobs, handlerOptions, control, temp
             requestKey: childKey(key, actor, idempotencyKey),
             ...options,
           };
-          const child = await templates.command(caller, "launch", launch, { ...runtime, fenceAdmission });
+          const child = await launchTemplate(templates, caller, launch, { ...runtime, fenceAdmission }, "durable");
           if (child.state === "failed" && child.failureCode === "account_low_quota") {
             throw new VaultError("account_low_quota", "Child launch refused.");
           }

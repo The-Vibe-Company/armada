@@ -19,8 +19,6 @@ import {
   resolveModelChoice,
   resolveOrg,
   resolveRepositoryDir,
-  type TemplateRuntime,
-  type TemplateService,
   VaultError,
 } from "@armada/core/server";
 import type { z } from "zod";
@@ -30,14 +28,13 @@ import { scopedOrg } from "./control-caller.ts";
 import { UUID } from "./control-input.ts";
 import type { ScopedData } from "./data.ts";
 import { dockerLaunchRequestId } from "./docker-launch-identity.ts";
-import { launchCredentials } from "./launch-credentials.ts";
 import { readLaunchOptions } from "./launch-options.ts";
 import { controlLaunchReceiptPayload, freshBoatAdmission } from "./ordinary-launch-receipts.ts";
 import { usesHostLaunch } from "./provider-runtime-admission.ts";
 import { storedRepositoryAccessMessage } from "./repository-access-refusal.ts";
 import { type GoldenLaunchTiming, observeGoldenLaunch } from "./request-timing.ts";
 import { type ControlRouteContext, defineRoutes } from "./routes.ts";
-import { selectTemplateAccount } from "./template-account-selection.ts";
+import { launchTemplate, templateRuntime } from "./template-launch.ts";
 import { ToolApiError } from "./tool-api.ts";
 
 type LaunchControlOptions = Pick<
@@ -178,53 +175,6 @@ export async function launchActor(
   const chosen = holders[0] ?? lookups[0]!;
   const actor = { userId: caller.userId, orgId: chosen.member.orgId, role: chosen.member.role };
   return { actor, golden: await resolveGolden(actor, chosen.rows) };
-}
-
-export function launchTemplate(
-  templates: TemplateService,
-  caller: Caller,
-  input: Record<string, unknown>,
-  runtime: TemplateRuntime | undefined,
-  surface: "template_rest" | "routine",
-) {
-  return observeGoldenLaunch(surface, () => templates.command(caller, "launch", input, runtime), "template_execution");
-}
-
-/** One launch path for interactive templates and unattended owner-scoped routines. */
-export function templateRuntime(options: LaunchControlOptions, caller: Caller) {
-  const stores = options.data?.(caller);
-  if (!stores) return undefined;
-  const launch = options.launch ?? {};
-  return {
-    selectAccountStep: async (tx, actor, id, scope, definition) =>
-      (await selectTemplateAccount(tx, actor, id, scope, definition, options.encryptionKey)).index,
-    stores: {
-      goldens: stores.goldens,
-      sandboxes: stores.sandboxes,
-      credentials: launchCredentials(
-        options.store,
-        options.encryptionKey,
-        options.github ? { ...options.github, store: options.store } : undefined,
-        options.modelAuth,
-      ),
-      ...(options.connections ? { connections: options.connections } : {}),
-    },
-    ...(options.admitModalLaunch
-      ? {
-          admitModal: (actor, golden, request, pin) =>
-            options.admitModalLaunch!(actor, golden, stores, request, { pin }),
-        }
-      : {}),
-    ...(options.admitHostLaunch
-      ? {
-          launchDocker: (
-            body: Record<string, unknown>,
-            admission: Parameters<NonNullable<TemplateRuntime["launchDocker"]>>[1],
-          ) => options.admitHostLaunch!(caller, body, admission),
-        }
-      : {}),
-    options: launch,
-  } satisfies TemplateRuntime;
 }
 
 function modelChoice(
@@ -403,6 +353,7 @@ export const launchRoutes = defineRoutes("launch", {
       typeof result === "object" && result !== null && freshBoatAdmission in result ? 202 : 200,
     handler: handleSandboxLaunch,
   },
+  /** One launch path for interactive templates and unattended owner-scoped routines. */
   [controlRouteKey(launchTemplateOperation.route)]: ({ caller, body, options, request }) => {
     configureHostLaunch(options, request);
     if (!options.templates) throw new VaultError("unavailable", "Templates unavailable.");

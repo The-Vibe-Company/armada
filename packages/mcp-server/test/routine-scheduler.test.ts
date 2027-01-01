@@ -1,116 +1,105 @@
 import { expect, test } from "bun:test";
 import {
-  type ApplicationVaultActor,
   createRoutineService,
   createSqlMcpLaunchPort,
   createSqlMcpRegistry,
   createSqlVaultStore,
   createTemplateService,
-  promptOutcome,
+  LaunchError,
   type Routine,
-  type RoutineLaunchAdmission,
   type Sql,
   createRoutineScheduler as scheduler,
-  type TemplateRuntime,
-  VaultError,
+  TemplateLaunchRefusal,
 } from "@armada/core/server";
 import { createSqlData } from "../src/data.ts";
+import { createServerRoutineScheduler } from "../src/server-routines.ts";
 import { enrolledLaunchPolicy } from "./launch-runtime.fixture.ts";
 import { modalAdmissionFixture } from "./modal-admission.fixture.ts";
 import { rowOnlyDatabase } from "./row-only-database.ts";
 import { ENCRYPTION_KEY, fakeBoat } from "./support.ts";
 
-// Existing terminal-state cases explicitly drain; tick itself only admits work.
-function createRoutineScheduler(...args: Parameters<typeof scheduler>) {
-  const instance = scheduler(...args);
-  return {
-    async tick() {
-      await instance.tick();
-      await instance.drain();
-    },
-  };
-}
-
 const sharedDatabase = rowOnlyDatabase();
 
 // Owns durable scheduler behavior through real SQL + template admission; only physical provider is fake.
-async function fixture() {
+async function fixture(scope: "personal" | "org" = "personal") {
   const { db, people } = await sharedDatabase();
   const sql: Sql = { query: (s, p) => db.query(s, p), transaction: (work) => db.transaction((tx) => work(tx)) };
+  if (scope === "org")
+    await db.query("update members set role='admin' where org_id=$1 and user_id=$2", [people.org, people.owner]);
   const actor = { userId: people.owner, orgs: [{ orgId: people.org }] };
   const service = createRoutineService(sql),
     templates = createTemplateService(sql),
     boat = fakeBoat();
   const goldenId = (await db.query<{ id: string }>("select id from goldens where name='shared'")).rows[0]!.id;
-  const template = await templates.command(actor, "create", {
-    org: people.org,
-    scope: "personal",
-    name: "Inspect",
-    definition: {
-      goldenId,
-      provider: "boat",
-      harness: "codex",
-      model: "gpt-5.4",
-      reasoningEffort: "high",
-      variables: [],
-      connections: [],
-    },
-  });
+  const definition = {
+    goldenId,
+    provider: "boat",
+    harness: "codex",
+    model: "gpt-5.4",
+    reasoningEffort: "high",
+    variables: [],
+    connections: [],
+  };
+  const template = await templates.command(actor, "create", { org: people.org, scope, name: "Inspect", definition });
   const templateId = (template.item as { id: string }).id;
-  const data = createSqlData(sql)({ ...actor, orgs: [{ orgId: people.org, role: "member" }], via: "supabase" });
-  const credential = (await db.query<{ id: string }>("select id from credentials where kind='openai'")).rows[0]!.id;
-  const admit = await modalAdmissionFixture(sql, ENCRYPTION_KEY, createSqlVaultStore(sql), undefined, {
-    ...boat.provider,
-    managementIdentity: async () => ({ scope: "org", ownerId: people.org }),
-  });
-  const runtime: TemplateRuntime = {
-    stores: {
-      goldens: data.goldens,
-      sandboxes: data.sandboxes,
-      connections: createSqlMcpLaunchPort(sql, createSqlMcpRegistry(sql, ENCRYPTION_KEY)),
-      credentials: {
-        resolve: async () => ({
-          binding: { credentialId: credential, credentialVersion: 1 },
-          env: { OPENAI_API_KEY: "fake" },
-          secrets: ["fake"],
-          codexAuthJson: false,
-        }),
-      },
-    },
-    admitModal: (actor, golden, request, pin) => admit(actor, golden, data, request, { pin }),
-    options: { runtime: enrolledLaunchPolicy(sql) },
+  const data = createSqlData(sql);
+  const store = createSqlVaultStore(sql);
+  const control = {
+    data,
+    store,
+    encryptionKey: ENCRYPTION_KEY,
+    connections: createSqlMcpLaunchPort(sql, createSqlMcpRegistry(sql, ENCRYPTION_KEY)),
+    launch: { runtime: enrolledLaunchPolicy(sql) },
+    admitModalLaunch: await modalAdmissionFixture(sql, ENCRYPTION_KEY, store, undefined, {
+      ...boat.provider,
+      managementIdentity: async () => ({ scope: "org", ownerId: people.org }),
+    }),
   };
   const launches: Record<string, unknown>[] = [];
-  const launch = async (
-    owner: ApplicationVaultActor,
-    input: Record<string, unknown>,
-    admission: RoutineLaunchAdmission,
-  ) => {
-    launches.push(input);
-    expect(owner.userId).toBe(people.owner);
-    return templates.command(owner, "launch", input, {
-      ...runtime,
-      scheduled: true,
-      fenceAdmission: (tx) => admission.beforeFork(tx),
+  const tick = async ({
+    source = sql,
+    beforeLaunch,
+    beforeAdmission,
+    afterAdmission,
+  }: {
+    source?: Sql;
+    beforeLaunch?: () => Promise<void>;
+    beforeAdmission?: () => Promise<void>;
+    afterAdmission?: () => void;
+  } = {}) => {
+    const owners: string[] = [];
+    const instance = createServerRoutineScheduler({
+      sql: source,
+      control: {
+        ...control,
+        async admitModalLaunch(...args) {
+          await beforeAdmission?.();
+          const receipt = await control.admitModalLaunch(...args);
+          afterAdmission?.();
+          return receipt;
+        },
+      },
+      data,
+      providers: { resolve: async () => boat.provider },
+      templates: {
+        ...templates,
+        async command(owner, operation, input, runtime) {
+          launches.push(input);
+          owners.push(owner.userId);
+          await beforeLaunch?.();
+          return templates.command(owner, operation, input, runtime);
+        },
+      },
     });
-  };
-  const observe = async (
-    owner: ApplicationVaultActor,
-    prompt: { sandboxId: string; promptId: string; conversationId?: string },
-  ) => {
-    const sandbox = (
-      await db.query<{ provider_sandbox_id: string }>(
-        "select provider_sandbox_id from sandboxes where id=$1 and owner_id=$2",
-        [prompt.sandboxId, owner.userId],
-      )
-    ).rows[0];
-    if (!sandbox) return "unknown" as const;
-    return (await promptOutcome(boat.provider, { ...prompt, sandboxId: sandbox.provider_sandbox_id })).state;
+    // Existing terminal-state cases explicitly drain; tick itself only admits work.
+    await instance.tick();
+    await instance.drain();
+    for (const owner of owners) expect(owner).toBe(people.owner);
   };
   const routine = (
     await service.command(actor, "create", {
       org: people.org,
-      scope: "personal",
+      scope,
       name: "Daily",
       templateId,
       templateRevision: 1,
@@ -134,6 +123,9 @@ async function fixture() {
         reason: string | null;
         sandbox_id: string | null;
         request_key: string;
+        scheduled_due_at: Date;
+        configuration_version: number;
+        template_request_id: string | null;
         missed_intervals: number;
       }>("select * from routine_runs where routine_id=$1 order by created_at,id", [routine.id])
     ).rows;
@@ -145,9 +137,9 @@ async function fixture() {
     service,
     templates,
     boat,
-    runtime,
-    launch,
-    observe,
+    definition,
+    revisionId: (template.revision as { id: string }).id,
+    tick,
     launches,
     routine,
     due,
@@ -158,7 +150,7 @@ async function fixture() {
   };
 }
 
-test("restart after template success but lost history publication reconciles the durable key without another fork", async () => {
+test("restart after a lost launch receipt and history write reconciles the original admission", async () => {
   const f = await fixture();
   try {
     await f.due();
@@ -178,16 +170,24 @@ test("restart after template success but lost history publication reconciles the
           }),
         ),
     };
-    await createRoutineScheduler(crashing, { launch: f.launch, observe: f.observe }).tick();
+    await f.tick({
+      source: crashing,
+      afterAdmission() {
+        throw Error("launch receipt lost after commit");
+      },
+    });
     expect((await f.runs())[0]).toMatchObject({ state: "admitted" });
     const key = (await f.runs())[0]!.request_key;
-    expect((await f.db.query("select id from template_launch_requests where client_key=$1", [key])).rows).toHaveLength(
-      1,
+    const claims = await f.db.query<{ id: string; sandbox_id: string }>(
+      "select id,sandbox_id from template_launch_requests where client_key=$1 and state='succeeded'",
+      [key],
     );
+    expect(claims.rows).toHaveLength(1);
+    const claim = claims.rows[0]!;
     await f.db.query("update routine_runs set lease_until=now()-interval '1 second' where routine_id=$1", [
       f.routine.id,
     ]);
-    await createRoutineScheduler(f.sql, { launch: f.launch, observe: f.observe }).tick();
+    await f.tick();
     expect((await f.runs())[0]).toMatchObject({ state: "reconciling", request_key: key });
     await f.db.query(
       `insert into account_turn_queue(sandbox_id,request_id,account_id,owner_id,org_id,actor_epoch,credential_version,input_hash,input_enc,conversation_id)
@@ -195,9 +195,20 @@ test("restart after template success but lost history publication reconciles the
        from jobs j join sandboxes s on s.id=j.sandbox_id where j.kind='launch_initial_turn'`,
     );
     await f.db.query("update routine_runs set lease_until='-infinity' where routine_id=$1", [f.routine.id]);
-    await createRoutineScheduler(f.sql, { launch: f.launch, observe: f.observe }).tick();
+    await f.tick();
     const turn = (await f.db.query<{ id: string }>("select id from jobs where kind='launch_initial_turn'")).rows[0]!;
-    expect((await f.runs())[0]).toMatchObject({ state: "succeeded", prompt_id: turn.id });
+    expect(await f.runs()).toMatchObject([
+      {
+        state: "succeeded",
+        prompt_id: turn.id,
+        request_key: key,
+        template_request_id: claim.id,
+        sandbox_id: claim.sandbox_id,
+      },
+    ]);
+    expect((await f.db.query("select sandbox_id from jobs where kind='launch'")).rows).toEqual([
+      { sandbox_id: claim.sandbox_id },
+    ]);
     expect(f.launches).toHaveLength(1);
     expect(f.boat.forks).toHaveLength(0);
   } finally {
@@ -208,16 +219,21 @@ test("restart after template success but lost history publication reconciles the
 test("daily cap includes failures, skipped ticks do not reset failures, and three refused launches pause safely", async () => {
   const f = await fixture();
   try {
-    f.runtime.admitModal = async () => {
-      throw new VaultError("conflict", "Routine admission refused.");
+    const beforeAdmission = async () => {
+      throw new LaunchError("start_failed", "Routine admission refused.", {
+        cause: new TemplateLaunchRefusal("secret_version_changed", "Check the binding."),
+      });
     };
-    const launch = f.launch;
     await f.db.query("update routines set max_runs_per_day=1 where id=$1", [f.routine.id]);
     await f.due();
-    await createRoutineScheduler(f.sql, { launch, observe: f.observe }).tick();
-    expect((await f.runs())[0]).toMatchObject({ state: "failed", reason: "launch_failed" });
+    await f.tick({ beforeAdmission });
+    expect((await f.runs())[0]).toMatchObject({
+      state: "failed",
+      reason: "launch_failed",
+      launch_refusal: "secret_version_changed",
+    });
     await f.due();
-    await createRoutineScheduler(f.sql, { launch, observe: f.observe }).tick();
+    await f.tick({ beforeAdmission });
     expect((await f.runs()).at(-1)).toMatchObject({ state: "skipped", reason: "daily_limit_reached" });
     expect(
       (
@@ -229,7 +245,7 @@ test("daily cap includes failures, skipped ticks do not reset failures, and thre
     await f.db.query("update routines set max_runs_per_day=24 where id=$1", [f.routine.id]);
     for (let i = 0; i < 2; i++) {
       await f.due();
-      await createRoutineScheduler(f.sql, { launch, observe: f.observe }).tick();
+      await f.tick({ beforeAdmission });
     }
     expect(
       (
@@ -260,9 +276,73 @@ test("removed owners cannot execute newly due occurrences", async () => {
   try {
     await f.db.query("delete from members where org_id=$1 and user_id=$2", [f.people.org, f.people.owner]);
     await f.due();
-    await createRoutineScheduler(f.sql, { launch: f.launch, observe: f.observe }).tick();
+    await f.tick();
     expect((await f.runs())[0]).toMatchObject({ state: "failed", reason: "owner_authorization_changed" });
     expect(f.launches).toHaveLength(0);
+  } finally {
+    await f.close();
+  }
+});
+
+test("an org routine loses launch authority if its owner is demoted after scheduler preflight", async () => {
+  const f = await fixture("org");
+  try {
+    await f.due();
+    await f.tick({
+      async beforeLaunch() {
+        await f.db.query("update members set role='member' where org_id=$1 and user_id=$2", [
+          f.people.org,
+          f.people.owner,
+        ]);
+      },
+    });
+    const run = (await f.runs())[0]!;
+    expect(run).toMatchObject({ state: "reconciling", reason: "launch_uncertain" });
+    expect((await f.db.query("select state,client_key from template_launch_requests")).rows).toEqual([
+      { state: "claimed", client_key: run.request_key },
+    ]);
+    await f.db.query("update routine_runs set lease_until='-infinity' where id=$1", [run.id]);
+    await f.tick();
+    expect(await f.runs()).toMatchObject([{ id: run.id, state: "failed", reason: "owner_authorization_changed" }]);
+    expect(f.launches).toHaveLength(1);
+    expect((await f.db.query("select id from sandboxes")).rows).toEqual([]);
+    expect((await f.db.query("select id from jobs where kind='launch'")).rows).toEqual([]);
+    expect(f.boat.forks).toHaveLength(0);
+  } finally {
+    await f.close();
+  }
+});
+
+test("an expired occurrence lease stops reservation and recovery reuses the same template claim", async () => {
+  const f = await fixture();
+  try {
+    await f.due();
+    await f.tick({
+      async beforeAdmission() {
+        await f.db.query("update routine_runs set lease_until='-infinity' where routine_id=$1", [f.routine.id]);
+      },
+    });
+    const run = (await f.runs())[0]!;
+    expect(run).toMatchObject({ state: "reconciling", reason: "launch_uncertain" });
+    expect((await f.db.query("select id from sandboxes")).rows).toEqual([]);
+    const claim = (
+      await f.db.query<{ id: string; sandbox_id: string }>(
+        "select id,sandbox_id from template_launch_requests where state='claimed' and client_key=$1",
+        [run.request_key],
+      )
+    ).rows[0]!;
+    expect(run.template_request_id).toBe(claim.id);
+    await f.db.query("update routine_runs set lease_until='-infinity' where id=$1", [run.id]);
+    await f.tick();
+    expect(f.launches).toHaveLength(2);
+    expect(f.launches[1]).toEqual(f.launches[0]);
+    expect((await f.db.query("select id,sandbox_id,state from template_launch_requests")).rows).toEqual([
+      { ...claim, state: "succeeded" },
+    ]);
+    expect((await f.db.query("select sandbox_id from jobs where kind='launch'")).rows).toEqual([
+      { sandbox_id: claim.sandbox_id },
+    ]);
+    expect(f.boat.forks).toHaveLength(0);
   } finally {
     await f.close();
   }
@@ -285,21 +365,54 @@ test("restart after occurrence admission launches the frozen snapshot with the o
         return result;
       },
     };
-    await expect(createRoutineScheduler(crashing, { launch: f.launch, observe: f.observe }).tick()).rejects.toThrow(
-      "connection lost after commit",
-    );
+    await expect(f.tick({ source: crashing })).rejects.toThrow("connection lost after commit");
     expect(f.launches).toHaveLength(0);
-    const key = (await f.runs())[0]!.request_key;
-    await f.db.query("update routines set prompt='Edited later',ttl_seconds=900,version=version+1 where id=$1", [
-      f.routine.id,
-    ]);
+    const occurrence = (await f.runs())[0]!;
+    await f.templates.command(f.actor, "publish", {
+      org: f.people.org,
+      id: f.routine.templateId,
+      expectedRevision: 1,
+      definition: { ...f.definition, model: "gpt-5.4-mini" },
+    });
+    await f.db.query(
+      "update routines set template_revision=2,prompt='Edited later',ttl_seconds=900,version=version+1 where id=$1",
+      [f.routine.id],
+    );
     await f.db.query("update routine_runs set lease_until=now()-interval '1 second' where routine_id=$1", [
       f.routine.id,
     ]);
-    await createRoutineScheduler(f.sql, { launch: f.launch, observe: f.observe }).tick();
+    await f.tick();
     expect(f.launches).toHaveLength(1);
-    expect(f.launches[0]).toMatchObject({ requestKey: key, prompt: "Inspect\nexact bytes", ttlSeconds: 600 });
-    expect((await f.runs())[0]).toMatchObject({ state: "reconciling", request_key: key });
+    expect(f.launches[0]).toEqual({
+      org: f.people.org,
+      id: f.routine.templateId,
+      revision: 1,
+      requestKey: occurrence.request_key,
+      prompt: "Inspect\nexact bytes",
+      ttlSeconds: 600,
+    });
+    expect(await f.runs()).toMatchObject([
+      {
+        id: occurrence.id,
+        state: "reconciling",
+        request_key: occurrence.request_key,
+        scheduled_due_at: occurrence.scheduled_due_at,
+        configuration_version: occurrence.configuration_version,
+      },
+    ]);
+    expect((await f.db.query("select revision_id,manifest from template_launch_requests")).rows).toMatchObject([
+      {
+        revision_id: f.revisionId,
+        manifest: {
+          actorId: f.people.owner,
+          templateId: f.routine.templateId,
+          revision: 1,
+          revisionId: f.revisionId,
+          requestKey: occurrence.request_key,
+          definition: { model: f.definition.model },
+        },
+      },
+    ]);
     expect(f.boat.forks).toHaveLength(0);
   } finally {
     await f.close();
@@ -310,7 +423,7 @@ test("run input snapshots and sandbox links stay outside JWT history grants", as
   const f = await fixture();
   try {
     await f.due();
-    await createRoutineScheduler(f.sql, { launch: f.launch, observe: f.observe }).tick();
+    await f.tick();
     await f.db.query("select set_config('request.jwt.claim.sub',$1,false)", [f.people.admin]);
     await f.db.exec("set role authenticated");
     expect((await f.db.query("select id from routine_runs")).rows).toEqual([]);
@@ -334,7 +447,7 @@ test("calendar admission counts missed occurrences once and pauses unavailable s
       "update routines set cron='0 * * * *',timezone='UTC',interval_hours=null,status='enabled',next_due_at=date_trunc('hour',now())-interval '2000 hours' where id=$1",
       [f.routine.id],
     );
-    await createRoutineScheduler(f.sql, { launch: f.launch, observe: f.observe }).tick();
+    await f.tick();
     expect(f.boat.forks).toHaveLength(0);
     // The run's created_at and the scheduler's clock come from the same transaction.
     const row = (
@@ -355,7 +468,7 @@ test("calendar admission counts missed occurrences once and pauses unavailable s
     await f.db.query("update routines set timezone='Invalid/Zone',next_due_at=now()-interval '1 second' where id=$1", [
       f.routine.id,
     ]);
-    await createRoutineScheduler(f.sql, { launch: f.launch, observe: f.observe }).tick();
+    await f.tick();
     expect(f.boat.forks).toHaveLength(0);
     expect((await f.runs()).at(-1)).toMatchObject({ state: "skipped", reason: "schedule_unavailable" });
     expect(
@@ -369,7 +482,7 @@ test("calendar admission counts missed occurrences once and pauses unavailable s
 test("stalled launch and observation retain their slots without blocking healthy provider admission", async () => {
   const f = await fixture();
   await f.due();
-  await createRoutineScheduler(f.sql, { launch: f.launch, observe: f.observe }).tick();
+  await f.tick();
   await f.db.query(
     "update routine_runs set state='succeeded',task_state='running',prompt_id='existing-turn',task_checked_at=null where routine_id=$1",
     [f.routine.id],
