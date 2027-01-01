@@ -400,6 +400,27 @@ export async function enqueueStopOutput(
     );
 }
 
+async function releaseFailedStopOutput(
+  tx: Sql,
+  id: string,
+  publicationId: string,
+  stoppedJobId: string,
+  sourceGeneration: string,
+) {
+  await lockOutputSandbox(tx, id);
+  const { rows } = await tx.query(
+    `select j.id from public.jobs j
+     join public.jobs p on p.sandbox_id=j.sandbox_id and p.org_id=j.org_id
+     where j.sandbox_id=$1 and j.id=$2 and j.generation=$3 and j.kind='stop'
+       and j.state in ('done','failed') and j.outcome #> '{output,files}' is not null
+       and p.id=$4 and p.kind='outputs_capture' and p.generation is null and p.state='failed'
+       and p.idem_key=format('["internal","%s","outputs_capture","%s",null,"%s"]',j.org_id,j.sandbox_id,j.id)
+     for update of j`,
+    [id, stoppedJobId, sourceGeneration, publicationId],
+  );
+  if (rows.length) await clearStopCapture(tx, stoppedJobId, id, sourceGeneration);
+}
+
 async function publishStagedStopOutput(tx: Sql, id: string, stoppedJobId: string, sourceGeneration: string) {
   await lockOutputSandbox(tx, id);
   const staged = (
@@ -681,9 +702,15 @@ export function createSandboxOutputs(
       concurrency: OUTSTANDING_MAX,
       async run(job: Job, context: { signal: AbortSignal; canDispatch(): Promise<boolean> }): Promise<JobResult> {
         if (!key || !job.sandbox_id) return { status: "done" };
-        if (!(await context.canDispatch())) return { status: "fail", reason: "outputs_capture_dispatch_unavailable" };
         const id = job.sandbox_id;
         const staged = job.payload as { stoppedJobId: string; sourceGeneration: string } | null;
+        if (!(await context.canDispatch())) {
+          const failure: JobResult = { status: "fail", reason: "outputs_capture_dispatch_unavailable" };
+          if (staged)
+            failure.commit = (tx) =>
+              releaseFailedStopOutput(tx, id, job.id, staged.stoppedJobId, staged.sourceGeneration);
+          return failure;
+        }
         if (staged) {
           return {
             status: "done",
