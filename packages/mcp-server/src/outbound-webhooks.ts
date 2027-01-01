@@ -149,9 +149,10 @@ export function createOutboundWebhooks(
     ];
     if (!sandboxIds.length) return [...payloads];
     const receipts = await sql.query<PromptMapping>(
-      `select sandbox_id::text as sandbox_id,request_id,native_prompt_id,result_enc,proof.* from public.account_turn_queue q
+      `select q.sandbox_id::text as sandbox_id,q.request_id,q.native_prompt_id,q.result_enc,proof.*
+       from public.account_turn_queue q join public.sandboxes s on s.id=q.sandbox_id
        ${LATE_PROOF}
-       where sandbox_id = any($1::uuid[]) and (native_prompt_id is not null or result_enc is not null) order by sequence`,
+       where q.sandbox_id = any($1::uuid[]) and (q.native_prompt_id is not null or q.result_enc is not null) order by q.sequence`,
       [sandboxIds],
     );
     const bySandbox = new Map<string, typeof receipts.rows>();

@@ -133,10 +133,9 @@ export type CommandEvidence = Pick<CommandEntry, "sandbox_id" | "request_id"> & 
 export const COMMAND_EVIDENCE = `select q.input_enc,c.request_id as command_id,c.epoch::text,c.request_enc,c.result_enc as reply_enc,c.accepted_prompt_id::text as accepted_id,
       (c.accepted_prompt_id::text is not distinct from q.native_prompt_id or (q.state='failed' and q.native_prompt_id is null)) as matches_native,
       s.provider,s.conversation_ids,count(*) over()=1 as unambiguous
-    from public.sandboxes s
-    join public.runtime_enrolments e on e.sandbox_id=s.id and e.lifecycle_generation=s.lifecycle_generation
-    join public.runtime_commands c on c.sandbox_id=s.id and c.epoch=e.epoch
-    where s.id=q.sandbox_id and ${RUNTIME_LANE}
+    from public.runtime_enrolments e
+    join public.runtime_commands c on c.sandbox_id=e.sandbox_id and c.epoch=e.epoch
+    where e.sandbox_id=s.id and e.lifecycle_generation=s.lifecycle_generation and ${RUNTIME_LANE}
       and q.account_id=s.credential_id and q.credential_version=s.credential_version
       and q.org_id=s.org_id and q.owner_id=s.owner_id and q.dispatch_generation=s.lifecycle_generation
       and c.request_id in ('docker_prompt_'||q.request_id::text,'follow_'||q.request_id::text)
@@ -150,7 +149,9 @@ export async function commandOutcome(
   late = false,
 ) {
   const { rows } = await tx.query<CommandEvidence>(
-    `select q.sandbox_id,q.request_id,proof.* from public.account_turn_queue q cross join lateral (${COMMAND_EVIDENCE}) proof
+    `select q.sandbox_id,q.request_id,proof.* from public.account_turn_queue q
+       join public.sandboxes s on s.id=q.sandbox_id
+       cross join lateral (${COMMAND_EVIDENCE}) proof
        where q.sandbox_id=$1 and q.request_id=$2 and q.state=$3`,
     [entry.sandbox_id, entry.request_id, late ? "failed" : "dispatching"],
   );
