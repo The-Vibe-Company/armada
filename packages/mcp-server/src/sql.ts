@@ -1,5 +1,5 @@
-import { AsyncLocalStorage } from "node:async_hooks";
 import type { Sql } from "@armada/core";
+import { currentRequestId, observeTriggerJobs } from "./request-observability.ts";
 import { measureDbAcquire, measureSqlQuery } from "./request-timing.ts";
 import {
   collectTransactionWakes,
@@ -65,26 +65,28 @@ export function pgArray(items: readonly unknown[]): string {
 }
 
 const pools = new WeakMap<Sql["query"], Sql>();
-const transactionOwner = new AsyncLocalStorage<Sql | null>();
+const reports = new WeakMap<unknown[], { text: string; id: string; requestId: string }>();
 
 export function withReportTransaction<T>(sql: Sql, write: (tx: Sql) => Promise<T>) {
   if (hasTransactionLogs(sql)) return write(sql);
   const pool = sql.transaction ? sql : pools.get(sql.query);
-  if (!pool?.transaction) return write(sql);
+  return pool?.transaction ? pool.transaction(write) : write(sql);
+}
 
-  // WARNING: Mask any outer owner so a forwarding adapter cannot inherit an unrelated commit.
-  return transactionOwner.run(null, () =>
-    pool.transaction!((tx) => {
-      const owner = transactionOwner.getStore();
-      if (!owner || hasTransactionLogs(tx)) return write(tx);
-      return write(shareTransactionLogs(owner, { query: tx.query.bind(tx) }));
-    }),
-  );
+export async function queryReport(tx: Sql, id: string, text: string, params: unknown[]) {
+  const requestId = currentRequestId();
+  if (!requestId) return tx.query(text, params);
+  reports.set(params, { text, id, requestId });
+  try {
+    return await tx.query(text, params);
+  } finally {
+    reports.delete(params);
+  }
 }
 
 /** `Sql` over a Bun-style driver: array parameters become array literals, everything else goes through as is. */
 export function sqlOver(driver: SqlDriver): Sql {
-  const query = async <T>(text: string, params: unknown[] = []) => {
+  const execute = async <T>(text: string, params: unknown[] = []) => {
     const sent = params.map((param) => (Array.isArray(param) ? pgArray(param) : param));
     // Bun infers a JSONB parameter from a direct cast and JSON-encodes string values again.
     // The shared Sql contract takes explicitly serialized JSON strings; force text wire encoding
@@ -93,19 +95,46 @@ export function sqlOver(driver: SqlDriver): Sql {
       typeof params[Number(index) - 1] === "string" ? `$${index}::text::${kind}` : cast,
     );
     const rows = (await measureSqlQuery(async () => {
-      if (!driver.reserve) return driver.unsafe(encoded, sent as never[]);
+      if (!driver.reserve) {
+        const dispatched = driver.unsafe(encoded, sent as never[]);
+        try {
+          return await dispatched;
+        } catch (error) {
+          noteLogQueryFailure(query);
+          throw error;
+        }
+      }
       const connection = await measureDbAcquire(() => driver.reserve!());
       try {
         return await connection.unsafe(encoded, sent as never[]);
       } finally {
         connection.release();
       }
-    }).catch((error) => {
-      noteLogQueryFailure(query);
-      throw error;
     })) as unknown as T[];
     noteLogSavepoint(query, text);
     return { rows: Array.from(rows) };
+  };
+  let reportInFlight: Promise<void> | undefined;
+  const query: Sql["query"] = async <T>(text: string, params: unknown[] = []) => {
+    while (reportInFlight) await reportInFlight;
+    const report = reports.get(params);
+    if (!report || report.text !== text || report.requestId !== currentRequestId() || !hasTransactionLogs(adapter))
+      return execute<T>(text, params);
+
+    // WARNING: Only the executing transaction can keep sibling writes outside the evidence savepoints.
+    reports.delete(params);
+    const done = Promise.withResolvers<void>();
+    reportInFlight = done.promise;
+    try {
+      const owner = shareTransactionLogs(adapter, { query: execute });
+      const admissions = await observeTriggerJobs(owner, report.id, "report");
+      const result = await execute<T>(text, params);
+      if (result.rows.length) await admissions?.();
+      return result;
+    } finally {
+      reportInFlight = undefined;
+      done.resolve();
+    }
   };
   const transaction = driver.begin;
   const adapter: Sql = {
@@ -114,12 +143,11 @@ export function sqlOver(driver: SqlDriver): Sql {
     ...(transaction
       ? {
           async transaction<T>(work: (sql: Sql) => Promise<T>) {
-            const observingReport = transactionOwner.getStore() !== undefined;
             let publish: (() => void) | undefined;
             const result = await transaction(async (tx) => {
               const sql = sqlOver(tx);
               publish = collectTransactionWakes(sql);
-              return observingReport ? transactionOwner.run(sql, () => work(sql)) : work(sql);
+              return work(sql);
             });
             publish?.();
             return result;
@@ -141,6 +169,19 @@ function isUnnamedPooler(url: string) {
   return address.hostname.toLowerCase().endsWith(".pooler.supabase.com") && ["", "5432", "6543"].includes(address.port);
 }
 
+export function unnamedParameters(params: never[]) {
+  return params.map((value: unknown) => {
+    if (value instanceof Date) return value.toISOString();
+    if (
+      value !== null &&
+      typeof value === "object" &&
+      (Object.getPrototypeOf(value) === Object.prototype || Object.getPrototypeOf(value) === null)
+    )
+      return JSON.stringify(value);
+    return value;
+  }) as never[];
+}
+
 /** `Sql` over Bun's Postgres client, for the privileged `ARMADA_DATABASE_URL` connection. */
 export function bunSql(url: string, max = 3, queryTimeoutMs?: number): Sql & { close(): Promise<void> } {
   const unnamedPooler = isUnnamedPooler(url);
@@ -148,19 +189,7 @@ export function bunSql(url: string, max = 3, queryTimeoutMs?: number): Sql & { c
   // Session mode supports named statements, but preparing a cache miss adds a Describe exchange.
   // Transaction mode additionally cannot retain named statements across backend leases.
   // Bun 1.4.2 unnamed binds need explicit Date/JSON encoding (fixed upstream in 1.4.4).
-  const parameters = (params: never[]): never[] =>
-    unnamedPooler
-      ? (params.map((value: unknown) => {
-          if (value instanceof Date) return value.toISOString();
-          if (
-            value !== null &&
-            typeof value === "object" &&
-            (Object.getPrototypeOf(value) === Object.prototype || Object.getPrototypeOf(value) === null)
-          )
-            return JSON.stringify(value);
-          return value;
-        }) as never[])
-      : params;
+  const parameters = (params: never[]): never[] => (unnamedPooler ? unnamedParameters(params) : params);
   const options = {
     ...(unnamedPooler ? { prepare: false } : {}),
     connectionTimeout: queryTimeoutMs ? 1 : 5,

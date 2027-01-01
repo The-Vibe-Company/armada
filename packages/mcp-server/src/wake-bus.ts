@@ -282,6 +282,7 @@ export async function waitForSandboxAdmission<T>(
 // when the write commits, so collect wake keys there instead of publishing on reentry.
 const transactionWakes = new WeakMap<Sql, Set<string>>();
 type TransactionLogs = {
+  ambiguous?: boolean;
   failed: boolean;
   logs: Array<() => void>;
   savepoints: Array<{ name: string; offset: number }>;
@@ -301,13 +302,21 @@ export function noteLogQueryFailure(query: Sql["query"]) {
 }
 
 export function noteLogSavepoint(query: Sql["query"], text: string) {
-  const command =
-    /^\s*(savepoint|rollback\s+to(?:\s+savepoint)?|release(?:\s+savepoint)?)\s+("?)([a-z_][a-z0-9_$]{0,62})\2\s*(?:;\s*)?$/i.exec(
-      text,
-    );
-  if (!command) return;
   const pending = transactionLogs.get(query);
   if (!pending) return;
+  const prefix = text.slice(0, 1024).trimStart();
+  const candidate = /^(?:savepoint|rollback|release|abort|commit|end)\b|^(?:;|--|\/\*|$)/i;
+  if (!candidate.test(prefix)) return;
+  const control = text.length <= 1024 ? prefix.replace(/\/\*[^*/]*\*\/|--[^\r\n]*/g, " ").trimStart() : "";
+  if (!candidate.test(control)) return;
+  const command =
+    /^\s*(savepoint|rollback\s+to(?:\s+savepoint)?|release(?:\s+savepoint)?)\s+("?)([a-z_][a-z0-9_$]{0,62})\2\s*(?:;\s*)?$/i.exec(
+      control,
+    );
+  if (!command) {
+    pending.ambiguous = true;
+    return;
+  }
   const { logs, savepoints } = pending;
   const action = command[1]!.toLowerCase();
   const name = command[2] ? command[3]! : command[3]!.toLowerCase();
@@ -316,7 +325,10 @@ export function noteLogSavepoint(query: Sql["query"], text: string) {
     return;
   }
   const index = savepoints.findLastIndex((point) => point.name === name);
-  if (index < 0) return;
+  if (index < 0) {
+    pending.ambiguous = true;
+    return;
+  }
   if (action.startsWith("rollback")) {
     pending.failed = false;
     logs.length = savepoints[index]!.offset;
@@ -332,7 +344,7 @@ export function collectTransactionWakes(tx: Sql) {
   transactionLogs.set(tx.query, pending);
   return () => {
     for (const key of keys) runtimeWakes.notify(key);
-    if (!pending.failed) for (const log of logs) log();
+    if (!pending.failed && !pending.ambiguous) for (const log of logs) log();
   };
 }
 

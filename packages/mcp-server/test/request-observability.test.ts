@@ -605,6 +605,183 @@ describe("accepted operation correlation", () => {
     },
   );
 
+  describe("forwarded report execution", () => {
+    const second = rowOnlyDatabase();
+
+    test("independent inner commit cannot publish a rolled back outer report", async () => {
+      const { sql, db, report, admissions, log } = await reportFixture();
+      const inner = bunLikeSql((await second()).db);
+      const counts: number[] = [];
+      const adapter: Sql = {
+        query: sql.query,
+        transaction: (work) =>
+          sql.transaction!(async (outer) => {
+            await inner.transaction!(async (other) => {
+              await other.query("select 1");
+              await work({ query: (q, args) => outer.query(q, args) });
+              counts.push(admissions().length);
+            });
+            counts.push(admissions().length);
+            throw Error("outer rollback");
+          }),
+      };
+      await expect(continueRequest(crypto.randomUUID(), () => report(adapter), log)).rejects.toThrow("outer rollback");
+      expect((await db.query("select id from jobs")).rows).toEqual([]);
+      expect([...counts, admissions().length]).toEqual([0, 0, 0]);
+    });
+  });
+
+  test("failing report diagnostics cannot roll back a successful sibling update", async () => {
+    const { db, report, id, log, admissions } = await reportFixture();
+    const saved = Promise.withResolvers<void>();
+    const submitted = Promise.withResolvers<void>();
+    let failed = false;
+    const pool = sqlOver({
+      unsafe: async () => {
+        throw Error("outside transaction");
+      },
+      begin: (work) =>
+        db.transaction((connection) =>
+          work({
+            unsafe: async (q, args) => {
+              if (q.includes("d.next_attempt_at=now()")) {
+                failed = true;
+                return (await connection.query("select 1/0")).rows;
+              }
+              const result = await connection.query(q, args);
+              if (q === "savepoint admission_read") {
+                saved.resolve();
+                await submitted.promise;
+              }
+              return result.rows;
+            },
+          }),
+        ),
+    });
+    const adapter: Sql = {
+      query: pool.query,
+      transaction: (work) =>
+        pool.transaction!(async (tx) => {
+          const pending = work({ query: (q, args) => tx.query(q, args) });
+          await Promise.race([
+            saved.promise,
+            pending.then(() => {
+              throw Error("missing diagnostic savepoint");
+            }),
+          ]);
+          const sibling = tx.query("update sandboxes set stop_when_work_merged=false where id=$1 returning id", [id]);
+          submitted.resolve();
+          const [result, update] = await Promise.all([pending, sibling]);
+          expect(update.rows).toEqual([{ id }]);
+          return result;
+        }),
+    };
+    await continueRequest(crypto.randomUUID(), () => report(adapter), log);
+    expect(failed).toBe(true);
+    expect(admissions()).toEqual([]);
+    expect(
+      (await db.query("select stop_when_work_merged,task_outcome->>'state' as state from sandboxes where id=$1", [id]))
+        .rows,
+    ).toEqual([{ stop_when_work_merged: false, state: "ready" }]);
+  });
+
+  test.each(["observed", "unobserved"])("the first executing report owns the deliveries (%s)", async (mode) => {
+    const { sql, db, report, log, admissions } = await reportFixture();
+    const first = mode === "observed" ? crypto.randomUUID() : undefined;
+    const adapter: Sql = {
+      query: sql.query,
+      transaction: (work) =>
+        sql.transaction!((tx) =>
+          work({
+            async query(q, args) {
+              if (q.includes("set task_outcome=")) {
+                await continueRequest(first, () => report(scopedRuntimeSql(tx)), log);
+              }
+              return tx.query(q, args);
+            },
+          }),
+        ),
+    };
+    await continueRequest(crypto.randomUUID(), () => report(adapter), log);
+    const jobs = (await db.query<{ id: string }>("select id from jobs where kind='webhook' order by id")).rows;
+    expect(jobs).toHaveLength(3);
+    expect(admissions().sort((a, b) => a.operationId.localeCompare(b.operationId))).toEqual(
+      first
+        ? jobs.map(({ id }) => ({ event: "job_admitted", operationId: id, requestId: first, generation: null }))
+        : [],
+    );
+  });
+
+  test("commented rollback discards only the forwarded report after the savepoint", async () => {
+    const { sql, db, caller, report, admissions, log } = await reportFixture();
+    const owner = crypto.randomUUID();
+    const adapter: Sql = {
+      query: sql.query,
+      transaction: (work) =>
+        sql.transaction!(async (tx) => {
+          await continueRequest(
+            owner,
+            () =>
+              createJobsStore(tx).enqueue("webhook", null, null, "earlier", null, {
+                orgId: caller.orgs[0]!.orgId,
+                maxAttempts: 2,
+              }),
+            log,
+          );
+          await tx.query("savepoint keep");
+          const result = await work({ query: (q, args) => tx.query(q, args) });
+          await tx.query("rollback to keep /* discard */");
+          return result;
+        }),
+    };
+    await continueRequest(crypto.randomUUID(), () => report(adapter), log);
+    const jobs = (await db.query<{ id: string }>("select id from jobs")).rows;
+    expect(jobs).toHaveLength(1);
+    expect(admissions()).toEqual([
+      { event: "job_admitted", operationId: jobs[0]!.id, requestId: owner, generation: null },
+    ]);
+  });
+
+  test("local Date encoding rejection preserves committed report admissions", async () => {
+    const { db, report, admissions, log } = await reportFixture();
+    const { unnamedParameters } = await import("../src/sql.ts");
+    const owner = crypto.randomUUID();
+    const pool = sqlOver({
+      unsafe: async () => {
+        throw Error("outside transaction");
+      },
+      begin: (work) =>
+        db.transaction((tx) =>
+          work({
+            unsafe(q, args) {
+              const encoded = unnamedParameters(args);
+              return tx.query(q, encoded).then((result) => result.rows);
+            },
+          }),
+        ),
+    });
+    await pool.transaction!(async (tx) => {
+      await continueRequest(owner, () => report(tx), log);
+      await expect(tx.query("select $1::timestamptz", [new Date(NaN)])).rejects.toThrow(RangeError);
+    });
+    const jobs = (await db.query<{ id: string }>("select id from jobs where kind='webhook' order by id")).rows;
+    expect(jobs).toHaveLength(3);
+    expect(admissions().sort((a, b) => a.operationId.localeCompare(b.operationId))).toEqual(
+      jobs.map(({ id }) => ({ event: "job_admitted", operationId: id, requestId: owner, generation: null })),
+    );
+  });
+
+  test("a forwarding adapter that copies parameters preserves the write without attributing it", async () => {
+    const { sql, db, report, log, admissions } = await reportFixture();
+    const adapter: Sql = {
+      query: sql.query,
+      transaction: (work) => sql.transaction!((tx) => work({ query: (q, args) => tx.query(q, args?.slice()) })),
+    };
+    await continueRequest(crypto.randomUUID(), () => report(adapter), log);
+    expect((await db.query("select id from jobs where kind='webhook'")).rows).toHaveLength(3);
+    expect(admissions()).toEqual([]);
+  });
+
   test("a forwarding report transaction can still roll back after the write", async () => {
     const { sql, db, report, admissions, log } = await reportFixture();
     const adapter: Sql = {
@@ -741,27 +918,37 @@ describe("accepted operation correlation", () => {
     expect(admissions().map((e) => e.requestId)).toEqual([owner, owner, owner]);
   });
 
+  function failingEvidence(db: Awaited<ReturnType<typeof reportFixture>>["db"], fail: (q: string) => boolean) {
+    return sqlOver({
+      unsafe: async () => {
+        throw Error("outside transaction");
+      },
+      begin: (work) =>
+        db.transaction((tx) =>
+          work({
+            unsafe: async (q, args) => (await (fail(q) ? tx.query("select 1/0") : tx.query(q, args))).rows,
+          }),
+        ),
+    });
+  }
+
   test.each(["savepoint", "rollback to savepoint", "release savepoint"])(
     "failed %s after the report rejects the transaction and discards earlier admissions",
     async (command) => {
-      const { sql, db, caller, report, log, admissions } = await reportFixture();
+      const { db, caller, report, log, admissions } = await reportFixture();
       let reads = 0;
       let injected = false;
+      const sql = failingEvidence(db, (q) => {
+        if (q === "savepoint admission_read") reads++;
+        if (reads !== 2) return false;
+        if (q === command + " admission_read") {
+          injected = true;
+          return true;
+        }
+        return command === "rollback to savepoint" && q.includes("d.next_attempt_at=now()");
+      });
       const write = sql.transaction!(async (tx) => {
-        const wrapper = shareTransactionLogs(tx, {
-          query: (q, args) => {
-            if (q === "savepoint admission_read") reads++;
-            if (reads === 2) {
-              if (q === command + " admission_read") {
-                injected = true;
-                return tx.query("select 1/0");
-              }
-              if (command === "rollback to savepoint" && q.includes("d.next_attempt_at=now()"))
-                return tx.query("select 1/0");
-            }
-            return tx.query(q, args);
-          },
-        });
+        const wrapper = shareTransactionLogs(tx, { query: (q, args) => tx.query(q, args) });
         await continueRequest(
           crypto.randomUUID(),
           async () => {
@@ -836,17 +1023,11 @@ describe("accepted operation correlation", () => {
   });
 
   test.each([1, 2])("failed admission evidence read %i leaves the writer able to commit", async (fault) => {
-    const { sql, db, report, log, admissions } = await reportFixture();
+    const { db, report, log, admissions } = await reportFixture();
     let reads = 0;
+    const sql = failingEvidence(db, (q) => q.includes("d.next_attempt_at=now()") && ++reads === fault);
     await sql.transaction!(async (tx) => {
-      const wrapper = shareTransactionLogs(tx, {
-        query: (q, args) => {
-          if (q.includes("d.next_attempt_at=now()") && ++reads === fault) {
-            return tx.query("select 1/0");
-          }
-          return tx.query(q, args);
-        },
-      });
+      const wrapper = shareTransactionLogs(tx, { query: (q, args) => tx.query(q, args) });
       await continueRequest(crypto.randomUUID(), () => report(wrapper), log);
     });
     expect(reads).toBe(fault);
