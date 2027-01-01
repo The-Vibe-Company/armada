@@ -3,7 +3,7 @@ import { PROMPT_STATUSES, type Sql } from "@armada/core";
 import { sandboxOperations } from "@armada/core/contract";
 import { decryptSecret, encryptSecret } from "@armada/core/server";
 import { type CommandEntry, publishCommand } from "./account-turn-receipt.ts";
-import { RUNTIME_LANE, UNCERTAIN_DISPATCH_MESSAGE } from "./account-turn-recovery.ts";
+import { CANCELLED_TURN_MESSAGE, RUNTIME_LANE, UNCERTAIN_DISPATCH_MESSAGE } from "./account-turn-recovery.ts";
 import { UUID } from "./control-input.ts";
 import type { Route } from "./http.ts";
 import { dockerStopPending } from "./jobs/store.ts";
@@ -135,7 +135,11 @@ export function commandEvidence(purpose: "dispatch" | "projection") {
     purpose === "projection"
       ? `e.lifecycle_generation<=s.lifecycle_generation and (
            q.dispatch_generation=e.lifecycle_generation or
-           (q.dispatch_generation is null and s.stopped_at is not null and (
+           (q.dispatch_generation is null and (s.stopped_at is not null or
+             (q.failure_reason='${CANCELLED_TURN_MESSAGE}' and exists(
+               select 1 from public.runtime_idle_turns t
+               where t.sandbox_id=q.sandbox_id and t.prompt_id=q.native_prompt_id and t.settled
+             ))) and (
              q.queued_generation=e.lifecycle_generation or
              (q.queued_generation=e.lifecycle_generation-1 and exists(
                select 1 from public.sandbox_transitions t

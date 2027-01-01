@@ -1460,7 +1460,23 @@ test.each([
   },
 );
 
-test.each([true, false])("webhook retry across exhaustion keeps identity, conflict=%s", async (conflict) => {
+async function ownerStop({ f, queue, sql, input }: Awaited<ReturnType<typeof lostRuntimeTurn>>) {
+  const runtimeStopCheckpoint = async () => {
+    throw new RuntimeCheckpointRejected();
+  };
+  await callSharedTool({ ...f.context, accountTurns: queue, runtimeStopCheckpoint }, "stop", { id: input.id });
+  const stopped = await sql.query("select status,lifecycle_generation::text as generation from sandboxes where id=$1", [
+    input.id,
+  ]);
+  expect(stopped.rows).toEqual([{ status: "stopping", generation: "2" }]);
+}
+
+test.each([
+  ["exhaustion", true],
+  ["exhaustion", false],
+  ["cancellation", true],
+  ["cancellation", false],
+] as const)("webhook retry across %s keeps identity, conflict=%s", async (action, conflict) => {
   await using resources = new AsyncDisposableStack();
   const turn = await lostRuntimeTurn(resources, "modal", true, false, true);
   const { sql, f, input } = turn;
@@ -1494,8 +1510,13 @@ test.each([true, false])("webhook retry across exhaustion keeps identity, confli
   expect(await turn.receipt()).toMatchObject([{ state: "dispatching", published: false }]);
   const before = await deliveryIds(sql, org, owner);
   const id = await attempt();
-  await turn.run();
-  expect(await turn.receipt()).toMatchObject([{ state: conflict ? "failed" : "admitted" }]);
+  if (action === "cancellation") {
+    await turn.queue.cancelQueued(f.caller, input.id);
+    expect(await turn.receipt()).toMatchObject([{ state: "failed", published: false }]);
+  } else {
+    await turn.run();
+    expect(await turn.receipt()).toMatchObject([{ state: conflict ? "failed" : "admitted" }]);
+  }
   expect(await attempt()).toBe(id);
   const promptId = conflict ? turn.accepted.native_prompt_id : input.request_id;
   expect(before).toEqual([promptId]);
@@ -1504,6 +1525,11 @@ test.each([true, false])("webhook retry across exhaustion keeps identity, confli
     { id, promptId },
     { id, promptId },
   ]);
+  if (action === "cancellation") {
+    await turn.observe();
+    await ownerStop(turn);
+    expect(await deliveryIds(sql, org, owner)).toContain(promptId);
+  }
 });
 
 async function drainingWriter(resources: AsyncDisposableStack, initial: boolean) {
@@ -1563,24 +1589,7 @@ test.each([
     };
     await identity();
     if (surface === "owner stop") {
-      await callSharedTool(
-        {
-          ...f.context,
-          accountTurns: turn.queue,
-          async runtimeStopCheckpoint() {
-            throw new RuntimeCheckpointRejected();
-          },
-        },
-        "stop",
-        { id: input.id },
-      );
-      expect(
-        (
-          await sql.query("select status,lifecycle_generation::text as generation from sandboxes where id=$1", [
-            input.id,
-          ])
-        ).rows,
-      ).toEqual([{ status: "stopping", generation: "2" }]);
+      await ownerStop(turn);
       await identity();
       return;
     }
