@@ -23,6 +23,7 @@ import {
 import { antigravitySecrets, parseAntigravityValue } from "@armada/core/antigravity-credential";
 
 import { createUsagePricingContext, PrivateSkillError, VaultError } from "@armada/core/server";
+import { refuseBorrowedLaunch } from "./account-capacity.ts";
 import type { ModelAuthOwnership } from "./model-auth.ts";
 import { currentRequestId } from "./request-observability.ts";
 
@@ -184,6 +185,13 @@ export function launchCredentials(
     ...(repositoryAccess
       ? ({
           async authorizeRepositories(actor, credentials, repositories) {
+            // Only a visible, resolved account can preempt repository metadata errors.
+            // The reservation transaction still checks the final account under lock.
+            const binding = credentials.binding;
+            if (binding && repositories.length) {
+              const borrowed = await reader.borrowedCredential?.(actor.userId, actor.orgId, binding.credentialId);
+              if (borrowed?.version === binding.credentialVersion) refuseBorrowedLaunch();
+            }
             const cache = repositoryAccessCacheFor(repositoryAccess.store);
             const nowMs = () => (repositoryAccess.now ?? (() => new Date()))().getTime();
             const resolveAccess = (revalidate = false) =>

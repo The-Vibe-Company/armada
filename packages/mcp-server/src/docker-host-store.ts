@@ -96,7 +96,7 @@ import {
   wakeSandboxJobs,
   withJobLease,
 } from "./jobs/store.ts";
-import { dockerPickupAllowed } from "./launch-credit.ts";
+import { dockerPickupAllowed, lockOwnedLaunchAccount, ownedLaunchAccount } from "./launch-credit.ts";
 import { recordLaunchStageForActivation } from "./launch-stage-record.ts";
 import { collectOutputTransfers, DOCKER_RETAINED_OUTPUT_STOP, recordDockerOutputUpload } from "./output-transfers.ts";
 import { noteAdmission } from "./request-observability.ts";
@@ -251,12 +251,16 @@ function notRunning(n: number): string {
       and (j.bound_operation is distinct from 'restore' or r.bound_operation not in ('stop','delete','deletePhysical')))
       or (r.snapshot_id is not null and j.snapshot_id is not null)))`;
 }
-function eligibleMachineLaunch(capability: number) {
+// Rank only deliverable startup work. Recheck the same pin under lock at final pickup.
+function eligibleMachineLaunch(capability: number, pickup = false) {
   return `not exists(select 1 from public.jobs launch
     join public.docker_machine_bindings b on b.sandbox_id=launch.sandbox_id and b.machine_generation=launch.generation
     where launch.kind='launch' and launch.outcome ? 'docker_actor_epoch'
       and b.sandbox_id=j.bound_sandbox_id and b.host_id=j.host_id and ${machineStartupMailbox}
       and (not $${capability}::boolean or ${dockerLaunchBudgetSpent("launch")}
+        or (not launch.outcome ? 'docker_issuer_fence' and exists(
+          select 1 from public.sandboxes s where s.id=launch.sandbox_id and s.lifecycle_generation=launch.generation
+            and s.status='starting' and not ${pickup ? lockOwnedLaunchAccount : ownedLaunchAccount}))
         or (launch.state in ('failed','done') and not (
           j.bound_operation='create' and ${dockerStopPending("launch.sandbox_id", "launch.generation", true)}
         ))))`;
@@ -4054,7 +4058,7 @@ export function createDockerHostStore(sql: Sql, key: string) {
         if ((job.operation === "deletePhysical" && !supportsPhysicalDelete) || job.operation === "restore") return null;
         if (job.operation === "create" || job.operation === "bootstrap") {
           const eligible = await tx.query(
-            `select 1 from public.docker_host_jobs j where j.request_id=$1 and j.outcome is null and ${eligibleMachineLaunch(2)} for update`,
+            `select 1 from public.docker_host_jobs j where j.request_id=$1 and j.outcome is null and ${eligibleMachineLaunch(2, true)} for update`,
             [job.requestId, supportsMachineBootstrap],
           );
           if (!eligible.rows.length) return null;

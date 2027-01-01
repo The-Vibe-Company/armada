@@ -40,6 +40,7 @@ import { insertSandboxFixture } from "../../core/test/sandbox.fixture.ts";
 import { type Executor, type State, tick } from "../../docker-host/src/daemon.ts";
 import { httpApi } from "../../docker-host/src/host.ts";
 import { Armada, ArmadaError, type SendInput } from "../../sdk/src/index.ts";
+import { recordAccountQuotaSnapshot } from "../src/account-quota.ts";
 import { createTurnDispatchJob } from "../src/account-turn-dispatch.ts";
 import { createTurnExecutor } from "../src/account-turn-execute.ts";
 import { createAccountTurnQueue } from "../src/account-turn-queue.ts";
@@ -50,7 +51,7 @@ import { createSqlData } from "../src/data.ts";
 import { createDockerBootstrapService } from "../src/docker-bootstrap-service.ts";
 import { createDockerHostRoutes } from "../src/docker-host-routes.ts";
 import { createDockerHostStore } from "../src/docker-host-store.ts";
-import { dockerLaunchRequestId } from "../src/docker-launch-identity.ts";
+import { dockerLaunchRequestHash, dockerLaunchRequestId } from "../src/docker-launch-identity.ts";
 import { createDockerLaunchPlacement } from "../src/docker-launch-placement.ts";
 import { createDockerOutputReader } from "../src/docker-outputs.ts";
 import { createDockerRuntimeLifecycle } from "../src/docker-runtime-lifecycle.ts";
@@ -117,6 +118,7 @@ async function fixture(
     refreshFailure?: "auth" | "network";
     repositoryAccessDenied?: boolean;
     publicRepositoryAccess?: boolean;
+    metadataOutage?: () => boolean;
     withholdWorkspace?: { timeoutMs: number } | "stop";
     distinctPromptIds?: boolean;
     githubConfigurationAcknowledged?: boolean;
@@ -416,18 +418,21 @@ async function fixture(
     }
   }
   let resolutions = 0;
-  const publicRepositoryAccess = options.publicRepositoryAccess
-    ? launchCredentials(createSqlVaultStore(sql), key, undefined, undefined, {
-        store: createSqlVaultStore(sql),
-        app: { clientId: "offline-app", clientSecret: "offline-app-secret" },
-        fetch: (async (url: string | URL | Request, init?: RequestInit) => {
-          const path = String(url);
-          if (path === "https://api.github.com/user") return Response.json({ id: 123, login: "owner", name: "Owner" });
-          expect(new Headers(init?.headers).has("authorization")).toBe(false);
-          return Response.json({ private: false, full_name: "example/project" });
-        }) as typeof fetch,
-      }).authorizeRepositories
-    : undefined;
+  const publicRepositoryAccess =
+    options.publicRepositoryAccess || options.metadataOutage
+      ? launchCredentials(createSqlVaultStore(sql), key, undefined, undefined, {
+          store: createSqlVaultStore(sql),
+          app: { clientId: "offline-app", clientSecret: "offline-app-secret" },
+          fetch: (async (url: string | URL | Request, init?: RequestInit) => {
+            const path = String(url);
+            if (path === "https://api.github.com/user")
+              return Response.json({ id: 123, login: "owner", name: "Owner" });
+            expect(new Headers(init?.headers).has("authorization")).toBe(false);
+            if (options.metadataOutage?.()) return new Response(null, { status: 503 });
+            return Response.json({ private: false, full_name: "example/project" });
+          }) as typeof fetch,
+        }).authorizeRepositories
+      : undefined;
   const resolver: Pick<LaunchCredentialResolver, "resolve" | "authorizeRepositories" | "defaults"> & {
     launchAccountDefault: NonNullable<typeof credentials.launchAccountDefault>;
   } = {
@@ -2342,7 +2347,15 @@ test.each(["deadline", "uncertain ACK", "owner stop"] as const)(
   },
 );
 
-test.each(["never delivered", "journaled before restart", "actor revoked", "attempts exhausted"] as const)(
+const inactiveFirstPromptCases = [
+  "never delivered",
+  "journaled before restart",
+  "actor revoked",
+  "attempts exhausted",
+  "account rotated",
+  "rotated after start",
+] as const;
+test.each(inactiveFirstPromptCases)(
   "an inactive Docker first prompt only reads the existing journal (%s)",
   async (delivery) => {
     const f = await fixture();
@@ -2367,7 +2380,7 @@ test.each(["never delivered", "journaled before restart", "actor revoked", "atte
           body: JSON.stringify(command),
         }),
       );
-    const journaled = delivery === "journaled before restart";
+    const journaled = delivery === "journaled before restart" || delivery === "rotated after start";
     try {
       await server.launch(f.caller, f.body);
       f.deferFirstPrompt(!journaled);
@@ -2380,6 +2393,8 @@ test.each(["never delivered", "journaled before restart", "actor revoked", "atte
         expect(response.status).toBe(200);
         accepted = ((await response.json()) as { result: { promptId: string; conversationId: string } }).result;
       }
+      if (delivery === "account rotated" || delivery === "rotated after start")
+        await sql.query("update credentials set value_enc=decode('00','hex') where id=$1", [f.body.credentialId]);
       if (delivery === "actor revoked")
         await sql.query("update members set role='admin' where org_id=$1 and user_id=$2", [
           f.actor.orgId,
@@ -2390,11 +2405,16 @@ test.each(["never delivered", "journaled before restart", "actor revoked", "atte
            deadline_at=case when $2 then now()-interval '1 second' else deadline_at end,
            attempts=case when $3 then max_attempts+1 else attempts end
          where sandbox_id=$1 and kind='launch'`,
-        [f.body.requestId, delivery === "never delivered" || journaled, delivery === "attempts exhausted"],
+        [
+          f.body.requestId,
+          delivery === "never delivered" || delivery === "journaled before restart",
+          delivery === "attempts exhausted",
+        ],
       );
       const { runtimeToken, epoch } = f.session()!;
       const commands = createRuntimeCommands(authority, key);
       const { command } = await commands.next(runtimeToken, epoch);
+      expect(command?.op).toBe("getPrompt");
       const restarted = new Runner(journal, grant, drivers);
       const response = await handle(restarted, command!);
       expect(starts).toBe(journaled ? 1 : 0);
@@ -4839,7 +4859,16 @@ test.each(Object.keys(creditKinds) as (keyof typeof creditKinds)[])(
   "Docker refuses approved %s before host or snapshot admission",
   async (kind) => {
     const harness = creditKinds[kind];
-    const f = await snapshotFixture(true, { harness });
+    let requests = 0;
+    let outage = true;
+    const f = await snapshotFixture(true, {
+      harness,
+      metadataOutage: () => {
+        requests++;
+        return outage;
+      },
+    });
+    await sql.query("delete from github_connections where user_id=$1", [f.actor.userId]);
     const credentialId = await borrow(f, kind);
     const service = f.service(sql, true, 10000, officialImage, true);
     const options = { admitHostLaunch: service.admit, store: createSqlVaultStore(sql), encryptionKey: key };
@@ -4872,11 +4901,60 @@ test.each(Object.keys(creditKinds) as (keyof typeof creditKinds)[])(
     expect(f.jobs).toHaveLength(0);
     expect(await service.runClaim()).toBe(false);
     const own = kind === "antigravity" ? f.body.credentialId : await seedCreditAccount(sql, key, f.actor.userId, kind);
+    expect(requests).toBe(0);
+    await expect(context.launchDocker({ ...snapshot, credentialId: own })).rejects.toMatchObject({
+      code: "no_credentials",
+    });
+    expect(requests).toBe(1);
+    outage = false;
     expect(await context.launchDocker({ ...snapshot, credentialId: own })).toMatchObject({
       sandbox: { status: "starting" },
     });
   },
 );
+
+// Reproduce d8c95a71d's persisted pin in both the launch job and sandbox. Changing
+// the sandbox alone would fail machine binding before the claimant can reconcile.
+async function previousWriter(f: Fixture) {
+  const id = await borrow(f);
+  const { rows } = await sql.query<{ payload_enc: Uint8Array<ArrayBuffer> }>(
+    "select payload_enc from jobs where sandbox_id=$1 and kind='launch'",
+    [f.body.requestId],
+  );
+  const manifest = JSON.parse(await decryptSecret(rows[0]!.payload_enc, key));
+  manifest.credentialId = manifest.request.credentialId = id;
+  await sql.query("update jobs set payload_enc=$2,request_digest=$3 where sandbox_id=$1 and kind='launch'", [
+    f.body.requestId,
+    await encryptSecret(JSON.stringify(manifest), key),
+    dockerLaunchRequestHash(manifest.request),
+  ]);
+  await sql.query("update sandboxes set credential_id=$1 where id=$2", [id, f.body.requestId]);
+  return id;
+}
+
+async function snapshotUsage(id: string, usedPercent: number) {
+  const eventAt = Date.now() + usedPercent * 1000;
+  await recordAccountQuotaSnapshot(sql, {
+    id,
+    version: 2,
+    source: "claude_rate_limit",
+    eventAt,
+    observedAt: new Date(eventAt).toISOString(),
+    payload: {
+      windows: [
+        {
+          id: "seven_day",
+          label: "7d",
+          kind: "seven_day",
+          usedPercent,
+          resetsAt: new Date(eventAt + 86400000).toISOString(),
+        },
+      ],
+    },
+  });
+  return (await sql.query("select used_percent::float8 as used from account_credit_requests where account_id=$1", [id]))
+    .rows;
+}
 
 test.each(["direct", "org", "before dispatch", "before pickup", "after create", "before bootstrap pickup"] as const)(
   "ordinary Docker launch credit %s",
@@ -4892,8 +4970,6 @@ test.each(["direct", "org", "before dispatch", "before pickup", "after create", 
     }
     const service = f.service(sql, true, 10000, officialImage, true);
     await service.launch(f.caller, f.body);
-    const previousWriter = async () =>
-      sql.query("update sandboxes set credential_id=$1 where id=$2", [await borrow(f), f.body.requestId]);
     if (scenario === "before pickup" || scenario === "before bootstrap pickup") {
       if (scenario === "before bootstrap pickup") await service.runClaim();
       f.setDrive(false);
@@ -4901,14 +4977,14 @@ test.each(["direct", "org", "before dispatch", "before pickup", "after create", 
       const pending = "select bound_operation from docker_host_jobs where bound_sandbox_id=$1 and outcome is null";
       const { rows } = await sql.query(pending, [f.body.requestId]);
       expect(rows).toEqual([{ bound_operation: scenario === "before pickup" ? "create" : "bootstrap" }]);
-      await previousWriter();
+      await previousWriter(f);
       await f.step();
       expect(f.jobs.length).toBe(scenario === "before pickup" ? 0 : 1);
       return;
     }
-    if (scenario === "before dispatch") await previousWriter();
+    const legacy = scenario === "before dispatch" ? await previousWriter(f) : undefined;
     await service.runClaim();
-    if (scenario === "after create") await previousWriter();
+    if (scenario === "after create") await previousWriter(f);
     await service.drain();
     const owned = scenario === "direct" || scenario === "org";
     expect(f.jobs.map((job) => (job as { operation: string }).operation)).toEqual(
@@ -4916,5 +4992,61 @@ test.each(["direct", "org", "before dispatch", "before pickup", "after create", 
     );
     expect(Boolean(f.session())).toBe(owned);
     if (owned) expect(f.promptReceipts.size).toBe(1);
+    if (legacy) {
+      expect((await sql.query("select status from sandboxes where id=$1", [f.body.requestId])).rows).toEqual([
+        { status: "failed" },
+      ]);
+      for (const pct of [25, 30]) expect(await snapshotUsage(legacy, pct)).toEqual([{ used: 0 }]);
+    }
+  },
+);
+
+test.each(["legacy create", "rotated create", "rotated bootstrap"] as const)(
+  "an ineligible %s yields to FIFO host work before launch reconciliation",
+  async (scenario) => {
+    const f = await fixture({ harness: "claude" });
+    const service = f.service(sql, true, 10000, officialImage, true);
+    const first = f.body.requestId;
+    const bootstrap = scenario === "rotated bootstrap";
+    await service.launch(f.caller, f.body);
+    if (bootstrap) await service.runClaim();
+    f.setDrive(false);
+    const queue = async (id: string) => {
+      await service.runClaim(undefined, true);
+      await sql.query("update jobs set run_after=now()+interval '1 minute' where sandbox_id=$1 and kind='launch'", [
+        id,
+      ]);
+    };
+    await queue(first);
+    // d8c95a71d could queue a borrowed create. Bootstrap coverage uses a supported owner launch.
+    if (scenario === "legacy create") await previousWriter(f);
+    else await sql.query("update credentials set value_enc=decode('00','hex') where id=$1", [f.body.credentialId]);
+    const later = [randomUUID(), randomUUID()];
+    for (const requestId of later) {
+      const credentialId = await seedCreditAccount(sql, key, f.actor.userId, "claude_oauth");
+      await service.launch(f.caller, { ...f.body, requestId, credentialId });
+      await queue(requestId);
+    }
+    const pending = async () =>
+      (
+        await sql.query(
+          "select bound_sandbox_id as id,bound_operation as op from docker_host_jobs where host_id=$1 and outcome is null order by position",
+          [f.hostId],
+        )
+      ).rows;
+    const denied = { id: first, op: bootstrap ? "bootstrap" : "create" };
+    expect(await pending()).toEqual([denied, ...later.map((id) => ({ id, op: "create" }))]);
+    for (const id of later) {
+      await f.step();
+      expect(f.jobs.at(-1)).toMatchObject({ operation: "create", request: { sandboxId: id } });
+    }
+    await f.step();
+    expect(f.jobs).toHaveLength(bootstrap ? 3 : 2);
+    expect(await pending()).toEqual([denied]);
+    // Completing the later creates wakes their launch workers. Let the refused claimant run first.
+    await sql.query("update jobs set run_after=now()+interval '1 minute' where sandbox_id=any($1::uuid[])", [later]);
+    await sql.query("update jobs set run_after=now() where sandbox_id=$1 and kind='launch'", [first]);
+    await service.runClaim();
+    expect(await pending()).toEqual([]);
   },
 );

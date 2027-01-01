@@ -4,6 +4,7 @@ import { decryptSecret, encryptSecret } from "@armada/core/server";
 import { UUID } from "./control-input.ts";
 import type { Route } from "./http.ts";
 import { dockerStopPending } from "./jobs/store.ts";
+import { lockOwnedLaunchAccount } from "./launch-credit.ts";
 import {
   currentRequestId,
   noteAdmission,
@@ -338,6 +339,9 @@ export function createRuntimeCommands(
               and j.outcome ? 'docker_actor_epoch' and j.outcome->>'docker_receipt' is null
               and (j.deadline_at<=clock_timestamp() or j.attempts>j.max_attempts or j.state in ('failed','done')
                 or ${dockerStopPending("j.sandbox_id", "j.generation")}
+                or (not j.outcome ? 'docker_issuer_fence' and not exists(
+                  select 1 from public.sandboxes s where s.id=j.sandbox_id and s.lifecycle_generation=j.generation
+                    and s.org_id=j.org_id and s.owner_id=j.request_owner_id and ${lockOwnedLaunchAccount}))
                 or not exists(select 1 from public.mcp_actor_epochs e
                   where e.org_id=j.org_id and e.user_id=j.request_owner_id
                     and e.epoch::text=j.outcome->>'docker_actor_epoch'))`,
