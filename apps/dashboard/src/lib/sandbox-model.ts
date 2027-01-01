@@ -1,4 +1,6 @@
-import type { Harness } from "@armada/core";
+import type { Harness, SandboxStatus } from "@armada/core";
+import type { ChatTurnModel } from "./chat-cache";
+import { type ChatEvent, isActiveStatus } from "./events";
 import { modelLabel } from "./template-fields";
 
 const DEFAULT_MODEL_ALIAS = "default";
@@ -47,6 +49,58 @@ export function turnModelLabel(model: string | null | undefined) {
   const trimmed = model?.trim();
   if (!trimmed) return "Model not reported";
   return isDefaultModelAlias(trimmed) ? DEFAULT_MODEL_LABEL : trimmed;
+}
+
+export function retainTurnDiagnostics(previous: ChatTurnModel | null, turn: ChatTurnModel | null, target?: string) {
+  if (
+    !target ||
+    !turn?.state ||
+    typeof turn.promptId !== "string" ||
+    !turn.promptId ||
+    turn.promptId === target ||
+    previous?.promptId !== turn.promptId
+  )
+    return turn;
+  const { requestedModel, observedModel, modelSelectionReason, modelSelectionMessage, rateLimit } = previous;
+  return {
+    requestedModel: requestedModel ?? null,
+    observedModel: observedModel ?? null,
+    modelSelectionReason: modelSelectionReason ?? null,
+    modelSelectionMessage: modelSelectionMessage ?? null,
+    ...(turn.state === "running" && rateLimit?.waiting ? { rateLimit } : {}),
+    ...turn,
+  };
+}
+
+export function refreshTurnWait(
+  turn: ChatTurnModel | null,
+  status: SandboxStatus,
+  events: readonly ChatEvent[],
+  now: number,
+) {
+  const wait = turn?.rateLimit;
+  if (!turn || !wait?.waiting) return turn;
+  const { promptId } = turn;
+  if (!isActiveStatus(status) || !promptId || turn.state !== "running" || !(wait.retryAt > now))
+    return { ...turn, rateLimit: null };
+
+  const startedAt = wait.retryAt - wait.delayMs;
+  const matchesTurn = (event: ChatEvent) => !event.promptIdIsRuntimeScoped && event.promptId === promptId;
+  const marker = events.findLastIndex(
+    (event) =>
+      matchesTurn(event) && event.kind === "other" && event.type === "armada/modelRateLimit" && event.at === startedAt,
+  );
+  const progressed = events.some(
+    (event, index) =>
+      matchesTurn(event) &&
+      (event.kind === "message" || (event.kind === "prompt" && event.status !== "running")) &&
+      (marker >= 0 ? index > marker : event.at > startedAt),
+  );
+  if (progressed) return { ...turn, rateLimit: null };
+
+  const seconds = Math.ceil((wait.retryAt - now) / 1000);
+  const message = wait.message.replace(/ in \d+ s$/, ` in ${seconds} s`);
+  return message === wait.message ? turn : { ...turn, rateLimit: { ...wait, message } };
 }
 
 export function turnModelDisplay(

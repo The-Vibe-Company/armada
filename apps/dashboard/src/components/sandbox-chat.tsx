@@ -66,6 +66,8 @@ import {
   deleteChatCache,
   getChatCache,
   getChatDraft,
+  responseTimeOrigin,
+  serverNow,
   setChatCache,
   setChatDraft,
   trackChatDraftSubmission,
@@ -104,7 +106,7 @@ import {
 import { describeFailure } from "@/lib/failure";
 import type { LaunchKey } from "@/lib/launch-key";
 import { LIVE_FLEET_REFRESH_EVENT } from "@/lib/live-sandbox-view";
-import { turnModelDisplay } from "@/lib/sandbox-model";
+import { refreshTurnWait, retainTurnDiagnostics, turnModelDisplay } from "@/lib/sandbox-model";
 import { cn } from "@/lib/utils";
 
 const WORKING_POLL_MS = 1_000;
@@ -272,10 +274,12 @@ export function SandboxChat(props: Props) {
   const [history, setHistory] = useState<ChatHistory>(() => initialCache?.history ?? initialChatHistory);
   const currentHistory = useRef<ChatHistory>(initialCache?.history ?? initialChatHistory);
   const { events, loaded, olderCursor } = history;
-  const [status, setStatus] = useState<SandboxStatus>(() => initialCache?.status ?? initialStatus);
-  const [statusMessage, setStatusMessage] = useState<string | null>(() => initialCache?.statusMessage ?? null);
-  const [hasLiveStatus, setHasLiveStatus] = useState(() => initialCache?.hasLiveStatus ?? false);
-  const [idlePaused, setIdlePaused] = useState(() => initialCache?.idlePaused ?? props.initialIdlePaused === true);
+  const cachedStatus =
+    !isActiveStatus(initialStatus) && initialCache && isActiveStatus(initialCache.status) ? undefined : initialCache;
+  const [status, setStatus] = useState<SandboxStatus>(() => cachedStatus?.status ?? initialStatus);
+  const [statusMessage, setStatusMessage] = useState<string | null>(() => cachedStatus?.statusMessage ?? null);
+  const [hasLiveStatus, setHasLiveStatus] = useState(() => cachedStatus?.hasLiveStatus ?? false);
+  const [idlePaused, setIdlePaused] = useState(() => cachedStatus?.idlePaused ?? props.initialIdlePaused === true);
   const [poll, setPoll] = useState<Poll>({
     error: null,
     configured: true,
@@ -283,15 +287,29 @@ export function SandboxChat(props: Props) {
     accessEnded: false,
   });
   const [queueNotice, setQueueNotice] = useState<{ id: string; message: string } | null>(null);
-  const [turnModel, setTurnModel] = useState<ChatTurnModel | null>(() => initialCache?.turnModel ?? null);
+  const serverTimeOrigin = useRef(initialCache?.serverTimeOrigin ?? null);
+  const [turnModel, setTurnModel] = useState<ChatTurnModel | null>(() =>
+    refreshTurnWait(initialCache?.turnModel ?? null, status, events, serverNow(initialCache?.serverTimeOrigin)),
+  );
   const [loadingOlder, setLoadingOlder] = useState(false);
-  const known = useRef<SandboxStatus>(initialCache?.status ?? initialStatus);
+  const known = useRef(status);
   const hasActiveOutboxRef = useRef(false);
   const sessionRef = useRef<PollSession | null>(null);
   const isCurrent = useCallback((session: PollSession) => session.active && sessionRef.current === session, []);
 
+  const recheckWait = useCallback((nextStatus: SandboxStatus) => {
+    const now = serverNow(serverTimeOrigin.current);
+    setTurnModel((current) => refreshTurnWait(current, nextStatus, [], now));
+  }, []);
+
   const applyMetadata = useCallback(
-    (session: PollSession, body: Record<string, unknown>, checkingRetry: boolean) => {
+    (
+      session: PollSession,
+      body: Record<string, unknown>,
+      checkingRetry: boolean,
+      target: string | undefined,
+      historyEvents = currentHistory.current.events,
+    ) => {
       if (!isCurrent(session)) return null;
       const prompt = isRecord(body.prompt) ? body.prompt : null;
       observeStatus(body);
@@ -315,7 +333,16 @@ export function SandboxChat(props: Props) {
           ? { id: prompt.promptId, message: prompt.reason }
           : null,
       );
-      if (live.prompt !== undefined) setTurnModel(turn);
+      const next = isSandboxStatus(live.status) ? live.status : known.current;
+      const now = serverNow(serverTimeOrigin.current);
+      setTurnModel((previous) =>
+        refreshTurnWait(
+          live.prompt === undefined ? previous : retainTurnDiagnostics(previous, turn, target),
+          next,
+          historyEvents,
+          now,
+        ),
+      );
       if (prompt?.state === "failed" && typeof prompt.promptId === "string") {
         const id = prompt.promptId;
         const reason = typeof prompt.reason === "string" ? prompt.reason : "The turn failed.";
@@ -324,7 +351,6 @@ export function SandboxChat(props: Props) {
       setStatusMessage(typeof live.statusMessage === "string" ? live.statusMessage : null);
       setHasLiveStatus(true);
       setIdlePaused(live.statusMessage === "Paused — wakes on your next message");
-      const next = isSandboxStatus(live.status) ? live.status : known.current;
       if (next !== known.current) {
         known.current = next;
         setStatus(next);
@@ -360,12 +386,13 @@ export function SandboxChat(props: Props) {
           setOutbox((current) => failPendingMessage(current, id, reason));
         }
       });
+      recheckWait(known.current);
       if (next !== currentHistory.current) {
         currentHistory.current = next;
         setHistory(next);
       }
     },
-    [isCurrent, sandboxId],
+    [isCurrent, recheckWait, sandboxId],
   );
 
   const applyStreamFrame = useCallback(
@@ -383,6 +410,7 @@ export function SandboxChat(props: Props) {
           { status: nextStatus, statusReason: frame.statusReason ?? null, expiresAt: props.expiresAt ?? null },
           new Date(),
         );
+        recheckWait(nextStatus);
         known.current = nextStatus;
         setStatus(nextStatus);
         setIdlePaused(nextIdlePaused);
@@ -404,7 +432,7 @@ export function SandboxChat(props: Props) {
         }
       }
     },
-    [isCurrent, props.expiresAt],
+    [isCurrent, props.expiresAt, recheckWait],
   );
 
   const read = useCallback(
@@ -423,6 +451,7 @@ export function SandboxChat(props: Props) {
         const response = await fetch(url, { cache: "no-store", signal: controller.signal });
         if (!isCurrent(session) || controller.signal.aborted || document.hidden) return { kind: "aborted" };
 
+        serverTimeOrigin.current = responseTimeOrigin(response, serverTimeOrigin.current);
         let body: unknown;
         try {
           body = await response.json();
@@ -438,7 +467,7 @@ export function SandboxChat(props: Props) {
         if (!response.ok) {
           // The log lane can fail after the independent status read succeeded. Keep
           // any valid metadata from that response, but never consume its page/cursor.
-          if (isRecord(body)) applyMetadata(session, body, checkingRetry);
+          if (isRecord(body)) applyMetadata(session, body, checkingRetry, oldestPending);
           if (response.status === 401 || response.status === 403 || response.status === 404) {
             return { kind: "access-ended", message: accessEndedMessage(response.status) };
           }
@@ -451,13 +480,12 @@ export function SandboxChat(props: Props) {
         if (!isSuccessfulPage(body)) {
           return { kind: "retryable", message: "The server returned an invalid conversation response." };
         }
-        const metadata = applyMetadata(session, body, checkingRetry);
-        if (!metadata || !isCurrent(session)) return { kind: "aborted" };
-
         const page = parseEventPage(body);
-        page.events.forEach(observePrompt);
         const backward = body.backward === true;
         const next = applyChatPage(currentHistory.current, page, backward ? "latest" : "forward");
+        const metadata = applyMetadata(session, body, checkingRetry, oldestPending, next?.events);
+        if (!metadata || !isCurrent(session)) return { kind: "aborted" };
+        page.events.forEach(observePrompt);
         if (!next) {
           return { kind: "retryable", message: "The server returned a conversation page without a new cursor." };
         }
@@ -672,12 +700,13 @@ export function SandboxChat(props: Props) {
     }
     previousProps.current = { status: initialStatus, idlePaused: nextPropIdlePaused };
     setIdlePaused(nextPropIdlePaused);
+    recheckWait(initialStatus);
     if (initialStatus === known.current) return;
     known.current = initialStatus;
     setStatus(initialStatus);
     if (!isActiveStatus(initialStatus)) sessionRef.current?.stream.close();
     void tick();
-  }, [initialStatus, tick, props.initialIdlePaused]);
+  }, [initialStatus, tick, props.initialIdlePaused, recheckWait]);
 
   useEffect(() => {
     const session: PollSession = {
@@ -769,6 +798,7 @@ export function SandboxChat(props: Props) {
       hasLiveStatus,
       idlePaused,
       turnModel,
+      serverTimeOrigin: serverTimeOrigin.current,
       updatedAt: Date.now(),
     });
   }, [hasLiveStatus, history, idlePaused, orgId, poll.accessEnded, sandboxId, status, statusMessage, turnModel]);

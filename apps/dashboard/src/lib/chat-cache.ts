@@ -1,11 +1,12 @@
-import { isRecord, type SandboxStatus } from "@armada/core";
+import { isRecord, type ModelRateLimit, type SandboxStatus } from "@armada/core";
 import { applyChatPage, type ChatHistory, initialChatHistory, isSuccessfulPage, parseEventPage } from "./events.ts";
 
 export const CHAT_CACHE_LIMIT = 12;
 const WARM_TTL_MS = 10_000;
 
 export type ChatTurnModel = {
-  rateLimit?: { waiting: boolean; message: string; retryCount: number; totalWaitMs: number } | null;
+  promptId?: string;
+  rateLimit?: ModelRateLimit | null;
   state?: string;
   conversationId?: string | null;
   requestedModel?: string | null;
@@ -22,7 +23,19 @@ export type ChatCacheEntry = {
   idlePaused: boolean;
   turnModel: ChatTurnModel | null;
   updatedAt: number;
+  serverTimeOrigin?: number | null;
 };
+
+export function responseTimeOrigin(response: Response, previous: number | null = null) {
+  const serverSecond = Date.parse(response.headers.get("Date") ?? "");
+  if (!Number.isFinite(serverSecond)) return previous;
+  const origin = serverSecond - performance.now();
+  return previous === null ? origin : Math.max(previous, origin);
+}
+
+export function serverNow(origin?: number | null) {
+  return origin == null ? Date.now() : origin + performance.now();
+}
 
 export function chatCacheKey(orgId: string, sandboxId: string) {
   return `${orgId}:${sandboxId}`;
@@ -118,6 +131,7 @@ export function createChatCache(limit = CHAT_CACHE_LIMIT) {
         signal: controller.signal,
       });
       if (!response.ok || controller.signal.aborted || startEpoch !== epoch) return;
+      const serverTimeOrigin = responseTimeOrigin(response, cached?.serverTimeOrigin);
       const body: unknown = await response.json();
       if (controller.signal.aborted || startEpoch !== epoch || !isSuccessfulPage(body)) return;
       const existing = entries.get(key);
@@ -133,6 +147,7 @@ export function createChatCache(limit = CHAT_CACHE_LIMIT) {
         hasLiveStatus: true,
         idlePaused: statusMessage === "Paused — wakes on your next message",
         turnModel: isRecord(body.prompt) ? (body.prompt as ChatTurnModel) : null,
+        serverTimeOrigin,
         updatedAt: now(),
       });
     } catch {
