@@ -1,4 +1,5 @@
 import { expect, jest, test } from "bun:test";
+import { API_FAILURE_HELP } from "@armada/core";
 import { done, fail } from "./action.ts";
 import { CONTROL_TIMEOUT_MS, ControlError } from "./control.ts";
 import { dockerHostActionFailure } from "./docker-hosts.ts";
@@ -60,6 +61,23 @@ const answeringAt = (routes: string[], body: unknown, status = 200) => ({
 test("an unusable success receipt leaves the launch outcome unknown", async () => {
   for (const payload of [{ sandbox: { id: "s1" } }, null]) {
     await expect(launchSandbox(answering(payload), args)).rejects.toMatchObject({ outcomeUnknown: true });
+  }
+});
+
+test("Docker and ordinary launches give the same account guidance for a definite borrowed credit refusal", async () => {
+  const code = "borrowed_credit_unsupported";
+  for (const message of [undefined, "The host has no free sandbox slots."]) {
+    const sent: unknown[] = [];
+    const error = await postSandboxLaunch(
+      answering({ error: { code, message } }, 422, sent),
+      { provider: "docker" },
+      "launching on Docker hosts",
+    ).catch((caught) => caught);
+    expect(sent).toHaveLength(1);
+    expect(error).toBeInstanceOf(ControlError);
+    expect(error).toMatchObject({ status: 422, code, outcomeUnknown: false });
+    expect(launchFailureMessage(error)).toBe(API_FAILURE_HELP[code]);
+    expect(dockerHostActionFailure(error.status, "launch", error.code, error.message)).toBe(API_FAILURE_HELP[code]);
   }
 });
 

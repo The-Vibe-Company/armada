@@ -1,4 +1,5 @@
 import {
+  API_FAILURE_HELP,
   DOCKER_LAUNCH_FAILURE_MESSAGES,
   type DockerHostListResponse,
   type DockerHostSummary,
@@ -357,6 +358,7 @@ export function dockerHostActionFailure(
     );
   }
   if (action === "launch") {
+    if (status === 422 && code === "borrowed_credit_unsupported") return API_FAILURE_HELP[code];
     if (code === "disk_full" || (code === "conflict" && message === DOCKER_LAUNCH_FAILURE_MESSAGES.disk))
       return DOCKER_LAUNCH_FAILURE_MESSAGES.disk;
     if (code === "host_full" || code === "docker_host_upgrade_required") {
