@@ -29,6 +29,8 @@ import { fixtureMachineId, pollMachineBootstrap, queueMachineCreate } from "./do
 import { queueMailboxStop } from "./docker-stop.fixture.ts";
 import { useMigratedDatabase } from "./migrated-database.ts";
 
+import { bunLikeSql } from "./support.ts";
+
 const database = useMigratedDatabase();
 
 test("migrated Docker job history has sandbox and host-scoped indexes", async () => {
@@ -593,7 +595,8 @@ async function finishPrompt(f: Fixture, session: Awaited<ReturnType<typeof ready
   expect(response?.status).toBe(200);
 }
 
-test.each(["changed role", "last attempt", "pending"])("Docker takeover charges through idle with %s", async (mode) => {
+const takeoverModes = ["changed role", "last attempt", "pending", "contended", "contended pending"];
+test.each(takeoverModes)("Docker takeover charges through idle with %s", async (mode) => {
   const f = await fixture(),
     session = await ready(f);
   const { id, model } = f.sandbox,
@@ -610,11 +613,19 @@ test.each(["changed role", "last attempt", "pending"])("Docker takeover charges 
   if (mode !== "changed role")
     await sql.query("update jobs set attempts=7 where sandbox_id=$1 and kind='turn_dispatch'", [id]);
   let sends = 0;
+  let contend = false;
+  const dispatchSql = bunLikeSql(database(), (query) => {
+    if (contend && query.includes("for share of m")) {
+      contend = false;
+      throw Object.assign(Error("membership lock unavailable"), { code: "55P03" });
+    }
+  });
   const runner = createJobsRunner(createJobsStore(sql, key), {
-    turn_dispatch: createTurnDispatchJob(sql, key, async () => {
+    turn_dispatch: createTurnDispatchJob(dispatchSql, key, async () => {
       sends++;
       await service.prompt(f.actor, id, { requestId: request_id, text: prompt });
-      if (mode !== "pending") await complete(session, { promptId, conversationId: randomUUID(), status: "running" });
+      if (!mode.endsWith("pending"))
+        await complete(session, { promptId, conversationId: randomUUID(), status: "running" });
       await sql.query("update jobs set lease_until='-infinity' where sandbox_id=$1", [id]);
       throw Error("lost worker");
     }),
@@ -639,18 +650,33 @@ test.each(["changed role", "last attempt", "pending"])("Docker takeover charges 
   expect(await counts()).toMatchObject({ ...charge, state: "dispatching" });
   await sql.query("update members set role='admin' where org_id=$1 and user_id=$2", [orgId, userId]);
   await sql.query("update account_turn_queue set dispatch_until='-infinity' where sandbox_id=$1", [id]);
+  const contended = mode.startsWith("contended");
+  if (contended) {
+    contend = true;
+    await run();
+    expect(contend).toBe(false);
+    expect(await counts()).toMatchObject({
+      ...charge,
+      state: "dispatching",
+      job: "leased",
+      attempts: 9,
+      failure_reason: null,
+    });
+    expect(sends).toBe(1);
+    await sql.query("update jobs set lease_until='-infinity' where sandbox_id=$1 and kind='turn_dispatch'", [id]);
+  }
   await run();
   expect(sends).toBe(1);
-  if (mode === "pending") {
+  if (mode.endsWith("pending")) {
     expect(await counts()).toMatchObject({
       ...charge,
       state: "failed",
-      attempts: 9,
+      attempts: contended ? 10 : 9,
       failure_reason: expect.stringContaining("uncertain"),
     });
     return;
   }
-  const completed = { job: "done", attempts: mode === "last attempt" ? 9 : 2, failure_reason: null };
+  const completed = { job: "done", attempts: contended ? 10 : mode === "last attempt" ? 9 : 2, failure_reason: null };
   expect(await counts()).toEqual({ ...charge, ...completed, state: "admitted", status: "running" });
   await expect(compete()).rejects.toMatchObject({ code: "conflict" });
   await finishPrompt(f, session, promptId, prompt);

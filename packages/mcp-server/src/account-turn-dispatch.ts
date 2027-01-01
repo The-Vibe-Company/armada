@@ -412,7 +412,9 @@ async function admitAccountTurn(
     })
     .catch((error: unknown) => {
       const lockError = error as { errno?: string; code?: string } | null;
-      if (error instanceof TurnAdmissionLeaseLost || (lockError?.errno ?? lockError?.code) === "55P03") return null;
+      if (error instanceof TurnAdmissionLeaseLost) return null;
+      // An exhausted claim would fail the receipt on null. Leave an uninspected turn to the jobs owner.
+      if (!claim.reconcileOnly && (lockError?.errno ?? lockError?.code) === "55P03") return null;
       throw error;
     });
 }
