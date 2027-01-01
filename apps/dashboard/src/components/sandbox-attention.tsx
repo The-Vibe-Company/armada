@@ -61,6 +61,7 @@ export async function SandboxAttention({
       !Array.isArray(data.conversation_ids) ||
       data.conversation_ids.at(-1) !== sandbox.conversation_ids.at(-1) ||
       (data.task_prompt_id !== sandbox.task_prompt_id && data.status === "running") ||
+      (data.task_outcome === null && !data.task_prompt_id) ||
       (data.task_outcome !== null && !parseTaskOutcome(data.task_outcome))
     )
       turn = null;

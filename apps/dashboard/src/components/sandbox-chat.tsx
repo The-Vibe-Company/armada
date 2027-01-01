@@ -224,15 +224,27 @@ export function SandboxChat(props: Props) {
   const router = useRouter();
   const setThreadState = useContext(ThreadStateSetterContext);
   /** Compare submitted fields, since retyping an unconfirmed message can be an explicit retry. */
-  const sendKey = useRef<LaunchKey | null>(null);
-  const beginSend = useCallback((data: FormData) => {
+  const sendKey = useRef<(LaunchKey & { confirmed: () => void }) | null>(null);
+  const beginSend = useCallback((data: FormData, confirmed: () => void) => {
     const submitted = messageKeyFor(sendKey.current, data);
-    sendKey.current = submitted;
+    sendKey.current = { ...submitted, confirmed };
     return submitted.key;
   }, []);
   const confirmSend = useCallback((id: unknown) => {
-    if (sendKey.current && id === sendKey.current.key) sendKey.current = null;
+    const submitted = sendKey.current;
+    if (!submitted || id !== submitted.key) return;
+    sendKey.current = null;
+    submitted.confirmed();
   }, []);
+  const observeStatus = useCallback(
+    (prompt: unknown) => {
+      if (!isRecord(prompt)) return;
+      // WARNING: Queue status can project unconfirmed dispatch as failed or as running with a waiting reason.
+      if (prompt.state === "failed" || (prompt.state === "running" && prompt.reason != null)) return;
+      if (PROMPT_STATUSES.some((state) => state === prompt.state)) confirmSend(prompt.promptId);
+    },
+    [confirmSend],
+  );
   const observePrompt = useCallback(
     (event: ChatEvent) => {
       if (event.kind === "prompt") confirmSend(event.promptId);
@@ -268,7 +280,7 @@ export function SandboxChat(props: Props) {
       const prompt = isRecord(body.prompt)
         ? (body.prompt as ChatTurnModel & { promptId?: unknown; reason?: unknown })
         : null;
-      if (prompt && PROMPT_STATUSES.some((state) => state === prompt.state)) confirmSend(prompt.promptId);
+      observeStatus(prompt);
       if (body.prompt !== undefined) setTurnModel(prompt);
       if (prompt?.state === "failed" && typeof prompt.promptId === "string") {
         const id = prompt.promptId;
@@ -292,7 +304,7 @@ export function SandboxChat(props: Props) {
       );
       return { next };
     },
-    [confirmSend, isCurrent],
+    [isCurrent, observeStatus],
   );
 
   const applyRuntimeEvents = useCallback(
@@ -454,6 +466,7 @@ export function SandboxChat(props: Props) {
       const response = await fetch(url, { cache: "no-store" });
       const body: unknown = await response.json();
       if (!isCurrent(session)) return;
+      if (isRecord(body)) observeStatus(body.prompt);
       if (!response.ok || !isSuccessfulPage(body)) throw Error("Older messages could not be read.");
       const page = parseEventPage(body);
       page.events.forEach(observePrompt);
@@ -467,7 +480,7 @@ export function SandboxChat(props: Props) {
     } finally {
       setLoadingOlder(false);
     }
-  }, [isCurrent, loadingOlder, observePrompt, sandboxId]);
+  }, [isCurrent, loadingOlder, observePrompt, observeStatus, sandboxId]);
 
   const drainBufferedFrames = useCallback(
     (session: PollSession) => {
@@ -1489,7 +1502,7 @@ function ComposerView({
   running: boolean;
   idlePaused: boolean;
   onDone: () => void;
-  beginSend: (data: FormData) => string;
+  beginSend: (data: FormData, confirmed: () => void) => string;
   onSending: (message: PendingMessage) => void;
   onSendSettled: (requestId: string, promptId: string | undefined) => void;
 }) {
@@ -1575,9 +1588,18 @@ function ComposerView({
       return;
     }
     data.set("prompt", submittedDraft);
+    let confirmed = false;
+    let failure: ActionResult | undefined;
+    let restored: (() => boolean) | undefined;
+    function confirmDelivery() {
+      confirmed = true;
+      if (!failure) return;
+      setResult((current) => (current === failure ? null : current));
+      if (restored?.()) setDraft("");
+    }
     const requestId =
       intent === "send"
-        ? beginSend(data)
+        ? beginSend(data, confirmDelivery)
         : intent === "steer"
           ? typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
             ? crypto.randomUUID()
@@ -1614,10 +1636,18 @@ function ComposerView({
       setWaking(false);
       if (pendingDraft.current === submission) {
         pendingDraft.current = null;
+        if (!outcome.ok && confirmed) return;
         setResult(outcome);
       }
       if (!outcome.ok) {
-        if (untouched && isDefiniteComposerRefusal(outcome)) setDraft(submittedDraft);
+        failure = outcome;
+        if (untouched && isDefiniteComposerRefusal(outcome)) {
+          setDraft(submittedDraft);
+          if (intent === "send") {
+            restored = trackChatDraftSubmission(orgId, sandboxId);
+            pendingDraft.current = restored;
+          }
+        }
         return;
       }
       if (intent !== "interrupt" && hadOverride) {

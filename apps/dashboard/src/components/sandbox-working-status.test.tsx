@@ -979,6 +979,172 @@ function replayComposer(renderer: ReactTestRenderer) {
   };
 }
 
+function installReplayAction() {
+  const sendAction = sandboxActions.sendToSandbox;
+  /* oxlint-disable landmines-testing/no-test-doubles -- Supply the hidden sandbox input and viewer context for the real action in the DOM-free renderer. */
+  spyOn(sandboxActions, "sendToSandbox").mockImplementation((prev, data) => {
+    data.set("sandbox", replaySandbox);
+    return sendAction(prev, data);
+  });
+  spyOn(viewer, "requireViewer").mockResolvedValue({ id: "owner", email: "owner@example.test", token: "viewer" });
+  spyOn(env, "mcpUrl").mockReturnValue("https://dashboard.test");
+  spyOn(supabase, "createClient").mockResolvedValue({} as supabase.Supabase);
+  spyOn(sandboxesData, "getSandbox").mockResolvedValue({
+    id: replaySandbox,
+    owner_id: "owner",
+    provider: "docker",
+    durableBacking: "ordinary",
+  } as sandboxesData.SandboxDetail);
+  /* oxlint-enable landmines-testing/no-test-doubles */
+}
+
+test.each(["history first", "refusal first", "edited after refusal", "different send"])(
+  "SandboxChat reconciles a drain refusal with confirmed delivery (%s)",
+  async (order) => {
+    const keys: string[] = [];
+    const delayed = Promise.withResolvers<Response>();
+    let events: unknown[] = [];
+    const { documentEvents } = installDom(async (input, init) => {
+      if (!String(input).endsWith("/sandbox/send"))
+        return Response.json({ status: "ready", events, backward: true, hasMore: false });
+      keys.push(JSON.parse(String(init?.body)).request_id);
+      if (keys.length === 2) return delayed.promise;
+      throw new TypeError("lost reply");
+    });
+    installReplayAction();
+    let renderer!: ReactTestRenderer;
+    try {
+      await act(async () => {
+        renderer = mountChat(replaySandbox, "ready", router, (el) => (el.type === "form" ? {} : null));
+      });
+      const { edit, field, send } = replayComposer(renderer);
+      await edit("Continue");
+      await send();
+      const first = keys[0]!;
+      const distinct = order === "different send";
+      await edit(distinct ? "Other work" : "Continue");
+      await send();
+      expect(keys[1] === first).toBe(!distinct);
+      const confirm = () =>
+        act(async () => {
+          events = [promptEvent(first, "finished")];
+          documentEvents.dispatchEvent(new Event("visibilitychange"));
+        });
+      const guidance = "Armada could not accept your message. Try again in a few seconds.";
+      if (order === "history first") await confirm();
+      await act(async () => delayed.resolve(Response.json({ error: "temporarily_unavailable" }, { status: 503 })));
+      if (order !== "history first") {
+        expect(JSON.stringify(renderer.toJSON())).toContain(guidance);
+        if (order === "edited after refusal") {
+          await edit("Next");
+          await edit("Continue");
+        }
+        await confirm();
+      }
+      const expected = distinct ? "Other work" : order === "edited after refusal" ? "Continue" : "";
+      expect(field().value).toBe(expected);
+      expect(getChatDraft("org-1", replaySandbox)).toBe(expected);
+      expect(JSON.stringify(renderer.toJSON()).includes(guidance)).toBe(distinct);
+      expect(keys).toHaveLength(2);
+      await edit(distinct ? "Other work" : "Continue");
+      await send();
+      expect(keys[2] === keys[1]).toBe(distinct);
+    } finally {
+      mock.restore();
+      await act(async () => renderer?.unmount());
+    }
+  },
+);
+
+test.each(["follow", "older", "connected stream"])(
+  "SandboxChat waits for public delivery evidence on %s reads",
+  async (source) => {
+    let prompt: unknown;
+    let reads = 0;
+    let events: unknown[] = [];
+    const { documentEvents } = installDom(async (input) => {
+      const cursor = new URL(String(input)).searchParams.get("cursor");
+      reads++;
+      return Response.json({
+        status: "ready",
+        backward: cursor !== "latest",
+        cursor: "latest",
+        hasMore: !cursor,
+        olderCursor: cursor === "start" ? "earlier" : "start",
+        events,
+        prompt,
+      });
+    });
+    const streams = installChatStreams();
+    const { sentKeys, resolveSend } = holdComposerActions();
+    let renderer!: ReactTestRenderer;
+    try {
+      await act(async () => {
+        renderer = mountChat(replaySandbox, "ready", router, (el) => (el.type === "form" ? {} : null));
+      });
+      const { edit, send } = replayComposer(renderer);
+      const repeat = async () => {
+        await edit("Continue");
+        await send();
+        await act(async () =>
+          resolveSend({ ok: false, error: drivingFailureMessage({ code: "outcome_unknown", message: "" }, true) }),
+        );
+      };
+      const refresh = () =>
+        act(async () => {
+          documentEvents.dispatchEvent(new Event("visibilitychange"));
+        });
+      await act(async () => streams[0]!.onopen!());
+      await repeat();
+      const first = sentKeys[0]!;
+      prompt = {
+        promptId: source === "older" ? "other" : first,
+        conversationId: "c1",
+        state: "failed",
+        reason: "Dispatch outcome uncertain; inspect sandbox history before resending.",
+      };
+      await refresh();
+      if (source === "connected stream") {
+        const before = reads;
+        await act(async () => {
+          streams[0]!.onmessage!({
+            lastEventId: "1",
+            data: JSON.stringify({
+              id: "1",
+              sandboxId: replaySandbox,
+              sequence: "1",
+              kind: "runtime_event",
+              event: promptEvent("native", "finished"),
+            }),
+          });
+        });
+        expect(reads).toBe(before);
+      }
+      await repeat();
+      expect(sentKeys).toEqual([first, first]);
+      if (source === "older") {
+        events = [promptEvent("other", "finished")];
+        prompt = { promptId: first, conversationId: "c1", state: "finished", reason: null };
+        await act(async () =>
+          renderer.root
+            .findAllByType("button")
+            .find((b) => b.children.includes("Load older messages"))!
+            .props.onClick(),
+        );
+      } else {
+        events = [promptEvent(first, source === "connected stream" ? "finished" : "failed")];
+        await refresh();
+      }
+      await repeat();
+      expect(sentKeys).toHaveLength(3);
+      expect(sentKeys[2]).not.toBe(first);
+    } finally {
+      mock.restore();
+      await act(async () => renderer?.unmount());
+    }
+  },
+);
+
 test.each(["running", "finished"] as const)(
   "SandboxChat admits independent repeats after %s history even when the action reply is lost",
   async (status) => {
@@ -1003,22 +1169,7 @@ test.each(["running", "finished"] as const)(
         events = page;
         documentEvents.dispatchEvent(new Event("visibilitychange"));
       });
-    const sendAction = sandboxActions.sendToSandbox;
-    /* oxlint-disable landmines-testing/no-test-doubles -- Supply the hidden sandbox input and viewer context for the real action in the DOM-free renderer. */
-    spyOn(sandboxActions, "sendToSandbox").mockImplementation((prev, data) => {
-      data.set("sandbox", replaySandbox);
-      return sendAction(prev, data);
-    });
-    spyOn(viewer, "requireViewer").mockResolvedValue({ id: "owner", email: "owner@example.test", token: "viewer" });
-    spyOn(env, "mcpUrl").mockReturnValue("https://dashboard.test");
-    spyOn(supabase, "createClient").mockResolvedValue({} as supabase.Supabase);
-    spyOn(sandboxesData, "getSandbox").mockResolvedValue({
-      id: replaySandbox,
-      owner_id: "owner",
-      provider: "docker",
-      durableBacking: "ordinary",
-    } as sandboxesData.SandboxDetail);
-    /* oxlint-enable landmines-testing/no-test-doubles */
+    installReplayAction();
     let renderer!: ReactTestRenderer;
     try {
       await act(async () => {
