@@ -73,7 +73,7 @@ const findWin = (p: unknown, id: string) =>
 const toMs = (v: string | Date | null | undefined) =>
   v == null ? Number.NaN : v instanceof Date ? v.getTime() : Date.parse(v);
 
-const ALLOW_SQL = `select window_id as "windowId",granted_percent::float8 as "grantedPercent",baseline_used_percent::float8 as "baselineUsedPercent" from public.account_credit_requests where account_id=$1 and account_version=$2 and org_id=$3 and borrower_id=$4 and status='approved' and revoked_at is null and expires_at>$5::timestamptz and granted_percent is not null and used_percent<granted_percent for share`;
+const ALLOW_SQL = `select id,window_id as "windowId",granted_percent::float8 as "grantedPercent",baseline_used_percent::float8 as "baselineUsedPercent" from public.account_credit_requests where account_id=$1 and account_version=$2 and org_id=$3 and borrower_id=$4 and status='approved' and revoked_at is null and expires_at>$5::timestamptz and granted_percent is not null and used_percent<granted_percent for share`;
 const METER_GRANTS_SQL = `select id,borrower_id as "borrowerId",window_id as "windowId",granted_percent::float8 as "grantedPercent",baseline_used_percent::float8 as "baselineUsedPercent",used_percent::float8 as "usedPercent",last_observed_used_percent::float8 as "lastObservedUsedPercent",coalesce(last_attributed_at,decided_at,created_at) as since from public.account_credit_requests where account_id=$1 and account_version=$2 and status='approved' and revoked_at is null and expires_at>$3::timestamptz and granted_percent is not null order by id for update`;
 const METER_SB_SQL = `select owner_id as "ownerId",harness::text as harness,created_at as "createdAt",stopped_at as "stoppedAt",deleted_at as "deletedAt",last_observed_at as "lastObservedAt",usage_turns as "usageTurns" from public.sandboxes where credential_id=$1 and credential_version=$2 and ((deleted_at is null and stopped_at is null) or stopped_at>=$3::timestamptz or deleted_at>=$3::timestamptz or last_observed_at>=$3::timestamptz or created_at>=$3::timestamptz)`;
 const METER_UPD_SQL = `update public.account_credit_requests set used_percent=$2,baseline_used_percent=coalesce(baseline_used_percent,$3),last_observed_used_percent=$3,last_attributed_at=$4::timestamptz,status=case when $5::boolean then 'exhausted' else status end,updated_at=$4::timestamptz where id=$1 and status='approved'`;
@@ -103,7 +103,8 @@ export async function assertActiveBorrowAllowance(
   nowMs: number,
 ) {
   const params = [id, ver, orgId, borrowerId, new Date(nowMs).toISOString()];
-  const g = await one<Pick<GrantRow, "windowId" | "grantedPercent" | "baselineUsedPercent">>(tx, ALLOW_SQL, params);
+  type Allowance = Pick<GrantRow, "id" | "windowId" | "grantedPercent" | "baselineUsedPercent">;
+  const g = await one<Allowance>(tx, ALLOW_SQL, params);
   if (!g) throw new VaultError("credential_refused", "Borrowed credit grant is no longer active.");
   const cur = clampPct(findWin(quota, g.windowId)?.usedPercent);
   const cap = g.baselineUsedPercent !== null ? g.baselineUsedPercent + g.grantedPercent : null;
@@ -116,6 +117,7 @@ export async function assertActiveBorrowAllowance(
     qp && qp.unavailable !== true && Array.isArray(qp.windows) ? (qp as unknown as AccountQuotaPayload).windows : null;
   const blocking = findLowQuotaBlockingWindow(wins, nowMs);
   if (blocking) throw new VaultError("account_low_quota", formatLowQuotaLaunchRefusal(name, blocking));
+  return g.id;
 }
 
 function ownerWeights(sandboxes: readonly SbRow[], sinceMs: number) {

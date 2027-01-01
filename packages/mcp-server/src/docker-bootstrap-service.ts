@@ -11,6 +11,7 @@ import { DockerMachinePending } from "./docker-machine-adapter.ts";
 import { dockerRuntimeConfiguration } from "./docker-runtime-configuration.ts";
 import { createDockerSandboxService } from "./docker-sandbox-service.ts";
 import type { JobContext } from "./jobs/runner.ts";
+import { borrowedLaunchAllowed } from "./launch-credit.ts";
 import type { RuntimeConfigurationInput } from "./runtime-configuration.ts";
 import { createRuntimeEnrolments, scopedRuntimeSql } from "./runtime-enrolment.ts";
 
@@ -132,7 +133,7 @@ export function createDockerBootstrapService(sql: Sql, key: string, options: Opt
               HARNESS_KINDS[snapshot.harness],
             ],
           );
-          if (!credential.rows.length) deny();
+          if (!credential.rows.length && !(await borrowedLaunchAllowed(tx, sandboxId))) deny();
         }
         const host = await tx.query<{ id: string; draining_at: string | null }>(
           `select id,draining_at from public.docker_hosts where id=$1 and org_id=$2 and owner_id=$3 and installation_id=$4

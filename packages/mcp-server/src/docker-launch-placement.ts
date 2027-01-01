@@ -62,11 +62,12 @@ import { reservationDatabaseDiagnostic, reservationSql } from "./docker-reservat
 import { createDockerRuntimeLifecycle, projectDockerPromptReceipt } from "./docker-runtime-lifecycle.ts";
 import { createDockerSandboxService, dockerSandboxDenialCode } from "./docker-sandbox-service.ts";
 import { resolveDockerSnapshot } from "./docker-snapshot-data.ts";
-import { activeLaunchAccount, enqueueLaunch } from "./jobs/launch.ts";
+import { enqueueLaunch } from "./jobs/launch.ts";
 import type { Job, JobContext } from "./jobs/runner.ts";
-import { createJobsStore, JOBS_WAKE, recordDockerLaunchEvidence, withJobLease } from "./jobs/store.ts";
+import { createJobsStore, JOBS_WAKE, pinLaunchCredit, recordDockerLaunchEvidence, withJobLease } from "./jobs/store.ts";
 import { admitAccount, preparePoolCandidates, readOrgFailoverPool } from "./launch-account-pool.ts";
 import type { launchCredentials } from "./launch-credentials.ts";
+import { borrowedLaunchAllowed, ownedLaunchAccount } from "./launch-credit.ts";
 import { recordLaunchStageQuietly } from "./launch-stage-record.ts";
 import { usesHostLaunch } from "./provider-runtime-admission.ts";
 import { isRepositoryAccessRefusal, storedRepositoryAccessMessage } from "./repository-access-refusal.ts";
@@ -677,6 +678,7 @@ export function createDockerLaunchPlacement(sql: Sql, key: string, options: Opti
             dispatchPossible = true;
             return load(tx, actor, request, hash, explicitModel);
           }
+          let grantId: string | undefined;
           await createDockerSandboxService(scopedRuntimeSql(tx)).reserve(
             actor,
             {
@@ -718,6 +720,9 @@ export function createDockerLaunchPlacement(sql: Sql, key: string, options: Opti
               : undefined,
             () => resolved.usagePricing,
             launchAdmission?.thresholdPercent,
+            (id) => {
+              grantId = id;
+            },
           );
           if (resolved.usagePricing)
             await createSqlSandboxStore(scopedRuntimeSql(tx), { turnModels: true }).recordUsagePricingContext?.(
@@ -755,6 +760,7 @@ export function createDockerLaunchPlacement(sql: Sql, key: string, options: Opti
             },
             tx,
           );
+          if (inserted && grantId) await pinLaunchCredit(tx, id, grantId);
           await recordDockerLaunchEvidence(tx, id, {
             docker_actor_epoch: current.epoch,
             docker_launch_repositories: request.snapshotId ? [] : projectDockerLaunchRepositories(request.repos),
@@ -1282,6 +1288,10 @@ export function createDockerLaunchPlacement(sql: Sql, key: string, options: Opti
     const canDispatch: JobContext["canDispatch"] = async (tx) => {
       if (!tx) return context.canDispatch();
       await assertClaim(tx);
+      const { rows } = await tx.query(`select 1 from public.sandboxes s where s.id=$1 and ${ownedLaunchAccount}`, [
+        sandboxId,
+      ]);
+      if (!rows.length && !(await borrowedLaunchAllowed(tx, sandboxId))) throw failure("unavailable");
       return true;
     };
     const startup = placement.create_queued
@@ -1311,7 +1321,7 @@ export function createDockerLaunchPlacement(sql: Sql, key: string, options: Opti
     const manifest = job.payload as Manifest;
     const { request } = manifest;
     const membership = await sql.query<{ role: GoldenActor["role"]; user_id: string; authorized: boolean }>(
-      `select m.role,m.user_id,${activeLaunchAccount} as authorized from public.jobs j join public.sandboxes s on s.id=j.sandbox_id and s.lifecycle_generation=j.generation
+      `select m.role,m.user_id,${ownedLaunchAccount} as authorized from public.jobs j join public.sandboxes s on s.id=j.sandbox_id and s.lifecycle_generation=j.generation
        join public.members m on m.org_id=j.org_id and m.user_id=j.request_owner_id
        join public.mcp_actor_epochs e on e.org_id=m.org_id and e.user_id=m.user_id
        where j.id=$1 and e.epoch::text=j.outcome->>'docker_actor_epoch' and s.stop_requested_at is null`,
@@ -1406,7 +1416,12 @@ export function createDockerLaunchPlacement(sql: Sql, key: string, options: Opti
       }
       return { status: "fail" as const, reason: "docker_launch_inactive" };
     };
-    if (!role || !membership.rows[0]?.authorized || !(await context.canDispatch())) return settleInactive();
+    if (
+      !role ||
+      (!membership.rows[0]?.authorized && !(await borrowedLaunchAllowed(sql, request.requestId))) ||
+      !(await context.canDispatch())
+    )
+      return settleInactive();
     try {
       const result = await continueRequest(manifest.correlationId, () =>
         observeProviderCall(

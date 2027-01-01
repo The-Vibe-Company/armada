@@ -24,6 +24,7 @@ import {
 } from "./durable-agents-accounts.ts";
 import { resumeDispatchBlocked, resumeTicketMatches } from "./jobs/resume-authority.ts";
 import { dockerLaunchDispatchAllowed, recordDockerEnrolment } from "./jobs/store.ts";
+import { borrowedLaunchAllowed, lockOwnedLaunchAccount } from "./launch-credit.ts";
 import { recordLaunchStage } from "./launch-stage-record.ts";
 import { usesHostLaunch } from "./provider-runtime-admission.ts";
 import { runtimeHealthMatches } from "./runtime-health.ts";
@@ -384,9 +385,17 @@ export function createRuntimeEnrolments(
       const { durable } = sandbox;
       const actorId = durable?.actorId;
       const row = (
-        await tx.query<{ configuration_enc: Uint8Array<ArrayBuffer> | null; ticket_expiry: string; resuming: boolean }>(
+        await tx.query<{
+          configuration_enc: Uint8Array<ArrayBuffer> | null;
+          ticket_expiry: string;
+          resuming: boolean;
+          check_credit: boolean;
+        }>(
           `select case when $5::boolean then configuration_enc end as configuration_enc,enrolment_expires_at::text as ticket_expiry,
-          exists(select 1 from public.jobs where sandbox_id=$1 and generation=$3 and kind='resume') as resuming
+          exists(select 1 from public.jobs where sandbox_id=$1 and generation=$3 and kind='resume') as resuming,
+          exists(select 1 from public.jobs j join public.sandboxes s on s.id=j.sandbox_id
+            where j.sandbox_id=$1 and j.generation=$3 and j.kind='launch' and s.credential_id is not null
+              and not ${lockOwnedLaunchAccount}) as check_credit
          from public.runtime_enrolments where sandbox_id=$1 and enrolment_hash=$2
          and lifecycle_generation=$3::bigint and enrolment_expires_at>clock_timestamp()
          and ${dockerLaunchDispatchAllowed("$1", "$3")}
@@ -398,6 +407,7 @@ export function createRuntimeEnrolments(
       if (!row) throw new RuntimeEnrolmentDenied();
       if (!supported) return new RuntimeProtocolUnsupported(sandbox.id);
       if (!row.configuration_enc) throw new RuntimeEnrolmentDenied();
+      if (row.check_credit && !(await borrowedLaunchAllowed(tx, sandbox.id))) throw new RuntimeEnrolmentDenied();
       if (
         row.resuming &&
         !usesHostLaunch(sandbox.provider) &&
@@ -415,18 +425,12 @@ export function createRuntimeEnrolments(
         }>(
           `select j.outcome->>'boat_authority_sha256' as key_digest,s.owner_id,s.org_id,s.source_golden_visibility as visibility,
                   not (j.state in ('queued','leased') and j.deadline_at>clock_timestamp()
-                         and j.attempts<=j.max_attempts and exists(
-                           select 1 from public.credentials c
-                           where c.id=s.credential_id and c.version=s.credential_version and c.status='active'
-                             and (c.expires_at is null or c.expires_at>clock_timestamp())
-                             and ((c.scope='org' and c.owner_id=s.org_id) or (c.scope='user' and c.owner_id=s.owner_id))
-                           for share of c nowait
-                         )) as expired
+                         and j.attempts<=j.max_attempts and ($3::boolean or ${lockOwnedLaunchAccount})) as expired
            from public.jobs j join public.sandboxes s on s.id=j.sandbox_id
            where j.sandbox_id=$1 and j.kind='launch' and j.generation=$2
              and j.payload_enc is not null
              and j.outcome #>> '{modal_machine,entry,machineId}'=s.provider_sandbox_id`,
-          [sandbox.id, sandbox.lifecycle_generation],
+          [sandbox.id, sandbox.lifecycle_generation, row.check_credit],
         );
         for (const launch of rows) {
           if (launch.expired) throw new RuntimeEnrolmentDenied();

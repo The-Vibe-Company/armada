@@ -96,6 +96,7 @@ import {
   wakeSandboxJobs,
   withJobLease,
 } from "./jobs/store.ts";
+import { dockerPickupAllowed } from "./launch-credit.ts";
 import { recordLaunchStageForActivation } from "./launch-stage-record.ts";
 import { collectOutputTransfers, DOCKER_RETAINED_OUTPUT_STOP, recordDockerOutputUpload } from "./output-transfers.ts";
 import { noteAdmission } from "./request-observability.ts";
@@ -4016,6 +4017,13 @@ export function createDockerHostStore(sql: Sql, key: string) {
             } else if (row.bound_operation !== "deletePhysical" || !(await readStoredJob(row)).machinePhysicalDelete)
               await state(tx, logical, row.bound_operation ?? deny());
             if (row.bound_operation !== "deletePhysical") await machine(tx, logical, row.bound_operation ?? deny());
+            if (
+              !logical.durable_actor_id &&
+              logical.status === "starting" &&
+              (row.bound_operation === "create" || row.bound_operation === "bootstrap") &&
+              !(await dockerPickupAllowed(tx, logical.id))
+            )
+              return null;
             // Create pickup belongs to activation 1. Resume timing comes from its durable host claim.
             if (row.bound_operation === "create" && !logical.durable_actor_id)
               await recordLaunchStageForActivation(tx, logical.id, 1, "provider_claimed");

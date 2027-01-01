@@ -1,4 +1,4 @@
-import { decryptSecret, encryptSecret, type Sql, toBytea } from "@armada/core/server";
+import { decryptSecret, encryptSecret, type Sql, toBytea, VaultError } from "@armada/core/server";
 import type { ModalMachineJournal } from "@armada/provider-modal";
 import {
   ACCEPTED_RUNTIME_RESUME,
@@ -140,6 +140,16 @@ export async function expireDurableDockerLaunch(tx: Sql, sandboxId: string, gene
 
 export function jobRequestKey(orgId: string, kind: string, ownerId: string, key: string) {
   return JSON.stringify(["request", orgId, kind, ownerId, key]);
+}
+
+// WARNING: Only newly inserted jobs may capture the grant locked by account admission.
+export async function pinLaunchCredit(tx: Sql, jobId: string, grantId: string) {
+  const { rows } = await tx.query(
+    `update public.jobs set outcome=jsonb_build_object('credit_request_id',$2::uuid)
+     where id=$1 and kind='launch' and outcome is null and state='queued' and attempts=0 returning id`,
+    [jobId, grantId],
+  );
+  if (!rows.length) throw new VaultError("conflict", "Launch credit binding is no longer available.");
 }
 
 export async function recordDockerLaunchEvidence(
@@ -1165,6 +1175,8 @@ export function createJobsStore(sql: Sql, encryptionKey?: string) {
            from (
              select kind, exists(select 1 from public.sandboxes s where s.id=jobs.sandbox_id and s.provider='boat') as boat_stop, case when kind = 'launch' and $6::jsonb is not null
                          then jsonb_build_object('result', $6::jsonb) ||
+                           case when outcome ? 'credit_request_id' then jsonb_build_object('credit_request_id',outcome->'credit_request_id')
+                                else '{}'::jsonb end ||
                            case when outcome ? 'docker_issuer_fence'
                                 then jsonb_build_object('docker_actor_epoch', outcome->'docker_actor_epoch',
                                                         'docker_issuer_fence', outcome->'docker_issuer_fence')

@@ -76,6 +76,7 @@ import { createSandboxDockerDetail, projectDockerLaunchRepositories } from "../s
 import { createServerRoutineScheduler } from "../src/server-routines.ts";
 import { collectTransactionWakes, runtimeWakes } from "../src/wake-bus.ts";
 import { runDockerStop } from "./docker-stop.fixture.ts";
+import { approveLaunchCredit } from "./launch-credit.fixture.ts";
 import { useMigratedDatabase } from "./migrated-database.ts";
 import { publishedRequest, publishedResponse } from "./published-response.ts";
 
@@ -4767,3 +4768,55 @@ test("Docker launch yields the shared launch worker slot after bounded inline wa
   const offlineTick = await runOnce();
   expect(offlineTick.result).toMatchObject({ status: "retry", unattempted: true });
 });
+
+async function borrow(f: Fixture, native = false) {
+  const id = randomUUID();
+  f.body.credentialId = id;
+  const value = native
+    ? JSON.stringify({ tokens: { account_id: "offline", access_token: f.secret, refresh_token: f.secret } })
+    : f.secret;
+  await sql.query(
+    "insert into credentials(id,version,scope,owner_id,kind,value_enc,share_quota_with_org) values($1,2,'user',$2,$3,$4,true)",
+    [id, f.otherId, native ? "codex_auth" : "claude_oauth", await encryptSecret(value, key)],
+  );
+  return approveLaunchCredit(sql, f.actor.orgId, f.otherId, f.actor.userId, id, 2);
+}
+test("borrowed native Codex launch refuses before a receipt or worker claim", async () => {
+  const f = await fixture();
+  await borrow(f, true);
+  const service = f.service(sql, true, 10000, officialImage, true);
+  await expect(service.launch(f.caller, f.body).then(() => true)).rejects.toMatchObject({ code: "credential_refused" });
+  expect(await service.runClaim()).toBe(false);
+  expect((await counts(f))?.sandboxes).toBe(0);
+});
+
+test.each(["approved", "before dispatch", "before pickup", "after create", "before bootstrap pickup"] as const)(
+  "ordinary Docker launch credit %s",
+  async (scenario) => {
+    const f = await fixture({ harness: "claude" });
+    const credit = await borrow(f);
+    const service = f.service(sql, true, 10000, officialImage, true);
+    await service.launch(f.caller, f.body);
+    if (scenario === "before pickup" || scenario === "before bootstrap pickup") {
+      if (scenario === "before bootstrap pickup") await service.runClaim();
+      f.setDrive(false);
+      await service.runClaim(undefined, true);
+      const pending = "select bound_operation from docker_host_jobs where bound_sandbox_id=$1 and outcome is null";
+      const { rows } = await sql.query(pending, [f.body.requestId]);
+      expect(rows).toEqual([{ bound_operation: scenario === "before pickup" ? "create" : "bootstrap" }]);
+      await credit.revoke();
+      await f.step();
+      expect(f.jobs.length).toBe(scenario === "before pickup" ? 0 : 1);
+      return;
+    }
+    if (scenario === "before dispatch") await credit.cap();
+    await service.runClaim();
+    if (scenario === "after create") await credit.revoke();
+    await service.drain();
+    expect(f.jobs.map((job) => (job as { operation: string }).operation)).toEqual(
+      scenario === "approved" ? ["create", "bootstrap"] : scenario === "before dispatch" ? [] : ["create"],
+    );
+    expect(Boolean(f.session())).toBe(scenario === "approved");
+    if (scenario === "approved") expect(f.promptReceipts.size).toBe(1);
+  },
+);
