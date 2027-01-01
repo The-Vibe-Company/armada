@@ -1,4 +1,4 @@
-import { afterEach, expect, mock, setSystemTime, spyOn, test } from "bun:test";
+import { afterEach, expect, jest, mock, setSystemTime, spyOn, test } from "bun:test";
 import { MODEL_CATALOG, modelRateLimit, promptFailureReason, turnModelEvidence } from "@armada/core";
 import { type SandboxStatus, sandboxOperations } from "@armada/core/contract";
 import { SANDBOX_STATUSES } from "@armada/core/sandbox-statuses";
@@ -1284,25 +1284,30 @@ test("Warming chat preserves server time until a skewed client mounts", async ()
       : new Promise<Response>(() => {}),
   );
   let renderer!: ReactTestRenderer;
+  jest.useFakeTimers();
   try {
     setSystemTime(new Date(server + 5000));
     await warmChatCache("org-1", replaySandbox);
-    setSystemTime(new Date(server + 6000));
+    jest.advanceTimersByTime(1000);
     await act(async () => {
       renderer = mountChat(replaySandbox, "ready");
     });
     expect(JSON.stringify(renderer.toJSON())).toContain("retrying in 2 s");
   } finally {
-    setSystemTime();
+    jest.useRealTimers();
     await act(async () => renderer?.unmount());
   }
 });
 
-test.each([5000, -5000])("Dialout wait survives lost B with %i ms client clock skew", async (skew) => {
+test.each([
+  [5000, "steady", 18000],
+  [-5000, "steady", null],
+  [-5000, "corrected", 19000],
+  [5000, "corrected", null],
+] as const)("Dialout wait survives lost B with %i ms skew (%s)", async (skew, clock, nextDate) => {
   const { read, receipt, live, targets, cursors } = dockerReads();
   const promptId = "44444444-4444-4444-8444-444444444444";
   const server = 18000;
-  const advance = (elapsed: number) => setSystemTime(new Date(server + skew + elapsed));
   live.prompt = { promptId, conversationId: "c1", state: "running", reason: null };
   receipt.prompt = { ...live.prompt, rateLimit: modelRateLimit([waitEvent(promptId)], promptId, server) };
   let lost = "";
@@ -1313,16 +1318,18 @@ test.each([5000, -5000])("Dialout wait survives lost B with %i ms client clock s
       throw new TypeError("lost reply");
     }
     const response = await read(input, init);
-    if ((!lost || skew > 0) && String(input).includes("/api/sandboxes/"))
-      response.headers.set("Date", new Date(server).toUTCString());
+    const responseTime = lost ? nextDate : server;
+    if (responseTime !== null && String(input).includes("/api/sandboxes/"))
+      response.headers.set("Date", new Date(responseTime).toUTCString());
     return response;
   });
   installReplayAction("modal");
   const streams = installChatStreams();
   let renderer!: ReactTestRenderer;
   const page = () => JSON.stringify(renderer.toJSON());
+  jest.useFakeTimers();
   try {
-    advance(0);
+    setSystemTime(new Date(server + skew));
     await act(async () => {
       renderer = mountChat(replaySandbox, "ready", router, (el) => (el.type === "form" ? {} : null));
     });
@@ -1332,7 +1339,8 @@ test.each([5000, -5000])("Dialout wait survives lost B with %i ms client clock s
     await edit("Continue");
     await send();
     expect(lost).toMatch(/^[0-9a-f-]{36}$/);
-    advance(1500);
+    jest.advanceTimersByTime(1000);
+    if (clock === "corrected") setSystemTime(new Date(server + 1000));
     await act(async () => {
       documentEvents.dispatchEvent(new Event("visibilitychange"));
     });
@@ -1340,21 +1348,20 @@ test.each([5000, -5000])("Dialout wait survives lost B with %i ms client clock s
     expect(cursors).toHaveLength(3);
     expect(page()).toContain("retrying in 2 s");
     expect(getChatCache("org-1", replaySandbox)?.turnModel?.rateLimit?.retryAt).toBe(21000);
-    await act(async () => renderer.unmount());
+    const remountAfter = async (ms: number) => {
+      await act(async () => renderer.unmount());
+      jest.advanceTimersByTime(ms);
+      await act(async () => {
+        renderer = mountChat(replaySandbox, "ready");
+      });
+    };
     installDom(async () => new Promise<Response>(() => {}));
-    advance(2999);
-    await act(async () => {
-      renderer = mountChat(replaySandbox, "ready");
-    });
+    await remountAfter(1999);
     expect(page()).toContain("retrying in 1 s");
-    await act(async () => renderer.unmount());
-    advance(3000);
-    await act(async () => {
-      renderer = mountChat(replaySandbox, "ready");
-    });
+    await remountAfter(1);
     expect(page()).not.toContain("Rate limited by the model provider");
   } finally {
-    setSystemTime();
+    jest.useRealTimers();
     mock.restore();
     await act(async () => renderer?.unmount());
   }

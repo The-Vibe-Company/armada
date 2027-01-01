@@ -66,7 +66,8 @@ import {
   deleteChatCache,
   getChatCache,
   getChatDraft,
-  responseClockOffset,
+  responseTimeOrigin,
+  serverNow,
   setChatCache,
   setChatDraft,
   trackChatDraftSubmission,
@@ -286,9 +287,9 @@ export function SandboxChat(props: Props) {
     accessEnded: false,
   });
   const [queueNotice, setQueueNotice] = useState<{ id: string; message: string } | null>(null);
-  const serverOffsetMs = useRef(initialCache?.serverOffsetMs ?? null);
+  const serverTimeOrigin = useRef(initialCache?.serverTimeOrigin ?? null);
   const [turnModel, setTurnModel] = useState<ChatTurnModel | null>(() =>
-    refreshTurnWait(initialCache?.turnModel ?? null, status, events, Date.now() + (initialCache?.serverOffsetMs ?? 0)),
+    refreshTurnWait(initialCache?.turnModel ?? null, status, events, serverNow(initialCache?.serverTimeOrigin)),
   );
   const [loadingOlder, setLoadingOlder] = useState(false);
   const known = useRef(status);
@@ -297,7 +298,7 @@ export function SandboxChat(props: Props) {
   const isCurrent = useCallback((session: PollSession) => session.active && sessionRef.current === session, []);
 
   const recheckWait = useCallback((nextStatus: SandboxStatus) => {
-    const now = Date.now() + (serverOffsetMs.current ?? 0);
+    const now = serverNow(serverTimeOrigin.current);
     setTurnModel((current) => refreshTurnWait(current, nextStatus, [], now));
   }, []);
 
@@ -333,7 +334,7 @@ export function SandboxChat(props: Props) {
           : null,
       );
       const next = isSandboxStatus(live.status) ? live.status : known.current;
-      const now = Date.now() + (serverOffsetMs.current ?? 0);
+      const now = serverNow(serverTimeOrigin.current);
       setTurnModel((previous) =>
         refreshTurnWait(
           live.prompt === undefined ? previous : retainTurnDiagnostics(previous, turn, target),
@@ -450,7 +451,7 @@ export function SandboxChat(props: Props) {
         const response = await fetch(url, { cache: "no-store", signal: controller.signal });
         if (!isCurrent(session) || controller.signal.aborted || document.hidden) return { kind: "aborted" };
 
-        serverOffsetMs.current = responseClockOffset(response, Date.now(), serverOffsetMs.current);
+        serverTimeOrigin.current = responseTimeOrigin(response, serverTimeOrigin.current);
         let body: unknown;
         try {
           body = await response.json();
@@ -797,7 +798,7 @@ export function SandboxChat(props: Props) {
       hasLiveStatus,
       idlePaused,
       turnModel,
-      serverOffsetMs: serverOffsetMs.current,
+      serverTimeOrigin: serverTimeOrigin.current,
       updatedAt: Date.now(),
     });
   }, [hasLiveStatus, history, idlePaused, orgId, poll.accessEnded, sandboxId, status, statusMessage, turnModel]);
