@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { type FailureDiagnostic, failureDiagnostic, type Sql } from "@armada/core/server";
 import { redactForLog } from "./log.ts";
 import type { StopRefusalEvidence } from "./stop-refusal-evidence.ts";
+import { ResumeTurnDeferred } from "./tool-error.ts";
 import { deferTransactionLog, hasTransactionLogs } from "./wake-bus.ts";
 
 export const REQUEST_ID_HEADER = "x-request-id";
@@ -393,6 +394,10 @@ export async function observeProviderCall<T>(
     return result;
   } catch (error) {
     bestEffortLog(() => {
+      if (error instanceof ResumeTurnDeferred) {
+        outcome = null;
+        return;
+      }
       const phase = typeof operation === "function" ? operation() : operation;
       recordOperatorFailure(phase, error, { sandboxId: options.sandboxId?.() });
     });
