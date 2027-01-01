@@ -188,8 +188,7 @@ async function settleFailedTurn(tx: Sql, turn: FailedTurn, key: string, receipt:
   }
 }
 
-// The waiter only identifies the contested capacity. Each predecessor must independently
-// authorize settlement. Skip contended rows rather than invert the admission lock order.
+// WARNING: Locking another sandbox without SKIP LOCKED can invert the admission lock order.
 async function settleIdleCapacity(tx: Sql, candidate: AdmissionEntry, key: string) {
   const { rows } = await tx.query<FailedTurn>(
     `select q.sandbox_id,q.request_id,q.dispatch_generation::text,q.failure_reason
@@ -214,7 +213,7 @@ async function settleIdleCapacity(tx: Sql, candidate: AdmissionEntry, key: strin
     [candidate.account_id, candidate.sandbox_id, UNCERTAIN_DISPATCH_MESSAGE, CANCELLED_TURN_MESSAGE, candidate.model],
   );
   for (const turn of rows) {
-    // Read the current idle projection after acquiring the sandbox lock shared with event and ACK admission.
+    // WARNING: A pre-lock snapshot can miss renewed activity or a concurrent runtime event.
     const idle = await tx.query(
       `select 1 from public.sandboxes s
        join public.runtime_enrolments r on r.sandbox_id=s.id and r.lifecycle_generation=s.lifecycle_generation
