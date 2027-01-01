@@ -6274,6 +6274,56 @@ test("the turn handler defers an open dispatch window and recovers after it expi
   expect(await f.queue.status(f.caller, id, request)).toEqual({ nativePromptId: request });
 });
 
+test("a late runtime acknowledgement resolves an expired sender's uncertain turn without redispatch", async () => {
+  const f = await turnFixture();
+  const id = await sandbox(f, true);
+  await f.db.query("update sandboxes set expires_at=$2 where id=$1", [id, f.retryAt]);
+  const request = await f.accept(id);
+  const authority = createRuntimeEnrolments(f.sql, ENCRYPTION_KEY);
+  const ticket = await authority.issue({ ownerId: f.people.owner, sandboxId: id, configuration: {} });
+  const { runtimeToken, epoch } = await authority.enrol(ticket.enrolmentToken);
+  const commands = createRuntimeCommands(authority, ENCRYPTION_KEY);
+  const requestId = `follow_${request}`;
+  const sent: string[] = [];
+  const send: DispatchTurn = async (_caller, input) => {
+    sent.push(input.id);
+    await commands.enqueue(f.people.owner, {
+      version: 1,
+      sandboxId: id,
+      requestId,
+      op: "prompt",
+      input: { sandboxId: id, harness: "codex", text: input.prompt },
+    });
+    await f.db.query("update jobs set lease_until='-infinity' where sandbox_id=$1", [id]);
+    return { promptId: "stale-sender" };
+  };
+  await f.db.query("update jobs set max_attempts=1 where sandbox_id=$1", [id]);
+  const first = f.runnerFor(send);
+  expect(await first.reconcileOne(signal)).toBe(true);
+  await first.drain();
+  expect(await f.queue.status(f.caller, id, request)).toMatchObject({ requestId: request, failed: false });
+
+  await f.db.query("update account_turn_queue set dispatch_until='-infinity' where request_id=$1", [request]);
+  const successor = f.runnerFor(send);
+  expect(await successor.reconcileOne(signal)).toBe(true);
+  await successor.drain();
+  expect(await f.queue.status(f.caller, id, request)).toMatchObject({
+    failed: true,
+    message: "Dispatch outcome uncertain; inspect sandbox history before resending.",
+  });
+
+  const promptId = crypto.randomUUID();
+  await commands.complete(runtimeToken, epoch, {
+    epoch,
+    requestId,
+    status: 200,
+    body: { version: 1, requestId, result: { promptId, status: "running" } },
+  });
+  expect(await f.queue.status(f.caller, id, request)).toEqual({ nativePromptId: promptId });
+  expect(await successor.reconcileOne(signal)).toBe(false);
+  expect(sent).toEqual([id]);
+});
+
 test("a generation change before turn admission retargets the job without charging an attempt", async () => {
   const f = await turnFixture();
   const id = await sandbox(f);

@@ -9,7 +9,7 @@ import {
   type Sql,
   validateSkillPins,
 } from "@armada/core/server";
-import { initialLaunchFailed, initialLaunchPending } from "./account-turn-dispatch.ts";
+import { initialLaunchFailed, initialLaunchPending } from "./account-turn-recovery.ts";
 import type { ChildAuthority } from "./child-authority.ts";
 import { DataError } from "./data-error.ts";
 import { ModalLaunchSetupConflict } from "./jobs/modal-launch-setup.ts";
