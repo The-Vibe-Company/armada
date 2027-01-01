@@ -33,7 +33,7 @@ import { createJobsStore } from "./jobs/store.ts";
 import type { LaunchAuthority } from "./jobs/template-launch-authority.ts";
 import { unresolvedResume } from "./modal-launch-handoff.ts";
 import { canRepeatPinnedRuntimeSettings, usesHostLaunch } from "./provider-runtime-admission.ts";
-import { LATE_FOLLOWUP, type PromptMapping, queuedPromptAliases, validatedNativeId } from "./queued-prompt-ids.ts";
+import { LATE_PROOF, type PromptMapping, queuedPromptAliases, validatedNativeId } from "./queued-prompt-ids.ts";
 import { currentRequestId } from "./request-observability.ts";
 import type { RuntimeFollowupInput } from "./runtime-followup.ts";
 import { historicalRuntimeResumeReceipt } from "./runtime-resume-receipts.ts";
@@ -468,9 +468,10 @@ export function createAccountTurnQueue(sql: Sql, key: string) {
       if (!wanted.size) return ids;
       const rows = (
         await sql.query<PromptMapping>(
-          `select q.sandbox_id,q.request_id,q.result_enc,q.native_prompt_id,${LATE_FOLLOWUP} from public.account_turn_queue q
+          `select q.sandbox_id,q.request_id,q.result_enc,q.native_prompt_id,proof.* from public.account_turn_queue q
          join public.members m on m.org_id=q.org_id and m.user_id=$2
          join public.sandboxes s on s.id=q.sandbox_id
+         ${LATE_PROOF}
          where q.sandbox_id=any($1::uuid[]) and (s.visibility='org' or s.owner_id=$2) and q.org_id=any($3::uuid[])
          and (q.result_enc is not null or (${LATE_ACCEPTANCE})) order by q.sequence`,
           [[...wanted.keys()], caller.userId, caller.orgs.map((org) => org.orgId)],
@@ -487,7 +488,7 @@ export function createAccountTurnQueue(sql: Sql, key: string) {
         const aliases = await queuedPromptAliases(receipts, key);
         for (const row of receipts) {
           if (row.result_enc || !row.native_prompt_id || !nativeIds.has(row.native_prompt_id)) continue;
-          const nativeId = await validatedNativeId(sql, row, key);
+          const nativeId = await validatedNativeId(row, key);
           if (nativeId) aliases.set(nativeId, row.request_id);
         }
         ids.set(sandboxId, new Map([...aliases].filter(([nativeId]) => nativeIds.has(nativeId))));
@@ -506,9 +507,10 @@ export function createAccountTurnQueue(sql: Sql, key: string) {
       const row = (
         await sql.query<Entry & PromptMapping>(
           `select q.sandbox_id,q.org_id,q.account_id,q.request_id,q.conversation_id,q.state,q.failure_reason,q.result_enc,
-         ${LATE_FOLLOWUP},case when ${LATE_ACCEPTANCE} then q.native_prompt_id end as native_prompt_id
+         proof.*,case when ${LATE_ACCEPTANCE} then q.native_prompt_id end as native_prompt_id
          from public.account_turn_queue q join public.members m on m.org_id=q.org_id and m.user_id=$2
          join public.sandboxes s on s.id=q.sandbox_id
+         ${LATE_PROOF}
          where q.sandbox_id=$1 and (s.visibility='org' or s.owner_id=$2) and ($3::uuid is null or q.request_id=$3::uuid)
          order by q.sequence desc limit 1`,
           [sandboxId, caller.userId, promptId || null],
@@ -518,7 +520,7 @@ export function createAccountTurnQueue(sql: Sql, key: string) {
         return null;
       const nativePromptId: string | null = row.result_enc
         ? JSON.parse(await decryptSecret(row.result_enc, key)).promptId
-        : await validatedNativeId(sql, row, key);
+        : await validatedNativeId(row, key);
       if (nativePromptId) return { nativePromptId, ...(!promptId ? { publicPromptId: row.request_id } : {}) };
       return {
         requestId: row.request_id,

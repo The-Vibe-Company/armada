@@ -1,23 +1,26 @@
-import { decryptSecret, type Sql } from "@armada/core/server";
-import { commandOutcome } from "./runtime-commands.ts";
+import { decryptSecret } from "@armada/core/server";
+import { UNCERTAIN_DISPATCH_MESSAGE } from "./account-turn-recovery.ts";
+import { COMMAND_EVIDENCE, type CommandEvidence, readCommandOutcome } from "./runtime-commands.ts";
 
-export type PromptMapping = {
-  sandbox_id: string;
-  request_id: string;
+export type PromptMapping = CommandEvidence & {
   native_prompt_id: string | null;
-  late_followup: boolean;
+  late_followup: boolean | null;
   result_enc: Uint8Array<ArrayBuffer> | null;
 };
 
-export const LATE_FOLLOWUP = `q.state='failed' and q.result_enc is null and q.native_prompt_id is not null
+const LATE_FOLLOWUP = `q.state='failed' and q.failure_reason='${UNCERTAIN_DISPATCH_MESSAGE}' and q.result_enc is null and q.native_prompt_id is not null
   and exists(select 1 from public.runtime_commands c where c.sandbox_id=q.sandbox_id
-    and c.request_id in ('follow_'||q.request_id::text,'docker_prompt_'||q.request_id::text))
-  as late_followup`;
+    and c.request_id in ('follow_'||q.request_id::text,'docker_prompt_'||q.request_id::text))`;
 
-export async function validatedNativeId(sql: Sql, row: PromptMapping, key: string | undefined) {
+export const LATE_PROOF = `left join lateral (
+   select true as late_followup, evidence.* from (select 1 where ${LATE_FOLLOWUP}) candidate
+   left join lateral (${COMMAND_EVIDENCE}) evidence on true
+ ) proof on true`;
+
+export async function validatedNativeId(row: PromptMapping, key: string | undefined) {
   if (!row.native_prompt_id || !row.late_followup) return row.native_prompt_id;
   if (!key) return null;
-  const receipt = await commandOutcome(sql, row, key, true);
+  const receipt = await readCommandOutcome(row, key);
   return receipt && receipt !== "busy" && receipt.promptId === row.native_prompt_id ? receipt.promptId : null;
 }
 

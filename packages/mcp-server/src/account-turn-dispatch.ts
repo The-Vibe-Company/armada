@@ -45,6 +45,7 @@ import type { RuntimeFollowupInput } from "./runtime-followup.ts";
 import type { RuntimeTurnClaim } from "./runtime-resume.ts";
 import { boundedSandboxCall } from "./sandbox-call.ts";
 import { refuseConversationSelector, SINGLE_CONVERSATION_GUIDANCE } from "./sandbox-conversation.ts";
+import { restoreFirstConversation } from "./sandbox-lifecycle.ts";
 import { ResumeTurnDeferred, ToolError } from "./tool-error.ts";
 import { runtimeWakes, SANDBOX_ADMISSION_WAKE } from "./wake-bus.ts";
 
@@ -150,9 +151,17 @@ async function settleFailedTurns(tx: Sql, sandboxId: string, generation: string,
   for (const turn of rows) {
     const receipt = await commandOutcome(tx, turn, key, true);
     if (!receipt) continue;
-    if (turn.failure_reason === UNCERTAIN_DISPATCH_MESSAGE) {
+    if (turn.failure_reason === UNCERTAIN_DISPATCH_MESSAGE || receipt === "busy") {
       await publishCommand(tx, turn, key, receipt, true);
-    } else if (receipt !== "busy") {
+    } else if (receipt.runtime?.kind === "armada") {
+      await restoreFirstConversation(
+        tx,
+        sandboxId,
+        turn.request_id,
+        receipt.runtime.epoch,
+        receipt.promptId,
+        receipt.conversationId,
+      );
       await tx.query(
         `with settled as (
            update public.account_turn_queue q set dispatch_generation=null,dispatch_until=null
