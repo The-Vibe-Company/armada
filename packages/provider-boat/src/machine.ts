@@ -1,7 +1,13 @@
 import { createHash } from "node:crypto";
 import { MACHINE_SIZE_CATALOG, type Provider } from "@armada/core";
 import { type Machine, type MachineIdentity, type MachineIncarnation, ProviderError } from "@armada/core/server";
-import { BoatApi, Configuration, type Sandbox, type SandboxActionResponse } from "@boatdev/sdk";
+import {
+  BoatApi,
+  Configuration,
+  type Sandbox,
+  type SandboxActionResponse,
+  SandboxActionResponseFromJSON,
+} from "@boatdev/sdk";
 import { invalidRequest, toProviderError, unexpectedAnswer } from "./errors.ts";
 import {
   type BoatProviderOptions,
@@ -114,8 +120,14 @@ export function createBoatMachineWithLog(
       throw invalidRequest("Boat machine incarnation changed.");
     return response;
   }
+  function activeStopStatus(stop: unknown): "pending" | "failing" | undefined {
+    if (!stop || typeof stop !== "object" || !("status" in stop)) return;
+    if ("endedAt" in stop && stop.endedAt != null) return;
+    if (stop.status === "pending" || stop.status === "failing") return stop.status;
+  }
   function acknowledgesStop(
     response: SandboxActionResponse,
+    stop: unknown,
     machineId: string,
     tags: Record<string, string | undefined>,
   ) {
@@ -125,7 +137,8 @@ export function createBoatMachineWithLog(
       response.status !== "stopping" ||
       response.id !== machineId ||
       response.conversationId !== undefined ||
-      response.giftLimitNotice !== undefined
+      response.giftLimitNotice !== undefined ||
+      (stop != null && !activeStopStatus(stop))
     )
       return false;
     const { sandbox } = response;
@@ -134,7 +147,7 @@ export function createBoatMachineWithLog(
       sandbox.id === machineId &&
       matches(sandbox, tags) &&
       ["running", "ready", "idle", "archiving"].includes(sandbox.state) &&
-      (!sandbox.stop || sandbox.stop.status === "pending" || sandbox.stop.status === "failing")
+      (!sandbox.stop || !!activeStopStatus(sandbox.stop))
     );
   }
   const missing = (error: unknown) =>
@@ -176,21 +189,25 @@ export function createBoatMachineWithLog(
       return sandbox;
     }
     if (!sandbox.stop || sandbox.stop.status === "superseded") {
-      const response = await mutate(request.signal, () => {
+      const { response, stop } = await mutate(request.signal, async () => {
         if (evidence) evidence.request = "attempted";
-        return api.stop({ sandboxId: request.machineId }, { signal: request.signal ?? null });
+        const action = await api.stopRaw({ sandboxId: request.machineId }, { signal: request.signal ?? null });
+        // SDK 1.13 drops the response-level stop when decoding the action.
+        const body = (await action.raw.json()) as { stop?: unknown } | null;
+        return { response: SandboxActionResponseFromJSON(body), stop: body?.stop };
       });
-      if (evidence && acknowledgesStop(response, request.machineId, tags)) evidence.request = "acknowledged";
+      if (evidence && acknowledgesStop(response, stop, request.machineId, tags)) evidence.request = "acknowledged";
     } else if (evidence && positiveSandboxResponse(initial)) {
-      if (sandbox.stop.status === "pending") evidence.request = "already_pending";
-      else if (sandbox.stop.status === "failing") evidence.request = "already_failing";
+      const status = activeStopStatus(sandbox.stop);
+      if (status === "pending") evidence.request = "already_pending";
+      else if (status === "failing") evidence.request = "already_failing";
     }
     const final = await exact(request, request.signal, tags);
     const archived = final.sandbox;
     if (!stopped(archived)) {
       if (evidence && positiveSandboxResponse(final)) {
-        const status = archived.stop?.status;
-        if (status === "pending" || status === "failing") evidence.archive = status;
+        const status = activeStopStatus(archived.stop);
+        if (status) evidence.archive = status;
         else if (archived.state === "running") evidence.archive = "running";
       }
       throw invalidRequest("Boat stop is not confirmed.");
