@@ -260,9 +260,43 @@ test("Boat stop keeps checking archive after a contradictory action response", a
   expect(summaries()).toEqual([summary("attempted", "running")]);
 });
 
+const endedPending = { ...pending.body.sandbox.stop, endedAt: "2026-11-09T10:00:00Z" };
+const superseded = { ...endedPending, status: "superseded" };
+const endedFailing = {
+  body: { ...info, sandbox: { ...running.body.sandbox, stop: { ...endedPending, status: "failing" } } },
+};
+
+test.each([
+  { next: "503", reply: unavailable, archive: "unconfirmed" },
+  { next: "another ended stop", reply: endedFailing, archive: "running" },
+])("Boat stop discounts ended failing evidence before $next", async ({ next, reply, archive }) => {
+  const { machine, checkCalls, exits, summaries } = stopFixture([endedFailing, reply]);
+  const result = machine.stop({ ...target, retain: false });
+  if (next === "503") await expect(result).rejects.toMatchObject({ code: "unavailable", status: 503 });
+  else await expect(result).rejects.toThrow("Boat stop is not confirmed.");
+  checkCalls(["GET", "GET"]);
+  expect(exits).toEqual([]);
+  expect(summaries()).toEqual([summary("not_dispatched", archive)]);
+});
+
+test.each([
+  { operation: "superseded", stop: superseded, request: "attempted" },
+  { operation: "pending", stop: pending.body.sandbox.stop, request: "acknowledged" },
+])("Boat stop confirms archive independently of a $operation response operation", async ({ stop, request }) => {
+  const action = { ...accepted, body: { ...accepted.body, stop, sandbox: pending.body.sandbox } };
+  const { machine, checkCalls, exits, summaries } = stopFixture([running, action, archived]);
+  expect(await machine.stop({ ...target, retain: false })).toBeNull();
+  checkCalls(["GET", "POST", "GET"]);
+  expect(exits).toEqual([[3, new Date("2026-11-09T10:00:00Z")]]);
+  expect(summaries()).toEqual([summary(request, "confirmed")]);
+});
+
 const failing = { body: { ...info, sandbox: { ...running.body.sandbox, stop: { status: "failing", error: marker } } } };
 
 test.each([
+  { reason: "superseded response stop", change: { stop: superseded } },
+  { reason: "ended response stop", change: { stop: endedPending } },
+  { reason: "ended embedded stop", change: { sandbox: { ...pending.body.sandbox, stop: endedPending } } },
   { reason: "resume", change: { type: "sandbox.resuming", status: "resuming" } },
   { reason: "missing fields", change: { type: undefined, status: undefined } },
   { reason: "unknown type", change: { type: marker } },
