@@ -75,13 +75,44 @@ const BOAT_STATES: Record<SandboxState, readonly string[]> = {
 
 const STOP_STATUSES = new Set<string>(Object.values(StopOperationStatusEnum));
 const SNAPSHOT_STATUSES = new Set<string>(Object.values(SandboxLastSnapshotStatusEnum));
-function trace(fields: Record<string, unknown>): void {
+function trace(fields: Record<string, unknown>, log?: (line: string) => void): void {
   try {
-    console.info(JSON.stringify({ ...fields, at: new Date().toISOString() }));
+    const line = JSON.stringify({ ...fields, at: new Date().toISOString() });
+    if (log) log(line);
+    else console.info(line);
   } catch {
     /* Diagnostics must not change lifecycle admission. */
   }
 }
+
+export interface BoatStopEvidence {
+  request: "not_dispatched" | "already_pending" | "attempted" | "acknowledged";
+  archive: "unconfirmed" | "running" | "pending" | "already_archived" | "confirmed";
+  retention: "not_required" | "unconfirmed" | "pending" | "usable";
+}
+
+export function traceMachineStop(
+  log: ((line: string) => void) | undefined,
+  sandboxId: string,
+  generation: number,
+  evidence: BoatStopEvidence,
+) {
+  trace(
+    {
+      event: "boat_machine_stop",
+      sandboxId:
+        typeof sandboxId === "string" && /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(sandboxId)
+          ? sandboxId
+          : null,
+      generation: Number.isSafeInteger(generation) ? generation : null,
+      request: evidence.request,
+      archive: evidence.archive,
+      retention: evidence.retention,
+    },
+    log,
+  );
+}
+
 function lifecycleTrace(
   sandboxId: string,
   operation: "stop" | "resume" | "interrupt" | "quiesce",
