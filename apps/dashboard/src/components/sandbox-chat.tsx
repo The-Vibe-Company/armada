@@ -1,6 +1,6 @@
 "use client";
 
-import { type Harness, idlePauseMessage, type SandboxStatus } from "@armada/core";
+import { type Harness, idlePauseMessage, PROMPT_STATUSES, type SandboxStatus } from "@armada/core";
 import {
   AlertTriangleIcon,
   ArrowDownIcon,
@@ -223,6 +223,17 @@ export function SandboxChat(props: Props) {
   const { orgId, sandboxId, initialStatus } = props;
   const router = useRouter();
   const setThreadState = useContext(ThreadStateSetterContext);
+  // This chat owns one sandbox subscription. Record the key before dispatch so even a
+  // prompt arriving before the action settles permanently retires that retry.
+  const sendKey = useRef<LaunchKey | null>(null);
+  const beginSend = useCallback((data: FormData) => {
+    const submitted = messageKeyFor(sendKey.current, data);
+    sendKey.current = submitted;
+    return submitted.key;
+  }, []);
+  const observePrompt = useCallback((event: ChatEvent) => {
+    if (event.kind === "prompt" && sendKey.current && event.promptId === sendKey.current.key) sendKey.current = null;
+  }, []);
   const pendingRuntimePrompt = useRef<string | undefined>(undefined);
   const [initialCache] = useState(() => getChatCache(orgId, sandboxId));
   const [outbox, setOutbox] = useState<PendingMessage[]>([]);
@@ -252,6 +263,12 @@ export function SandboxChat(props: Props) {
       const prompt = isRecord(body.prompt)
         ? (body.prompt as ChatTurnModel & { promptId?: unknown; reason?: unknown })
         : null;
+      if (
+        sendKey.current &&
+        prompt?.promptId === sendKey.current.key &&
+        PROMPT_STATUSES.some((state) => state === prompt.state)
+      )
+        sendKey.current = null;
       if (body.prompt !== undefined) setTurnModel(prompt);
       if (prompt?.state === "failed" && typeof prompt.promptId === "string") {
         const id = prompt.promptId;
@@ -391,6 +408,8 @@ export function SandboxChat(props: Props) {
         if (!metadata || !isCurrent(session)) return { kind: "aborted" };
 
         const page = parseEventPage(body);
+        // A later copy of the same journal event can still carry the native prompt ID.
+        page.events.forEach(observePrompt);
         const backward = body.backward === true;
         const next = applyChatPage(currentHistory.current, page, backward ? "latest" : "forward");
         if (!next) {
@@ -422,7 +441,7 @@ export function SandboxChat(props: Props) {
         if (session.controller === controller) session.controller = null;
       }
     },
-    [applyMetadata, isCurrent, router, sandboxId],
+    [applyMetadata, isCurrent, observePrompt, router, sandboxId],
   );
 
   const loadOlder = useCallback(async () => {
@@ -438,6 +457,7 @@ export function SandboxChat(props: Props) {
       if (!isCurrent(session)) return;
       if (!response.ok || !isSuccessfulPage(body)) throw Error("Older messages could not be read.");
       const page = parseEventPage(body);
+      page.events.forEach(observePrompt);
       const next = applyChatPage(currentHistory.current, page, "older");
       if (!next) throw Error("Older messages did not advance.");
       currentHistory.current = next;
@@ -448,7 +468,7 @@ export function SandboxChat(props: Props) {
     } finally {
       setLoadingOlder(false);
     }
-  }, [isCurrent, loadingOlder, sandboxId]);
+  }, [isCurrent, loadingOlder, observePrompt, sandboxId]);
 
   const drainBufferedFrames = useCallback(
     (session: PollSession) => {
@@ -633,6 +653,7 @@ export function SandboxChat(props: Props) {
         },
         onFrame: (frame) => {
           if (!isCurrent(session) || session.paused || document.hidden) return;
+          if (frame.kind === "runtime_event" && frame.event) observePrompt(frame.event);
           if (!session.synced || session.reading) {
             session.bufferedFrames.push(frame);
             return;
@@ -689,7 +710,7 @@ export function SandboxChat(props: Props) {
       session.controller?.abort();
       if (sessionRef.current === session) sessionRef.current = null;
     };
-  }, [applyRuntimeEvents, applyStreamFrame, isCurrent, props.configured, sandboxId, tick]);
+  }, [applyRuntimeEvents, applyStreamFrame, isCurrent, observePrompt, props.configured, sandboxId, tick]);
 
   useEffect(() => {
     if (!history.loaded || poll.accessEnded) return;
@@ -808,6 +829,7 @@ export function SandboxChat(props: Props) {
     });
   }, []);
   const onSendSettled = useCallback((requestId: string, promptId: string | undefined) => {
+    if (promptId && sendKey.current?.key === requestId) sendKey.current = null;
     setOutbox((current) =>
       current.flatMap((message) => {
         if (message.requestId !== requestId) return [message];
@@ -878,6 +900,7 @@ export function SandboxChat(props: Props) {
               status={status}
               idlePaused={idlePaused}
               running={turnRunning}
+              beginSend={beginSend}
               onSending={onSending}
               onSendSettled={onSendSettled}
               onDone={resumePolling}
@@ -1449,6 +1472,7 @@ function ComposerView({
   status,
   running,
   onDone,
+  beginSend,
   onSending,
   onSendSettled,
   idlePaused,
@@ -1463,6 +1487,7 @@ function ComposerView({
   running: boolean;
   idlePaused: boolean;
   onDone: () => void;
+  beginSend: (data: FormData) => string;
   onSending: (message: PendingMessage) => void;
   onSendSettled: (requestId: string, promptId: string | undefined) => void;
 }) {
@@ -1500,8 +1525,6 @@ function ComposerView({
   const [waking, setWaking] = useState(false);
   const [, startTransition] = useTransition();
   const [override, setOverride] = useState(false);
-  /** Compare submitted fields, since retyping an unconfirmed message can be an explicit retry. */
-  const sendKey = useRef<LaunchKey | null>(null);
   const fieldId = useId();
   const { refusal, wakes } = composerAdmission(
     {
@@ -1550,20 +1573,16 @@ function ComposerView({
       return;
     }
     data.set("prompt", submittedDraft);
-    const submittedKey = intent === "send" ? messageKeyFor(sendKey.current, data) : null;
-    if (submittedKey) {
-      sendKey.current = submittedKey;
-      data.set(SEND_KEY_FIELD, submittedKey.key);
-    }
     const requestId =
       intent === "send"
-        ? submittedKey?.key
+        ? beginSend(data)
         : intent === "steer"
           ? typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
             ? crypto.randomUUID()
             : `steer-${Date.now()}-${Math.random().toString(36).slice(2)}`
           : undefined;
     if (requestId) {
+      if (intent === "send") data.set(SEND_KEY_FIELD, requestId);
       onSending({
         requestId,
         promptId: requestId,
@@ -1599,7 +1618,6 @@ function ComposerView({
         if (untouched && isDefiniteComposerRefusal(outcome)) setDraft(submittedDraft);
         return;
       }
-      sendKey.current = null;
       if (intent !== "interrupt" && hadOverride) {
         const promptField = form.current?.elements.namedItem("prompt");
         const typedFollowUp = promptField instanceof HTMLTextAreaElement ? promptField.value : null;
