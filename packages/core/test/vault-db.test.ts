@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import type { PGlite } from "@electric-sql/pglite";
 import { captureGitHubAuditLogs } from "../../../scripts/test-support/github-audit.ts";
+import { ACCOUNT_ACTIVE_WORK_PREDICATE, accountWorkingCountSql } from "../src/account-work-sql.ts";
 import { resolveSkillpackCredential } from "../src/credentials.ts";
 import { decryptSecret, encryptSecret } from "../src/crypto.ts";
 import { resolveGitHubAccess } from "../src/github.ts";
@@ -1213,4 +1214,104 @@ test("updateGitHubInstallations persists up to 64 KB without rotating connection
     expect(await store.markGitHubRevoked(people.stan, tok2)).toBe(true);
     expect([await set(people.stan, []), await set(people.ada, [])]).toEqual([false, false]);
   });
+});
+
+describe("accepted runtime work without task publication", () => {
+  async function setup({ db, store, people }: Parameters<VaultRun>[0]) {
+    const org = await createOrg(store, people.stan, "Capacity");
+    const account = await mutateCredentialAccount(store, KEY, people.stan, {
+      action: "set",
+      scope: "user",
+      kind: "opencode",
+      value: "fixture",
+    });
+    const sandbox = crypto.randomUUID();
+    const request = crypto.randomUUID();
+    const prompt = crypto.randomUUID();
+    await db.query(
+      `insert into goldens(org_id,owner_id,name,visibility,provider,provider_snapshot_id,modal_workspace,modal_environment,modal_app_id)
+       values($1,$2,'fixture','org','modal','image','workspace','main','app')`,
+      [org.id, people.stan],
+    );
+    await db.query(
+      `insert into sandboxes(id,org_id,owner_id,harness,status,provider,provider_sandbox_id,runtime_transport,golden_id,
+        credential_id,credential_version,model,reasoning_effort,lifecycle_generation,activity_lease_id,activity_until)
+       values($1,$2,$3,'codex','ready','modal','machine','dialout',(select id from goldens),$4,1,'default-model','medium',3,$5,now())`,
+      [sandbox, org.id, people.stan, account.id, request],
+    );
+    await db.query(
+      `insert into runtime_enrolments(sandbox_id,lifecycle_generation,epoch,runtime_hash)
+       values($1,3,2,repeat('a',64))`,
+      [sandbox],
+    );
+    await db.query(
+      `insert into account_turn_queue(sandbox_id,request_id,account_id,owner_id,org_id,actor_epoch,credential_version,
+        input_hash,input_enc,conversation_id,state,dispatch_generation,model)
+       select id,$1,credential_id,owner_id,org_id,1,credential_version,'hash','input','conversation',
+         'dispatching',lifecycle_generation,'turn-model' from sandboxes`,
+      [request],
+    );
+    await db.exec(`insert into account_agent_reservations(sandbox_id,account_id,model)
+      select sandbox_id,account_id,model from account_turn_queue`);
+    const accept = async () => {
+      await db.query(
+        `insert into runtime_commands(sandbox_id,request_id,epoch,request_enc,result_enc,accepted_prompt_id)
+         values($1,'follow_'||$2,2,'request','result',$3)`,
+        [sandbox, request, prompt],
+      );
+      await db.query("update account_turn_queue set native_prompt_id=$1", [prompt]);
+    };
+    const check = async (count: number) => {
+      const [credential] = await store.listCredentials("user", people.stan);
+      expect(credential).toMatchObject({
+        runningAgents: count,
+        modelCounts: {
+          "turn-model": { runningAgents: count },
+          "default-model": { runningAgents: 0 },
+        },
+      });
+      const { rows } = await db.query(
+        `select ${accountWorkingCountSql("$1", "$2")}::int as agents,
+          ${accountWorkingCountSql("$1", "$2", "'turn-model'")}::int as model`,
+        [account.id, sandbox],
+      );
+      expect(rows).toEqual([{ agents: 0, model: 0 }]);
+    };
+    const cleanup = () =>
+      db.exec(`update sandboxes set activity_lease_id=null,activity_until=null;
+      delete from account_agent_reservations`);
+    const publish = () =>
+      db.exec(`update account_turn_queue set state='admitted',result_enc='receipt';
+      delete from account_agent_reservations`);
+    const settle = () =>
+      db.query(
+        `insert into runtime_idle_turns values($1,$2,true)
+      on conflict(sandbox_id,prompt_id) do update set settled=true`,
+        [sandbox, prompt],
+      );
+    return { accept, check, cleanup, publish, settle, sandbox, prompt };
+  }
+
+  for (const first of ["cleanup", "receipt"] as const) {
+    test(`keeps a single slot with ${first} first until the matching terminal event`, async () => {
+      await withVault(async (ctx) => {
+        const { accept, check, cleanup, publish, settle, sandbox, prompt } = await setup(ctx);
+        await check(1);
+        await accept();
+        await check(1);
+        await (first === "cleanup" ? cleanup() : publish());
+        await check(1);
+        await (first === "cleanup" ? publish() : cleanup());
+        await check(1);
+        await ctx.db.query("insert into runtime_idle_turns values($1,'prior',true),($1,$2,false)", [sandbox, prompt]);
+        await ctx.db.exec("update sandboxes set status='running',task_prompt_id='prior'");
+        await check(1);
+        expect((await ctx.db.query(`select id from sandboxes s where ${ACCOUNT_ACTIVE_WORK_PREDICATE}`)).rows).toEqual([
+          { id: sandbox },
+        ]);
+        await settle();
+        await check(0);
+      });
+    });
+  }
 });

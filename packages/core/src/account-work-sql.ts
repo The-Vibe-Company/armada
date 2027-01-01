@@ -8,11 +8,37 @@ function eligibleSandbox(sandbox: string) {
     and ${sandbox}.status in ('starting','ready','running','stopping')`;
 }
 
+// The runtime records acceptance before either the task or the queue receipt is
+// published. Look up only the latest accepted prompt in this incarnation, then
+// check settlement so a finished successor cannot uncover an older prompt.
+function unpublishedRuntimeWork(sandbox: string) {
+  return `exists(
+    select 1 from public.runtime_enrolments e
+    cross join lateral (
+      select c.request_id,c.accepted_prompt_id::text as prompt_id
+      from public.runtime_commands c
+      where c.sandbox_id=e.sandbox_id and c.epoch=e.epoch
+        and c.accepted_prompt_id is not null and c.result_enc is not null
+      order by c.sequence desc limit 1
+    ) accepted
+    join public.account_turn_queue turn on turn.sandbox_id=e.sandbox_id
+      and turn.request_id=substring(accepted.request_id from
+        '^(?:follow_|docker_prompt_|resume_)([0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12})$')::uuid
+    where e.sandbox_id=${sandbox}.id and e.lifecycle_generation=${sandbox}.lifecycle_generation
+      and turn.dispatch_generation=e.lifecycle_generation and turn.state in ('dispatching','admitted')
+      and turn.account_id=${sandbox}.credential_id and turn.credential_version=${sandbox}.credential_version
+      and turn.org_id=${sandbox}.org_id and turn.owner_id=${sandbox}.owner_id
+      and turn.native_prompt_id=accepted.prompt_id and ${sandbox}.task_prompt_id is distinct from accepted.prompt_id
+      and not exists(select 1 from public.runtime_idle_turns idle
+        where idle.sandbox_id=e.sandbox_id and idle.prompt_id=accepted.prompt_id and idle.settled))`;
+}
+
 function activeSandboxWork(sandbox: string) {
   return `${sandbox}.status='starting' or ${sandbox}.activity_lease_id is not null
     or (${sandbox}.task_prompt_id is not null and not exists(
       select 1 from public.runtime_idle_turns t
-      where t.sandbox_id=${sandbox}.id and t.prompt_id=${sandbox}.task_prompt_id and t.settled))`;
+      where t.sandbox_id=${sandbox}.id and t.prompt_id=${sandbox}.task_prompt_id and t.settled))
+    or ${unpublishedRuntimeWork(sandbox)}`;
 }
 
 /** Pending setup counts toward quota but cannot substitute for a turn's dispatch reservation. */
