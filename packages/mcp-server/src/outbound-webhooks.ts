@@ -199,16 +199,15 @@ export function createOutboundWebhooks(
 ) {
   async function project(org: string, endpoint: string | null, job?: Job) {
     type Delivery = { id: string; payload: Record<string, unknown> };
+    type Times = { created_at: Date; delivered_at: Date | null; next_attempt_at: Date };
     const { rows } = await sql.query<
-      PromptMapping & {
-        delivery: Delivery;
-        created_at: Date;
-        delivered_at: Date | null;
-        next_attempt_at: Date;
-        version: string;
-        confirmed: boolean;
-        unproven: boolean;
-      }
+      PromptMapping &
+        Times & {
+          delivery: Delivery;
+          version: string;
+          confirmed: boolean;
+          unproven: boolean;
+        }
     >(
       `with page as (
         select d.id,d.endpoint_id,d.payload,d.attempts,d.next_attempt_at,d.delivered_at,d.last_status,d.created_at
@@ -230,7 +229,7 @@ export function createOutboundWebhooks(
       order by page.created_at desc,page.id desc,q.sequence`,
       [org, endpoint, job?.id ?? null],
     );
-    const deliveries = new Map<string, Delivery>();
+    const deliveries = new Map<string, Delivery & Times>();
     const decisions: Decision[] = [];
     const published = new Map<string, string>();
     const aliases = new Map<string, string>();
