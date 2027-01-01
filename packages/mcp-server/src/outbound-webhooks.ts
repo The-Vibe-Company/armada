@@ -139,8 +139,6 @@ const aliasTuple = `jsonb_build_array(d.id,q.org_id,q.owner_id,q.sandbox_id,q.re
 export const TURN_VERSION = "row(q.xmin,q.ctid,s.xmin,s.ctid,e.xmin,e.ctid)::text";
 const proofVersion = `row(${TURN_VERSION},history.versions,proof.unambiguous,d.endpoint_id)::text`;
 
-// At most two command identities. A replay can change xmin without changing the
-// first durable reply. Use row versions only for the write fence, never for history.
 export const WEBHOOK_EVIDENCE = `${DELIVERY_PROOF}
   left join public.runtime_enrolments e on e.sandbox_id=q.sandbox_id
   cross join lateral (
@@ -154,9 +152,7 @@ export const WEBHOOK_EVIDENCE = `${DELIVERY_PROOF}
 const scoped = `d.confirmed_prompt_alias->'scope'=${aliasTuple}`;
 const confirmed = `(${scoped} and d.confirmed_prompt_alias->'accepted'='true'::jsonb)`;
 
-// Only a strict subset of the same evidence can inherit a decision. Revalidate
-// a surviving eligible command unless it was part of a rejected ambiguous pair.
-function remainder(observed: string, unambiguous: string) {
+function preservesDecision(observed: string, unambiguous: string) {
   return `coalesce((${scoped}
     and d.confirmed_prompt_alias->'commands' @> ${observed}
     and d.confirmed_prompt_alias->'commands' <> ${observed}
@@ -177,9 +173,7 @@ export async function recordWebhookDecisions(tx: Sql, decisions: Decision[], job
   const retained = new Set<string>();
   if (!decisions.length) return retained;
   const projecting = decisions[0]?.delivery_id !== undefined;
-  const keep = remainder("a.observed", "a.unambiguous");
-  // A stale-only prune can retain a positive even when validation found no
-  // eligible command. Fence it against new arrivals just like a fresh positive.
+  const keep = preservesDecision("a.observed", "a.unambiguous");
   const valid = projecting
     ? `proof.late_followup and not ${keep} and a.version=${proofVersion}`
     : `a.version=${TURN_VERSION} and (not (a.accepted or ${keep})
@@ -234,7 +228,7 @@ export function createOutboundWebhooks(
       delivery: Delivery;
       confirmed: boolean;
       unproven: boolean;
-      remainder: boolean;
+      preserved: boolean;
       unchanged: boolean;
     };
     const { rows } = await sql.query<PromptMapping & Times & Projection>(
@@ -246,7 +240,7 @@ export function createOutboundWebhooks(
       )
       select to_jsonb(page) as delivery,page.created_at,page.delivered_at,page.next_attempt_at,q.sandbox_id,q.request_id,q.native_prompt_id,q.result_enc,proof.*,
         ${proofVersion} as version,history.observed,coalesce(${confirmed},false) as confirmed,
-        ${remainder("history.observed", "proof.unambiguous")} as remainder,
+        ${preservesDecision("history.observed", "proof.unambiguous")} as preserved,
         d.confirmed_prompt_alias->'commands'=history.observed as unchanged,
         (${UNPUBLISHED_FOLLOWUP} and proof.late_followup is null and not exists(
           select 1 from public.runtime_resumes r where r.sandbox_id=q.sandbox_id and r.request_id=q.request_id
@@ -276,11 +270,11 @@ export function createOutboundWebhooks(
         if (native) published.set(`${sandbox_id}:${native}`, request_id);
       } else if (native_prompt_id) {
         const accepted =
-          r.unproven || (r.late_followup && r.remainder && key)
+          r.unproven || (r.late_followup && r.preserved && key)
             ? r.confirmed
             : !!(await validatedNativeId(r, key, key ? "prune" : "read"));
         if (accepted) aliases.set(id, request_id);
-        if (r.late_followup && key && !r.remainder && (!accepted || !r.confirmed || !r.unchanged))
+        if (r.late_followup && key && !r.preserved && (!accepted || !r.confirmed || !r.unchanged))
           decisions.push({
             delivery_id: id,
             sandbox_id,
