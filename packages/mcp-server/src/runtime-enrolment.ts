@@ -83,7 +83,7 @@ export const runtimeTransaction = (tx: Sql): Sql =>
 export const scopedRuntimeSql = (tx: Sql): Sql =>
   shareTransactionLogs(tx, { query: tx.query.bind(tx), transaction: (work) => work(tx) });
 
-export const liveRuntime = (r: string, s: string) => `(${r}.runtime_hash is not null
+export const liveRuntime = (r: string, s: string, lockIssuer = false) => `(${r}.runtime_hash is not null
   and ${r}.lifecycle_generation=${s}.lifecycle_generation
   and ${r}.runtime_protocol_version>0 and ${r}.runtime_protocol_version in (${PROTOCOL_VERSION},${PROTOCOL_VERSION - 1})
   and (${s}.provider in ('boat','docker') or (${s}.provider='modal' and ${s}.runtime_transport='dialout'))
@@ -96,7 +96,8 @@ export const liveRuntime = (r: string, s: string) => `(${r}.runtime_hash is not 
       join public.mcp_actor_epochs e on e.org_id=h.org_id and e.user_id=h.owner_id
       where h.id=${s}.docker_host_id and h.org_id=${s}.org_id and h.installation_id=${s}.docker_installation_id
         and h.hash is not null and h.registration_hash is null and h.revoked_at is null
-        and ${r}.docker_issuer_fence is not distinct from (h.owner_id::text||':'||e.epoch::text)))))`;
+        and ${r}.docker_issuer_fence is not distinct from (h.owner_id::text||':'||e.epoch::text)
+        ${lockIssuer ? "for share of h,hm,e nowait" : ""}))))`;
 
 export type RuntimeTicketGuard = {
   lockPrerequisites(tx: Sql): Promise<void>;

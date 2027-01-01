@@ -154,7 +154,7 @@ async function lockLaunchAccount(
   return account;
 }
 
-export type RecoverCapacity = (accountId: string, model: string | undefined) => Promise<boolean | "pending">;
+type RecoverCapacity = (model: string | undefined) => Promise<boolean>;
 
 export async function admitAccountCapacity(
   tx: Sql,
@@ -198,7 +198,17 @@ async function reserveAccountCapacity(
     [sandboxId, accountId],
   );
   if (current.rows.length) return;
-  await checkAccountLimits(tx, account, accountId, sandboxId, model, recover);
+  try {
+    await checkAccountLimits(tx, account, accountId, sandboxId, model);
+  } catch (error) {
+    if (
+      !(error instanceof AccountCapacityRefusal) ||
+      !recover ||
+      !(await recover(error.reason === "model_full" ? model : undefined))
+    )
+      throw error;
+    await checkAccountLimits(tx, account, accountId, sandboxId, model);
+  }
   await tx.query(
     "insert into public.account_agent_reservations(sandbox_id,account_id,model) values($1,$2,$3) on conflict(sandbox_id) do nothing",
     [sandboxId, accountId, model ?? null],
@@ -215,27 +225,6 @@ export class AccountCapacityRefusal extends VaultError {
 }
 
 export async function checkAccountLimits(
-  tx: Sql,
-  account: CapacityAccount,
-  accountId: string,
-  sandboxId: string | null,
-  model?: string,
-  recover?: RecoverCapacity,
-) {
-  try {
-    await assertAccountLimits(tx, account, accountId, sandboxId, model);
-  } catch (error) {
-    if (
-      !(error instanceof AccountCapacityRefusal) ||
-      !recover ||
-      !(await recover(accountId, error.reason === "model_full" ? model : undefined))
-    )
-      throw error;
-    await assertAccountLimits(tx, account, accountId, sandboxId, model);
-  }
-}
-
-async function assertAccountLimits(
   tx: Sql,
   account: CapacityAccount,
   accountId: string,
