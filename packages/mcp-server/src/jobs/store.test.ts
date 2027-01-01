@@ -5,11 +5,13 @@ import { HARNESSES } from "@armada/core";
 import {
   DEFAULT_DURABLE_STATE_DIR,
   modalLaunchReceipt,
+  durableAgentOperations as ops,
   type SendResult,
   sandboxOperations,
 } from "@armada/core/contract";
 import {
   createSqlVaultStore,
+  createTemplateService,
   decryptSecret,
   encryptSecret,
   OutputCollectionError,
@@ -25,31 +27,41 @@ import {
   createSqlModalStore,
   type ModalMachineOptions,
   type ModalProvider,
+  modalAllocationIntent,
+  modalDeploymentId,
   prepareFilesystemSnapshot,
   scopeKey,
 } from "@armada/provider-modal";
 import { archivedBoat } from "../../test/boat-stop.fixture.ts";
 import { rowOnlyDatabase } from "../../test/row-only-database.ts";
-import { ENCRYPTION_KEY, fakeBoat } from "../../test/support.ts";
+import { ENCRYPTION_KEY, fakeBoat, harness, PUBLIC_URL } from "../../test/support.ts";
 import { admitClaimedAccountTurn, createTurnDispatchJob, type DispatchTurn } from "../account-turn-dispatch.ts";
 import { createTurnExecutor } from "../account-turn-execute.ts";
 import { createAccountTurnQueue } from "../account-turn-queue.ts";
 import type { Caller } from "../caller.ts";
+import { handleControlRequest } from "../control.ts";
 import { readLogs } from "../control-logs.ts";
 import { callRestSend } from "../control-tool-routes.ts";
 import { createSqlData } from "../data.ts";
+import { durableRoutes } from "../durable-agents-control.ts";
+import { durableWorkers } from "../durable-agents-jobs.ts";
 import { hash } from "../durable-agents-store.ts";
 import { createGoldenRuntimeEnvironment } from "../golden-runtime-environment.ts";
 import { launchRoute } from "../launch-control.ts";
 import { launchCredentials } from "../launch-credentials.ts";
 import { createLaunchCleanupJob, createLaunchResolver, resolveLaunchBinding } from "../machine-binding.ts";
 import { createModalLaunchAdmission } from "../modal-launch-admission.ts";
+import { modalPhysicalKey } from "../modal-launch-handoff.ts";
 import { controlRoutes } from "../modules.ts";
 import { ordinaryLaunchFingerprint } from "../ordinary-launch-receipts.ts";
 import { continueRequest } from "../request-observability.ts";
 import { observeGoldenLaunch } from "../request-timing.ts";
 import { retentionMaintenanceJob, seedRetentionMaintenance } from "../retention-maintenance.ts";
-import { createRuntimeCheckpoint, createRuntimeStopCheckpoint } from "../runtime-checkpoint.ts";
+import {
+  createRuntimeCheckpoint,
+  createRuntimeStopCheckpoint,
+  RuntimeCheckpointRejected,
+} from "../runtime-checkpoint.ts";
 import { createRuntimeCommands } from "../runtime-commands.ts";
 import { createRuntimeEnrolments, scopedRuntimeSql } from "../runtime-enrolment.ts";
 import { createRuntimeEvents } from "../runtime-events.ts";
@@ -98,7 +110,8 @@ const database = rowOnlyDatabase();
 const signal = new AbortController().signal;
 
 async function fixture(statements?: string[]) {
-  const { db, people, openaiCredentialId } = await database();
+  const seeded = await database();
+  const { db, people, openaiCredentialId } = seeded;
   const recordingDriver = (connection: Pick<typeof db, "query">) => ({
     unsafe: async (query: string, params: unknown[]) => {
       statements?.push(query);
@@ -109,7 +122,7 @@ async function fixture(statements?: string[]) {
     ...recordingDriver(db),
     begin: (work) => db.transaction((tx) => work(recordingDriver(tx))),
   });
-  return { db, people, openaiCredentialId, sql, store: createJobsStore(sql, btoa("\0".repeat(32))) };
+  return { seeded, db, people, openaiCredentialId, sql, store: createJobsStore(sql, btoa("\0".repeat(32))) };
 }
 
 async function sandbox({ db, people }: Awaited<ReturnType<typeof fixture>>, boatRuntime = false, stopped = false) {
@@ -1880,6 +1893,7 @@ async function modalLaunchFixture(
   initial?: Awaited<ReturnType<typeof modalAdmissionFixture>>,
   account?: string,
   durable?: Pick<ModalLaunchAdmission, "allocation" | "durableActor" | "durableActorSecretBindings">,
+  admittedId?: string,
 ) {
   const f = initial ?? (await fixture());
   const vault = createSqlVaultStore(f.sql);
@@ -1922,14 +1936,15 @@ async function modalLaunchFixture(
         return modalLaunchReceipt.parse(response).sandbox.id;
       })()
     : initial
-      ? (
+      ? (admittedId ??
+        (
           await admitModalLaunch(f.sql, launchEncryptionKey, {
             ...initial.input,
             ...(durable
               ? { ...durable, initialPrompt: "" }
               : { sandbox: { ...initial.input.sandbox, credentialId: f.openaiCredentialId, credentialVersion: 1 } }),
           })
-        ).sandbox.id
+        ).sandbox.id)
       : await unboundModalSandbox(f);
   await f.db.query(
     `insert into modal_server_apps(org_id,authority,authority_scope,authority_owner_id,app_name,app_id,environment)
@@ -2067,7 +2082,7 @@ async function modalLaunchFixture(
       },
     };
     const client = {
-      ...(durable?.allocation.durableVolume && {
+      ...((admittedId || durable?.allocation.durableVolume) && {
         volumes: {
           async fromName(name: string) {
             return { withMountOptions: (options: unknown) => ({ name, options }) };
@@ -2088,7 +2103,7 @@ async function modalLaunchFixture(
           _image: unknown,
           options: { tags: Record<string, string>; volumes?: unknown },
         ) {
-          if (durable) volumeMounts.push(options.volumes);
+          if (durable || admittedId) volumeMounts.push(options.volumes);
           allocations++;
           tags = options.tags;
           await atStep?.("create response");
@@ -2113,7 +2128,7 @@ async function modalLaunchFixture(
       client,
       appName: "test",
       binding: { appId: "ap-test", workspace: "workspace", environment: "main" },
-      deploymentId: "deployment",
+      deploymentId: admittedId ? modalDeploymentId("main", PUBLIC_URL) : "deployment",
       resolveRuntimeTicket: async () => null,
       prepareCheckpoint: async () => {},
     };
@@ -2369,6 +2384,167 @@ test("an interrupted placement read leaves the same launch recoverable and a rep
   expect(next.id).toBe(first.id);
   expect(await createLaunchResolver(f.sql, f.store, adapters)(next, context)).toBe(ordinary);
 });
+
+test.each(["ack", "refusal", "expiry", "key", "intent"])("ordinary %s stop of an enrolled Modal actor", actorStop);
+async function actorStop(mode: string) {
+  const initial = await modalAdmissionFixture();
+  const { sql, db, people, store: jobs } = initial;
+  const key = launchEncryptionKey;
+  const { auth, token, admitBoat } = await harness({}, initial.seeded);
+  const config = { encryptionKey: key, publicUrl: PUBLIC_URL };
+  const handlerOptions = { authStore: auth, supabase: { supabaseUrl: "https://example.com", anonKey: "anon" } };
+  const control = {
+    store: createSqlVaultStore(sql),
+    encryptionKey: key,
+    providerFor: fakeBoat().providerFor,
+    admitModalLaunch: admitBoat,
+    data: createSqlData(sql),
+  };
+  const services = { sql, jobs, config, dockerEnabled: false };
+  const route = durableRoutes({ ...services, handlerOptions, control, templates: createTemplateService(sql, key) });
+  const owner = await token(people.owner);
+  const post = (path: string, body: unknown) =>
+    new Request(PUBLIC_URL + path, {
+      method: "POST",
+      headers: { authorization: `Bearer ${owner}` },
+      body: JSON.stringify(body),
+    });
+  const path = ops.create.route.path;
+  const created = await route(
+    post(path, {
+      externalRef: "ordinary-stop",
+      provider: "modal",
+      entrypoint: ["/app/actor.mjs"],
+      goldenId: initial.input.sandbox.goldenId,
+      stateDir: "/data/actor",
+      idleTimeoutSeconds: 90,
+    }),
+  );
+  expect(created?.status).toBe(201);
+  const actor = ops.create.output.parse(await created?.json());
+  const event = post(`${path}/${actor.id}/events`, { idempotencyKey: "wake-ordinary-stop", type: "wake", payload: 1 });
+  expect((await route(event))?.status).toBe(200);
+  const workers = durableWorkers(
+    {
+      ...services,
+      modal: { modalTokensFor: () => Promise.reject(Error("Unexpected dedicated stop")) },
+      runtimeMcp: { async bindLaunch() {} },
+      runtimeCommands: {
+        async call(_owner, request, options) {
+          const result =
+            request.op === "health"
+              ? { ready: true, durableActor: { actorId: actor.id } }
+              : request.op === "deliverDurableEvent"
+                ? { id: request.event.id, status: "acked" }
+                : null;
+          const body = { version: 1, requestId: request.requestId, result };
+          return { epoch: options?.expectedEpoch ?? "", requestId: request.requestId, status: 200, body };
+        },
+      },
+    },
+    () => Date.now() - 60000,
+  );
+  const wake = createJobsRunner(jobs, { [DURABLE_WAKE]: workers[DURABLE_WAKE] });
+  const step = async (runner: typeof wake) => {
+    expect(await runner.reconcileOne(signal)).toBe(true);
+    await runner.drain();
+  };
+  await step(wake);
+  await step(wake);
+  const id = (await db.query<{ id: string }>("select active_sandbox_id as id from durable_agents")).rows[0]!.id;
+  const launch = await modalLaunchFixture(initial, undefined, undefined, id);
+  await step(launch.makeRunner());
+  expect(launch.volumeMounts).toMatchObject([{ "/data/actor": { name: `armada-actor-${actor.id}` } }]);
+  await step(wake);
+  await step(wake);
+  expect((await db.query("select status from durable_agent_events")).rows).toEqual([{ status: "acked" }]);
+  const host = launch.retentionHost();
+  const serving = createRuntimeServing(sql, key);
+  const resolve = async () => {
+    const caller: Caller = { via: "service", userId: people.owner, orgs: [{ orgId: people.org, role: "member" }] };
+    return serving(host.provider, (await control.data(caller).sandboxes.get(id))!, caller, host.captureRuntimeWork);
+  };
+  if (mode === "expiry") {
+    await db.query("update sandboxes set expires_at=now()-interval '1 second', reconcile_after=now() where id=$1", [
+      id,
+    ]);
+    expect(await createSandboxLifecycle(sql, resolve).reconcileOne(signal)).toBe(true);
+  } else {
+    if (mode === "ack")
+      await db.query(
+        "insert into runtime_checkpoints(sandbox_id,epoch,request_id,watermark,completed_at) select sandbox_id,epoch,$2,0,now() from runtime_enrolments where sandbox_id=$1",
+        [id, crypto.randomUUID()],
+      );
+    const commands = createRuntimeCommands(createRuntimeEnrolments(sql, key), key);
+    const response = await handleControlRequest(post(sandboxOperations.stopSandbox.route.path, { id }), {
+      ...handlerOptions,
+      ...control,
+      providers: { resolve },
+      runtimeStopCheckpoint:
+        mode === "ack"
+          ? createRuntimeStopCheckpoint(sql, createRuntimeCheckpoint(sql, key, commands))
+          : () => Promise.reject(new RuntimeCheckpointRejected()),
+    });
+    expect(response?.status).toBe(200);
+  }
+  expect((await db.query("select payload_enc is null as ordinary from jobs where kind='stop'")).rows).toEqual([
+    { ordinary: true },
+  ]);
+  await db.query(
+    "update jobs set outcome=outcome #- '{modal_machine,entry,durableVolumeMountPath}' where kind='launch'",
+  );
+  if (mode === "key" || mode === "intent") {
+    const {
+      rows: [saved],
+    } = await sql.query<{ payload_enc: Uint8Array<ArrayBuffer> }>("select payload_enc from jobs where id=$1", [
+      launch.jobId,
+    ]);
+    const { allocation: p } = JSON.parse(await decryptSecret(saved!.payload_enc, key));
+    const wrong =
+      mode === "key"
+        ? modalPhysicalKey("ap-test", modalDeploymentId("main", PUBLIC_URL), id, 2)
+        : modalAllocationIntent("create", { ...p, durableVolume: { ...p.durableVolume, mountPath: "/wrong" } });
+    await db.query("update jobs set outcome=jsonb_set(outcome,$2::text[],to_jsonb($3::text)) where id=$1", [
+      launch.jobId,
+      mode === "key" ? "{modal_machine,key}" : "{modal_machine,entry,intent}",
+      wrong,
+    ]);
+  }
+  let interrupted = false;
+  const stopProvider = async () => {
+    const provider = (await resolve()) as ModalProvider;
+    if ((mode !== "ack" && mode !== "expiry") || interrupted) return provider;
+    const original = provider.runtimeStopMachine.bind(provider);
+    provider.runtimeStopMachine = async (input) => {
+      const target = await original(input);
+      target.machine.stop = async () => {
+        interrupted = true;
+        await db.query("update jobs set lease_until='-infinity' where kind='stop'");
+        throw Error("Lost lease after capture");
+      };
+      return target;
+    };
+    return provider;
+  };
+  const stop = createStopJob(sql, key, undefined, Date.now, stopProvider, undefined, undefined, workers.stop);
+  await step(createJobsRunner(jobs, { stop }));
+  if (mode === "key" || mode === "intent") {
+    expect(launch.cleanupEffects().terminations).toBe(0);
+    expect((await db.query("select id from jobs where kind='stop' and state='done'")).rows).toBeEmpty();
+    return;
+  }
+  if (mode !== "refusal") {
+    expect(interrupted).toBe(true);
+    expect((await db.query("select id from jobs where kind='stop' and outcome ? 'output'")).rows).toHaveLength(1);
+    await step(createJobsRunner(jobs, { stop }));
+  }
+  expect(launch.cleanupEffects().terminations).toBe(1);
+  expect(launch.retentionEffects().checkpoints).toBe(mode === "ack" ? 1 : 0);
+  expect(
+    (await db.query("select status,stopped_at is not null as exited from sandboxes where id=$1", [id])).rows,
+  ).toEqual([{ status: "stopped", exited: true }]);
+  expect((await db.query("select id from jobs where kind='outputs_capture'")).rows).toHaveLength(1);
+}
 
 test("managed Modal launch mounts a durable volume and enrols its actor without a model account", async () => {
   const initial = await modalAdmissionFixture();

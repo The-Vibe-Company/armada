@@ -1,15 +1,17 @@
 import { expect, test } from "bun:test";
-import { createHash } from "node:crypto";
 import { durableAgentOperations as ops } from "@armada/core/contract";
 import { createSqlVaultStore, createTemplateService } from "@armada/core/server";
-import { modalDeploymentId, scopeKey } from "@armada/provider-modal";
+import { createModalMachine, type ModalMachineOptions, modalDeploymentId, scopeKey } from "@armada/provider-modal";
 import { createSqlData } from "../src/data.ts";
 import { durableRoutes } from "../src/durable-agents-control.ts";
 import { durableWorkers, requestDurableIdle } from "../src/durable-agents-jobs.ts";
 import { durableStore } from "../src/durable-agents-store.ts";
+import type { ModalLaunchAllocation } from "../src/jobs/modal-launch.ts";
 import { DURABLE_WAKE, type Job, type JobKind, type JobResult } from "../src/jobs/runner.ts";
 import { createStopJob } from "../src/jobs/stop.ts";
 import { createJobsStore } from "../src/jobs/store.ts";
+import { resolveStopBinding } from "../src/machine-binding.ts";
+import { modalPhysicalKey } from "../src/modal-launch-handoff.ts";
 import { recordRuntimeStartupFailure } from "../src/sandbox-lifecycle.ts";
 import { rowOnlyDatabase } from "./row-only-database.ts";
 import { bunLikeSql, ENCRYPTION_KEY, fakeBoat, harness, PUBLIC_URL } from "./support.ts";
@@ -73,10 +75,6 @@ async function setup() {
   const [healthy, broken] = [await golden("snap-healthy"), await golden("snap-broken")];
 
   const deploymentId = modalDeploymentId(binding.environment, PUBLIC_URL);
-  const machineKey = (sandboxId: string, generation: number) =>
-    createHash("sha256")
-      .update(JSON.stringify([binding.appId, deploymentId, sandboxId, generation]))
-      .digest("hex");
   const machines = new Map<string, { sandboxId: string; generation: number; exited: boolean }>();
   const modal = { terminations: 0, deletedVolumes: [] as string[] };
   const connect = (() => ({
@@ -90,7 +88,7 @@ async function setup() {
             armada_deployment: deploymentId,
             armada_sandbox: machine.sandboxId,
             armada_generation: String(machine.generation),
-            armada_machine_key: machineKey(machine.sandboxId, machine.generation),
+            armada_machine_key: modalPhysicalKey(binding.appId, deploymentId, machine.sandboxId, machine.generation),
           }),
           poll: async () => (machine.exited ? 0 : null),
           async terminate(options?: { wait?: boolean }) {
@@ -174,21 +172,24 @@ async function setup() {
     const machineId = `sb-${sandboxId.slice(0, 8)}`;
     const { generation } = await sandboxRow(sandboxId);
     machines.set(machineId, { sandboxId, generation: Number(generation), exited: false });
-    const entry = {
-      operation: "create",
-      phase: "allocated",
-      revision: 2,
-      intent: "fixture",
-      machineId,
-      durableVolume: "ready",
-      durableVolumeMountPath: "/data/actor",
-    };
     const launch = await claim("launch");
     expect(launch.sandbox_id).toBe(sandboxId);
-    await db.query("update jobs set outcome=jsonb_build_object('modal_machine',$2::jsonb) where id=$1", [
-      launch.id,
-      JSON.stringify({ key: machineKey(sandboxId, Number(generation)), entry }),
-    ]);
+    const client = {
+      apps: { fromName: async () => ({ appId: binding.appId }) },
+      sandboxes: { experimentalCreate: async () => ({ sandboxId: machineId }) },
+      images: { fromId: async (imageId: string) => ({ imageId }) },
+      volumes: { fromName: async () => ({ withMountOptions: () => ({}) }) },
+    } as unknown as ModalMachineOptions["client"];
+    const machine = createModalMachine({
+      client,
+      binding,
+      deploymentId,
+      appName: "fixture",
+      resolveRuntimeTicket: unexpected,
+      journal: jobs.modalLaunchJournal(launch),
+    });
+    const { allocation } = launch.payload as { allocation: ModalLaunchAllocation };
+    await machine.create({ ...allocation, sandboxId, generation: Number(generation) });
     await db.query("update sandboxes set provider_sandbox_id=$2 where id=$1", [sandboxId, machineId]);
     await db.query("update jobs set state='done',lease_owner=null,lease_until=null where id=$1", [launch.id]);
   };
@@ -280,6 +281,9 @@ test("concurrent events request one stop, yield to the reconciler and settle onc
   expect(await f.liveJobs("stop")).toBe(1);
   expect(await f.actorRow(actor.id)).toMatchObject({ status: "waking", active_sandbox_id: sandbox });
 
+  await f.db.query(
+    "update jobs set outcome=outcome #- '{modal_machine,entry,durableVolumeMountPath}' where kind='launch'",
+  );
   const crashed = await f.claim("stop");
   const lost = await f.run(crashed);
   await f.db.query("update jobs set lease_until='-infinity' where id=$1", [crashed.id]);
@@ -351,6 +355,39 @@ test("durable Modal stop refuses unavailable observation and a successor before 
     status: "fail",
     reason: "stop_authority_changed",
   });
+  expect((await f.run({ ...job, payload: null })).status).toBe("fail");
+  for (const change of [
+    "update jobs set payload_enc=null, outcome=outcome #- '{modal_machine,entry,durableVolumeMountPath}' where kind='launch'",
+    "update jobs set outcome=outcome #- '{modal_machine,entry,machineId}' where kind='launch'",
+    "update jobs set outcome=outcome #- '{modal_machine,entry,durableVolume}' where kind='launch'",
+    "update jobs set outcome=outcome #- '{modal_machine,entry,intent}' where kind='launch'",
+    "update jobs set outcome=jsonb_set(outcome,'{modal_machine,entry,operation}','\"resume\"') where kind='launch'",
+    "update sandbox_source_snapshots set snapshot_id='replacement'",
+    `update jobs set outcome=jsonb_set(outcome,'{modal_machine,key}','"${modalPhysicalKey(binding.appId, "other", sandbox, 1)}"') where kind='launch'`,
+    "update jobs set generation=generation+2 where kind='launch'",
+    "delete from durable_agent_sandboxes",
+    "update durable_agent_sandboxes set generation=generation+1",
+    "update durable_agents set active_sandbox_id=null",
+  ]) {
+    await f.sql.transaction!(async (tx) => {
+      await tx.query("savepoint evidence");
+      await tx.query(change);
+      expect(await resolveStopBinding(tx, job, key)).toBeUndefined();
+      await tx.query("rollback to savepoint evidence");
+    });
+  }
+  const mount = async (path: string) =>
+    f.db.query(
+      "update jobs set outcome=jsonb_set(outcome,'{modal_machine,entry,durableVolumeMountPath}',to_jsonb($1::text)) where kind='launch'",
+      [path],
+    );
+  await mount("/wrong");
+  expect((await f.run(job)).status).not.toBe("done");
+  await mount("/data/actor");
+  await f.db.query("update durable_agents set volume_name='replacement'");
+  expect((await f.run(job)).status).not.toBe("done");
+  await f.db.query("update durable_agents set volume_name=$1", [`armada-actor-${actor.id}`]);
+  expect(f.modal.terminations).toBe(0);
   await f.db.query("update jobs set attempts=max_attempts+1 where id=$1", [job.id]);
   await expect(f.run(job)).rejects.toThrow("unavailable");
   expect(f.modal.terminations).toBe(0);

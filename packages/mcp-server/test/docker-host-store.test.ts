@@ -2984,13 +2984,9 @@ test("the daemon recovers pending restores and drains unrelated work with a full
   expect(completed).toEqual(expected);
 });
 
-test("the authenticated allocation result route preserves the exact create ID across replay", async () => {
-  const a = await boundFixture();
-  await store.submitMachineCreate(a.owner, a.request);
+function hostResults(a: { hostToken: string }) {
   const route = createDockerHostRoutes(store, async () => ({ ok: false }));
-  const machineId = "a".repeat(64);
-  const receipt = { installationId: a.installationId, requestId: a.create.requestId, outcome: "completed" };
-  const post = async (body: unknown) =>
+  return async (body: unknown) =>
     (
       await route(
         new Request("https://armada.example/api/docker-host/results", {
@@ -3003,6 +2999,14 @@ test("the authenticated allocation result route preserves the exact create ID ac
         }),
       )
     )?.status;
+}
+
+test("the authenticated allocation result route preserves the exact create ID across replay", async () => {
+  const a = await boundFixture();
+  await store.submitMachineCreate(a.owner, a.request);
+  const machineId = "a".repeat(64);
+  const receipt = { installationId: a.installationId, requestId: a.create.requestId, outcome: "completed" };
+  const post = hostResults(a);
   expect(await post({ ...receipt, machineId })).toBe(200);
   expect(await post({ ...receipt, machineId: "short" })).toBe(400);
   expect(await post({ ...receipt, outcome: "failed", machineId })).toBe(400);
@@ -3927,7 +3931,7 @@ test("a failed startup receipt cannot replace durable stop intent", async () => 
 });
 
 // Real migrated mailbox/ACK flow protects drain order and lost-revocation-response recovery.
-test("uninstall drains a pre-cutover allocation through stop/delete ACKs before idempotent revocation", async () => {
+async function preCutoverCreate() {
   const placement = { sandboxId: randomUUID(), generation: randomUUID(), expiresAt: Date.UTC(2099, 0, 1) };
   const a = await boundFixture(undefined, placement);
   const requestId = randomUUID();
@@ -3949,6 +3953,81 @@ test("uninstall drains a pre-cutover allocation through stop/delete ACKs before 
   );
   expect(await store.poll(a.hostToken, a.installationId)).toMatchObject({ ...create, requestId });
   await store.complete(a.hostToken, a.installationId, { requestId, outcome: "completed" });
+  return { ...a, requestId, create: { ...a.create, requestId } };
+}
+
+test.each(["create", "bootstrap"])(
+  "authenticated pre-cutover %s expiry survives takeover and releases retained output once",
+  async (operation) => {
+    const a = await preCutoverCreate();
+    const authority = createRuntimeEnrolments(sql, key, { allowDockerIssue: true });
+    const ticket = await authority.issue({ sandboxId: a.sandboxId, ownerId: a.owner.userId, configuration: {} });
+    const requestId = operation === "create" ? a.requestId : await seedHistoricalBootstrap(a, ticket.enrolmentToken);
+    await authority.enrol(ticket.enrolmentToken);
+    const deadline = "2099-01-02T00:00:00.000Z";
+    await store.retentionForHost(a.hostToken, a.installationId, {
+      retentionSeconds: 3600,
+      nextCleanupAt: deadline,
+      deadlines: [{ sandboxId: a.sandboxId, generation: a.generation, deadline }],
+    });
+    const post = hostResults(a);
+    const report = (installationId = a.installationId) => post({ installationId, requestId, expired: true });
+    expect(await report(randomUUID())).toBe(401);
+    expect(await report()).toBe(503);
+    const jobs = createJobsStore(sql, key);
+    const {
+      rows: [scheduled],
+    } = await sql.query<{ id: string }>(
+      "update jobs set run_after='-infinity' where sandbox_id=$1 and kind='stop' and state='queued' returning id",
+      [a.sandboxId],
+    );
+    const first = (await jobs.claim("stop", randomUUID(), 30, 8))!;
+    expect(first.id).toBe(scheduled!.id);
+    const result = await createStopJob(sql, key).run(first, {
+      signal: new AbortController().signal,
+      canDispatch: async () => true,
+      async handoffGeneration() {
+        throw Error("Unexpected expiry handoff");
+      },
+    });
+    expect(result.status).toBe("done");
+    if (operation === "create") {
+      await sql.query("update docker_hosts set installation_id=$2 where id=$1", [a.hostId, randomUUID()]);
+      await expect(jobs.complete(first, first.lease_owner!, result)).rejects.toThrow("Stop settlement target changed.");
+      await sql.query("update docker_hosts set installation_id=$2 where id=$1", [a.hostId, a.installationId]);
+    } else {
+      await sql.query("update docker_host_jobs set request_id=$2 where request_id=$1", [a.requestId, a.generation]);
+      await expect(jobs.complete(first, first.lease_owner!, result)).rejects.toThrow("Stop settlement target changed.");
+      await sql.query("update docker_host_jobs set request_id=$2 where request_id=$1", [a.generation, a.requestId]);
+    }
+    expect((await lifecycle(a.sandboxId))?.stopped_at).toBeNull();
+    await sql.query("update jobs set lease_until='-infinity' where id=$1", [first.id]);
+    expect(await report()).toBe(503);
+    await runDockerStop(sql, key, a.sandboxId);
+    expect(await jobs.complete(first, first.lease_owner!, result)).toBe(false);
+    expect(await report()).toBe(200);
+    expect(await report()).toBe(200);
+    expect(await lifecycle(a.sandboxId)).toMatchObject({
+      status: "stopped",
+      status_reason: "expired",
+      stopped_at: expect.any(Date),
+    });
+    const held = await sql.query("select docker_retention_deadline from sandboxes where id=$1 and deleted_at is null", [
+      a.sandboxId,
+    ]);
+    expect(held.rows).toEqual([{ docker_retention_deadline: new Date(deadline) }]);
+    expect(await dockerJournal(a.sandboxId, "docker_expiry_observed")).toHaveLength(1);
+    const body = new Response(await stoppedOutputArchive()).body;
+    const signal = new AbortController().signal;
+    expect(await store.retainedOutputs(a.hostToken, a.installationId, requestId, body, signal)).toBe(204);
+    expect((await sql.query("select name from sandbox_outputs where sandbox_id=$1", [a.sandboxId])).rows).toEqual([
+      { name: "late.txt" },
+    ]);
+  },
+);
+
+test("uninstall drains a pre-cutover allocation through stop/delete ACKs before idempotent revocation", async () => {
+  const a = await preCutoverCreate();
   expect(await store.unregister(a.hostToken, a.installationId)).toBe(false);
   const stop = await store.poll(a.hostToken, a.installationId, "2.27.0");
   expect(stop?.operation).toBe("stop");

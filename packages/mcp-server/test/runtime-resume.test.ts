@@ -450,6 +450,7 @@ describe.each(["boat", "modal"] as const)("%s resume job", (placement) => {
     "replaced lease",
   ];
   if (placement === "boat") scenarios.push("owner stop", "credential retry");
+  if (placement === "modal") scenarios.push("startup failure with contradictory physical ID");
   test.each([...scenarios])("reconciles resume across %s", async (scenario) => {
     const f = await fixture();
     const expired = scenario === "expired";
@@ -503,6 +504,13 @@ describe.each(["boat", "modal"] as const)("%s resume job", (placement) => {
                   allocated = true;
                   allocations++;
                   await adopt!(generation);
+                  if (scenario.includes("contradictory"))
+                    await f.sql.query(
+                      `update modal_machines set record=record ||
+                      '{"runtimeEvidence":{"version":1,"runtime":"vm","generation":8,"physicalId":"replacement"}}'
+                      where request_key=$1`,
+                      [f.row.id],
+                    );
                   throw Error("Allocation reply lost");
                 }
                 return { sandboxId, generation, machineId: "replacement" };
@@ -762,7 +770,36 @@ describe.each(["boat", "modal"] as const)("%s resume job", (placement) => {
             }) as unknown as Provider,
         );
         expect(await lifecycle.reconcileOne()).toBeTrue();
-        expect((await jobs.claim("stop", owner, 30, 8))?.generation).toBe(stale.generation);
+        if (placement === "modal") {
+          const replaced = scenario.includes("contradictory");
+          if (replaced)
+            await f.sql.query(
+              `update modal_machines set record=record||'{"physicalId":"other"}' where request_key=$1`,
+              [f.row.id],
+            );
+          await f.sql.query("update sandboxes set preservation_stop_generation=stop_generation where id=$1", [
+            f.row.id,
+          ]);
+          const stops: string[] = [];
+          const host = {
+            id: "modal",
+            async runtimeStopMachine() {
+              const target = await f.sql.query<{ id: string }>(
+                "select record->>'physicalId' as id from modal_machines where request_key=$1",
+                [f.row.id],
+              );
+              const physical = { machineId: target.rows[0]!.id, generation: 8 };
+              const stop = async () => {
+                stops.push(physical.machineId);
+                return null;
+              };
+              return { physical, machine: { stop } };
+            },
+          };
+          const { job } = await runClaimedStop(f.sql, async () => host as unknown as Provider);
+          expect(job.generation).toBe(stale.generation);
+          expect(stops).toEqual(replaced ? [] : ["replacement"]);
+        } else expect((await jobs.claim("stop", owner, 30, 8))?.generation).toBe(stale.generation);
         expect(await jobs.claim("stop", owner, 30, 8)).toBeUndefined();
         expect([allocations, bootstraps]).toEqual([1, 1]);
         expect(f.starts).toEqual([undefined]);

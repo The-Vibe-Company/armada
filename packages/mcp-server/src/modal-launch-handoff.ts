@@ -23,6 +23,12 @@ export interface ModalLaunchHandoff {
   record: Machine;
 }
 
+export function modalPhysicalKey(appId: string, deploymentId: string, sandboxId: string, generation: number) {
+  return createHash("sha256")
+    .update(JSON.stringify([appId, deploymentId, sandboxId, generation]))
+    .digest("hex");
+}
+
 export async function prepareModalLaunchHandoff(
   allocation: MachineIdentity,
   machine: Pick<ModalMachineOptions, "client" | "binding" | "deploymentId">,
@@ -37,9 +43,7 @@ export async function prepareModalLaunchHandoff(
   const sandbox = await machine.client.sandboxes.fromId(machineId);
   if (sandbox.sandboxId !== machineId) throw new Error("Modal handoff allocation changed.");
   signal.throwIfAborted();
-  const physicalKey = createHash("sha256")
-    .update(JSON.stringify([machine.binding.appId, machine.deploymentId, sandboxId, generation]))
-    .digest("hex");
+  const physicalKey = modalPhysicalKey(machine.binding.appId, machine.deploymentId, sandboxId, generation);
   const record: Machine = {
     info: {
       id: machineId,
