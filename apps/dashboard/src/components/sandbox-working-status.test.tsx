@@ -652,6 +652,7 @@ function chatTree(
   initialStatus: "ready" | "running",
   routerOverride: AppRouterInstance,
   currentConversation: string | null = "c1",
+  harness: "claude" | "codex" = "claude",
 ) {
   return (
     <AppRouterContext.Provider value={routerOverride}>
@@ -666,7 +667,7 @@ function chatTree(
           currentConversation={currentConversation ?? undefined}
           initialStatus={initialStatus}
           live
-          harness="claude"
+          harness={harness}
           catalog={MODEL_CATALOG}
           launchedModel={null}
           configured
@@ -969,6 +970,7 @@ function replayComposer(renderer: ReactTestRenderer) {
   const field = () => renderer.root.findByType("textarea").props;
   return {
     field,
+    enter: () => act(async () => field().onKeyDown({ key: "Enter", preventDefault: noop })),
     edit: (value: string) => act(async () => field().onChange({ target: { value } })),
     send: () =>
       act(async () => {
@@ -983,10 +985,15 @@ function replayComposer(renderer: ReactTestRenderer) {
 
 function installReplayAction() {
   const sendAction = sandboxActions.sendToSandbox;
+  const steerAction = sandboxActions.steerSandbox;
   /* oxlint-disable landmines-testing/no-test-doubles -- Supply the hidden sandbox input and viewer context for the real action in the DOM-free renderer. */
   spyOn(sandboxActions, "sendToSandbox").mockImplementation((prev, data) => {
     data.set("sandbox", replaySandbox);
     return sendAction(prev, data);
+  });
+  spyOn(sandboxActions, "steerSandbox").mockImplementation((prev, data) => {
+    data.set("sandbox", replaySandbox);
+    return steerAction(prev, data);
   });
   spyOn(viewer, "requireViewer").mockResolvedValue({ id: "owner", email: "owner@example.test", token: "viewer" });
   spyOn(env, "mcpUrl").mockReturnValue("https://dashboard.test");
@@ -1077,6 +1084,7 @@ const uncertain = "Dispatch outcome uncertain; inspect sandbox history before re
 function dockerReads(failLogs = false) {
   const cursors: (string | null)[] = [];
   const targets: string[] = [];
+  const live: { prompt?: SandboxStatus["prompt"]; events: ReturnType<typeof promptEvent>[] } = { events: [] };
   const receipt: { prompt: SandboxStatus["prompt"]; statusMessage: string | null } = {
     prompt: null,
     statusMessage: null,
@@ -1096,13 +1104,18 @@ function dockerReads(failLogs = false) {
       const cursor = JSON.parse(String(init?.body)).cursor ?? null;
       cursors.push(cursor);
       if (failLogs && receipt.prompt) return new Response(null, { status: 502 });
-      const threadStatus = receipt.statusMessage ? { status: "ready", statusMessage: null, prompt: null } : metadata;
+      const threadStatus =
+        live.prompt !== undefined
+          ? { status: live.prompt ? "running" : "ready", statusMessage: null, prompt: live.prompt }
+          : receipt.statusMessage
+            ? { status: "ready", statusMessage: null, prompt: null }
+            : metadata;
       return Response.json({
         threadStatus,
         cursor: cursor ?? `ar1_${replaySandbox}_0`,
         olderCursor: cursor === "start" ? "earlier" : "start",
         hasMore: !cursor,
-        events: [],
+        events: live.events,
       });
     }
     const { body, status } = await readSandboxConversation(
@@ -1113,8 +1126,102 @@ function dockerReads(failLogs = false) {
     );
     return Response.json(body, { status });
   }
-  return { read, receipt, cursors, targets };
+  return { read, receipt, cursors, targets, live };
 }
+
+const dispatchPending = "Prompt dispatch is pending; inspect status before sending another request.";
+const phaseFailure = promptFailureReason("turn_start_failed:turn_start");
+
+test.each([
+  [dispatchPending, "idle", "retry", "enter"],
+  [dispatchPending, "idle", "retry", "send"],
+  [dispatchPending, "idle", "edited", "enter"],
+  [dispatchPending, "active", "retry", "enter"],
+  [dispatchPending, "active", "edited", "enter"],
+  ["Dispatch cancelled by confirmed stop.", "active", "edited", "enter"],
+  [uncertain, "active", "edited", "enter"],
+  [phaseFailure, "active", "edited", "enter"],
+  [uncertain, "metadata", "edited", "enter"],
+  [uncertain, "active", "retry", "send"],
+  [phaseFailure, "active", "edited", "send"],
+] as const)("Docker receipt %s keeps %s controls for %s draft via %s", async (reason, activity, draft, action) => {
+  const { read, receipt, targets, live, cursors } = dockerReads();
+  const calls: string[] = [];
+  const { documentEvents } = installDom(async (input, init) => {
+    if (String(input).endsWith("/sandbox/send")) {
+      calls.push(JSON.parse(String(init?.body)).request_id);
+      if (calls.length === 2) return Response.json({ error: "temporarily_unavailable" }, { status: 503 });
+      throw new TypeError("lost reply");
+    }
+    if (String(input).endsWith("/sandbox/steer")) {
+      calls.push("steer:" + JSON.parse(String(init?.body)).text);
+      return Response.json({
+        id: replaySandbox,
+        promptId: "other",
+        conversationId: "c1",
+        delivery: "restart",
+        mode: null,
+      });
+    }
+    return read(input, init);
+  });
+  installReplayAction();
+  const tree = () => chatTree(replaySandbox, "ready", router, "c1", "codex");
+  let renderer!: ReactTestRenderer;
+  try {
+    await act(async () => {
+      renderer = create(tree(), { createNodeMock: (el) => (el.type === "form" ? {} : null) });
+    });
+    const { edit, field, enter, send } = replayComposer(renderer);
+    await edit("Continue");
+    await enter();
+    const first = calls[0]!;
+    await edit("Continue");
+    await enter();
+    expect(first).toMatch(/^[0-9a-f-]{36}$/);
+    expect(calls).toEqual([first, first]);
+    expect(field().value).toBe("Continue");
+    if (draft === "edited") await edit("Adjust");
+    const running = activity !== "idle";
+    live.prompt = running ? { promptId: "other", conversationId: "c1", state: "running", reason: null } : null;
+    if (activity === "active") live.events.push({ ...promptEvent("other"), text: "Other work" });
+    receipt.statusMessage = reason === phaseFailure ? null : reason;
+    receipt.prompt = {
+      promptId: first,
+      conversationId: "c1",
+      state: reason === dispatchPending ? "running" : "failed",
+      reason,
+    };
+    await act(async () => {
+      documentEvents.dispatchEvent(new Event("visibilitychange"));
+    });
+    await act(async () => renderer.update(tree()));
+    expect(cursors).toEqual([null, `ar1_${replaySandbox}_0`]);
+    expect(targets).toEqual([first]);
+    expect(field().value).toBe(draft === "edited" ? "Adjust" : "Continue");
+    const buttons = renderer.root.findAllByType("button").map(({ props }) => props);
+    const steer = buttons.some((props) => props["aria-label"] === "Steer (restarts turn)" && !props.disabled);
+    const interrupt = buttons.some((props) => props.title === "Interrupt · Esc" && !props.disabled);
+    if (action === "send") await send();
+    else await enter();
+    expect(calls).toHaveLength(3);
+    if (draft === "retry") expect(calls[2]).toBe(first);
+    else if (running && action === "enter") expect(calls[2]).toBe("steer:Adjust");
+    else {
+      expect(calls[2]).toMatch(/^[0-9a-f-]{36}$/);
+      expect(calls[2]).not.toBe(first);
+    }
+    expect({ steer, interrupt }).toEqual({ steer: running, interrupt: running });
+    if (running && action === "enter" && draft === "edited") {
+      await edit("Continue");
+      await enter();
+      expect(calls[3]).toBe(reason === phaseFailure ? "steer:Continue" : first);
+    }
+  } finally {
+    mock.restore();
+    await act(async () => renderer?.unmount());
+  }
+});
 
 test.each([
   [expired, true],

@@ -226,22 +226,23 @@ export function SandboxChat(props: Props) {
   const router = useRouter();
   const setThreadState = useContext(ThreadStateSetterContext);
   /** Compare submitted fields, since retyping an unconfirmed message can be an explicit retry. */
-  const sendKey = useRef<(LaunchKey & { unconfirmed: boolean; resolve: (resolution: SendResolution) => void }) | null>(
-    null,
-  );
+  const sendKey = useRef<(LaunchKey & { resolve: (resolution: SendResolution) => void }) | null>(null);
+  const [retry, setRetry] = useState<{ key: string; text: string } | null>(null);
+  const retryKey = useRef<string | undefined>(undefined);
+  useLayoutEffect(() => {
+    retryKey.current = props.pinnedModel ? retry?.key : undefined;
+  }, [props.pinnedModel, retry]);
   const beginSend = useCallback((data: FormData, resolve: (resolution: SendResolution) => void) => {
     const submitted = messageKeyFor(sendKey.current, data);
-    sendKey.current = {
-      ...submitted,
-      resolve,
-      unconfirmed: submitted.key === sendKey.current?.key && sendKey.current.unconfirmed,
-    };
+    if (sendKey.current?.key !== submitted.key) setRetry(null);
+    sendKey.current = { ...submitted, resolve };
     return submitted.key;
   }, []);
   const resolveSend = useCallback((id: unknown, resolution: SendResolution) => {
     const submitted = sendKey.current;
     if (!submitted || id !== submitted.key) return;
     sendKey.current = null;
+    setRetry(null);
     submitted.resolve(resolution);
   }, []);
   const observeStatus = useCallback(
@@ -259,10 +260,6 @@ export function SandboxChat(props: Props) {
     [resolveSend],
   );
   const pendingRuntimePrompt = useRef<string | undefined>(undefined);
-  const unconfirmedRequest = useCallback(() => {
-    const submitted = sendKey.current;
-    return props.pinnedModel && submitted?.unconfirmed ? submitted.key : undefined;
-  }, [props.pinnedModel]);
   const [initialCache] = useState(() => getChatCache(orgId, sandboxId));
   const [outbox, setOutbox] = useState<PendingMessage[]>([]);
   const [history, setHistory] = useState<ChatHistory>(() => initialCache?.history ?? initialChatHistory);
@@ -286,22 +283,26 @@ export function SandboxChat(props: Props) {
   const isCurrent = useCallback((session: PollSession) => session.active && sessionRef.current === session, []);
 
   const applyMetadata = useCallback(
-    (session: PollSession, body: Record<string, unknown>) => {
+    (session: PollSession, body: Record<string, unknown>, checkingRetry: boolean) => {
       if (!isCurrent(session)) return null;
-      const prompt = isRecord(body.prompt)
-        ? (body.prompt as ChatTurnModel & { promptId?: unknown; reason?: unknown })
-        : null;
+      const prompt = isRecord(body.prompt) ? body.prompt : null;
       observeStatus(prompt, body.statusMessage);
-      if (body.prompt !== undefined) setTurnModel(prompt);
+      const live = isRecord(body.threadStatus)
+        ? body.threadStatus
+        : checkingRetry
+          ? { status: body.status, statusMessage: null, prompt: body.error ? undefined : null }
+          : body;
+      const turn = isRecord(live.prompt) ? (live.prompt as ChatTurnModel) : null;
+      if (live.prompt !== undefined) setTurnModel(turn);
       if (prompt?.state === "failed" && typeof prompt.promptId === "string") {
         const id = prompt.promptId;
         const reason = typeof prompt.reason === "string" ? prompt.reason : "The turn failed.";
         setOutbox((current) => failPendingMessage(current, id, reason));
       }
-      setStatusMessage(typeof body.statusMessage === "string" ? body.statusMessage : null);
+      setStatusMessage(typeof live.statusMessage === "string" ? live.statusMessage : null);
       setHasLiveStatus(true);
-      setIdlePaused(body.statusMessage === "Paused — wakes on your next message");
-      const next = isSandboxStatus(body.status) ? body.status : known.current;
+      setIdlePaused(live.statusMessage === "Paused — wakes on your next message");
+      const next = isSandboxStatus(live.status) ? live.status : known.current;
       if (next !== known.current) {
         known.current = next;
         setStatus(next);
@@ -313,7 +314,7 @@ export function SandboxChat(props: Props) {
           ? current
           : { error, configured, retryAvailable: false, accessEnded: false },
       );
-      return { next };
+      return { next, turn };
     },
     [isCurrent, observeStatus],
   );
@@ -391,7 +392,8 @@ export function SandboxChat(props: Props) {
       const path = loaded && cursorBefore ? "events" : "history";
       const url = new URL(`/api/sandboxes/${sandboxId}/${path}`, window.location.origin);
       if (cursorBefore) url.searchParams.set("cursor", cursorBefore);
-      const oldestPending = pendingRuntimePrompt.current ?? unconfirmedRequest();
+      const checkingRetry = !pendingRuntimePrompt.current && !!retryKey.current;
+      const oldestPending = pendingRuntimePrompt.current ?? retryKey.current;
       if (oldestPending) url.searchParams.set("pending", oldestPending);
       const controller = new AbortController();
       session.controller = controller;
@@ -414,7 +416,7 @@ export function SandboxChat(props: Props) {
         if (!response.ok) {
           // The log lane can fail after the independent status read succeeded. Keep
           // any valid metadata from that response, but never consume its page/cursor.
-          if (isRecord(body)) applyMetadata(session, body);
+          if (isRecord(body)) applyMetadata(session, body, checkingRetry);
           if (response.status === 401 || response.status === 403 || response.status === 404) {
             return { kind: "access-ended", message: accessEndedMessage(response.status) };
           }
@@ -427,7 +429,7 @@ export function SandboxChat(props: Props) {
         if (!isSuccessfulPage(body)) {
           return { kind: "retryable", message: "The server returned an invalid conversation response." };
         }
-        const metadata = applyMetadata(session, body);
+        const metadata = applyMetadata(session, body, checkingRetry);
         if (!metadata || !isCurrent(session)) return { kind: "aborted" };
 
         const page = parseEventPage(body);
@@ -453,8 +455,7 @@ export function SandboxChat(props: Props) {
           more: !backward && page.hasMore,
           active: isActiveStatus(metadata.next),
           working:
-            metadata.next === "running" ||
-            (isRecord(body.prompt) && (body.prompt.state === "queued" || body.prompt.state === "running")),
+            metadata.next === "running" || metadata.turn?.state === "queued" || metadata.turn?.state === "running",
         };
       } catch (error) {
         if (isAbortError(error) || !isCurrent(session)) return { kind: "aborted" };
@@ -463,7 +464,7 @@ export function SandboxChat(props: Props) {
         if (session.controller === controller) session.controller = null;
       }
     },
-    [applyMetadata, isCurrent, observePrompt, router, sandboxId, unconfirmedRequest],
+    [applyMetadata, isCurrent, observePrompt, router, sandboxId],
   );
 
   const loadOlder = useCallback(async () => {
@@ -474,7 +475,7 @@ export function SandboxChat(props: Props) {
     try {
       const url = new URL(`/api/sandboxes/${sandboxId}/history`, window.location.origin);
       url.searchParams.set("cursor", boundary);
-      const pending = unconfirmedRequest();
+      const pending = retryKey.current;
       if (pending) url.searchParams.set("pending", pending);
       const response = await fetch(url, { cache: "no-store" });
       const body: unknown = await response.json();
@@ -493,7 +494,7 @@ export function SandboxChat(props: Props) {
     } finally {
       setLoadingOlder(false);
     }
-  }, [isCurrent, loadingOlder, observePrompt, observeStatus, sandboxId, unconfirmedRequest]);
+  }, [isCurrent, loadingOlder, observePrompt, observeStatus, sandboxId]);
 
   const drainBufferedFrames = useCallback(
     (session: PollSession) => {
@@ -854,11 +855,11 @@ export function SandboxChat(props: Props) {
     });
   }, []);
   const onSendSettled = useCallback(
-    (requestId: string, outcome: ActionResult & { promptId?: string | undefined }) => {
+    (requestId: string, outcome: ActionResult & { promptId?: string | undefined }, text: string) => {
       const promptId = outcome.ok ? (outcome.promptId ?? requestId) : undefined;
       if (promptId) resolveSend(requestId, "delivered");
       else if (sendKey.current?.key === requestId && !isDefiniteComposerRefusal(outcome))
-        sendKey.current.unconfirmed = true;
+        setRetry({ key: requestId, text });
       setOutbox((current) =>
         current.flatMap((message) => {
           if (message.requestId !== requestId) return [message];
@@ -931,6 +932,7 @@ export function SandboxChat(props: Props) {
               status={status}
               idlePaused={idlePaused}
               running={turnRunning}
+              retryText={props.pinnedModel ? retry?.text : undefined}
               beginSend={beginSend}
               onSending={onSending}
               onSendSettled={onSendSettled}
@@ -1502,6 +1504,7 @@ function ComposerView({
   pinnedModel,
   status,
   running,
+  retryText,
   onDone,
   beginSend,
   onSending,
@@ -1516,11 +1519,12 @@ function ComposerView({
 }: Props & {
   status: SandboxStatus;
   running: boolean;
+  retryText: string | undefined;
   idlePaused: boolean;
   onDone: () => void;
   beginSend: (data: FormData, resolve: (resolution: SendResolution) => void) => string;
   onSending: (message: PendingMessage) => void;
-  onSendSettled: (requestId: string, outcome: ActionResult & { promptId?: string | undefined }) => void;
+  onSendSettled: (requestId: string, outcome: ActionResult & { promptId?: string | undefined }, text: string) => void;
 }) {
   const form = useRef<HTMLFormElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -1572,8 +1576,8 @@ function ComposerView({
   );
   const enabled = !refusal && (CAN_SEND as readonly SandboxStatus[]).includes(status);
   const restarts = STEER_RESTARTS_TURN[harness];
-  /** The highlighted button, which Enter (or Ctrl/Cmd+Enter) triggers: steering while a turn runs, unless the model changes. */
-  const primary: Intent = running && !override ? "steer" : "send";
+  /** An unchanged retry needs its original send key even when a different turn can be steered. */
+  const primary: Intent = running && !override && draft !== retryText ? "steer" : "send";
   /** Steer is unavailable because of a model change: say so, unless an error needs the space. */
   const steerHint = running && override && result?.ok !== false;
 
@@ -1651,7 +1655,7 @@ function ComposerView({
         outcome = { ok: false, error: UNCONFIRMED_ACTION };
       }
       if (resolution === "rejected") outcome = rejected;
-      if (requestId) onSendSettled(requestId, outcome);
+      if (requestId) onSendSettled(requestId, outcome, submittedDraft);
       const untouched = submission?.();
       setPending(null);
       setWaking(false);

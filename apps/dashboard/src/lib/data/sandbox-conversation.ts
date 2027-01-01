@@ -80,7 +80,16 @@ export async function readSandboxConversation(
       prompt?: unknown;
       usage?: unknown;
     };
+    const threadStatus =
+      queuedPrompt && isRecord(observedStatus)
+        ? {
+            status: observedStatus.status,
+            statusMessage: observedStatus.statusMessage,
+            prompt: observedStatus.prompt,
+          }
+        : undefined;
     return {
+      ...(threadStatus ? { threadStatus } : {}),
       status: detail.status ?? sandbox.publicStatus,
       statusMessage:
         detail.statusMessage !== undefined
