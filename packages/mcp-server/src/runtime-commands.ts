@@ -118,32 +118,39 @@ export function readDockerPromptReceipt(reply: RuntimeCommandReply, epoch: strin
 }
 
 // WARNING: Replaying a send can acquire activity or publish a task under revoked authority.
-export async function commandOutcome(tx: Sql, entry: CommandEntry, key: string, late = false) {
+export async function commandOutcome(
+  tx: Sql,
+  entry: Pick<CommandEntry, "sandbox_id" | "request_id">,
+  key: string,
+  late = false,
+) {
   const { rows } = await tx.query<{
     request_id: string;
     epoch: string;
+    input_enc: Uint8Array<ArrayBuffer>;
     request_enc: Uint8Array<ArrayBuffer>;
-    result_enc: Uint8Array<ArrayBuffer>;
+    result_enc: Uint8Array<ArrayBuffer> | null;
+    matches_native: boolean;
     native_prompt_id: string | null;
     provider: string;
     conversation_ids: string[];
   }>(
-    `select c.request_id,c.epoch::text,c.request_enc,c.result_enc,c.accepted_prompt_id::text as native_prompt_id,s.provider,s.conversation_ids
+    `select q.input_enc,c.request_id,c.epoch::text,c.request_enc,c.result_enc,c.accepted_prompt_id::text as native_prompt_id,
+      (c.accepted_prompt_id::text is not distinct from q.native_prompt_id or (q.state='failed' and q.native_prompt_id is null)) as matches_native,
+      s.provider,s.conversation_ids
     from public.account_turn_queue q join public.sandboxes s on s.id=q.sandbox_id
     join public.runtime_enrolments e on e.sandbox_id=s.id and e.lifecycle_generation=s.lifecycle_generation
     join public.runtime_commands c on c.sandbox_id=s.id and c.epoch=e.epoch
     where q.sandbox_id=$1 and q.request_id=$2 and q.state=$3 and ${RUNTIME_LANE}
       and q.account_id=s.credential_id and q.credential_version=s.credential_version
       and q.org_id=s.org_id and q.owner_id=s.owner_id and q.dispatch_generation=s.lifecycle_generation
-      and c.request_id in ('docker_prompt_'||q.request_id::text,'follow_'||q.request_id::text)
-      and c.result_enc is not null and (c.accepted_prompt_id::text is not distinct from q.native_prompt_id
-        or (q.state='failed' and q.native_prompt_id is null))`,
+      and c.request_id in ('docker_prompt_'||q.request_id::text,'follow_'||q.request_id::text)`,
     [entry.sandbox_id, entry.request_id, late ? "failed" : "dispatching"],
   );
   const command = rows[0];
-  if (!command || rows.length !== 1) return;
+  if (rows.length !== 1 || !command?.result_enc || !command.matches_native) return;
   try {
-    const saved = JSON.parse(await decryptSecret(entry.input_enc, key));
+    const saved = JSON.parse(await decryptSecret(command.input_enc, key));
     const request = JSON.parse(await decryptSecret(command.request_enc, key));
     const reply = JSON.parse(await decryptSecret(command.result_enc, key));
     const host = usesHostLaunch(command.provider);

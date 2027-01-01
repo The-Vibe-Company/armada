@@ -16,6 +16,7 @@ import { hasTemplatePause } from "./account-template-pause.ts";
 import { hasTemplateSteps } from "./account-template-turn.ts";
 import { dispatchTurn, requireSendResult, type TurnContext } from "./account-turn-execute.ts";
 import {
+  CANCELLED_TURN_MESSAGE,
   IDLE_STOP_PENDING,
   LAUNCH_PENDING,
   lockTurnReceiptWrites,
@@ -32,7 +33,7 @@ import { createJobsStore } from "./jobs/store.ts";
 import type { LaunchAuthority } from "./jobs/template-launch-authority.ts";
 import { unresolvedResume } from "./modal-launch-handoff.ts";
 import { canRepeatPinnedRuntimeSettings, usesHostLaunch } from "./provider-runtime-admission.ts";
-import { queuedPromptAliases } from "./queued-prompt-ids.ts";
+import { LATE_FOLLOWUP, type PromptMapping, queuedPromptAliases, validatedNativeId } from "./queued-prompt-ids.ts";
 import { currentRequestId } from "./request-observability.ts";
 import type { RuntimeFollowupInput } from "./runtime-followup.ts";
 import { historicalRuntimeResumeReceipt } from "./runtime-resume-receipts.ts";
@@ -449,7 +450,7 @@ export function createAccountTurnQueue(sql: Sql, key: string) {
     async cancelQueued(caller: Caller, sandboxId: string) {
       if (!UUID.test(sandboxId)) return;
       await sql.query(
-        `update public.account_turn_queue q set state='failed',failure_reason='Queued prompt was cancelled.'
+        `update public.account_turn_queue q set state='failed',failure_reason='${CANCELLED_TURN_MESSAGE}'
         from public.sandboxes s join public.members m on m.org_id=s.org_id and m.user_id=$2
         where q.sandbox_id=s.id and s.id=$1 and s.owner_id=$2 and q.owner_id=$2 and q.state in ('queued','dispatching')
         and s.org_id=any($3::uuid[])`,
@@ -466,8 +467,8 @@ export function createAccountTurnQueue(sql: Sql, key: string) {
       );
       if (!wanted.size) return ids;
       const rows = (
-        await sql.query<Pick<Entry, "sandbox_id" | "request_id" | "result_enc" | "native_prompt_id">>(
-          `select q.sandbox_id,q.request_id,q.result_enc,q.native_prompt_id from public.account_turn_queue q
+        await sql.query<PromptMapping>(
+          `select q.sandbox_id,q.request_id,q.result_enc,q.native_prompt_id,${LATE_FOLLOWUP} from public.account_turn_queue q
          join public.members m on m.org_id=q.org_id and m.user_id=$2
          join public.sandboxes s on s.id=q.sandbox_id
          where q.sandbox_id=any($1::uuid[]) and (s.visibility='org' or s.owner_id=$2) and q.org_id=any($3::uuid[])
@@ -484,8 +485,11 @@ export function createAccountTurnQueue(sql: Sql, key: string) {
       for (const [sandboxId, nativeIds] of wanted) {
         const receipts = bySandbox.get(sandboxId.toLowerCase()) ?? [];
         const aliases = await queuedPromptAliases(receipts, key);
-        for (const row of receipts)
-          if (!row.result_enc && row.native_prompt_id) aliases.set(row.native_prompt_id, row.request_id);
+        for (const row of receipts) {
+          if (row.result_enc || !row.native_prompt_id || !nativeIds.has(row.native_prompt_id)) continue;
+          const nativeId = await validatedNativeId(sql, row, key);
+          if (nativeId) aliases.set(nativeId, row.request_id);
+        }
         ids.set(sandboxId, new Map([...aliases].filter(([nativeId]) => nativeIds.has(nativeId))));
       }
       return ids;
@@ -500,9 +504,9 @@ export function createAccountTurnQueue(sql: Sql, key: string) {
       if (!UUID.test(sandboxId) || (promptId && !UUID.test(promptId))) return null;
       promptId = promptId?.toLowerCase();
       const row = (
-        await sql.query<Entry>(
+        await sql.query<Entry & PromptMapping>(
           `select q.sandbox_id,q.org_id,q.account_id,q.request_id,q.conversation_id,q.state,q.failure_reason,q.result_enc,
-         case when ${LATE_ACCEPTANCE} then q.native_prompt_id end as native_prompt_id
+         ${LATE_FOLLOWUP},case when ${LATE_ACCEPTANCE} then q.native_prompt_id end as native_prompt_id
          from public.account_turn_queue q join public.members m on m.org_id=q.org_id and m.user_id=$2
          join public.sandboxes s on s.id=q.sandbox_id
          where q.sandbox_id=$1 and (s.visibility='org' or s.owner_id=$2) and ($3::uuid is null or q.request_id=$3::uuid)
@@ -514,7 +518,7 @@ export function createAccountTurnQueue(sql: Sql, key: string) {
         return null;
       const nativePromptId: string | null = row.result_enc
         ? JSON.parse(await decryptSecret(row.result_enc, key)).promptId
-        : row.native_prompt_id;
+        : await validatedNativeId(sql, row, key);
       if (nativePromptId) return { nativePromptId, ...(!promptId ? { publicPromptId: row.request_id } : {}) };
       return {
         requestId: row.request_id,

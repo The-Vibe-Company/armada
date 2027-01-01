@@ -1653,15 +1653,29 @@ test("only a matching late runtime acceptance resolves an uncertain public turn 
     request_id = requests[0]!,
     native = crypto.randomUUID();
   const input = { id, request_id, prompt: "work" };
+  await sql.query("update sandboxes set provider='modal',runtime_transport='dialout' where id=$1", [id]);
+  await sql.query("insert into runtime_enrolments values($1,1,'live',1)", [id]);
   await queue.accept(caller, input);
   await recordFollowupCommand(input);
-  await sql.query("update account_turn_queue set state='failed',failure_reason=$1,native_prompt_id=$2", [
-    "Dispatch outcome uncertain; inspect sandbox history before resending.",
-    native,
-  ]);
+  await sql.query(
+    "update account_turn_queue set state='failed',dispatch_generation=1,failure_reason=$1,native_prompt_id=$2",
+    ["Dispatch outcome uncertain; inspect sandbox history before resending.", native],
+  );
   expect(await queue.status(caller, id, request_id)).toMatchObject({ failed: true });
   expect(await queue.publicPromptIds(caller, id, [native])).toEqual(new Map());
   await sql.query("update runtime_commands set accepted_prompt_id=$1", [native]);
+  expect(await queue.status(caller, id, request_id)).toMatchObject({ failed: true });
+  expect(await queue.publicPromptIds(caller, id, [native])).toEqual(new Map());
+  const requestId = `follow_${request_id}`;
+  const reply = {
+    epoch: "1",
+    requestId,
+    status: 200,
+    body: { version: 1, requestId, result: { promptId: native, conversationId: "history", status: "running" } },
+  };
+  await sql.query("update runtime_commands set result_enc=$1", [
+    await encryptSecret(JSON.stringify(reply), btoa("x".repeat(32))),
+  ]);
   expect(await queue.status(caller, id, request_id)).toEqual({ nativePromptId: native });
   expect(await queue.publicPromptIds(caller, id.toUpperCase(), [native])).toEqual(new Map([[native, request_id]]));
   await expect(queue.accept(caller, input)).rejects.toThrow("uncertain");

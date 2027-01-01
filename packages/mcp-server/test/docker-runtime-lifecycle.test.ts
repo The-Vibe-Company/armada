@@ -27,6 +27,7 @@ import { createRuntimeEnrolments, scopedRuntimeSql } from "../src/runtime-enrolm
 import { createRuntimeEvents } from "../src/runtime-events.ts";
 import { createRuntimeMcp } from "../src/runtime-mcp.ts";
 import { createSandboxLifecycle } from "../src/sandbox-lifecycle.ts";
+import { callSharedTool } from "../src/tool-api.ts";
 import { fixtureMachineId, pollMachineBootstrap, queueMachineCreate } from "./docker-create.fixture.ts";
 import { queueMailboxStop } from "./docker-stop.fixture.ts";
 import { useMigratedDatabase } from "./migrated-database.ts";
@@ -1084,6 +1085,7 @@ async function lostRuntimeTurn(
   initial: boolean,
   terminalFirst = false,
   late = false,
+  cancel = false,
 ) {
   const seeded = await runtimeDatabase();
 
@@ -1138,12 +1140,29 @@ async function lostRuntimeTurn(
   };
   const input = f.input();
   const next = other.input();
+  let checkpointFailed = false;
   let calls = 0;
   const execute = createTurnExecutor(createSqlData(sql), { runtimeSend: f.send });
   const worker = createJobsRunner(createJobsStore(sql, ENCRYPTION_KEY), {
     turn_dispatch: createTurnDispatchJob(sql, ENCRYPTION_KEY, async (caller, turn, claim) => {
       if (turn.id === next.id) return other.send(caller, turn, claim, { fromQueue: true });
       calls++;
+      if (cancel && calls === 1) {
+        const result = await execute(caller, turn, claim);
+        await callSharedTool(
+          {
+            ...f.context,
+            accountTurns: queue,
+            async runtimeStopCheckpoint() {
+              checkpointFailed = true;
+              throw Error("Checkpoint admission failed");
+            },
+          },
+          "stop",
+          { id },
+        ).catch(() => {});
+        return result;
+      }
       try {
         return await execute(caller, turn, claim);
       } finally {
@@ -1185,7 +1204,7 @@ async function lostRuntimeTurn(
   if (terminalFirst) f.deliverPromptEventsBeforeReply();
   else f.hold(done.promise);
   if (late) f.dropReplyOnce("prompt");
-  else f.lose();
+  else if (!cancel) f.lose();
   await queue.accept(f.caller, input);
   await run();
   const prompt = f.journal.prompts().find((p) => p.request.text === input.prompt)!;
@@ -1199,12 +1218,17 @@ async function lostRuntimeTurn(
         [id],
       )
     ).rows;
-  const accepted = { native_prompt_id: prompt.promptId, accepted_prompt_id: prompt.promptId, task_prompt_id: null };
+  if (cancel) expect(checkpointFailed).toBe(true);
+  const accepted = {
+    native_prompt_id: prompt.promptId,
+    accepted_prompt_id: prompt.promptId,
+    task_prompt_id: cancel ? prompt.promptId : null,
+  };
   expect(await receipt()).toEqual([
     {
       ...accepted,
       ...(late ? { native_prompt_id: null, accepted_prompt_id: null } : {}),
-      state: "dispatching",
+      state: cancel ? "failed" : "dispatching",
       published: false,
     },
   ]);
@@ -1383,21 +1407,107 @@ test.each([
   },
 );
 
-test("a late first ACK cannot claim a different conversation", async () => {
+test.each([true, false])("draining writer leaves a durable ACK, initial=%s", async (initial) => {
   await using resources = new AsyncDisposableStack();
-  const turn = await lostRuntimeTurn(resources, "modal", true, false, true);
+  const turn = await lostRuntimeTurn(resources, "modal", initial, false, true);
   const { sql, f, queue, input } = turn;
   await turn.expire(false);
+  await turn.observe();
   await sql.query("update jobs set attempts=8 where sandbox_id=$1 and kind='turn_dispatch'", [input.id]);
   await turn.run();
-  await sql.query("update sandboxes set conversation_ids=array['other'] where id=$1", [input.id]);
-  await f.deliverDroppedReply();
-  expect(await queue.status(f.caller, input.id, input.request_id)).toMatchObject({ failed: true });
-  expect(
-    (await sql.query("select conversation_ids,task_prompt_id from sandboxes where id=$1", [input.id])).rows,
-  ).toEqual([{ conversation_ids: ["other"], task_prompt_id: null }]);
+  const successor = f.input("second");
+  await queue.accept(f.caller, successor);
+  const native = turn.accepted.native_prompt_id;
+  const conversationId = initial ? `first_${input.request_id}` : f.first.conversationId;
+  await f.deliverDroppedReply(async (reply) => {
+    await sql.query(
+      `with acknowledged as (update runtime_commands set accepted_prompt_id=$3,result_enc=$4
+      where sandbox_id=$1 and request_id=$2 and epoch=$5 returning sandbox_id,accepted_prompt_id)
+      update account_turn_queue q set native_prompt_id=c.accepted_prompt_id::text from acknowledged c
+      where q.sandbox_id=c.sandbox_id and q.request_id=$6 and q.state='failed'`,
+      [
+        input.id,
+        reply.requestId,
+        native,
+        await encryptSecret(JSON.stringify(reply), ENCRYPTION_KEY),
+        reply.epoch,
+        input.request_id,
+      ],
+    );
+  });
+  expect(await turn.receipt()).toMatchObject([
+    { state: "failed", published: false, native_prompt_id: native, accepted_prompt_id: native },
+  ]);
+  await turn.run();
+  expect(f.starts).toHaveLength(initial ? 1 : 2);
   await turn.blocked();
+  await turn.finish();
+  await sql.query("update jobs set run_after='-infinity' where sandbox_id=$1 and state='queued'", [input.id]);
+  await turn.run();
+  expect(f.journal.prompts().filter((p) => p.request.text === successor.prompt)).toMatchObject([{ conversationId }]);
+  expect(await queue.accept(f.caller, input)).toMatchObject({ promptId: native, conversationId });
+  expect(await queue.publicPromptIds(f.caller, input.id, [native])).toEqual(new Map([[native, input.request_id]]));
+  expect(turn.calls()).toBe(2);
 });
+
+test.each(["modal", "boat"] as const)(
+  "failed %s stop admission after publication permits FIFO after idle",
+  async (provider) => {
+    await using resources = new AsyncDisposableStack();
+    const turn = await lostRuntimeTurn(resources, provider, true, false, false, true);
+    const { sql, f, queue, input, other, next } = turn;
+    await sql.query("update credentials set max_agents=2,model_limits='{}' where id=$1", [f.account.id]);
+    const successor = f.input("successor");
+    await queue.accept(f.caller, successor);
+    await turn.run();
+    expect(f.starts).toHaveLength(1);
+    await turn.finish();
+    expect(
+      (
+        await sql.query(
+          `select s.status,s.stop_requested_at,s.activity_lease_id,t.settled
+    from sandboxes s join runtime_idle_turns t on t.sandbox_id=s.id where s.id=$1 and t.prompt_id=$2`,
+          [input.id, turn.accepted.native_prompt_id],
+        )
+      ).rows,
+    ).toEqual([{ status: "ready", stop_requested_at: null, activity_lease_id: null, settled: true }]);
+    await queue.accept(other.caller, next);
+    await turn.run();
+    expect(other.starts).toHaveLength(0);
+    for (const id of [input.id, next.id]) {
+      await sql.query("update jobs set run_after='-infinity' where sandbox_id=$1 and state='queued'", [id]);
+      await turn.run();
+    }
+    expect([f.starts.length, other.starts.length]).toEqual([2, 1]);
+    await expect(queue.accept(f.caller, input)).rejects.toThrow("cancelled");
+    expect(await queue.status(f.caller, input.id, input.request_id)).toMatchObject({
+      failed: true,
+      message: "Queued prompt was cancelled.",
+    });
+  },
+);
+
+test.each([true, false])(
+  "a late first ACK cannot claim a different conversation, before exhaustion=%s",
+  async (before) => {
+    await using resources = new AsyncDisposableStack();
+    const turn = await lostRuntimeTurn(resources, "modal", true, false, true);
+    const { sql, f, queue, input } = turn;
+    await turn.expire(false);
+    await sql.query("update jobs set attempts=8 where sandbox_id=$1 and kind='turn_dispatch'", [input.id]);
+    await sql.query("update sandboxes set conversation_ids=array['other'] where id=$1", [input.id]);
+    if (before) await f.deliverDroppedReply();
+    await turn.run();
+    if (!before) await f.deliverDroppedReply();
+    await expect(queue.accept(f.caller, input)).rejects.toThrow("uncertain");
+    expect(await queue.publicPromptIds(f.caller, input.id, [turn.accepted.native_prompt_id])).toEqual(new Map());
+    expect(await queue.status(f.caller, input.id, input.request_id)).toMatchObject({ failed: true });
+    expect(
+      (await sql.query("select conversation_ids,task_prompt_id from sandboxes where id=$1", [input.id])).rows,
+    ).toEqual([{ conversation_ids: ["other"], task_prompt_id: null }]);
+    await turn.blocked();
+  },
+);
 
 test.each([
   { provider: "modal", exclusiveNativeAuth: false, atCompletion: false },

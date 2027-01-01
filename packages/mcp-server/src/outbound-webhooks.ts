@@ -7,7 +7,7 @@ import { decryptSecret, encryptSecret, type Sql } from "@armada/core/server";
 import type { CallerResult } from "./caller.ts";
 import type { Route } from "./http.ts";
 import type { Job, JobResult } from "./jobs/runner.ts";
-import { queuedPromptAliases } from "./queued-prompt-ids.ts";
+import { LATE_FOLLOWUP, type PromptMapping, queuedPromptAliases, validatedNativeId } from "./queued-prompt-ids.ts";
 import { recordTriggerAdmission } from "./request-observability.ts";
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -148,13 +148,8 @@ export function createOutboundWebhooks(
       ),
     ];
     if (!sandboxIds.length) return [...payloads];
-    const receipts = await sql.query<{
-      sandbox_id: string;
-      request_id: string;
-      native_prompt_id: string | null;
-      result_enc: Uint8Array<ArrayBuffer> | null;
-    }>(
-      `select sandbox_id::text as sandbox_id,request_id,native_prompt_id,result_enc from public.account_turn_queue
+    const receipts = await sql.query<PromptMapping>(
+      `select sandbox_id::text as sandbox_id,request_id,native_prompt_id,result_enc,${LATE_FOLLOWUP} from public.account_turn_queue q
        where sandbox_id = any($1::uuid[]) and (native_prompt_id is not null or result_enc is not null) order by sequence`,
       [sandboxIds],
     );
@@ -170,7 +165,10 @@ export function createOutboundWebhooks(
         group.filter((r) => !r.native_prompt_id && r.result_enc !== null),
         key,
       );
-      for (const r of group) if (r.native_prompt_id) aliases.set(r.native_prompt_id, r.request_id);
+      for (const r of group) {
+        const nativeId = await validatedNativeId(sql, r, key);
+        if (nativeId) aliases.set(nativeId, r.request_id);
+      }
       aliasesBySandbox.set(sandboxId, aliases);
     }
     return payloads.map((p) =>
