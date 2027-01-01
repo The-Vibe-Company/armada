@@ -7,6 +7,7 @@ import {
   type GoldenRecord,
   HARNESS_KINDS,
   type Harness,
+  isSandboxPlacementProvider,
   MACHINE_SIZES,
   type MemberRole,
   type ModalBinding,
@@ -55,6 +56,7 @@ import {
   ordinaryLaunchFingerprint,
   replayOrdinaryLaunchFailure,
 } from "../ordinary-launch-receipts.ts";
+import { runtimeBridgeProfile } from "../provider-runtime-admission.ts";
 import { isRepositoryAccessRefusal, storedRepositoryAccessMessage } from "../repository-access-refusal.ts";
 import { recordOperatorDiagnostic, recordOperatorFailure } from "../request-observability.ts";
 import { recordModalLaunchAdmission } from "../request-timing.ts";
@@ -1919,6 +1921,11 @@ export function createModalLaunchCleanupJob(sql: Sql, openMachine: OpenModalMach
   } satisfies JobKind;
 }
 
+const uniqueLaunch = `not exists (
+  select 1 from public.jobs other where other.kind='launch' and other.sandbox_id=s.id
+    and other.generation=s.lifecycle_generation and other.id<>j.id
+)`;
+
 export async function settleEnrolledBoatLaunchFailure(
   tx: Sql,
   encryptionKey: string,
@@ -1932,7 +1939,9 @@ export async function settleEnrolledBoatLaunchFailure(
      from public.sandboxes s join public.jobs j on j.sandbox_id=s.id and j.generation=s.lifecycle_generation
        and j.org_id=s.org_id and j.request_owner_id=s.owner_id and j.kind='launch'
      where s.id=$1 and s.lifecycle_generation=$2 and s.boat_runtime and s.status in ('ready','running')
-       and j.outcome ? 'boat_authority' and j.outcome #>> '{modal_machine,entry,machineId}'=s.provider_sandbox_id`,
+       and j.state in ('queued','leased','done') and ${uniqueLaunch}
+       and j.outcome ? 'boat_authority' and j.outcome #>> '{modal_machine,entry,machineId}'=s.provider_sandbox_id
+     for update of s,j`,
     [sandboxId, generation],
   );
   if (!target) return false;
@@ -1958,78 +1967,178 @@ export async function settleEnrolledBoatLaunchFailure(
   return true;
 }
 
+const cleanupPayload = z.strictObject({
+  launchJobId: z.uuid(),
+  machineId: z.string().min(1).nullable(),
+  boat: boatAuthority.optional(),
+});
+
+// WARNING: Only the commit callback runs after complete_job clears the locked delete lease in this transaction.
+export async function lockLaunchCleanupBinding(tx: Sql, job: Job, settling = false) {
+  const parsed = cleanupPayload.safeParse(job.payload);
+  if (job.kind !== "delete" || !job.lease_owner || !parsed.success) return;
+  const { launchJobId, machineId, boat } = parsed.data;
+  const { rows } = await tx.query<{
+    provider: string;
+    boat_runtime: boolean;
+    runtime_transport: string | null;
+    authority: BoatAuthority | null;
+    ownership: string;
+    key: string | null;
+    source: string | null;
+    deleted: boolean;
+  }>(
+    `select s.provider,s.boat_runtime,s.runtime_transport,
+            jsonb_build_array(s.org_id,s.owner_id,d.actor_id,d.generation,s.provider_sandbox_id,
+              g.modal_workspace,app.environment,app.app_id,app.authority_scope,app.authority_owner_id)::text as ownership,
+            source.evidence #>> '{modal_machine,key}' as key,source.evidence->'boat_authority' as authority,
+            case when s.boat_runtime and source.evidence->'boat_authority' is null then encode(j.payload_enc,'hex') end as source,
+            s.stopped_at is not null or coalesce(entry->>'phase'='deleted',false) as deleted
+     from public.sandboxes s
+     join public.jobs cleanup on cleanup.id=$2 and cleanup.org_id=s.org_id and cleanup.kind='delete'
+       and cleanup.sandbox_id=s.id and cleanup.generation=s.lifecycle_generation and cleanup.request_owner_id is null
+       and cleanup.idem_key=replace(json_build_array('internal',s.org_id,'delete',s.id,s.lifecycle_generation,'modal-launch-failure')::text,', ',',')
+     join public.jobs j on j.id=$3 and j.kind='launch' and j.sandbox_id=s.id and j.generation=s.lifecycle_generation
+       and j.org_id=s.org_id and j.request_owner_id=s.owner_id
+     left join public.durable_agent_sandboxes d on d.sandbox_id=s.id
+     left join public.durable_agents a on a.id=d.actor_id and a.org_id=d.org_id and a.org_id=s.org_id
+       and a.owner_id=s.owner_id and a.provider=s.provider::text
+     left join public.goldens g on g.id=s.golden_id and g.org_id=s.org_id and g.provider=s.provider
+     left join public.modal_server_apps app on app.org_id=s.org_id and app.app_id=g.modal_app_id
+       and app.environment=g.modal_environment
+     cross join lateral (select case when j.state='failed' then j.outcome->'evidence' else j.outcome end as evidence) source
+     cross join lateral (select source.evidence #> '{modal_machine,entry}' as entry) journal
+     where s.id=$1 and s.lifecycle_generation=$6 and s.deleted_at is null and s.stop_requested_at is null
+       and s.status='failed' and s.status_reason=$5 and ${uniqueLaunch}
+       and (d.actor_id is null or a.id is not null) and (not coalesce(entry ? 'durableVolume',false) or a.id is not null)
+       and cleanup.lease_epoch=$7 and (case when $9 then cleanup.state='done' else
+          cleanup.state='leased' and cleanup.lease_owner=$8 and cleanup.lease_until>clock_timestamp() end)
+       and ((j.state='failed' and j.outcome->>'reason'=$5 and j.outcome ? 'evidence' and not j.outcome ? 'modal_machine')
+         or (s.boat_runtime and j.state in ('queued','done') and s.provider_sandbox_id=$4 and j.outcome ? 'boat_authority'))
+       and (s.provider_sandbox_id is null or s.provider_sandbox_id=$4)
+       and (($4::text is null and source.evidence->'modal_machine' is null)
+         or (source.evidence #>> '{modal_machine,key}'<>'' and entry->>'operation'='create' and entry->>'machineId'=$4
+           and (entry->>'phase'='allocated' or (not s.boat_runtime and entry->>'phase' in ('deleting','deleted')
+             and entry->>'deleteScope'='physical-only'))))
+     for update of j`,
+    [
+      job.sandbox_id,
+      job.id,
+      launchJobId,
+      machineId,
+      MODAL_LAUNCH_FAILURE,
+      job.generation,
+      job.lease_epoch,
+      job.lease_owner,
+      settling,
+    ],
+  );
+  const [row] = rows;
+  if (rows.length !== 1 || !row || !isSandboxPlacementProvider(row.provider)) return;
+  const placement = runtimeBridgeProfile(row.provider)?.placement;
+  if (placement === "boat-runtime") {
+    if (!row.boat_runtime || !boat || (machineId && (row.key !== launchJobId || (!row.authority && !row.source))))
+      return;
+    if (row.authority && (boat.scope !== row.authority.scope || boat.backendId !== row.authority.backendId)) return;
+  } else if (
+    placement !== "dialout" ||
+    row.boat_runtime ||
+    row.runtime_transport !== "dialout" ||
+    row.authority ||
+    boat
+  )
+    return;
+  return {
+    provider: row.provider,
+    placement,
+    launchJobId,
+    machineId,
+    deleted: row.deleted,
+    ownership: row.ownership,
+    key: row.key,
+    source: row.source,
+    boat,
+  };
+}
+
 export async function runFailedModalLaunchDelete(
   sql: Sql,
   job: Job,
   context: DispatchContext,
   prepareMachine: (() => Promise<ModalMachineRuntime>) | undefined,
-  openBoat?: (authorize: () => Promise<void>) => Promise<Machine>,
+  boat?: {
+    encryptionKey: string;
+    open: (authorize: () => Promise<void>, authority: BoatAuthority) => Promise<Machine>;
+  },
 ) {
   const sandboxId = job.sandbox_id;
   const generation = Number(job.generation);
-  const payload = job.payload;
   if (
     job.kind !== "delete" ||
     !sandboxId ||
     !Number.isSafeInteger(generation) ||
     generation < 1 ||
-    !payload ||
-    typeof payload !== "object" ||
-    !("launchJobId" in payload) ||
-    typeof payload.launchJobId !== "string" ||
-    !z.uuid().safeParse(payload.launchJobId).success ||
-    !("machineId" in payload) ||
-    (payload.machineId !== null && typeof payload.machineId !== "string")
-  ) {
+    !cleanupPayload.safeParse(job.payload).success
+  )
     return { status: "fail", reason: "invalid_modal_launch_cleanup" } satisfies JobResult;
-  }
 
-  const { launchJobId, machineId } = payload;
-  const loadTarget = async (tx: Sql) => {
-    const { rows } = await tx.query<{ deleted: boolean | null }>(
-      `select launch.outcome #>> '{evidence,modal_machine,entry,phase}' = 'deleted' as deleted
-       from public.sandboxes s
-       join public.jobs cleanup on cleanup.id=$2 and cleanup.org_id=s.org_id
-       join public.jobs launch on launch.id=$3 and launch.kind='launch'
-         and launch.sandbox_id=s.id and launch.generation=s.lifecycle_generation
-         and launch.org_id=s.org_id and launch.request_owner_id=s.owner_id
-       where s.id=$1 and s.provider::text=$6 and (s.runtime_transport='dialout' or s.boat_runtime)
-         and s.status='failed' and s.deleted_at is null and s.stop_requested_at is null
-         and s.status_reason=$5 and (s.provider_sandbox_id is null or s.provider_sandbox_id=$4)
-         and (($6='boat' and launch.outcome ? 'boat_authority'
-               and launch.outcome #>> '{modal_machine,entry,machineId}'=$4)
-           or (launch.state='failed' and launch.outcome->>'reason'=$5 and (
-           ($4::text is null and launch.outcome #> '{evidence,modal_machine}' is null)
-           or (launch.outcome #>> '{evidence,modal_machine,entry,operation}'='create'
-             and (launch.outcome #>> '{evidence,modal_machine,entry,machineId}'=$4
-               or (launch.outcome #>> '{evidence,modal_machine,entry,phase}'='creating' and $4 is not null)))
-         )))`,
-      [sandboxId, job.id, launchJobId, machineId, MODAL_LAUNCH_FAILURE, openBoat ? "boat" : "modal"],
-    );
-    return rows[0];
-  };
-  const current = await withJobLease(sql, job, loadTarget);
-  if (!current) {
+  const current = await withJobLease(sql, job, (tx) => lockLaunchCleanupBinding(tx, job));
+  if (!current || current.placement !== (boat ? "boat-runtime" : "dialout"))
     return { status: "fail", reason: "modal_launch_cleanup_target_changed" } satisfies JobResult;
-  }
   context.signal.throwIfAborted();
+  const { provider, launchJobId, machineId } = current;
+  const isCurrent = async (tx: Sql, settling = false) => {
+    const target = await lockLaunchCleanupBinding(tx, job, settling);
+    return (
+      target?.provider === provider &&
+      target.launchJobId === launchJobId &&
+      target.machineId === machineId &&
+      target.ownership === current.ownership &&
+      target.key === current.key &&
+      target.source === current.source &&
+      (settling ? !current.deleted || target.deleted : !target.deleted)
+    );
+  };
   const confirmed = {
     status: "done",
-    commit: (tx) => recordFailedModalLaunchExit(tx, sandboxId, generation, openBoat ? "boat" : "modal"),
+    async commit(tx) {
+      if (!(await isCurrent(tx, true))) throw new Error("Launch cleanup source changed before settlement.");
+      await recordFailedModalLaunchExit(tx, sandboxId, generation, provider);
+    },
   } satisfies JobResult;
   if (machineId === null || current.deleted) return confirmed;
 
-  const isCurrent = async (tx: Sql) => Boolean(await loadTarget(tx));
   const mayDispatch = () => withJobLease(sql, job, async (tx) => (await isCurrent(tx)) && context.canDispatch(tx));
   const dispatchRevoked = new Error("Modal cleanup dispatch is no longer authorized.");
   const unconfirmed = { status: "fail", reason: "modal_launch_cleanup_unconfirmed" } satisfies JobResult;
   const target = { sandboxId, generation, machineId, signal: context.signal };
-  if (openBoat) {
-    const machine = await openBoat(async () => {
+  if (boat) {
+    if (!current.boat) return unconfirmed;
+    if (current.source) {
+      const source = await decryptSecret(Uint8Array.from(Buffer.from(current.source, "hex")), boat.encryptionKey);
+      const admitted = boatLaunchPayload.safeParse(JSON.parse(source));
+      if (
+        !admitted.success ||
+        admitted.data.boat.scope !== current.boat.scope ||
+        admitted.data.boat.backendId !== current.boat.backendId
+      )
+        return unconfirmed;
+    }
+    context.signal.throwIfAborted();
+    const machine = await boat.open(async () => {
       if (!(await mayDispatch())) throw dispatchRevoked;
-    });
+    }, current.boat);
+    context.signal.throwIfAborted();
     const observed = await machine.observe(target);
-    if (observed.kind === "absent" || (observed.kind === "present" && observed.phase === "stopped")) return confirmed;
+    if (observed.kind === "absent") return confirmed;
+    if (
+      observed.kind !== "present" ||
+      observed.machine.sandboxId !== sandboxId ||
+      observed.machine.generation !== generation ||
+      observed.machine.machineId !== machineId
+    )
+      return unconfirmed;
+    if (observed.phase === "stopped") return confirmed;
     if (!(await mayDispatch())) return unconfirmed;
     await machine.delete({ ...target, scope: "physical-only" });
     return confirmed;

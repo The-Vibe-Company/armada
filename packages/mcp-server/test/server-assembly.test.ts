@@ -23,14 +23,14 @@ const resumeJob = {
   },
 } satisfies ServerServices["resumeJob"];
 
-const modalCleanup = {
+const cleanup = {
   launchCleanupJob: {
     concurrency: 1,
     async run() {
       throw new Error("An empty claim must not run Modal cleanup.");
     },
   },
-} satisfies Pick<ServerServices["modal"], "launchCleanupJob">;
+} satisfies Pick<ServerServices, "launchCleanupJob">;
 
 async function scopedControl() {
   const now = () => new Date("2026-11-17T12:00:00Z");
@@ -212,7 +212,8 @@ test("server assembly preserves worker lane order and isolation", () => {
     accountTurns: {},
     runtimeMcp: { prepare: neverCall },
     langfuse: { exportJob: { concurrency: 1 } },
-    modal: { ...modalCleanup, inventoryReaper: () => ({ ...passiveLane, isolatedSweep: true }) },
+    ...cleanup,
+    modal: { inventoryReaper: () => ({ ...passiveLane, isolatedSweep: true }) },
   } as unknown as ServerServices;
 
   expect(assembleServer(services).planWorkers().description).toMatchInlineSnapshot(`
@@ -272,6 +273,7 @@ test.each(["enabled", "disabled"])(
     const providers = createProviderRegistry({});
     const lane = registeredJobs()({
       ...services,
+      ...cleanup,
       controlRoutes,
       dockerEnabled,
       control: {},
@@ -332,7 +334,7 @@ test("the shared jobs lane claims only configured job kinds", async () => {
       resumeJob,
       accountTurns: {},
       runtimeMcp: { prepare: neverCalled },
-      modal: modalCleanup,
+      ...cleanup,
       launchJob: modalRuntime ? { concurrency: 1, run: neverCalled } : undefined,
       sql: { query: async () => ({ rows: [] }) },
       jobs: {

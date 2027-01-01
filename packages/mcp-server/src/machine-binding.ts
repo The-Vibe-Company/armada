@@ -4,8 +4,14 @@ import type { DockerDurableLaunchPayload } from "./docker-durable-admission.ts";
 import type { Manifest } from "./docker-launch-placement.ts";
 import { hash } from "./durable-agents-store.ts";
 import type { LaunchResolver } from "./jobs/launch.ts";
-import { type BoatAuthority, boatLaunchPayload, modalLaunchPayload } from "./jobs/modal-launch.ts";
+import {
+  type BoatAuthority,
+  boatLaunchPayload,
+  lockLaunchCleanupBinding,
+  modalLaunchPayload,
+} from "./jobs/modal-launch.ts";
 import type { Job, JobKind, JobResult, JobStore } from "./jobs/runner.ts";
+import { withJobLease } from "./jobs/store.ts";
 import { runtimeBridgeProfile } from "./provider-runtime-admission.ts";
 
 type Placement =
@@ -220,4 +226,30 @@ export function createLaunchResolver(
     return binding.actor ? adapter?.durable : adapter?.ordinary;
   };
   return resolve;
+}
+
+// WARNING: A terminal launch has no live lease. Cleanup and stop must fence their own claims and physical generations.
+export function createLaunchCleanupJob(
+  sql: Sql,
+  jobs: Pick<JobStore, "inspect">,
+  adapters: Partial<Record<SandboxPlacementProviderId, JobKind["run"]>>,
+  options: Pick<JobKind, "concurrency" | "drain">,
+) {
+  return {
+    concurrency: options.concurrency,
+    ...(options.drain ? { drain: () => options.drain!() } : {}),
+    async run(job, context) {
+      context.signal.throwIfAborted();
+      if (!job.lease_owner) return { status: "fail", reason: "lease_lost" };
+      const binding = await withJobLease(sql, job, (tx) => lockLaunchCleanupBinding(tx, job));
+      const claim = await jobs.inspect(job, job.lease_owner);
+      context.signal.throwIfAborted();
+      if (claim === "lost" || claim === "stale")
+        return { status: "fail", reason: claim === "lost" ? "lease_lost" : "stale_generation" };
+      if (!binding) return { status: "fail", reason: "modal_launch_cleanup_target_changed" };
+      const run = adapters[binding.provider];
+      if (!run) throw new Error("Launch cleanup worker is unavailable.");
+      return run(job, context);
+    },
+  } satisfies JobKind;
 }

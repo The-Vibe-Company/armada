@@ -50,12 +50,11 @@ import { boatLaunchBinding, boatLaunchJobs } from "./jobs/boat-launch.ts";
 import { createLaunchJob } from "./jobs/launch.ts";
 import { admitModalLaunch, modalLaunchTicketGuard } from "./jobs/modal-launch.ts";
 import { createResumeJob } from "./jobs/resume.ts";
-import type { JobKind } from "./jobs/runner.ts";
 import { createJobsStore } from "./jobs/store.ts";
 import { createLangfuse } from "./langfuse.ts";
 import { configureHostLaunch, launchDockerSandbox } from "./launch-control.ts";
 import { launchCredentials } from "./launch-credentials.ts";
-import { createLaunchResolver } from "./machine-binding.ts";
+import { createLaunchCleanupJob, createLaunchResolver } from "./machine-binding.ts";
 import { createMcpHttpIntegration } from "./mcp-http-integration.ts";
 import { createMcpSandboxProviderResolver } from "./mcp-sandbox-provider.ts";
 import { createModalArtifactCache } from "./modal-artifact-cache.ts";
@@ -333,16 +332,12 @@ export async function createServerServices(
         prepareTicket: prepareLaunchTicket,
       })
     : undefined;
-  const combineGoldenJobs = (modalJob: JobKind, boatRun?: JobKind["run"]) => ({
-    ...modalJob,
-    run(job: Parameters<typeof modalJob.run>[0], context: Parameters<typeof modalJob.run>[1]) {
-      if (typeof job.payload !== "object" || job.payload === null || !("boat" in job.payload))
-        return modalJob.run(job, context);
-      if (!boatRun) throw new Error("Boat launch worker is unavailable.");
-      return boatRun(job, context);
-    },
-  });
-  const launchCleanupJob = combineGoldenJobs(modal.launchCleanupJob, boatJobs?.cleanup);
+  const launchCleanupJob = createLaunchCleanupJob(
+    sql,
+    jobs,
+    { modal: modal.launchCleanupJob.run, ...(boatJobs ? { boat: boatJobs.cleanup } : {}) },
+    modal.launchCleanupJob,
+  );
   const dockerCredentials = launchCredentials(store, config.encryptionKey, undefined, modelAuth, {
     store,
     app: githubApp,

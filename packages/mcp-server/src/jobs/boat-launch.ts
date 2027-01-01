@@ -3,13 +3,7 @@ import { createSqlVaultStore, resolveBoatKey, type Sql } from "@armada/core/serv
 import { createBoatMachine } from "@armada/provider-boat";
 import { createObservedBoatProvider } from "../observed-boat.ts";
 import type { RuntimeConfigurationTarget } from "../runtime-configuration.ts";
-import {
-  type BoatAuthority,
-  boatAuthority,
-  boatLaunchPayload,
-  runFailedModalLaunchDelete,
-  runModalLaunch,
-} from "./modal-launch.ts";
+import { type BoatAuthority, boatLaunchPayload, runFailedModalLaunchDelete, runModalLaunch } from "./modal-launch.ts";
 import type { Job, JobContext } from "./runner.ts";
 
 export const boatLaunchBinding = `select l.generation,l.outcome->'boat_authority' as authority from public.jobs l
@@ -82,16 +76,18 @@ export function boatLaunchJobs(options: {
       return runModalLaunch(sql, encryptionKey, job, context, prepare, "boat");
     },
     cleanup(job: Job, context: JobContext) {
-      return runFailedModalLaunchDelete(sql, job, context, undefined, async (authorize) => {
-        const authority = boatAuthority.parse((job.payload as { boat?: unknown }).boat);
-        const binding = await placement(job, authority);
-        return binding.machine(
-          async () => null,
-          async () => {
-            if (!(await binding.current())) throw new Error("Boat cleanup authority changed.");
-            await authorize();
-          },
-        );
+      return runFailedModalLaunchDelete(sql, job, context, undefined, {
+        encryptionKey,
+        open: async (authorize, authority) => {
+          const binding = await placement(job, authority);
+          return binding.machine(
+            async () => null,
+            async () => {
+              if (!(await binding.current())) throw new Error("Boat cleanup authority changed.");
+              await authorize();
+            },
+          );
+        },
       });
     },
   };
