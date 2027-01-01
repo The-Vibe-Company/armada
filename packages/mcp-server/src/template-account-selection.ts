@@ -103,6 +103,7 @@ export async function selectTemplateAccount(
   };
   const confirmations: ConfirmCapacity[] = [];
   let pending = false;
+  let needsRecount = false;
   const select = async (inspect?: RecoverTemplateCapacity) => {
     const available = new Map(candidates);
     const choose = () => chooseTemplateAccount(harness, definition.model, steps, { ...facts, candidates: available });
@@ -120,6 +121,7 @@ export async function selectTemplateAccount(
         break;
       } catch (error) {
         if (!(error instanceof AccountCapacityRefusal)) throw error;
+        if (inspect) needsRecount = true;
         const candidate = available.get(credentialId)!;
         available.set(credentialId, { ...candidate, fullModels: new Set([...(candidate.fullModels ?? []), model]) });
         decision = choose();
@@ -131,10 +133,13 @@ export async function selectTemplateAccount(
   for (const confirm of confirmations) {
     if (decision.kind !== "refuse" || pending) break;
     const result = await confirm();
+    needsRecount = !result;
     if (!result) continue;
     pending = result.pending;
     decision = await select();
   }
+  // WARNING: A concurrent ACK can release capacity between the count and an empty hold lookup.
+  if (decision.kind === "refuse" && !pending && needsRecount) decision = await select();
   if (decision.kind === "account") return { index: decision.skips.length, ...decision };
   if (pending || decision.kind === "wait")
     throw new AccountCapacityRefusal("account_full", "Waiting for a template account slot.");

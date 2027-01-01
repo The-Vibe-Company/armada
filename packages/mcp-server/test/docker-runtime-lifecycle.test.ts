@@ -2046,20 +2046,17 @@ test("cross-sandbox FIFO skips recovery for an uncontested different model", asy
   ).toEqual([{ dispatch_generation: "1" }]);
 });
 
-test.each([false, true])(
-  "cross-sandbox FIFO cannot borrow a second owner's authority after revocation, template=%s",
-  async (template) => {
-    await using resources = new AsyncDisposableStack();
-    const turn = await onlyOtherWaiting(resources, false, false, null, template);
-    const { sql, f, input, other } = turn;
-    await persistDrainingAck(f, input, turn.accepted.native_prompt_id);
-    await turn.finish();
-    await sql.query("delete from members where org_id=$1 and user_id=$2", [f.people.org, f.people.owner]);
-    await turn.retry();
-    expect(other.starts).toHaveLength(0);
-    expect(await turn.receipt()).toMatchObject([{ state: "failed", published: false }]);
-  },
-);
+test.each([false, true])("cross-sandbox FIFO respects owner revocation, template=%s", async (template) => {
+  await using resources = new AsyncDisposableStack();
+  const turn = await onlyOtherWaiting(resources, false, false, null, template);
+  const { sql, f, input, other } = turn;
+  await persistDrainingAck(f, input, turn.accepted.native_prompt_id);
+  await turn.finish();
+  await sql.query("delete from members where org_id=$1 and user_id=$2", [f.people.org, f.people.owner]);
+  await turn.retry();
+  expect(other.starts).toHaveLength(0);
+  expect(await turn.receipt()).toMatchObject([{ state: "failed", published: false }]);
+});
 
 const holdLock = "for update of s,q nowait";
 function withHoldLocks(sql: Sql, lock: (tx: Sql, text: string, params: unknown[]) => Promise<{ rows: unknown[] }>) {
@@ -2225,30 +2222,50 @@ test("cross-sandbox FIFO starts the available middle step despite a held predece
   ]);
 });
 
-test.each(["ordinary", "valid tail", "unreadable only", "late valid head"] as const)(
+test.each(["ordinary", "valid tail", "unreadable only", "late valid head", "ACK replay"] as const)(
   "cross-sandbox FIFO bounds inspection with %s",
   async (mode) => {
     await using resources = new AsyncDisposableStack();
-    const turn = await onlyOtherWaiting(resources, false, false, 1, false, mode === "ordinary");
+    const replay = mode === "ACK replay";
+    const turn = await onlyOtherWaiting(resources, false, false, replay ? null : 1, false, mode === "ordinary");
     const { sql, f, input, other } = turn;
     await persistDrainingAck(f, input, turn.accepted.native_prompt_id);
     await turn.finish();
-    await sql.query("update credentials set max_agents=2 where id=$1", [f.account.id]);
+    await sql.query("update credentials set max_agents=$2 where id=$1", [f.account.id, replay ? 1 : 2]);
     const template = mode === "ordinary" ? undefined : await configureTemplateTurn(other);
     await template?.quota(50);
-    await unreadableHolds(resources, await turn.open(false), mode === "valid tail" || mode === "ordinary" ? 4 : 1);
-    if (mode === "late valid head") {
+    if (!replay)
+      await unreadableHolds(resources, await turn.open(false), mode === "valid tail" || mode === "ordinary" ? 4 : 1);
+    if (mode === "late valid head" || replay) {
       await sql.query("update jobs set run_after='-infinity' where sandbox_id=$1 and state='queued'", [turn.next.id]);
       const claim = await template!.claim();
       expect(claim.job.lease_epoch).toBe("2");
-      const before = turn.inspections();
-      const admitted = await admitClaimedAccountTurn(sql, claim, Date.now, {
-        key: ENCRYPTION_KEY,
-        signal: new AbortController().signal,
-      });
-      expect(admitted?.entry.request_id).toBe(turn.next.request_id);
-      expect(turn.inspections() - before).toBe(2);
-      expect(await turn.receipt()).toMatchObject([{ state: "admitted", published: true }]);
+      const signal = new AbortController().signal;
+      if (replay) {
+        expect(f.caller.userId).not.toBe(other.caller.userId);
+        let replays = 0;
+        const raced = withHoldLocks(sql, async (tx, text, params) => {
+          const authority = createRuntimeEnrolments({ ...tx, transaction: (work) => work(tx) }, ENCRYPTION_KEY);
+          const bridge = createRuntimeCommands(authority, ENCRYPTION_KEY);
+          await f.deliverDroppedReply((reply) => bridge.complete(f.active.runtimeToken, f.active.epoch, reply));
+          replays++;
+          const holds = await tx.query(text, params);
+          expect(holds.rows).toHaveLength(0);
+          return holds;
+        });
+        const result = await waiterDispatch(raced, other).run(claim.job, { ...claim, signal });
+        expect(await template!.jobs.complete(claim.job, claim.worker, result)).toBeTrue();
+        expect(replays).toBe(1);
+      } else {
+        const before = turn.inspections();
+        const admitted = await admitClaimedAccountTurn(sql, claim, Date.now, { key: ENCRYPTION_KEY, signal });
+        expect(admitted?.entry.request_id).toBe(turn.next.request_id);
+        expect(turn.inspections() - before).toBe(2);
+      }
+      expect(await turn.receipt()).toMatchObject([
+        { state: "admitted", published: true, native_prompt_id: turn.accepted.native_prompt_id },
+      ]);
+      if (replay) expect(other.starts).toHaveLength(1);
       return;
     }
     await sql.query("update account_turn_queue set sequence=default where sandbox_id=$1", [input.id]);
