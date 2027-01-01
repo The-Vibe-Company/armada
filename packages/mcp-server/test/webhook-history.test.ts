@@ -94,7 +94,7 @@ async function fixture() {
     return (await store.claim("webhook", people.admin, 30, 1))!;
   }
   const store = createJobsStore(sql, ENCRYPTION_KEY);
-  return { sql, endpoint, request, native, list, listing, delivery, enqueue, people, claim, store };
+  return { sql, endpoint, request, native, list, listing, delivery, enqueue, people, claim, store, reply };
 }
 
 async function legacySweep(sql: Sql) {
@@ -214,8 +214,7 @@ test("a stale generation cannot establish a retained alias", async () => {
 
 const context = { signal: new AbortController().signal, canDispatch: async () => true };
 
-test("a cancelled turn keeps the same delivery and public identity on retry across expiry", async () => {
-  const { sql, people, listing, delivery, request, claim, store } = await fixture();
+function retryWorker({ sql, claim, store, people }: Awaited<ReturnType<typeof fixture>>) {
   const sent: unknown[] = [];
   const worker = createOutboundWebhooks(sql, ENCRYPTION_KEY, "https://armada.example", {
     now: () => now.getTime(),
@@ -231,6 +230,13 @@ test("a cancelled turn keeps the same delivery and public identity on retry acro
     expect(await store.complete(job, people.admin, result)).toBeTrue();
     return result.status;
   }
+  return { attempt, sent };
+}
+
+test("a cancelled turn keeps the same delivery and public identity on retry across expiry", async () => {
+  const turn = await fixture();
+  const { sql, listing, delivery, request } = turn;
+  const { attempt, sent } = retryWorker(turn);
   expect(await attempt()).toBe("retry");
   expect(await currentSweep(sql)).toBe(1);
   expect(await attempt()).toBe("done");
@@ -361,4 +367,164 @@ test("repeated deliveries load each fallback receipt once", async () => {
     if (rows) expect(rows.filter((row) => (row as PromptMapping).result_enc)).toHaveLength(2);
   });
   expect((await listing(undefined, counted)).map((row) => row[1])).toEqual([request, request]);
+});
+
+async function addSibling(sql: Sql, stale: boolean) {
+  await sql.query(
+    `insert into runtime_commands(sandbox_id,request_id,epoch,request_enc)
+     select sandbox_id,'docker_prompt_'||substr(request_id,8),epoch+$1::int,request_enc from runtime_commands`,
+    [stale ? 1 : 0],
+  );
+}
+
+async function removeCommand(sql: Sql, prefix: string) {
+  const { rows } = await sql.query("delete from runtime_commands where starts_with(request_id,$1) returning 1", [
+    prefix,
+  ]);
+  expect(rows).toHaveLength(1);
+}
+
+for (const evidence of ["stale", "ambiguous"]) {
+  test.each(["follow_", "docker_prompt_"])(
+    `partial legacy sweep with ${evidence} sibling removes %s first`,
+    async (first) => {
+      const turn = await fixture();
+      const { sql, listing, request, native, delivery } = turn;
+      await addSibling(sql, evidence === "stale");
+      const expected = [[delivery, evidence === "stale" ? request : native]];
+      const before = await listing();
+      await removeCommand(sql, first);
+      const between = await listing();
+      const { attempt, sent } = retryWorker(turn);
+      expect(await attempt()).toBe("retry");
+      await removeCommand(sql, first === "follow_" ? "docker_prompt_" : "follow_");
+      expect(await attempt()).toBe("done");
+      expect([before, between, await listing()]).toEqual([expected, expected, expected]);
+      expect(sent).toEqual([...expected, ...expected]);
+    },
+  );
+}
+
+test.each(["stale", "ambiguous"])(
+  "current cleanup after a partial legacy sweep with a %s sibling",
+  async (evidence) => {
+    const { sql, listing, request, native, delivery } = await fixture();
+    const stale = evidence === "stale";
+    await addSibling(sql, stale);
+    const expected = [[delivery, stale ? request : native]];
+    expect(await listing()).toEqual(expected);
+    await removeCommand(sql, stale ? "follow_" : "docker_prompt_");
+    expect(await currentSweep(sql)).toBe(1);
+    expect(await listing()).toEqual(expected);
+  },
+);
+
+test("a late first reply supersedes ambiguity until the delivery expires", async () => {
+  const { sql, listing, request, native, delivery, reply } = await fixture();
+  await sql.query("update runtime_commands set result_enc=null,accepted_prompt_id=null");
+  await addSibling(sql, false);
+  expect(await listing()).toEqual([[delivery, native]]);
+  await removeCommand(sql, "docker_prompt_");
+  expect(await listing()).toEqual([[delivery, native]]);
+  await sql.query("update runtime_commands set result_enc=$1,accepted_prompt_id=$2", [reply, native]);
+  expect(await listing()).toEqual([[delivery, request]]);
+  expect(await currentSweep(sql)).toBe(1);
+  expect(await listing()).toEqual([[delivery, request]]);
+  expect(await pruneCompletedWebhookDeliveries(sql, now)).toBe(1);
+  expect(await listing()).toEqual([]);
+});
+
+test("a replay stays rejected until replacement command evidence proves the public ID again", async () => {
+  const { sql, listing, request, native, delivery } = await fixture();
+  expect(await listing()).toEqual([[delivery, request]]);
+  await addSibling(sql, false);
+  expect(await listing()).toEqual([[delivery, native]]);
+  await removeCommand(sql, "docker_prompt_");
+  await sql.query("update runtime_commands set result_enc=result_enc");
+  expect(await listing()).toEqual([[delivery, native]]);
+  await sql.query(`with previous as (delete from runtime_commands returning *)
+    insert into runtime_commands(sandbox_id,request_id,epoch,request_enc,result_enc,accepted_prompt_id)
+    select sandbox_id,request_id,epoch,request_enc,result_enc,accepted_prompt_id from previous`);
+  expect(await listing()).toEqual([[delivery, request]]);
+  expect(await legacySweep(sql)).toBe(1);
+  expect(await listing()).toEqual([[delivery, request]]);
+});
+
+test.each(["epoch", "owner", "sibling"])("a changed %s invalidates a stale-only remainder", async (change) => {
+  const { sql, listing, request, native, delivery, people } = await fixture();
+  await addSibling(sql, true);
+  expect(await listing()).toEqual([[delivery, request]]);
+  await removeCommand(sql, "follow_");
+  if (change === "epoch") await sql.query("update runtime_enrolments set epoch=3");
+  if (change === "owner") await sql.query("update account_turn_queue set owner_id=$1", [people.member]);
+  if (change === "sibling") await sql.query("update runtime_commands set epoch=3");
+  expect(await listing()).toEqual([[delivery, native]]);
+  expect(await legacySweep(sql)).toBe(1);
+  expect(await listing()).toEqual([[delivery, native]]);
+});
+
+test.each(["stale", "ambiguous"])(
+  "cleanup keeps the observed %s decision private to one endpoint",
+  async (evidence) => {
+    const { sql, endpoint, enqueue, listing, request, native, delivery } = await fixture();
+    const stale = evidence === "stale";
+    await addSibling(sql, stale);
+    const original = [delivery, stale ? request : native];
+    expect(await listing()).toEqual([original]);
+    await removeCommand(sql, stale ? "follow_" : "docker_prompt_");
+    await endpoint();
+    await enqueue();
+    expect(await currentSweep(sql)).toBe(1);
+    const both = await listing();
+    expect(both).toContainEqual(original);
+    expect(both.filter(([id]) => id !== delivery).map((row) => row[1])).toEqual([stale ? native : request]);
+  },
+);
+
+test("a delayed confirmation cannot overwrite ambiguity after both insertion and removal", async () => {
+  const { sql, list, listing, delivery, native } = await fixture();
+  const racing = intercept(sql, async (write, rows) => {
+    if (!write || rows) return;
+    await addSibling(sql, false);
+    expect(await listing()).toEqual([[delivery, native]]);
+    await removeCommand(sql, "docker_prompt_");
+  });
+  expect((await list(undefined, racing))?.status).toBe(503);
+  expect(await listing()).toEqual([[delivery, native]]);
+});
+
+test("a replaced job cannot reserve an attempt using a retained decision", async () => {
+  const { sql, listing, claim, request, delivery } = await fixture();
+  await addSibling(sql, true);
+  expect(await listing()).toEqual([[delivery, request]]);
+  await removeCommand(sql, "follow_");
+  const job = await claim();
+  await sql.query("update jobs set lease_epoch=lease_epoch+1 where id=$1", [delivery]);
+  let sent = 0;
+  const worker = createOutboundWebhooks(sql, ENCRYPTION_KEY, "https://armada.example", {
+    now: () => now.getTime(),
+    send: async () => ++sent,
+  });
+  expect(await worker.run(job, context)).toEqual({ status: "fail", reason: "dispatch_unavailable" });
+  expect(sent).toBe(0);
+  expect((await sql.query("select attempts from outbound_webhook_deliveries")).rows).toEqual([{ attempts: 0 }]);
+});
+
+test("cleanup cannot retain a stale-only confirmation across a concurrent command", async () => {
+  const { sql, listing, delivery, request } = await fixture();
+  await addSibling(sql, true);
+  expect(await listing()).toEqual([[delivery, request]]);
+  await removeCommand(sql, "follow_");
+  const prune = sql.transaction!((tx) =>
+    currentSweep(
+      intercept(tx, async (write, rows) => {
+        if (!write || rows) return;
+        await tx.query(`insert into runtime_commands(sandbox_id,request_id,epoch,request_enc)
+      select sandbox_id,'follow_'||request_id::text,1,input_enc from account_turn_queue`);
+      }),
+    ),
+  );
+  await expect(prune).rejects.toThrow("Webhook evidence changed.");
+  expect((await sql.query("select epoch::int from runtime_commands")).rows).toEqual([{ epoch: 2 }]);
+  expect(await listing()).toEqual([[delivery, request]]);
 });

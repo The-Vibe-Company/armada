@@ -134,51 +134,85 @@ export async function enqueueDurableActorWebhook(sql: Sql, orgId: string, actorI
   for (const row of rows) recordTriggerAdmission(sql, row.id);
 }
 
-const aliasTuple = `jsonb_build_array(d.id,q.org_id,q.owner_id,q.sandbox_id,q.request_id,q.native_prompt_id,q.queued_generation)`;
-export const TURN_VERSION = "row(q.xmin,q.ctid,s.xmin,s.ctid)::text";
-const proofVersion = `row(${TURN_VERSION},c.xmin,c.ctid,e.xmin,e.ctid,proof.unambiguous,d.endpoint_id)::text`;
-const proofJoins = `${DELIVERY_PROOF}
-  left join public.runtime_commands c on c.sandbox_id=q.sandbox_id and c.request_id=proof.command_id
-  left join public.runtime_enrolments e on e.sandbox_id=q.sandbox_id`;
+const aliasTuple = `jsonb_build_array(d.id,q.org_id,q.owner_id,q.sandbox_id,q.request_id,q.native_prompt_id,
+  q.queued_generation,q.sequence,e.epoch,e.lifecycle_generation)`;
+export const TURN_VERSION = "row(q.xmin,q.ctid,s.xmin,s.ctid,e.xmin,e.ctid)::text";
+const proofVersion = `row(${TURN_VERSION},history.versions,proof.unambiguous,d.endpoint_id)::text`;
+
+export const WEBHOOK_EVIDENCE = `${DELIVERY_PROOF}
+  left join public.runtime_enrolments e on e.sandbox_id=q.sandbox_id
+  cross join lateral (
+    select jsonb_object_agg(c.sequence::text,row(c.epoch,c.result_enc is not null,
+      c.accepted_prompt_id::text is not distinct from q.native_prompt_id,
+      proof.unambiguous is false or c.request_id is not distinct from proof.command_id)::text) as observed,
+      string_agg(row(c.xmin,c.ctid)::text,',' order by c.sequence) as versions
+    from public.runtime_commands c where ${FOLLOWUP_COMMAND}
+  ) history`;
+
+const scoped = `d.confirmed_prompt_alias->'scope'=${aliasTuple}`;
+const confirmed = `(${scoped} and d.confirmed_prompt_alias->'accepted'='true'::jsonb)`;
+
+function preservesDecision(observed: string, unambiguous: string) {
+  return `coalesce((${scoped}
+    and d.confirmed_prompt_alias->'commands' @> ${observed}
+    and d.confirmed_prompt_alias->'commands' <> ${observed}
+    and ((${unambiguous} is null and d.confirmed_prompt_alias->'accepted'='true'::jsonb)
+      or (${unambiguous} is true and d.confirmed_prompt_alias->'accepted'='false'::jsonb))),false)`;
+}
 
 type Decision = Pick<PromptMapping, "sandbox_id" | "request_id"> & {
   native_prompt_id: string;
   version: string;
   accepted: boolean;
+  observed: Record<string, string>;
+  unambiguous: boolean | null;
   delivery_id?: string;
 };
 
 export async function recordWebhookDecisions(tx: Sql, decisions: Decision[], job?: Job) {
-  if (!decisions.length) return;
+  const retained = new Set<string>();
+  if (!decisions.length) return retained;
   const projecting = decisions[0]?.delivery_id !== undefined;
+  const keep = preservesDecision("a.observed", "a.unambiguous");
   const valid = projecting
-    ? `proof.late_followup and a.version=${proofVersion}`
-    : `a.version=${TURN_VERSION} and (not a.accepted or not exists(select 1 from public.runtime_commands c where ${FOLLOWUP_COMMAND}))`;
+    ? `proof.late_followup and not ${keep} and a.version=${proofVersion}`
+    : `a.version=${TURN_VERSION} and (not (a.accepted or ${keep})
+        or not exists(select 1 from public.runtime_commands c where ${FOLLOWUP_COMMAND}))`;
   const statement = `with targets as materialized (
-       select d.id,d.ctid as tid,d.endpoint_id,case when a.accepted then ${aliasTuple} end as alias,
+       select d.id,d.ctid as tid,d.endpoint_id,q.sandbox_id,q.request_id,
+         case when ${keep} then d.confirmed_prompt_alias
+           when a.accepted or a.unambiguous is false then jsonb_build_object(
+             'scope',${aliasTuple},'accepted',a.accepted,'commands',a.observed) end as alias,
          q.result_enc is not null and a.accepted as published,(${UNPUBLISHED_FOLLOWUP} and ${valid}) as valid
        from jsonb_to_recordset($1::jsonb) as a(sandbox_id uuid,request_id uuid,native_prompt_id text,
-         version text,accepted boolean,delivery_id uuid)
+         version text,accepted boolean,delivery_id uuid,observed jsonb,unambiguous boolean)
        join public.account_turn_queue q using(sandbox_id,request_id,native_prompt_id)
        join public.sandboxes s on s.id=q.sandbox_id and s.owner_id=q.owner_id and s.org_id=q.org_id
        join public.outbound_webhook_endpoints endpoint on endpoint.org_id=q.org_id
        join public.outbound_webhook_deliveries d on d.endpoint_id=endpoint.id and d.payload->>'sandboxId'=a.sandbox_id::text
          and d.payload->>'promptId'=a.native_prompt_id and (a.delivery_id is null or d.id=a.delivery_id)
-       ${projecting ? proofJoins : ""}
+       ${projecting ? WEBHOOK_EVIDENCE : "left join public.runtime_enrolments e on e.sandbox_id=q.sandbox_id"}
        where $2::bigint is null or exists(select 1 from public.jobs j where j.id=d.id and j.org_id=q.org_id
          and j.kind='webhook' and j.state='leased' and j.lease_epoch=$2 and j.lease_owner=$3 and j.lease_until>clock_timestamp())
      ), updated as (
        update public.outbound_webhook_deliveries d set confirmed_prompt_alias=t.alias from targets t
        where t.valid and d.id=t.id and d.endpoint_id=t.endpoint_id and d.ctid=t.tid
        returning d.id
-     ) select t.published or u.id is not null as applied,t.valid and u.id is null as contested
+     ) select t.sandbox_id,t.request_id,coalesce(t.alias->'accepted'='true'::jsonb,false) as accepted,
+         t.published or u.id is not null as applied,t.valid and u.id is null as contested
        from targets t left join updated u using(id)`;
   const args = [JSON.stringify(decisions), job?.lease_epoch ?? null, job?.lease_owner ?? null];
-  const apply = () => tx.query<{ applied: boolean; contested: boolean }>(statement, args);
+  const apply = () =>
+    tx.query<Pick<Decision, "sandbox_id" | "request_id" | "accepted"> & { applied: boolean; contested: boolean }>(
+      statement,
+      args,
+    );
   const initial = await apply();
   const result = projecting && initial.rows.some((r) => r.contested) ? await apply() : initial;
   if ((projecting && result.rows.length !== decisions.length) || result.rows.some((r) => !r.applied))
     throw Error("Webhook evidence changed.");
+  for (const row of result.rows) if (row.accepted) retained.add(`${row.sandbox_id}:${row.request_id}`);
+  return retained;
 }
 
 export function createOutboundWebhooks(
@@ -190,7 +224,13 @@ export function createOutboundWebhooks(
   async function project(org: string, endpoint: string | null, job?: Job) {
     type Delivery = { id: string; payload: Record<string, unknown> };
     type Times = { created_at: Date; delivered_at: Date | null; next_attempt_at: Date };
-    type Projection = { delivery: Delivery; version: string; confirmed: boolean; unproven: boolean };
+    type Projection = Pick<Decision, "version" | "observed"> & {
+      delivery: Delivery;
+      confirmed: boolean;
+      unproven: boolean;
+      preserved: boolean;
+      unchanged: boolean;
+    };
     const { rows } = await sql.query<PromptMapping & Times & Projection>(
       `with page as (
         select d.id,d.endpoint_id,d.payload,d.attempts,d.next_attempt_at,d.delivered_at,d.last_status,d.created_at
@@ -199,7 +239,9 @@ export function createOutboundWebhooks(
         order by d.created_at desc,d.id desc limit 100
       )
       select to_jsonb(page) as delivery,page.created_at,page.delivered_at,page.next_attempt_at,q.sandbox_id,q.request_id,q.native_prompt_id,q.result_enc,proof.*,
-        ${proofVersion} as version,coalesce(d.confirmed_prompt_alias=${aliasTuple},false) as confirmed,
+        ${proofVersion} as version,history.observed,coalesce(${confirmed},false) as confirmed,
+        ${preservesDecision("history.observed", "proof.unambiguous")} as preserved,
+        d.confirmed_prompt_alias->'commands'=history.observed as unchanged,
         (${UNPUBLISHED_FOLLOWUP} and proof.late_followup is null and not exists(
           select 1 from public.runtime_resumes r where r.sandbox_id=q.sandbox_id and r.request_id=q.request_id
             and r.receipt->>'promptId'=q.native_prompt_id)) as unproven
@@ -209,7 +251,7 @@ export function createOutboundWebhooks(
         and page.payload->>'promptId' is not null
         and (q.native_prompt_id=page.payload->>'promptId' or (q.native_prompt_id is null and q.result_enc is not null
           and page.id=(select p.id from page p where p.payload->>'sandboxId'=s.id::text and p.payload->>'promptId' is not null limit 1)))
-      ${proofJoins}
+      ${WEBHOOK_EVIDENCE}
       order by page.created_at desc,page.id desc,q.sequence`,
       [org, endpoint, job?.id ?? null],
     );
@@ -227,10 +269,22 @@ export function createOutboundWebhooks(
         const native = native_prompt_id ?? (await queuedPromptAliases([r], key)).keys().next().value;
         if (native) published.set(`${sandbox_id}:${native}`, request_id);
       } else if (native_prompt_id) {
-        const accepted = r.unproven ? r.confirmed : !!(await validatedNativeId(r, key, key ? "prune" : "read"));
+        const accepted =
+          r.unproven || (r.late_followup && r.preserved && key)
+            ? r.confirmed
+            : !!(await validatedNativeId(r, key, key ? "prune" : "read"));
         if (accepted) aliases.set(id, request_id);
-        if (r.late_followup && key && (!accepted || !r.confirmed))
-          decisions.push({ delivery_id: id, sandbox_id, request_id, native_prompt_id, version, accepted });
+        if (r.late_followup && key && !r.preserved && (!accepted || !r.confirmed || !r.unchanged))
+          decisions.push({
+            delivery_id: id,
+            sandbox_id,
+            request_id,
+            native_prompt_id,
+            version,
+            accepted,
+            observed: r.observed,
+            unambiguous: r.unambiguous,
+          });
       }
     }
     if (decisions.length) {
