@@ -61,7 +61,7 @@ afterEach(() => {
   /* oxlint-enable landmines-testing/no-test-doubles */
 });
 
-function installDom(responder: (input: RequestInfo | URL) => Promise<Response>, innerWidth = 1280) {
+function installDom(responder: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>, innerWidth = 1280) {
   const windowEvents = new EventTarget();
   const documentEvents = new EventTarget();
   const fakeDocument = Object.assign(documentEvents, {
@@ -830,9 +830,8 @@ test("SandboxChat connects SSE cursor=tail in parallel with history, stitches bu
   }
 });
 
-test("SandboxChat runs a catch-up read when a cursor=tail stream opens after history already synced", async () => {
-  const sandboxId = "44444444-4444-4444-8444-444444444444";
-  const streams: Array<{ onopen?: () => void }> = [];
+function installChatStreams() {
+  const streams: FakeEventSource[] = [];
   class FakeEventSource {
     onopen?: () => void;
     onerror?: () => void;
@@ -842,6 +841,15 @@ test("SandboxChat runs a catch-up read when a cursor=tail stream opens after his
     }
     close() {}
   }
+  /* oxlint-disable landmines-testing/no-test-doubles -- Supply deterministic EventSource for mounted conversation reads. */
+  globalThis.EventSource = FakeEventSource as unknown as typeof EventSource;
+  /* oxlint-enable landmines-testing/no-test-doubles */
+
+  return streams;
+}
+
+test("SandboxChat runs a catch-up read when a cursor=tail stream opens after history already synced", async () => {
+  const sandboxId = "44444444-4444-4444-8444-444444444444";
   const fetchedUrls: string[] = [];
   installDom(async (input) => {
     fetchedUrls.push(String(input));
@@ -858,10 +866,7 @@ test("SandboxChat runs a catch-up read when a cursor=tail stream opens after his
           : [],
     });
   });
-  /* oxlint-disable landmines-testing/no-test-doubles -- Supply deterministic EventSource for tail-open catch-up verification. */
-  globalThis.EventSource = FakeEventSource as unknown as typeof EventSource;
-  /* oxlint-enable landmines-testing/no-test-doubles */
-
+  const streams = installChatStreams();
   let renderer!: ReactTestRenderer;
   try {
     await act(async () => {
@@ -946,6 +951,217 @@ test("SandboxChat reuses an uncertain send key only for an identical explicit re
     expect(sentKeys).toHaveLength(4);
     expect(sentKeys[3]).not.toBe(sentKeys[2]);
     await act(async () => resolveSend(unknown));
+  } finally {
+    mock.restore();
+    await act(async () => renderer?.unmount());
+  }
+});
+
+const replaySandbox = "33333333-3333-4333-8333-333333333333";
+
+function promptEvent(promptId: string, status = "running") {
+  return { id: "ev-1", at: 1, kind: "prompt", text: "Continue", status, promptId, conversationId: "c1" };
+}
+
+function replayComposer(renderer: ReactTestRenderer) {
+  const field = () => renderer.root.findByType("textarea").props;
+  return {
+    field,
+    edit: (value: string) => act(async () => field().onChange({ target: { value } })),
+    send: () =>
+      act(async () => {
+        const button = renderer.root
+          .findAllByType("button")
+          .find(({ props }) => props["aria-label"] === "Send as new turn" || props.title?.startsWith("Send ·"));
+        expect(button!.props.disabled).toBe(false);
+        button!.props.onClick();
+      }),
+  };
+}
+
+test.each(["running", "finished"] as const)(
+  "SandboxChat admits independent repeats after %s history even when the action reply is lost",
+  async (status) => {
+    const keys: string[] = [];
+    const jobs = new Set<string>();
+    const delayed = Promise.withResolvers<Response>();
+    let events: unknown[] = [];
+    const { documentEvents } = installDom(async (input, init) => {
+      if (!String(input).endsWith("/sandbox/send"))
+        return Response.json({ status: "ready", events, backward: true, hasMore: false });
+      const { request_id, id } = JSON.parse(String(init?.body));
+      keys.push(request_id);
+      if (keys.length === 5) return Response.json({ error: "temporarily_unavailable" }, { status: 503 });
+      jobs.add(request_id);
+      if (keys.length === 1) return new Response("{", { status: 202 });
+      if (keys.length === 2) return delayed.promise;
+      if (keys.length === 3) throw new TypeError("lost reply");
+      return Response.json({ id, requestId: request_id, promptId: "native", conversationId: "c1", status: "queued" });
+    });
+    const history = (page: unknown[]) =>
+      act(async () => {
+        events = page;
+        documentEvents.dispatchEvent(new Event("visibilitychange"));
+      });
+    const sendAction = sandboxActions.sendToSandbox;
+    /* oxlint-disable landmines-testing/no-test-doubles -- Supply the hidden sandbox input and viewer context for the real action in the DOM-free renderer. */
+    spyOn(sandboxActions, "sendToSandbox").mockImplementation((prev, data) => {
+      data.set("sandbox", replaySandbox);
+      return sendAction(prev, data);
+    });
+    spyOn(viewer, "requireViewer").mockResolvedValue({ id: "owner", email: "owner@example.test", token: "viewer" });
+    spyOn(env, "mcpUrl").mockReturnValue("https://dashboard.test");
+    spyOn(supabase, "createClient").mockResolvedValue({} as supabase.Supabase);
+    spyOn(sandboxesData, "getSandbox").mockResolvedValue({
+      id: replaySandbox,
+      owner_id: "owner",
+      provider: "docker",
+      durableBacking: "ordinary",
+    } as sandboxesData.SandboxDetail);
+    /* oxlint-enable landmines-testing/no-test-doubles */
+    let renderer!: ReactTestRenderer;
+    try {
+      await act(async () => {
+        renderer = mountChat(replaySandbox, "ready", router, (el) => (el.type === "form" ? {} : null));
+      });
+      const { edit, field, send } = replayComposer(renderer);
+      await edit("Continue");
+      await send();
+      expect(keys).toHaveLength(1);
+      const first = keys[0]!;
+      expect(first).toMatch(/^[0-9a-f-]{36}$/);
+      expect(field().value).toBe("");
+      await history([promptEvent("native"), { ...promptEvent(first), id: "other", kind: "steer" }]);
+      await edit("Continue");
+      await send();
+      expect(keys).toEqual([first, first]);
+      expect(jobs.size).toBe(1);
+      await edit("Next draft");
+      const matching = promptEvent(first, status);
+      if (status === "finished") await act(async () => delayed.resolve(new Response("", { status: 502 })));
+      await history([
+        matching,
+        ...(status === "running" ? [promptEvent("native", status)] : []),
+        ...(status === "finished"
+          ? [{ id: "answer", at: 2, kind: "message", promptId: first, text: "Done", conversationId: "c1" }]
+          : []),
+      ]);
+      expect(JSON.stringify(renderer.toJSON())).toContain(status === "finished" ? "Done" : "Send as new turn");
+      await history([promptEvent("native", status)]);
+      if (status === "running") await act(async () => delayed.resolve(new Response("", { status: 502 })));
+      expect(field().value).toBe("Next draft");
+      expect(keys).toHaveLength(2);
+      await edit("Continue");
+      await send();
+      expect(keys[2]).not.toBe(first);
+      expect(jobs.size).toBe(2);
+      await history([matching, matching]);
+      await edit("Continue");
+      await send();
+      expect(keys[3]).toBe(keys[2]);
+      await edit("Continue");
+      await send();
+      expect(keys[4]).not.toBe(keys[3]);
+      expect(keys).toHaveLength(5);
+      expect(field().value).toBe("Continue");
+      expect(jobs.size).toBe(2);
+    } finally {
+      mock.restore();
+      await act(async () => renderer?.unmount());
+    }
+  },
+);
+
+test("SandboxChat observes a matching live prompt only on its own stream before history drains", async () => {
+  installDom(async () => new Promise<Response>(() => {}));
+  const streams = installChatStreams();
+  const { sentKeys, resolveSend } = holdComposerActions();
+  const unknown = { ok: false as const, error: drivingFailureMessage({ code: "outcome_unknown", message: "" }, true) };
+  const other = "44444444-4444-4444-8444-444444444444";
+  const emit = (sandboxId: string, id: string, promptId: string) => {
+    const stream = streams.find((source) => source.url.includes(sandboxId))!;
+    stream.onmessage!({
+      lastEventId: id,
+      data: JSON.stringify({ id, sandboxId, sequence: id, kind: "runtime_event", event: promptEvent(promptId) }),
+    });
+  };
+  let renderer!: ReactTestRenderer;
+  let sibling!: ReactTestRenderer;
+  try {
+    await act(async () => {
+      renderer = mountChat(replaySandbox, "ready", router, (el) => (el.type === "form" ? {} : null));
+      sibling = mountChat(other, "ready");
+    });
+    const { edit, send } = replayComposer(renderer);
+    await edit("Continue");
+    await send();
+    const first = sentKeys[0]!;
+    await act(async () => {
+      emit(other, "1", first);
+      emit(replaySandbox, "1", "native");
+      resolveSend(unknown);
+    });
+    await edit("Continue");
+    await send();
+    expect(sentKeys).toEqual([first, first]);
+    await act(async () => {
+      emit(replaySandbox, "2", first);
+      emit(replaySandbox, "3", "native");
+      resolveSend(unknown);
+    });
+    await edit("Continue");
+    await send();
+    expect(sentKeys).toHaveLength(3);
+    expect(sentKeys[2]).not.toBe(first);
+    await act(async () => resolveSend(unknown));
+  } finally {
+    mock.restore();
+    await act(async () => {
+      renderer?.unmount();
+      sibling?.unmount();
+    });
+  }
+});
+
+test("SandboxChat retains an unresolved send across a steer until matching prompt status arrives", async () => {
+  let promptId = "other";
+  const { documentEvents } = installDom(async () =>
+    Response.json({
+      status: "running",
+      hasMore: false,
+      events: [],
+      prompt: { state: "running", conversationId: "c1", promptId },
+    }),
+  );
+  const actions = holdComposerActions();
+  const unknown = { ok: false as const, error: drivingFailureMessage({ code: "outcome_unknown", message: "" }, true) };
+  let renderer!: ReactTestRenderer;
+  try {
+    await act(async () => {
+      renderer = mountChat(replaySandbox, "running", router, (el) => (el.type === "form" ? {} : null));
+    });
+    const { edit, field, send } = replayComposer(renderer);
+    await edit("Continue");
+    await send();
+    await act(async () => actions.resolveSend(unknown));
+    await edit("Steering");
+    await act(async () => field().onKeyDown({ key: "Enter", preventDefault: noop }));
+    await act(async () => actions.resolveSteer({ ok: true, message: "Steered." }));
+    await edit("Continue");
+    await send();
+    const first = actions.sentKeys[0]!;
+    expect(actions.sentKeys).toEqual([first, first]);
+    await act(async () => actions.resolveSend(unknown));
+    promptId = first;
+    await act(async () => {
+      documentEvents.dispatchEvent(new Event("visibilitychange"));
+    });
+    await edit("Continue");
+    await send();
+    expect(actions.sentKeys).toHaveLength(3);
+    expect(actions.sentKeys[2]).not.toBe(first);
+    expect(actions.steer).toHaveBeenCalledTimes(1);
+    await act(async () => actions.resolveSend(unknown));
   } finally {
     mock.restore();
     await act(async () => renderer?.unmount());
