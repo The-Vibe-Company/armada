@@ -35,7 +35,13 @@ import {
   type Sql,
   VaultError,
 } from "@armada/core/server";
-import { createModalMachine, type ModalMachineOptions, modalError, scopeKey } from "@armada/provider-modal";
+import {
+  createModalMachine,
+  type ModalMachineOptions,
+  modalAllocationIntent,
+  modalError,
+  scopeKey,
+} from "@armada/provider-modal";
 import { z } from "zod";
 import { checkApiBudget, supportsApiBudget } from "../account-budget-admission.ts";
 import { lockAndCheckStartingLaunchAccount, refuseBorrowedLaunch } from "../account-capacity.ts";
@@ -50,6 +56,7 @@ import { ownedLaunchAccount } from "../launch-credit.ts";
 import {
   type ModalLaunchHandoff,
   type ModalLaunchPlacement,
+  modalPhysicalKey,
   prepareModalLaunchHandoff,
 } from "../modal-launch-handoff.ts";
 import {
@@ -1156,9 +1163,20 @@ export async function durableModalLaunchTarget(
     generation: number;
     machine_id: string | null;
     provisioning: boolean;
+    retained: boolean;
+    checkpoint: {
+      key: string;
+      entry: { volumeBaseline?: string; volumeEpoch?: string; revision: number; intent: string };
+    } | null;
   }>(
     `select a.status='archived' as archived,a.org_id,d.generation,entry->>'machineId' as machine_id,
-            entry->>'durableVolume'='provisioning' as provisioning
+            entry->>'durableVolume'='provisioning' as provisioning, evidence->'modal_machine' as checkpoint,
+            exists(select 1 from public.durable_agent_sandboxes prior
+              join public.jobs launch on launch.sandbox_id=prior.sandbox_id and launch.org_id=prior.org_id
+              where prior.actor_id=a.id and prior.org_id=a.org_id and prior.generation<d.generation
+                and launch.kind='launch' and launch.request_owner_id=a.owner_id
+                and coalesce(launch.outcome->'evidence', launch.outcome)#>>'{modal_machine,entry,durableVolume}'='ready'
+            ) as retained
      from public.jobs j join public.sandboxes s on s.id=j.sandbox_id and s.lifecycle_generation=j.generation
        and s.org_id=j.org_id and s.owner_id=j.request_owner_id
      join public.durable_agent_sandboxes d on d.sandbox_id=s.id and d.org_id=s.org_id
@@ -1634,9 +1652,9 @@ export async function runModalLaunch(
     target.has_intent &&
     target.intent_operation === "create" &&
     target.intent_phase === "creating" &&
-    ((finalAttachment?.archived && finalAttachment.provisioning && dispatch?.kind === "volume_settled") ||
-      (observation?.kind === "absent" &&
-        now() >= new Date(target.dispatch_ended_at).getTime() + CREATE_ABSENCE_GRACE_MS));
+    !finalAttachment?.provisioning &&
+    observation?.kind === "absent" &&
+    now() >= new Date(target.dispatch_ended_at).getTime() + CREATE_ABSENCE_GRACE_MS;
   if (
     (target.provider_sandbox_id && target.journaled_id && target.provider_sandbox_id !== target.journaled_id) ||
     (known && observed && known !== observed) ||
@@ -1822,17 +1840,86 @@ async function dispatchModalLaunch(
     withDispatchTarget(async (tx, row) => row?.provider_sandbox_id === null && write(tx)),
   );
   const durable = !boat && !!plan.allocation.durableVolume;
-  const volumeUndispatched = new Error("Durable volume creation was not dispatched.");
   const dispatchRevoked = new Error("Durable allocation is no longer authorized.");
+  const unknown = { kind: "reconcile", observation: { kind: "unknown" } } as const;
+  const absent = { kind: "reconcile", observation: { kind: "absent" } } as const;
+  const volume = !boat && plan.allocation.durableVolume;
+  const service = !boat && plan.machine.client.volumes;
+  type Volume = Awaited<ReturnType<NonNullable<ModalMachineOptions["client"]["volumes"]>["fromName"]>>;
+  let existing: Volume | undefined;
+  let volumeIssued = false;
+  type Checkpoint = NonNullable<Awaited<ReturnType<typeof actorTarget>>>["checkpoint"];
+  let freshVolume: Checkpoint = null;
+  const authorizeVolume = (checkpoint: NonNullable<Checkpoint>) =>
+    withDispatchTarget(async (tx, row) => {
+      if (row?.provider_sandbox_id !== null) return false;
+      const { rows } = await tx.query(
+        `select id from public.jobs where id=$1 and lease_epoch=$2 and lease_until>clock_timestamp()
+          and deadline_at>clock_timestamp() and outcome->'modal_machine'=$3::jsonb`,
+        [job.id, job.lease_epoch, JSON.stringify(checkpoint)],
+      );
+      return rows.length === 1 && !signal.aborted;
+    });
+  const lookupVolume = async () => {
+    if (boat || !volume || !service) throw new Error("Durable volume service unavailable.");
+    signal.throwIfAborted();
+    try {
+      return await service.fromName(volume.name, {
+        environment: plan.machine.binding.environment,
+        createIfMissing: false,
+      });
+    } catch (error) {
+      if (modalError(error).code !== "not_found") throw error;
+    }
+  };
+  // WARNING: The adapter requests create-if-missing even for retained storage and replay.
+  const launchClient = (client: ModalMachineOptions["client"]) => {
+    if (!volume || !service) return client;
+    const fromName: typeof service.fromName = async (name, options) => {
+      if (!options?.createIfMissing) return service.fromName(name, options);
+      const checkpoint = freshVolume ?? pendingVolume?.checkpoint;
+      if (name !== volume.name || !checkpoint || !(await authorizeVolume(checkpoint))) throw dispatchRevoked;
+      if (existing) return existing;
+      if (!freshVolume || volumeIssued) throw dispatchRevoked;
+      volumeIssued = true;
+      const created = await service.fromName(name, options);
+      signal.throwIfAborted();
+      if (!(await authorizeVolume(checkpoint))) throw dispatchRevoked;
+      return created;
+    };
+    return {
+      ...client,
+      volumes: new Proxy(service, {
+        get: (source, key) => (key === "fromName" ? fromName : Reflect.get(source, key)),
+      }),
+    };
+  };
+  const retireVolume = async (checkpoint: NonNullable<Checkpoint>) => {
+    const cleared = await withJobLease(
+      sql,
+      job,
+      async (tx) => (await actorTarget(tx))?.provisioning && clearUnboundCreatingModalMachine(tx, job, checkpoint),
+    );
+    return cleared ? absent : unknown;
+  };
   const journal: typeof storeJournal = durable
     ? {
         read: storeJournal.read,
         async compareAndSet(key, revision, next) {
-          // WARNING: Volume provisioning separates the first intent from the compute RPC.
-          if (next.phase === "creating" && revision !== undefined && !(await target())) throw dispatchRevoked;
+          if (next.phase !== "creating") return storeJournal.compareAndSet(key, revision, next);
+          if (next.durableVolume === "provisioning") {
+            if (revision !== undefined || recovering || !(await target())) throw dispatchRevoked;
+            existing = await lookupVolume();
+            signal.throwIfAborted();
+            if (!existing && (await actorTarget(sql))?.retained !== false) throw dispatchRevoked;
+            const entry = { ...next, volumeBaseline: existing ? "present" : "absent", volumeEpoch: job.lease_epoch };
+            if (!(await storeJournal.compareAndSet(key, revision, entry))) return false;
+            freshVolume = { key, entry };
+            return true;
+          }
+          if (!(await target())) throw dispatchRevoked;
           if (!(await storeJournal.compareAndSet(key, revision, next))) return false;
-          if (next.phase === "creating" && (await target())?.provider_sandbox_id !== null)
-            throw next.durableVolume === "provisioning" ? volumeUndispatched : dispatchRevoked;
+          if ((await target())?.provider_sandbox_id !== null) throw dispatchRevoked;
           return true;
         },
       }
@@ -1905,6 +1992,7 @@ async function dispatchModalLaunch(
       )
     : createModalMachine({
         ...plan.machine,
+        client: launchClient(plan.machine.client),
         journal,
         ...modalTicket,
         creatingAbsenceEligible,
@@ -1913,37 +2001,48 @@ async function dispatchModalLaunch(
   const reconcile = async () => {
     if (durable) {
       const attachment = await actorTarget(sql);
-      // WARNING: A cancelled volume create can finish after takeover. Compute absence cannot retire that intent.
-      if (attachment?.archived && attachment.provisioning && !boat && plan.allocation.durableVolume) {
-        const { client, binding, appName } = plan.machine;
-        const lookup = { environment: binding.environment, createIfMissing: false };
-        signal.throwIfAborted();
-        const app = await client.apps.fromName(appName, lookup);
-        if (app.appId === binding.appId && (await actorTarget(sql))?.provisioning) {
-          signal.throwIfAborted();
-          const volume = await client.volumes
-            ?.fromName(plan.allocation.durableVolume.name, lookup)
-            .catch((error: unknown) => {
-              if (modalError(error).code !== "not_found") throw error;
-            });
-          if (volume) return { kind: "volume_settled" } as const;
-        }
-        return { kind: "reconcile", observation: { kind: "unknown" } } as const;
-      }
-      if (!attachment || (attachment.archived && (attachment.machine_id || !recovering)))
-        return { kind: "reconcile", observation: { kind: "unknown" } } as const;
+      if (!attachment || attachment.provisioning || (attachment.archived && (attachment.machine_id || !recovering)))
+        return unknown;
     }
     return { kind: "reconcile", observation: await machine.observe(incarnation) } as const;
   };
 
   const current = reconciliationOnly ? undefined : await beforeProviderMutation(context, recovering, target);
   if (current === "deferred") return deferred;
+  const pendingVolume = durable && recovering ? await actorTarget(sql) : undefined;
+  if (pendingVolume?.provisioning && !boat) {
+    const { checkpoint } = pendingVolume;
+    const { client, binding, appName, deploymentId } = plan.machine;
+    const entry = checkpoint?.entry;
+    // WARNING: A legacy intent can have multiple outstanding writers even when the volume exists.
+    if (
+      !checkpoint ||
+      !entry ||
+      entry.revision !== 1 ||
+      typeof entry.volumeEpoch !== "string" ||
+      !/^[1-9][0-9]*$/.test(entry.volumeEpoch) ||
+      BigInt(entry.volumeEpoch) > BigInt(job.lease_epoch) ||
+      checkpoint.key !== modalPhysicalKey(binding.appId, deploymentId, sandboxId, generation) ||
+      entry.intent !== modalAllocationIntent("create", plan.allocation) ||
+      (entry.volumeBaseline !== "absent" && entry.volumeBaseline !== "present")
+    )
+      return unknown;
+    if (!current && entry.volumeBaseline === "present") return retireVolume(checkpoint);
+    signal.throwIfAborted();
+    const app = await client.apps.fromName(appName, { environment: binding.environment, createIfMissing: false });
+    if (app.appId !== binding.appId || !(await actorTarget(sql))?.provisioning) return unknown;
+    existing = await lookupVolume();
+    if (!existing) return unknown;
+    if (!current || !(await target())) return retireVolume(checkpoint);
+  }
   if (!current) return reconcile();
 
   const machineId = current.provider_sandbox_id;
   let authorizedMachineId = machineId;
   const observed =
-    job.attempts > 1 ? await machine.observe({ ...incarnation, ...(machineId ? { machineId } : {}) }) : undefined;
+    job.attempts > 1 && !pendingVolume?.provisioning
+      ? await machine.observe({ ...incarnation, ...(machineId ? { machineId } : {}) })
+      : undefined;
   if (observed) {
     const confirmed = await beforeProviderMutation(context, recovering, target);
     if (confirmed === "deferred") return deferred;
@@ -1979,9 +2078,12 @@ async function dispatchModalLaunch(
       allocated =
         observed?.kind === "present" ? observed.machine : await machine.create({ ...plan.allocation, ...incarnation });
     } catch (error) {
-      if (error === volumeUndispatched) return { kind: "volume_settled" } as const;
-      if (error === dispatchRevoked) return reconcile();
       const refused = freshCreateIntent && isNonMutatingProviderRefusal(boat ? error : modalError(error));
+      if (freshVolume && (!volumeIssued || refused || error === dispatchRevoked)) {
+        const attachment = await actorTarget(sql);
+        if (attachment?.provisioning) return retireVolume(freshVolume);
+      }
+      if (error === dispatchRevoked) return reconcile();
       if (!refused || !(await withJobLease(sql, job, (tx) => clearUnboundCreatingModalMachine(tx, job)))) throw error;
       return { kind: "reconcile", observation: { kind: "absent" } } as const;
     }

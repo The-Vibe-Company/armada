@@ -399,6 +399,7 @@ export async function adoptObservedModalAllocation(tx: Sql, job: Job, machineId:
        end
      where id=$1 and kind='launch' and lease_epoch=$2 and lease_until>clock_timestamp()
        and outcome #>> '{modal_machine,entry,operation}'='create'
+       and outcome #>> '{modal_machine,entry,durableVolume}' is distinct from 'provisioning'
        and ((outcome #>> '{modal_machine,entry,phase}'='creating'
              and outcome #>> '{modal_machine,entry,machineId}' is null)
          or (outcome #>> '{modal_machine,entry,phase}'='allocated'
@@ -409,15 +410,17 @@ export async function adoptObservedModalAllocation(tx: Sql, job: Job, machineId:
   return rows.length > 0;
 }
 
-export async function clearUnboundCreatingModalMachine(tx: Sql, job: Job) {
+export async function clearUnboundCreatingModalMachine(tx: Sql, job: Job, checkpoint?: object) {
   const { rows } = await tx.query(
     `update public.jobs set outcome=outcome-'modal_machine'
      where id=$1 and lease_epoch=$2 and lease_until>clock_timestamp()
+       and case when $3::jsonb is null then outcome #>> '{modal_machine,entry,durableVolume}' is distinct from 'provisioning'
+                else outcome->'modal_machine'=$3::jsonb end
        and outcome #>> '{modal_machine,entry,operation}'='create'
        and outcome #>> '{modal_machine,entry,phase}'='creating'
        and outcome #>> '{modal_machine,entry,machineId}' is null
      returning id`,
-    [job.id, job.lease_epoch],
+    [job.id, job.lease_epoch, checkpoint ? JSON.stringify(checkpoint) : null],
   );
   return rows.length === 1;
 }
