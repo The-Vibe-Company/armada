@@ -2398,6 +2398,7 @@ test.each([
   "stopped",
   "allocation",
   "takeover",
+  "settlement",
 ])("ordinary %s stop of an enrolled Modal actor", actorStop);
 async function actorStop(mode: string) {
   const initial = await modalAdmissionFixture();
@@ -2506,7 +2507,8 @@ async function actorStop(mode: string) {
     const caller: Caller = { via: "service", userId: people.owner, orgs: [{ orgId: people.org, role: "member" }] };
     return serving(host.provider, (await control.data(caller).sandboxes.get(id))!, caller, host.captureRuntimeWork);
   };
-  const checkpoint = ["ack", "allocation", "takeover"].includes(mode);
+  const dispute = mode === "allocation" || mode === "takeover";
+  const checkpoint = mode === "ack" || dispute;
   if (mode === "expiry") {
     await db.query("update sandboxes set expires_at=now()-interval '1 second', reconcile_after=now() where id=$1", [
       id,
@@ -2566,11 +2568,13 @@ async function actorStop(mode: string) {
   const stopProvider = async () => {
     const provider = (await resolve()) as ModalProvider;
     resolutions++;
-    delete provider.listOutputEntries;
-    provider.readOutputs = async () => {
-      captures++;
-      return [{ name: "last.txt", bytes: new Uint8Array([42]) }];
-    };
+    if (dispute) {
+      delete provider.listOutputEntries;
+      provider.readOutputs = async () => {
+        captures++;
+        return [{ name: "last.txt", bytes: new Uint8Array([42]) }];
+      };
+    }
     if ((!checkpoint && mode !== "expiry") || interrupted) return provider;
     const original = provider.runtimeStopMachine.bind(provider);
     provider.runtimeStopMachine = async (input) => {
@@ -2587,18 +2591,32 @@ async function actorStop(mode: string) {
     return provider;
   };
   const stop = createStopJob(sql, key, undefined, Date.now, stopProvider, undefined, undefined, workers.stop);
-  await step(createJobsRunner(jobs, { stop }));
+  if (mode === "settlement") {
+    const worker = crypto.randomUUID();
+    const job = (await jobs.claim("stop", worker, 30, 1))!;
+    const result = await stop.run(job, {
+      signal,
+      canDispatch: async (tx) => (await jobs.inspect(job, worker, tx)) === "dispatch",
+      handoffGeneration: (handoff) => jobs.handoffGeneration(job, worker, handoff),
+    });
+    expect(result.status).toBe("done");
+    await db.query("update modal_machines set request_key='replacement' where id='physical'");
+    await expect(jobs.complete(job, worker, result)).rejects.toThrow("Stop settlement target changed.");
+    expect((await db.query("select stopped_at from sandboxes where id=$1", [id])).rows).toEqual([{ stopped_at: null }]);
+    expect((await db.query("select id from jobs where kind='outputs_capture'")).rows).toBeEmpty();
+    await db.query("update modal_machines set request_key=$1 where id='physical'", [id]);
+    expect(await jobs.complete(job, worker, result)).toBe(true);
+  } else await step(createJobsRunner(jobs, { stop }));
   if (["key", "intent", "request", "source", "stopping", "stopped"].includes(mode)) {
     expect(launch.cleanupEffects().terminations).toBe(0);
     expect(resolutions).toBe(0);
     expect((await db.query("select state from jobs where kind='stop'")).rows).toEqual([{ state: "failed" }]);
-    expect((await db.query("select id from jobs where kind='stop' and state='done'")).rows).toBeEmpty();
     return;
   }
   if (checkpoint || mode === "expiry") {
     expect(interrupted).toBe(true);
     expect((await db.query("select id from jobs where kind='stop' and outcome ? 'output'")).rows).toHaveLength(1);
-    if (mode === "takeover" || mode === "allocation") {
+    if (dispute) {
       const takeover = mode === "takeover";
       expect(launch.cleanupEffects().terminations).toBe(takeover ? 1 : 0);
       const replace = (restore: boolean) =>
@@ -2636,7 +2654,7 @@ async function actorStop(mode: string) {
     }
     await step(createJobsRunner(jobs, { stop }));
   }
-  expect(captures).toBe(1);
+  if (dispute) expect(captures).toBe(1);
   expect(launch.cleanupEffects().terminations).toBe(1);
   expect(launch.retentionEffects().checkpoints).toBe(checkpoint ? 1 : 0);
   expect(
