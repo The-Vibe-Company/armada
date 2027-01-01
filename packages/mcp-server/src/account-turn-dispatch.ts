@@ -199,7 +199,7 @@ async function settleIdleCapacity(
   settle: (turn: FailedTurn) => Promise<boolean>,
 ) {
   const lockHolds = (exclude: string | null) =>
-    tx.query<FailedTurn & { sequence: string; count: number }>(
+    tx.query<(FailedTurn | { sandbox_id: null }) & { sequence: string; count: number }>(
       `with holds as (
        select array_agg(q.sequence order by q.sequence) as ids from public.sandboxes s
        join public.account_turn_queue q on q.sandbox_id=s.id and q.account_id=s.credential_id
@@ -217,8 +217,8 @@ async function settleIdleCapacity(
      ), chosen as (
        select unnest(case when $7::bigint is null then array[ids[1+($6::bigint-1)%cardinality(ids)]]
          else array_remove(ids,$7) end) as sequence, cardinality(ids) as count from holds
-     )
-     select q.sandbox_id,q.request_id,q.dispatch_generation::text,q.failure_reason,q.sequence::text,chosen.count
+     ), locked as (
+     select q.sandbox_id,q.request_id,q.dispatch_generation::text,q.failure_reason,q.sequence
      from chosen join public.account_turn_queue q using(sequence)
      join public.sandboxes s on s.id=q.sandbox_id and s.owner_id=q.owner_id and s.org_id=q.org_id
        and s.credential_id=q.account_id and s.credential_version=q.credential_version
@@ -233,21 +233,27 @@ async function settleIdleCapacity(
        and q.failure_reason in ($3,$4) and q.result_enc is null and q.native_prompt_id is not null
        and s.status in ('ready','running') and s.stopped_at is null and s.deleted_at is null
        and s.stop_requested_at is null and s.activity_lease_id is null and s.expires_at>now()
-     for update of s,q nowait for share of m,a,c nowait`,
+     for update of s,q nowait for share of m,a,c nowait
+     )
+     select chosen.sequence::text,chosen.count,locked.sandbox_id,locked.request_id,locked.dispatch_generation,locked.failure_reason
+     from chosen left join locked using(sequence) where chosen.sequence is not null`,
       [accountId, waiter, UNCERTAIN_DISPATCH_MESSAGE, CANCELLED_TURN_MESSAGE, model ?? null, epoch, exclude],
     );
   const [turn] = (await lockHolds(null)).rows;
   if (!turn) return;
-  if (await settle(turn)) return { settled: true, pending: turn.count > 1 };
+  // WARNING: Lock revalidation can discard the chosen row without raising NOWAIT contention.
+  if (turn.sandbox_id !== null) {
+    if (await settle(turn)) return { settled: true, pending: turn.count > 1 };
+    if (BigInt(epoch) < turn.count) return { settled: false, pending: true };
+  }
   if (turn.count === 1) return;
-  if (BigInt(epoch) < turn.count) return { settled: false, pending: true };
   // WARNING: An earlier lease can predate the ACK or lose a lock. Confirm only before a terminal mixed refusal.
   return {
     settled: false,
     pending: false,
     async confirm() {
       for (const other of (await lockHolds(turn.sequence)).rows) {
-        if (await settle(other)) return { pending: other.count > 1 };
+        if (other.sandbox_id !== null && (await settle(other))) return { pending: other.count > 1 };
       }
     },
   };

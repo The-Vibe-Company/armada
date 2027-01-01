@@ -53,7 +53,6 @@ import { useMigratedDatabase } from "./migrated-database.ts";
 import { rowOnlyDatabase } from "./row-only-database.ts";
 import { deliveryIds, persistDrainingAck, runtimeFixture, runtimeFixtureGolden } from "./runtime.fixture.ts";
 import { bunLikeSql, ENCRYPTION_KEY, fakeBoat } from "./support.ts";
-
 import { configureTemplateTurn } from "./template-turn.fixture.ts";
 
 const database = useMigratedDatabase();
@@ -1909,17 +1908,20 @@ async function onlyOtherWaiting(
   return { ...turn, retry };
 }
 
+const ordinaryReleases = [
+  { mode: "cancelled", idleFirst: false, maxAgents: null },
+  { mode: "exhausted", idleFirst: false, maxAgents: null },
+  { mode: "cancelled", idleFirst: false, maxAgents: 1 },
+  { mode: "cancelled", idleFirst: true, maxAgents: 2 },
+  { mode: "committed then cancelled", idleFirst: false, maxAgents: 2 },
+  { mode: "exhausted", idleFirst: false, maxAgents: 1 },
+  { mode: "exhausted", idleFirst: true, maxAgents: 2 },
+] as const;
 test.each([
-  { mode: "cancelled", idleFirst: false, maxAgents: null, template: false },
-  { mode: "exhausted", idleFirst: false, maxAgents: null, template: false },
+  ...ordinaryReleases.map((entry) => ({ ...entry, template: false })),
   { mode: "cancelled", idleFirst: false, maxAgents: 1, template: true },
   { mode: "exhausted", idleFirst: true, maxAgents: null, template: true },
   { mode: "exhausted", idleFirst: false, maxAgents: 2, template: true },
-  { mode: "cancelled", idleFirst: false, maxAgents: 1, template: false },
-  { mode: "cancelled", idleFirst: true, maxAgents: 2, template: false },
-  { mode: "committed then cancelled", idleFirst: false, maxAgents: 2, template: false },
-  { mode: "exhausted", idleFirst: false, maxAgents: 1, template: false },
-  { mode: "exhausted", idleFirst: true, maxAgents: 2, template: false },
 ] as const)(
   "cross-sandbox FIFO releases $mode, idle first=$idleFirst, max agents=$maxAgents, template=$template",
   async ({ mode, idleFirst, maxAgents, template }) => {
@@ -2059,11 +2061,33 @@ test.each([false, true])(
   },
 );
 
-test.each(["settled", "contended", "active only"] as const)(
+const holdLock = "for update of s,q nowait";
+function withHoldLocks(sql: Sql, lock: (tx: Sql, text: string, params: unknown[]) => Promise<{ rows: unknown[] }>) {
+  const wrap = (tx: Sql) => ({
+    async query<T>(text: string, params: unknown[] = []) {
+      if (text.includes(holdLock)) return (await lock(tx, text, params)) as { rows: T[] };
+      return tx.query<T>(text, params);
+    },
+  });
+  return { ...sql, transaction: (work) => sql.transaction!((tx) => work(wrap(tx))) } satisfies Sql;
+}
+
+function waiterDispatch(sql: Sql, other: RuntimeFixture, pause?: Parameters<typeof createTurnDispatchJob>[4]) {
+  return createTurnDispatchJob(
+    sql,
+    ENCRYPTION_KEY,
+    (actor, prompt, job) => other.send(actor, prompt, job, { fromQueue: true }),
+    Date.now,
+    pause,
+  );
+}
+
+test.each(["settled", "contended", "active only", "revoked head"] as const)(
   "cross-sandbox FIFO mixed quota and capacity with %s work",
   async (mode) => {
     await using resources = new AsyncDisposableStack();
-    const turn = await lostRuntimeTurn(resources, "modal", true, false, false, true);
+    const revoked = mode === "revoked head";
+    const turn = await lostRuntimeTurn(resources, "modal", true, false, false, true, revoked);
     const { sql, f, queue, next, other } = turn;
     const template = await configureTemplateTurn(other);
     await template.quota(50);
@@ -2072,7 +2096,7 @@ test.each(["settled", "contended", "active only"] as const)(
       mode === "active only" ? 1 : 2,
     ]);
     if (mode !== "active only") {
-      const newer = await turn.open(true);
+      const newer = await turn.open(true, other.people.owner);
       resources.defer(() => newer.close());
       await queue.accept(newer.caller, newer.input());
       const claim = await template.claim();
@@ -2090,29 +2114,47 @@ test.each(["settled", "contended", "active only"] as const)(
           .rows,
       ).toEqual([{ state: "failed", native_prompt_id: newer.journal.prompts()[0]!.promptId }]);
     }
+    if (revoked) await turn.finish();
     await queue.accept(other.caller, next);
-    if (mode === "contended") {
+    if (revoked || mode === "contended") {
       const claim = await template.claim();
-      let locked = false;
-      const contended = bunLikeSql(f.db, (statement) => {
-        if (!statement.includes("for update of s,q nowait")) return;
-        locked = true;
-        throw Object.assign(Error("locked"), { code: "55P03" });
+      let lookups = 0;
+      const raced = withHoldLocks(sql, async (tx, text, params) => {
+        if (++lookups > 1) return tx.query(text, params);
+        if (!revoked) throw Object.assign(Error("locked"), { code: "55P03" });
+        const revalidated = text.replace(holdLock, `and m.user_id<>$${params.length + 1} ${holdLock}`);
+        const result = await tx.query(revalidated, [...params, f.people.owner]);
+        await tx.query("delete from members where org_id=$1 and user_id=$2", [f.people.org, f.people.owner]);
+        return result;
       });
-      const handler = createTurnDispatchJob(contended, ENCRYPTION_KEY, other.send);
+      const handler = waiterDispatch(raced, other);
       const result = await handler.run(claim.job, { ...claim, signal: new AbortController().signal });
-      expect(locked).toBeTrue();
+      expect(lookups).toBe(revoked ? 2 : 1);
+      expect(await template.jobs.complete(claim.job, claim.worker, result)).toBeTrue();
+      if (revoked) {
+        expect(other.starts).toHaveLength(1);
+        const holds = await sql.query(
+          "select owner_id,dispatch_generation is not null as charged from account_turn_queue where account_id=$1 and state='failed' order by sequence",
+          [f.account.id],
+        );
+        expect(holds.rows).toEqual([
+          { owner_id: f.people.owner, charged: true },
+          { owner_id: other.people.owner, charged: false },
+        ]);
+        return;
+      }
       expect(result.status).toBe("retry");
-      await template.jobs.complete(claim.job, claim.worker, result);
       await sql.query("update jobs set run_after='-infinity' where sandbox_id=$1", [next.id]);
     }
+    const before = turn.searches();
     await turn.run();
-    if (mode === "active only")
+    if (mode === "active only") {
+      expect(turn.searches() - before).toBe(1);
       expect(await queue.status(other.caller, next.id, next.request_id)).toMatchObject({
         failed: true,
         message: expect.stringContaining("threshold"),
       });
-    else expect(other.starts).toHaveLength(1);
+    } else expect(other.starts).toHaveLength(1);
   },
 );
 
@@ -2157,26 +2199,14 @@ test("cross-sandbox FIFO starts the available middle step despite a held predece
   await template.quota(50);
   await template.queue.accept(other.caller, other.input());
   const locks: string[] = [];
-  const held: Sql = {
-    ...sql,
-    transaction: (work) =>
-      sql.transaction!((tx) =>
-        work({
-          async query<T>(statement: string, params?: unknown[]) {
-            const result = await tx.query<T>(statement, params);
-            if (statement.includes("for update of s,q nowait")) {
-              const ids = result.rows.map((row) => (row as { sandbox_id: string }).sandbox_id);
-              locks.push(...ids);
-              if (ids.includes(first)) throw Object.assign(Error("first predecessor locked"), { code: "55P03" });
-            }
-            return result;
-          },
-        }),
-      ),
-  };
-  const handler = createTurnDispatchJob(held, ENCRYPTION_KEY, (actor, prompt, job) =>
-    other.send(actor, prompt, job, { fromQueue: true }),
-  );
+  const held = withHoldLocks(sql, async (tx, text, params) => {
+    const result = await tx.query<{ sandbox_id: string }>(text, params);
+    const ids = result.rows.map((row) => row.sandbox_id);
+    locks.push(...ids);
+    if (ids.includes(first)) throw Object.assign(Error("first predecessor locked"), { code: "55P03" });
+    return result;
+  });
+  const handler = waiterDispatch(held, other);
   for (const epoch of ["1", "2"]) {
     const claim = await template.claim();
     expect(claim.job.lease_epoch).toBe(epoch);
@@ -2302,15 +2332,9 @@ test.each(["unused fallback", "lost lease", "abort", "live claim", "budget refus
       }
       return claim.canDispatch(tx);
     };
-    const handler = createTurnDispatchJob(
-      raced,
-      ENCRYPTION_KEY,
-      (actor, prompt, job) => other.send(actor, prompt, job, { fromQueue: true }),
-      Date.now,
-      async () => {
-        pauses++;
-      },
-    );
+    const handler = waiterDispatch(raced, other, async () => {
+      pauses++;
+    });
     await handler.run(claim.job, { ...claim, canDispatch, signal: abort.signal });
     expect(other.starts).toHaveLength(unused ? 1 : 0);
     if (mode === "budget refusal")
