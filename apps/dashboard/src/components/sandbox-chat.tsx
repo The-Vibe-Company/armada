@@ -246,10 +246,17 @@ export function SandboxChat(props: Props) {
     submitted.resolve(resolution);
   }, []);
   const observeStatus = useCallback(
-    (prompt: unknown, statusMessage: unknown) => {
-      if (!sendKey.current || !isRecord(prompt) || prompt.promptId !== sendKey.current.key) return;
-      const resolution = sendResolution(prompt, statusMessage);
-      if (resolution) resolveSend(prompt.promptId, resolution);
+    (body: Record<string, unknown>) => {
+      const key = sendKey.current?.key;
+      if (!key) return;
+      let resolution: SendResolution | undefined;
+      for (const source of [body, body.threadStatus]) {
+        if (!isRecord(source) || !isRecord(source.prompt) || source.prompt.promptId !== key) continue;
+        const evidence = sendResolution(source.prompt, source.statusMessage);
+        if (resolution && evidence && resolution !== evidence) return;
+        resolution ??= evidence;
+      }
+      if (resolution) resolveSend(key, resolution);
     },
     [resolveSend],
   );
@@ -275,6 +282,7 @@ export function SandboxChat(props: Props) {
     retryAvailable: false,
     accessEnded: false,
   });
+  const [queueNotice, setQueueNotice] = useState<{ id: string; message: string } | null>(null);
   const [turnModel, setTurnModel] = useState<ChatTurnModel | null>(() => initialCache?.turnModel ?? null);
   const [loadingOlder, setLoadingOlder] = useState(false);
   const known = useRef<SandboxStatus>(initialCache?.status ?? initialStatus);
@@ -286,13 +294,27 @@ export function SandboxChat(props: Props) {
     (session: PollSession, body: Record<string, unknown>, checkingRetry: boolean) => {
       if (!isCurrent(session)) return null;
       const prompt = isRecord(body.prompt) ? body.prompt : null;
-      observeStatus(prompt, body.statusMessage);
+      observeStatus(body);
       const live = isRecord(body.threadStatus)
         ? body.threadStatus
         : checkingRetry
           ? { status: body.status, statusMessage: null, prompt: body.error ? undefined : null }
           : body;
-      const turn = isRecord(live.prompt) ? (live.prompt as ChatTurnModel) : null;
+      const current = isRecord(live.prompt) ? live.prompt : null;
+      const turn: ChatTurnModel | null =
+        current?.state && typeof prompt?.promptId === "string" && prompt.promptId === current.promptId
+          ? { ...prompt, ...current }
+          : current;
+      setQueueNotice(
+        prompt?.state === "running" &&
+          typeof prompt.promptId === "string" &&
+          typeof prompt.reason === "string" &&
+          prompt.promptId !== current?.promptId &&
+          prompt.reason === body.statusMessage &&
+          prompt.reason !== live.statusMessage
+          ? { id: prompt.promptId, message: prompt.reason }
+          : null,
+      );
       if (live.prompt !== undefined) setTurnModel(turn);
       if (prompt?.state === "failed" && typeof prompt.promptId === "string") {
         const id = prompt.promptId;
@@ -480,7 +502,7 @@ export function SandboxChat(props: Props) {
       const response = await fetch(url, { cache: "no-store" });
       const body: unknown = await response.json();
       if (!isCurrent(session)) return;
-      if (isRecord(body)) observeStatus(body.prompt, body.statusMessage);
+      if (isRecord(body)) observeStatus(body);
       if (!response.ok || !isSuccessfulPage(body)) throw Error("Older messages could not be read.");
       const page = parseEventPage(body);
       page.events.forEach(observePrompt);
@@ -877,6 +899,13 @@ export function SandboxChat(props: Props) {
         {status === "running" && statusMessage && (
           <p className="px-4 py-2 text-xs text-muted-foreground sm:px-6">{statusMessage}</p>
         )}
+        {queueNotice &&
+          (retry?.key === queueNotice.id ||
+            unconfirmed.some((item) => item.requestId === queueNotice.id && !item.failure)) && (
+            <p className="px-4 py-2 text-xs text-muted-foreground sm:px-6" role="status">
+              {queueNotice.message}
+            </p>
+          )}
         {pauseMessage && (
           <p className="border-b px-4 py-2 text-xs text-muted-foreground sm:px-6" role="status">
             {pauseMessage}
