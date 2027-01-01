@@ -41,6 +41,7 @@ import {
   Configuration,
   type CreateSandboxRequest,
   type Sandbox,
+  type SandboxInfoResponse,
   SandboxLastSnapshotStatusEnum,
   type SavedSnapshot,
   StopOperationResponseFromJSON,
@@ -85,9 +86,19 @@ function trace(fields: Record<string, unknown>, log?: (line: string) => void): v
   }
 }
 
+const confirmedReads = new WeakSet<SandboxInfo>();
+
+export function confirmedSandboxRead(info: SandboxInfo) {
+  return confirmedReads.has(info);
+}
+
+export function positiveSandboxResponse(response: SandboxInfoResponse) {
+  return response.ok === true && response.type === "sandbox.info";
+}
+
 export interface BoatStopEvidence {
-  request: "not_dispatched" | "already_pending" | "attempted" | "acknowledged";
-  archive: "unconfirmed" | "running" | "pending" | "already_archived" | "confirmed";
+  request: "not_dispatched" | "already_pending" | "already_failing" | "attempted" | "acknowledged";
+  archive: "unconfirmed" | "running" | "pending" | "failing" | "already_archived" | "confirmed";
   retention: "not_required" | "unconfirmed" | "pending" | "usable";
 }
 
@@ -567,6 +578,7 @@ export function createBoatProvider(options: BoatProviderOptions): BoatProvider &
       if (!response.sandbox?.id || response.sandbox.id !== sandboxId) throw unexpectedAnswer("sandbox");
       const current = response.sandbox;
       const info = sandboxInfo(current);
+      if (positiveSandboxResponse(response)) confirmedReads.add(info);
       if (current.state === "archived") info.retainedSnapshot = await observeArchivedRetention(current, signal);
       return info;
     },

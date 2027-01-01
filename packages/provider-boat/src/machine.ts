@@ -1,9 +1,15 @@
 import { createHash } from "node:crypto";
 import { MACHINE_SIZE_CATALOG, type Provider } from "@armada/core";
 import { type Machine, type MachineIdentity, type MachineIncarnation, ProviderError } from "@armada/core/server";
-import { BoatApi, Configuration, type Sandbox } from "@boatdev/sdk";
+import { BoatApi, Configuration, type Sandbox, type SandboxActionResponse } from "@boatdev/sdk";
 import { invalidRequest, toProviderError, unexpectedAnswer } from "./errors.ts";
-import { type BoatProviderOptions, type BoatStopEvidence, traceMachineStop } from "./provider.ts";
+import {
+  type BoatProviderOptions,
+  type BoatStopEvidence,
+  confirmedSandboxRead,
+  positiveSandboxResponse,
+  traceMachineStop,
+} from "./provider.ts";
 import { startBoatRuntime } from "./runtime-bootstrap.ts";
 
 type Bootstrap = Parameters<Machine["bootstrap"]>[0];
@@ -102,10 +108,34 @@ export function createBoatMachineWithLog(
     signal?: AbortSignal,
     tags: Record<string, string | undefined> = labels(request),
   ) {
-    const { sandbox } = await call(() => api.get({ sandboxId: request.machineId }, { signal: signal ?? null }));
+    const response = await call(() => api.get({ sandboxId: request.machineId }, { signal: signal ?? null }));
+    const { sandbox } = response;
     if (sandbox?.id !== request.machineId || !matches(sandbox, tags))
       throw invalidRequest("Boat machine incarnation changed.");
-    return sandbox;
+    return response;
+  }
+  function acknowledgesStop(
+    response: SandboxActionResponse,
+    machineId: string,
+    tags: Record<string, string | undefined>,
+  ) {
+    if (
+      response?.ok !== true ||
+      response.type !== "sandbox.stopping" ||
+      response.status !== "stopping" ||
+      response.id !== machineId ||
+      response.conversationId !== undefined ||
+      response.giftLimitNotice !== undefined
+    )
+      return false;
+    const { sandbox } = response;
+    if (!sandbox) return true;
+    return (
+      sandbox.id === machineId &&
+      matches(sandbox, tags) &&
+      ["running", "ready", "idle", "archiving"].includes(sandbox.state) &&
+      (!sandbox.stop || sandbox.stop.status === "pending" || sandbox.stop.status === "failing")
+    );
   }
   const missing = (error: unknown) =>
     error instanceof ProviderError && error.status === 404 && error.code === "not_found";
@@ -139,9 +169,10 @@ export function createBoatMachineWithLog(
     tags: Record<string, string | undefined> = labels(request),
     evidence?: BoatStopEvidence,
   ) {
-    const sandbox = await exact(request, request.signal, tags);
+    const initial = await exact(request, request.signal, tags);
+    const { sandbox } = initial;
     if (stopped(sandbox)) {
-      if (evidence) evidence.archive = "already_archived";
+      if (evidence && positiveSandboxResponse(initial)) evidence.archive = "already_archived";
       return sandbox;
     }
     if (!sandbox.stop || sandbox.stop.status === "superseded") {
@@ -149,25 +180,22 @@ export function createBoatMachineWithLog(
         if (evidence) evidence.request = "attempted";
         return api.stop({ sandboxId: request.machineId }, { signal: request.signal ?? null });
       });
-      if (
-        evidence &&
-        response?.ok === true &&
-        response.id === request.machineId &&
-        (!response.sandbox || response.sandbox.id === request.machineId)
-      )
-        evidence.request = "acknowledged";
-    } else if (evidence && sandbox.stop.status === "pending") {
-      evidence.request = "already_pending";
+      if (evidence && acknowledgesStop(response, request.machineId, tags)) evidence.request = "acknowledged";
+    } else if (evidence && positiveSandboxResponse(initial)) {
+      if (sandbox.stop.status === "pending") evidence.request = "already_pending";
+      else if (sandbox.stop.status === "failing") evidence.request = "already_failing";
     }
-    const archived = await exact(request, request.signal, tags);
+    const final = await exact(request, request.signal, tags);
+    const archived = final.sandbox;
     if (!stopped(archived)) {
-      if (evidence) {
-        if (archived.stop?.status === "pending") evidence.archive = "pending";
+      if (evidence && positiveSandboxResponse(final)) {
+        const status = archived.stop?.status;
+        if (status === "pending" || status === "failing") evidence.archive = status;
         else if (archived.state === "running") evidence.archive = "running";
       }
       throw invalidRequest("Boat stop is not confirmed.");
     }
-    if (evidence) evidence.archive = "confirmed";
+    if (evidence && positiveSandboxResponse(final)) evidence.archive = "confirmed";
     return archived;
   }
   return {
@@ -176,7 +204,7 @@ export function createBoatMachineWithLog(
       return allocate(request, request.source.ref);
     },
     async bootstrap(request) {
-      const sandbox = await exact(request, request.signal);
+      const { sandbox } = await exact(request, request.signal);
       const expiresAt = sandbox.archiveAfter?.getTime();
       if (!expiresAt || !Number.isFinite(expiresAt)) throw invalidRequest("Boat compute deadline is unconfirmed.");
       const ticket = await resolveTicket(request, expiresAt);
@@ -198,9 +226,9 @@ export function createBoatMachineWithLog(
         if (!request.retain) return null;
         const info = await host.get(request.machineId, request.signal ? { signal: request.signal } : undefined);
         const retention = info.id === request.machineId && matches(info, tags) ? info.retainedSnapshot : undefined;
-        if (retention === "pending") evidence.retention = "pending";
+        if (confirmedSandboxRead(info) && (retention === "pending" || retention === "usable"))
+          evidence.retention = retention;
         if (retention !== "usable") throw invalidRequest("Boat disk retention is unconfirmed.");
-        evidence.retention = "usable";
         return { sandboxId: request.sandboxId, generation: request.generation, kind: "disk", ref: request.machineId };
       } finally {
         traceMachineStop(log, request.sandboxId, request.generation, evidence);
@@ -214,7 +242,7 @@ export function createBoatMachineWithLog(
         predecessor.generation >= request.generation
       )
         throw invalidRequest("Boat retained predecessor changed.");
-      const prior = await exact({ ...predecessor, machineId: predecessor.ref }, request.signal);
+      const { sandbox: prior } = await exact({ ...predecessor, machineId: predecessor.ref }, request.signal);
       const info = await host.get(prior.id, request.signal ? { signal: request.signal } : undefined);
       if (!stopped(prior) || info.retainedSnapshot !== "usable")
         throw invalidRequest("Boat disk retention is unconfirmed.");
@@ -237,7 +265,7 @@ export function createBoatMachineWithLog(
       try {
         const target = request.machineId ? { ...request, machineId: request.machineId } : undefined;
         const candidates = target
-          ? [await exact(target, request.signal, stopLabels(target))]
+          ? [(await exact(target, request.signal, stopLabels(target))).sandbox]
           : await Array.fromAsync(inventory(labels(request), request.signal));
         const [sandbox] = candidates;
         if (!sandbox) return { kind: "absent" };
