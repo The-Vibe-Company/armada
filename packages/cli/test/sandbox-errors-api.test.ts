@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { API_FAILURE_HELP } from "@armada/core";
 import { run } from "../src/run.ts";
 import { memorySessionStore } from "../src/session.ts";
 
@@ -253,4 +254,11 @@ test.each([
       const result = await capture(["prompt", id, "hello", "--json"], 409, code, message + suffix);
       expect(JSON.parse(result.err).error.message.startsWith(message)).toBe(suffix === "");
     }
+});
+
+test("new --json gives only the catalog remedy for a borrowed credit refusal", async () => {
+  const code = "borrowed_credit_unsupported";
+  const result = await capture(["new", "web", "--provider", "boat", "--agent", "codex", "hello", "--json"], 422, code);
+  expect(result.exit).toBe(1);
+  expect(JSON.parse(result.err)).toEqual({ error: { code, message: API_FAILURE_HELP[code], hint: null } });
 });
