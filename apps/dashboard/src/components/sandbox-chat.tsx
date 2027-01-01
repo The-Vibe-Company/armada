@@ -104,7 +104,7 @@ import {
 import { describeFailure } from "@/lib/failure";
 import type { LaunchKey } from "@/lib/launch-key";
 import { LIVE_FLEET_REFRESH_EVENT } from "@/lib/live-sandbox-view";
-import { turnModelDisplay } from "@/lib/sandbox-model";
+import { retainTurnDiagnostics, turnModelDisplay } from "@/lib/sandbox-model";
 import { cn } from "@/lib/utils";
 
 const WORKING_POLL_MS = 1_000;
@@ -291,7 +291,7 @@ export function SandboxChat(props: Props) {
   const isCurrent = useCallback((session: PollSession) => session.active && sessionRef.current === session, []);
 
   const applyMetadata = useCallback(
-    (session: PollSession, body: Record<string, unknown>, checkingRetry: boolean) => {
+    (session: PollSession, body: Record<string, unknown>, checkingRetry: boolean, target?: string) => {
       if (!isCurrent(session)) return null;
       const prompt = isRecord(body.prompt) ? body.prompt : null;
       observeStatus(body);
@@ -315,7 +315,7 @@ export function SandboxChat(props: Props) {
           ? { id: prompt.promptId, message: prompt.reason }
           : null,
       );
-      if (live.prompt !== undefined) setTurnModel(turn);
+      if (live.prompt !== undefined) setTurnModel((previous) => retainTurnDiagnostics(previous, turn, target));
       if (prompt?.state === "failed" && typeof prompt.promptId === "string") {
         const id = prompt.promptId;
         const reason = typeof prompt.reason === "string" ? prompt.reason : "The turn failed.";
@@ -438,7 +438,7 @@ export function SandboxChat(props: Props) {
         if (!response.ok) {
           // The log lane can fail after the independent status read succeeded. Keep
           // any valid metadata from that response, but never consume its page/cursor.
-          if (isRecord(body)) applyMetadata(session, body, checkingRetry);
+          if (isRecord(body)) applyMetadata(session, body, checkingRetry, oldestPending);
           if (response.status === 401 || response.status === 403 || response.status === 404) {
             return { kind: "access-ended", message: accessEndedMessage(response.status) };
           }
@@ -451,7 +451,7 @@ export function SandboxChat(props: Props) {
         if (!isSuccessfulPage(body)) {
           return { kind: "retryable", message: "The server returned an invalid conversation response." };
         }
-        const metadata = applyMetadata(session, body, checkingRetry);
+        const metadata = applyMetadata(session, body, checkingRetry, oldestPending);
         if (!metadata || !isCurrent(session)) return { kind: "aborted" };
 
         const page = parseEventPage(body);

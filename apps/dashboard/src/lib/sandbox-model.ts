@@ -1,4 +1,5 @@
 import type { Harness } from "@armada/core";
+import type { ChatTurnModel } from "./chat-cache";
 import { modelLabel } from "./template-fields";
 
 const DEFAULT_MODEL_ALIAS = "default";
@@ -47,6 +48,29 @@ export function turnModelLabel(model: string | null | undefined) {
   const trimmed = model?.trim();
   if (!trimmed) return "Model not reported";
   return isDefaultModelAlias(trimmed) ? DEFAULT_MODEL_LABEL : trimmed;
+}
+
+// A scoped status miss can return the logs' activity-only prompt in both response fields.
+// Keep only diagnostic fields from the same public turn. Fresh fields, including nulls, win.
+export function retainTurnDiagnostics(previous: ChatTurnModel | null, turn: ChatTurnModel | null, target?: string) {
+  if (
+    !target ||
+    !turn?.state ||
+    typeof turn.promptId !== "string" ||
+    !turn.promptId ||
+    turn.promptId === target ||
+    previous?.promptId !== turn.promptId
+  )
+    return turn;
+  const { requestedModel, observedModel, modelSelectionReason, modelSelectionMessage, rateLimit } = previous;
+  return {
+    requestedModel,
+    observedModel,
+    modelSelectionReason,
+    modelSelectionMessage,
+    ...(turn.state === "running" && rateLimit?.waiting ? { rateLimit } : {}),
+    ...turn,
+  };
 }
 
 export function turnModelDisplay(

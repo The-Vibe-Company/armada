@@ -1,5 +1,5 @@
 import { afterEach, expect, mock, spyOn, test } from "bun:test";
-import { MODEL_CATALOG, promptFailureReason, turnModelEvidence } from "@armada/core";
+import { MODEL_CATALOG, modelRateLimit, promptFailureReason, turnModelEvidence } from "@armada/core";
 import { type SandboxStatus, sandboxOperations } from "@armada/core/contract";
 import { AppRouterContext, type AppRouterInstance } from "next/dist/shared/lib/app-router-context.shared-runtime";
 import { PathnameContext, SearchParamsContext } from "next/dist/shared/lib/hooks-client-context.shared-runtime";
@@ -1086,7 +1086,7 @@ function dockerReads(failLogs = false) {
   const cursors: (string | null)[] = [];
   const targets: string[] = [];
   const live: { prompt?: SandboxStatus["prompt"]; events: ReturnType<typeof promptEvent>[] } = { events: [] };
-  const receipt: { prompt: SandboxStatus["prompt"]; statusMessage: string | null } = {
+  const receipt: { prompt: SandboxStatus["prompt"]; statusMessage: string | null; missing?: boolean } = {
     prompt: null,
     statusMessage: null,
   };
@@ -1099,6 +1099,7 @@ function dockerReads(failLogs = false) {
     };
     if (url.pathname.endsWith("/sandbox/status")) {
       targets.push(JSON.parse(String(init?.body)).prompt_id);
+      if (receipt.missing) return Response.json({ error: "not_found" }, { status: 404 });
       return Response.json(metadata);
     }
     if (url.pathname.endsWith("/logs/read")) {
@@ -1222,6 +1223,96 @@ test.each([
     else await send();
     expect(keys).toHaveLength(3);
     expect(keys[2] === first).toBe(unresolved);
+  } finally {
+    mock.restore();
+    await act(async () => renderer?.unmount());
+  }
+});
+
+test.each([
+  ["mismatch", "changed ID"],
+  ["rate limit", "changed ID"],
+  ["rate limit", "terminal"],
+] as const)("Dialout keeps %s after an unrelated lost send until %s", async (diagnostic, change) => {
+  const { read, receipt, live, targets, cursors } = dockerReads();
+  const promptId = "44444444-4444-4444-8444-444444444444";
+  const rate = diagnostic === "rate limit";
+  const notice = rate ? "Rate limited by the model provider" : "The agent used a different model";
+  const current = { promptId, conversationId: "c1", reason: null };
+  live.prompt = { ...current, state: rate ? "running" : "finished" };
+  receipt.prompt = rate
+    ? {
+        ...current,
+        state: "running",
+        rateLimit: modelRateLimit(
+          [
+            {
+              id: "wait",
+              at: 1000,
+              promptId,
+              kind: "other",
+              type: "armada/modelRateLimit",
+              data: { retryCount: 2, delayMs: 20000, totalWaitMs: 21000 },
+            },
+          ],
+          promptId,
+          2000,
+        ),
+      }
+    : {
+        ...current,
+        state: "failed",
+        reason: "model_selection_mismatch",
+        ...turnModelEvidence(
+          [
+            {
+              kind: "message",
+              id: "answer",
+              at: 3,
+              promptId,
+              text: "Done",
+              model: "actual",
+              partial: false,
+              tools: [],
+            },
+          ],
+          { promptId, requestedModel: "requested", complete: true },
+        ),
+      };
+  let lost = "";
+  const { documentEvents } = installDom(async (input, init) => {
+    if (!String(input).endsWith("/sandbox/send")) return read(input, init);
+    lost = JSON.parse(String(init?.body)).request_id;
+    receipt.missing = true;
+    throw new TypeError("lost reply");
+  });
+  installReplayAction("modal");
+  const streams = installChatStreams();
+  const refresh = () =>
+    act(async () => {
+      documentEvents.dispatchEvent(new Event("visibilitychange"));
+    });
+  let renderer!: ReactTestRenderer;
+  try {
+    await act(async () => {
+      renderer = mountChat(replaySandbox, "ready", router, (el) => (el.type === "form" ? {} : null));
+    });
+    await act(async () => streams[0]!.onopen!());
+    const { edit, send } = replayComposer(renderer);
+    expect(JSON.stringify(renderer.toJSON())).toContain(notice);
+    await edit("Continue");
+    await send();
+    expect(lost).toMatch(/^[0-9a-f-]{36}$/);
+    expect(lost).not.toBe(promptId);
+    await refresh();
+    expect(targets.filter(Boolean)).toEqual([lost]);
+    expect(JSON.stringify(renderer.toJSON())).toContain(notice);
+    live.prompt = change === "terminal" ? { ...current, state: "finished" } : { ...live.prompt, promptId: "other" };
+    await refresh();
+    expect(targets).toEqual([undefined, undefined, lost, lost]);
+    expect(cursors).toHaveLength(4);
+    expect(JSON.stringify(renderer.toJSON())).not.toContain(notice);
+    expect(renderer.root.findAllByProps({ title: "Interrupt · Esc" }).length > 0).toBe(rate && change !== "terminal");
   } finally {
     mock.restore();
     await act(async () => renderer?.unmount());

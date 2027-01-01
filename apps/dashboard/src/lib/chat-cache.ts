@@ -5,6 +5,7 @@ export const CHAT_CACHE_LIMIT = 12;
 const WARM_TTL_MS = 10_000;
 
 export type ChatTurnModel = {
+  promptId?: string;
   rateLimit?: { waiting: boolean; message: string; retryCount: number; totalWaitMs: number } | null;
   state?: string;
   conversationId?: string | null;
