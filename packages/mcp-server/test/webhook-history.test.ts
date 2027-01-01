@@ -362,3 +362,58 @@ test("repeated deliveries load each fallback receipt once", async () => {
   });
   expect((await listing(undefined, counted)).map((row) => row[1])).toEqual([request, request]);
 });
+
+async function addSibling(sql: Sql, stale: boolean) {
+  await sql.query(
+    `insert into runtime_commands(sandbox_id,request_id,epoch,request_enc)
+     select sandbox_id,'docker_prompt_'||substr(request_id,8),epoch+$1::int,request_enc from runtime_commands`,
+    [stale ? 1 : 0],
+  );
+}
+
+async function removeCommand(sql: Sql, prefix: string) {
+  const { rows } = await sql.query("delete from runtime_commands where starts_with(request_id,$1) returning 1", [prefix]);
+  expect(rows).toHaveLength(1);
+}
+
+for (const evidence of ["stale", "ambiguous"]) {
+  test.each(["follow_", "docker_prompt_"])(`partial legacy sweep with ${evidence} sibling removes %s first`, async (first) => {
+    const { sql, listing, request, native, delivery, claim, store, people } = await fixture();
+    await addSibling(sql, evidence === "stale");
+    const expected = [[delivery, evidence === "stale" ? request : native]];
+    const before = await listing();
+    await removeCommand(sql, first);
+    const between = await listing();
+    const sent: unknown[] = [];
+    const worker = createOutboundWebhooks(sql, ENCRYPTION_KEY, "https://armada.example", {
+      now: () => now.getTime(),
+      async send(_url, body) {
+        const { id, promptId } = JSON.parse(body);
+        sent.push([id, promptId]);
+        return sent.length === 1 ? 503 : 204;
+      },
+    });
+    async function attempt() {
+      const job = await claim();
+      const result = await worker.run(job, context);
+      expect(await store.complete(job, people.admin, result)).toBeTrue();
+      return result.status;
+    }
+    expect(await attempt()).toBe("retry");
+    await removeCommand(sql, first === "follow_" ? "docker_prompt_" : "follow_");
+    expect(await attempt()).toBe("done");
+    expect([before, between, await listing()]).toEqual([expected, expected, expected]);
+    expect(sent).toEqual([...expected, ...expected]);
+  });
+}
+
+test.each(["stale", "ambiguous"])("current cleanup after a partial legacy sweep with a %s sibling", async (evidence) => {
+  const { sql, listing, request, native, delivery } = await fixture();
+  const stale = evidence === "stale";
+  await addSibling(sql, stale);
+  const expected = [[delivery, stale ? request : native]];
+  expect(await listing()).toEqual(expected);
+  await removeCommand(sql, stale ? "follow_" : "docker_prompt_");
+  expect(await currentSweep(sql)).toBe(1);
+  expect(await listing()).toEqual(expected);
+});
