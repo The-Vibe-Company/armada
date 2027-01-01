@@ -54,7 +54,7 @@ import type {
   UpdateDurableAgentImageResponse,
 } from "@armada/core/contract/durable-agents";
 import type { ServerFailureCode } from "@armada/core/contract/failures";
-import { execResponseTimeoutMs } from "@armada/core/contract/sandbox";
+import { execResponseTimeoutMs, sandboxOperations } from "@armada/core/contract/sandbox";
 import { streamSandboxEvents } from "@armada/core/contract/sandbox-events";
 import { sandboxOutputOperations } from "@armada/core/contract/sandbox-outputs";
 import { sandboxRestOperations } from "@armada/core/contract/sandbox-rest";
@@ -225,6 +225,8 @@ function resolveRequestTimeoutMs(
  */
 export class ArmadaError extends Error {
   override readonly name = "ArmadaError";
+  /** HTTP correlation ID, independent of any send request_id. */
+  declare readonly requestId?: string;
   constructor(
     readonly code: FailureCode,
     readonly status: number,
@@ -236,6 +238,13 @@ export class ArmadaError extends Error {
     super(message || formatArmadaErrorMessage(code, status, serverCode));
   }
 }
+
+function responseError(requestId: string | null, ...args: ConstructorParameters<typeof ArmadaError>) {
+  const error = new ArmadaError(...args);
+  if (requestId && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(requestId)) Object.assign(error, { requestId });
+  return error;
+}
+
 export interface RequestOptions {
   signal?: AbortSignal;
   timeoutMs?: number;
@@ -306,7 +315,22 @@ export class Armada {
     return this.request<TemplateLaunchResult>(TEMPLATE_LAUNCH_ROUTE, input, false, options);
   }
   send(input: SendInput, options?: RequestOptions) {
-    return this.#sandboxes.send<SendResult>(input, options);
+    const { route, readOnly, output } = sandboxOperations.sendPrompt;
+    const { id, request_id } = input;
+    return this.requestJson<SendResult>(
+      route.path,
+      () => jsonPost(input),
+      readOnly,
+      options,
+      undefined,
+      output,
+      (receipt) =>
+        receipt.id.toLowerCase() === id.toLowerCase() &&
+        (request_id === undefined ||
+          receipt.requestId === undefined ||
+          receipt.requestId === request_id ||
+          receipt.requestId === request_id.toLowerCase()),
+    );
   }
   status(input: StatusInput, options?: RequestOptions) {
     return this.#sandboxes.status<SandboxStatus>(input, options);
@@ -328,7 +352,17 @@ export class Armada {
     return this.#sandboxes.interrupt<InterruptResult>(input, options);
   }
   steer(input: SteerInput, options?: RequestOptions) {
-    return this.#sandboxes.steer<SteerResult>(input, options);
+    const { route, readOnly, output } = sandboxOperations.steerSandbox;
+    const { id } = input;
+    return this.requestJson<SteerResult>(
+      route.path,
+      () => jsonPost(input),
+      readOnly,
+      options,
+      undefined,
+      output,
+      (receipt) => receipt.id.toLowerCase() === id.toLowerCase(),
+    );
   }
   exec(input: ExecInput, options?: RequestOptions) {
     return this.#sandboxes.exec<ExecResult>(
@@ -365,6 +399,7 @@ export class Armada {
     stream: ({ sandbox, cursor }, options) => {
       const { route, outputMediaType } = streamSandboxEvents;
       let initial = true;
+      let streamRequestId: string | null = null;
       const controller = new AbortController();
       const signal = options?.signal ? AbortSignal.any([controller.signal, options.signal]) : controller.signal;
       const stream = sandboxEventStream(
@@ -379,7 +414,7 @@ export class Armada {
           initial = false;
 
           try {
-            const { response } = await this.fetchResponse(
+            const { response, requestId } = await this.fetchResponse(
               `${route.path}?${query}`,
               { method: route.method, headers },
               true,
@@ -387,11 +422,12 @@ export class Armada {
               undefined,
               (response) => response.ok,
             );
+            streamRequestId = requestId;
             const contentType = response.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase();
             if (contentType === outputMediaType && response.body)
               return { body: response.body, status: response.status };
             await response.body?.cancel().catch(() => {});
-            throw new ArmadaError("unknown_response", response.status, undefined, false);
+            throw responseError(requestId, "unknown_response", response.status, undefined, false);
           } catch (error) {
             if (
               error instanceof ArmadaError &&
@@ -402,7 +438,8 @@ export class Armada {
           }
         },
         signal,
-        (message, status) => new ArmadaError("unknown_response", status, undefined, false, undefined, message),
+        (message, status) =>
+          responseError(streamRequestId, "unknown_response", status, undefined, false, undefined, message),
       );
       const close = stream.return.bind(stream);
       stream.return = (value) => {
@@ -496,22 +533,24 @@ export class Armada {
     options?: RequestOptions,
     defaultTimeoutMs?: number,
     output?: { safeParse(input: unknown): { success: true; data: T } | { success: false } },
+    matches?: (receipt: T) => boolean,
   ) {
-    const { response, payload, bodyReadFailed } = await this.fetchResponse(
+    const { response, payload, bodyReadFailed, requestId } = await this.fetchResponse(
       path,
       init,
       readOnly,
       options,
       defaultTimeoutMs,
     );
-    if (bodyReadFailed) throw new ArmadaError("transport_error", 0, undefined, !readOnly);
+    if (bodyReadFailed) throw responseError(requestId, "transport_error", 0, undefined, !readOnly);
     if (output) {
       const parsed = output.safeParse(payload);
-      if (!parsed.success) throw new ArmadaError("unknown_response", response.status, undefined, !readOnly);
+      if (!parsed.success || (matches && !matches(parsed.data)))
+        throw responseError(requestId, "unknown_response", response.status, undefined, !readOnly);
       return parsed.data;
     }
     if (!payload || typeof payload !== "object" || Array.isArray(payload))
-      throw new ArmadaError("unknown_response", response.status, undefined, !readOnly);
+      throw responseError(requestId, "unknown_response", response.status, undefined, !readOnly);
     return payload as T;
   }
 
@@ -537,15 +576,17 @@ export class Armada {
     if (result.kind === "transport")
       throw new ArmadaError(result.failure.code, 0, undefined, result.failure.outcomeUnknown);
     const { response, failure } = result;
+    const requestId = response.headers.get("x-request-id");
     if (failure)
-      throw new ArmadaError(
+      throw responseError(
+        requestId,
         failure.code,
         response.status,
         failure.serverCode,
         failure.outcomeUnknown,
         failure.retryAfterSeconds,
       );
-    return result;
+    return { ...result, requestId };
   }
 }
 
