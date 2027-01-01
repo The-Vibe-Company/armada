@@ -56,7 +56,7 @@ import {
   usesDiskStopJob,
   usesHostLaunch,
 } from "./provider-runtime-admission.ts";
-import { observeCommittedReport, observeTriggerJobs, recordOperatorFailure } from "./request-observability.ts";
+import { currentRequestId, observeTriggerJobs, recordOperatorFailure } from "./request-observability.ts";
 import { dispatchableRuntimeCommand } from "./runtime-authority-extension.ts";
 import { pruneRuntimeCommandsBatch, pruneRuntimeEventsBatch } from "./runtime-history-prune.ts";
 import { unsettledRuntimeCommands } from "./runtime-idle-evidence.ts";
@@ -66,7 +66,7 @@ import { requireGenerationHeadroom } from "./sandbox-activity.ts";
 import { SANDBOX_DELETION_MANAGED, SANDBOX_VISIBLE } from "./sandbox-visibility.ts";
 import { type StopRefusalEvidence, stopRefusalEvidence } from "./stop-refusal-evidence.ts";
 import { INTERRUPTED_LAUNCH_REASON, isFailedModalLaunch, MODAL_LAUNCH_FAILURE } from "./turns.ts";
-import { deferTransactionWake, eventFeedWakeKey, runtimeWakes } from "./wake-bus.ts";
+import { deferTransactionWake, eventFeedWakeKey, hasTransactionLogs, runtimeWakes } from "./wake-bus.ts";
 
 export type DockerSandboxRow = {
   id: string;
@@ -2460,9 +2460,10 @@ export async function reportSandboxTaskOutcome(
   outcome: TaskOutcome,
   expectedGeneration?: number,
 ) {
-  const admissions = await observeTriggerJobs(sql, id, "report");
-  const result = await sql.query<{ writer: string; started: string }>(
-    `update public.sandboxes s set task_outcome=$5::text::jsonb,
+  async function write(tx: Sql) {
+    const admissions = await observeTriggerJobs(tx, id, "report");
+    const result = await tx.query(
+      `update public.sandboxes s set task_outcome=$5::text::jsonb,
        pull_request_reports=(s.pull_request_reports - (s.lifecycle_generation::text || ':' || $4::text)) ||
          case when $5::text::jsonb->>'state'='ready' and ($5::text::jsonb ? 'prNumber' or $5::text::jsonb ? 'prUrl')
            then jsonb_build_object(s.lifecycle_generation::text || ':' || $4::text, $5::text::jsonb)
@@ -2474,13 +2475,15 @@ export async function reportSandboxTaskOutcome(
      and s.status not in ('starting','deleted')
      and (s.status<>'running' or (s.provider='docker' and s.stop_requested_at is null
        and exists(select 1 from public.runtime_idle_turns where sandbox_id=s.id and prompt_id=$4 and settled)))
-     returning s.id, s.xmin::text as writer, now()::text as started`,
-    [...scope, id, promptId, JSON.stringify(outcome), expectedGeneration ?? null],
-  );
-  const row = result.rows[0];
-  if (!row) throw new DataError("The turn changed or this sandbox is not reportable.");
-  if (admissions) await admissions();
-  else await observeCommittedReport(sql, id, row.writer, row.started);
+     returning s.id`,
+      [...scope, id, promptId, JSON.stringify(outcome), expectedGeneration ?? null],
+    );
+    if (!result.rows.length) throw new DataError("The turn changed or this sandbox is not reportable.");
+    await admissions?.();
+  }
+  // WARNING: A worker reservation can change delivery xmin immediately after commit.
+  if (currentRequestId() && !hasTransactionLogs(sql) && sql.transaction) return sql.transaction(write);
+  return write(sql);
 }
 
 type Report = { prNumber?: number; prUrl?: string };
