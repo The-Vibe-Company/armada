@@ -130,6 +130,32 @@ export type CommandEvidence = Pick<CommandEntry, "sandbox_id" | "request_id"> & 
   conversation_ids: string[];
 };
 
+function queuedInGeneration(generation: string) {
+  return `(q.queued_generation=${generation} or
+    (q.queued_generation=${generation}-1 and exists(
+      select 1 from public.sandbox_transitions t
+      where t.sandbox_id=q.sandbox_id and t.generation=${generation}
+        and t.actor='resume_admission' and t.code='runtime_resume_job_admitted' and t.to_status='starting'
+    )))`;
+}
+
+const RETAINED_COMMAND = `q.state='failed' and q.dispatch_generation is null and c.epoch<=e.epoch
+  and exists(
+    select 1 from public.sandbox_transitions stopped
+    join public.runtime_checkpoints checkpoint on checkpoint.sandbox_id=stopped.sandbox_id
+      and checkpoint.epoch=c.epoch and checkpoint.completed_at between c.created_at and stopped.at
+    where stopped.sandbox_id=q.sandbox_id and stopped.actor='lifecycle_runner'
+      and stopped.code='owner_stop_settled' and stopped.to_status='stopped'
+      and ${queuedInGeneration("stopped.generation-1")}
+      and exists(select 1 from public.sandbox_transitions wake
+        where wake.sandbox_id=stopped.sandbox_id and wake.id>stopped.id
+          and wake.generation>stopped.generation and wake.generation<=s.lifecycle_generation
+          and wake.actor='resume_admission' and wake.code='runtime_resume_job_admitted' and wake.to_status='starting')
+      and not exists(select 1 from public.sandbox_transitions prior
+        where prior.sandbox_id=stopped.sandbox_id and prior.id<stopped.id and prior.at>c.created_at
+          and prior.to_status='starting')
+  )`;
+
 export function commandEvidence(purpose: "dispatch" | "projection" | "history") {
   const currentBinding = "q.account_id=s.credential_id and q.credential_version=s.credential_version";
   const retiredDispatch = `q.dispatch_generation is null and s.stopped_at is not null
@@ -143,24 +169,18 @@ export function commandEvidence(purpose: "dispatch" | "projection" | "history") 
              (q.failure_reason='${CANCELLED_TURN_MESSAGE}' and exists(
                select 1 from public.runtime_idle_turns t
                where t.sandbox_id=q.sandbox_id and t.prompt_id=q.native_prompt_id and t.settled
-             ))) and (
-             q.queued_generation=e.lifecycle_generation or
-             (q.queued_generation=e.lifecycle_generation-1 and exists(
-               select 1 from public.sandbox_transitions t
-               where t.sandbox_id=q.sandbox_id and t.generation=e.lifecycle_generation
-                 and t.actor='resume_admission' and t.code='runtime_resume_job_admitted' and t.to_status='starting'
-             ))
-           ))
+             ))) and ${queuedInGeneration("e.lifecycle_generation")})
          )`
       : "e.lifecycle_generation=s.lifecycle_generation and q.dispatch_generation=s.lifecycle_generation";
+  const enrolled = `c.epoch=e.epoch and ${binding} and ${generation}`;
+  const matching = purpose === "history" ? `((${enrolled}) or (${RETAINED_COMMAND}))` : enrolled;
   return `select q.input_enc,c.request_id as command_id,c.epoch::text,c.request_enc,c.result_enc as reply_enc,c.accepted_prompt_id::text as accepted_id,
       (c.accepted_prompt_id::text is not distinct from q.native_prompt_id or (q.state='failed' and q.native_prompt_id is null)) as matches_native,
       s.provider,s.conversation_ids,count(*) over()=1 as unambiguous
     from public.runtime_enrolments e
-    join public.runtime_commands c on c.sandbox_id=e.sandbox_id and c.epoch=e.epoch
+    join public.runtime_commands c on c.sandbox_id=e.sandbox_id
     where e.sandbox_id=s.id and ${RUNTIME_LANE}
-      and ${binding}
-      and q.org_id=s.org_id and q.owner_id=s.owner_id and ${generation}
+      and q.org_id=s.org_id and q.owner_id=s.owner_id and ${matching}
       and c.request_id in ('docker_prompt_'||q.request_id::text,'follow_'||q.request_id::text)
     limit 1`;
 }

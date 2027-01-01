@@ -20,6 +20,7 @@ import { createDockerHostStore } from "../src/docker-host-store.ts";
 import { createDockerRuntimeLifecycle } from "../src/docker-runtime-lifecycle.ts";
 import { createDockerSandboxControls } from "../src/docker-sandbox-controls.ts";
 import { createDockerSandboxService } from "../src/docker-sandbox-service.ts";
+import { createResumeJob } from "../src/jobs/resume.ts";
 import { createJobsRunner } from "../src/jobs/runner.ts";
 import { createJobsStore } from "../src/jobs/store.ts";
 import { launchCredentials } from "../src/launch-credentials.ts";
@@ -29,15 +30,17 @@ import {
   retentionMaintenanceJob,
   seedRetentionMaintenance,
 } from "../src/retention-maintenance.ts";
-import { RuntimeCheckpointRejected } from "../src/runtime-checkpoint.ts";
+import { createRuntimeCheckpoint, RuntimeCheckpointRejected } from "../src/runtime-checkpoint.ts";
 import { createRuntimeCommands } from "../src/runtime-commands.ts";
 import { createRuntimeEnrolments, scopedRuntimeSql } from "../src/runtime-enrolment.ts";
 import { createRuntimeEvents } from "../src/runtime-events.ts";
 import { pruneRuntimeCommandsBatch } from "../src/runtime-history-prune.ts";
 import { createRuntimeMcp } from "../src/runtime-mcp.ts";
+import type { RuntimeTurnClaim } from "../src/runtime-resume.ts";
 import { createSandboxAccountChange } from "../src/sandbox-account-change.ts";
 import { createSandboxLifecycle } from "../src/sandbox-lifecycle.ts";
 import { callSharedTool } from "../src/tool-api.ts";
+import { ResumeTurnDeferred } from "../src/tool-error.ts";
 import { archivedBoat, runBoatStop } from "./boat-stop.fixture.ts";
 import { fixtureMachineId, pollMachineBootstrap, queueMachineCreate } from "./docker-create.fixture.ts";
 import { queueMailboxStop } from "./docker-stop.fixture.ts";
@@ -1484,7 +1487,7 @@ async function webhookRetry({ sql, f }: Awaited<ReturnType<typeof lostRuntimeTur
     now: () => Date.UTC(2099, 1, 1),
     async send(_url, body) {
       sent.push(JSON.parse(body));
-      return 503;
+      return sent.length === 1 ? 503 : 204;
     },
   });
   const store = createJobsStore(sql, ENCRYPTION_KEY);
@@ -1602,18 +1605,7 @@ test.each([
     ).rows,
   ).toEqual([{ state: "failed", dispatch_generation: null, failure_reason: reason }]);
   if (stop === "rebind") {
-    const binding = { credentialId: f.account.id, credentialVersion: f.account.version + 1 };
-    await sql.query("update credentials set value_enc=$2 where id=$1", [
-      f.account.id,
-      await encryptSecret("rotated", ENCRYPTION_KEY),
-    ]);
-    const bind = createSandboxAccountChange(sql, {
-      resolve: async () => ({ binding, env: {}, secrets: [], codexAuthJson: true }),
-    });
-    expect(await bind(f.caller, { id: input.id, credentialId: f.account.id })).toMatchObject({
-      ...binding,
-      status: "bound",
-    });
+    await rotateStoppedAccount(turn);
   }
   expect(await attempt()).toBe(id);
   const listing = await deliveryIds(sql, org, owner);
@@ -1630,6 +1622,158 @@ test.each([
   expect(
     (await sql.query("select native_prompt_id from account_turn_queue where request_id=$1", [input.request_id])).rows,
   ).toEqual([{ native_prompt_id: valid ? native : null }]);
+});
+
+async function rotateStoppedAccount({ sql, f, input }: Awaited<ReturnType<typeof lostRuntimeTurn>>) {
+  const binding = { credentialId: f.account.id, credentialVersion: f.account.version + 1 };
+  await sql.query("update credentials set value_enc=$2 where id=$1", [
+    f.account.id,
+    await encryptSecret("rotated", ENCRYPTION_KEY),
+  ]);
+  const bind = createSandboxAccountChange(sql, {
+    resolve: async () => ({ binding, env: {}, secrets: [], codexAuthJson: true }),
+  });
+  expect(await bind(f.caller, { id: input.id, credentialId: f.account.id })).toMatchObject({
+    ...binding,
+    status: "bound",
+  });
+}
+
+async function admitSuccessor({ sql, f, queue }: Awaited<ReturnType<typeof lostRuntimeTurn>>) {
+  const request = f.input("continue");
+  const jobs = createJobsStore(sql, ENCRYPTION_KEY);
+  const unavailable = async (): Promise<never> => {
+    throw Error("Admission cannot execute restore.");
+  };
+  let token: string | undefined;
+  let running = false;
+  const service = createResumeJob({
+    sql,
+    key: ENCRYPTION_KEY,
+    commands: f.bridge,
+    turns: queue,
+    provider: unavailable,
+    async boat() {
+      return {
+        host: {
+          async get(id: string) {
+            return {
+              id,
+              name: "retained",
+              labels: {},
+              providerState: running ? "ready" : "archived",
+              state: running ? "ready" : "stopped",
+              retainedSnapshot: "usable",
+              expiresAt: new Date(Date.now() + 86400000),
+            };
+          },
+          async resumeRuntime() {
+            running = true;
+          },
+        } as unknown as ReturnType<typeof import("../src/observed-boat.ts").createObservedBoatProvider>,
+        providerAuthority: "fixture",
+        async authorize() {},
+        async bootstrap(_host, descriptor) {
+          token = descriptor.enrolmentToken;
+        },
+      };
+    },
+    async prepare() {
+      return {
+        serverUrl: "https://armada.example",
+        artifact: { sha256: "b".repeat(64), bytes: 5 },
+        cacheDir: "/tmp/runtime",
+        configuration: {},
+      };
+    },
+    prepareMcp: unavailable,
+    restoreScopedAccess: unavailable,
+  });
+  const found = (await createSqlData(sql)(f.caller).sandboxes.get(request.id))!;
+  await queue.accept(f.caller, request, { resumeOnly: true });
+  const worker = randomUUID();
+  const job = (await jobs.claim("turn_dispatch", worker, 30, 1))!;
+  const claim: RuntimeTurnClaim = {
+    canDispatch: async (tx) => (await jobs.inspect(job, worker, tx)) === "dispatch",
+    handoffGeneration: (handoff) => jobs.handoffGeneration(job, worker, handoff),
+  };
+  expect(await admitClaimedAccountTurn(sql, { job, ...claim })).toHaveProperty("entry");
+  await expect(service.wake(f.caller, found, request.request_id, claim)).rejects.toBeInstanceOf(ResumeTurnDeferred);
+  expect((await sql.query("select status,stopped_at from sandboxes where id=$1", [request.id])).rows).toEqual([
+    { status: "starting", stopped_at: null },
+  ]);
+  return async () => {
+    const resume = (await jobs.claim("resume", worker, 30, 8))!;
+    const result = await service.handler.run(resume, {
+      signal: new AbortController().signal,
+      canDispatch: async (tx) => (await jobs.inspect(resume, worker, tx)) === "dispatch",
+      handoffGeneration: unavailable,
+    });
+    expect(await jobs.complete(resume, worker, result)).toBeTrue();
+    expect(token).toBeDefined();
+    return token!;
+  };
+}
+
+test.each(["owner", "rebind"] as const)("retained resume after %s keeps prior delivery identity", async (stop) => {
+  await using resources = new AsyncDisposableStack();
+  const turn = await lostRuntimeTurn(resources, "boat", false, false, true);
+  const { sql, f, input, queue } = turn;
+  const { org, owner } = f.people;
+  const { attempt, sent } = await webhookRetry(turn);
+  await turn.expire(false);
+  await f.deliverDroppedReply();
+  await turn.finish();
+  const promptId = input.request_id;
+  const listing = () => deliveryIds(sql, org, owner);
+  expect(await listing()).toEqual([promptId]);
+  const id = await attempt();
+  if (stop === "rebind") await queue.cancelQueued(f.caller, input.id);
+  await turn.observe();
+  const checkpoint = await createRuntimeCheckpoint(
+    sql,
+    ENCRYPTION_KEY,
+    f.bridge,
+  )(f.caller, { id: input.id, request_id: randomUUID(), runtimeVersion: 1 });
+  const sandboxes = createSqlData(sql)(f.caller).sandboxes;
+  const target = (await sandboxes.get(input.id))!;
+  await sandboxes.update(input.id, {
+    ownerStop: true,
+    status: "stopping",
+    stopRequested: true,
+    advanceGeneration: true,
+    activityToken: randomUUID(),
+    expectedGeneration: target.lifecycleGeneration!,
+    retainedRuntimeStop: checkpoint.requestId,
+  });
+  expect(await runBoatStop(sql, archivedBoat())).toBe("done");
+  await turn.run();
+  if (stop === "rebind") await rotateStoppedAccount(turn);
+  expect(await listing()).toEqual([promptId]);
+  const restoreTicket = await admitSuccessor(turn);
+  expect(await attempt()).toBe(id);
+  const admitted = await listing();
+  const restore = {
+    epoch: checkpoint.runtime.epoch,
+    watermark: checkpoint.checkpoint.watermark,
+    conversationId: f.first.conversationId!,
+  };
+  const ticket = await restoreTicket();
+  expect(await listing()).toEqual([promptId]);
+  const next = await f.reboot(restore, true, ticket);
+  expect(next.epoch).not.toBe(restore.epoch);
+  const enrolled = await listing();
+  expect(await pruneRuntimeCommandsBatch(sql, [input.id], 5000, ENCRYPTION_KEY)).toBeGreaterThan(0);
+  expect({ sent, admitted, enrolled, pruned: await listing() }).toMatchObject({
+    sent: [
+      { id, promptId },
+      { id, promptId },
+    ],
+    admitted: [promptId],
+    enrolled: [promptId],
+    pruned: [promptId],
+  });
+  expect(await queue.status(f.caller, input.id, input.request_id)).toMatchObject({ failed: true });
 });
 
 async function drainingWriter(resources: AsyncDisposableStack, initial: boolean) {
