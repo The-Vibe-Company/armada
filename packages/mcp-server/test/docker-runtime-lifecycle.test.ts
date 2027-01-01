@@ -1085,20 +1085,12 @@ async function failedStop(
   queue: ReturnType<typeof createAccountTurnQueue>,
 ) {
   let checkpointFailed = false;
-  await expect(
-    callSharedTool(
-      {
-        ...f.context,
-        accountTurns: queue,
-        async runtimeStopCheckpoint() {
-          checkpointFailed = true;
-          throw Error("Checkpoint admission failed");
-        },
-      },
-      "stop",
-      { id: f.row.id },
-    ),
-  ).rejects.toThrow();
+  const runtimeStopCheckpoint = async () => {
+    checkpointFailed = true;
+    throw Error("Checkpoint admission failed");
+  };
+  const context = { ...f.context, accountTurns: queue, runtimeStopCheckpoint };
+  await expect(callSharedTool(context, "stop", { id: f.row.id })).rejects.toThrow();
   expect(checkpointFailed).toBe(true);
 }
 
@@ -1443,19 +1435,13 @@ async function drainingWriter(resources: AsyncDisposableStack, initial: boolean)
   const native = turn.accepted.native_prompt_id;
   const conversationId = initial ? `first_${input.request_id}` : f.first.conversationId;
   await f.deliverDroppedReply(async (reply) => {
+    const sealed = await encryptSecret(JSON.stringify(reply), ENCRYPTION_KEY);
     await sql.query(
       `with acknowledged as (update runtime_commands set accepted_prompt_id=$3,result_enc=$4
       where sandbox_id=$1 and request_id=$2 and epoch=$5 returning sandbox_id,accepted_prompt_id)
       update account_turn_queue q set native_prompt_id=c.accepted_prompt_id::text from acknowledged c
       where q.sandbox_id=c.sandbox_id and q.request_id=$6 and q.state='failed'`,
-      [
-        input.id,
-        reply.requestId,
-        native,
-        await encryptSecret(JSON.stringify(reply), ENCRYPTION_KEY),
-        reply.epoch,
-        input.request_id,
-      ],
+      [input.id, reply.requestId, native, sealed, reply.epoch, input.request_id],
     );
   });
   expect(await turn.receipt()).toMatchObject([
@@ -1464,7 +1450,7 @@ async function drainingWriter(resources: AsyncDisposableStack, initial: boolean)
   return { turn, successor, native, conversationId };
 }
 
-test.each(["status", "logs", "delivery"])("publication during %s projection preserves identity", async (surface) => {
+test.each(["status", "logs", "delivery", "exit"])("draining receipt preserves identity across %s", async (surface) => {
   await using resources = new AsyncDisposableStack();
   const { turn, native } = await drainingWriter(resources, true);
   const { sql, f, input } = turn;
@@ -1474,6 +1460,23 @@ test.each(["status", "logs", "delivery"])("publication during %s projection pres
     [org, new Uint8Array([1])],
   );
   await turn.finish();
+  if (surface === "exit") {
+    const identity = async () => {
+      expect(await turn.queue.status(f.caller, input.id, input.request_id)).toEqual({ nativePromptId: native });
+      expect(await turn.queue.publicPromptIds(f.caller, input.id, [native])).toEqual(
+        new Map([[native, input.request_id]]),
+      );
+      expect(await deliveryIds(sql, org, owner)).toContain(input.request_id);
+    };
+    await identity();
+    await turn.observe(true);
+    const cleared = await sql.query("select dispatch_generation,state from account_turn_queue where request_id=$1", [
+      input.request_id,
+    ]);
+    expect(cleared.rows).toEqual([{ dispatch_generation: null, state: "failed" }]);
+    await identity();
+    return;
+  }
   let published = false;
   const racing: Sql = {
     async query<T>(query: string, values?: unknown[]) {
@@ -1506,28 +1509,18 @@ test.each([true, false])("draining writer leaves a durable ACK, initial=%s", asy
     const job = await store.claim("turn_dispatch", owner, 30, 32);
     if (!job) throw Error("Expected a successor claim");
     let lost = false;
-    await admitClaimedAccountTurn(
-      sql,
-      {
-        job,
-        async canDispatch(tx) {
-          if (
-            tx &&
-            (
-              await tx.query("select 1 from account_turn_queue where request_id=$1 and state='admitted'", [
-                input.request_id,
-              ])
-            ).rows.length
-          ) {
-            lost = true;
-            return false;
-          }
-          return (await store.inspect(job, owner, tx)) === "dispatch";
-        },
-      },
-      Date.now,
-      { key: ENCRYPTION_KEY, signal: new AbortController().signal },
-    );
+    const canDispatch = async (tx?: Sql) => {
+      const query = "select 1 from account_turn_queue where request_id=$1 and state='admitted'";
+      if (tx && (await tx.query(query, [input.request_id])).rows.length) {
+        lost = true;
+        return false;
+      }
+      return (await store.inspect(job, owner, tx)) === "dispatch";
+    };
+    await admitClaimedAccountTurn(sql, { job, canDispatch }, Date.now, {
+      key: ENCRYPTION_KEY,
+      signal: new AbortController().signal,
+    });
     expect(lost).toBe(true);
     expect(await turn.receipt()).toMatchObject([{ state: "failed", published: false }]);
     expect((await sql.query("select conversation_ids from sandboxes where id=$1", [input.id])).rows).toEqual([
@@ -1663,6 +1656,10 @@ test.each([true, false])(
       (await sql.query("select conversation_ids,task_prompt_id from sandboxes where id=$1", [input.id])).rows,
     ).toEqual([{ conversation_ids: ["other"], task_prompt_id: null }]);
     await turn.blocked();
+    await turn.finish();
+    await turn.observe(true);
+    expect(await queue.publicPromptIds(f.caller, input.id, [turn.accepted.native_prompt_id])).toEqual(new Map());
+    expect(await queue.status(f.caller, input.id, input.request_id)).toMatchObject({ failed: true });
   },
 );
 

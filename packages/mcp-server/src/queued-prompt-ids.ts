@@ -1,6 +1,6 @@
 import { decryptSecret } from "@armada/core/server";
 import { UNCERTAIN_DISPATCH_MESSAGE } from "./account-turn-recovery.ts";
-import { COMMAND_EVIDENCE, type CommandEvidence, readCommandOutcome } from "./runtime-commands.ts";
+import { type CommandEvidence, commandEvidence, readCommandOutcome } from "./runtime-commands.ts";
 
 export type PromptMapping = CommandEvidence & {
   native_prompt_id: string | null;
@@ -14,7 +14,7 @@ const LATE_FOLLOWUP = `q.state='failed' and q.failure_reason='${UNCERTAIN_DISPAT
 
 export const LATE_PROOF = `left join lateral (
    select true as late_followup, evidence.* from (select 1 where ${LATE_FOLLOWUP}) candidate
-   left join lateral (${COMMAND_EVIDENCE}) evidence on true
+   left join lateral (${commandEvidence("projection")}) evidence on true
  ) proof on true`;
 
 export async function validatedNativeId(row: PromptMapping, key: string | undefined) {

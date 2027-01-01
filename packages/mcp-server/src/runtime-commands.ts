@@ -130,16 +130,22 @@ export type CommandEvidence = Pick<CommandEntry, "sandbox_id" | "request_id"> & 
   conversation_ids: string[];
 };
 
-export const COMMAND_EVIDENCE = `select q.input_enc,c.request_id as command_id,c.epoch::text,c.request_enc,c.result_enc as reply_enc,c.accepted_prompt_id::text as accepted_id,
+export function commandEvidence(purpose: "dispatch" | "projection") {
+  const generation =
+    purpose === "projection"
+      ? "(q.dispatch_generation=s.lifecycle_generation or (q.dispatch_generation is null and s.stopped_at is not null and q.queued_generation=s.lifecycle_generation))"
+      : "q.dispatch_generation=s.lifecycle_generation";
+  return `select q.input_enc,c.request_id as command_id,c.epoch::text,c.request_enc,c.result_enc as reply_enc,c.accepted_prompt_id::text as accepted_id,
       (c.accepted_prompt_id::text is not distinct from q.native_prompt_id or (q.state='failed' and q.native_prompt_id is null)) as matches_native,
       s.provider,s.conversation_ids,count(*) over()=1 as unambiguous
     from public.runtime_enrolments e
     join public.runtime_commands c on c.sandbox_id=e.sandbox_id and c.epoch=e.epoch
     where e.sandbox_id=s.id and e.lifecycle_generation=s.lifecycle_generation and ${RUNTIME_LANE}
       and q.account_id=s.credential_id and q.credential_version=s.credential_version
-      and q.org_id=s.org_id and q.owner_id=s.owner_id and q.dispatch_generation=s.lifecycle_generation
+      and q.org_id=s.org_id and q.owner_id=s.owner_id and ${generation}
       and c.request_id in ('docker_prompt_'||q.request_id::text,'follow_'||q.request_id::text)
     limit 1`;
+}
 
 // WARNING: Replaying a send can acquire activity or publish a task under revoked authority.
 export async function commandOutcome(
@@ -151,7 +157,7 @@ export async function commandOutcome(
   const { rows } = await tx.query<CommandEvidence>(
     `select q.sandbox_id,q.request_id,proof.* from public.account_turn_queue q
        join public.sandboxes s on s.id=q.sandbox_id
-       cross join lateral (${COMMAND_EVIDENCE}) proof
+       cross join lateral (${commandEvidence("dispatch")}) proof
        where q.sandbox_id=$1 and q.request_id=$2 and q.state=$3`,
     [entry.sandbox_id, entry.request_id, late ? "failed" : "dispatching"],
   );
