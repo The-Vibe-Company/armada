@@ -10,11 +10,12 @@ import {
   shareTransactionLogs,
 } from "./wake-bus.ts";
 
-/** The one method of Bun's Postgres client the server uses. */
+/** Set ownsCommit for report attribution only when begin owns the outer commit, never for savepoint release. */
 export interface SqlDriver {
   unsafe(text: string, params: never[]): PromiseLike<unknown>;
   reserve?(): Promise<SqlDriver & { release(): void }>;
   autonomous?(text: string, params: never[]): PromiseLike<unknown>;
+  ownsCommit?: true;
   begin?<T>(work: (driver: SqlDriver) => Promise<T>): Promise<T>;
 }
 
@@ -88,7 +89,7 @@ export function sqlOver(driver: SqlDriver): Sql {
   return createAdapter(driver).adapter;
 }
 
-function createAdapter(driver: SqlDriver) {
+function createAdapter(driver: SqlDriver, commitOwner = false) {
   const execute = async <T>(text: string, params: unknown[] = []) => {
     const sent = params.map((param) => (Array.isArray(param) ? pgArray(param) : param));
     // Bun infers a JSONB parameter from a direct cast and JSON-encodes string values again.
@@ -98,20 +99,15 @@ function createAdapter(driver: SqlDriver) {
       typeof params[Number(index) - 1] === "string" ? `$${index}::text::${kind}` : cast,
     );
     const rows = (await measureSqlQuery(async () => {
-      if (!driver.reserve) {
-        const dispatched = driver.unsafe(encoded, sent as never[]);
-        try {
-          return await dispatched;
-        } catch (error) {
+      const connection = driver.reserve ? await measureDbAcquire(() => driver.reserve!()) : undefined;
+      try {
+        const dispatched = (connection ?? driver).unsafe(encoded, sent as never[]);
+        return await Promise.resolve(dispatched).catch((error) => {
           noteLogQueryFailure(query);
           throw error;
-        }
-      }
-      const connection = await measureDbAcquire(() => driver.reserve!());
-      try {
-        return await connection.unsafe(encoded, sent as never[]);
+        });
       } finally {
-        connection.release();
+        connection?.release();
       }
     })) as unknown as T[];
     noteLogSavepoint(query, text);
@@ -132,7 +128,7 @@ function createAdapter(driver: SqlDriver) {
   const query: Sql["query"] = async <T>(text: string, params: unknown[] = []) => {
     while (evidence) await evidence;
     const report = reports.get(params);
-    if (!report || report.text !== text || report.requestId !== currentRequestId() || !hasTransactionLogs(adapter))
+    if (!commitOwner || !report || report.text !== text || report.requestId !== currentRequestId())
       return execute<T>(text, params);
 
     reports.delete(params);
@@ -152,7 +148,7 @@ function createAdapter(driver: SqlDriver) {
           async transaction<T>(work: (sql: Sql) => Promise<T>) {
             let publish: (() => void) | undefined;
             const result = await transaction(async (tx) => {
-              const { adapter: sql, exclusive } = createAdapter(tx);
+              const { adapter: sql, exclusive } = createAdapter(tx, driver.ownsCommit);
               publish = collectTransactionWakes(sql, exclusive);
               return work(sql);
             });
@@ -162,7 +158,7 @@ function createAdapter(driver: SqlDriver) {
         }
       : {}),
   };
-  if (transaction) pools.set(query, adapter);
+  if (transaction && driver.ownsCommit) pools.set(query, adapter);
   return { adapter, exclusive };
 }
 
@@ -208,6 +204,7 @@ export function bunSql(url: string, max = 3, queryTimeoutMs?: number): Sql & { c
   const autonomous = new Bun.SQL(url, { ...options, max: 1 });
   return {
     ...sqlOver({
+      ownsCommit: true,
       autonomous: async (text, params) => {
         const connection = await measureDbAcquire(() => autonomous.reserve());
         try {
