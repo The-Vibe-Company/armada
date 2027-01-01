@@ -1,6 +1,6 @@
 import { describe, expect, jest, spyOn, test } from "bun:test";
-
 import { decryptSecret } from "@armada/core/server";
+import { carryPausedTurns } from "../src/account-template-pause.ts";
 import { createTurnDispatchJob } from "../src/account-turn-dispatch.ts";
 import { accountTurnInputDigest, createAccountTurnQueue } from "../src/account-turn-queue.ts";
 import type { Caller } from "../src/caller.ts";
@@ -12,6 +12,7 @@ import { createJobsRunner, type Job } from "../src/jobs/runner.ts";
 import { createJobsStore } from "../src/jobs/store.ts";
 import { continueRequest, observeProvider, observeProviderCall, observeRequest } from "../src/request-observability.ts";
 import { type ControlRoutes, defineRoutes, registerRoutes } from "../src/routes.ts";
+import { transitionSandbox } from "../src/sandbox-lifecycle.ts";
 import { controlMountModule } from "../src/server-mounts.ts";
 import { registerServer } from "../src/server-registration.ts";
 import type { ServerServices } from "../src/server-services.ts";
@@ -216,16 +217,40 @@ test.each([
 describe("accepted operation correlation", () => {
   const database = rowOnlyDatabase();
 
-  async function turnFixture() {
+  async function turnFixture(docker = false) {
     const { db, people, sharedGoldenId, openaiCredentialId } = await database();
     const sql = bunLikeSql(db);
     const id = crypto.randomUUID();
-    await db.query(
-      `insert into sandboxes (id, boat_id, golden_id, org_id, owner_id, harness, status, lifecycle_generation,
+    if (docker) {
+      const host = crypto.randomUUID();
+      const installation = crypto.randomUUID();
+      const digest = "0".repeat(64);
+      await db.query(
+        "insert into docker_hosts(id,org_id,owner_id,name,installation_id,hash,daemon_protocol,registration_expires_at) values($1,$2,$3,'host',$4,$5,1,now())",
+        [host, people.org, people.owner, installation, digest],
+      );
+      await db.query(
+        `insert into sandboxes(id,org_id,owner_id,provider_sandbox_id,provider,harness,status,boat_runtime,
+          docker_host_id,docker_installation_id,docker_generation,docker_image,credential_id,credential_version,lifecycle_generation,expires_at)
+         values($1,$2,$3,$4,'docker','codex','ready',false,$5,$6,$6,$7,$8,1,7,'infinity')`,
+        [
+          id,
+          people.org,
+          people.owner,
+          `armada-${installation}-${host}-${id}-${installation}`,
+          host,
+          installation,
+          `sha256:${digest}`,
+          openaiCredentialId,
+        ],
+      );
+    } else
+      await db.query(
+        `insert into sandboxes (id, boat_id, golden_id, org_id, owner_id, harness, status, lifecycle_generation,
          expires_at, boat_runtime, credential_id, credential_version)
        values ($1,$1::uuid::text,$2,$3,$4,'codex','ready',7,'infinity',true,$5,1)`,
-      [id, sharedGoldenId, people.org, people.owner, openaiCredentialId],
-    );
+        [id, sharedGoldenId, people.org, people.owner, openaiCredentialId],
+      );
     const caller: Caller = { userId: people.owner, via: "service", orgs: [{ orgId: people.org, role: "member" }] };
     const context = {
       caller,
@@ -260,6 +285,92 @@ describe("accepted operation correlation", () => {
       );
     return { db, sql, id, input, send, context, caller, lines, log };
   }
+
+  test.each(["cancel", "lock", "expiry", "replacement"] as const)(
+    "a carried turn reports one fenced outcome (%s)",
+    async (scenario) => {
+      const { sql, id, send, context, caller } = await turnFixture(true);
+      expect((await send()).status).toBe(202);
+      let carried = false;
+      const store = createJobsStore(
+        {
+          ...sql,
+          async transaction(work) {
+            if (!carried) {
+              carried = true;
+              await sql.transaction!(async (tx) => {
+                const result = await transitionSandbox(tx, {
+                  sandboxId: id,
+                  expectedGeneration: 7,
+                  fromStates: ["ready"],
+                  toState: "stopping",
+                  actor: "idle",
+                  code: "docker_idle_paused",
+                  effects: [],
+                });
+                if (result.kind === "conflict") throw new Error("unexpected conflict");
+                await carryPausedTurns(tx, id, result.generation);
+              });
+              if (scenario === "expiry")
+                await sql.query("update sandboxes set expires_at='-infinity' where id=$1", [id]);
+              else if (scenario === "lock") throw Object.assign(new Error("busy"), { code: "55P03" });
+              else {
+                await context.accountTurns.cancelQueued(caller, id);
+                if (scenario === "replacement")
+                  await sql.query("update jobs set lease_owner=$2,lease_epoch=lease_epoch+1 where sandbox_id=$1", [
+                    id,
+                    crypto.randomUUID(),
+                  ]);
+              }
+            }
+            return sql.transaction!(work);
+          },
+        },
+        ENCRYPTION_KEY,
+      );
+      const lines: string[] = [];
+      const log = throwingSink(lines);
+      let calls = 0;
+      const handler = createTurnDispatchJob(
+        sql,
+        ENCRYPTION_KEY,
+        async () => {
+          calls++;
+          throw new Error("unexpected provider dispatch");
+        },
+        () => 0,
+      );
+      const runner = createJobsRunner(store, { turn_dispatch: handler }, log, () => () => {}, log);
+      expect(await runner.reconcileOne(new AbortController().signal)).toBe(true);
+      await runner.drain();
+      expect(calls).toBe(0);
+      const {
+        rows: [job],
+      } = await sql.query<{ id: string; state: string; generation: string; epoch: string }>(
+        "select id,state,generation::text,lease_epoch::text epoch from jobs where sandbox_id=$1 and kind='turn_dispatch'",
+        [id],
+      );
+      const replaced = scenario === "replacement";
+      expect(job).toMatchObject({
+        generation: "8",
+        epoch: replaced ? "2" : "1",
+        state: replaced ? "leased" : scenario === "cancel" ? "done" : scenario === "expiry" ? "failed" : "queued",
+      });
+      const key = { operationId: job!.id, generation: "7", leaseEpoch: "1" };
+      expect(lines.map((line) => JSON.parse(line))).toEqual([
+        { event: "job_attempt", ...key },
+        replaced
+          ? { event: "job_uncommitted", ...key, outcome: "lost" }
+          : {
+              event: "job_committed",
+              ...key,
+              generation: "8",
+              outcome: scenario === "cancel" ? "done" : scenario === "expiry" ? "fail" : "retry",
+              turnOutcome: scenario === "lock" ? "deferred" : "denied",
+            },
+      ]);
+    },
+  );
 
   test.each(["admitted", "failed", "lost", "rollback"] as const)(
     "a replacement observes the fenced receipt settlement (%s)",

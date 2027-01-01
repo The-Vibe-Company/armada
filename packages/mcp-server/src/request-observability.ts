@@ -71,6 +71,7 @@ type TurnOutcome = "admitted" | "deferred" | "denied" | "uncertain";
 type JobCommit = { pending?: Sql };
 
 export type ClaimSettlement = JobCommit & {
+  generation?: string;
   outcome: "done" | "fail" | "retry" | "lost";
   turnOutcome?: TurnOutcome;
 };
@@ -131,6 +132,7 @@ export function recordJobOutcome(
 ) {
   const attempt = attempts.getStore();
   if (!attempt) return;
+  if (typeof result !== "string" && result.generation !== undefined) attempt.generation = result.generation;
   const outcome = typeof result === "string" ? result : result.outcome;
   const { turnOutcome: turn, pending } = typeof result === "string" ? attempt : result;
   const committed = outcome === "done" || outcome === "fail" || outcome === "retry";
