@@ -2695,7 +2695,7 @@ export interface SandboxHistoryPruneResult {
 export async function pruneExpiredSandboxHistory(
   sql: Sql,
   cutoff: Date,
-  options?: { now?: Date; sandboxBatchLimit?: number; rowBatchLimit?: number },
+  options?: { now?: Date; sandboxBatchLimit?: number; rowBatchLimit?: number; encryptionKey?: string | undefined },
 ) {
   const now = options?.now ?? new Date();
   const sandboxBatchLimit = options?.sandboxBatchLimit ?? 50;
@@ -2740,7 +2740,12 @@ export async function pruneExpiredSandboxHistory(
   }
 
   const runtimeEventsDeleted = await pruneRuntimeEventsBatch(sql, candidateIds, rowBatchLimit);
-  const runtimeCommandsDeleted = await pruneRuntimeCommandsBatch(sql, candidateIds, rowBatchLimit);
+  const runtimeCommandsDeleted = await pruneRuntimeCommandsBatch(
+    sql,
+    candidateIds,
+    rowBatchLimit,
+    options?.encryptionKey,
+  );
   const eventLogDeleted = await pruneEventLogBatch(sql, candidateIds, rowBatchLimit);
 
   const marked = await sql.query<{ id: string }>(

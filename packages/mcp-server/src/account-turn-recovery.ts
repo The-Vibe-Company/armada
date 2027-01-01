@@ -132,6 +132,22 @@ export const UNPUBLISHED_FOLLOWUP = `q.state='failed' and q.failure_reason='${UN
 export const FOLLOWUP_COMMAND = `c.sandbox_id=q.sandbox_id
   and c.request_id in ('follow_'||q.request_id::text,'docker_prompt_'||q.request_id::text)`;
 
+// Remove only the rejected alias when its last validation evidence is being pruned.
+// A concurrent publication, replacement mapping or active dispatch must be left alone.
+export async function discardRejectedAliases(
+  tx: Sql,
+  rejected: { sandbox_id: string; request_id: string; native_prompt_id: string }[],
+) {
+  if (!rejected.length) return;
+  await tx.query(
+    `update public.account_turn_queue q set native_prompt_id=null
+     from jsonb_to_recordset($1::jsonb) as r(sandbox_id uuid,request_id uuid,native_prompt_id text)
+     where q.sandbox_id=r.sandbox_id and q.request_id=r.request_id and q.native_prompt_id=r.native_prompt_id
+       and q.dispatch_generation is null and ${UNPUBLISHED_FOLLOWUP}`,
+    [JSON.stringify(rejected)],
+  );
+}
+
 const TURN_LIFECYCLE_CANCELLED = `(s.deleted_at is not null or s.expires_at <= now()
   or (s.status = 'stopped' and s.lifecycle_generation <> q.queued_generation))`;
 

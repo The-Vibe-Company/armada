@@ -1507,14 +1507,19 @@ test.each([
       expect(before).toContain(conflict ? native : input.request_id);
       const day = 86400000;
       const now = new Date(Date.now() + 4 * day);
-      const result = await pruneExpiredSandboxHistory(sql, new Date(now.getTime() - 3 * day), { now });
+      const result = await pruneExpiredSandboxHistory(sql, new Date(now.getTime() - 3 * day), {
+        now,
+        encryptionKey: ENCRYPTION_KEY,
+      });
       expect(result.candidates).toBe(1);
       expect(
         (await sql.query("select id from outbound_webhook_deliveries where payload->>'promptId'=$1", [native])).rows,
       ).toEqual(delivery.rows);
       expect(await deliveryIds(sql, org, owner)).toEqual(before);
       expect(result.sandboxesMarkedPruned).toBe(1);
-      expect((await sql.query("select request_id from runtime_commands where sandbox_id=$1", [input.id])).rows).toEqual([]);
+      expect((await sql.query("select request_id from runtime_commands where sandbox_id=$1", [input.id])).rows).toEqual(
+        [],
+      );
     }
     return;
   }

@@ -14,6 +14,7 @@ const HOUR_MS = 3_600_000;
 const DAY_MS = 86_400_000;
 
 export interface RetentionMaintenanceOptions {
+  encryptionKey?: string | undefined;
   eventRetentionHours?: number;
   jobRetentionDays?: number;
   report?: (line: string) => void;
@@ -51,7 +52,9 @@ export function retentionMaintenanceJob(
         Promise.resolve().then(() => vault?.purgeExpired()),
         Promise.resolve().then(() => pruneResourceObservations(sql, cutoff)),
         Promise.resolve().then(() => pruneMcpInvalidations(sql, cutoff)),
-        Promise.resolve().then(() => pruneExpiredSandboxHistory(sql, eventCutoff, { now: cutoff })),
+        Promise.resolve().then(() =>
+          pruneExpiredSandboxHistory(sql, eventCutoff, { now: cutoff, encryptionKey: options?.encryptionKey }),
+        ),
         Promise.resolve().then(() => pruneExpiredSandboxOutputs(sql, eventCutoff, cutoff)),
         Promise.resolve().then(() => pruneCompletedJobs(sql, jobCutoff, cutoff)),
         Promise.resolve().then(() => pruneCompletedDockerHostJobs(sql, jobCutoff)),
