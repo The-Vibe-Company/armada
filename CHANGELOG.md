@@ -1,5 +1,67 @@
 # Changelog
 
+## [14.31.0](https://github.com/The-Vibe-Company/armada/compare/v14.30.0...v14.31.0) (2027-01-01)
+
+
+### Features
+
+* **mcp-server:** correlate accepted operations with worker outcomes ([#5000](https://github.com/The-Vibe-Company/armada/issues/5000)) ([9e7b05e](https://github.com/The-Vibe-Company/armada/commit/9e7b05e06e10c8b968132081eaaf80ed68a5303d))
+
+
+### Bug Fixes
+
+* **cli:** confirm prompt and steer receipts against the shared contract ([#5038](https://github.com/The-Vibe-Company/armada/issues/5038)) ([cd89351](https://github.com/The-Vibe-Company/armada/commit/cd89351e058edd6608fd995bc59c99402aa6a9aa))
+* **core:** count accepted runtime work until terminal evidence ([#5049](https://github.com/The-Vibe-Company/armada/issues/5049)) ([41de86f](https://github.com/The-Vibe-Company/armada/commit/41de86fe8b2151b879d777021afa8741182093d3))
+* **core:** prefer typed template causes over wrapper messages ([#5036](https://github.com/The-Vibe-Company/armada/issues/5036)) ([96d82a2](https://github.com/The-Vibe-Company/armada/commit/96d82a2ecc0341dfcd5274bba12534de6d3bd038))
+* **dashboard:** confirm sends with the shared receipt schema ([#5009](https://github.com/The-Vibe-Company/armada/issues/5009)) ([b748975](https://github.com/The-Vibe-Company/armada/commit/b748975ae97eef958a6e8a213099d06d19b5a9f3))
+* **dashboard:** explain borrowed credit refusals on Docker hosts ([#5055](https://github.com/The-Vibe-Company/armada/issues/5055)) ([8807f89](https://github.com/The-Vibe-Company/armada/commit/8807f89e8b668d6753bac394871bf616b8514a05))
+* **dashboard:** preserve retry identity until delivery is confirmed ([#5061](https://github.com/The-Vibe-Company/armada/issues/5061)) ([0841207](https://github.com/The-Vibe-Company/armada/commit/08412075082468c8fa7d00291fd89fd6f52b3d85))
+* **dashboard:** reconcile ambiguous Docker sends against public receipts ([#5083](https://github.com/The-Vibe-Company/armada/issues/5083)) ([3b93636](https://github.com/The-Vibe-Company/armada/commit/3b93636e04e4d530c099094765f978a40293830f))
+* **dashboard:** reconcile confirmed history with visible turn evidence ([#5048](https://github.com/The-Vibe-Company/armada/issues/5048)) ([70aa313](https://github.com/The-Vibe-Company/armada/commit/70aa31350bb8b26add8991a183b7c39825e8bcbd))
+* **dashboard:** release terminal send identities without replaying uncertain work ([#5074](https://github.com/The-Vibe-Company/armada/issues/5074)) ([e3acf89](https://github.com/The-Vibe-Company/armada/commit/e3acf89f480af45b1546284554592c23a81f4492))
+* **dashboard:** replay snapshot launches by submission identity ([#5013](https://github.com/The-Vibe-Company/armada/issues/5013)) ([faaaa9e](https://github.com/The-Vibe-Company/armada/commit/faaaa9e96f130f3deead03dbdb407d96badb5cfb))
+* **dashboard:** retire uncertain send keys on confirmed conversation events ([#5043](https://github.com/The-Vibe-Company/armada/issues/5043)) ([a17a2e9](https://github.com/The-Vibe-Company/armada/commit/a17a2e91cf6accc2ff6153f1c63c1f0f6990bb92))
+* **db:** retain staged stop transfers through failed settlement ([#5082](https://github.com/The-Vibe-Company/armada/issues/5082)) ([2df8e24](https://github.com/The-Vibe-Company/armada/commit/2df8e24382aaf840a824586f5f18ad6d0c22ee6b))
+* **mcp-server:** bind report admissions to the committing transaction ([#5059](https://github.com/The-Vibe-Company/armada/issues/5059)) ([03a76bd](https://github.com/The-Vibe-Company/armada/commit/03a76bdaa859f351fc76caa1d525225807828e54))
+* **mcp-server:** bound disputed Modal stop reconciliation ([#5060](https://github.com/The-Vibe-Company/armada/issues/5060)) ([81b8a2f](https://github.com/The-Vibe-Company/armada/commit/81b8a2fec030d55c897f5cb69a5cd801567b8ce5))
+* **mcp-server:** confirm worker outcomes across generation handoffs and rollback ([#5040](https://github.com/The-Vibe-Company/armada/issues/5040)) ([0f4c441](https://github.com/The-Vibe-Company/armada/commit/0f4c441dfbcfc44afdd77fcd52276a79b5172b10))
+* **mcp-server:** correlate trigger-backed jobs after commit ([#5041](https://github.com/The-Vibe-Company/armada/issues/5041)) ([8912d8c](https://github.com/The-Vibe-Company/armada/commit/8912d8c164a4ddb7cbf8289101b6e429b8ee0160))
+* **mcp-server:** honor authorized backing stops and host expiry receipts ([#5033](https://github.com/The-Vibe-Company/armada/issues/5033)) ([242c0d9](https://github.com/The-Vibe-Company/armada/commit/242c0d9c9fce506cf6c452b0a73cf5aaae60b4ec))
+* **mcp-server:** isolate job preparation failures ([#4977](https://github.com/The-Vibe-Company/armada/issues/4977)) ([c5513c2](https://github.com/The-Vibe-Company/armada/commit/c5513c25bb3a9c53fab9f3ee05aa340448abf551))
+* **mcp-server:** meter only eligible work across launch requeues and stops ([#5067](https://github.com/The-Vibe-Company/armada/issues/5067)) ([32289f4](https://github.com/The-Vibe-Company/armada/commit/32289f47cd1333a0031d5e4ab8e53786aaf8e2ab))
+* **mcp-server:** preserve approved credit grants across launch checks ([#5020](https://github.com/The-Vibe-Company/armada/issues/5020)) ([fd495bb](https://github.com/The-Vibe-Company/armada/commit/fd495bb5384361b516cbf80437ca93586a75f82d))
+* **mcp-server:** preserve cleanup after a transient machine observation ([#5028](https://github.com/The-Vibe-Company/armada/issues/5028)) ([8bb9a02](https://github.com/The-Vibe-Company/armada/commit/8bb9a02cfd42e676805a5c1111e4691cc8ab39fb))
+* **mcp-server:** preserve Docker launch delivery after account refusal ([#5052](https://github.com/The-Vibe-Company/armada/issues/5052)) ([d81d117](https://github.com/The-Vibe-Company/armada/commit/d81d1170fdac12ff6c27435ca05f5ff8700f094b))
+* **mcp-server:** preserve Docker webhook IDs across retained resume and rebind ([#5093](https://github.com/The-Vibe-Company/armada/issues/5093)) ([07f03ee](https://github.com/The-Vibe-Company/armada/commit/07f03eea74264b081003af0d42fb98290e1d4411))
+* **mcp-server:** preserve first turn ownership through exhausted claims ([#5063](https://github.com/The-Vibe-Company/armada/issues/5063)) ([0512927](https://github.com/The-Vibe-Company/armada/commit/05129278ed5351367abba2bbd8dcb1fbe1a97b5e))
+* **mcp-server:** preserve historical turn identity across stop and resume ([#5088](https://github.com/The-Vibe-Company/armada/issues/5088)) ([3418d14](https://github.com/The-Vibe-Company/armada/commit/3418d14b859ba1a457752d81c5f8fc605cbe79b8))
+* **mcp-server:** preserve request outcomes when logging fails ([#4980](https://github.com/The-Vibe-Company/armada/issues/4980)) ([bcf1f4e](https://github.com/The-Vibe-Company/armada/commit/bcf1f4ee2e8ad8ffeee6ecadf5c042f3c35d2423))
+* **mcp-server:** preserve retained launch retries and actor lock order ([#5079](https://github.com/The-Vibe-Company/armada/issues/5079)) ([5f04f59](https://github.com/The-Vibe-Company/armada/commit/5f04f594ffc4f5c5d933424142542f57ea87992e))
+* **mcp-server:** preserve staged stop output until recovery publishes ([#5071](https://github.com/The-Vibe-Company/armada/issues/5071)) ([f535982](https://github.com/The-Vibe-Company/armada/commit/f535982d629df4b002af0dd0ab7278574866fe96))
+* **mcp-server:** preserve the dispatch window for a disputed stop ([#5080](https://github.com/The-Vibe-Company/armada/issues/5080)) ([6af9d98](https://github.com/The-Vibe-Company/armada/commit/6af9d98019a543c7db4bee681c90e741bc052ab3))
+* **mcp-server:** preserve unresolved volume ownership across launch takeover ([#5070](https://github.com/The-Vibe-Company/armada/issues/5070)) ([c0991b7](https://github.com/The-Vibe-Company/armada/commit/c0991b7b11caa5609459afbb584be453d5364567))
+* **mcp-server:** reconcile accepted turns after an actor role change ([#5017](https://github.com/The-Vibe-Company/armada/issues/5017)) ([5be8f97](https://github.com/The-Vibe-Company/armada/commit/5be8f97b358b3f82279852ff0d03e9aac7b104e3))
+* **mcp-server:** reconcile archived actors during durable launch ([#5025](https://github.com/The-Vibe-Company/armada/issues/5025)) ([ef7ad9f](https://github.com/The-Vibe-Company/armada/commit/ef7ad9fe82613b5f70aa711bbf48e95d6dde0668))
+* **mcp-server:** reconcile contested turn receipts without losing capacity ([#5050](https://github.com/The-Vibe-Company/armada/issues/5050)) ([cd9cd1a](https://github.com/The-Vibe-Company/armada/commit/cd9cd1ac13395dd4d3902d6adb33f176728177ef))
+* **mcp-server:** reconcile durable late turn receipts across deployments ([#5084](https://github.com/The-Vibe-Company/armada/issues/5084)) ([c6ec73c](https://github.com/The-Vibe-Company/armada/commit/c6ec73c0fb0ac607389e301d13a7081ec04bf3a5))
+* **mcp-server:** reject borrowed credit before ordinary launch admission ([#5046](https://github.com/The-Vibe-Company/armada/issues/5046)) ([a8b397c](https://github.com/The-Vibe-Company/armada/commit/a8b397c207ea0cb130efe8d580d69e27bee56fb7))
+* **mcp-server:** report reconciled jobs and interrupted claims accurately ([#5034](https://github.com/The-Vibe-Company/armada/issues/5034)) ([0506f3b](https://github.com/The-Vibe-Company/armada/commit/0506f3b9105716b540052ca0cc1d6ea0c19438f1))
+* **mcp-server:** retain captured output through disputed stop ownership ([#5042](https://github.com/The-Vibe-Company/armada/issues/5042)) ([40ad717](https://github.com/The-Vibe-Company/armada/commit/40ad7172495cc39dfd5b6308f3b2d22a119c7eca))
+* **mcp-server:** retain ownership of unsettled durable volume requests ([#5058](https://github.com/The-Vibe-Company/armada/issues/5058)) ([a90ac9d](https://github.com/The-Vibe-Company/armada/commit/a90ac9dbb18695c23270a94b0ae2f75bae703efa))
+* **mcp-server:** retain queued successors through predecessor recovery ([#5078](https://github.com/The-Vibe-Company/armada/issues/5078)) ([f13253d](https://github.com/The-Vibe-Company/armada/commit/f13253d8ca2c3a2dcd190ea367f7a359a98e736f))
+* **mcp-server:** retain webhook identity through account changes and dispatch retirement ([#5091](https://github.com/The-Vibe-Company/armada/issues/5091)) ([58ca3da](https://github.com/The-Vibe-Company/armada/commit/58ca3daf49d7716145df99ae83f280c129959dd4))
+* **mcp-server:** serialize ordinary enrolment before locking the sandbox ([#5054](https://github.com/The-Vibe-Company/armada/issues/5054)) ([5120b23](https://github.com/The-Vibe-Company/armada/commit/5120b2304aef3dff7f7a78f9e9aea954c2262a55))
+* **mcp-server:** settle confirmed resume startup failures ([#5024](https://github.com/The-Vibe-Company/armada/issues/5024)) ([58c3e14](https://github.com/The-Vibe-Company/armada/commit/58c3e14ab1d373b249bd357e22ef93e431685e30))
+* **provider-boat:** distinguish archive attempts from confirmed retention ([#5053](https://github.com/The-Vibe-Company/armada/issues/5053)) ([5c7e57f](https://github.com/The-Vibe-Company/armada/commit/5c7e57f09a69cf1f5bfa69da4f878d9442b33bb0))
+* **provider-boat:** require consistent evidence for stop diagnostics ([#5068](https://github.com/The-Vibe-Company/armada/issues/5068)) ([40d3752](https://github.com/The-Vibe-Company/armada/commit/40d3752bcdeaea1090d602ebb612d1fb687407d1))
+* **provider-modal:** share the original allocation intent with stop readers ([#5031](https://github.com/The-Vibe-Company/armada/issues/5031)) ([345420b](https://github.com/The-Vibe-Company/armada/commit/345420bd4d6d7b698ac6e0826aea2bf5dce1f3b9))
+* **sdk:** validate send receipts before reporting success ([#5008](https://github.com/The-Vibe-Company/armada/issues/5008)) ([46e6149](https://github.com/The-Vibe-Company/armada/commit/46e61498bffb7c6d54e6bf6a409d91c02a013d44))
+
+
+### Performance Improvements
+
+* **dashboard:** bound the authorized last-turn read ([#5015](https://github.com/The-Vibe-Company/armada/issues/5015)) ([8fa8ef3](https://github.com/The-Vibe-Company/armada/commit/8fa8ef3597506ea87f91756ec283ed97c32c6295))
+
 ## [14.30.0](https://github.com/The-Vibe-Company/armada/compare/v14.29.4...v14.30.0) (2026-12-28)
 
 
