@@ -1,5 +1,5 @@
 import { describe, expect, jest, spyOn, test } from "bun:test";
-import type { Sql } from "@armada/core";
+import { ProviderError, type Sql } from "@armada/core";
 import { createSqlVaultStore, decryptSecret } from "@armada/core/server";
 import { carryPausedTurns } from "../src/account-template-pause.ts";
 import { createTurnDispatchJob } from "../src/account-turn-dispatch.ts";
@@ -23,6 +23,7 @@ import { controlMountModule } from "../src/server-mounts.ts";
 import { registerServer } from "../src/server-registration.ts";
 import type { ServerServices } from "../src/server-services.ts";
 import { sqlOver } from "../src/sql.ts";
+import { ResumeTurnDeferred } from "../src/tool-error.ts";
 import { shareTransactionLogs } from "../src/wake-bus.ts";
 import { rowOnlyDatabase } from "./row-only-database.ts";
 import { bunLikeSql, ENCRYPTION_KEY, harness, PUBLIC_URL } from "./support.ts";
@@ -152,6 +153,42 @@ test.each([true, false])("a throwing provider sink preserves a returned verdict 
   expect(lines.map((line) => JSON.parse(line))).toMatchObject([
     { event: "provider_call", requestId, outcome: accepted ? "ok" : "error" },
   ]);
+});
+
+test("a replayable send skips provider diagnostics only for the typed resume handoff", async () => {
+  const lines: string[] = [];
+  const requestId = crypto.randomUUID();
+  const send = (error: Error) =>
+    continueRequest(
+      requestId,
+      () =>
+        observeProviderCall(
+          "docker",
+          "send",
+          async () => {
+            throw error;
+          },
+          undefined,
+          { replayable: true },
+        ),
+      throwingSink(lines),
+    );
+  const deferred = new ResumeTurnDeferred("private-detail");
+  await expect(send(deferred)).rejects.toBe(deferred);
+  expect(lines).toEqual([]);
+
+  const failure = new ProviderError({
+    provider: "docker",
+    code: "unavailable",
+    message: deferred.message,
+    retryable: true,
+  });
+  await expect(send(failure)).rejects.toBe(failure);
+  expect(lines.map((line) => JSON.parse(line))).toMatchObject([
+    { event: "operator_failure", requestId, phase: "send", errorClass: "ProviderError" },
+    { event: "provider_call", requestId, provider: "docker", operation: "send", outcome: "error" },
+  ]);
+  expect(lines.join("")).not.toContain(deferred.message);
 });
 
 test("a throwing provider sink preserves the original adapter exception", async () => {
