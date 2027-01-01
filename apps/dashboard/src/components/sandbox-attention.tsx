@@ -1,5 +1,5 @@
 import { describeSandboxFailure, dockerWorkspaceReclaimedMessage } from "@armada/core";
-import type { DockerStartupDiagnostic } from "@armada/core/contract";
+import { type DockerStartupDiagnostic, MAX_LOG_PAGES, readLogsOperation } from "@armada/core/contract";
 import { capabilities } from "@armada/core/machine-capabilities";
 import Link from "next/link";
 import {
@@ -15,13 +15,14 @@ import { viewerGateway } from "@/lib/data/gateway";
 import type { SandboxDetail } from "@/lib/data/sandboxes";
 import { listMemberships, type Viewer } from "@/lib/data/viewer";
 import { hostDrivingRefusal } from "@/lib/durable-backing";
-import { parseEventPage } from "@/lib/events";
 import { GatewayError } from "@/lib/gateway";
 import { preservationView } from "@/lib/outcome";
-import { sandboxAttention, summarizeEvents, type TurnSummary } from "@/lib/sandbox-attention";
+import { createAttentionReader, sandboxAttention, type TurnSummary } from "@/lib/sandbox-attention";
 import { createClient } from "@/lib/supabase/server";
 
-/** One bounded, authorized event read; the highest-priority recovery owns the single banner. */
+const readAttentionTurn = createAttentionReader({ MAX_LOG_PAGES, readLogsOperation });
+
+/** The highest-priority recovery owns the single banner. */
 export async function SandboxAttention({
   sandbox,
   viewer,
@@ -35,22 +36,16 @@ export async function SandboxAttention({
   let turn: TurnSummary | null = null;
   const preserved = preservationView(sandbox.preservation_note, sandbox.status, sandbox.id, true);
   const host = sandbox.status === "failed" && capabilities(sandbox.provider).launchSource === "host";
-  const needsTurn =
-    sandbox.status === "ready" ||
-    sandbox.status === "running" ||
-    (sandbox.status === "failed" && (!host || Boolean(sandbox.task_outcome))) ||
-    (sandbox.status === "stopped" && preserved?.kind !== "preserved" && Boolean(sandbox.task_outcome));
-  if (gateway && needsTurn) {
+  if (gateway) {
     try {
-      const page = parseEventPage(await gateway.logs(sandbox.id, null, { all: true, limit: 500 }));
-      if (!page.hasMore) turn = summarizeEvents(page.events, sandbox.conversation_ids.at(-1));
+      turn = await readAttentionTurn(gateway.logs, sandbox);
     } catch (error) {
       if (!(error instanceof GatewayError)) throw error;
     }
   }
   const diagnostic = sandbox.status === "failed" ? await startupFailure : null;
   const dockerReason = diagnostic?.reason ?? (diagnostic?.oomKilled ? "oom_killed" : undefined);
-  const view = sandboxAttention(sandbox, turn, new Date());
+  const view = sandboxAttention(gateway && !turn ? { ...sandbox, task_outcome: null } : sandbox, turn, new Date());
   let title: string | null = null;
   let detail: string | null = null;
   let action: React.ReactNode = null;

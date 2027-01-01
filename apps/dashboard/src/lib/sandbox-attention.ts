@@ -1,8 +1,10 @@
 import type { PromptStatus, Sandbox, SandboxStatus } from "@armada/core";
-import { describeSandboxFailure } from "@armada/core";
+import { describeSandboxFailure, isRecord } from "@armada/core";
+import { capabilities } from "@armada/core/machine-capabilities";
 import { projectChat } from "./chat.ts";
-import { type ChatEvent, isActiveStatus } from "./events.ts";
+import { type ChatEvent, conversationReadDirection, isActiveStatus, parseAttentionPage } from "./events.ts";
 import { describeFailure } from "./failure.ts";
+import type { sandboxGateway } from "./gateway.ts";
 import { formatDuration, readLifecycle } from "./lifecycle.ts";
 import { type OutcomeView, outcomeView, type PreservationView, parseTaskOutcome, preservationView } from "./outcome.ts";
 import { parsePullRequests } from "./pull-requests.ts";
@@ -13,6 +15,18 @@ const EXPIRY_WARNING_SECONDS = 30 * 60;
 
 /** A prompt longer than this is not carried to the page for a one-click resend: it is resent from its conversation. */
 const RESEND_MAX_CHARS = 16_000;
+const PREVIEW_SUFFIX = "… [truncated]";
+function couldBePreview(text: string) {
+  if (text.includes("[REDACTED]")) return true;
+  if (!text.endsWith(PREVIEW_SUFFIX)) return false;
+  const prefix = text.slice(0, -PREVIEW_SUFFIX.length);
+  if (prefix.length === 15_999 || prefix.length === 16_000) return true;
+  try {
+    return JSON.stringify(JSON.parse(prefix)) === prefix;
+  } catch {
+    return false;
+  }
+}
 
 /** What a one-click "Continue" sends to an agent that finished without reporting an outcome. */
 export const CONTINUE_PROMPT =
@@ -46,7 +60,7 @@ export function summarizeEvents(events: readonly ChatEvent[], currentConversatio
       status = item.status;
       reason = item.reason ?? null;
       promptId = item.promptId ?? null;
-      const text = item.text.trim();
+      const text = couldBePreview(item.text) ? "" : item.text.trim();
       prompt = text && text.length <= RESEND_MAX_CHARS ? text : null;
       hasFinalReply = false;
     } else if (
@@ -283,4 +297,128 @@ function ackKey(sandboxId: string, parts: readonly string[]): string {
     hash = Math.imul(hash, 0x01000193) >>> 0;
   }
   return `${sandboxId}.${hash.toString(16).padStart(8, "0")}`;
+}
+
+type AttentionSandbox = Parameters<typeof sandboxAttention>[0] &
+  Pick<Sandbox, "conversation_ids" | "boat_runtime" | "provider" | "runtime_transport">;
+
+function needsAttentionTurn(sandbox: AttentionSandbox) {
+  if (sandbox.status === "ready" || sandbox.status === "running") return true;
+  const outcome = parseTaskOutcome(sandbox.task_outcome);
+  if (sandbox.status === "failed") return capabilities(sandbox.provider).launchSource !== "host" || !!outcome;
+  if (sandbox.status !== "stopped" || !outcome) return false;
+  if (preservationView(sandbox.preservation_note, sandbox.status, sandbox.id, true)?.kind === "preserved") return false;
+  const view = outcomeView(outcome, parsePullRequests(sandbox.pull_requests));
+  return view?.kind === "blocked" || (view?.kind === "ready" && !view.merged && !!view.pr?.href);
+}
+
+const PAGE_LIMIT = 500;
+const INCOMPLETE_PROMPT = "Stored prompt state is incomplete; live data may be stale.";
+
+type Logs = ReturnType<typeof sandboxGateway>["logs"];
+
+function needsRecoveryProof(turn: TurnSummary) {
+  if (turn.status === "failed") return isRecoverableReason(turn.reason);
+  return turn.status === "finished" || turn.status === "interrupted";
+}
+
+const MAX_UTF8_BYTES_PER_CODE_UNIT = 3;
+function ambiguousHistory(page: NonNullable<ReturnType<typeof parseAttentionPage>>, ids: string[], turn: TurnSummary) {
+  const { events } = page;
+  const conversation = ids.at(-1);
+  const known = new Set(ids);
+  const key = (e: ChatEvent) => JSON.stringify([e.conversationId, e.promptId, e.promptId ? null : e.id]);
+  const prompts = new Map<string, number>();
+  let selected = false;
+  for (const [index, event] of events.entries()) {
+    if (event.kind !== "prompt") continue;
+    const owner = key(event);
+    if (conversation && event.conversationId && !known.has(event.conversationId)) {
+      if (selected && !prompts.has(owner)) return true;
+    } else if (
+      (!event.conversationId || event.conversationId === conversation) &&
+      (event.promptId ?? null) === turn.promptId
+    )
+      selected = true;
+    prompts.set(owner, index);
+  }
+  return events.some((event, position) => {
+    if (event.kind !== "other" || event.type !== "event_truncated") return false;
+    if (page.source !== "armada-runtime" || !event.promptId || !event.conversationId || !isRecord(event.data))
+      return true;
+    const data = event.data;
+    if (
+      (data.originalKind !== "message" && data.originalKind !== "other" && data.originalKind !== "steer") ||
+      typeof data.bytes !== "number" ||
+      !Number.isSafeInteger(data.bytes) ||
+      data.bytes * MAX_UTF8_BYTES_PER_CODE_UNIT <= 262_144 ||
+      (data.terminal !== undefined && (data.terminal !== true || data.originalKind !== "message")) ||
+      Object.keys(data).some((key) => !["originalKind", "bytes", "terminal"].includes(key))
+    )
+      return true;
+    if (conversation && event.conversationId !== conversation) return false;
+    const index = prompts.get(key(event));
+    if (index === undefined) return true;
+    if (!data.terminal || turn.promptId !== event.promptId || !needsRecoveryProof(turn)) return false;
+    const prompt = events[index];
+    if (index <= position || prompt?.kind !== "prompt") return true;
+    return prompt.status !== "failed" && prompt.status !== "interrupted";
+  });
+}
+
+export function createAttentionReader({
+  readLogsOperation,
+  MAX_LOG_PAGES,
+}: Pick<typeof import("@armada/core/contract"), "readLogsOperation" | "MAX_LOG_PAGES">) {
+  const parsePage = (value: unknown, limit: number) =>
+    parseAttentionPage(readLogsOperation.output.safeParse(value).data, limit);
+  async function readForwardHistory(logs: Logs, id: string, runtime: boolean) {
+    const value = await logs(id, null, { all: true, limit: PAGE_LIMIT, ...(runtime ? { maxBytes: 262_144 } : {}) });
+    if (!isRecord(value) || value.hasMore !== false) return null;
+    return parsePage(value, MAX_LOG_PAGES * PAGE_LIMIT);
+  }
+
+  async function readRuntimeHistory(logs: Logs, id: string) {
+    const raw = await logs(id, null, { direction: "backward", limit: PAGE_LIMIT, maxBytes: 1_048_576 });
+    const first = parsePage(raw, PAGE_LIMIT);
+    if (first?.source !== "armada-runtime") return null;
+    if (first.cursor === null && first.olderCursor === undefined) return first;
+    if (!first.cursor?.trim() || !first.olderCursor?.trim()) return null;
+    if (!first.hasMore && first.threadStatus?.statusMessage !== INCOMPLETE_PROMPT) return first;
+    // WARNING: Only the server can deduplicate before filtering and resolve public prompt IDs for the entire read.
+    const full = await readForwardHistory(logs, id, true);
+    return full?.source === first.source && full.cursor?.trim() && full.olderCursor === undefined ? full : null;
+  }
+
+  return async function readAttentionTurn(logs: Logs, sandbox: AttentionSandbox) {
+    if (!needsAttentionTurn(sandbox)) return null;
+    const { id } = sandbox;
+    const conversation = sandbox.conversation_ids.at(-1);
+    const page =
+      conversationReadDirection(sandbox, "history") === "backward"
+        ? await readRuntimeHistory(logs, id)
+        : await readForwardHistory(logs, id, false);
+    if (!page || sandbox.conversation_ids.at(-1) !== conversation) return null;
+    const turn = summarizeEvents(page.events, conversation);
+    if (turn.status === "failed" && !isRecoverableReason(turn.reason)) return turn;
+    if (ambiguousHistory(page, sandbox.conversation_ids, turn)) return null;
+    if (page.threadStatus?.statusMessage === INCOMPLETE_PROMPT && turn.status !== "running") return null;
+    const prompt = page.threadStatus?.prompt;
+    if (
+      (sandbox.status === "running" || sandbox.status === "ready") &&
+      (page.runtimeFailure || (page.threadStatus && !["ready", "running"].includes(page.threadStatus.status)))
+    )
+      return null;
+    if (
+      turn.status !== "running" &&
+      isRecord(prompt) &&
+      (prompt.state === "running" || prompt.state === "queued") &&
+      (!conversation ||
+        !prompt.conversationId ||
+        prompt.conversationId === conversation ||
+        !sandbox.conversation_ids.includes(String(prompt.conversationId)))
+    )
+      return null;
+    return turn;
+  };
 }

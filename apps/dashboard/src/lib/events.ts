@@ -1,4 +1,5 @@
 import { type AgentEvent, isRecord, PROMPT_STATUSES, type SandboxStatus, type ToolCall } from "@armada/core";
+import type { readLogsOperation } from "@armada/core/contract";
 import { SANDBOX_STATUSES } from "@armada/core/sandbox-statuses";
 import { sandboxUsesRuntime } from "./sandbox-thread";
 
@@ -215,4 +216,40 @@ export async function readLogPages(
     throw new Error("The logs continuation requires an advancing cursor.");
   }
   return { ...page, cursor: page.cursor ?? initialCursor };
+}
+
+export function parseAttentionPage(page: ReturnType<typeof readLogsOperation.output.parse> | undefined, limit: number) {
+  if (!page || "error" in page || page.truncated === true || page.events.length > limit) return null;
+  if (!page.cursor?.trim() && (page.events.length || page.hasMore)) return null;
+  const ids = new Set<string>();
+  const events: ChatEvent[] = [];
+  for (const raw of page.events) {
+    const event = normalizeEvent(raw);
+    if (
+      !event ||
+      !event.id.trim() ||
+      !Number.isSafeInteger(event.at) ||
+      event.at < 0 ||
+      ids.has(event.id) ||
+      raw.truncated === true
+    )
+      return null;
+    if (event.promptId?.trim() === "" || event.conversationId?.trim() === "") return null;
+    ids.add(event.id);
+    if (event.kind === "other") {
+      if (!raw.type || raw.type !== event.type || event.type === "context_truncated") return null;
+    } else if (typeof raw.text !== "string") return null;
+    if (event.kind === "prompt" && (raw.reason !== event.reason || (!event.promptId && !event.text))) return null;
+    if (
+      event.kind === "message" &&
+      (raw.partial !== event.partial ||
+        raw.messageId !== event.messageId ||
+        raw.textMode !== event.textMode ||
+        !Array.isArray(raw.tools) ||
+        raw.tools.length !== event.tools.length)
+    )
+      return null;
+    events.push(event);
+  }
+  return { ...page, events };
 }
