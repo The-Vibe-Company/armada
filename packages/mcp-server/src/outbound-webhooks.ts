@@ -156,42 +156,31 @@ export async function recordWebhookDecisions(
 ) {
   if (!decisions.length) return;
   const projecting = source === "projection";
-  const result = await tx.query<{ id: string | null }>(
-    `with decisions as (select * from jsonb_to_recordset($1::jsonb) as a(
-       sandbox_id uuid,request_id uuid,native_prompt_id text,version text,accepted boolean,delivery_id uuid)),
-     updated as (
-       update public.outbound_webhook_deliveries d set confirmed_prompt_alias=case when a.accepted then ${aliasTuple} end
-       from decisions a join public.account_turn_queue q on q.sandbox_id=a.sandbox_id and q.request_id=a.request_id
-         and q.native_prompt_id=a.native_prompt_id
+  const valid = projecting
+    ? `proof.late_followup and a.version=${proofVersion}`
+    : `a.version=${TURN_VERSION} and (not a.accepted or not exists(select 1 from public.runtime_commands c where ${FOLLOWUP_COMMAND}))`;
+  const result = await tx.query<{ applied: boolean }>(
+    `with targets as materialized (
+       select d.id,d.ctid as tid,d.endpoint_id,a.accepted,case when a.accepted then ${aliasTuple} end as alias,
+         q.result_enc is not null and a.accepted as published,(${UNPUBLISHED_FOLLOWUP} and ${valid}) as valid
+       from jsonb_to_recordset($1::jsonb) as a(sandbox_id uuid,request_id uuid,native_prompt_id text,
+         version text,accepted boolean,delivery_id uuid)
+       join public.account_turn_queue q using(sandbox_id,request_id,native_prompt_id)
        join public.sandboxes s on s.id=q.sandbox_id and s.owner_id=q.owner_id and s.org_id=q.org_id
        join public.outbound_webhook_endpoints endpoint on endpoint.org_id=q.org_id
+       join public.outbound_webhook_deliveries d on d.endpoint_id=endpoint.id and d.payload->>'sandboxId'=a.sandbox_id::text
+         and d.payload->>'promptId'=a.native_prompt_id and (a.delivery_id is null or d.id=a.delivery_id)
        ${projecting ? proofJoins : ""}
-       where d.endpoint_id=endpoint.id and d.payload->>'sandboxId'=a.sandbox_id::text
-         and d.payload->>'promptId'=a.native_prompt_id and ${UNPUBLISHED_FOLLOWUP}
-         and ${
-           projecting
-             ? `d.id=a.delivery_id and proof.late_followup and a.version=${proofVersion}`
-             : `a.version=${TURN_VERSION} and not exists(select 1 from public.runtime_commands c where ${FOLLOWUP_COMMAND})`
-         }
-         and ($2::bigint is null or exists(select 1 from public.jobs j where j.id=d.id and j.org_id=q.org_id
-           and j.kind='webhook' and j.state='leased' and j.lease_epoch=$2 and j.lease_owner=$3 and j.lease_until>clock_timestamp()))
+       where $2::bigint is null or exists(select 1 from public.jobs j where j.id=d.id and j.org_id=q.org_id
+         and j.kind='webhook' and j.state='leased' and j.lease_epoch=$2 and j.lease_owner=$3 and j.lease_until>clock_timestamp())
+     ), updated as (
+       update public.outbound_webhook_deliveries d set confirmed_prompt_alias=t.alias from targets t
+       where t.valid and d.id=t.id and d.endpoint_id=t.endpoint_id and (not t.accepted or d.ctid=t.tid)
        returning d.id
-     ) select id from updated union all
-     select null::uuid from decisions a where a.delivery_id is null and not exists(
-       select 1 from public.account_turn_queue q join public.sandboxes s on s.id=q.sandbox_id
-       where q.sandbox_id=a.sandbox_id and q.request_id=a.request_id and a.version=${TURN_VERSION}
-         and (not a.accepted or not exists(select 1 from public.runtime_commands c where ${FOLLOWUP_COMMAND})))
-     union all
-     select a.delivery_id from decisions a join public.account_turn_queue q using (sandbox_id,request_id)
-       join public.sandboxes s on s.id=q.sandbox_id and s.org_id=q.org_id and s.owner_id=q.owner_id
-       join public.outbound_webhook_deliveries d on d.id=a.delivery_id and d.payload->>'sandboxId'=q.sandbox_id::text
-         and d.payload->>'promptId'=a.native_prompt_id
-       join public.outbound_webhook_endpoints ep on ep.id=d.endpoint_id and ep.org_id=q.org_id
-       where q.result_enc is not null and q.native_prompt_id=a.native_prompt_id
-       and a.accepted and not exists(select 1 from updated where id=a.delivery_id)`,
+     ) select t.published or u.id is not null as applied from targets t left join updated u using(id)`,
     [JSON.stringify(decisions), job?.lease_epoch ?? null, job?.lease_owner ?? null],
   );
-  if (projecting ? result.rows.length !== decisions.length : result.rows.some((r) => !r.id))
+  if ((projecting && result.rows.length !== decisions.length) || result.rows.some((r) => !r.applied))
     throw Error("Webhook evidence changed.");
 }
 
@@ -247,7 +236,10 @@ export function createOutboundWebhooks(
           decisions.push({ delivery_id: id, sandbox_id, request_id, native_prompt_id, version, accepted });
       }
     }
-    await recordWebhookDecisions(sql, decisions, "projection", job);
+    if (decisions.length) {
+      const confirm = (tx: Sql) => recordWebhookDecisions(tx, decisions, "projection", job);
+      await (sql.transaction ? sql.transaction(confirm) : confirm(sql));
+    }
     for (const [id, d] of deliveries) {
       const promptId = published.get(`${d.payload.sandboxId}:${d.payload.promptId}`) ?? aliases.get(id);
       if (promptId) d.payload = { ...d.payload, promptId };

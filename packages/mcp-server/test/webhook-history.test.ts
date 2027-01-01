@@ -32,9 +32,7 @@ async function fixture() {
   const { db, people, sharedGoldenId, openaiCredentialId } = await database();
   const sql = bunLikeSql(db);
   const { org, owner, admin } = people;
-  const id = crypto.randomUUID();
-  const request = crypto.randomUUID();
-  const native = crypto.randomUUID();
+  const [id, request, native] = [crypto.randomUUID(), crypto.randomUUID(), crypto.randomUUID()];
   const command = `follow_${request}`;
   const conversationId = "original";
   const saved = await seal({ id, request_id: request, prompt: "text" });
@@ -303,16 +301,28 @@ test("stale ownership and uncertain confirmation never reserve an attempt or sen
   expect(await listing()).toEqual([[delivery, request]]);
 });
 
-test("a changed sandbox between deletion and confirmation rolls back the prune", async () => {
-  const { sql } = await fixture();
-  const prune = sql.transaction!((tx) => {
-    const racing = intercept(tx, async (write, rows) => {
-      if (write && !rows) await tx.query("update sandboxes set docker_retention_deadline=docker_retention_deadline");
-    });
-    return currentSweep(racing);
-  });
+test.each(["sandbox", "delivery"])("a changed %s version rolls back the whole prune", async (change) => {
+  const { sql, endpoint, enqueue, delivery, native, listing } = await fixture();
+  await endpoint();
+  await enqueue();
+  const prune = sql.transaction!((tx) =>
+    currentSweep({
+      async query<T>(text: string, args?: unknown[]) {
+        if (text.includes("set confirmed_prompt_alias")) {
+          if (change === "sandbox")
+            await tx.query("update sandboxes set docker_retention_deadline=docker_retention_deadline");
+          else text = text.replace("d.ctid as tid", "first_value(d.ctid) over(order by d.id) as tid");
+        }
+        return tx.query<T>(text, args);
+      },
+    }),
+  );
   await expect(prune).rejects.toThrow("Webhook evidence changed.");
   expect((await sql.query("select 1 from runtime_commands")).rows).toHaveLength(1);
+  await legacySweep(sql);
+  const rows = await listing();
+  expect(rows).toContainEqual([delivery, native]);
+  expect(rows.map((row) => row[1])).toEqual([native, native]);
 });
 
 test("a negative snapshot revokes a confirmation committed after its read", async () => {
