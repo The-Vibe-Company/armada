@@ -9,7 +9,7 @@ import {
   pricedModel,
   supportsApiBudget,
 } from "./account-budget-admission.ts";
-import { AccountCapacityRefusal, checkAccountLimits } from "./account-capacity.ts";
+import { AccountCapacityRefusal, checkAccountLimits, type RecoverCapacity } from "./account-capacity.ts";
 import { dockerPoolOpenCodeModel } from "./docker-launch-account.ts";
 import { readPoolAccounts } from "./launch-account-pool.ts";
 import { launchCredentials } from "./launch-credentials.ts";
@@ -23,6 +23,7 @@ export async function selectTemplateAccount(
   encryptionKey: string | undefined,
   sandboxId: string | null = null,
   clock: () => number = Date.now,
+  recover?: RecoverCapacity,
 ) {
   const { harness, accountSteps: steps } = definition;
   if (!steps?.length) throw new VaultError("invalid", "This template has no account steps.");
@@ -82,7 +83,7 @@ export async function selectTemplateAccount(
     const fullModels = new Set<string>();
     for (const model of models) {
       try {
-        await checkAccountLimits(tx, row, row.id, sandboxId, model);
+        await checkAccountLimits(tx, row, row.id, sandboxId, model, recover);
       } catch (error) {
         if (!(error instanceof AccountCapacityRefusal)) throw error;
         fullModels.add(model);
