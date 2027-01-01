@@ -1,4 +1,5 @@
 import { modalLaunchSetupKeySql, type Sql } from "@armada/core/server";
+import { OWNER_STOP_MESSAGE } from "./account-turn-queue-sql.ts";
 import type { Job } from "./jobs/runner.ts";
 import { unresolvedResume } from "./modal-launch-handoff.ts";
 
@@ -130,7 +131,7 @@ export const UNCERTAIN_DISPATCH_MESSAGE = "Dispatch outcome uncertain; inspect s
 const CONFIRMED_STOP_MESSAGE = "Dispatch cancelled by confirmed stop.";
 
 export const UNPUBLISHED_FOLLOWUP = `(q.state='dispatching' or (q.state='failed'
-  and q.failure_reason in ('${UNCERTAIN_DISPATCH_MESSAGE}','${CANCELLED_TURN_MESSAGE}','${CONFIRMED_STOP_MESSAGE}')))
+  and q.failure_reason in ('${UNCERTAIN_DISPATCH_MESSAGE}','${CANCELLED_TURN_MESSAGE}','${CONFIRMED_STOP_MESSAGE}','${OWNER_STOP_MESSAGE}')))
   and q.result_enc is null and q.native_prompt_id is not null`;
 export const FOLLOWUP_COMMAND = `c.sandbox_id=q.sandbox_id
   and c.request_id in ('follow_'||q.request_id::text,'docker_prompt_'||q.request_id::text)`;

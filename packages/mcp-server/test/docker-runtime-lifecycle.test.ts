@@ -36,8 +36,9 @@ import { createRuntimeEvents } from "../src/runtime-events.ts";
 import { pruneRuntimeCommandsBatch } from "../src/runtime-history-prune.ts";
 import { createRuntimeMcp } from "../src/runtime-mcp.ts";
 import { createSandboxAccountChange } from "../src/sandbox-account-change.ts";
-import { createSandboxLifecycle, settleBoatStop } from "../src/sandbox-lifecycle.ts";
+import { createSandboxLifecycle } from "../src/sandbox-lifecycle.ts";
 import { callSharedTool } from "../src/tool-api.ts";
+import { archivedBoat, runBoatStop } from "./boat-stop.fixture.ts";
 import { fixtureMachineId, pollMachineBootstrap, queueMachineCreate } from "./docker-create.fixture.ts";
 import { queueMailboxStop } from "./docker-stop.fixture.ts";
 import { useMigratedDatabase } from "./migrated-database.ts";
@@ -1539,76 +1540,97 @@ test.each([
   }
 });
 
-test.each(["rebind", "conflicting conversation", "missing version", "valid"] as const)(
-  "webhook retry after confirmed stop preserves identity for %s",
-  async (scenario) => {
-    await using resources = new AsyncDisposableStack();
-    const turn = await lostRuntimeTurn(resources, "boat", true, false, true);
-    const { sql, f, input, queue } = turn;
-    const { org, owner } = f.people;
-    const { attempt, sent } = await webhookRetry(turn);
-    await turn.expire(false);
-    await f.deliverDroppedReply(async (reply) => {
-      const body = reply.body as { version?: number; result: { conversationId: string } };
-      if (scenario === "conflicting conversation") body.result.conversationId = "other";
-      if (scenario === "missing version") delete body.version;
-      await f.bridge.complete(f.active.runtimeToken, f.active.epoch, reply);
+test.each([
+  { stop: "rebind", ack: "valid" },
+  { stop: "exit", ack: "conflicting conversation" },
+  { stop: "exit", ack: "missing version" },
+  { stop: "exit", ack: "valid" },
+  { stop: "owner", ack: "conflicting conversation" },
+  { stop: "owner", ack: "missing version" },
+  { stop: "owner", ack: "valid" },
+] as const)("webhook retry preserves identity after $stop with $ack ACK", async ({ stop, ack }) => {
+  await using resources = new AsyncDisposableStack();
+  const turn = await lostRuntimeTurn(resources, "boat", true, false, true);
+  const { sql, f, input, queue } = turn;
+  const { org, owner } = f.people;
+  const { attempt, sent } = await webhookRetry(turn);
+  await turn.expire(false);
+  await f.deliverDroppedReply(async (reply) => {
+    const body = reply.body as { version?: number; result: { conversationId: string } };
+    if (ack === "conflicting conversation") body.result.conversationId = "other";
+    if (ack === "missing version") delete body.version;
+    await f.bridge.complete(f.active.runtimeToken, f.active.epoch, reply);
+  });
+  await turn.finish();
+  const valid = ack === "valid";
+  const native = turn.accepted.native_prompt_id;
+  const promptId = valid ? input.request_id : native;
+  expect(await turn.receipt()).toMatchObject([{ state: "dispatching", native_prompt_id: native, published: false }]);
+  expect(await deliveryIds(sql, org, owner)).toEqual([promptId]);
+  const id = await attempt();
+  if (stop === "rebind") {
+    await queue.cancelQueued(f.caller, input.id);
+    await turn.observe();
+    await ownerStop(turn);
+    expect(await runBoatStop(sql, archivedBoat())).toBe("done");
+  } else if (stop === "owner") {
+    const sandboxes = createSqlData(sql)(f.caller).sandboxes;
+    const target = (await sandboxes.get(input.id))!;
+    await sandboxes.update(input.id, {
+      ownerStop: true,
+      status: "stopping",
+      stopRequested: true,
+      advanceGeneration: true,
+      activityToken: randomUUID(),
+      expectedGeneration: target.lifecycleGeneration!,
     });
-    await turn.finish();
-    const valid = scenario === "valid" || scenario === "rebind";
-    const native = turn.accepted.native_prompt_id;
-    const promptId = valid ? input.request_id : native;
-    expect(await turn.receipt()).toMatchObject([{ state: "dispatching", native_prompt_id: native, published: false }]);
-    expect(await deliveryIds(sql, org, owner)).toEqual([promptId]);
-    const id = await attempt();
-    if (scenario === "rebind") {
-      await queue.cancelQueued(f.caller, input.id);
-      await turn.observe();
-      await ownerStop(turn);
-      await sql.transaction!((tx) => settleBoatStop(tx, input.id, 2, null, new Date()));
-    } else {
-      await turn.observe(true);
-      await turn.run();
-    }
-    const reason = scenario === "rebind" ? "Queued prompt was cancelled." : "Dispatch cancelled by confirmed stop.";
-    expect(
-      (
-        await sql.query("select state,dispatch_generation,failure_reason from account_turn_queue where request_id=$1", [
-          input.request_id,
-        ])
-      ).rows,
-    ).toEqual([{ state: "failed", dispatch_generation: null, failure_reason: reason }]);
-    if (scenario === "rebind") {
-      const binding = { credentialId: f.account.id, credentialVersion: f.account.version + 1 };
-      await sql.query("update credentials set value_enc=$2 where id=$1", [
-        f.account.id,
-        await encryptSecret("rotated", ENCRYPTION_KEY),
-      ]);
-      const bind = createSandboxAccountChange(sql, {
-        resolve: async () => ({ binding, env: {}, secrets: [], codexAuthJson: true }),
-      });
-      expect(await bind(f.caller, { id: input.id, credentialId: f.account.id })).toMatchObject({
-        ...binding,
-        status: "bound",
-      });
-    }
-    expect(await attempt()).toBe(id);
-    const listing = await deliveryIds(sql, org, owner);
-    expect(await pruneRuntimeCommandsBatch(sql, [input.id], 5000, ENCRYPTION_KEY)).toBeGreaterThan(0);
-    expect({ sent, listing, pruned: await deliveryIds(sql, org, owner) }).toMatchObject({
-      sent: [
-        { id, promptId },
-        { id, promptId },
-      ],
-      listing: [promptId],
-      pruned: [promptId],
+    expect(await runBoatStop(sql, archivedBoat())).toBe("done");
+  } else {
+    await turn.observe(true);
+    await turn.run();
+  }
+  const reason = {
+    rebind: "Queued prompt was cancelled.",
+    exit: "Dispatch cancelled by confirmed stop.",
+    owner: "Dispatch refused by owner stop.",
+  }[stop];
+  expect(
+    (
+      await sql.query("select state,dispatch_generation,failure_reason from account_turn_queue where request_id=$1", [
+        input.request_id,
+      ])
+    ).rows,
+  ).toEqual([{ state: "failed", dispatch_generation: null, failure_reason: reason }]);
+  if (stop === "rebind") {
+    const binding = { credentialId: f.account.id, credentialVersion: f.account.version + 1 };
+    await sql.query("update credentials set value_enc=$2 where id=$1", [
+      f.account.id,
+      await encryptSecret("rotated", ENCRYPTION_KEY),
+    ]);
+    const bind = createSandboxAccountChange(sql, {
+      resolve: async () => ({ binding, env: {}, secrets: [], codexAuthJson: true }),
     });
-    expect(await queue.status(f.caller, input.id, input.request_id)).toMatchObject({ failed: true, message: reason });
-    expect(
-      (await sql.query("select native_prompt_id from account_turn_queue where request_id=$1", [input.request_id])).rows,
-    ).toEqual([{ native_prompt_id: valid ? native : null }]);
-  },
-);
+    expect(await bind(f.caller, { id: input.id, credentialId: f.account.id })).toMatchObject({
+      ...binding,
+      status: "bound",
+    });
+  }
+  expect(await attempt()).toBe(id);
+  const listing = await deliveryIds(sql, org, owner);
+  expect(await pruneRuntimeCommandsBatch(sql, [input.id], 5000, ENCRYPTION_KEY)).toBeGreaterThan(0);
+  expect({ sent, listing, pruned: await deliveryIds(sql, org, owner) }).toMatchObject({
+    sent: [
+      { id, promptId },
+      { id, promptId },
+    ],
+    listing: [promptId],
+    pruned: [promptId],
+  });
+  expect(await queue.status(f.caller, input.id, input.request_id)).toMatchObject({ failed: true, message: reason });
+  expect(
+    (await sql.query("select native_prompt_id from account_turn_queue where request_id=$1", [input.request_id])).rows,
+  ).toEqual([{ native_prompt_id: valid ? native : null }]);
+});
 
 async function drainingWriter(resources: AsyncDisposableStack, initial: boolean) {
   const turn = await lostRuntimeTurn(resources, "modal", initial, false, true);
@@ -1627,6 +1649,21 @@ async function drainingWriter(resources: AsyncDisposableStack, initial: boolean)
   ]);
   return { turn, successor, native, conversationId };
 }
+
+test("delivery and status reject a changed live credential version", async () => {
+  await using resources = new AsyncDisposableStack();
+  const { turn, native } = await drainingWriter(resources, true);
+  const { sql, f, input, queue } = turn;
+  const { org, owner } = f.people;
+  await webhookRetry(turn);
+  await turn.finish();
+  expect(await deliveryIds(sql, org, owner)).toEqual([input.request_id]);
+  await sql.query("update account_turn_queue set credential_version=credential_version+1 where request_id=$1", [
+    input.request_id,
+  ]);
+  expect(await deliveryIds(sql, org, owner)).toEqual([native]);
+  expect(await queue.status(f.caller, input.id, input.request_id)).toMatchObject({ failed: true });
+});
 
 test.each([
   "status",
