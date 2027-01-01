@@ -104,7 +104,7 @@ import {
 import { describeFailure } from "@/lib/failure";
 import type { LaunchKey } from "@/lib/launch-key";
 import { LIVE_FLEET_REFRESH_EVENT } from "@/lib/live-sandbox-view";
-import { retainTurnDiagnostics, turnModelDisplay } from "@/lib/sandbox-model";
+import { refreshTurnWait, retainTurnDiagnostics, turnModelDisplay } from "@/lib/sandbox-model";
 import { cn } from "@/lib/utils";
 
 const WORKING_POLL_MS = 1_000;
@@ -283,7 +283,9 @@ export function SandboxChat(props: Props) {
     accessEnded: false,
   });
   const [queueNotice, setQueueNotice] = useState<{ id: string; message: string } | null>(null);
-  const [turnModel, setTurnModel] = useState<ChatTurnModel | null>(() => initialCache?.turnModel ?? null);
+  const [turnModel, setTurnModel] = useState<ChatTurnModel | null>(() =>
+    refreshTurnWait(initialCache?.turnModel ?? null, events, Date.now()),
+  );
   const [loadingOlder, setLoadingOlder] = useState(false);
   const known = useRef<SandboxStatus>(initialCache?.status ?? initialStatus);
   const hasActiveOutboxRef = useRef(false);
@@ -291,7 +293,13 @@ export function SandboxChat(props: Props) {
   const isCurrent = useCallback((session: PollSession) => session.active && sessionRef.current === session, []);
 
   const applyMetadata = useCallback(
-    (session: PollSession, body: Record<string, unknown>, checkingRetry: boolean, target?: string) => {
+    (
+      session: PollSession,
+      body: Record<string, unknown>,
+      checkingRetry: boolean,
+      target: string | undefined,
+      historyEvents = currentHistory.current.events,
+    ) => {
       if (!isCurrent(session)) return null;
       const prompt = isRecord(body.prompt) ? body.prompt : null;
       observeStatus(body);
@@ -315,7 +323,14 @@ export function SandboxChat(props: Props) {
           ? { id: prompt.promptId, message: prompt.reason }
           : null,
       );
-      if (live.prompt !== undefined) setTurnModel((previous) => retainTurnDiagnostics(previous, turn, target));
+      const now = Date.now();
+      setTurnModel((previous) =>
+        refreshTurnWait(
+          live.prompt === undefined ? previous : retainTurnDiagnostics(previous, turn, target),
+          historyEvents,
+          now,
+        ),
+      );
       if (prompt?.state === "failed" && typeof prompt.promptId === "string") {
         const id = prompt.promptId;
         const reason = typeof prompt.reason === "string" ? prompt.reason : "The turn failed.";
@@ -451,13 +466,12 @@ export function SandboxChat(props: Props) {
         if (!isSuccessfulPage(body)) {
           return { kind: "retryable", message: "The server returned an invalid conversation response." };
         }
-        const metadata = applyMetadata(session, body, checkingRetry, oldestPending);
-        if (!metadata || !isCurrent(session)) return { kind: "aborted" };
-
         const page = parseEventPage(body);
-        page.events.forEach(observePrompt);
         const backward = body.backward === true;
         const next = applyChatPage(currentHistory.current, page, backward ? "latest" : "forward");
+        const metadata = applyMetadata(session, body, checkingRetry, oldestPending, next?.events);
+        if (!metadata || !isCurrent(session)) return { kind: "aborted" };
+        page.events.forEach(observePrompt);
         if (!next) {
           return { kind: "retryable", message: "The server returned a conversation page without a new cursor." };
         }

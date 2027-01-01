@@ -1,4 +1,4 @@
-import { afterEach, expect, mock, spyOn, test } from "bun:test";
+import { afterEach, expect, mock, setSystemTime, spyOn, test } from "bun:test";
 import { MODEL_CATALOG, modelRateLimit, promptFailureReason, turnModelEvidence } from "@armada/core";
 import { type SandboxStatus, sandboxOperations } from "@armada/core/contract";
 import { AppRouterContext, type AppRouterInstance } from "next/dist/shared/lib/app-router-context.shared-runtime";
@@ -20,6 +20,7 @@ import * as sandboxesData from "@/lib/data/sandboxes";
 import * as selectedOrg from "@/lib/data/selected-org";
 import * as viewer from "@/lib/data/viewer";
 import * as env from "@/lib/env";
+import type { ChatEvent } from "@/lib/events";
 import { LIVE_FLEET_CHANGE_EVENT, LIVE_FLEET_REFRESH_EVENT, type LiveSandboxes } from "@/lib/live-sandbox-view";
 import type { SandboxListMetadata } from "@/lib/sandbox-access";
 import * as supabase from "@/lib/supabase/server";
@@ -1085,7 +1086,9 @@ const uncertain = "Dispatch outcome uncertain; inspect sandbox history before re
 function dockerReads(failLogs = false) {
   const cursors: (string | null)[] = [];
   const targets: (string | undefined)[] = [];
-  const live: { prompt?: SandboxStatus["prompt"]; events: ReturnType<typeof promptEvent>[] } = { events: [] };
+  const live: { prompt?: SandboxStatus["prompt"]; events: (ReturnType<typeof promptEvent> | ChatEvent)[] } = {
+    events: [],
+  };
   const receipt: { prompt: SandboxStatus["prompt"]; statusMessage: string | null; missing?: boolean } = {
     prompt: null,
     statusMessage: null,
@@ -1229,10 +1232,41 @@ test.each([
   }
 });
 
+function waitEvent(promptId: string) {
+  return {
+    id: "wait",
+    at: 1000,
+    promptId,
+    kind: "other",
+    type: "armada/modelRateLimit",
+    data: { retryCount: 2, delayMs: 20000, totalWaitMs: 21000 },
+  } as const;
+}
+
+function activeWait(promptId: string) {
+  return modelRateLimit([waitEvent(promptId)], promptId, 2000);
+}
+
+function replyEvent(promptId: string, at: number): ChatEvent {
+  return {
+    id: `reply-${at}`,
+    at,
+    promptId,
+    conversationId: "c1",
+    kind: "message",
+    text: "Running",
+    partial: true,
+    tools: [],
+  };
+}
+
 test.each([
   ["mismatch", "changed ID"],
   ["rate limit", "changed ID"],
   ["rate limit", "terminal"],
+  ["rate limit", "expiry"],
+  ["rate limit", "progress"],
+  ["rate limit", "explicit null"],
 ] as const)("Dialout keeps %s after an unrelated lost send until %s", async (diagnostic, change) => {
   const { read, receipt, live, targets, cursors } = dockerReads();
   const promptId = "44444444-4444-4444-8444-444444444444";
@@ -1244,20 +1278,7 @@ test.each([
     ? {
         ...current,
         state: "running",
-        rateLimit: modelRateLimit(
-          [
-            {
-              id: "wait",
-              at: 1000,
-              promptId,
-              kind: "other",
-              type: "armada/modelRateLimit",
-              data: { retryCount: 2, delayMs: 20000, totalWaitMs: 21000 },
-            },
-          ],
-          promptId,
-          2000,
-        ),
+        rateLimit: activeWait(promptId),
       }
     : {
         ...current,
@@ -1294,6 +1315,7 @@ test.each([
     });
   let renderer!: ReactTestRenderer;
   try {
+    setSystemTime(new Date(2000));
     await act(async () => {
       renderer = mountChat(replaySandbox, "ready", router, (el) => (el.type === "form" ? {} : null));
     });
@@ -1304,17 +1326,63 @@ test.each([
     await send();
     expect(lost).toMatch(/^[0-9a-f-]{36}$/);
     expect(lost).not.toBe(promptId);
+    if (change === "expiry") setSystemTime(new Date(20999));
+    if (change === "progress") live.events = [replyEvent("other", 1500), replyEvent(promptId, 900)];
     await refresh();
     expect(targets.filter(Boolean)).toEqual([lost]);
-    expect(JSON.stringify(renderer.toJSON())).toContain(notice);
-    live.prompt = change === "terminal" ? { ...current, state: "finished" } : { ...live.prompt, promptId: "other" };
+    const before = JSON.stringify(renderer.toJSON());
+    expect(before).toContain(notice);
+    if (change === "terminal") live.prompt = { ...current, state: "finished" };
+    if (change === "changed ID") live.prompt = { ...live.prompt, promptId: "other" };
+    if (change === "expiry") setSystemTime(new Date(21000));
+    if (change === "progress") {
+      setSystemTime(new Date(4000));
+      live.events = [replyEvent(promptId, 3000)];
+    }
+    if (change === "explicit null") live.prompt = { ...live.prompt, rateLimit: null };
     await refresh();
     expect(targets).toEqual([undefined, undefined, lost, lost]);
     expect(cursors).toHaveLength(4);
     expect(JSON.stringify(renderer.toJSON())).not.toContain(notice);
-    expect(renderer.root.findAllByProps({ title: "Interrupt · Esc" }).length > 0).toBe(rate && change !== "terminal");
+    expect(
+      renderer.root.findAllByType("button").some(({ props }) => props.title === "Interrupt · Esc" && !props.disabled),
+    ).toBe(rate && change !== "terminal");
+    if (change === "expiry") expect(before).toContain("retrying in 1 s");
   } finally {
+    setSystemTime();
     mock.restore();
+    await act(async () => renderer?.unmount());
+  }
+});
+
+test.each(["active", "expired", "progress"] as const)("SandboxChat checks a warm chat wait (%s)", async (scenario) => {
+  const promptId = "current";
+  const events: ChatEvent[] = [waitEvent(promptId)];
+  if (scenario === "progress") events.push(replyEvent(promptId, 1000));
+  setChatCache("org-1", replaySandbox, {
+    history: { events, cursor: `ar1_${replaySandbox}_1`, olderCursor: null, loaded: true },
+    status: "running",
+    statusMessage: null,
+    hasLiveStatus: true,
+    idlePaused: false,
+    turnModel: { promptId, state: "running", conversationId: "c1", rateLimit: activeWait(promptId) },
+    updatedAt: 2000,
+  });
+  installDom(async () => new Promise<Response>(() => {}));
+  let renderer!: ReactTestRenderer;
+  try {
+    setSystemTime(new Date(scenario === "expired" ? 21000 : 3000));
+    await act(async () => {
+      renderer = mountChat(replaySandbox, "ready");
+    });
+    const page = JSON.stringify(renderer.toJSON());
+    expect(page.includes("Rate limited by the model provider")).toBe(scenario === "active");
+    expect(
+      renderer.root.findAllByType("button").some(({ props }) => props.title === "Interrupt · Esc" && !props.disabled),
+    ).toBe(true);
+    if (scenario === "active") expect(page).toContain("retrying in 18 s");
+  } finally {
+    setSystemTime();
     await act(async () => renderer?.unmount());
   }
 });
@@ -1365,6 +1433,7 @@ test.each(["accepted", "lost", "rate limit", "queue", "different"])(
     const streams = installChatStreams();
     let renderer!: ReactTestRenderer;
     try {
+      setSystemTime(new Date(1000));
       await act(async () => {
         renderer = mountChat(replaySandbox, "ready", router, (el) => (el.type === "form" ? {} : null));
       });
@@ -1383,6 +1452,7 @@ test.each(["accepted", "lost", "rate limit", "queue", "different"])(
       expect(page.includes(waiting)).toBe(queue);
       expect(renderer.root.findAllByProps({ title: "Interrupt · Esc" }).length > 0).toBe(different || rate);
     } finally {
+      setSystemTime();
       mock.restore();
       await act(async () => renderer?.unmount());
     }

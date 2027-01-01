@@ -1,5 +1,6 @@
 import type { Harness } from "@armada/core";
 import type { ChatTurnModel } from "./chat-cache";
+import type { ChatEvent } from "./events";
 import { modelLabel } from "./template-fields";
 
 const DEFAULT_MODEL_ALIAS = "default";
@@ -69,6 +70,37 @@ export function retainTurnDiagnostics(previous: ChatTurnModel | null, turn: Chat
     ...(turn.state === "running" && rateLimit?.waiting ? { rateLimit } : {}),
     ...turn,
   };
+}
+
+export function refreshTurnWait(
+  turn: ChatTurnModel | null,
+  events: readonly ChatEvent[],
+  now: number,
+): ChatTurnModel | null {
+  const wait = turn?.rateLimit;
+  if (!turn || !wait?.waiting) return turn;
+  const { promptId } = turn;
+  if (!promptId || turn.state !== "running" || !(wait.retryAt > now)) return { ...turn, rateLimit: null };
+
+  const startedAt = wait.retryAt - wait.delayMs;
+  const marker = events.findLastIndex(
+    (event) =>
+      event.promptId === promptId &&
+      event.kind === "other" &&
+      event.type === "armada/modelRateLimit" &&
+      event.at === startedAt,
+  );
+  const progressed = events.some(
+    (event, index) =>
+      event.promptId === promptId &&
+      (event.kind === "message" || (event.kind === "prompt" && event.status !== "running")) &&
+      (marker >= 0 ? index > marker : event.at > startedAt),
+  );
+  if (progressed) return { ...turn, rateLimit: null };
+
+  const seconds = Math.ceil((wait.retryAt - now) / 1000);
+  const message = wait.message.replace(/ in \d+ s$/, ` in ${seconds} s`);
+  return message === wait.message ? turn : { ...turn, rateLimit: { ...wait, message } };
 }
 
 export function turnModelDisplay(
