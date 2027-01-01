@@ -16,7 +16,7 @@ import type { SandboxDetail } from "@/lib/data/sandboxes";
 import { listMemberships, type Viewer } from "@/lib/data/viewer";
 import { hostDrivingRefusal } from "@/lib/durable-backing";
 import { GatewayError } from "@/lib/gateway";
-import { preservationView } from "@/lib/outcome";
+import { parseTaskOutcome, preservationView } from "@/lib/outcome";
 import { createAttentionReader, sandboxAttention, type TurnSummary } from "@/lib/sandbox-attention";
 import { createClient } from "@/lib/supabase/server";
 
@@ -45,7 +45,28 @@ export async function SandboxAttention({
   }
   const diagnostic = sandbox.status === "failed" ? await startupFailure : null;
   const dockerReason = diagnostic?.reason ?? (diagnostic?.oomKilled ? "oom_killed" : undefined);
-  const view = sandboxAttention(gateway && !turn ? { ...sandbox, task_outcome: null } : sandbox, turn, new Date());
+  // WARNING: Admission clears the outcome and public receipt IDs cannot identify its native owner.
+  let outcome = sandbox.task_outcome;
+  if (gateway && turn && turn.status !== "running" && turn.status !== "failed" && parseTaskOutcome(outcome)) {
+    const client = await createClient();
+    const { data } = await client
+      .from("sandboxes")
+      .select("status,conversation_ids,task_prompt_id,task_outcome")
+      .eq("id", sandbox.id)
+      .eq("org_id", sandbox.org_id)
+      .maybeSingle();
+    if (
+      !data ||
+      data.status !== sandbox.status ||
+      !Array.isArray(data.conversation_ids) ||
+      data.conversation_ids.at(-1) !== sandbox.conversation_ids.at(-1) ||
+      (data.task_prompt_id !== sandbox.task_prompt_id && data.status === "running") ||
+      (data.task_outcome !== null && !parseTaskOutcome(data.task_outcome))
+    )
+      turn = null;
+    outcome = data?.task_outcome ?? null;
+  }
+  const view = sandboxAttention({ ...sandbox, task_outcome: gateway && !turn ? null : outcome }, turn, new Date());
   let title: string | null = null;
   let detail: string | null = null;
   let action: React.ReactNode = null;

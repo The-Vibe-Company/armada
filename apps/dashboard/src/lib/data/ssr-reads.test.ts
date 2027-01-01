@@ -1,4 +1,6 @@
 import { afterEach, expect, mock, spyOn, test } from "bun:test";
+import { type AgentEvent, buildEventPage, dedupeEvents } from "@armada/core";
+import { MAX_LOG_PAGES } from "@armada/core/contract";
 import { createClient } from "@supabase/supabase-js";
 import { AppRouterContext, type AppRouterInstance } from "next/dist/shared/lib/app-router-context.shared-runtime";
 import { createElement, Suspense } from "react";
@@ -1235,4 +1237,230 @@ test("direct server actions, relay tickets and SandboxAttention refuse durable/u
   }
   recordFetch(() => Response.json({ ...page, events: [event], threadStatus }));
   expect(renderHtml(await SandboxAttention({ sandbox, viewer }))).not.toMatch(/Ready to merge|Send it again/);
+});
+
+const ended = { ...baseEvent, text: "Continue", status: "interrupted", at: 199 } as const;
+const running = { ...ended, id: "start", status: "running", at: 200 } as const;
+const nextTurn = { ...ended, id: "next", promptId: "p2" };
+const notes = Array.from({ length: 500 }, (_, i) => ({
+  id: String(i),
+  kind: "other" as const,
+  type: "note",
+  at: i,
+  data: "",
+}));
+const noAction = /Send it again|Ask it to continue|Ready to merge|needs your help/;
+function live(prompt: unknown) {
+  return { settled: false, threadStatus: { status: "running", statusMessage: null, usage: null, prompt } };
+}
+const active = { promptId: "p1", conversationId: "c1", state: "running", reason: null };
+
+async function banner(
+  events: unknown[],
+  options: {
+    full?: unknown[];
+    metadata?: object;
+    confirmed?: object;
+    outcome?: object;
+    fresh?: object | null;
+    cost?: { requests: number; bytes: number };
+  } = {},
+) {
+  const row = {
+    ...dockerRow(),
+    conversation_ids: ["old", "c1"],
+    publicStatus: "ready",
+    durableBacking: "ordinary",
+    task_prompt_id: "native",
+    task_outcome: options.outcome ?? null,
+  };
+  const sandbox = row as unknown as Parameters<typeof SandboxAttention>[0]["sandbox"];
+  let reads = 0;
+  let refreshes = 0;
+  recordFetch((url, init) => {
+    if (url.pathname === P.sb) {
+      refreshes++;
+      expect(url.searchParams.get("id")).toBe(`eq.${firstId}`);
+      expect(url.searchParams.get("org_id")).toBe(`eq.${selected.org.id}`);
+      expect(url.searchParams.get("select")).toBe("status,conversation_ids,task_prompt_id,task_outcome");
+      return Response.json(options.fresh === null ? [] : [{ ...row, ...options.fresh }]);
+    }
+    expect(url.pathname).toBe("/api/v1/logs/read");
+    const read = JSON.parse(String(init?.body));
+    const backward = reads++ === 0;
+    expect(read).toEqual(
+      backward
+        ? { id: firstId, direction: "backward", limit: 500, maxBytes: 1048576 }
+        : { id: firstId, all: true, limit: 500, maxBytes: 262144 },
+    );
+    const page = { source: "armada-runtime", cursor: "opaque" };
+    const json = JSON.stringify(
+      backward
+        ? { ...page, olderCursor: "start", hasMore: !!options.full, events, ...options.metadata }
+        : { ...page, hasMore: false, events: options.full, ...options.confirmed },
+    );
+    if (options.cost) {
+      options.cost.requests++;
+      options.cost.bytes += Buffer.byteLength(json);
+    }
+    return new Response(json);
+  });
+  const html = renderHtml(await SandboxAttention({ sandbox, viewer }));
+  expect(reads).toBe(options.full ? 2 : 1);
+  expect(refreshes).toBeLessThanOrEqual(options.outcome ? 1 : 0);
+  return html;
+}
+
+test.each(["queued", "running"])("confirmation cannot forget a distinct same-text %s send", async (status) => {
+  const b = { ...nextTurn, status };
+  const tail = [ended, b];
+  for (const full of [[ended], [ended, { ...notes[0], id: b.id }], [ended, b]]) {
+    expect(await banner(tail, { full })).not.toMatch(noAction);
+  }
+  const published = { ...b, promptId: "receipt" };
+  expect(await banner(tail, { full: [ended, published] })).not.toMatch(noAction);
+  expect(await banner(tail, { full: [ended, { ...published, status: "interrupted" }] })).toContain("Send it again");
+});
+
+test.each(["interrupted", "failed", "finished"])(
+  "journal order proves %s despite a higher earlier clock",
+  async (status) => {
+    const last = { ...ended, status, ...(status === "failed" ? { reason: "machine restarted" } : {}) };
+    const action = status === "finished" ? "Ask it to continue" : "Send it again";
+    const metadata = live(active);
+    expect(await banner([running, last], { metadata })).toContain(action);
+    const full = [running, ...notes, last];
+    expect(await banner(full.slice(-500), { full, metadata, confirmed: metadata })).toContain(action);
+    expect(await banner([last, running], { metadata })).not.toMatch(noAction);
+  },
+);
+
+test("live activity needs an explicit journal resolution for the same turn", async () => {
+  const events = [running, ended];
+  for (const prompt of [{ ...active, promptId: "p2" }, { ...active, state: "unknown" }, {}, "running", null]) {
+    const metadata = live(prompt);
+    expect(await banner(events, { metadata })).not.toMatch(noAction);
+    expect(await banner(events, { metadata, full: events })).not.toMatch(noAction);
+  }
+  expect(await banner([ended], { metadata: live(active) })).not.toMatch(noAction);
+  expect(await banner([ended], { metadata: live({ ...active, conversationId: "old" }) })).toContain("Send it again");
+  expect(await banner([], { full: [ended, { ...nextTurn, status: "queued" }] })).not.toMatch(noAction);
+});
+
+test.each([
+  [{ state: "ready", prUrl: "https://github.com/acme/web/pull/42" }, "Ready to merge"],
+  [{ state: "blocked", reason: "Need input" }, "needs your help"],
+] as const)("the authorized outcome after confirmation owns the banner for %j", async (outcome, label) => {
+  const a = { ...ended, status: "finished" };
+  expect(await banner([a], { outcome, full: [{ ...a, promptId: "receipt" }] })).toContain(label);
+  const fresh = { task_prompt_id: "new", task_outcome: null };
+  for (const promptId of ["new", "receipt"]) {
+    const b = { ...nextTurn, promptId };
+    expect(await banner([a], { outcome, full: [a, b], fresh })).toContain("Send it again");
+    expect(await banner([a], { outcome, full: [a, { ...b, status: "finished" }], fresh })).toContain(
+      "Ask it to continue",
+    );
+  }
+  expect(await banner([a], { outcome, fresh: null })).not.toMatch(noAction);
+  expect(await banner([a], { outcome, fresh: { ...fresh, status: "running" } })).not.toMatch(noAction);
+});
+
+test("a published receipt retains safe recovery and explicit failure links only", async () => {
+  const full = [{ ...ended, promptId: "receipt" }];
+  expect(await banner([ended], { full })).toContain("Send it again");
+  expect(await banner([{ ...ended, text: "[REDACTED]" }])).not.toContain("Send it again");
+  const failure = { ...ended, status: "failed", reason: "auth_expiry" };
+  expect(await banner([failure], { metadata: live(active) })).toContain("Reconnect in Models");
+});
+
+async function archiveBanner(initial: AgentEvent[], append: AgentEvent[] = []) {
+  const cost = { requests: 0, bytes: 0, pages: 1 };
+  const rows = initial.map((event, i) => ({ event, cursor: String(i) }));
+  const tail = buildEventPage(
+    rows.slice(-500).reverse(),
+    { direction: "backward", limit: 500, maxBytes: 1048576 },
+    rows.length > 500,
+    "fixture",
+  );
+  const visible = (events: AgentEvent[]) =>
+    dedupeEvents(events).filter((e) => e.kind !== "other" || e.type !== "usage_report");
+  if (!tail.hasMore) return { html: await banner(visible(tail.events), { cost }), cost };
+  for (const event of append) rows.push({ event, cursor: String(rows.length) });
+  const all: AgentEvent[] = [];
+  let hasMore = true;
+  for (let i = 0; hasMore && i < MAX_LOG_PAGES; i++) {
+    const end = all.length + 500;
+    const page = buildEventPage(
+      rows.slice(all.length, end),
+      { limit: 500, maxBytes: 262144 },
+      rows.length > end,
+      "fixture",
+    );
+    all.push(...page.events);
+    hasMore = page.hasMore;
+    cost.pages++;
+  }
+  return { html: await banner(visible(tail.events), { cost, full: visible(all), confirmed: { hasMore } }), cost };
+}
+
+test("private replacement and filtered tails cannot resurrect an earlier interruption", async () => {
+  const b = { ...nextTurn, status: "queued" } as const;
+  const hidden = notes.map((e) => ({ ...e, type: "usage_report" }));
+  const replacement = { id: b.id, kind: "other", type: "usage_report", at: 201, data: null } as const;
+  expect((await archiveBanner([...notes, ended, b], [replacement])).html).not.toMatch(noAction);
+  expect((await archiveBanner([ended, ...hidden], [b])).html).not.toMatch(noAction);
+  expect((await archiveBanner([ended, ...hidden])).html).toContain("Send it again");
+});
+
+test("bounded archive reads render proven recovery through the last complete forward page", async () => {
+  const short = await archiveBanner([running, ended]);
+  const long = await archiveBanner([running, ...notes, ended]);
+  expect(short.html).toContain("Send it again");
+  expect(long.html).toContain("Send it again");
+  expect(short.cost).toEqual({ requests: 1, pages: 1, bytes: 325 });
+  expect(long.cost).toEqual({ requests: 2, pages: 3, bytes: 61015 });
+  const hidden = Array.from({ length: 49999 }, (_, i) => ({
+    id: String(i),
+    kind: "other" as const,
+    type: "usage_report",
+    at: i,
+    data: null,
+  }));
+  const capped = await archiveBanner([ended, ...hidden, nextTurn]);
+  expect(capped.cost).toMatchObject({ requests: 2, pages: 101 });
+  expect(capped.html).not.toMatch(noAction);
+});
+
+test("first-read activity needs a new resolution or a proven clock inversion", async () => {
+  const events = [{ ...running, at: 198 }, ended];
+  expect(await banner(events, { metadata: live(active), full: events })).not.toMatch(noAction);
+  const b = { ...nextTurn, status: "queued" };
+  const metadata = live({ ...active, promptId: b.promptId });
+  expect(await banner([ended, b], { metadata, full: [ended, nextTurn] })).toContain("Send it again");
+  expect(await banner([ended], { metadata, full: [ended, nextTurn] })).toContain("Send it again");
+  expect(await banner([ended], { metadata, full: [ended] })).not.toMatch(noAction);
+  expect(await banner([ended, b], { full: [ended, { ...nextTurn, promptId: ended.promptId }] })).not.toMatch(noAction);
+});
+
+test("public prompt IDs alone cannot assign a native outcome to a turn", async () => {
+  const visible = [{ ...ended, status: "finished" }, nextTurn];
+  const outcome = { state: "blocked", reason: "Need input" };
+  expect(await banner(visible, { outcome })).toContain("needs your help");
+  const fresh = { task_prompt_id: "other-native", task_outcome: null };
+  expect(await banner(visible, { outcome, fresh })).toContain("Send it again");
+  expect(await banner(visible, { outcome, fresh: { ...fresh, conversation_ids: ["c2"] } })).not.toMatch(noAction);
+});
+
+test("a remap cannot consume a separate active receipt or reorder it behind its old terminal event", async () => {
+  const events = [running, ended];
+  const full = events.map((event) => ({ ...event, promptId: "p2" }));
+  expect(await banner(events, { metadata: live({ ...active, promptId: "p2" }), full })).not.toMatch(noAction);
+  expect(await banner(events, { metadata: live(active), full })).toContain("Send it again");
+  expect(await banner([ended, running], { full: events })).not.toMatch(noAction);
+  expect(
+    await banner([ended], {
+      metadata: { runtimeFailure: { status: "failed", reason: "runtime_failure" } },
+      full: [ended],
+    }),
+  ).not.toMatch(noAction);
 });
