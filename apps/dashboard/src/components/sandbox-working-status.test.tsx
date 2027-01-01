@@ -1084,7 +1084,7 @@ const uncertain = "Dispatch outcome uncertain; inspect sandbox history before re
 
 function dockerReads(failLogs = false) {
   const cursors: (string | null)[] = [];
-  const targets: string[] = [];
+  const targets: (string | undefined)[] = [];
   const live: { prompt?: SandboxStatus["prompt"]; events: ReturnType<typeof promptEvent>[] } = { events: [] };
   const receipt: { prompt: SandboxStatus["prompt"]; statusMessage: string | null; missing?: boolean } = {
     prompt: null,

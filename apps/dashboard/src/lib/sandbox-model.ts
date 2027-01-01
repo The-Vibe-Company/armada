@@ -50,8 +50,6 @@ export function turnModelLabel(model: string | null | undefined) {
   return isDefaultModelAlias(trimmed) ? DEFAULT_MODEL_LABEL : trimmed;
 }
 
-// A scoped status miss can return the logs' activity-only prompt in both response fields.
-// Keep only diagnostic fields from the same public turn. Fresh fields, including nulls, win.
 export function retainTurnDiagnostics(previous: ChatTurnModel | null, turn: ChatTurnModel | null, target?: string) {
   if (
     !target ||
@@ -64,10 +62,10 @@ export function retainTurnDiagnostics(previous: ChatTurnModel | null, turn: Chat
     return turn;
   const { requestedModel, observedModel, modelSelectionReason, modelSelectionMessage, rateLimit } = previous;
   return {
-    requestedModel,
-    observedModel,
-    modelSelectionReason,
-    modelSelectionMessage,
+    requestedModel: requestedModel ?? null,
+    observedModel: observedModel ?? null,
+    modelSelectionReason: modelSelectionReason ?? null,
+    modelSelectionMessage: modelSelectionMessage ?? null,
     ...(turn.state === "running" && rateLimit?.waiting ? { rateLimit } : {}),
     ...turn,
   };
