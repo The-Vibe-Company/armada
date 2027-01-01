@@ -1,7 +1,9 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import { type FailureDiagnostic, failureDiagnostic } from "@armada/core/server";
+import { createHash } from "node:crypto";
+import { type FailureDiagnostic, failureDiagnostic, type Sql } from "@armada/core/server";
 import { redactForLog } from "./log.ts";
 import type { StopRefusalEvidence } from "./stop-refusal-evidence.ts";
+import { deferTransactionLog } from "./wake-bus.ts";
 
 export const REQUEST_ID_HEADER = "x-request-id";
 type Log = (line: string) => void;
@@ -26,7 +28,102 @@ function bestEffortLog(write: () => void) {
   }
 }
 
+function diagnosticJson(event: object) {
+  return JSON.stringify(event, (key, value) =>
+    key === "activityLeaseId" && typeof value === "string"
+      ? createHash("sha256").update(value.toLowerCase()).digest("hex")
+      : value,
+  );
+}
+
+export function recordActivityDiagnostic(
+  event:
+    | { event: "sandbox_activity_admitted"; sandboxId: string; activityLeaseId: string | undefined; kind: string }
+    | { event: "sandbox_delete_admission_refused"; sandboxId: string; observed: Record<string, unknown> | null },
+) {
+  bestEffortLog(() => console.info(diagnosticJson(event)));
+}
+
 const serverId = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/;
+
+const sequence = /^[0-9]{1,19}$/;
+
+export function recordJobAdmission(db: Sql, operationId: string, generation: number | null, autocommit = false) {
+  const request = current.getStore();
+  if (!request || !serverId.test(operationId)) return;
+  const { id: requestId, log } = request;
+  const write = () =>
+    bestEffortLog(() => {
+      (log ?? console.info)(
+        JSON.stringify({
+          event: "job_admitted",
+          requestId,
+          operationId,
+          generation:
+            generation === null || Number.isSafeInteger(generation) ? (generation?.toString() ?? null) : undefined,
+        }),
+      );
+    });
+  if (!deferTransactionLog(db, write) && autocommit) write();
+}
+
+type TurnOutcome = "admitted" | "deferred" | "denied" | "uncertain";
+type Attempt = {
+  operationId: string;
+  generation: string | null;
+  leaseEpoch: string;
+  turnOutcome?: TurnOutcome;
+  log: Log;
+};
+const attempts = new AsyncLocalStorage<Attempt>();
+
+function attemptFields(attempt: Attempt) {
+  const { operationId, generation, leaseEpoch } = attempt;
+  return {
+    operationId: serverId.test(operationId) ? operationId : undefined,
+    generation: generation === null || sequence.test(generation) ? generation : undefined,
+    leaseEpoch: sequence.test(leaseEpoch) ? leaseEpoch : undefined,
+  };
+}
+
+export function observeJobAttempt(
+  { id, generation, lease_epoch }: { id: string; generation: string | null; lease_epoch: string },
+  log: Log,
+  work: () => Promise<void>,
+) {
+  const attempt: Attempt = { operationId: id, generation, leaseEpoch: lease_epoch, log };
+  return attempts.run(attempt, () => {
+    bestEffortLog(() => log(JSON.stringify({ event: "job_attempt", ...attemptFields(attempt) })));
+    return work();
+  });
+}
+
+export function noteJobGeneration(generation: string | null) {
+  const attempt = attempts.getStore();
+  if (attempt) attempt.generation = generation;
+}
+
+export function noteTurnOutcome(outcome: TurnOutcome) {
+  const attempt = attempts.getStore();
+  if (attempt) attempt.turnOutcome = outcome;
+}
+
+export function recordJobOutcome(outcome: "done" | "fail" | "retry" | "lost" | "stale" | "uncertain") {
+  const attempt = attempts.getStore();
+  if (!attempt) return;
+  bestEffortLog(() => {
+    const committed = outcome === "done" || outcome === "fail" || outcome === "retry";
+    const turnOutcome = committed ? attempt.turnOutcome : undefined;
+    attempt.log(
+      JSON.stringify({
+        event: committed ? "job_committed" : "job_uncommitted",
+        ...attemptFields(attempt),
+        outcome: outcome === "fail" && turnOutcome === "deferred" ? "retry" : outcome,
+        turnOutcome,
+      }),
+    );
+  });
+}
 
 /**
  * Resume a request's correlation inside durable background work it handed off, so provider records there carry the ID returned to the caller. Without a well-formed ID
@@ -140,19 +237,21 @@ export function recordOperatorDiagnostic(
   } = {},
 ): void {
   const request = current.getStore();
+  const attempt = attempts.getStore();
   const log = options.log ?? request?.log ?? stderr;
   bestEffortLog(() => {
     log(
-      JSON.stringify({
+      diagnosticJson({
         event: "operator_failure",
         phase: redactForLog(phase),
         requestId: options.correlationId && serverId.test(options.correlationId) ? options.correlationId : request?.id,
         sandboxId: options.sandboxId && serverId.test(options.sandboxId) ? options.sandboxId : undefined,
-        operationId: options.operationId && serverId.test(options.operationId) ? options.operationId : undefined,
+        ...(attempt && (!options.operationId || options.operationId === attempt.operationId)
+          ? attemptFields(attempt)
+          : {}),
+        ...(options.operationId && serverId.test(options.operationId) ? { operationId: options.operationId } : {}),
         operationSequence:
-          options.operationSequence && /^[0-9]{1,19}$/.test(options.operationSequence)
-            ? options.operationSequence
-            : undefined,
+          options.operationSequence && sequence.test(options.operationSequence) ? options.operationSequence : undefined,
         code: options.code,
         refusalCode: options.refusalCode,
         causeCode: options.causeCode,
@@ -212,12 +311,14 @@ export async function observeProviderCall<T>(
   } finally {
     if (outcome !== null) {
       bestEffortLog(() => {
+        const attempt = attempts.getStore();
         const name = typeof provider === "function" ? provider() : provider;
         const log = request.log ?? (outcome === "ok" ? console.info : console.warn);
         log(
           JSON.stringify({
             event: "provider_call",
             requestId: request.id,
+            ...(attempt ? attemptFields(attempt) : {}),
             ...(name ? { provider: name } : {}),
             operation: redactForLog(typeof operation === "function" ? operation() : operation),
             outcome,

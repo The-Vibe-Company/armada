@@ -35,7 +35,7 @@ import type { Caller } from "./caller.ts";
 import { DataError } from "./data-error.ts";
 import { type Job, type JobKind, MODAL_INITIAL_TURN } from "./jobs/runner.ts";
 import { type LaunchAuthority, launchAuthorityCurrent } from "./jobs/template-launch-authority.ts";
-import { continueRequest, recordOperatorDiagnostic } from "./request-observability.ts";
+import { continueRequest, noteTurnOutcome, recordOperatorDiagnostic } from "./request-observability.ts";
 import { RuntimeCheckpointRejected } from "./runtime-checkpoint.ts";
 import type { RuntimeFollowupInput } from "./runtime-followup.ts";
 import type { RuntimeTurnClaim } from "./runtime-resume.ts";
@@ -344,7 +344,7 @@ export function createTurnDispatchJob(
           async commit(tx) {
             // WARNING: Waiting for the receipt here can deadlock with receipt-first claim reconciliation.
             await tx.query("lock table public.account_turn_queue in row exclusive mode nowait");
-            await tx.query(
+            const { rows } = await tx.query<{ uncertain: boolean }>(
               `with locked as materialized (
                  select sandbox_id, request_id from public.account_turn_queue
                  where sandbox_id=$1 and request_id=$2 and state in ('queued','dispatching') for update nowait
@@ -354,9 +354,11 @@ export function createTurnDispatchJob(
                    then '${UNCERTAIN_DISPATCH_MESSAGE}'
                    else 'Queued prompt could not start before its dispatch budget expired.' end
                from locked join public.sandboxes s on s.id=locked.sandbox_id
-               where q.sandbox_id=locked.sandbox_id and q.request_id=locked.request_id`,
+               where q.sandbox_id=locked.sandbox_id and q.request_id=locked.request_id
+               returning q.failure_reason='${UNCERTAIN_DISPATCH_MESSAGE}' as uncertain`,
               [sandboxId, requestId],
             );
+            if (rows[0]) noteTurnOutcome(rows[0].uncertain ? "uncertain" : "denied");
           },
         };
       const claim = { job, canDispatch: context.canDispatch, handoffGeneration: context.handoffGeneration };
@@ -364,10 +366,21 @@ export function createTurnDispatchJob(
       if (admitted) await dispatchAccountTurn(sql, key, admitted.entry, admitted.caller, dispatch, claim);
       const {
         rows: [receipt],
-      } = await sql.query<{ state: string }>(
-        "select state from public.account_turn_queue where sandbox_id=$1 and request_id=$2",
+      } = await sql.query<{ state: string; uncertain: boolean }>(
+        `select state, failure_reason='${UNCERTAIN_DISPATCH_MESSAGE}' as uncertain
+         from public.account_turn_queue where sandbox_id=$1 and request_id=$2`,
         [sandboxId, requestId],
       );
+      if (receipt)
+        noteTurnOutcome(
+          receipt.uncertain
+            ? "uncertain"
+            : receipt.state === "admitted"
+              ? "admitted"
+              : receipt.state === "failed"
+                ? "denied"
+                : "deferred",
+        );
       if (!receipt || receipt.state === "admitted" || receipt.state === "failed") return { status: "done" };
       if (!admitted) return { status: "retry", after: new Date(now() + 1_000), unattempted: true };
       // WARNING: A receipt back in the queue holds later prompts of a capped account, so it never waits longer.

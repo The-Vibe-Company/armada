@@ -87,10 +87,12 @@ function fixture(kind = "stop", dispatchBudgetMs?: number) {
         timers.set(callback, now + ms);
         return () => timers.delete(callback);
       },
+      (line) => diagnostics.push(line),
     );
   }
   return {
     runnerFor,
+    store,
     runner(run: JobKind["run"], concurrency = 1, options: Pick<JobKind, "drain" | "timeoutMs"> = {}) {
       return runnerFor({ [kind]: { run, concurrency, ...options } });
     },
@@ -132,24 +134,76 @@ test("job failures identify the fenced attempt without recording private diagnos
   f.rows[0]!.sandbox_id = "22222222-2222-4222-8222-222222222222";
   const runner = f.runner(async (job) => {
     job.payload = { private: "input" };
-    throw Object.assign(new Error("private diagnostic"), { code: "ECONNRESET" });
+    throw Object.assign(new Error("private diagnostic"), { code: "ECONNRESET", password: "private" });
   });
   expect(await runner.reconcileOne(tick)).toBe(true);
   await runner.drain();
-  expect(f.diagnostics).toHaveLength(1);
-  expect(f.diagnostics[0]).not.toContain("private");
-  expect(JSON.parse(f.diagnostics[0]!)).toMatchObject({
-    event: "operator_failure",
-    phase: "jobs.launch",
-    code: "job_execution_unavailable",
-    operationId: "11111111-1111-4111-8111-111111111111",
-    sandboxId: "22222222-2222-4222-8222-222222222222",
-    operationSequence: "1",
-    errorClass: "Error",
-    message: "ECONNRESET",
-  });
+  expect(f.diagnostics.join("")).not.toContain("private");
+  const attempt = { operationId: f.rows[0]!.id, generation: "1", leaseEpoch: "1" };
+  expect(f.diagnostics.map((line) => JSON.parse(line))).toMatchObject([
+    { event: "job_attempt", ...attempt },
+    { event: "job_uncommitted", outcome: "uncertain", ...attempt },
+    {
+      ...attempt,
+      event: "operator_failure",
+      phase: "jobs.launch",
+      code: "job_execution_unavailable",
+      sandboxId: "22222222-2222-4222-8222-222222222222",
+      operationSequence: "1",
+      errorClass: "Error",
+      message: "ECONNRESET",
+    },
+  ]);
   expect(f.completed).toEqual([]);
   expect(await runner.reconcileOne(tick)).toBe(false);
+});
+
+test("a throwing sink preserves an interrupted commit and withholds SQL values", async () => {
+  const f = fixture("resume");
+  f.rows[0]!.id = crypto.randomUUID();
+  const lines: string[] = [];
+  const failure = Object.assign(new Error("private SQL value"), {
+    name: "PostgresError",
+    errno: "23505",
+    detail: "private detail",
+    parameters: ["private argument"],
+  });
+  f.store.complete = async () => {
+    expect(lines.map((line) => JSON.parse(line).event)).toEqual(["job_attempt"]);
+    throw failure;
+  };
+  const log = (line: string) => {
+    lines.push(line);
+    throw new Error("private sink failure");
+  };
+  const runner = createJobsRunner(
+    f.store,
+    {
+      resume: {
+        concurrency: 1,
+        async run() {
+          return { status: "fail", reason: "private refusal" };
+        },
+      },
+    },
+    log,
+    () => () => {},
+    log,
+  );
+  expect(await runner.reconcileOne(tick)).toBe(true);
+  await runner.drain();
+  expect(lines.map((line) => JSON.parse(line))).toMatchObject([
+    { event: "job_attempt" },
+    { event: "job_uncommitted", outcome: "uncertain" },
+    {
+      event: "operator_failure",
+      message: "SQLSTATE 23505",
+      operationId: f.rows[0]!.id,
+      generation: "1",
+      leaseEpoch: "1",
+    },
+  ]);
+  expect(lines.join("")).not.toContain("private");
 });
 
 test("launch dispatch uses only the resolved adapter and retains concurrency and drain", async () => {
@@ -286,6 +340,12 @@ test("lease loss aborts the active handler, allows takeover, and ignores the lat
   finish.resolve();
   await runner.drain();
   expect(f.completed).toEqual(["one"]);
+  expect(f.diagnostics.map((line) => JSON.parse(line))).toMatchObject([
+    { event: "job_attempt", leaseEpoch: "1" },
+    { event: "job_attempt", leaseEpoch: "2" },
+    { event: "job_uncommitted", leaseEpoch: "1", outcome: "lost" },
+    { event: "job_committed", leaseEpoch: "2", outcome: "done" },
+  ]);
 });
 
 test("shutdown drains a renewal that is still in flight", async () => {
@@ -492,7 +552,11 @@ test("reconcileOne claims stop in the same pass when PR scan preparation rejects
   expect(f.completed).toEqual(["one"]);
   expect(f.rows[0]!.terminal).toBe(true);
   expect(f.timers.size).toBe(0);
-  expect(f.diagnostics).toHaveLength(1);
+  expect(f.diagnostics.map((line) => JSON.parse(line).event)).toEqual([
+    "operator_failure",
+    "job_attempt",
+    "job_committed",
+  ]);
   const line = f.diagnostics[0]!;
   expect(line).not.toContain("private");
   expect(line.length).toBeLessThan(1024);

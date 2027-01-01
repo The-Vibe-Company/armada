@@ -280,24 +280,32 @@ export async function waitForSandboxAdmission<T>(
 
 // Scoped authority calls reuse the original SQL transaction object. Only its owner knows
 // when the write commits, so collect wake keys there instead of publishing on reentry.
-const transactionWakes = new WeakMap<Sql, Set<string>>();
+const transactionWakes = new WeakMap<Sql, { keys: Set<string>; logs: Array<() => void> }>();
 
 export function collectTransactionWakes(tx: Sql) {
   const keys = new Set<string>();
-  transactionWakes.set(tx, keys);
+  const logs: Array<() => void> = [];
+  transactionWakes.set(tx, { keys, logs });
   return () => {
     for (const key of keys) runtimeWakes.notify(key);
+    for (const log of logs) log();
   };
 }
 
+export function deferTransactionLog(tx: Sql, log: () => void) {
+  const pending = transactionWakes.get(tx);
+  pending?.logs.push(log);
+  return pending !== undefined;
+}
+
 export function deferTransactionWake(tx: Sql, key: string) {
-  const keys = transactionWakes.get(tx);
+  const keys = transactionWakes.get(tx)?.keys;
   keys?.add(key);
   return keys !== undefined;
 }
 export function shareTransactionWakes(tx: Sql, wrapper: Sql) {
-  const keys = transactionWakes.get(tx);
-  if (keys) transactionWakes.set(wrapper, keys);
+  const pending = transactionWakes.get(tx);
+  if (pending) transactionWakes.set(wrapper, pending);
   return wrapper;
 }
 

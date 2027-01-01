@@ -17,6 +17,7 @@ import {
 import type { ModalLaunchHandoff } from "../modal-launch-handoff.ts";
 import { unresolvedResume } from "../modal-launch-handoff.ts";
 import { PERIODIC_OUTPUT_CANDIDATE } from "../output-transfers.ts";
+import { noteJobGeneration, noteTurnOutcome, recordJobAdmission } from "../request-observability.ts";
 import { deferTransactionWake, runtimeWakes } from "../wake-bus.ts";
 import { DURABLE_WAKE, type Job, type JobStore, MODAL_INITIAL_TURN } from "./runner.ts";
 
@@ -272,7 +273,7 @@ export async function recordResumeAuthority(
   boatMachineId?: string,
   withoutPrompt = false,
 ) {
-  const { rows } = await tx.query(
+  const { rows } = await tx.query<{ id: string }>(
     `update public.jobs j set outcome=jsonb_build_object('requestId',$3::text,'expiresAt',$4::text,
        'accountId',s.credential_id,'accountVersion',s.credential_version,'actorEpoch',e.epoch::text,'checkpoint',$5::jsonb,'withoutPrompt',$7::boolean)
        || case when $6::text is not null then jsonb_build_object('boatMachineId',$6::text) else '{}'::jsonb end
@@ -280,6 +281,7 @@ export async function recordResumeAuthority(
      where s.id=$1 and j.sandbox_id=s.id and j.kind='resume' and j.generation=$2 returning j.id`,
     [id, generation, requestId, expiresAt, JSON.stringify(checkpoint), boatMachineId ?? null, withoutPrompt],
   );
+  if (rows.length === 1) recordJobAdmission(tx, rows[0]!.id, generation);
   return rows.length === 1;
 }
 
@@ -912,6 +914,7 @@ export function createJobsStore(sql: Sql, encryptionKey?: string) {
       ],
     );
     if (insertedRows[0]) {
+      recordJobAdmission(db, insertedRows[0].id, generation, !tx);
       if (!runAfter && !deferTransactionWake(db, JOBS_WAKE)) {
         if (!tx || tx === sql) runtimeWakes.notify(JOBS_WAKE);
         else await tx.transaction?.(async (raw) => deferTransactionWake(raw, JOBS_WAKE));
@@ -1125,6 +1128,7 @@ export function createJobsStore(sql: Sql, encryptionKey?: string) {
       const outcome = result.outcome === undefined ? null : JSON.stringify(result.outcome);
       const refundAttempt = result.status === "retry" && result.unattempted;
       const complete = async (db: Sql, generation: string | null) => {
+        noteJobGeneration(generation);
         if (
           job.kind === "turn_dispatch" &&
           result.status === "fail" &&
@@ -1142,7 +1146,10 @@ export function createJobsStore(sql: Sql, encryptionKey?: string) {
              returning j.id`,
             [...claimIdentity(job, owner), generation, requestId],
           );
-          if (deferred.length) return true;
+          if (deferred.length) {
+            noteTurnOutcome("deferred");
+            return true;
+          }
         }
         const { rows } = await db.query<{ completed: boolean }>(
           `select public.complete_job($1,$2,$3,$4,$5,

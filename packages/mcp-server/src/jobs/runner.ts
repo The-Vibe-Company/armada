@@ -1,6 +1,11 @@
 import type { Sql } from "@armada/core";
 import { failureDiagnostic } from "@armada/core/server";
-import { recordOperatorDiagnostic } from "../request-observability.ts";
+import {
+  noteJobGeneration,
+  observeJobAttempt,
+  recordJobOutcome,
+  recordOperatorDiagnostic,
+} from "../request-observability.ts";
 import type { ServerLifecycleLane } from "../server-workers.ts";
 
 export interface Job {
@@ -73,6 +78,7 @@ export function createJobsRunner(
     timer.unref();
     return () => clearTimeout(timer);
   },
+  logActivity: (line: string) => void = console.info,
 ) {
   const owner = crypto.randomUUID();
   const shutdown = new AbortController();
@@ -125,19 +131,23 @@ export function createJobsRunner(
       cancelRenewal = schedule((LEASE_SECONDS * 1000) / 3, () => (renewal = renew()));
     };
     const settle = async (result: JobResult) => {
-      if (!ownership.aborted && !(await store.complete(job, owner, result)))
-        await store.retireStale(job, owner, result.unattempted ? "no_dispatch" : undefined);
+      if (ownership.aborted) return recordJobOutcome("lost");
+      if (await store.complete(job, owner, result)) return recordJobOutcome(result.status);
+      await store.retireStale(job, owner, result.unattempted ? "no_dispatch" : undefined);
+      recordJobOutcome("stale");
     };
     try {
-      if (signal.aborted) return;
+      if (signal.aborted) return recordJobOutcome("lost");
       const state = await store.inspect(job, owner).catch(async (error: unknown) => {
         if (job.kind !== "launch") throw error;
-        if (!signal.aborted) await settle({ status: "retry", after: new Date(Date.now() + 1_000), unattempted: true });
+        if (signal.aborted) return recordJobOutcome("lost");
+        await settle({ status: "retry", after: new Date(Date.now() + 1_000), unattempted: true });
       });
-      if (signal.aborted || !state || state === "lost") return;
+      if (!state) return;
+      if (signal.aborted || state === "lost") return recordJobOutcome("lost");
       if (state === "stale") {
         await store.retireStale(job, owner, "no_dispatch");
-        return;
+        return recordJobOutcome("stale");
       }
       if (state === "reconcile" && job.kind === "boat_runtime_extend") {
         await settle({ status: "fail", reason: "extension_budget_exhausted" });
@@ -159,12 +169,16 @@ export function createJobsRunner(
               signal.throwIfAborted();
             },
           });
+          noteJobGeneration(generation);
           signal.throwIfAborted();
           return generation;
         },
       });
       releaseLease();
       await settle(result);
+    } catch (error) {
+      recordJobOutcome(ownership.aborted ? "lost" : "uncertain");
+      throw error;
     } finally {
       lease.abort();
       cancelExpiry();
@@ -224,21 +238,21 @@ export function createJobsRunner(
           releaseLease = () => {};
         };
         lease.signal.addEventListener("abort", () => releaseLease(), { once: true });
-        const work = run(job, registration.handler, cancelExpiry, lease, () => releaseLease())
-          .catch((error: unknown) =>
+        const work = observeJobAttempt(job, logActivity, () =>
+          run(job, registration.handler, cancelExpiry, lease, () => releaseLease()).catch((error: unknown) => {
             recordOperatorDiagnostic(`jobs.${registration.kind}`, failureDiagnostic(error), {
               code: "job_execution_unavailable",
               sandboxId: job.sandbox_id ?? undefined,
               operationId: job.id,
               operationSequence: job.lease_epoch,
               log,
-            }),
-          )
-          .finally(() => {
-            releaseLease();
-            registration.active--;
-            pending.delete(work);
-          });
+            });
+          }),
+        ).finally(() => {
+          releaseLease();
+          registration.active--;
+          pending.delete(work);
+        });
         pending.add(work);
         return true;
       } finally {
