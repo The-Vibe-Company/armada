@@ -1464,3 +1464,35 @@ test("a remap cannot consume a separate active receipt or reorder it behind its 
     }),
   ).not.toMatch(noAction);
 });
+
+test.each(["continue", "resend"])("a ready admission clearing native ownership suppresses stale %s", async (action) => {
+  const a = { ...ended, status: "finished" };
+  const outcome = { state: "blocked", reason: "Need input" };
+  const fresh = { task_prompt_id: null, task_outcome: null };
+  const full = action === "continue" ? [a] : [a, nextTurn];
+  expect(await banner([a], { outcome, full, fresh })).not.toMatch(noAction);
+});
+
+test("a later interrupted turn needs ordered resolution of the first active receipt", async () => {
+  const tail = [...notes.slice(1), running];
+  const b = [{ ...nextTurn, id: "queue", status: "queued" }, { ...nextTurn, id: "run", status: "running" }, nextTurn];
+  const metadata = live(active);
+  const confirmed = { ...live({ ...active, promptId: "p2", state: "interrupted" }), settled: true };
+  const render = (resolution: unknown[]) =>
+    banner(tail, { metadata, confirmed, full: [...notes, running, ...resolution, ...b] });
+  expect(await render([])).not.toMatch(noAction);
+  expect(await render([{ ...ended, status: "finished" }])).toContain("Send it again");
+});
+
+test.each([499, 500])("scoped overlap anchors an appended interruption after %i assistant deltas", async (count) => {
+  const deltas = notes
+    .slice(0, count)
+    .map(({ id }) => ({ ...baseEvent, id, kind: "message", text: "x", partial: true, textMode: "delta", tools: [] }));
+  const before = [{ ...notes[0], id: "prefix" }, running, ...deltas];
+  const tail = before.slice(-500);
+  const metadata = live(active);
+  expect(await banner(tail, { metadata, full: before })).not.toMatch(noAction);
+  for (const at of [201, 199]) {
+    expect(await banner(tail, { metadata, full: [...before, { ...ended, at }] })).toContain("Send it again");
+  }
+});

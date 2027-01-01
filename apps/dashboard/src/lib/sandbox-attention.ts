@@ -430,7 +430,9 @@ function conflictsWithTurn(
         ))
     );
   if (prompt.state !== "running" && prompt.state !== "queued") return true;
-  if (id !== turn.promptId || !prompt.conversationId || full.source !== "armada-runtime") return true;
+  if (!prompt.conversationId || full.source !== "armada-runtime") return true;
+  const earlier = id !== turn.promptId;
+  if (earlier && !aliases) return true;
 
   // WARNING: latestPromptEvent ranks clocks, which can run backward within a turn.
   const seen = aliases && new Map(page.events.map((event) => [event.id, event]));
@@ -439,8 +441,13 @@ function conflictsWithTurn(
   let last: typeof latestByClock;
   let newResolution = false;
   for (const event of full.events) {
-    if (event.kind !== "prompt" || event.conversationId !== prompt.conversationId) continue;
+    if (event.conversationId !== prompt.conversationId) continue;
     const previous = seen?.get(event.id);
+    if (event.kind !== "prompt") {
+      if (previous && event.promptId === id) anchored = true;
+      continue;
+    }
+    if (earlier && event.promptId === turn.promptId) break;
     if (previous) anchored = true;
     if (event.promptId !== id) continue;
     last = event;
@@ -449,7 +456,9 @@ function conflictsWithTurn(
       anchored &&
       (!previous || (previous.kind === "prompt" && (previous.status === "queued" || previous.status === "running")));
   }
-  if (!last || last.status !== turn.status || !latestByClock) return true;
+  if (!last || !latestByClock || last.status === "queued" || last.status === "running") return true;
+  if (earlier) return !newResolution;
+  if (last.status !== turn.status) return true;
   if (newResolution) return false;
   return latestByClock.status !== prompt.state && !(latestByClock.status === "queued" && prompt.state === "running");
 }
