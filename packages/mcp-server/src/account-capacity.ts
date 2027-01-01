@@ -1,8 +1,10 @@
 import {
   type AccountRefusal,
+  API_FAILURE_HELP,
   type CredentialKind,
   type Harness,
   harnessForCredential,
+  LaunchError,
   type UsagePricingContext,
 } from "@armada/core";
 import {
@@ -28,8 +30,12 @@ export interface CapacityAccount {
   model_limits: Record<string, number>;
 }
 
+export function refuseBorrowedLaunch(): never {
+  throw new LaunchError("borrowed_credit_unsupported", API_FAILURE_HELP.borrowed_credit_unsupported);
+}
+
 export interface LaunchAccountAuthorization {
-  onBorrow?: ((grantId: string) => void) | undefined;
+  onBorrow?: (() => never) | undefined;
   thresholdPercent?: number | undefined;
   ownerId: string;
   orgId: string;
@@ -119,13 +125,13 @@ async function lockLaunchAccount(
   if (!account) {
     throw new VaultError("credential_refused", "The selected credential is no longer available for this launch.");
   }
+  const borrowed = authorization && account.scope === "user" && account.owner_id !== authorization.ownerId;
+  if (borrowed) authorization.onBorrow?.();
   const reset = account.resets_at == null ? undefined : new Date(account.resets_at);
   if (reset && reset.getTime() > currentNow)
     throw new VaultError("conflict", `Account ${account.name} is exhausted until ${reset.toISOString()}.`);
-  if (authorization && account.scope === "user" && account.owner_id !== authorization.ownerId) {
-    if (authorization.onBorrow && account.kind === "codex_auth")
-      throw new VaultError("credential_refused", "Native Codex accounts require personal or organization ownership.");
-    const grantId = await assertActiveBorrowAllowance(
+  if (borrowed) {
+    await assertActiveBorrowAllowance(
       tx,
       binding.credentialId,
       binding.credentialVersion,
@@ -135,7 +141,6 @@ async function lockLaunchAccount(
       account.quota_payload,
       currentNow,
     );
-    authorization.onBorrow?.(grantId);
   } else if (!force || authorization?.thresholdPercent !== undefined) {
     const threshold = authorization?.thresholdPercent;
     const blocking = blockingLowQuotaWindow(account.quota_payload, currentNow, threshold);

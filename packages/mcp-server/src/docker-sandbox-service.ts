@@ -4,6 +4,7 @@ import {
   HARNESSES,
   type Harness,
   isDockerImageReference,
+  LaunchError,
   resolveModelChoice,
   type Sql,
   type UsagePricingContext,
@@ -11,7 +12,7 @@ import {
 } from "@armada/core";
 import { admitLaunchPlan, isLaunchTtlSeconds, retainFailureDiagnostic } from "@armada/core/server";
 import { activeBorrowGrantSql } from "./account-borrows.ts";
-import { admitLaunchAccount } from "./account-capacity.ts";
+import { admitLaunchAccount, refuseBorrowedLaunch } from "./account-capacity.ts";
 import {
   admitDockerCapacity,
   admitDockerDisk,
@@ -165,7 +166,8 @@ export function createDockerSandboxService(sql: Sql) {
       if (!sql.transaction) deny("transaction_required");
       return await sql.transaction(work);
     } catch (error) {
-      // Only trusted transaction-local placement policy raises public VaultError refusals.
+      // Rebuild only the catalog refusal. Never publish transaction diagnostics.
+      if (error instanceof LaunchError && error.code === "borrowed_credit_unsupported") refuseBorrowedLaunch();
       if (
         error instanceof DockerSandboxDenied ||
         error instanceof VaultError ||
@@ -200,7 +202,7 @@ export function createDockerSandboxService(sql: Sql) {
       ) => Promise<Pick<Reservation, "credentialId" | "credentialVersion" | "model" | "reasoningEffort">>,
       pricing?: () => UsagePricingContext | undefined,
       thresholdPercent?: number,
-      onBorrow?: (id: string) => void,
+      onBorrow?: () => never,
     ) {
       return transaction(async (tx) => {
         actorInput(actor);

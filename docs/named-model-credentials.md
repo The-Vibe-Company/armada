@@ -207,7 +207,13 @@ subscription to request a capped percentage (`1%`–`100%`) of a quota window
   withdraw their own pending requests through `POST /api/v1/creds/borrows/revoke`.
 - **Proportional quota attribution & enforcement**: approved borrowed accounts
   appear in the borrower's `creds/list` and launch picker with a
-  `Borrowed from <email> · X% left` badge. Launches pin `borrow_grant_id` on
-  the sandbox; as `account_quota` advances, quota delta is attributed
+  `Borrowed from <email> · X% left` badge. As `account_quota` advances, usage is attributed
   proportionally across active borrower/lender turns by total tokens and hard-capped
   once `used_percent >= granted_percent` or the grant expires/is revoked.
+
+An approved grant cannot fund a new ordinary sandbox launch. The API returns
+HTTP 422 `borrowed_credit_unsupported` before creating a sandbox, even with
+`force`. Select your own model account or an organization account. Armada
+does not switch accounts automatically. A template can reject an unavailable
+account earlier with HTTP 409 `conflict` and reason `model_account_unavailable`.
+Existing receipts, grant balances, attribution and billing are unchanged.

@@ -38,7 +38,7 @@ import {
 import { createModalMachine, type ModalMachineOptions, modalError, scopeKey } from "@armada/provider-modal";
 import { z } from "zod";
 import { checkApiBudget, supportsApiBudget } from "../account-budget-admission.ts";
-import { lockAndCheckStartingLaunchAccount } from "../account-capacity.ts";
+import { lockAndCheckStartingLaunchAccount, refuseBorrowedLaunch } from "../account-capacity.ts";
 import type { AccountTurnQueue } from "../account-turn-queue.ts";
 import type { Caller } from "../caller.ts";
 import { durableActorAccountPinsCurrent } from "../durable-agents-accounts.ts";
@@ -46,7 +46,7 @@ import { hash, token } from "../durable-agents-store.ts";
 import type { createGoldenRuntimeEnvironment } from "../golden-runtime-environment.ts";
 import { admitAccount } from "../launch-account-pool.ts";
 import { launchCredentials } from "../launch-credentials.ts";
-import { borrowedLaunchAllowed, ownedLaunchAccount } from "../launch-credit.ts";
+import { ownedLaunchAccount } from "../launch-credit.ts";
 import {
   type ModalLaunchHandoff,
   type ModalLaunchPlacement,
@@ -110,7 +110,6 @@ import {
   clearUnboundCreatingModalMachine,
   createJobsStore,
   jobRequestKey,
-  pinLaunchCredit,
   queryWithJobLease,
   recordModalBootstrapTicket,
   wakeEnrolledSandboxJobs,
@@ -493,7 +492,6 @@ export async function admitModalLaunch(
       }
       const actor = { userId: ownerId, orgId };
       const { credentialId, credentialVersion } = sandbox;
-      let grantId: string | undefined;
       if (!child && !input.accountPool && credentialId != null && credentialVersion != null)
         pinnedKind = await lockAndCheckStartingLaunchAccount(
           tx,
@@ -504,9 +502,7 @@ export async function admitModalLaunch(
             ownerId,
             orgId,
             thresholdPercent: input.thresholdPercent,
-            onBorrow(id) {
-              grantId = id;
-            },
+            onBorrow: refuseBorrowedLaunch,
           },
           undefined,
           input.force,
@@ -546,7 +542,6 @@ export async function admitModalLaunch(
         admissionCallbackCompleted = true;
         return { sandbox: { id: sandboxId, status: "starting" as const } };
       }
-      if (grantId) await pinLaunchCredit(tx, jobId, grantId);
       if (child) await completeChildLaunchAdmission(tx, child);
       if (armadaAccess && scopedCredential)
         await registerSandboxArmadaParent(tx, actor, sandboxId, sandbox.goldenId, scopedCredential, armadaAccess);
@@ -1072,7 +1067,7 @@ export function modalLaunchTicketGuard(sandbox: RuntimeConfigurationTarget, cred
         ],
       );
       if (!authority?.member) throw new ModalBootstrapRefused("Modal launch owner membership is unavailable.");
-      if (!credentialFree && !authority.credential && !(await borrowedLaunchAllowed(tx, sandbox.id)))
+      if (!credentialFree && !authority.credential)
         throw new ModalBootstrapRefused("Modal launch account is unavailable.");
     },
     accountPin: {
@@ -1765,7 +1760,7 @@ async function dispatchModalLaunch(
     );
     if (
       row &&
-      (row.owned || (await borrowedLaunchAllowed(tx, sandboxId))) &&
+      row.owned &&
       (await plan.canUseModalCredential(tx)) &&
       (await canDispatch(tx)) &&
       (await launchAuthorized(tx))
@@ -1806,13 +1801,7 @@ async function dispatchModalLaunch(
     let row = await readTarget();
     // WARNING: The membership snapshot may predate acquisition of the sandbox lock.
     if (row && !row.owner_member) row = await readTarget();
-    if (
-      row?.dispatchable &&
-      (row.owned || (await borrowedLaunchAllowed(tx, sandboxId))) &&
-      !signal.aborted &&
-      (await launchAuthorized(tx))
-    )
-      return row;
+    if (row?.dispatchable && row.owned && !signal.aborted && (await launchAuthorized(tx))) return row;
   };
   const withDispatchTarget = <T>(work: (tx: Sql, row: Target | undefined) => T | Promise<T>) => {
     if (boat) return withJobLease(sql, job, async (tx) => work(tx, await boatTarget(tx)));
