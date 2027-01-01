@@ -9,6 +9,10 @@ import { ENCRYPTION_KEY } from "./support.ts";
 
 export async function templateTurnFixture(database: Parameters<typeof runtimeFixture>[0], idle = true) {
   const f = await runtimeFixture(database, "modal", "codex", idle);
+  return configureTemplateTurn(f);
+}
+
+export function configureTemplateTurn(f: Awaited<ReturnType<typeof runtimeFixture>>, single = false) {
   return configureRuntimeFixture(f, async () => {
     const { sql, db, people, caller, account, row, bridge } = f;
     const template = crypto.randomUUID();
@@ -35,6 +39,7 @@ export async function templateTurnFixture(database: Parameters<typeof runtimeFix
         { credentialId: account.id, credentialVersion: account.version },
       ],
     };
+    if (single) definition.accountSteps.shift();
     await db.query(
       "insert into launch_templates(id,org_id,owner_id,scope,name) values($1,$2,$3,'personal','Ordered')",
       [template, people.org, people.owner],

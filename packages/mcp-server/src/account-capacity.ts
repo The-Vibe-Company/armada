@@ -154,7 +154,7 @@ async function lockLaunchAccount(
   return account;
 }
 
-export type RecoverCapacity = (accountId: string, model: string | undefined) => Promise<boolean>;
+export type RecoverCapacity = (accountId: string, model: string | undefined) => Promise<boolean | "pending">;
 
 export async function admitAccountCapacity(
   tx: Sql,

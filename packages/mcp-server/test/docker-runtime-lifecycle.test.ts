@@ -54,6 +54,8 @@ import { rowOnlyDatabase } from "./row-only-database.ts";
 import { deliveryIds, persistDrainingAck, runtimeFixture, runtimeFixtureGolden } from "./runtime.fixture.ts";
 import { bunLikeSql, ENCRYPTION_KEY, fakeBoat } from "./support.ts";
 
+import { configureTemplateTurn } from "./template-turn.fixture.ts";
+
 const database = useMigratedDatabase();
 
 test("migrated Docker job history has sandbox and host-scoped indexes", async () => {
@@ -1449,7 +1451,7 @@ async function lostRuntimeTurn(
     searches = 0;
   const sql = bunLikeSql(seeded.db, (query) => {
     if (query.includes("proof.* from public.account_turn_queue")) inspections++;
-    if (query.includes("with holds as materialized")) searches++;
+    if (query.includes("with holds as (")) searches++;
   });
   const f = await open(initial);
   resources.defer(() => f.close());
@@ -1790,50 +1792,6 @@ async function abortOwnerCheckpoint({ f, queue, input, sql }: LostTurn) {
   expect((await sql.query("select 1 from runtime_checkpoints where sandbox_id=$1", [input.id])).rows).toEqual([]);
 }
 
-async function singleStepTemplate({ sql, people, account, row }: RuntimeFixture) {
-  const templateId = randomUUID(),
-    revisionId = randomUUID();
-  const definition = {
-    provider: "modal",
-    harness: "codex",
-    model: row.model,
-    reasoningEffort: row.reasoningEffort,
-    variables: [],
-    accountSteps: [{ credentialId: account.id, credentialVersion: account.version }],
-  };
-  await sql.query("insert into launch_templates(id,org_id,owner_id,scope,name) values($1,$2,$3,'personal','Ordered')", [
-    templateId,
-    people.org,
-    people.owner,
-  ]);
-  await sql.query(
-    "insert into launch_template_revisions(id,template_id,revision,definition,digest,created_by) values ($1,$2,1,$3::jsonb,repeat('a',64),$4)",
-    [revisionId, templateId, JSON.stringify(definition), people.owner],
-  );
-  await sql.query(
-    `insert into template_launch_requests(actor_id,org_id,client_key,digest,template_id,revision_id,manifest,sandbox_id,state)
-     select user_id,org_id,'launch',repeat('a',64),$3,$4,$5::jsonb||jsonb_build_object('actorEpoch',epoch),$6,'succeeded'
-     from mcp_actor_epochs where user_id=$1 and org_id=$2`,
-    [
-      people.owner,
-      people.org,
-      templateId,
-      revisionId,
-      JSON.stringify({
-        version: 1,
-        templateId,
-        revisionId,
-        actorId: people.owner,
-        definition,
-        golden: { id: row.goldenId, provider: "modal" },
-        account: { ...account, model: row.model },
-        variables: {},
-      }),
-      row.id,
-    ],
-  );
-}
-
 async function onlyOtherWaiting(
   resources: AsyncDisposableStack,
   cancelled: boolean,
@@ -1849,7 +1807,7 @@ async function onlyOtherWaiting(
   else await sql.query("update jobs set attempts=8 where sandbox_id=$1 and kind='turn_dispatch'", [input.id]);
   await turn.run();
   expect(await turn.receipt()).toMatchObject([{ state: "failed", published: false }]);
-  if (template) await singleStepTemplate(other);
+  if (template) await configureTemplateTurn(other, true);
   await sql.query("update credentials set max_agents=$2,model_limits=$3::jsonb where id=$1", [
     f.account.id,
     maxAgents,
@@ -2009,6 +1967,63 @@ test("cross-sandbox FIFO cannot borrow a second owner's authority after revocati
   expect(await turn.receipt()).toMatchObject([{ state: "failed", published: false }]);
 });
 
+test.each(["settled", "contended", "active only"] as const)(
+  "cross-sandbox FIFO mixed quota and capacity with %s work",
+  async (mode) => {
+    await using resources = new AsyncDisposableStack();
+    const turn = await lostRuntimeTurn(resources, "modal", true, false, false, true);
+    const { sql, f, queue, next, other } = turn;
+    const template = await configureTemplateTurn(other);
+    await template.quota(50);
+    await sql.query("update credentials set max_agents=$2,model_limits='{}' where id=$1", [
+      f.account.id,
+      mode === "active only" ? 1 : 2,
+    ]);
+    if (mode !== "active only") {
+      const newer = await turn.open(true);
+      resources.defer(() => newer.close());
+      await queue.accept(newer.caller, newer.input());
+      const claim = await template.claim();
+      const handler = createTurnDispatchJob(sql, ENCRYPTION_KEY, async (caller, input, job) => {
+        const sent = await newer.send(caller, input, job, { fromQueue: true });
+        await queue.cancelQueued(caller, input.id);
+        return sent;
+      });
+      const result = await handler.run(claim.job, { ...claim, signal: new AbortController().signal });
+      expect(await template.jobs.complete(claim.job, claim.worker, result)).toBeTrue();
+      await newer.runner.close();
+      await newer.runner.flushOutbox();
+      expect(
+        (await sql.query("select state,native_prompt_id from account_turn_queue where sandbox_id=$1", [newer.row.id]))
+          .rows,
+      ).toEqual([{ state: "failed", native_prompt_id: newer.journal.prompts()[0]!.promptId }]);
+    }
+    await queue.accept(other.caller, next);
+    if (mode === "contended") {
+      const claim = await template.claim();
+      let locked = false;
+      const contended = bunLikeSql(f.db, (statement) => {
+        if (!statement.includes("for update of s,q nowait")) return;
+        locked = true;
+        throw Object.assign(Error("locked"), { code: "55P03" });
+      });
+      const handler = createTurnDispatchJob(contended, ENCRYPTION_KEY, other.send);
+      const result = await handler.run(claim.job, { ...claim, signal: new AbortController().signal });
+      expect(locked).toBeTrue();
+      expect(result.status).toBe("retry");
+      await template.jobs.complete(claim.job, claim.worker, result);
+      await sql.query("update jobs set run_after='-infinity' where sandbox_id=$1", [next.id]);
+    }
+    await turn.run();
+    if (mode === "active only")
+      expect(await queue.status(other.caller, next.id, next.request_id)).toMatchObject({
+        failed: true,
+        message: expect.stringContaining("threshold"),
+      });
+    else expect(other.starts).toHaveLength(1);
+  },
+);
+
 test("cross-sandbox FIFO bounds inspection and advances past unreadable claims", async () => {
   await using resources = new AsyncDisposableStack();
   const turn = await onlyOtherWaiting(resources, false, false, 1);
@@ -2016,6 +2031,8 @@ test("cross-sandbox FIFO bounds inspection and advances past unreadable claims",
   await persistDrainingAck(f, input, turn.accepted.native_prompt_id);
   await turn.finish();
   await sql.query("update credentials set max_agents=2 where id=$1", [f.account.id]);
+  const template = await configureTemplateTurn(other);
+  await template.quota(50);
   const stale = await turn.open(false);
   resources.defer(() => stale.close());
   await stale.runner.close();
