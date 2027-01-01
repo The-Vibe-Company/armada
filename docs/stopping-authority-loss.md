@@ -13,7 +13,7 @@ machine by a mutable name to clear this condition.
 
 A staged Modal stop also enters this hold if allocation or physical identity
 evidence still conflicts at the dispatch deadline. **Keep the actor attached and
-the stop pending until the stop worker queues publication.** Recording exit
+the stop pending until the stop worker settles the job.** Recording exit
 early lets a durable wake detach the actor and invalidate the staged job.
 Use the staged recovery path below even if an operator has confirmed physical exit.
 
@@ -62,9 +62,14 @@ Under the step 4 guards, clear the hold diagnostic and set `reconcile_after` and
 that same job's `run_after` to now. Preserve status, pending request, actor
 attachment, exit timestamps, attempts, deadline, checkpoint and output. Do not
 mark the sandbox stopped or detach the actor. After expiry the worker can only
-observe and settle. It must confirm exit before committing settlement and queuing
-output publication together. Verify that the original job completed and exactly
-one output publication was queued.
+observe and settle. Verify that the worker confirmed exit and completed the
+original job. Check the capture evidence recorded in step 1.
+
+- With staged `outcome.output`, verify that settlement queued exactly one
+  output publication in the same transaction.
+- With `modal_capture_complete=true` and no `outcome.output`, expect no
+  publication from this job. A missing output directory or an exhausted capture
+  budget can leave only the completion marker.
 
 ### Other stops, including Modal without a staged capture
 
