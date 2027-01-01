@@ -7,6 +7,7 @@ import { DockerMachinePending } from "../docker-machine-adapter.ts";
 import { createDockerOutputReader } from "../docker-outputs.ts";
 import { durableChildCompleted } from "../durable-agents-children.ts";
 import {
+  assertDisputedStop,
   assertStopSettlement,
   resolveStopBinding,
   resolveStopClaim,
@@ -39,6 +40,16 @@ export interface DockerStopIntent {
 }
 type DockerExpiry = { expired: true; orgId: string };
 export type BoundStopHandler = (job: Job, context: JobContext, binding: StopBinding) => Promise<JobResult>;
+function modalStopHold(sandboxId: string, generation: string) {
+  return {
+    status: "retry",
+    after: new Date("9999-01-01T00:00:00Z"),
+    async commit(tx) {
+      await holdModalStop(tx, sandboxId, generation);
+    },
+  } satisfies JobResult;
+}
+
 export function createStopJob(
   sql: Sql,
   key: string,
@@ -256,13 +267,7 @@ export function createStopJob(
     };
     const { signal } = context;
     const retry = { status: "retry", after: new Date(now() + (reconcileOnly ? 30_000 : 1_000)) } satisfies JobResult;
-    const hold = {
-      status: "retry",
-      after: new Date("9999-01-01T00:00:00Z"),
-      async commit(tx) {
-        await holdModalStop(tx, sandboxId, generation);
-      },
-    } satisfies JobResult;
+    const hold = modalStopHold(sandboxId, generation);
     if (!binding.ownerIsMember) return hold;
     let retentionLost = false;
     try {
@@ -517,8 +522,21 @@ export function createStopJob(
       context.signal.throwIfAborted();
       const binding = await resolveStopClaim(sql, job, key);
       context.signal.throwIfAborted();
-      if (binding === "disputed") return { status: "retry", after: new Date(now() + 30_000) };
       if (!binding) return { status: "fail", reason: "stop_target_changed" };
+      if ("disputed" in binding) {
+        const current = now();
+        if (binding.deadline > current)
+          return { status: "retry", after: new Date(current + 30_000), unattempted: true };
+        const hold = modalStopHold(binding.sandboxId, binding.generation);
+        return {
+          ...hold,
+          unattempted: true,
+          async commit(tx) {
+            await assertDisputedStop(tx, job, key, binding.deadline);
+            await hold.commit(tx);
+          },
+        };
+      }
       if (!binding.host) {
         if ((!binding.actor || binding.ordinaryModal) && job.payload !== null)
           return { status: "fail", reason: "stop_target_changed" };
