@@ -12,6 +12,7 @@ import {
 } from "./jobs/modal-launch.ts";
 import type { Job, JobKind, JobResult, JobStore } from "./jobs/runner.ts";
 import { withJobLease } from "./jobs/store.ts";
+import { unresolvedResume } from "./modal-launch-handoff.ts";
 import { runtimeBridgeProfile } from "./provider-runtime-admission.ts";
 
 type Placement =
@@ -30,6 +31,134 @@ export interface MachineBinding {
   actor: { id: string; generation: number } | null;
   current: boolean;
 }
+
+export interface StopBinding
+  extends Pick<
+    MachineBinding,
+    "orgId" | "ownerId" | "sandboxId" | "generation" | "provider" | "capabilities" | "actor"
+  > {
+  recordId: string;
+  resuming: boolean;
+  ownerIsMember: boolean;
+  deadline: number;
+  physical: { machineId: string; generation: number } | null;
+  journal: StopBinding["physical"];
+  host: (Extract<Placement, { hostId: string }> & { expiryReported: boolean }) | null;
+}
+
+// WARNING: A stop must still resolve after model account rotation, TTL or dispatch expiry.
+export function resolveStopBinding(sql: Sql, job: Job) {
+  return readStopBinding(sql, job, false);
+}
+
+export function sameStopTarget(bound: StopBinding, current: StopBinding) {
+  const physical = bound.physical;
+  if (
+    physical &&
+    (physical.machineId !== current.physical?.machineId || physical.generation !== current.physical.generation)
+  )
+    return false;
+  const expected = physical ?? bound.journal;
+  if (
+    expected?.machineId &&
+    (bound.journal || current.journal) &&
+    (expected.machineId !== current.journal?.machineId || expected.generation !== current.journal.generation)
+  )
+    return false;
+  return (
+    bound.sandboxId === current.sandboxId &&
+    (bound.host !== null || bound.generation === current.generation) &&
+    bound.recordId === current.recordId &&
+    bound.orgId === current.orgId &&
+    bound.ownerId === current.ownerId &&
+    bound.provider === current.provider &&
+    Object.is(bound.deadline, current.deadline) &&
+    !current.actor &&
+    bound.host?.hostId === current.host?.hostId &&
+    bound.host?.installationId === current.host?.installationId &&
+    bound.host?.daemonGeneration === current.host?.daemonGeneration &&
+    bound.host?.expiryReported === current.host?.expiryReported
+  );
+}
+
+// WARNING: complete_job checks the live lease and clears its owner before calling commit under the same locks.
+export async function assertStopSettlement(tx: Sql, job: Job, binding: StopBinding) {
+  const current = await readStopBinding(tx, job, true);
+  if (!current || !sameStopTarget(binding, current)) throw Error("Stop settlement target changed.");
+}
+
+const readStopBinding: (sql: Sql, job: Job, settling: boolean) => Promise<StopBinding | undefined> = async (
+  sql,
+  job,
+  settling,
+) => {
+  const { sandbox_id: sandboxId, generation, lease_owner: owner } = job;
+  if (job.kind !== "stop" || !sandboxId || !generation || !owner) return;
+  const { rows } = await sql.query<{
+    provider: string;
+    org_id: string;
+    owner_id: string;
+    provider_sandbox_id: string;
+    actor_id: string | null;
+    actor_generation: number;
+    resuming: boolean;
+    owner_is_member: boolean;
+    deadline_at: Date;
+    physical: StopBinding["physical"];
+    journal: StopBinding["journal"];
+    docker_host_id: string | null;
+    docker_installation_id: string;
+    docker_generation: string;
+    expiry_reported: boolean;
+  }>(
+    `select s.provider,s.org_id,s.owner_id,s.provider_sandbox_id,d.actor_id,d.generation as actor_generation,
+       ${unresolvedResume("s")} as resuming,j.deadline_at,j.outcome->'modal_physical' as physical,
+       case when mm.id is not null then jsonb_build_object('machineId',mm.record->'physicalId','generation',mm.record->'generation') end as journal,
+       exists(select 1 from public.members m where m.org_id=s.org_id and m.user_id=s.owner_id) as owner_is_member,
+       s.docker_host_id,s.docker_installation_id,s.docker_generation,
+       exists(select 1 from public.docker_machine_bindings b
+         where b.host_id=s.docker_host_id and b.installation_id=s.docker_installation_id
+           and b.sandbox_id=s.id and b.daemon_generation=s.docker_generation
+           and s.provider_sandbox_id=concat('armada-',b.installation_id,'-',b.host_id,'-',s.id,'-',b.daemon_generation)
+           and j.request_owner_id is null and j.idem_key::jsonb->>5 ~ '^expiry:[0-9a-f-]{36}$'
+           and j.idem_key::jsonb=jsonb_build_array('internal',s.org_id,'stop',s.id,j.generation,j.idem_key::jsonb->>5)
+       ) as expiry_reported
+     from public.jobs j join public.sandboxes s
+       on s.id=j.sandbox_id and s.lifecycle_generation=j.generation and s.org_id=j.org_id
+     left join public.durable_agent_sandboxes d on d.sandbox_id=s.id
+     left join public.modal_machines mm on s.runtime_transport='dialout' and mm.id=s.provider_sandbox_id
+       and mm.org_id=s.org_id and mm.owner_id=s.owner_id
+     where j.id=$1 and j.kind='stop' and j.sandbox_id=$2 and j.generation=$3 and j.lease_epoch=$5
+       and j.lease_owner is not distinct from $4 and ${settling ? "j.state<>'leased'" : "j.state='leased' and j.lease_until>clock_timestamp()"}
+       and s.provider_sandbox_id is not null and s.deleted_at is null`,
+    [job.id, sandboxId, generation, settling ? null : owner, job.lease_epoch],
+  );
+  const [row] = rows;
+  if (rows.length !== 1 || !row || !isSandboxPlacementProvider(row.provider)) return;
+  return {
+    sandboxId,
+    generation,
+    provider: row.provider,
+    capabilities: capabilities(row.provider),
+    orgId: row.org_id,
+    ownerId: row.owner_id,
+    recordId: row.provider_sandbox_id,
+    actor: row.actor_id ? { id: row.actor_id, generation: row.actor_generation } : null,
+    resuming: row.resuming,
+    ownerIsMember: row.owner_is_member,
+    deadline: new Date(row.deadline_at).getTime(),
+    physical: row.physical,
+    journal: row.journal,
+    host: row.docker_host_id
+      ? {
+          hostId: row.docker_host_id,
+          installationId: row.docker_installation_id,
+          daemonGeneration: row.docker_generation,
+          expiryReported: row.expiry_reported,
+        }
+      : null,
+  };
+};
 
 interface Row {
   org_id: string;
