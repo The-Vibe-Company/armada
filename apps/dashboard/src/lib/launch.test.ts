@@ -1,10 +1,9 @@
 import { expect, jest, test } from "bun:test";
+import { done, fail } from "./action.ts";
 import { CONTROL_TIMEOUT_MS, ControlError } from "./control.ts";
 import { dockerHostActionFailure } from "./docker-hosts.ts";
 import { dockerLaunchBody } from "./docker-launch.ts";
 import {
-  decodeLaunchAttempt,
-  encodeLaunchAttempt,
   followLaunch,
   followTemplateLaunch,
   LAUNCH_TIMEOUT_MS,
@@ -12,10 +11,13 @@ import {
   launchSandbox,
   postSandboxLaunch,
 } from "./launch.ts";
-import { LAUNCH_KEY_FIELD, launchKeyFor } from "./launch-key.ts";
+import { LAUNCH_KEY_FIELD, launchKeyFor, snapshotSubmission } from "./launch-key.ts";
+import { createSnapshotAction } from "./launch-submission.ts";
 import { launchArgs } from "./model-choice.ts";
 
+const KEY = "22222222-2222-4222-8222-222222222222";
 const args = {
+  idempotencyKey: KEY,
   golden: "web",
   provider: "boat" as const,
   org: "11111111-1111-4111-8111-111111111111",
@@ -219,10 +221,6 @@ test("a launch answered after 12 seconds is started, not an unanswered request",
   }
 });
 
-const KEY = "22222222-2222-4222-8222-222222222222";
-const unanswered = () =>
-  new ControlError("The Armada server did not answer in time.", undefined, undefined, { outcomeUnknown: true });
-
 test("a repeated submit of the same choices reuses the request key; a changed choice gets a new one", () => {
   let n = 0;
   const fresh = () => `key-${++n}`;
@@ -235,96 +233,6 @@ test("a repeated submit of the same choices reuses the request key; a changed ch
   const retry = launchKeyFor(first, [...form("Say Hello"), [LAUNCH_KEY_FIELD, first.key]], fresh);
   expect(retry.key).toBe(first.key);
   expect(launchKeyFor(retry, form("Say Goodbye"), fresh).key).not.toBe(first.key);
-});
-
-test("a retry of the same request key goes to the sandbox its first attempt created, without launching again", async () => {
-  let launches = 0;
-  const followed = await followLaunch({
-    key: KEY,
-    previous: { key: KEY, since: 1_000 },
-    now: () => 5_000,
-    remember: () => {},
-    forget: () => {},
-    created: async (since) => (since === 1_000 ? "s1" : null),
-    launch: async () => ({ id: `s${++launches + 1}` }),
-  });
-  expect(followed).toEqual({ state: "started", id: "s1" });
-  expect(launches).toBe(0);
-});
-
-test("an unanswered launch is followed to the sandbox it started, else reported unknown", async () => {
-  const remembered: unknown[] = [];
-  const base = {
-    key: KEY,
-    previous: { key: "33333333-3333-4333-8333-333333333333", since: 1 },
-    now: () => 2_000,
-    remember: (attempt: unknown) => {
-      remembered.push(attempt);
-    },
-    forget: () => {
-      remembered.push("forgotten");
-    },
-    launch: async () => {
-      throw unanswered();
-    },
-  };
-  expect(await followLaunch({ ...base, created: async (since) => (since === 2_000 ? "s1" : null) })).toEqual({
-    state: "started",
-    id: "s1",
-  });
-  expect(remembered).toEqual([{ key: KEY, since: 2_000 }]);
-  expect(await followLaunch({ ...base, created: async () => null })).toEqual({ state: "unknown", since: 2_000 });
-  for (const unsure of [new ControlError("Unknown.", 500, "outcome_unknown"), new ControlError("Bad gateway.", 502)])
-    expect(
-      await followLaunch({
-        ...base,
-        created: async () => "s1",
-        launch: async () => {
-          throw unsure;
-        },
-      }),
-    ).toEqual({ state: "started", id: "s1" });
-  const refused = new ControlError("No.", 400);
-  const error = await followLaunch({
-    ...base,
-    created: async () => "s1",
-    launch: async () => {
-      throw refused;
-    },
-  }).catch((e) => e);
-  expect(error).toBe(refused);
-  expect(remembered.at(-1)).toBe("forgotten");
-});
-
-test("a retry after a refusal the server answered launches again under the same key", async () => {
-  let previous: { key: string; since: number } | null = null;
-  let launches = 0;
-  const deps = {
-    key: KEY,
-    now: () => 1_000 + launches,
-    remember: (attempt: { key: string; since: number }) => {
-      previous = attempt;
-    },
-    forget: () => {
-      previous = null;
-    },
-    created: async () => null,
-    launch: async () => {
-      launches += 1;
-      if (launches === 1) throw new ControlError("The provider refused.", 409);
-      return { id: "s2" };
-    },
-  };
-  await followLaunch({ ...deps, previous }).catch(() => {});
-  expect(previous).toBeNull();
-  expect(await followLaunch({ ...deps, previous })).toEqual({ state: "started", id: "s2" });
-  expect(launches).toBe(2);
-});
-
-test("the launch attempt cookie round-trips and refuses anything else", () => {
-  expect(decodeLaunchAttempt(encodeLaunchAttempt({ key: KEY, since: 42 }))).toEqual({ key: KEY, since: 42 });
-  for (const bad of [undefined, "", "x.42", `${KEY}.0`, `${KEY}.42.1`, `${KEY}.nope`])
-    expect(decodeLaunchAttempt(bad)).toBeNull();
 });
 
 test("launch refusal guidance hides arbitrary diagnostics while retaining setup and account recovery", () => {
@@ -468,3 +376,193 @@ test("force launch override validates form input, forwards force: true, and pres
   expect(dockerHostActionFailure(409, "launch", "account_low_quota", refusal)).toBe(refusal);
   expect(dockerHostActionFailure(409, "launch", "account_low_quota")).toContain("10% or less quota remaining");
 });
+
+const OTHER = "33333333-3333-4333-8333-333333333333";
+
+const failures = ["lost", "internal 500", "internal 503", "malformed 500", "nested 503", "gateway 503"];
+
+function afterAdmission(failure: string) {
+  if (failure === "lost") throw new Error("Reply lost after admission");
+  if (failure === "malformed 500") return new Response("unreadable", { status: 500 });
+  if (failure === "gateway 503") return Response.json({ error: "gateway" }, { status: 503 });
+  if (failure === "nested 503")
+    return Response.json({ error: { code: "temporarily_unavailable", message: "private" } }, { status: 503 });
+  const status = failure === "internal 503" ? 503 : 500;
+  return Response.json({ error: { code: "internal", message: "Failed." } }, { status });
+}
+
+const warning = fail("Unconfirmed", { href: "/sandboxes", label: "Sandboxes" });
+
+function admissions(losses = 0, failure = "lost", refusal?: Response) {
+  const requests: string[] = [];
+  const allocated = new Map<string, string>();
+  const options = {
+    ...answering(null),
+    fetch: (async (_url: RequestInfo | URL, init?: RequestInit) => {
+      const body = String(init?.body);
+      requests.push(body);
+      if (refusal && requests.length === losses + 1) return refusal;
+      const key = JSON.parse(body).idempotencyKey ?? String(requests.length);
+      const id = allocated.get(key) ?? (allocated.size ? OTHER : args.org);
+      allocated.set(key, id);
+      if (requests.length <= losses) return afterAdmission(failure);
+      return Response.json({ sandbox: { id, status: "starting" } });
+    }) as typeof fetch,
+  };
+  const submit = (key: string, prompt = "task") =>
+    followLaunch(options, { ...args, idempotencyKey: key, prompt, ttlSeconds: 3600 }, false);
+  const action = createSnapshotAction(
+    async (_, form) => {
+      const result = await submit(String(form.get(LAUNCH_KEY_FIELD)), String(form.get("prompt"))).catch(() => null);
+      if (!result) return fail("Refused");
+      return result.state === "unknown" ? warning : done(result.id);
+    },
+    () => (requests.length ? OTHER : KEY),
+  );
+  const data = new FormData();
+  data.set("golden", args.golden);
+  data.set("prompt", "task");
+  return { requests, allocated, submit, data, send: () => action(null, data) };
+}
+
+test("simultaneous first deliveries without a cookie allocate once for one form", async () => {
+  const { submit, allocated } = admissions();
+  const [first, duplicate] = await Promise.all([submit(KEY), submit(KEY)]);
+  expect(duplicate).toEqual(first);
+  expect(allocated.size).toBe(1);
+});
+
+test.each(failures)("%s reply in tab A replays its own launch despite tab B's newer launch", async (failure) => {
+  const { submit, allocated, requests } = admissions(1, failure);
+  const [a, b] = await Promise.all([submit(KEY), submit(OTHER)]);
+  expect(b).toEqual({ state: "started", id: OTHER });
+  expect(a).toEqual({ state: "started", id: args.org });
+  expect(allocated.size).toBe(2);
+  expect(requests[2]).toBe(requests[0]);
+});
+
+test("a legacy ambiguous launch cannot send another mutation", async () => {
+  const sent: unknown[] = [];
+  const result = await followLaunch(answering(goldenReceipt, 200, sent), args, true, () => 1000);
+  expect(result).toEqual({ state: "unknown", since: 1000 });
+  expect(sent).toHaveLength(0);
+});
+
+test("a later submit reuses the unanswered form and body until the person submits a different prompt", async () => {
+  const { send, data, allocated, requests } = admissions(2);
+  expect(await send()).toEqual(warning);
+  expect(requests).toHaveLength(2);
+  data.set("$ACTION_REF_1", "changed metadata");
+  data.set("picker-agent", "on");
+  expect(await send()).toEqual(done(args.org));
+  expect(new Set(requests).size).toBe(1);
+  expect(JSON.parse(requests[0]!)).toMatchObject({
+    idempotencyKey: KEY,
+    prompt: "task",
+    ttlSeconds: 3600,
+    connections: [],
+  });
+  data.set("prompt", "another task");
+  expect(await send()).toEqual(done(OTHER));
+  expect(JSON.parse(requests[3]!)).toMatchObject({ idempotencyKey: OTHER, prompt: "another task" });
+  expect(allocated.size).toBe(2);
+});
+
+test("snapshot identity includes scope, optional fields and ordered explicit choices", () => {
+  const data = new FormData();
+  data.set("connections-choice", "defaults");
+  const initial = snapshotSubmission(null, data, () => KEY);
+  const scope = ["viewer", "goldenId", "org", "provider", "sizePolicy"];
+  for (const name of [...scope, "force", "ttl", "armada_access", "skills"]) {
+    data.set(name, "on");
+    expect(snapshotSubmission(initial, data, () => OTHER).key).toBe(OTHER);
+    data.delete(name);
+  }
+  data.set("connections-choice", "explicit");
+  const empty = snapshotSubmission(initial, data, () => OTHER);
+  expect(empty.key).toBe(OTHER);
+  data.append("connections", "a");
+  data.append("connections", "b");
+  const ordered = snapshotSubmission(empty, data, () => KEY);
+  data.delete("connections");
+  data.append("connections", "b");
+  data.append("connections", "a");
+  expect(snapshotSubmission(ordered, data, () => OTHER).key).toBe(OTHER);
+});
+
+test("an ambiguous replay preserves the original optional fields and array order", async () => {
+  const sent: unknown[] = [];
+  const input = { ...args, force: false, connections: ["b", "a"], skills: ["b@1.0.0", "a@1.0.0"] };
+  const attempt = followLaunch(answering(null, 200, sent), input, false);
+  input.connections.reverse();
+  input.force = true;
+  expect(await attempt).toMatchObject({ state: "unknown" });
+  expect(sent).toHaveLength(2);
+  expect(sent[0]).toEqual(sent[1]);
+  expect(sent[1]).toMatchObject({ force: false, connections: ["b", "a"], skills: input.skills });
+});
+
+test("a missing or invalid key cannot authorize even the first request", async () => {
+  const sent: unknown[] = [];
+  for (const idempotencyKey of ["", "invalid"]) {
+    await expect(
+      followLaunch(answering(goldenReceipt, 200, sent), { ...args, idempotencyKey }, false),
+    ).rejects.toMatchObject({ status: 400 });
+  }
+  expect(sent).toHaveLength(0);
+});
+
+for (const code of ["not_found", "conflict", "provider_not_configured", "temporarily_unavailable"]) {
+  test.each(failures)(`${code} is definite on first delivery, uncertain after %s`, async (failure) => {
+    const status = code === "not_found" ? 404 : code === "conflict" ? 409 : 503;
+    const drain = code === "temporarily_unavailable";
+    const error = drain ? code : { code, message: "Preflight failed." };
+    for (const losses of [0, 1, 2]) {
+      const refusal = Response.json({ error }, { status, headers: drain ? { "retry-after": "5" } : {} });
+      const { requests, allocated, submit, send } = admissions(losses, failure, refusal);
+      if (!losses) {
+        const expected = drain ? { status, code, retryAfterSeconds: 5 } : { status, code };
+        await expect(submit(KEY)).rejects.toMatchObject(expected);
+      } else {
+        expect(await send()).toEqual(warning);
+        expect(requests).toHaveLength(2);
+        if (losses === 2) expect(await send()).toEqual(warning);
+      }
+      expect(allocated.size).toBe(losses ? 1 : 0);
+      expect(requests).toHaveLength(losses + 1);
+      expect(new Set(requests).size).toBe(1);
+      expect(JSON.parse(requests[0]!)).toMatchObject({ idempotencyKey: KEY });
+    }
+  });
+}
+
+for (const failure of ["timeout", ...failures]) {
+  const exhausted = failure === "timeout";
+  const title = exhausted ? "a timed-out first delivery skips replay" : `replay after ${failure} uses remaining time`;
+  test(title, async () => {
+    jest.useFakeTimers();
+    try {
+      const pending = Promise.withResolvers<AbortSignal>();
+      let calls = 0;
+      const fetcher = (async (_url, init) => {
+        if (++calls === 1 && !exhausted) {
+          jest.advanceTimersByTime(LAUNCH_TIMEOUT_MS - 10);
+          return afterAdmission(failure);
+        }
+        if (calls === 2 && exhausted) throw new Error("Extra request");
+        pending.resolve(init!.signal!);
+        return new Promise<Response>(() => {});
+      }) as typeof fetch;
+      const result = followLaunch({ ...answering(null), fetch: fetcher }, args, false, () => Date.now());
+      const signal = await pending.promise;
+      jest.advanceTimersByTime((exhausted ? LAUNCH_TIMEOUT_MS : 10) - 1);
+      expect(signal.aborted).toBe(false);
+      jest.advanceTimersByTime(1);
+      expect(signal.aborted).toBe(true);
+      expect(await result).toMatchObject({ state: "unknown" });
+      expect(calls).toBe(exhausted ? 1 : 2);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+}

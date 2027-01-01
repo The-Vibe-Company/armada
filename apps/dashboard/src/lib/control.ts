@@ -297,6 +297,17 @@ export async function controlJson(
     if (!payload) throw new ControlError("The Armada server sent something unreadable.", response.status);
     return payload;
   }
+  if (response.status === 503 && path === "/api/v1/sandbox/launch" && body && "golden" in body) {
+    const error = payload?.error;
+    if (error === "temporarily_unavailable") {
+      const delay = Number(response.headers.get("retry-after"));
+      throw new ControlError("Armada is temporarily unavailable.", 503, error, {
+        retryAfterSeconds: Number.isSafeInteger(delay) && delay > 0 ? delay : undefined,
+      });
+    }
+    if (isRecord(error) && error.code === "temporarily_unavailable")
+      throw new ControlError(controlFallback(503), 503, "outcome_unknown");
+  }
   throw failure(response.status, payload, feature);
 }
 

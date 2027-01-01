@@ -42,6 +42,8 @@ import {
   launchRepositoryStarts,
   launchRepositoryTemplates,
 } from "@/lib/launch-repositories";
+import { createSnapshotAction } from "@/lib/launch-submission";
+import { policyHasDefaults } from "@/lib/machine-size";
 import {
   accountLowQuotaWindow,
   accountProblem,
@@ -259,6 +261,8 @@ export function LaunchStart(
       };
   const fallbackId = fallback.id;
   const [selected, setSelected] = useState(fallbackId);
+  // Keep the last submission across snapshot picker remounts until this dialog closes.
+  const [submitSnapshot] = useState(() => createSnapshotAction(launchFromGolden));
   const [formKey, setFormKey] = useState(fallbackId);
   const selectedTarget = useRef(fallback);
   const startRoot = useRef<HTMLDivElement>(null);
@@ -546,6 +550,9 @@ export function LaunchStart(
         ) : (
           <LaunchForm
             key={formKey}
+            submitSnapshot={submitSnapshot}
+            viewer={options?.viewerId}
+            goldenId={target.sourceId ?? target.id}
             golden={target.golden}
             provider={target.provider}
             hostName={target.hostName ?? DOCKER_HOST_LABEL}
@@ -593,6 +600,9 @@ export function LaunchStart(
 
 /** Mounted with the dialog, so every opening starts from the defaults. */
 function LaunchForm({
+  submitSnapshot,
+  viewer,
+  goldenId,
   golden,
   provider,
   snapshotId,
@@ -618,7 +628,7 @@ function LaunchForm({
   onTask,
   launchBlockedReason,
   loadingError,
-}: LaunchProps) {
+}: LaunchProps & { submitSnapshot: typeof launchFromGolden; viewer: string | undefined; goldenId: string }) {
   const id = useId();
   const offeredHarnesses = (harnesses ?? HARNESSES).filter((id) => runtimeHarnessSupported(provider, id));
   const [harness, setHarness] = useState<Harness>(
@@ -675,15 +685,10 @@ function LaunchForm({
       event.preventDefault();
       event.stopPropagation();
     };
-    // Every submission carries a request key, kept while the choices stay the same: a retry after an unanswered
-    // launch is followed to the sandbox it started instead of launching a second one.
+    // Docker snapshot submissions keep their host-specific key format and formdata hook.
     const keyed = (event: Event) => {
-      if (!(event instanceof FormDataEvent)) return;
-      launchKey.current = launchKeyFor(
-        launchKey.current,
-        event.formData.entries(),
-        fromHost ? createDockerLaunchKey : undefined,
-      );
+      if (!fromHost || !(event instanceof FormDataEvent)) return;
+      launchKey.current = launchKeyFor(launchKey.current, event.formData.entries(), createDockerLaunchKey);
       event.formData.set(LAUNCH_KEY_FIELD, launchKey.current.key);
     };
     node.addEventListener("reset", keep, true);
@@ -706,9 +711,10 @@ function LaunchForm({
   const defaultProject = useDefaultFolder && repositories.length === 1 ? repositories[0] : "";
   const project = repositoryFolder ?? (repositories.includes(manualProject) ? manualProject : (defaultProject ?? ""));
   const chips = composerChips(provider, repositories.length, Boolean(sizing));
+  const sourceHold = launchBlockedReason ?? (!fromHost && !viewer ? "Waiting for snapshot details." : undefined);
   const holds = [
     ...launchHoldIds(id, {
-      source: Boolean(launchBlockedReason),
+      source: Boolean(sourceHold),
       account: accountBlocked || accounts.state === "unavailable",
       tools: access.held,
     }),
@@ -718,7 +724,7 @@ function LaunchForm({
   return (
     <div ref={root}>
       <ActionForm
-        action={fromHost ? launchFromDockerSnapshot : launchFromGolden}
+        action={fromHost ? launchFromDockerSnapshot : submitSnapshot}
         focusError
         renderContent={(result) => (
           <>
@@ -726,7 +732,14 @@ function LaunchForm({
             {fromHost && <input type="hidden" name="snapshotId" value={snapshotId ?? ""} />}
             <input type="hidden" name="provider" value={provider} />
             <input type="hidden" name="org" value={orgId} />
-            {!fromHost && <input type="hidden" name="repo" value={project} />}
+            {!fromHost && (
+              <>
+                <input type="hidden" name="viewer" value={viewer ?? ""} />
+                <input type="hidden" name="goldenId" value={goldenId} />
+                <input type="hidden" name="sizePolicy" value={policyHasDefaults(sizing?.policy) ? "1" : ""} />
+                <input type="hidden" name="repo" value={project} />
+              </>
+            )}
             <input type="hidden" name={CONNECTION_CHOICE_FIELD} value={access.explicit ? "explicit" : "defaults"} />
             {access.inputs}
             {skills.map((exact) => (
@@ -776,9 +789,9 @@ function LaunchForm({
               }
               alerts={
                 <>
-                  {launchBlockedReason && (
+                  {sourceHold && (
                     <p id={`${id}-source-blocked`} tabIndex={-1} role="alert" className="text-sm text-warning">
-                      {launchBlockedReason}{" "}
+                      {sourceHold}{" "}
                       <Link className="underline" href="/snapshots">
                         Open Snapshots
                       </Link>
