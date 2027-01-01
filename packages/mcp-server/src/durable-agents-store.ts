@@ -61,6 +61,21 @@ export function token(key: string, { id, orgId }: Scope, generation: number) {
 }
 export const unavailable = () => new VaultError("unavailable", "Durable agent operation is unavailable.");
 
+export const VOLUME_HOLD = "modal_volume_settlement_required";
+export const volumeHold = () => ({ status: "retry", after: new Date("9999-01-01T00:00:00Z") }) as const;
+export const VOLUME_DIAGNOSTIC =
+  "Operator cleanup required: Verify all original Modal volume creates before releasing the attachment. See packages/mcp-server/volume-recovery.md.";
+
+export async function recordVolumeHold(tx: Sql, actor: Scope, sandboxId: string, generation: number) {
+  const { rows } = await tx.query(
+    `update public.durable_agents set last_error=$5,updated_at=now()
+     where id=$1 and org_id=$2 and active_sandbox_id=$3
+       and generation=$4::integer+case when status='archived' then 1 else 0 end returning id`,
+    [actor.id, actor.orgId, sandboxId, generation, VOLUME_DIAGNOSTIC],
+  );
+  if (!rows.length) throw unavailable();
+}
+
 export function durableStore(sql: Sql, key: string, jobs = createJobsStore(sql, key)) {
   const transaction = sql.transaction?.bind(sql);
   if (!transaction) throw unavailable();
