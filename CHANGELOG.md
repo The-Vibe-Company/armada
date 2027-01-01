@@ -1,5 +1,17 @@
 # Changelog
 
+## [14.31.1](https://github.com/The-Vibe-Company/armada/compare/v14.31.0...v14.31.1) (2027-01-01)
+
+
+### Bug Fixes
+
+* **dashboard:** retain active turn diagnostics after an unrelated lost reply ([#5099](https://github.com/The-Vibe-Company/armada/issues/5099)) ([75db6eb](https://github.com/The-Vibe-Company/armada/commit/75db6eb659f8fd36b24170fd05683634e0fe45d4))
+* **logging:** distinguish a deferred resume from a failed provider call ([#5097](https://github.com/The-Vibe-Company/armada/issues/5097)) ([d0e3317](https://github.com/The-Vibe-Company/armada/commit/d0e3317d7990f1dd9179048c62a4ef0ef6deeb29))
+* **mcp-server:** bind report admission logs to confirmed SQL transactions ([#5102](https://github.com/The-Vibe-Company/armada/issues/5102)) ([79a783e](https://github.com/The-Vibe-Company/armada/commit/79a783ed2c202ac429dd239a49556184e663252d))
+* **mcp-server:** preserve webhook decisions between legacy command batches ([#5103](https://github.com/The-Vibe-Company/armada/issues/5103)) ([15962c9](https://github.com/The-Vibe-Company/armada/commit/15962c9c2df02b11f84ecbb5227ffd849bd4d146))
+* **mcp-server:** retain webhook prompt decisions through history expiry ([#5101](https://github.com/The-Vibe-Company/armada/issues/5101)) ([9e15eb1](https://github.com/The-Vibe-Company/armada/commit/9e15eb1f6a34f295929275d1566d72995962d816))
+* **provider-boat:** reject contradictory stop acknowledgements ([#5096](https://github.com/The-Vibe-Company/armada/issues/5096)) ([a15121b](https://github.com/The-Vibe-Company/armada/commit/a15121b55549a13df9f0c4a2d9273e08f133a709))
+
 ## [14.31.0](https://github.com/The-Vibe-Company/armada/compare/v14.30.0...v14.31.0) (2027-01-01)
 
 
