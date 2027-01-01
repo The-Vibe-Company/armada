@@ -119,7 +119,7 @@ export function applyChatPage(
 export type MessageEvent = Extract<AgentEvent, { kind: "message" }>;
 
 /** The common event stream as the dashboard reads it. */
-export type ChatEvent = AgentEvent;
+export type ChatEvent = AgentEvent & { promptIdSource?: "native" };
 
 /** The page the logs endpoint returns, from whatever the gateway sent. Events it cannot read are dropped. */
 export function parseEventPage(value: unknown): {

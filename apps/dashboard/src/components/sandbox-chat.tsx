@@ -375,6 +375,8 @@ export function SandboxChat(props: Props) {
           setOutbox((current) => failPendingMessage(current, id, reason));
         }
       });
+      const now = Date.now();
+      setTurnModel((current) => refreshTurnWait(current, [], now));
       if (next !== currentHistory.current) {
         currentHistory.current = next;
         setHistory(next);

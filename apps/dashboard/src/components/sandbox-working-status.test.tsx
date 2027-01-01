@@ -10,7 +10,14 @@ import SandboxesPage from "@/app/(app)/sandboxes/page";
 import * as sandboxActions from "@/app/actions/sandboxes";
 import { SidebarContent, SidebarProvider } from "@/components/ui/sidebar";
 import { TooltipProvider } from "@/components/ui/tooltip";
-import { clearChatCache, deleteChatCache, getChatDraft, setChatCache, setChatDraft } from "@/lib/chat-cache";
+import {
+  clearChatCache,
+  deleteChatCache,
+  getChatCache,
+  getChatDraft,
+  setChatCache,
+  setChatDraft,
+} from "@/lib/chat-cache";
 import { drivingFailureMessage, SEND_KEY_FIELD, STEER_NO_RUNNING_TURN } from "@/lib/composer";
 import * as dockerHosts from "@/lib/data/docker-hosts";
 import * as providerSetup from "@/lib/data/provider-setup";
@@ -1267,6 +1274,8 @@ test.each([
   ["rate limit", "expiry"],
   ["rate limit", "progress"],
   ["rate limit", "explicit null"],
+  ["rate limit", "SSE expiry"],
+  ["rate limit", "buffered cache remount"],
 ] as const)("Dialout keeps %s after an unrelated lost send until %s", async (diagnostic, change) => {
   const { read, receipt, live, targets, cursors } = dockerReads();
   const promptId = "44444444-4444-4444-8444-444444444444";
@@ -1301,7 +1310,21 @@ test.each([
         ),
       };
   let lost = "";
+  const emitReply = (sequence: number, id: string, text: string) => {
+    streams[0]!.onmessage!({
+      lastEventId: String(2 * sequence - 1),
+      data: JSON.stringify({
+        sandboxId: replaySandbox,
+        sequence: String(sequence),
+        kind: "runtime_event",
+        event: { ...replyEvent(id, Date.now()), text },
+      }),
+    });
+  };
   const { documentEvents } = installDom(async (input, init) => {
+    if (lost && change === "buffered cache remount" && String(input).endsWith("/sandbox/status")) {
+      emitReply(1, promptId, "Buffered output");
+    }
     if (!String(input).endsWith("/sandbox/send")) return read(input, init);
     lost = JSON.parse(String(init?.body)).request_id;
     receipt.missing = true;
@@ -1332,6 +1355,42 @@ test.each([
     expect(targets.filter(Boolean)).toEqual([lost]);
     const before = JSON.stringify(renderer.toJSON());
     expect(before).toContain(notice);
+    if (change === "SSE expiry") {
+      const reply = (sequence: number, text: string) =>
+        act(async () => {
+          emitReply(sequence, "native-" + sequence, text);
+          streams[0]!.onmessage!({
+            lastEventId: String(2 * sequence),
+            data: JSON.stringify({ sandboxId: replaySandbox, kind: "transition", status: "running" }),
+          });
+        });
+      setSystemTime(new Date(3000));
+      await reply(1, "Unrelated output");
+      expect(JSON.stringify(renderer.toJSON())).toContain("Unrelated output");
+      expect(JSON.stringify(renderer.toJSON())).toContain(notice);
+      setSystemTime(new Date(22000));
+      await reply(2, "Resumed output");
+      expect(JSON.stringify(renderer.toJSON())).toContain("Resumed output");
+      expect(targets).toEqual([undefined, undefined, lost]);
+      expect(cursors).toHaveLength(3);
+      expect(JSON.stringify(renderer.toJSON())).not.toContain(notice);
+      expect(getChatCache("org-1", replaySandbox)?.turnModel?.rateLimit).toBeNull();
+      expect(
+        renderer.root.findAllByType("button").some(({ props }) => props.title === "Interrupt · Esc" && !props.disabled),
+      ).toBe(true);
+      return;
+    }
+    if (change === "buffered cache remount") {
+      expect(before).toContain("Buffered output");
+      await act(async () => renderer.unmount());
+      installDom(async () => new Promise<Response>(() => {}));
+      await act(async () => {
+        renderer = mountChat(replaySandbox, "ready");
+      });
+      expect(JSON.stringify(renderer.toJSON())).toContain("Buffered output");
+      expect(JSON.stringify(renderer.toJSON())).toContain(notice);
+      return;
+    }
     if (change === "terminal") live.prompt = { ...current, state: "finished" };
     if (change === "changed ID") live.prompt = { ...live.prompt, promptId: "other" };
     if (change === "expiry") setSystemTime(new Date(21000));

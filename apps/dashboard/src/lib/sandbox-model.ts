@@ -79,16 +79,14 @@ export function refreshTurnWait(turn: ChatTurnModel | null, events: readonly Cha
   if (!promptId || turn.state !== "running" || !(wait.retryAt > now)) return { ...turn, rateLimit: null };
 
   const startedAt = wait.retryAt - wait.delayMs;
+  const matchesTurn = (event: ChatEvent) => event.promptIdSource !== "native" && event.promptId === promptId;
   const marker = events.findLastIndex(
     (event) =>
-      event.promptId === promptId &&
-      event.kind === "other" &&
-      event.type === "armada/modelRateLimit" &&
-      event.at === startedAt,
+      matchesTurn(event) && event.kind === "other" && event.type === "armada/modelRateLimit" && event.at === startedAt,
   );
   const progressed = events.some(
     (event, index) =>
-      event.promptId === promptId &&
+      matchesTurn(event) &&
       (event.kind === "message" || (event.kind === "prompt" && event.status !== "running")) &&
       (marker >= 0 ? index > marker : event.at > startedAt),
   );
