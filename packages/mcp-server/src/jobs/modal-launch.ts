@@ -1164,6 +1164,7 @@ export async function durableModalLaunchTarget(
     machine_id: string | null;
     provisioning: boolean;
     exhausted: boolean;
+    can_retry_preparation: boolean;
     retained: boolean;
     checkpoint: {
       key: string;
@@ -1172,6 +1173,10 @@ export async function durableModalLaunchTarget(
   }>(
     `select a.status='archived' as archived,a.org_id,d.generation,entry->>'machineId' as machine_id,
             j.attempts>=j.max_attempts or j.deadline_at<=clock_timestamp() as exhausted,
+            s.status='starting' and s.stop_requested_at is null and s.expires_at>clock_timestamp()
+              and s.provider_sandbox_id is null and a.status<>'archived'
+              and j.attempts<=j.max_attempts and j.deadline_at>clock_timestamp()
+              and j.outcome->>'result' is distinct from '${RECONCILING_ALLOCATION}' as can_retry_preparation,
             entry->>'durableVolume'='provisioning' as provisioning, evidence->'modal_machine' as checkpoint,
             exists(select 1 from public.durable_agent_sandboxes prior
               join public.jobs launch on launch.sandbox_id=prior.sandbox_id and launch.org_id=prior.org_id
@@ -1350,6 +1355,20 @@ const RECONCILING_ALLOCATION = "modal_launch_reconciling";
 const ENROLMENT_RETRY_DELAY_MS = 1_000;
 const DELETE_DISPATCH_BUDGET_MS = 5 * 60_000;
 
+type VolumeCheckpoint = NonNullable<Awaited<ReturnType<typeof durableModalLaunchTarget>>>["checkpoint"];
+
+function retainedProvisioning(checkpoint: NonNullable<VolumeCheckpoint>, job: Job, allocation: ModalLaunchAllocation) {
+  const { entry } = checkpoint;
+  return (
+    entry.volumeBaseline === "present" &&
+    entry.revision === 1 &&
+    typeof entry.volumeEpoch === "string" &&
+    /^[1-9][0-9]*$/.test(entry.volumeEpoch) &&
+    BigInt(entry.volumeEpoch) <= BigInt(job.lease_epoch) &&
+    entry.intent === modalAllocationIntent("create", allocation)
+  );
+}
+
 function hasModalMachineJournal(job: Job) {
   return typeof job.outcome === "object" && job.outcome !== null && "modal_machine" in job.outcome;
 }
@@ -1505,6 +1524,14 @@ export async function runModalLaunch(
     return {
       ...volumeHold(),
       outcome: VOLUME_HOLD,
+      // WARNING: Owner stop locks the actor first. Taking the sandbox first here can deadlock it.
+      async confirmLaunch(tx) {
+        const { rows } = await tx.query("select id from public.durable_agents where id=$1 and org_id=$2 for update", [
+          actor.actorId,
+          target.org_id,
+        ]);
+        return rows.length === 1;
+      },
       async commit(tx) {
         await recordVolumeHold(tx, { id: actor.actorId, orgId: target.org_id }, sandboxId, target.generation);
         const held = await actorTarget(tx, { checkpoint });
@@ -1541,7 +1568,21 @@ export async function runModalLaunch(
       plan = await preparePlan();
     } catch (error) {
       context.signal.throwIfAborted();
-      if (attachment?.provisioning) return unresolvedVolume(attachment);
+      if (attachment?.provisioning) {
+        const current = await actorTarget(sql);
+        const volume = durable?.allocation.durableVolume;
+        if (
+          volume &&
+          current?.can_retry_preparation &&
+          current.provisioning &&
+          current.checkpoint &&
+          retainedProvisioning(current.checkpoint, job, { ...durable.allocation, durableVolume: volume }) &&
+          (await context.canDispatch()) &&
+          (await launchAuthorityCurrent(sql, sandboxId, authority))
+        )
+          return retryUnattempted();
+        return unresolvedVolume(attachment);
+      }
       if (await context.canDispatch()) {
         if (!hasJournal) throw error;
         return retryUnattempted();
@@ -1880,9 +1921,8 @@ async function dispatchModalLaunch(
   let existing: Volume | undefined;
   let volumeIssued = false;
   let volumeReady = false;
-  type Checkpoint = NonNullable<Awaited<ReturnType<typeof actorTarget>>>["checkpoint"];
-  let freshVolume: Checkpoint = null;
-  const authorizeVolume = (checkpoint: NonNullable<Checkpoint>) =>
+  let freshVolume: VolumeCheckpoint = null;
+  const authorizeVolume = (checkpoint: NonNullable<VolumeCheckpoint>) =>
     withDispatchTarget(async (tx, row) => {
       if (row?.provider_sandbox_id !== null) return false;
       const { rows } = await tx.query(
@@ -1927,7 +1967,7 @@ async function dispatchModalLaunch(
       }),
     };
   };
-  const retireVolume = async (checkpoint: NonNullable<Checkpoint>) => {
+  const retireVolume = async (checkpoint: NonNullable<VolumeCheckpoint>) => {
     const cleared = await withJobLease(
       sql,
       job,
@@ -2051,18 +2091,11 @@ async function dispatchModalLaunch(
   if (pendingVolume?.provisioning && !boat) {
     const { checkpoint } = pendingVolume;
     const { client, binding, appName, deploymentId } = plan.machine;
-    const entry = checkpoint?.entry;
     // WARNING: A legacy intent can have multiple outstanding writers even when the volume exists.
     if (
       !checkpoint ||
-      !entry ||
-      entry.revision !== 1 ||
-      typeof entry.volumeEpoch !== "string" ||
-      !/^[1-9][0-9]*$/.test(entry.volumeEpoch) ||
-      BigInt(entry.volumeEpoch) > BigInt(job.lease_epoch) ||
-      checkpoint.key !== modalPhysicalKey(binding.appId, deploymentId, sandboxId, generation) ||
-      entry.intent !== modalAllocationIntent("create", plan.allocation) ||
-      entry.volumeBaseline !== "present"
+      !retainedProvisioning(checkpoint, job, plan.allocation) ||
+      checkpoint.key !== modalPhysicalKey(binding.appId, deploymentId, sandboxId, generation)
     )
       return unknown;
     if (!current) return retireVolume(checkpoint);

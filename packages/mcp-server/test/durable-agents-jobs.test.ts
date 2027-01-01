@@ -787,13 +787,13 @@ async function retainedWake() {
   await step();
   await step();
   await lose(f, first.launch.sandbox_id!);
-  await enqueue(f, f.actor, "again");
+  const ordinary = await enqueue(f, f.actor, "again");
   await step();
   expect(await f.read()).toMatchObject({ status: "sleeping", activeSandboxId: null });
   expect(storage.has("fixture-volume")).toBe(true);
   await step();
   await step();
-  return fixture;
+  return { ...fixture, ordinary };
 }
 
 async function finishVolumeArchive(
@@ -889,6 +889,49 @@ test.each([false, true])("archive after fresh volume intent lost authorization, 
     await finishVolumeArchive(fixture, worker, successor, await run(successor));
   } else await finishVolumeArchive(fixture, worker, launch, result);
   expect(effects).toEqual([]);
+});
+
+test.each([2, 3])("retained preparation failure on attempt %i preserves dispatch", async (attempt) => {
+  const { f, prepare, diagnostic, ordinary, storage } = await retainedWake();
+  const calls: string[] = [];
+  let preparations = 0;
+  const { launch, run, effects } = await prepare(async (point) => {
+    if (point === "prepare" && ++preparations === 2) throw Error("Transient plan failure");
+    if (point === "volume" || point === "lookup") calls.push(point);
+  });
+  const transaction = f.sql.transaction!.bind(f.sql);
+  f.sql.transaction = async (work) => {
+    const result = await transaction(work);
+    const expired = await f.db.query(
+      `update jobs set lease_until='-infinity',attempts=$2 where id=$1
+         and outcome#>>'{modal_machine,entry,durableVolume}'='provisioning'
+         and outcome#>>'{modal_machine,entry,volumeBaseline}'='present' returning id`,
+      [launch.id, attempt - 1],
+    );
+    if (expired.rows.length) {
+      f.sql.transaction = transaction;
+      throw Error("Lost retained checkpoint reply");
+    }
+    return result;
+  };
+  await run(launch);
+  const next = (await f.claim("launch"))!;
+  expect(next.attempts).toBe(attempt);
+  expect(next.max_attempts).toBe(3);
+  const retry = await run(next);
+  expect(retry).toMatchObject({ status: "retry", unattempted: true });
+  expect(await f.jobs.complete(next, f.owner, retry)).toBe(true);
+  await f.db.query("update jobs set run_after='-infinity' where id=$1", [launch.id]);
+  const recovered = (await f.claim("launch"))!;
+  expect(recovered.id).toBe(launch.id);
+  expect(recovered.attempts).toBe(attempt);
+  await expect(run(recovered)).rejects.toThrow("Interrupted before enrolment");
+  expect(effects).toEqual(["create", "ticket"]);
+  expect(calls).toEqual(["lookup", "lookup"]);
+  expect(storage.has("fixture-volume")).toBe(true);
+  expect(await diagnostic()).toBeNull();
+  expect(await eventStatus(f, ordinary.id)).toEqual({ status: "queued", last_error: null });
+  expect((await f.read()).activeSandboxId).toBe(launch.sandbox_id);
 });
 
 test.each(["retained", "missing"])("a live second wake never replaces %s state", async (state) => {
@@ -1046,6 +1089,59 @@ test.each(["live", "archived", "pending", "during recovery", "cancelled"])(
     expect(removed).toEqual([]);
   },
 );
+
+test("owner stop and volume hold lock the actor before the sandbox", async () => {
+  const { f, prepare, diagnostic } = await alarmWake();
+  const { launch, run, effects } = await prepare(async (point) => {
+    if (point === "volume") throw Error("Uncertain create");
+  });
+  await expect(run(launch)).rejects.toThrow("Uncertain create");
+  await f.db.query("update jobs set lease_until='-infinity',attempts=max_attempts-1 where id=$1", [launch.id]);
+  const next = (await f.claim("launch"))!;
+  const hold = await run(next);
+  expect(hold.outcome).toBe("modal_volume_settlement_required");
+  const sandboxes = ownerSandboxes(f);
+  const sandbox = (await sandboxes.get(launch.sandbox_id!))!;
+
+  // WARNING: PGlite serializes transactions. Waiting for the second lock holder here would hang.
+  const firstLock = Promise.withResolvers<void>();
+  const completionStarted = Promise.withResolvers<void>();
+  const orders: string[][] = [];
+  const transaction = f.sql.transaction!.bind(f.sql);
+  f.sql.transaction = async (work) => {
+    const locks: string[] = [];
+    orders.push(locks);
+    if (orders.length === 2) completionStarted.resolve();
+    return transaction(async (tx) => {
+      const query = tx.query.bind(tx);
+      tx.query = async <T>(statement: string, params?: unknown[]) => {
+        const result = await query<T>(statement, params);
+        if (statement.includes("for update") || statement.startsWith("update public.durable_agents")) {
+          if (statement.includes("public.durable_agents")) locks.push("actor");
+          else if (statement.includes("public.sandboxes")) locks.push("sandbox");
+          if (locks.length === 1) {
+            firstLock.resolve();
+            await completionStarted.promise;
+          }
+        }
+        return result;
+      };
+      return work(tx);
+    });
+  };
+  const stop = sandboxes.requestStartingModalStop!(sandbox);
+  await firstLock.promise;
+  const [stopped, completed] = await Promise.all([stop, f.jobs.complete(next, f.owner, hold)]);
+  expect(stopped).toEqual({ id: sandbox.id, status: "starting" });
+  expect(completed).toBe(true);
+  expect(orders.map((locks) => locks.slice(0, 2))).toEqual([
+    ["actor", "sandbox"],
+    ["actor", "sandbox"],
+  ]);
+  expect(await diagnostic()).toContain("Operator cleanup required");
+  expect((await f.read()).activeSandboxId).toBe(sandbox.id);
+  expect(effects).toEqual([]);
+});
 
 test("generic absence after issuance keeps responsibility and a changed receipt blocks operator handoff", async () => {
   const { f, prepare, diagnostic } = await alarmWake();
