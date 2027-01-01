@@ -489,38 +489,6 @@ const PERMANENTLY_TERMINAL_SANDBOX_SQL = `(
     and pending.state in ('queued', 'leased')
 )`;
 
-// The delivery trigger uses the delivery UUID as the webhook job ID. Completion
-// updates outcome, leaving this private identity intact across retries.
-export async function preserveWebhookAliases(
-  tx: Sql,
-  aliases: {
-    sandbox_id: string;
-    request_id: string;
-    native_prompt_id: string;
-    org_id: string;
-    owner_id: string;
-    queued_generation: string;
-  }[],
-  key: string,
-) {
-  const saved = [];
-  for (const alias of aliases)
-    saved.push({ ...alias, evidence: toBytea(await encryptSecret(JSON.stringify(alias), key)) });
-  await tx.query(
-    `update public.jobs j set payload_enc=a.evidence
-     from jsonb_to_recordset($1::jsonb) as a(sandbox_id uuid,request_id uuid,native_prompt_id text,
-       org_id uuid,owner_id uuid,queued_generation bigint,evidence bytea)
-     join public.account_turn_queue q on q.sandbox_id=a.sandbox_id and q.request_id=a.request_id
-       and q.org_id=a.org_id and q.owner_id=a.owner_id and q.queued_generation=a.queued_generation
-       and q.native_prompt_id=a.native_prompt_id and q.result_enc is null
-     join public.outbound_webhook_endpoints e on e.org_id=a.org_id
-     join public.outbound_webhook_deliveries d on d.endpoint_id=e.id
-       and d.payload->>'sandboxId'=a.sandbox_id::text and d.payload->>'promptId'=a.native_prompt_id
-     where j.id=d.id and j.kind='webhook' and j.org_id=a.org_id and j.payload_enc is null`,
-    [JSON.stringify(saved)],
-  );
-}
-
 export async function pruneCompletedJobs(sql: Sql, cutoff: Date, now: Date = new Date(), batchLimit = 5000) {
   if (!Number.isFinite(cutoff.getTime()) || !Number.isFinite(now.getTime())) {
     throw new Error("Invalid retention timestamp.");

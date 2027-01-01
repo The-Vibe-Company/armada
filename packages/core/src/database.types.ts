@@ -3758,6 +3758,7 @@ export type Database = {
           last_status: number | null;
           created_at: string;
           sandbox_transition_id: number | null;
+          confirmed_prompt_alias: Json | null;
         };
         Insert: {
           id?: string;
@@ -3770,6 +3771,7 @@ export type Database = {
           last_status?: number | null;
           created_at?: string;
           sandbox_transition_id?: number | null;
+          confirmed_prompt_alias?: Json | null;
         };
         Update: {
           id?: string;
@@ -3782,6 +3784,7 @@ export type Database = {
           last_status?: number | null;
           created_at?: string;
           sandbox_transition_id?: number | null;
+          confirmed_prompt_alias?: Json | null;
         };
         Relationships: [
           {

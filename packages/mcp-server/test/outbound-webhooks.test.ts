@@ -98,10 +98,19 @@ test("delivery logs translate queued native receipts to the public send identity
     key,
   );
   const sql: Sql = {
-    query: async <T>(query: string) => ({
-      rows: (query.includes("account_turn_queue")
-        ? [{ sandbox_id: "sandbox_id", request_id: "public_request", native_prompt_id: null, result_enc: encrypted }]
-        : [{ payload: { sandboxId: "sandbox_id", promptId: "native_prompt", type: "turn.finished" } }]) as T[],
+    query: async <T>() => ({
+      rows: [
+        {
+          delivery: {
+            id: "one",
+            payload: { sandboxId: "sandbox_id", promptId: "native_prompt", type: "turn.finished" },
+          },
+          sandbox_id: "sandbox_id",
+          request_id: "public_request",
+          native_prompt_id: null,
+          result_enc: encrypted,
+        },
+      ] as T[],
     }),
   };
   const route = createOutboundWebhooks(sql, key, "https://armada.example").route(async () => ({
@@ -154,21 +163,20 @@ test("deliveries batch account_turn_queue in one query and POST rejects streams 
   const queueParams: unknown[][] = [];
   const sql: Sql = {
     query: async <T>(query: string, params?: unknown[]) => {
-      if (!query.includes("account_turn_queue"))
-        return {
-          rows: [
-            { id: "one", payload: { sandboxId: s1, promptId: "native_1" } },
-            { id: "two", payload: { sandboxId: s1, promptId: "native_1" } },
-            { id: "three", payload: { sandboxId: s2, promptId: "native_2" } },
-          ] as T[],
-        };
-      expect(query).toContain("sandbox_id = any($1::uuid[])");
+      expect(query).toContain("account_turn_queue");
       queueParams.push(params ?? []);
       return {
         rows: [
-          { sandbox_id: s1, request_id: "pub_1", native_prompt_id: "native_1", result_enc: new Uint8Array([1]) },
-          { sandbox_id: s2, request_id: "pub_2", native_prompt_id: null, result_enc: encrypted },
-        ] as T[],
+          ["one", s1, "native_1"],
+          ["two", s1, "native_1"],
+          ["three", s2, "native_2"],
+        ].map(([id, sandboxId, promptId]) => ({
+          delivery: { id, payload: { sandboxId, promptId } },
+          sandbox_id: sandboxId,
+          request_id: sandboxId === s1 ? "pub_1" : "pub_2",
+          native_prompt_id: sandboxId === s1 ? promptId : null,
+          result_enc: sandboxId === s1 ? new Uint8Array([1]) : encrypted,
+        })) as T[],
       };
     },
   };
@@ -177,7 +185,7 @@ test("deliveries batch account_turn_queue in one query and POST rejects streams 
     caller: { userId: "user", via: "service", orgs: [{ orgId: org, role: "admin" }] },
   }));
   const list = await route(new Request(`https://armada.example/api/v1/webhooks/deliveries?org=${org}`));
-  expect([list?.status, queueParams]).toEqual([200, [[[s1, s2], org, ["one", "two", "three"]]]]);
+  expect([list?.status, queueParams]).toEqual([200, [[org, null, null]]]);
   expect(await list?.json()).toEqual({
     deliveries: [
       { id: "one", payload: { sandboxId: s1, promptId: "pub_1" } },
