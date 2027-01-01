@@ -24,13 +24,15 @@ import { archivedBoat, runBoatStop } from "./boat-stop.fixture.ts";
 import { rowOnlyDatabase } from "./row-only-database.ts";
 import {
   configureRuntimeFixture,
+  deliveryIds,
+  persistDrainingAck,
   restoredModalInfo,
   retainedModalFixture,
   runtimeFixture,
   scopedRuntimeFixture,
 } from "./runtime.fixture.ts";
 import { runClaimedStop } from "./stop-job.fixture.ts";
-import { ENCRYPTION_KEY, PUBLIC_URL } from "./support.ts";
+import { ENCRYPTION_KEY, fakeBoat, PUBLIC_URL } from "./support.ts";
 
 const sharedDatabase = rowOnlyDatabase();
 
@@ -444,6 +446,7 @@ describe.each(["boat", "modal"] as const)("%s resume job", (placement) => {
     "expired startup failure",
     "turn retired before startup failure settlement",
     "recovered",
+    "draining exit",
     "expired",
     "exhausted",
     "lock refusal",
@@ -680,7 +683,7 @@ describe.each(["boat", "modal"] as const)("%s resume job", (placement) => {
       }
       await wake.promise;
       const startupFailure = scenario.includes("startup failure");
-      const receipt = waiting ?? (startupFailure ? undefined : readReceipt());
+      const receipt = waiting ?? (startupFailure || scenario === "draining exit" ? undefined : readReceipt());
       if (scenario === "recovered" || scenario === "credential retry")
         expect(await turns.accept(f.caller, joined, { resumeOnly: true })).toMatchObject({ status: "queued" });
       const owner = crypto.randomUUID();
@@ -840,6 +843,69 @@ describe.each(["boat", "modal"] as const)("%s resume job", (placement) => {
       await f.sql.query("update public.jobs set run_after=now() where sandbox_id=$1 and kind='resume'", [f.row.id]);
       expect(await take()).toBe("done");
       expect(f.starts).toEqual([undefined]);
+      if (scenario === "draining exit") {
+        const {
+          sql,
+          caller,
+          people: { org, owner },
+        } = f;
+        const { id, request_id } = request;
+        await sql.query(
+          "insert into outbound_webhook_endpoints(org_id,url,secret_enc) values($1,'https://receiver.example/events',$2)",
+          [org, new Uint8Array([1])],
+        );
+        f.dropReplyOnce("prompt");
+        await runTurn();
+        await sql.query("update account_turn_queue set dispatch_until='-infinity' where sandbox_id=$1", [id]);
+        await sql.query("update sandboxes set activity_until='-infinity' where id=$1", [id]);
+        await sql.query("update jobs set attempts=8 where sandbox_id=$1 and kind='turn_dispatch'", [id]);
+        await runTurn();
+        const native = f.journal.prompts().at(-1)!.promptId;
+        await persistDrainingAck(f, request, native);
+        await f.runner.flushOutbox();
+        const identity = async () => {
+          expect(await turns.status(caller, id, request_id)).toEqual({ nativePromptId: native });
+          expect(await turns.publicPromptIds(caller, id, [native])).toEqual(new Map([[native, request_id]]));
+          expect(await deliveryIds(sql, org, owner)).toContain(request_id);
+        };
+        await identity();
+        await sql.query("update sandboxes set reconcile_after='-infinity' where id=$1", [id]);
+        const lifecycle = createSandboxLifecycle(sql, async () => ({
+          ...fakeBoat().provider,
+          id: placement,
+          async get(physicalId) {
+            return {
+              id: physicalId,
+              name: "test",
+              state: "stopped",
+              providerState: "stopped",
+              physicalExitConfirmed: true,
+              labels: {},
+            };
+          },
+        }));
+        expect(await lifecycle.reconcileOne()).toBeTrue();
+        expect(
+          (
+            await sql.query(
+              `select q.queued_generation::text,q.dispatch_generation,q.state,q.result_enc is null as unpublished,s.lifecycle_generation::text,s.stopped_at is not null as exited
+        from account_turn_queue q join sandboxes s on s.id=q.sandbox_id where q.request_id=$1`,
+              [request_id],
+            )
+          ).rows,
+        ).toEqual([
+          {
+            queued_generation: "1",
+            dispatch_generation: null,
+            state: "failed",
+            unpublished: true,
+            lifecycle_generation: "2",
+            exited: true,
+          },
+        ]);
+        await identity();
+        return;
+      }
       f.lose();
       await runTurn();
       await f.sql.query(

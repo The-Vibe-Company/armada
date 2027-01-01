@@ -22,18 +22,18 @@ import { createDockerSandboxService } from "../src/docker-sandbox-service.ts";
 import { createJobsRunner } from "../src/jobs/runner.ts";
 import { createJobsStore } from "../src/jobs/store.ts";
 import { launchCredentials } from "../src/launch-credentials.ts";
-import { createOutboundWebhooks } from "../src/outbound-webhooks.ts";
+import { RuntimeCheckpointRejected } from "../src/runtime-checkpoint.ts";
 import { createRuntimeCommands } from "../src/runtime-commands.ts";
 import { createRuntimeEnrolments, scopedRuntimeSql } from "../src/runtime-enrolment.ts";
 import { createRuntimeEvents } from "../src/runtime-events.ts";
 import { createRuntimeMcp } from "../src/runtime-mcp.ts";
-import { createSandboxLifecycle } from "../src/sandbox-lifecycle.ts";
+import { createSandboxLifecycle, pruneExpiredSandboxHistory } from "../src/sandbox-lifecycle.ts";
 import { callSharedTool } from "../src/tool-api.ts";
 import { fixtureMachineId, pollMachineBootstrap, queueMachineCreate } from "./docker-create.fixture.ts";
 import { queueMailboxStop } from "./docker-stop.fixture.ts";
 import { useMigratedDatabase } from "./migrated-database.ts";
 import { rowOnlyDatabase } from "./row-only-database.ts";
-import { runtimeFixture, runtimeFixtureGolden } from "./runtime.fixture.ts";
+import { deliveryIds, persistDrainingAck, runtimeFixture, runtimeFixtureGolden } from "./runtime.fixture.ts";
 import { bunLikeSql, ENCRYPTION_KEY, fakeBoat } from "./support.ts";
 
 const database = useMigratedDatabase();
@@ -1092,17 +1092,6 @@ async function failedStop(f: RuntimeFixture, queue: ReturnType<typeof createAcco
   expect(checkpointFailed).toBe(true);
 }
 
-async function deliveryIds(sql: Sql, org: string, owner: string) {
-  const route = createOutboundWebhooks(sql, ENCRYPTION_KEY, "https://armada.example").route(async () => ({
-    ok: true,
-    caller: { userId: owner, via: "service", orgs: [{ orgId: org, role: "admin" }] },
-  }));
-  const response = await route(new Request(`https://armada.example/api/v1/webhooks/deliveries?org=${org}`));
-  expect(response?.status).toBe(200);
-  const body = (await response!.json()) as { deliveries: { payload: { promptId: string } }[] };
-  return body.deliveries.map((row) => row.payload.promptId);
-}
-
 async function lostRuntimeTurn(
   resources: AsyncDisposableStack,
   provider: "boat" | "modal",
@@ -1432,23 +1421,23 @@ async function drainingWriter(resources: AsyncDisposableStack, initial: boolean)
   await queue.accept(f.caller, successor);
   const native = turn.accepted.native_prompt_id;
   const conversationId = initial ? `first_${input.request_id}` : f.first.conversationId;
-  await f.deliverDroppedReply(async (reply) => {
-    const sealed = await encryptSecret(JSON.stringify(reply), ENCRYPTION_KEY);
-    await sql.query(
-      `with acknowledged as (update runtime_commands set accepted_prompt_id=$3,result_enc=$4
-      where sandbox_id=$1 and request_id=$2 and epoch=$5 returning sandbox_id,accepted_prompt_id)
-      update account_turn_queue q set native_prompt_id=c.accepted_prompt_id::text from acknowledged c
-      where q.sandbox_id=c.sandbox_id and q.request_id=$6 and q.state='failed'`,
-      [input.id, reply.requestId, native, sealed, reply.epoch, input.request_id],
-    );
-  });
+  await persistDrainingAck(f, input, native);
   expect(await turn.receipt()).toMatchObject([
     { state: "failed", published: false, native_prompt_id: native, accepted_prompt_id: native },
   ]);
   return { turn, successor, native, conversationId };
 }
 
-test.each(["status", "logs", "delivery", "exit"])("draining receipt preserves identity across %s", async (surface) => {
+test.each([
+  "status",
+  "logs",
+  "delivery",
+  "exit",
+  "owner stop",
+  "replacement epoch",
+  "retention conflict",
+  "retention match",
+])("draining receipt preserves identity across %s", async (surface) => {
   await using resources = new AsyncDisposableStack();
   const { turn, native } = await drainingWriter(resources, true);
   const { sql, f, input } = turn;
@@ -1458,7 +1447,12 @@ test.each(["status", "logs", "delivery", "exit"])("draining receipt preserves id
     [org, new Uint8Array([1])],
   );
   await turn.finish();
-  if (surface === "exit") {
+  if (
+    surface === "exit" ||
+    surface === "owner stop" ||
+    surface === "replacement epoch" ||
+    surface.startsWith("retention")
+  ) {
     const identity = async () => {
       expect(await turn.queue.status(f.caller, input.id, input.request_id)).toEqual({ nativePromptId: native });
       expect(await turn.queue.publicPromptIds(f.caller, input.id, [native])).toEqual(
@@ -1467,12 +1461,61 @@ test.each(["status", "logs", "delivery", "exit"])("draining receipt preserves id
       expect(await deliveryIds(sql, org, owner)).toContain(input.request_id);
     };
     await identity();
+    if (surface === "owner stop") {
+      await callSharedTool(
+        {
+          ...f.context,
+          accountTurns: turn.queue,
+          async runtimeStopCheckpoint() {
+            throw new RuntimeCheckpointRejected();
+          },
+        },
+        "stop",
+        { id: input.id },
+      );
+      expect(
+        (
+          await sql.query("select status,lifecycle_generation::text as generation from sandboxes where id=$1", [
+            input.id,
+          ])
+        ).rows,
+      ).toEqual([{ status: "stopping", generation: "2" }]);
+      await identity();
+      return;
+    }
     await turn.observe(true);
     const cleared = await sql.query("select dispatch_generation,state from account_turn_queue where request_id=$1", [
       input.request_id,
     ]);
     expect(cleared.rows).toEqual([{ dispatch_generation: null, state: "failed" }]);
     await identity();
+    if (surface === "replacement epoch") {
+      await sql.query("update runtime_enrolments set epoch=epoch+1 where sandbox_id=$1", [input.id]);
+      expect(await turn.queue.status(f.caller, input.id, input.request_id)).toMatchObject({ failed: true });
+      expect(await turn.queue.publicPromptIds(f.caller, input.id, [native])).toEqual(new Map());
+      expect(await deliveryIds(sql, org, owner)).toContain(native);
+    }
+    if (surface.startsWith("retention")) {
+      const conflict = surface === "retention conflict";
+      if (conflict) await sql.query("update sandboxes set conversation_ids=array['other'] where id=$1", [input.id]);
+      const delivery = await sql.query(
+        "update outbound_webhook_deliveries set delivered_at=now() where payload->>'promptId'=$1 returning id",
+        [native],
+      );
+      expect(delivery.rows).toHaveLength(1);
+      const before = await deliveryIds(sql, org, owner);
+      expect(before).toContain(conflict ? native : input.request_id);
+      const day = 86400000;
+      const now = new Date(Date.now() + 4 * day);
+      const result = await pruneExpiredSandboxHistory(sql, new Date(now.getTime() - 3 * day), { now });
+      expect(result.candidates).toBe(1);
+      expect(
+        (await sql.query("select id from outbound_webhook_deliveries where payload->>'promptId'=$1", [native])).rows,
+      ).toEqual(delivery.rows);
+      expect(await deliveryIds(sql, org, owner)).toEqual(before);
+      expect(result.sandboxesMarkedPruned).toBe(1);
+      expect((await sql.query("select request_id from runtime_commands where sandbox_id=$1", [input.id])).rows).toEqual([]);
+    }
     return;
   }
   let published = false;

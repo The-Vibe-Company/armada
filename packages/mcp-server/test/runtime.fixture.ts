@@ -1,4 +1,4 @@
-import { afterAll, afterEach, beforeAll, beforeEach } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, expect } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -6,6 +6,7 @@ import { type Driver, HarnessState, Journal, Runner, type RunnerRequest } from "
 import { encryptSecret, type Harness, type Sql } from "@armada/core/server";
 import { insertSandboxFixture } from "../../core/test/sandbox.fixture.ts";
 import { createSqlData } from "../src/data.ts";
+import { createOutboundWebhooks } from "../src/outbound-webhooks.ts";
 import { createRuntimeAgent } from "../src/runtime-agent.ts";
 import { createRuntimeCommands } from "../src/runtime-commands.ts";
 import { createRuntimeEnrolments } from "../src/runtime-enrolment.ts";
@@ -477,4 +478,33 @@ export async function retainedModalFixture(sql: Sql, id: string) {
 
 export function restoredModalInfo(id: string) {
   return { id, physicalGeneration: "8", state: "ready", expiresAt: new Date(Date.now() + 86_400_000) };
+}
+
+export async function deliveryIds(sql: Sql, org: string, owner: string) {
+  const route = createOutboundWebhooks(sql, ENCRYPTION_KEY, "https://armada.example").route(async () => ({
+    ok: true,
+    caller: { userId: owner, via: "service", orgs: [{ orgId: org, role: "admin" }] },
+  }));
+  const response = await route(new Request(`https://armada.example/api/v1/webhooks/deliveries?org=${org}`));
+  expect(response?.status).toBe(200);
+  const body = (await response!.json()) as { deliveries: { payload: { promptId: string } }[] };
+  return body.deliveries.map((row) => row.payload.promptId);
+}
+
+export async function persistDrainingAck(
+  f: Awaited<ReturnType<typeof runtimeFixture>>,
+  input: { id: string; request_id: string },
+  native: string,
+) {
+  const { sql } = f;
+  await f.deliverDroppedReply(async (reply) => {
+    const sealed = await encryptSecret(JSON.stringify(reply), ENCRYPTION_KEY);
+    await sql.query(
+      `with acknowledged as (update runtime_commands set accepted_prompt_id=$3,result_enc=$4
+      where sandbox_id=$1 and request_id=$2 and epoch=$5 returning sandbox_id,accepted_prompt_id)
+      update account_turn_queue q set native_prompt_id=c.accepted_prompt_id::text from acknowledged c
+      where q.sandbox_id=c.sandbox_id and q.request_id=$6 and q.state='failed'`,
+      [input.id, reply.requestId, native, sealed, reply.epoch, input.request_id],
+    );
+  });
 }

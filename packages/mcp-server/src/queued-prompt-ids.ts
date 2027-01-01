@@ -1,5 +1,5 @@
 import { decryptSecret } from "@armada/core/server";
-import { UNCERTAIN_DISPATCH_MESSAGE } from "./account-turn-recovery.ts";
+import { FOLLOWUP_COMMAND, UNPUBLISHED_FOLLOWUP } from "./account-turn-recovery.ts";
 import { type CommandEvidence, commandEvidence, readCommandOutcome } from "./runtime-commands.ts";
 
 export type PromptMapping = CommandEvidence & {
@@ -8,9 +8,8 @@ export type PromptMapping = CommandEvidence & {
   result_enc: Uint8Array<ArrayBuffer> | null;
 };
 
-const LATE_FOLLOWUP = `q.state='failed' and q.failure_reason='${UNCERTAIN_DISPATCH_MESSAGE}' and q.result_enc is null and q.native_prompt_id is not null
-  and exists(select 1 from public.runtime_commands c where c.sandbox_id=q.sandbox_id
-    and c.request_id in ('follow_'||q.request_id::text,'docker_prompt_'||q.request_id::text))`;
+const LATE_FOLLOWUP = `${UNPUBLISHED_FOLLOWUP}
+  and exists(select 1 from public.runtime_commands c where ${FOLLOWUP_COMMAND})`;
 
 export const LATE_PROOF = `left join lateral (
    select true as late_followup, evidence.* from (select 1 where ${LATE_FOLLOWUP}) candidate

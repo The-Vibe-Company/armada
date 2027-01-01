@@ -127,6 +127,11 @@ export const DISPATCH_ABANDONED = `((q.dispatch_until is null or q.dispatch_unti
 export const CANCELLED_TURN_MESSAGE = "Queued prompt was cancelled.";
 export const UNCERTAIN_DISPATCH_MESSAGE = "Dispatch outcome uncertain; inspect sandbox history before resending.";
 
+export const UNPUBLISHED_FOLLOWUP = `q.state='failed' and q.failure_reason='${UNCERTAIN_DISPATCH_MESSAGE}'
+  and q.result_enc is null and q.native_prompt_id is not null`;
+export const FOLLOWUP_COMMAND = `c.sandbox_id=q.sandbox_id
+  and c.request_id in ('follow_'||q.request_id::text,'docker_prompt_'||q.request_id::text)`;
+
 const TURN_LIFECYCLE_CANCELLED = `(s.deleted_at is not null or s.expires_at <= now()
   or (s.status = 'stopped' and s.lifecycle_generation <> q.queued_generation))`;
 

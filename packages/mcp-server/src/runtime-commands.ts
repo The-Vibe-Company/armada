@@ -131,16 +131,28 @@ export type CommandEvidence = Pick<CommandEntry, "sandbox_id" | "request_id"> & 
 };
 
 export function commandEvidence(purpose: "dispatch" | "projection") {
+  // Owner stop advances the sandbox before the enrolled runtime exits. Physical exit
+  // clears the capacity claim, but a retained resume is still recorded in the journal.
   const generation =
     purpose === "projection"
-      ? "(q.dispatch_generation=s.lifecycle_generation or (q.dispatch_generation is null and s.stopped_at is not null and q.queued_generation=s.lifecycle_generation))"
-      : "q.dispatch_generation=s.lifecycle_generation";
+      ? `e.lifecycle_generation<=s.lifecycle_generation and (
+           q.dispatch_generation=e.lifecycle_generation or
+           (q.dispatch_generation is null and s.stopped_at is not null and (
+             q.queued_generation=e.lifecycle_generation or
+             (q.queued_generation=e.lifecycle_generation-1 and exists(
+               select 1 from public.sandbox_transitions t
+               where t.sandbox_id=q.sandbox_id and t.generation=e.lifecycle_generation
+                 and t.actor='resume_admission' and t.code='runtime_resume_job_admitted' and t.to_status='starting'
+             ))
+           ))
+         )`
+      : "e.lifecycle_generation=s.lifecycle_generation and q.dispatch_generation=s.lifecycle_generation";
   return `select q.input_enc,c.request_id as command_id,c.epoch::text,c.request_enc,c.result_enc as reply_enc,c.accepted_prompt_id::text as accepted_id,
       (c.accepted_prompt_id::text is not distinct from q.native_prompt_id or (q.state='failed' and q.native_prompt_id is null)) as matches_native,
       s.provider,s.conversation_ids,count(*) over()=1 as unambiguous
     from public.runtime_enrolments e
     join public.runtime_commands c on c.sandbox_id=e.sandbox_id and c.epoch=e.epoch
-    where e.sandbox_id=s.id and e.lifecycle_generation=s.lifecycle_generation and ${RUNTIME_LANE}
+    where e.sandbox_id=s.id and ${RUNTIME_LANE}
       and q.account_id=s.credential_id and q.credential_version=s.credential_version
       and q.org_id=s.org_id and q.owner_id=s.owner_id and ${generation}
       and c.request_id in ('docker_prompt_'||q.request_id::text,'follow_'||q.request_id::text)
