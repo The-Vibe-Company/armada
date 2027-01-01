@@ -7,7 +7,6 @@ export function parseApiReceipt(path: string, value: unknown) {
     const operation = path === sendPrompt.route.path ? sendPrompt : steerSandbox;
     const receipt = operation.output.safeParse(value);
     if (!receipt.success) return null;
-    // The contract allows empty strings, but the CLI needs usable IDs for confirmation.
     const { id, promptId, conversationId } = receipt.data;
     return id && promptId && conversationId ? receipt.data : null;
   }
