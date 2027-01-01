@@ -36,15 +36,15 @@ function activeSandboxWork(sandbox: string) {
   return `${sandbox}.status='starting' or ${sandbox}.activity_lease_id is not null
     or (${sandbox}.task_prompt_id is not null and not exists(
       select 1 from public.runtime_idle_turns t
-      where t.sandbox_id=${sandbox}.id and t.prompt_id=${sandbox}.task_prompt_id and t.settled))
-    or ${unpublishedRuntimeWork(sandbox)}`;
+      where t.sandbox_id=${sandbox}.id and t.prompt_id=${sandbox}.task_prompt_id and t.settled))`;
 }
 
-/** Pending setup counts toward quota but cannot substitute for a turn's dispatch reservation. */
+/** Pending setup and unpublished predecessors count toward quota but cannot supply a new dispatch reservation. */
 export const ACCOUNT_ACTIVE_WORK_PREDICATE = `${eligibleSandbox("s")} and (${activeSandboxWork("s")})`;
 
 function accountWorkingPredicate(sandbox: string) {
   return `${eligibleSandbox(sandbox)} and (${activeSandboxWork(sandbox)}
+    or ${unpublishedRuntimeWork(sandbox)}
     or exists(select 1 from public.jobs setup
       where setup.idem_key=${modalLaunchSetupKeySql(sandbox)} and setup.state in ('queued','leased')))`;
 }

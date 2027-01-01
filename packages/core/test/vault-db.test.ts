@@ -1,7 +1,11 @@
 import { describe, expect, test } from "bun:test";
 import type { PGlite } from "@electric-sql/pglite";
 import { captureGitHubAuditLogs } from "../../../scripts/test-support/github-audit.ts";
-import { ACCOUNT_ACTIVE_WORK_PREDICATE, accountWorkingCountSql } from "../src/account-work-sql.ts";
+import {
+  ACCOUNT_ACTIVE_WORK_PREDICATE,
+  ACCOUNT_WORKING_PREDICATE,
+  accountWorkingCountSql,
+} from "../src/account-work-sql.ts";
 import { resolveSkillpackCredential } from "../src/credentials.ts";
 import { decryptSecret, encryptSecret } from "../src/crypto.ts";
 import { resolveGitHubAccess } from "../src/github.ts";
@@ -1253,14 +1257,14 @@ describe("accepted runtime work without task publication", () => {
     );
     await db.exec(`insert into account_agent_reservations(sandbox_id,account_id,model)
       select sandbox_id,account_id,model from account_turn_queue`);
-    const accept = async () => {
+    const accept = async (prefix: "follow_" | "docker_prompt_" = "follow_") => {
       await db.query(
         `with accepted as (
           insert into runtime_commands(sandbox_id,request_id,epoch,request_enc,result_enc,accepted_prompt_id)
-          values($1,'follow_'||$2::uuid,2,'request','result',$3) returning sandbox_id,accepted_prompt_id
+          values($1,$4::text||$2::uuid,2,'request','result',$3) returning sandbox_id,accepted_prompt_id
         ) update account_turn_queue q set native_prompt_id=a.accepted_prompt_id::text
           from accepted a where q.sandbox_id=a.sandbox_id and q.request_id=$2`,
-        [sandbox, request, prompt],
+        [sandbox, request, prompt, prefix],
       );
     };
     const check = async (count: number) => {
@@ -1308,11 +1312,69 @@ describe("accepted runtime work without task publication", () => {
         await ctx.db.query("insert into runtime_idle_turns values($1,'prior',true),($1,$2,false)", [sandbox, prompt]);
         await ctx.db.exec("update sandboxes set status='running',task_prompt_id='prior'");
         await check(1);
-        expect((await ctx.db.query(`select id from sandboxes s where ${ACCOUNT_ACTIVE_WORK_PREDICATE}`)).rows).toEqual([
+        expect((await ctx.db.query(`select id from sandboxes s where ${ACCOUNT_WORKING_PREDICATE}`)).rows).toEqual([
           { id: sandbox },
         ]);
         await settle();
         await check(0);
+      });
+    });
+  }
+
+  for (const limit of ["account", "model"] as const) {
+    test(`an unpublished predecessor cannot supply the successor's ${limit} reservation`, async () => {
+      await withVault(async (ctx) => {
+        const { db } = ctx;
+        const { accept, cleanup, publish, settle, check, sandbox } = await setup(ctx);
+        await accept("docker_prompt_");
+        await cleanup();
+        await publish();
+        await check(1);
+        await db.exec(
+          limit === "account"
+            ? "update credentials set max_agents=1"
+            : `update credentials set model_limits='{"turn-model":1}'`,
+        );
+        const model = limit === "model" ? "'turn-model'" : undefined;
+        const cap = limit === "model" ? "(c.model_limits->>'turn-model')::int" : "c.max_agents";
+        const available = async (exclude: string) =>
+          (
+            await db.query(
+              `select ${accountWorkingCountSql("c.id", "$1", model)} < ${cap} as available from credentials c`,
+              [exclude],
+            )
+          ).rows;
+        const competitor = crypto.randomUUID();
+        expect(await available(competitor)).toEqual([{ available: false }]);
+        expect(await available(sandbox)).toEqual([{ available: true }]);
+        const reserved = await db.query(
+          `insert into account_agent_reservations(sandbox_id,account_id,model)
+           select s.id,s.credential_id,'turn-model' from sandboxes s
+           where s.id=$1 and not (${ACCOUNT_ACTIVE_WORK_PREDICATE}) returning sandbox_id`,
+          [sandbox],
+        );
+        expect(reserved.rows).toEqual([{ sandbox_id: sandbox }]);
+        await db.exec(`insert into account_turn_queue(sandbox_id,request_id,account_id,owner_id,org_id,actor_epoch,
+            credential_version,input_hash,input_enc,conversation_id,state,dispatch_generation,model)
+          select sandbox_id,gen_random_uuid(),account_id,owner_id,org_id,actor_epoch,credential_version,
+            input_hash,input_enc,conversation_id,'dispatching',dispatch_generation,model from account_turn_queue;
+          insert into runtime_commands(sandbox_id,request_id,epoch,request_enc)
+          select sandbox_id,'docker_prompt_'||request_id,2,'request' from account_turn_queue where state='dispatching'`);
+        await check(1);
+        await settle();
+        await check(1);
+        expect(await available(competitor)).toEqual([{ available: false }]);
+        await db.exec(`with accepted as (
+          update runtime_commands set result_enc='result',accepted_prompt_id=gen_random_uuid()
+          where result_enc is null returning request_id,accepted_prompt_id
+        ) update account_turn_queue q set native_prompt_id=a.accepted_prompt_id::text
+          from accepted a where a.request_id='docker_prompt_'||q.request_id`);
+        await publish();
+        await check(1);
+        await db.exec(`insert into runtime_idle_turns select sandbox_id,native_prompt_id,true
+          from account_turn_queue on conflict do nothing`);
+        await check(0);
+        expect(await available(competitor)).toEqual([{ available: true }]);
       });
     });
   }
