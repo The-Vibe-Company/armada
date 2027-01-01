@@ -1,16 +1,10 @@
 import { ProviderRoutingError } from "@armada/core";
 import { launch, modalLaunchReceipt } from "@armada/core/contract";
-import {
-  type GoldenRecord,
-  goldenForLaunch,
-  requireRuntimeHarness,
-  resolveModelChoice,
-  resolveRepositoryDir,
-  VaultError,
-} from "@armada/core/server";
+import { goldenForLaunch, resolveModelChoice, VaultError } from "@armada/core/server";
 import * as z from "zod";
 import { UUID } from "./control-input.ts";
 import { INTERNAL_FAILURE_MESSAGE } from "./control-response.ts";
+import { admitOrdinaryLaunch, validateLaunchTarget } from "./launch-admission.ts";
 import { observeGoldenLaunch } from "./request-timing.ts";
 import { ToolError } from "./tool-error.ts";
 import type { ToolContext } from "./tools.ts";
@@ -47,48 +41,26 @@ export async function runMcpLaunch(context: ToolContext, input: unknown) {
     if (!context.launchDocker) throw new VaultError("unavailable", "Normal Docker launch is not configured.");
     return context.launchDocker(args);
   }
-  return observeGoldenLaunch("mcp", async (timing) => {
+  return observeGoldenLaunch("mcp", async () => {
     resolveModelChoice(args.harness, { model: args.model, reasoningEffort: args.reasoningEffort });
     const actor = await launchActor(context, args.golden, args.org);
-    const chosen: GoldenRecord = await goldenForLaunch(data.goldens, actor, args.golden, args.provider);
-    requireRuntimeHarness(chosen.provider, args.harness);
-    resolveRepositoryDir(chosen, args.repo);
-    timing.checkpoint("admission");
-    const request = {
-      golden: args.golden,
-      ...(args.size === undefined ? {} : { size: args.size }),
-      provider: chosen.provider,
-      harness: args.harness,
-      ...(args.repo === undefined ? {} : { repo: args.repo }),
-      ...(args.model === undefined ? {} : { model: args.model }),
-      ...(args.visibility === undefined ? {} : { visibility: args.visibility }),
-      ...(args.skipSkillDefaults === undefined ? {} : { skipSkillDefaults: args.skipSkillDefaults }),
-      ...(args.skills === undefined ? {} : { skills: args.skills }),
-      ...(args.helperCapabilities === undefined ? {} : { helperCapabilities: args.helperCapabilities }),
-      ...(args.connections === undefined ? {} : { connections: args.connections }),
-      ...(args.credentialId ? { credentialId: args.credentialId } : {}),
-      ...(args.reasoningEffort === undefined ? {} : { reasoningEffort: args.reasoningEffort }),
-      ...(args.prompt === undefined ? {} : { prompt: args.prompt }),
-      ...(args.ttlSeconds === undefined ? {} : { ttlSeconds: args.ttlSeconds }),
-      ...(args.stopWhenWorkMerged === undefined ? {} : { stopWhenWorkMerged: args.stopWhenWorkMerged }),
-      ...(args.stopOnIdleSeconds === undefined ? {} : { stopOnIdleSeconds: args.stopOnIdleSeconds }),
-      ...(args.externalRef === undefined ? {} : { externalRef: args.externalRef }),
-      ...(args.force === undefined ? {} : { force: args.force }),
-    };
-    const payload = { ...args, goldenId: chosen.id };
+    const golden = await goldenForLaunch(data.goldens, actor, args.golden, args.provider);
+    validateLaunchTarget(golden, args);
     if (!context.admitModalLaunch)
       throw new ProviderRoutingError(
         "provider_routing_unavailable",
-        chosen.provider,
+        golden.provider,
         "Golden launch admission is unavailable.",
       );
-    return context.admitModalLaunch(
+    const payload = { ...args, goldenId: golden.id };
+    return admitOrdinaryLaunch(context.admitModalLaunch, {
       actor,
-      chosen,
-      { ...data, ...(context.skillDefaults ? { skillDefaults: context.skillDefaults } : {}) },
-      request,
-      args.idempotencyKey === undefined ? undefined : { request: { key: args.idempotencyKey, payload } },
-    );
+      golden,
+      stores: data,
+      skillDefaults: context.skillDefaults,
+      input: args,
+      admission: args.idempotencyKey === undefined ? undefined : { request: { key: args.idempotencyKey, payload } },
+    });
   });
 }
 
