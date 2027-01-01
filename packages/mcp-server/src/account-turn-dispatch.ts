@@ -1,6 +1,7 @@
 import { API_FAILURE_STATUS, type CredentialKind, type Harness } from "@armada/core";
 import { sandboxOperations } from "@armada/core/contract";
 import {
+  accountCapacityModelSql,
   decryptSecret,
   encryptSecret,
   failureDiagnostic,
@@ -42,6 +43,7 @@ import { continueRequest, noteTurnOutcome, recordOperatorDiagnostic } from "./re
 import { RuntimeCheckpointRejected } from "./runtime-checkpoint.ts";
 import { commandOutcome } from "./runtime-commands.ts";
 import type { RuntimeFollowupInput } from "./runtime-followup.ts";
+import { currentDockerRuntimeIssuer, unsettledRuntimeCommands } from "./runtime-idle-evidence.ts";
 import type { RuntimeTurnClaim } from "./runtime-resume.ts";
 import { boundedSandboxCall } from "./sandbox-call.ts";
 import { refuseConversationSelector, SINGLE_CONVERSATION_GUIDANCE } from "./sandbox-conversation.ts";
@@ -139,8 +141,10 @@ async function settleCommand(tx: Sql, entry: AdmissionEntry, key: string) {
   return publishCommand(tx, entry, key, receipt);
 }
 
+type FailedTurn = CommandEntry & { failure_reason: string };
+
 async function settleFailedTurns(tx: Sql, sandboxId: string, generation: string, key: string) {
-  const { rows } = await tx.query<CommandEntry & { failure_reason: string }>(
+  const { rows } = await tx.query<FailedTurn>(
     `select q.sandbox_id,q.request_id,q.dispatch_generation::text,q.failure_reason
      from public.account_turn_queue q
      where q.sandbox_id=$1 and q.dispatch_generation=$2 and q.state='failed'
@@ -150,20 +154,26 @@ async function settleFailedTurns(tx: Sql, sandboxId: string, generation: string,
   );
   for (const turn of rows) {
     const receipt = await commandOutcome(tx, turn, key, true);
-    if (!receipt) continue;
-    if (turn.failure_reason === UNCERTAIN_DISPATCH_MESSAGE || receipt === "busy") {
-      await publishCommand(tx, turn, key, receipt, true);
-    } else if (receipt.runtime?.kind === "armada") {
-      await restoreFirstConversation(
-        tx,
-        sandboxId,
-        turn.request_id,
-        receipt.runtime.epoch,
-        receipt.promptId,
-        receipt.conversationId,
-      );
-      await tx.query(
-        `with settled as (
+    if (receipt) await settleFailedTurn(tx, turn, key, receipt);
+  }
+  return rows.length > 0;
+}
+
+async function settleFailedTurn(tx: Sql, turn: FailedTurn, key: string, receipt: Parameters<typeof publishCommand>[3]) {
+  const { sandbox_id: sandboxId, dispatch_generation: generation } = turn;
+  if (turn.failure_reason === UNCERTAIN_DISPATCH_MESSAGE || receipt === "busy") {
+    await publishCommand(tx, turn, key, receipt, true);
+  } else if (receipt.runtime?.kind === "armada") {
+    await restoreFirstConversation(
+      tx,
+      sandboxId,
+      turn.request_id,
+      receipt.runtime.epoch,
+      receipt.promptId,
+      receipt.conversationId,
+    );
+    await tx.query(
+      `with settled as (
            update public.account_turn_queue q set dispatch_generation=null,dispatch_until=null
            where q.sandbox_id=$1 and q.request_id=$2 and q.dispatch_generation=$3 and q.native_prompt_id=$4
              and exists(select 1 from public.runtime_idle_turns t
@@ -173,9 +183,58 @@ async function settleFailedTurns(tx: Sql, sandboxId: string, generation: string,
          where r.sandbox_id=a.sandbox_id and r.account_id=a.account_id
            and not exists(select 1 from public.account_turn_queue other
              where other.sandbox_id=a.sandbox_id and other.state='dispatching')`,
-        [sandboxId, turn.request_id, generation, receipt.promptId],
-      );
-    }
+      [sandboxId, turn.request_id, generation, receipt.promptId],
+    );
+  }
+}
+
+// The waiter only identifies the contested capacity. Each predecessor must independently
+// authorize settlement. Skip contended rows rather than invert the admission lock order.
+async function settleIdleCapacity(tx: Sql, candidate: AdmissionEntry, key: string) {
+  const { rows } = await tx.query<FailedTurn>(
+    `select q.sandbox_id,q.request_id,q.dispatch_generation::text,q.failure_reason
+     from public.account_turn_queue q
+     join public.sandboxes s on s.id=q.sandbox_id and s.owner_id=q.owner_id and s.org_id=q.org_id
+       and s.credential_id=q.account_id and s.credential_version=q.credential_version
+       and s.lifecycle_generation=q.dispatch_generation and s.model=q.model
+     join public.credentials c on c.id=q.account_id and c.version=q.credential_version
+       and c.status='active' and (c.expires_at is null or c.expires_at>now())
+       and ((c.scope='org' and c.owner_id=q.org_id) or (c.scope='user' and c.owner_id=q.owner_id))
+     join public.members m on m.org_id=q.org_id and m.user_id=q.owner_id
+     join public.mcp_actor_epochs a on a.org_id=m.org_id and a.user_id=m.user_id and a.epoch=q.actor_epoch
+     where q.account_id=$1 and q.sandbox_id<>$2 and q.state='failed' and q.dispatch_generation is not null
+       and q.failure_reason in ($3,$4) and q.result_enc is null and q.native_prompt_id is not null
+       and (c.max_agents is not null or (c.model_limits ? ${accountCapacityModelSql("c", "q.model")}
+         and ${accountCapacityModelSql("c", "q.model")}=${accountCapacityModelSql("c", "$5::text")}))
+       and s.status in ('ready','running') and s.stopped_at is null and s.deleted_at is null
+       and s.stop_requested_at is null and s.activity_lease_id is null and s.expires_at>now()
+       and exists(select 1 from public.runtime_idle_turns t
+         where t.sandbox_id=s.id and t.prompt_id=q.native_prompt_id and t.settled)
+     order by q.sequence for update of s,q skip locked for share of m,a,c skip locked`,
+    [candidate.account_id, candidate.sandbox_id, UNCERTAIN_DISPATCH_MESSAGE, CANCELLED_TURN_MESSAGE, candidate.model],
+  );
+  for (const turn of rows) {
+    // Read the current idle projection after acquiring the sandbox lock shared with event and ACK admission.
+    const idle = await tx.query(
+      `select 1 from public.sandboxes s
+       join public.runtime_enrolments r on r.sandbox_id=s.id and r.lifecycle_generation=s.lifecycle_generation
+       join public.runtime_idle_evidence evidence on evidence.sandbox_id=s.id
+       join public.account_turn_queue q on q.sandbox_id=s.id and q.request_id=$2
+       where s.id=$1 and r.runtime_hash is not null
+         and (s.docker_host_id is null or ${currentDockerRuntimeIssuer("s.docker_host_id")})
+         and not evidence.unknown_turn and evidence.prompt_projection_sequence=evidence.sequence
+         and evidence.sequence=(select max(sequence) from public.runtime_events where sandbox_id=s.id)
+         and (s.task_prompt_id is null or s.task_prompt_id=q.native_prompt_id)
+         and exists(select 1 from public.runtime_idle_turns t
+           where t.sandbox_id=s.id and t.prompt_id=q.native_prompt_id and t.settled)
+         and not exists(select 1 from public.runtime_idle_turns t where t.sandbox_id=s.id and not t.settled)
+         and not exists(select 1 from public.account_turn_queue other where other.sandbox_id=s.id and other.state='dispatching')
+         and not exists(${unsettledRuntimeCommands("s.id", "s.lifecycle_generation")})`,
+      [turn.sandbox_id, turn.request_id],
+    );
+    if (!idle.rows.length) continue;
+    const receipt = await commandOutcome(tx, turn, key, true);
+    if (receipt && receipt !== "busy") await settleFailedTurn(tx, turn, key, receipt);
   }
   return rows.length > 0;
 }
@@ -363,6 +422,14 @@ async function admitAccountTurn(
         );
         if (refusal) return refuse(budgetError(refusal).message);
       }
+      if (
+        !recovering &&
+        !changing &&
+        key &&
+        (await settleIdleCapacity(tx, candidate, key)) &&
+        !(await claim.canDispatch(tx))
+      )
+        throw new TurnAdmissionLeaseLost();
       try {
         if (!recovering && !changing)
           await admitAccountCapacity(tx, candidate.account_id, candidate.sandbox_id, candidate.model ?? undefined);

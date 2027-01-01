@@ -1854,6 +1854,21 @@ test.each([
     expect(await queue.status(other.caller, next.id, next.request_id)).toMatchObject({
       nativePromptId: other.journal.prompts()[0]!.promptId,
     });
+    expect(
+      (
+        await sql.query(`select ${accountWorkingCountSql("$1", "$2")}::int as without_b from credentials where id=$1`, [
+          f.account.id,
+          next.id,
+        ])
+      ).rows,
+    ).toEqual([{ without_b: 0 }]);
+    await turn.observe();
+    await other.runner.close();
+    await other.runner.flushOutbox();
+    expect(other.starts).toHaveLength(1);
+    expect(await queue.status(f.caller, input.id, input.request_id)).toMatchObject(
+      mode === "exhausted" ? { nativePromptId: accepted.native_prompt_id } : { failed: true },
+    );
     await turn.counts(0);
   },
 );
@@ -1892,6 +1907,41 @@ test("cross-sandbox FIFO retains unknown work until confirmed exit", async () =>
   await turn.counts(0);
   await turn.retry();
   expect(turn.other.starts).toHaveLength(1);
+});
+
+test("cross-sandbox FIFO rolls back settlement when the waiter loses its claim", async () => {
+  await using resources = new AsyncDisposableStack();
+  const turn = await onlyOtherWaiting(resources, false, false, true);
+  const { sql, input, f, next, other } = turn;
+  await persistDrainingAck(f, input, turn.accepted.native_prompt_id);
+  await turn.finish();
+  await sql.query("update jobs set run_after='-infinity' where sandbox_id=$1 and state='queued'", [next.id]);
+  const store = createJobsStore(sql, ENCRYPTION_KEY);
+  const owner = randomUUID();
+  const job = await store.claim("turn_dispatch", owner, 30, 32);
+  if (!job) throw Error("Expected a waiting job");
+  let lost = false;
+  const canDispatch = async (tx?: Sql) => {
+    if (
+      tx &&
+      (await tx.query("select 1 from account_turn_queue where sandbox_id=$1 and state='admitted'", [input.id])).rows
+        .length
+    ) {
+      lost = true;
+      return false;
+    }
+    return (await store.inspect(job, owner, tx)) === "dispatch";
+  };
+  await admitClaimedAccountTurn(sql, { job, canDispatch }, Date.now, {
+    key: ENCRYPTION_KEY,
+    signal: new AbortController().signal,
+  });
+  expect(lost).toBe(true);
+  expect(await turn.receipt()).toMatchObject([{ state: "failed", published: false }]);
+  await turn.counts(1, 1);
+  await sql.query("update jobs set lease_until='-infinity' where id=$1", [job.id]);
+  await turn.run();
+  expect(other.starts).toHaveLength(1);
 });
 
 async function ownerStop({ f, queue, sql, input }: Awaited<ReturnType<typeof lostRuntimeTurn>>) {
