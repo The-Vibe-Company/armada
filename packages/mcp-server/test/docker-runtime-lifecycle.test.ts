@@ -31,7 +31,11 @@ import {
   retentionMaintenanceJob,
   seedRetentionMaintenance,
 } from "../src/retention-maintenance.ts";
-import { createRuntimeCheckpoint, RuntimeCheckpointRejected } from "../src/runtime-checkpoint.ts";
+import {
+  createRuntimeCheckpoint,
+  createRuntimeStopCheckpoint,
+  RuntimeCheckpointRejected,
+} from "../src/runtime-checkpoint.ts";
 import { createRuntimeCommands } from "../src/runtime-commands.ts";
 import { createRuntimeEnrolments, scopedRuntimeSql } from "../src/runtime-enrolment.ts";
 import { createRuntimeEvents } from "../src/runtime-events.ts";
@@ -104,14 +108,19 @@ async function fixture() {
   ]);
   const actor = { userId, orgId },
     admin = { userId: adminId, orgId };
-  const registration = await hosts.issueRegistration(admin),
-    installationId = randomUUID();
-  const host = await hosts.exchangeRegistration(registration.registrationToken, installationId);
   await db.query(`insert into public.credentials(id,scope,owner_id,kind,value_enc) values($1,'user',$2,'openai',$3)`, [
     credentialId,
     userId,
     await encryptSecret(`offline-lifecycle-${randomUUID()}`, key),
   ]);
+  return hostedSandbox(actor, admin, credentialId);
+}
+
+type HostActor = { userId: string; orgId: string };
+async function hostedSandbox(actor: HostActor, admin: HostActor, credentialId: string) {
+  const registration = await hosts.issueRegistration(admin),
+    installationId = randomUUID();
+  const host = await hosts.exchangeRegistration(registration.registrationToken, installationId);
   const { sandbox, target, context } = await queueMachineCreate(
     sql,
     key,
@@ -938,6 +947,69 @@ test("Docker host acceptance keeps its unpublished identity during owner stop", 
   await check();
 });
 
+test.each(["current", "revoked", "installation", "issuer", "contended"] as const)(
+  "cross-sandbox FIFO Docker issuer is %s",
+  async (mode) => {
+    const f = await fixture(),
+      session = await ready(f);
+    const b = await hostedSandbox(f.actor, f.admin, f.credentialId);
+    await ready(b);
+    const { userId, orgId } = f.actor;
+    expect(userId).not.toBe(f.admin.userId);
+    const caller = { userId, via: "service" as const, orgs: [{ orgId, role: "member" as const }] };
+    const queue = createAccountTurnQueue(sql, key);
+    const id = f.sandbox.id,
+      request_id = randomUUID(),
+      prompt = "predecessor",
+      promptId = randomUUID();
+    await sql.query("update credentials set max_agents=1 where id=$1", [f.credentialId]);
+    await queue.accept(caller, { id, request_id, prompt });
+    const store = createJobsStore(sql, key);
+    const worker = randomUUID();
+    const first = (await store.claim("turn_dispatch", worker, 30, 1))!;
+    const claim = (job: typeof first) => ({
+      job,
+      canDispatch: async (tx?: Sql) => (await store.inspect(job, worker, tx)) === "dispatch",
+    });
+    const options = { key, signal: new AbortController().signal };
+    expect(await admitClaimedAccountTurn(sql, claim(first), Date.now, options)).toBeTruthy();
+    await service.prompt(f.actor, id, { requestId: request_id, text: prompt });
+    await complete(session, { promptId, conversationId: randomUUID(), status: "running" });
+    await queue.cancelQueued(caller, id);
+    await store.complete(first, worker, { status: "done" });
+    await finishPrompt(f, session, promptId, prompt);
+    await queue.accept(caller, { id: b.sandbox.id, request_id: randomUUID(), prompt: "waiter" });
+    const waiter = (await store.claim("turn_dispatch", worker, 30, 1))!;
+    if (mode === "revoked") await hosts.revoke(f.admin, f.hostId);
+    if (mode === "installation")
+      await sql.query("update docker_hosts set installation_id=$2 where id=$1", [f.hostId, randomUUID()]);
+    if (mode === "issuer")
+      await sql.query("update mcp_actor_epochs set epoch=epoch+1 where org_id=$1 and user_id=$2", [
+        orgId,
+        f.admin.userId,
+      ]);
+    let contended = false;
+    const raced = bunLikeSql(database(), (statement) => {
+      if (mode === "contended" && statement.includes("for share of h,hm,e nowait")) {
+        contended = true;
+        throw Object.assign(Error("issuer locked"), { code: "55P03" });
+      }
+    });
+    const result = await admitClaimedAccountTurn(raced, claim(waiter), Date.now, options);
+    await queue.cancelQueued(caller, b.sandbox.id);
+    await store.complete(waiter, worker, { status: "done" });
+    expect(!!result).toBe(mode === "current");
+    expect(contended).toBe(mode === "contended");
+    expect(
+      (
+        await sql.query("select dispatch_generation is null as released from account_turn_queue where sandbox_id=$1", [
+          id,
+        ])
+      ).rows,
+    ).toEqual([{ released: mode === "current" }]);
+  },
+);
+
 const takeoverModes = [
   "changed role",
   "last attempt",
@@ -1431,16 +1503,25 @@ async function lostRuntimeTurn(
   terminalFirst = false,
   late = false,
   cancel = false,
+  secondOwner = false,
 ) {
   const seeded = await runtimeDatabase();
 
   const goldenId = await runtimeFixtureGolden(seeded.db, seeded.people, provider);
-  const open = (idle: boolean) =>
-    runtimeFixture(seeded, provider, "codex", idle, undefined, { goldenId, providerSandboxId: randomUUID() });
-  const sql = bunLikeSql(seeded.db);
+  const open = (idle: boolean, owner = seeded.people.owner) =>
+    runtimeFixture({ ...seeded, people: { ...seeded.people, owner } }, provider, "codex", idle, undefined, {
+      goldenId,
+      providerSandboxId: randomUUID(),
+    });
+  let inspections = 0,
+    searches = 0;
+  const sql = bunLikeSql(seeded.db, (query) => {
+    if (query.includes("proof.* from public.account_turn_queue")) inspections++;
+    if (query.includes("with holds as (")) searches++;
+  });
   const f = await open(initial);
   resources.defer(() => f.close());
-  const other = await open(true);
+  const other = await open(true, secondOwner ? seeded.people.member : seeded.people.owner);
   resources.defer(() => other.close());
   const done = Promise.withResolvers<"finished">();
   resources.defer(() => done.resolve("finished"));
@@ -1448,7 +1529,7 @@ async function lostRuntimeTurn(
   const { owner, org } = f.people;
   const model = "gpt-5.4";
   const limits = { max_agents: 1, name: "shared", model_limits: { [model]: 1, other: 1 } };
-  await sql.query("update credentials set max_agents=1,model_limits=$2 where id=$1", [
+  await sql.query("update credentials set max_agents=1,model_limits=$2::jsonb where id=$1", [
     f.account.id,
     JSON.stringify(limits.model_limits),
   ]);
@@ -1599,6 +1680,9 @@ async function lostRuntimeTurn(
     expire,
     finish,
     calls: () => calls,
+    open,
+    inspections: () => inspections,
+    searches: () => searches,
   };
 }
 
@@ -1738,6 +1822,291 @@ test.each([
     await f.runner.close();
     await f.runner.flushOutbox();
     await resume(next.id);
+    expect(other.starts).toHaveLength(1);
+  },
+);
+
+type LostTurn = Awaited<ReturnType<typeof lostRuntimeTurn>>;
+
+async function abortOwnerCheckpoint({ f, queue, input, sql }: LostTurn) {
+  const cancel = new AbortController();
+  const interrupted: Sql = {
+    ...sql,
+    transaction: (work) =>
+      sql.transaction!((tx) =>
+        work({
+          ...tx,
+          async query<T>(statement: string, params?: unknown[]) {
+            const result = await tx.query<T>(statement, params);
+            if (statement.includes("s.lifecycle_generation=$4 and s.status in ('ready','running')")) cancel.abort();
+            return result;
+          },
+        }),
+      ),
+  };
+  const checkpoint = createRuntimeCheckpoint(interrupted, ENCRYPTION_KEY, f.bridge);
+  const context = {
+    ...f.context,
+    accountTurns: queue,
+    runtimeStopCheckpoint: createRuntimeStopCheckpoint(interrupted, checkpoint),
+    stopSignal: cancel.signal,
+  };
+  await expect(callSharedTool(context, "stop", { id: input.id })).rejects.toMatchObject({
+    code: "dependency_unavailable",
+  });
+  expect(cancel.signal.aborted).toBe(true);
+  expect((await sql.query("select 1 from runtime_checkpoints where sandbox_id=$1", [input.id])).rows).toEqual([]);
+}
+
+async function onlyOtherWaiting(
+  resources: AsyncDisposableStack,
+  cancelled: boolean,
+  committed: boolean,
+  maxAgents: 1 | 2 | null,
+) {
+  const turn = await lostRuntimeTurn(resources, "modal", true, false, !committed, false, maxAgents === null);
+  const { sql, f, input, queue, next, other } = turn;
+  await turn.expire(false);
+  await turn.observe();
+  if (cancelled) await abortOwnerCheckpoint(turn);
+  else await sql.query("update jobs set attempts=8 where sandbox_id=$1 and kind='turn_dispatch'", [input.id]);
+  await turn.run();
+  expect(await turn.receipt()).toMatchObject([{ state: "failed", published: false }]);
+  await sql.query("update credentials set max_agents=$2,model_limits=$3::jsonb where id=$1", [
+    f.account.id,
+    maxAgents,
+    JSON.stringify(maxAgents === 1 ? { other: 1 } : { "gpt-5.4": 1, other: 1 }),
+  ]);
+  await queue.accept(other.caller, next);
+  await turn.run();
+  expect(other.starts).toHaveLength(0);
+  await turn.counts(1, 1);
+  const retry = async () => {
+    await sql.query("update jobs set run_after='-infinity' where sandbox_id=$1 and state='queued'", [next.id]);
+    await turn.run();
+  };
+  return { ...turn, retry };
+}
+
+test.each([
+  { mode: "cancelled", idleFirst: false, maxAgents: null },
+  { mode: "exhausted", idleFirst: false, maxAgents: null },
+  { mode: "cancelled", idleFirst: false, maxAgents: 1 },
+  { mode: "cancelled", idleFirst: true, maxAgents: 2 },
+  { mode: "committed then cancelled", idleFirst: false, maxAgents: 2 },
+  { mode: "exhausted", idleFirst: false, maxAgents: 1 },
+  { mode: "exhausted", idleFirst: true, maxAgents: 2 },
+] as const)(
+  "cross-sandbox FIFO releases $mode, idle first=$idleFirst, max agents=$maxAgents",
+  async ({ mode, idleFirst, maxAgents }) => {
+    await using resources = new AsyncDisposableStack();
+    const turn = await onlyOtherWaiting(
+      resources,
+      mode !== "exhausted",
+      mode === "committed then cancelled",
+      maxAgents,
+    );
+    const { sql, f, input, other, accepted, next, queue } = turn;
+    const acknowledge = async () => {
+      if (mode === "exhausted") await persistDrainingAck(f, input, accepted.native_prompt_id);
+      if (mode === "cancelled") await f.deliverDroppedReply();
+    };
+    if (idleFirst) await turn.finish();
+    else await acknowledge();
+    await turn.retry();
+    expect(other.starts).toHaveLength(0);
+    await turn.counts(1, 1);
+    if (idleFirst) await acknowledge();
+    else await turn.finish();
+    expect(await turn.receipt()).toEqual([{ ...accepted, state: "failed", published: false }]);
+    expect(f.journal.prompts()[0]!.status).toBe("finished");
+    expect(
+      (
+        await sql.query(
+          `select t.settled,s.activity_lease_id from runtime_idle_turns t join sandboxes s on s.id=t.sandbox_id
+    where s.id=$1 and t.prompt_id=$2`,
+          [input.id, accepted.native_prompt_id],
+        )
+      ).rows,
+    ).toEqual([{ settled: true, activity_lease_id: null }]);
+    await turn.observe();
+    await turn.retry();
+    expect(other.starts).toHaveLength(1);
+    expect(f.starts).toHaveLength(1);
+    expect(await queue.status(other.caller, next.id, next.request_id)).toMatchObject({
+      nativePromptId: other.journal.prompts()[0]!.promptId,
+    });
+    expect(
+      (
+        await sql.query(`select ${accountWorkingCountSql("$1", "$2")}::int as without_b from credentials where id=$1`, [
+          f.account.id,
+          next.id,
+        ])
+      ).rows,
+    ).toEqual([{ without_b: 0 }]);
+    await turn.observe();
+    await other.runner.close();
+    await other.runner.flushOutbox();
+    expect(other.starts).toHaveLength(1);
+    expect(await queue.status(f.caller, input.id, input.request_id)).toMatchObject(
+      mode === "exhausted" ? { nativePromptId: accepted.native_prompt_id } : { failed: true },
+    );
+    await turn.counts(0);
+  },
+);
+
+test.each([
+  ["actor epoch", "update account_turn_queue set actor_epoch=actor_epoch+1 where sandbox_id=$1"],
+  ["owner", "update account_turn_queue set owner_id=$2 where sandbox_id=$1"],
+  ["generation", "update sandboxes set lifecycle_generation=lifecycle_generation+1 where id=$1"],
+  ["rebind", "update sandboxes set credential_version=credential_version+1 where id=$1"],
+  ["different model", "update sandboxes set model='other' where id=$1"],
+  ["identity", "update account_turn_queue set native_prompt_id='other' where sandbox_id=$1"],
+  ["conversation", "update sandboxes set conversation_ids=array['other'] where id=$1"],
+  ["unreadable ACK", "update runtime_commands set result_enc=request_enc where sandbox_id=$1"],
+  ["new activity", "insert into runtime_idle_turns values($1,'other',false)"],
+] as const)("cross-sandbox FIFO retains a claim with changed %s", async (_, mutation) => {
+  await using resources = new AsyncDisposableStack();
+  const turn = await onlyOtherWaiting(resources, false, false, 2);
+  const { sql, f, input, other, accepted } = turn;
+  await persistDrainingAck(f, input, accepted.native_prompt_id);
+  await turn.finish();
+  await sql.query(mutation, mutation.includes("$2") ? [input.id, f.people.member] : [input.id]);
+  await turn.retry();
+  expect(other.starts).toHaveLength(0);
+  await turn.counts(1, 1);
+});
+
+test("cross-sandbox FIFO retains unknown work until confirmed exit", async () => {
+  await using resources = new AsyncDisposableStack();
+  const turn = await onlyOtherWaiting(resources, true, false, 1);
+  await turn.finish();
+  await turn.observe();
+  await turn.retry();
+  expect(turn.other.starts).toHaveLength(0);
+  await turn.counts(1, 1);
+  await turn.observe(true);
+  await turn.counts(0);
+  await turn.retry();
+  expect(turn.other.starts).toHaveLength(1);
+});
+
+test("cross-sandbox FIFO skips recovery for an uncontested different model", async () => {
+  await using resources = new AsyncDisposableStack();
+  const turn = await lostRuntimeTurn(resources, "modal", true, false, true, false, true);
+  const { sql, f, input, other, queue, next } = turn;
+  await turn.expire(false);
+  await turn.observe();
+  await abortOwnerCheckpoint(turn);
+  await turn.run();
+  await f.deliverDroppedReply();
+  await turn.finish();
+  await sql.query("update credentials set max_agents=null,model_limits=$2::jsonb where id=$1", [
+    f.account.id,
+    JSON.stringify({ "gpt-5.4": 1, "gpt-5.3-codex": 1 }),
+  ]);
+  await sql.query("update sandboxes set model='gpt-5.3-codex' where id=$1", [next.id]);
+  await queue.accept(other.caller, next);
+  const before = turn.searches();
+  await turn.run();
+  expect(other.starts).toHaveLength(1);
+  expect(turn.searches()).toBe(before);
+  expect(
+    (await sql.query("select dispatch_generation::text from account_turn_queue where sandbox_id=$1", [input.id])).rows,
+  ).toEqual([{ dispatch_generation: "1" }]);
+});
+
+test("cross-sandbox FIFO cannot borrow a second owner's authority after revocation", async () => {
+  await using resources = new AsyncDisposableStack();
+  const turn = await onlyOtherWaiting(resources, false, false, null);
+  const { sql, f, input, other } = turn;
+  await persistDrainingAck(f, input, turn.accepted.native_prompt_id);
+  await turn.finish();
+  await sql.query("delete from members where org_id=$1 and user_id=$2", [f.people.org, f.people.owner]);
+  await turn.retry();
+  expect(other.starts).toHaveLength(0);
+  expect(await turn.receipt()).toMatchObject([{ state: "failed", published: false }]);
+});
+
+test("cross-sandbox FIFO bounds inspection and advances past unreadable claims", async () => {
+  await using resources = new AsyncDisposableStack();
+  const turn = await onlyOtherWaiting(resources, false, false, 1);
+  const { sql, f, input, other } = turn;
+  await persistDrainingAck(f, input, turn.accepted.native_prompt_id);
+  await turn.finish();
+  await sql.query("update credentials set max_agents=2 where id=$1", [f.account.id]);
+  const stale = await turn.open(false);
+  resources.defer(() => stale.close());
+  await stale.runner.close();
+  await stale.runner.flushOutbox();
+  await sql.query(
+    `with unreadable as (
+       insert into account_turn_queue(sandbox_id,request_id,account_id,owner_id,org_id,actor_epoch,credential_version,
+         input_hash,input_enc,conversation_id,model,state,dispatch_generation,failure_reason,native_prompt_id)
+       select $1,gen_random_uuid(),account_id,owner_id,org_id,actor_epoch,credential_version,
+         input_hash,input_enc,conversation_id,model,state,dispatch_generation,failure_reason,$2
+       from account_turn_queue cross join generate_series(1,4) where sandbox_id=$3 returning *
+     ) insert into runtime_commands(sandbox_id,request_id,epoch,request_enc,result_enc,accepted_prompt_id)
+       select sandbox_id,'follow_'||request_id,1,input_enc,decode('00','hex'),native_prompt_id::uuid from unreadable`,
+    [stale.row.id, stale.first.promptId, input.id],
+  );
+  await sql.query("update account_turn_queue set sequence=default where sandbox_id=$1", [input.id]);
+  for (let n = 0; n < 4; n++) {
+    const before = turn.inspections();
+    await turn.retry();
+    expect(turn.inspections() - before).toBe(1);
+    expect(turn.searches()).toBe(n + 2);
+    expect(other.starts).toHaveLength(n === 3 ? 1 : 0);
+  }
+});
+
+test.each(["settled", "recount", "abort"] as const)(
+  "cross-sandbox FIFO rolls back settlement on claim loss at %s",
+  async (phase) => {
+    await using resources = new AsyncDisposableStack();
+    const turn = await onlyOtherWaiting(resources, false, false, 2);
+    const { sql, input, f, next, other } = turn;
+    await persistDrainingAck(f, input, turn.accepted.native_prompt_id);
+    await turn.finish();
+    await sql.query("update jobs set run_after='-infinity' where sandbox_id=$1 and state='queued'", [next.id]);
+    const store = createJobsStore(sql, ENCRYPTION_KEY);
+    const owner = randomUUID();
+    const job = await store.claim("turn_dispatch", owner, 30, 32);
+    if (!job) throw Error("Expected a waiting job");
+    const slot = randomUUID();
+    if (phase !== "settled")
+      await sql.query("insert into account_agent_reservations(sandbox_id,account_id,model) values($1,$2,'gpt-5.4')", [
+        slot,
+        f.account.id,
+      ]);
+    let lost = false;
+    const abort = new AbortController();
+    const raced = bunLikeSql(f.db, (statement) => {
+      if (phase !== "settled" && statement.includes("as model_limit") && statement.includes("account_work")) {
+        lost = true;
+        if (phase === "abort") abort.abort();
+      }
+    });
+    const canDispatch = async (tx?: Sql) => {
+      if (
+        phase === "settled" &&
+        tx &&
+        (await tx.query("select 1 from account_turn_queue where sandbox_id=$1 and state='admitted'", [input.id])).rows
+          .length
+      )
+        lost = true;
+      return (!lost || phase === "abort") && (await store.inspect(job, owner, tx)) === "dispatch";
+    };
+    await admitClaimedAccountTurn(raced, { job, canDispatch }, Date.now, {
+      key: ENCRYPTION_KEY,
+      signal: abort.signal,
+    });
+    expect(lost).toBe(true);
+    await sql.query("delete from account_agent_reservations where sandbox_id=$1", [slot]);
+    expect(await turn.receipt()).toMatchObject([{ state: "failed", published: false }]);
+    await turn.counts(1, 1);
+    await sql.query("update jobs set lease_until='-infinity' where id=$1", [job.id]);
+    await turn.run();
     expect(other.starts).toHaveLength(1);
   },
 );

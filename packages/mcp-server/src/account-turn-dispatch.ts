@@ -1,6 +1,7 @@
 import { API_FAILURE_STATUS, type CredentialKind, type Harness } from "@armada/core";
 import { sandboxOperations } from "@armada/core/contract";
 import {
+  accountCapacityModelSql,
   decryptSecret,
   encryptSecret,
   failureDiagnostic,
@@ -41,7 +42,9 @@ import { type LaunchAuthority, launchAuthorityCurrent } from "./jobs/template-la
 import { continueRequest, noteTurnOutcome, recordOperatorDiagnostic } from "./request-observability.ts";
 import { RuntimeCheckpointRejected } from "./runtime-checkpoint.ts";
 import { commandOutcome } from "./runtime-commands.ts";
+import { liveRuntime } from "./runtime-enrolment.ts";
 import type { RuntimeFollowupInput } from "./runtime-followup.ts";
+import { unsettledRuntimeCommands } from "./runtime-idle-evidence.ts";
 import type { RuntimeTurnClaim } from "./runtime-resume.ts";
 import { boundedSandboxCall } from "./sandbox-call.ts";
 import { refuseConversationSelector, SINGLE_CONVERSATION_GUIDANCE } from "./sandbox-conversation.ts";
@@ -102,7 +105,7 @@ export async function admitClaimedAccountTurn(
     [sandboxId, requestId],
   );
   if (!candidate || (claim.reconcileOnly && candidate.state !== "dispatching")) return null;
-  const result = await admitAccountTurn(sql, candidate, claim, clock, options?.key);
+  const result = await admitAccountTurn(sql, candidate, claim, clock, options?.key, options?.signal);
   if (!result || !("pause" in result)) return result;
   if (!options?.pause) throw new VaultError("unavailable", "Template account pause is unavailable.");
   try {
@@ -139,8 +142,10 @@ async function settleCommand(tx: Sql, entry: AdmissionEntry, key: string) {
   return publishCommand(tx, entry, key, receipt);
 }
 
+type FailedTurn = CommandEntry & { failure_reason: string };
+
 async function settleFailedTurns(tx: Sql, sandboxId: string, generation: string, key: string) {
-  const { rows } = await tx.query<CommandEntry & { failure_reason: string }>(
+  const { rows } = await tx.query<FailedTurn>(
     `select q.sandbox_id,q.request_id,q.dispatch_generation::text,q.failure_reason
      from public.account_turn_queue q
      where q.sandbox_id=$1 and q.dispatch_generation=$2 and q.state='failed'
@@ -150,20 +155,26 @@ async function settleFailedTurns(tx: Sql, sandboxId: string, generation: string,
   );
   for (const turn of rows) {
     const receipt = await commandOutcome(tx, turn, key, true);
-    if (!receipt) continue;
-    if (turn.failure_reason === UNCERTAIN_DISPATCH_MESSAGE || receipt === "busy") {
-      await publishCommand(tx, turn, key, receipt, true);
-    } else if (receipt.runtime?.kind === "armada") {
-      await restoreFirstConversation(
-        tx,
-        sandboxId,
-        turn.request_id,
-        receipt.runtime.epoch,
-        receipt.promptId,
-        receipt.conversationId,
-      );
-      await tx.query(
-        `with settled as (
+    if (receipt) await settleFailedTurn(tx, turn, key, receipt);
+  }
+  return rows.length > 0;
+}
+
+async function settleFailedTurn(tx: Sql, turn: FailedTurn, key: string, receipt: Parameters<typeof publishCommand>[3]) {
+  const { sandbox_id: sandboxId, dispatch_generation: generation } = turn;
+  if (turn.failure_reason === UNCERTAIN_DISPATCH_MESSAGE || receipt === "busy") {
+    await publishCommand(tx, turn, key, receipt, true);
+  } else if (receipt.runtime?.kind === "armada") {
+    await restoreFirstConversation(
+      tx,
+      sandboxId,
+      turn.request_id,
+      receipt.runtime.epoch,
+      receipt.promptId,
+      receipt.conversationId,
+    );
+    await tx.query(
+      `with settled as (
            update public.account_turn_queue q set dispatch_generation=null,dispatch_until=null
            where q.sandbox_id=$1 and q.request_id=$2 and q.dispatch_generation=$3 and q.native_prompt_id=$4
              and exists(select 1 from public.runtime_idle_turns t
@@ -173,11 +184,80 @@ async function settleFailedTurns(tx: Sql, sandboxId: string, generation: string,
          where r.sandbox_id=a.sandbox_id and r.account_id=a.account_id
            and not exists(select 1 from public.account_turn_queue other
              where other.sandbox_id=a.sandbox_id and other.state='dispatching')`,
-        [sandboxId, turn.request_id, generation, receipt.promptId],
-      );
-    }
+      [sandboxId, turn.request_id, generation, receipt.promptId],
+    );
   }
-  return rows.length > 0;
+}
+
+// WARNING: After locking the waiter, blocking on another sandbox or issuer can invert the admission lock order.
+async function settleIdleCapacity(
+  tx: Sql,
+  waiter: string,
+  key: string,
+  epoch: string,
+  accountId: string,
+  model?: string,
+) {
+  const { rows } = await tx.query<FailedTurn>(
+    `with holds as (
+       select array_agg(q.sequence order by q.sequence) as ids from public.sandboxes s
+       join public.account_turn_queue q on q.sandbox_id=s.id and q.account_id=s.credential_id
+       join public.credentials c on c.id=q.account_id and c.version=q.credential_version
+       join public.members m on m.org_id=q.org_id and m.user_id=q.owner_id
+       join public.mcp_actor_epochs a on a.org_id=m.org_id and a.user_id=m.user_id and a.epoch=q.actor_epoch
+       where s.org_id=q.org_id and s.stopped_at is null and s.expires_at>now()
+         and s.credential_id=$1 and s.deleted_at is null and s.id<>$2
+         and s.status in ('ready','running') and s.activity_lease_id is null and s.stop_requested_at is null
+         and q.state='failed' and q.dispatch_generation=s.lifecycle_generation and q.result_enc is null
+         and q.model=s.model and q.owner_id=s.owner_id and q.credential_version=s.credential_version
+         and exists(select 1 from public.runtime_idle_turns t where t.sandbox_id=s.id and t.prompt_id=q.native_prompt_id and t.settled)
+         and q.failure_reason in ($3,$4) and q.native_prompt_id is not null
+         and ($5::text is null or ${accountCapacityModelSql("c", "q.model")}=${accountCapacityModelSql("c", "$5::text")})
+     ), chosen as (
+       select ids[1+($6::bigint-1)%cardinality(ids)] as sequence from holds
+     )
+     select q.sandbox_id,q.request_id,q.dispatch_generation::text,q.failure_reason
+     from chosen join public.account_turn_queue q using(sequence)
+     join public.sandboxes s on s.id=q.sandbox_id and s.owner_id=q.owner_id and s.org_id=q.org_id
+       and s.credential_id=q.account_id and s.credential_version=q.credential_version
+       and s.lifecycle_generation=q.dispatch_generation and s.model=q.model
+     join public.credentials c on c.id=q.account_id and c.version=q.credential_version
+       and c.status='active' and (c.expires_at is null or c.expires_at>now())
+       and ((c.scope='org' and c.owner_id=q.org_id) or (c.scope='user' and c.owner_id=q.owner_id))
+     join public.members m on m.org_id=q.org_id and m.user_id=q.owner_id
+     join public.mcp_actor_epochs a on a.org_id=m.org_id and a.user_id=m.user_id and a.epoch=q.actor_epoch
+     where q.account_id=$1 and q.sandbox_id<>$2 and q.state='failed' and q.dispatch_generation is not null
+       and ($5::text is null or ${accountCapacityModelSql("c", "q.model")}=${accountCapacityModelSql("c", "$5::text")})
+       and q.failure_reason in ($3,$4) and q.result_enc is null and q.native_prompt_id is not null
+       and s.status in ('ready','running') and s.stopped_at is null and s.deleted_at is null
+       and s.stop_requested_at is null and s.activity_lease_id is null and s.expires_at>now()
+     for update of s,q nowait for share of m,a,c nowait`,
+    [accountId, waiter, UNCERTAIN_DISPATCH_MESSAGE, CANCELLED_TURN_MESSAGE, model ?? null, epoch],
+  );
+  const turn = rows[0];
+  if (!turn) return false;
+  // WARNING: A pre-lock snapshot can miss renewed activity or a concurrent runtime event.
+  const idle = await tx.query(
+    `select 1 from public.sandboxes s
+       join public.runtime_enrolments r on r.sandbox_id=s.id and r.lifecycle_generation=s.lifecycle_generation
+       join public.runtime_idle_evidence evidence on evidence.sandbox_id=s.id
+       join public.account_turn_queue q on q.sandbox_id=s.id and q.request_id=$2
+       where s.id=$1 and ${liveRuntime("r", "s", true)}
+         and not evidence.unknown_turn and evidence.prompt_projection_sequence=evidence.sequence
+         and evidence.sequence=(select max(sequence) from public.runtime_events where sandbox_id=s.id)
+         and (s.task_prompt_id is null or s.task_prompt_id=q.native_prompt_id)
+         and exists(select 1 from public.runtime_idle_turns t
+           where t.sandbox_id=s.id and t.prompt_id=q.native_prompt_id and t.settled)
+         and not exists(select 1 from public.runtime_idle_turns t where t.sandbox_id=s.id and not t.settled)
+         and not exists(select 1 from public.account_turn_queue other where other.sandbox_id=s.id and other.state='dispatching')
+         and not exists(${unsettledRuntimeCommands("s.id", "s.lifecycle_generation")}) for share of r nowait`,
+    [turn.sandbox_id, turn.request_id],
+  );
+  if (!idle.rows.length) return false;
+  const receipt = await commandOutcome(tx, turn, key, true);
+  if (!receipt || receipt === "busy") return false;
+  await settleFailedTurn(tx, turn, key, receipt);
+  return true;
 }
 
 async function admitAccountTurn(
@@ -186,6 +266,7 @@ async function admitAccountTurn(
   claim: TurnClaim,
   clock: () => number,
   key?: string,
+  signal?: AbortSignal,
 ) {
   if (!sql.transaction) throw new VaultError("unavailable", "Transactional account admission unavailable.");
   const recovering = candidate.state === "dispatching";
@@ -363,17 +444,41 @@ async function admitAccountTurn(
         );
         if (refusal) return refuse(budgetError(refusal).message);
       }
+      let settled = false;
+      const guardSettlement = async () => {
+        if (settled && (!(await claim.canDispatch(tx)) || signal?.aborted)) throw new TurnAdmissionLeaseLost();
+      };
+      const recover = async (model?: string) => {
+        if (!key) return false;
+        settled = await settleIdleCapacity(
+          tx,
+          candidate.sandbox_id,
+          key,
+          claim.job.lease_epoch,
+          candidate.account_id,
+          model,
+        );
+        await guardSettlement();
+        return settled;
+      };
       try {
         if (!recovering && !changing)
-          await admitAccountCapacity(tx, candidate.account_id, candidate.sandbox_id, candidate.model ?? undefined);
+          await admitAccountCapacity(
+            tx,
+            candidate.account_id,
+            candidate.sandbox_id,
+            candidate.model ?? undefined,
+            policy ? undefined : recover,
+          );
         else if (recovering)
           await tx.query(
             "insert into public.account_agent_reservations(sandbox_id,account_id,model) values($1,$2,$3) on conflict(sandbox_id) do nothing",
             [candidate.sandbox_id, candidate.account_id, candidate.model],
           );
       } catch (error) {
-        if (error instanceof VaultError && error.code === "conflict") return null;
-        throw error;
+        if (!(error instanceof VaultError && error.code === "conflict")) throw error;
+        await guardSettlement();
+        return null;
       }
       const {
         rows: [claimed],
@@ -385,7 +490,7 @@ async function admitAccountTurn(
          where sandbox_id=$1 and request_id=$2 and state=$3 returning dispatch_until::text,dispatch_generation::text`,
         [candidate.sandbox_id, candidate.request_id, candidate.state],
       );
-      if (!(await claim.canDispatch(tx))) throw new TurnAdmissionLeaseLost();
+      if (!(await claim.canDispatch(tx)) || (settled && signal?.aborted)) throw new TurnAdmissionLeaseLost();
       if (!claimed) return null;
       return {
         entry: { ...candidate, ...claimed, jobId: claim.job.id, leaseEpoch: claim.job.lease_epoch },
