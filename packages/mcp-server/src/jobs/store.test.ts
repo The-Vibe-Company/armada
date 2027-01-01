@@ -6958,6 +6958,7 @@ async function turnFixture() {
     );
   return {
     ...f,
+    key,
     queue,
     caller: { ...caller, orgs: [...caller.orgs] },
     accept,
@@ -7330,10 +7331,10 @@ test("a late runtime acknowledgement resolves an expired sender's uncertain turn
   await f.db.query("update sandboxes set expires_at=$2 where id=$1", [id, f.retryAt]);
   await f.db.query("update credentials set max_agents=1 where id=$1", [f.openaiCredentialId]);
   const request = await f.accept(id);
-  const authority = createRuntimeEnrolments(f.sql, ENCRYPTION_KEY);
+  const authority = createRuntimeEnrolments(f.sql, f.key);
   const ticket = await authority.issue({ ownerId: f.people.owner, sandboxId: id, configuration: {} });
   const { runtimeToken, epoch } = await authority.enrol(ticket.enrolmentToken);
-  const commands = createRuntimeCommands(authority, ENCRYPTION_KEY);
+  const commands = createRuntimeCommands(authority, f.key);
   const requestId = `follow_${request}`;
   const conversationId = `first_${request}`;
   const sent: string[] = [];
