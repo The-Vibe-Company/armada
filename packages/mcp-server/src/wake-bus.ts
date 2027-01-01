@@ -282,6 +282,7 @@ export async function waitForSandboxAdmission<T>(
 // when the write commits, so collect wake keys there instead of publishing on reentry.
 const transactionWakes = new WeakMap<Sql, Set<string>>();
 type TransactionLogs = {
+  failed: boolean;
   logs: Array<() => void>;
   savepoints: Array<{ name: string; offset: number }>;
 };
@@ -291,6 +292,13 @@ export function shareTransactionLogs(tx: Sql, wrapper: Sql) {
   const pending = transactionLogs.get(tx.query);
   if (pending) transactionLogs.set(wrapper.query, pending);
   return wrapper;
+}
+
+// PostgreSQL can acknowledge COMMIT as ROLLBACK after a swallowed SQL error.
+// Only a successful rollback to a tracked savepoint restores the earlier logs.
+export function noteLogQueryFailure(query: Sql["query"]) {
+  const pending = transactionLogs.get(query);
+  if (pending) pending.failed = true;
 }
 
 export function noteLogSavepoint(query: Sql["query"], text: string) {
@@ -311,6 +319,7 @@ export function noteLogSavepoint(query: Sql["query"], text: string) {
   const index = savepoints.findLastIndex((point) => point.name === name);
   if (index < 0) return;
   if (action.startsWith("rollback")) {
+    pending.failed = false;
     logs.length = savepoints[index]!.offset;
     savepoints.length = index + 1;
   } else savepoints.length = index;
@@ -320,10 +329,11 @@ export function collectTransactionWakes(tx: Sql) {
   const keys = new Set<string>();
   const logs: Array<() => void> = [];
   transactionWakes.set(tx, keys);
-  transactionLogs.set(tx.query, { logs, savepoints: [] });
+  const pending: TransactionLogs = { logs, savepoints: [], failed: false };
+  transactionLogs.set(tx.query, pending);
   return () => {
     for (const key of keys) runtimeWakes.notify(key);
-    for (const log of logs) log();
+    if (!pending.failed) for (const log of logs) log();
   };
 }
 

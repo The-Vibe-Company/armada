@@ -63,9 +63,10 @@ import { expiredRuntimeRead } from "./runtime-reads.ts";
 import { SandboxStopTargetChanged } from "./runtime-reconciliation-conflict.ts";
 import { requireGenerationHeadroom } from "./sandbox-activity.ts";
 import { SANDBOX_DELETION_MANAGED, SANDBOX_VISIBLE } from "./sandbox-visibility.ts";
+import { withReportTransaction } from "./sql.ts";
 import { type StopRefusalEvidence, stopRefusalEvidence } from "./stop-refusal-evidence.ts";
 import { INTERRUPTED_LAUNCH_REASON, isFailedModalLaunch, MODAL_LAUNCH_FAILURE } from "./turns.ts";
-import { deferTransactionWake, eventFeedWakeKey, hasTransactionLogs, runtimeWakes } from "./wake-bus.ts";
+import { deferTransactionWake, eventFeedWakeKey, runtimeWakes } from "./wake-bus.ts";
 
 export type DockerSandboxRow = {
   id: string;
@@ -2517,8 +2518,7 @@ export async function reportSandboxTaskOutcome(
     await admissions?.();
   }
   // WARNING: A worker reservation can change delivery xmin immediately after commit.
-  if (currentRequestId() && !hasTransactionLogs(sql) && sql.transaction) return sql.transaction(write);
-  return write(sql);
+  return currentRequestId() ? withReportTransaction(sql, write) : write(sql);
 }
 
 type Report = { prNumber?: number; prUrl?: string };

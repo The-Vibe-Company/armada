@@ -1,6 +1,14 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import type { Sql } from "@armada/core";
 import { measureDbAcquire, measureSqlQuery } from "./request-timing.ts";
-import { collectTransactionWakes, noteLogSavepoint, type PgNotifyClient } from "./wake-bus.ts";
+import {
+  collectTransactionWakes,
+  hasTransactionLogs,
+  noteLogQueryFailure,
+  noteLogSavepoint,
+  type PgNotifyClient,
+  shareTransactionLogs,
+} from "./wake-bus.ts";
 
 /** The one method of Bun's Postgres client the server uses. */
 export interface SqlDriver {
@@ -56,6 +64,27 @@ export function pgArray(items: readonly unknown[]): string {
   return `{${items.map(element).join(",")}}`;
 }
 
+// Only an intact pool query can recover a missing transaction method. A forwarding
+// callback may hide the transaction query, so track the owner during that call only.
+const pools = new WeakMap<Sql["query"], Sql>();
+const transactionOwner = new AsyncLocalStorage<Sql | null>();
+
+export function withReportTransaction<T>(sql: Sql, write: (tx: Sql) => Promise<T>): Promise<T> {
+  if (hasTransactionLogs(sql)) return write(sql);
+  const pool = sql.transaction ? sql : pools.get(sql.query);
+  if (!pool?.transaction) return write(sql);
+
+  // Mask unrelated outer transactions. Opaque adapters still write, without
+  // asserting a commit unless the callback runs under a registered owner.
+  return transactionOwner.run(null, () =>
+    pool.transaction!((tx) => {
+      const owner = transactionOwner.getStore();
+      if (!owner || hasTransactionLogs(tx)) return write(tx);
+      return write(shareTransactionLogs(owner, { query: tx.query.bind(tx) }));
+    }),
+  );
+}
+
 /** `Sql` over a Bun-style driver: array parameters become array literals, everything else goes through as is. */
 export function sqlOver(driver: SqlDriver): Sql {
   const query = async <T>(text: string, params: unknown[] = []) => {
@@ -74,12 +103,15 @@ export function sqlOver(driver: SqlDriver): Sql {
       } finally {
         connection.release();
       }
+    }).catch((error) => {
+      noteLogQueryFailure(query);
+      throw error;
     })) as unknown as T[];
     noteLogSavepoint(query, text);
     return { rows: Array.from(rows) };
   };
   const transaction = driver.begin;
-  return {
+  const adapter: Sql = {
     query,
     ...(driver.autonomous ? { autonomousQuery: sqlOver({ unsafe: driver.autonomous }).query } : {}),
     ...(transaction
@@ -89,7 +121,7 @@ export function sqlOver(driver: SqlDriver): Sql {
             const result = await transaction(async (tx) => {
               const sql = sqlOver(tx);
               publish = collectTransactionWakes(sql);
-              return work(sql);
+              return transactionOwner.getStore() !== undefined ? transactionOwner.run(sql, () => work(sql)) : work(sql);
             });
             publish?.();
             return result;
@@ -97,6 +129,8 @@ export function sqlOver(driver: SqlDriver): Sql {
         }
       : {}),
   };
+  if (transaction) pools.set(query, adapter);
+  return adapter;
 }
 
 function isUnnamedPooler(url: string) {

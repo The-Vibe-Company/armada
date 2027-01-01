@@ -605,6 +605,76 @@ describe("accepted operation correlation", () => {
     },
   );
 
+  test("a forwarding report transaction can still roll back after the write", async () => {
+    const { sql, db, report, admissions, log } = await reportFixture();
+    const adapter: Sql = {
+      query: sql.query,
+      transaction: (work) =>
+        sql.transaction!(async (tx) => {
+          await work({ query: (q, args) => tx.query(q, args) });
+          expect(admissions()).toEqual([]);
+          throw Error("outer rollback");
+        }),
+    };
+    await expect(continueRequest(crypto.randomUUID(), () => report(adapter), log)).rejects.toThrow("outer rollback");
+    expect((await db.query("select id from jobs")).rows).toEqual([]);
+    expect(admissions()).toEqual([]);
+  });
+
+  test("report savepoint recovery preserves only the surviving request", async () => {
+    const { sql, db, report, admissions, log } = await reportFixture();
+    const owner = crypto.randomUUID();
+    await sql.transaction!(async (tx) => {
+      await tx.query("savepoint retry_report");
+      await continueRequest(crypto.randomUUID(), () => report(tx), log);
+      await tx.query("rollback to retry_report");
+      await continueRequest(owner, () => report(tx), log);
+      await tx.query("savepoint later");
+      await expect(tx.query("select 1/0")).rejects.toThrow();
+      await tx.query("rollback to later");
+      expect(admissions()).toEqual([]);
+    });
+    const jobs = (await db.query<{ id: string }>("select id from jobs where kind='webhook' order by id")).rows;
+    expect(jobs).toHaveLength(3);
+    expect(admissions().sort((a, b) => a.operationId.localeCompare(b.operationId))).toEqual(
+      jobs.map(({ id }) => ({ event: "job_admitted", operationId: id, requestId: owner, generation: null })),
+    );
+  });
+
+  test("a lost report commit reply leaves durable jobs without replay or admission", async () => {
+    const { db, report, admissions, log } = await reportFixture();
+    let writes = 0;
+    const lost = sqlOver({
+      unsafe: async () => {
+        throw Error("outside transaction");
+      },
+      begin: async (work) => {
+        await db.transaction((tx) =>
+          work({
+            unsafe: async (q, args) => {
+              if (q.includes("set task_outcome=")) writes++;
+              return (await tx.query(q, args)).rows;
+            },
+          }),
+        );
+        throw Error("lost response");
+      },
+    });
+    await expect(continueRequest(crypto.randomUUID(), () => report({ query: lost.query }), log)).rejects.toThrow(
+      "lost response",
+    );
+    expect(writes).toBe(1);
+    expect((await db.query("select id from jobs where kind='webhook'")).rows).toHaveLength(3);
+    expect(admissions()).toEqual([]);
+  });
+
+  test("an opaque report query without a commit owner still writes without claiming success", async () => {
+    const { sql, db, report, admissions, log } = await reportFixture();
+    await continueRequest(crypto.randomUUID(), () => report({ query: (q, args) => sql.query(q, args) }), log);
+    expect((await db.query("select id from jobs where kind='webhook'")).rows).toHaveLength(3);
+    expect(admissions()).toEqual([]);
+  });
+
   test("a reservation at report commit preserves all original request admissions across replay", async () => {
     const { sql, db, report, admissions, log } = await reportFixture();
     const requestId = crypto.randomUUID();
