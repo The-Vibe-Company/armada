@@ -19,7 +19,7 @@ import {
 import { readTemplateUsage } from "@/app/actions/template-usage";
 import { GET as getSandboxEvents } from "@/app/api/sandboxes/[id]/events/route";
 import { SandboxAttention } from "@/components/sandbox-attention";
-import { clearChatCache, setChatCache } from "@/lib/chat-cache";
+import { clearChatCache, setChatCache, trackChatDraftSubmission } from "@/lib/chat-cache";
 import { isDefiniteComposerRefusal, SEND_KEY_FIELD, UNCONFIRMED_ACTION } from "@/lib/composer";
 import { type ModelAccount, parseAccount } from "@/lib/model-accounts";
 import type { Database } from "@/lib/supabase/types";
@@ -618,6 +618,95 @@ test("conversation reads parallelize queued prompt status on host sandboxes and 
   expect(statusBodies).toEqual([{ id: firstId }]);
 });
 
+test.each([
+  ["send", { promptId: "unverified" }],
+  ["send", { id: firstId, promptId: "p-1", conversationId: "thread", status: "queued", requestId: secondId }],
+  ["steer", { id: firstId, delivery: "restart" }],
+] as const)("%s action leaves malformed success unconfirmed without a second mutation", async (operation, reply) => {
+  const { paths } = mockSandboxRead(sandboxRow({ status: "running" }), "running", () =>
+    Response.json(reply, { status: 202 }),
+  );
+  const form = new FormData();
+  form.set("sandbox", firstId);
+  form.set("prompt", "change direction");
+  form.set(SEND_KEY_FIELD, requestId);
+  const result = await (operation === "send" ? sendToSandbox : steerSandbox)(null, form);
+  expect(result).toEqual({ ok: false, error: expect.stringContaining("before retrying") });
+  expect(isDefiniteComposerRefusal(result)).toBe(false);
+  expect(paths.filter((path) => path.startsWith("/api/v1/"))).toEqual([`/api/v1/sandbox/${operation}`]);
+});
+
+for (const operation of ["send", "steer"] as const) {
+  test.each([
+    [503, "temporarily_unavailable", true],
+    [409, { code: "credential_binding_required", message: "private" }, true],
+    [503, null, false],
+    [503, "private temporarily_unavailable", false],
+    [503, { code: "unavailable", message: "temporarily_unavailable" }, false],
+    [503, { code: "temporarily_unavailable", message: "private" }, false],
+    [500, "internal", false],
+    [500, "temporarily_unavailable", false],
+    [503, { code: "outcome_unknown", message: "private" }, false],
+    [0, null, false],
+  ] as const)(
+    `direct ${operation} decides whether to restore an untouched draft for %i %j`,
+    async (status, error, restore) => {
+      const { paths } = mockSandboxRead(
+        sandboxRow({ status: "running", runtime_transport: "dialout" }),
+        "running",
+        () => {
+          if (!status) throw new TypeError("private disconnect");
+          return error ? Response.json({ error }, { status }) : new Response("{", { status });
+        },
+      );
+      const form = new FormData();
+      form.set("sandbox", firstId);
+      form.set("prompt", "continue");
+      form.set(SEND_KEY_FIELD, requestId);
+      const untouched = trackChatDraftSubmission(selected.org.id, firstId);
+      const outcome = await (operation === "send" ? sendToSandbox : steerSandbox)(null, form);
+      expect(outcome.ok).toBe(false);
+      expect(untouched()).toBe(true);
+      expect(isDefiniteComposerRefusal(outcome)).toBe(restore);
+      expect(JSON.stringify(outcome)).not.toContain("private");
+      expect(paths.filter((path) => path.startsWith("/api/v1/"))).toEqual([`/api/v1/sandbox/${operation}`]);
+    },
+  );
+}
+
+test.each(["truncated", "disconnected", "outage", "wrong sandbox"] as const)(
+  "runtime send keeps the same key for explicit replay without resubmitting automatically (%s)",
+  async (damage) => {
+    const admitted: unknown[] = [];
+    const receipt = { id: firstId, promptId: requestId, requestId, conversationId: "thread", status: "queued" };
+    const { paths } = mockSandboxRead(
+      sandboxRow({ status: "running", runtime_transport: "dialout" }),
+      "running",
+      (_, init) => {
+        admitted.push(JSON.parse(String(init?.body)));
+        if (admitted.length > 1) return Response.json(receipt);
+        if (damage === "disconnected") throw new TypeError("private diagnostics");
+        if (damage === "outage") return new Response("private diagnostics", { status: 502 });
+        if (damage === "wrong sandbox") return Response.json({ ...receipt, id: secondId });
+        return new Response("private diagnostics", { headers: { "x-request-id": secondId } });
+      },
+    );
+    const form = new FormData();
+    form.set("sandbox", firstId);
+    form.set("prompt", "go");
+    form.set(SEND_KEY_FIELD, requestId);
+    const result = await sendToSandbox(null, form);
+    expect(result.ok).toBe(false);
+    expect(isDefiniteComposerRefusal(result)).toBe(false);
+    expect(JSON.stringify(result)).not.toContain("private diagnostics");
+    expect(paths.filter((path) => path.startsWith("/api/v1/"))).toEqual(["/api/v1/sandbox/send"]);
+    const original = { id: firstId, prompt: "go", request_id: requestId };
+    expect(admitted).toEqual([original]);
+    expect(await sendToSandbox(null, form)).toEqual({ ok: true, message: "Sent.", promptId: requestId });
+    expect(admitted).toEqual([original, original]);
+  },
+);
+
 test("send, steer and interrupt use 1-RTT REST without revalidating while stop still revalidates", async () => {
   const apiCalls: { path: string; body: Record<string, unknown> }[] = [];
   recordFetch((url, init) => {
@@ -625,8 +714,16 @@ test("send, steer and interrupt use 1-RTT REST without revalidating while stop s
     if (url.pathname === "/rest/v1/rpc/sandbox_detail_status") return Response.json("running");
     if (url.pathname.startsWith("/api/v1/")) {
       apiCalls.push({ path: url.pathname, body: JSON.parse(String(init?.body)) });
-      if (url.pathname === "/api/v1/sandbox/send") return Response.json({ id: firstId, promptId: "p-1" });
-      if (url.pathname === "/api/v1/sandbox/steer") return Response.json({ id: firstId, delivery: "in-place" });
+      if (url.pathname === "/api/v1/sandbox/send")
+        return Response.json({ id: firstId, promptId: "p-1", conversationId: "c-1", status: "running" });
+      if (url.pathname === "/api/v1/sandbox/steer")
+        return Response.json({
+          id: firstId,
+          promptId: "pr_1",
+          conversationId: "c_1",
+          delivery: "in-place",
+          mode: "steer",
+        });
       if (url.pathname === "/api/v1/sandbox/interrupt") return Response.json({ id: firstId, interrupted: true });
       if (url.pathname === "/api/v1/sandbox/exec")
         return Response.json({ id: firstId, stdout: "ok", stderr: "", exitCode: 0, timedOut: false, truncated: false });
@@ -1096,8 +1193,14 @@ test("direct server actions, relay tickets and SandboxAttention refuse durable/u
 
   const okReplies: Record<string, unknown> = {
     "/api/v1/sandbox/exec": { id: firstId, stdout: "ok", stderr: "", exitCode: 0, timedOut: false, truncated: false },
-    "/api/v1/sandbox/send": { id: firstId, promptId: "p-2" },
-    "/api/v1/sandbox/steer": { id: firstId, delivery: "in-place" },
+    "/api/v1/sandbox/send": { id: firstId, promptId: "p-2", conversationId: "thread", status: "running", requestId },
+    "/api/v1/sandbox/steer": {
+      id: firstId,
+      promptId: "pr_1",
+      conversationId: "c_1",
+      delivery: "in-place",
+      mode: "steer",
+    },
     "/api/v1/sandbox/interrupt": { id: firstId, interrupted: true },
     [`/api/v1/sandboxes/${firstId}/relay-ticket`]: { ticket: "t", wsUrl: "wss://relay.test", expiresAt: timestamp },
   };

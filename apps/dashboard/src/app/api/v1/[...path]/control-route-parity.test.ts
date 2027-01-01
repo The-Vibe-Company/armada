@@ -1,10 +1,65 @@
 import { expect, test } from "bun:test";
-import { controlRouteKey, operations } from "@armada/core/contract";
+import { controlRouteKey, operations, VIEWER_ACCESS_DENIED } from "@armada/core/contract";
 import { operation } from "../../../../../../../packages/cli/src/operations.ts";
 import { memorySessionStore } from "../../../../../../../packages/cli/src/session.ts";
+import { Armada } from "../../../../../../../packages/sdk/src/index.ts";
 import { forwardControl } from "./control-proxy.ts";
 
 const id = "11111111-1111-4111-8111-111111111111";
+
+for (const operation of ["send", "steer"] as const) {
+  test.each([
+    [403, VIEWER_ACCESS_DENIED, VIEWER_ACCESS_DENIED, false],
+    [403, "private diagnostics", "unknown_response", false],
+    [503, VIEWER_ACCESS_DENIED, "unknown_response", true],
+    [503, "temporarily_unavailable", "unavailable", false],
+    [500, "internal", "internal", true],
+    [503, "internal", "unknown_response", true],
+    [500, "temporarily_unavailable", "unknown_response", true],
+    [503, "private diagnostics", "unknown_response", true],
+    [503, null, "unknown_response", true],
+  ] as const)(`SDK ${operation} through the proxy handles %i %s once`, async (status, error, code, outcomeUnknown) => {
+    const previous = process.env.ARMADA_MCP_URL;
+    process.env.ARMADA_MCP_URL = "https://control.test/mcp";
+    const trace = "cccc3333-3333-4333-8333-333333333333";
+    const replies: string[] = [];
+    try {
+      const client = new Armada({
+        token: "fixture",
+        url: "https://dashboard.test",
+        readRetries: 3,
+        fetch: async (input, init) => {
+          const request = new Request(input, init);
+          const path = new URL(request.url).pathname.slice("/api/v1/".length).split("/");
+          const response = await forwardControl(
+            request,
+            path,
+            async () =>
+              new Response(error ? JSON.stringify({ error, diagnostic: "private" }) : "{", {
+                status,
+                headers: { "content-type": "application/json", "retry-after": "5", "x-request-id": trace },
+              }),
+          );
+          replies.push(await response.clone().text());
+          return response;
+        },
+      });
+      const result =
+        operation === "send" ? client.send({ id, prompt: "continue" }) : client.steer({ id, text: "turn" });
+      await expect(result).rejects.toMatchObject({
+        status,
+        code,
+        outcomeUnknown,
+        retryAfterSeconds: 5,
+        requestId: trace,
+      });
+      expect(replies).toEqual([code === "unknown_response" ? "" : JSON.stringify({ error })]);
+    } finally {
+      if (previous === undefined) delete process.env.ARMADA_MCP_URL;
+      else process.env.ARMADA_MCP_URL = previous;
+    }
+  });
+}
 
 test("Durable Agent and actor self routes preserve authenticated requests through the proxy", async () => {
   const org = "22222222-2222-4222-8222-222222222222";

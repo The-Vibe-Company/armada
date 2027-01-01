@@ -85,7 +85,9 @@ async function gatewayFor(id: string) {
  * recovered on this page, not with the CLI command the server's own message names.
  */
 function drivingFailure(error: GatewayError, owner: boolean, keyedSend = false): ActionResult {
-  return fail(drivingFailureMessage(error, owner, keyedSend));
+  if (error.status === 503 && error.code === "temporarily_unavailable")
+    return fail("Armada could not accept your message. Try again in a few seconds.");
+  return fail(drivingFailureMessage(error, owner, keyedSend && (error.status ?? 0) < 500));
 }
 
 export async function execSandbox(_previous: ActionResult | null, data: FormData): Promise<ActionResult> {
@@ -227,18 +229,13 @@ export async function sendToSandbox(_previous: ActionResult | null, data: FormDa
     if (!chosen.ok) return fail(chosen.error);
     override = chosen.args;
   }
-  let receipt: unknown;
   try {
-    receipt = await target.gateway.send(id, prompt, override, requestId);
+    const { promptId } = await target.gateway.send(id, prompt, override, requestId);
+    return { ok: true as const, message: "Sent.", promptId };
   } catch (error) {
     if (error instanceof GatewayError) return drivingFailure(error, target.owner, pinned);
     throw error;
   }
-  const promptId =
-    typeof receipt === "object" && receipt !== null && "promptId" in receipt && typeof receipt.promptId === "string"
-      ? receipt.promptId
-      : undefined;
-  return { ok: true as const, message: "Sent.", promptId };
 }
 
 export async function steerSandbox(_previous: ActionResult | null, data: FormData) {
@@ -251,17 +248,14 @@ export async function steerSandbox(_previous: ActionResult | null, data: FormDat
   if (target.error) return target.error;
   const refusal = hostDrivingRefusal(target.sandbox);
   if (refusal) return fail(refusal);
-  let receipt: unknown;
   try {
-    receipt = await target.gateway.steer(id, text);
+    const { delivery } = await target.gateway.steer(id, text);
+    return done(delivery === "restart" ? "Steered. The turn restarted with your message." : "Steered.");
   } catch (error) {
     if (!(error instanceof GatewayError)) throw error;
     if (error.status === 409 && error.code === "no_running_turn") return fail(STEER_NO_RUNNING_TURN);
     return drivingFailure(error, target.owner);
   }
-  const restarted =
-    typeof receipt === "object" && receipt !== null && "delivery" in receipt && receipt.delivery === "restart";
-  return done(restarted ? "Steered. The turn restarted with your message." : "Steered.");
 }
 
 export async function interruptSandbox(_previous: ActionResult | null, data: FormData) {

@@ -1,4 +1,4 @@
-import { CONTROL_BODY_MAX_BYTES } from "@armada/core";
+import { CONTROL_BODY_MAX_BYTES, githubHydrationPhase, isRecord, providerRateLimitDetails } from "@armada/core";
 import {
   controlRouteKey,
   isAntigravityLoginPath,
@@ -6,6 +6,7 @@ import {
   PUBLIC_CONTROL_ROUTES,
   skillpackOperations,
   streamSandboxEvents,
+  VIEWER_ACCESS_DENIED,
 } from "@armada/core/contract";
 
 const CONTROL_PREFIX = "/api/v1/";
@@ -130,7 +131,7 @@ function fail(status: keyof typeof PROXY_FAILURE_CODE, message: string): Respons
 }
 
 /** Bound raw streamed bytes before decoding/forwarding, including absent/chunked length. */
-async function boundedBody(request: Request, maxBytes: number): Promise<ArrayBuffer | null> {
+async function boundedBody(request: Request | Response, maxBytes: number): Promise<ArrayBuffer | null> {
   if (Number(request.headers.get("content-length") ?? 0) > maxBytes) throw Error("too_large");
   if (!request.body) return null;
   const reader = request.body.getReader();
@@ -328,6 +329,9 @@ async function forwardRequest(
     headers.set("location", response.headers.get("location")!);
   const contentType = response.headers.get("content-type");
   if (contentType) headers.set("content-type", contentType);
+  const serverRequestId = response.headers.get("x-request-id");
+  if (serverRequestId && UUID.test(serverRequestId) && serverRequestId === serverRequestId.toLowerCase())
+    headers.set("x-request-id", serverRequestId);
   // Preserve the configured Armada upstream's fixed, numeric phase timings.
   const serverTiming = response.headers.get("server-timing");
   if (serverTiming) headers.set("server-timing", serverTiming);
@@ -351,7 +355,68 @@ async function forwardRequest(
   }
   if (eventStream && response.headers.get("x-accel-buffering") === "no") headers.set("x-accel-buffering", "no");
   headers.set("cache-control", sandboxOutputs || eventStream ? "private, no-store" : "no-store");
+  if (
+    response.status >= 400 &&
+    (relative === controlRouteKey(operations.sendPrompt.route) ||
+      relative === controlRouteKey(operations.steerSandbox.route))
+  ) {
+    if (contentType?.split(";")[0]?.trim().toLowerCase() === "application/json") {
+      const refusal = await readControlRefusal(response);
+      if (refusal) return Response.json(refusal, { status: response.status, headers });
+    }
+    void response.body?.cancel().catch(() => {});
+    headers.delete("content-type");
+    return new Response(null, { status: response.status, headers });
+  }
   return new Response(response.body, { status: response.status, headers });
+}
+
+async function readControlRefusal(response: Response) {
+  try {
+    const bytes = await boundedBody(response, MAX_BODY_BYTES);
+    if (!bytes) return null;
+    const payload: unknown = JSON.parse(new TextDecoder().decode(bytes));
+    const error = isRecord(payload) ? payload.error : undefined;
+    if (
+      (response.status === 403 && error === VIEWER_ACCESS_DENIED) ||
+      (response.status === 503 && error === "temporarily_unavailable") ||
+      (response.status === 500 && error === "internal")
+    )
+      return { error };
+    if (!isRecord(error) || typeof error.code !== "string" || typeof error.message !== "string") return null;
+    const { code, message, details } = error;
+    const reason = code === "conflict" && error.reason === "credential_busy" ? error.reason : undefined;
+    return { error: { code, message, reason, details: controlRefusalDetails(code, details) } };
+  } catch {
+    return null;
+  }
+}
+
+function controlRefusalDetails(code: string, details: unknown) {
+  if (!isRecord(details)) return;
+  if (code === "rate_limited") return providerRateLimitDetails(details);
+  if (code === "github_hydration_failed") {
+    const phase = githubHydrationPhase(details.phase);
+    return phase ? { phase } : undefined;
+  }
+  if (code === "outcome_unknown" && details.keepSource === true)
+    return {
+      keepSource: true,
+      sourceSandboxId:
+        typeof details.sourceSandboxId === "string" && UUID.test(details.sourceSandboxId)
+          ? details.sourceSandboxId
+          : undefined,
+    };
+  if (typeof details.reason === "string" && /^(skillpack|helper)_[a-z_]+$/.test(details.reason))
+    return {
+      reason: details.reason,
+      action: details.action === "rebuild_golden" ? details.action : undefined,
+      stage:
+        typeof details.stage === "string" &&
+        ["credential", "auth", "install", "receipt", "transport"].includes(details.stage)
+          ? details.stage
+          : undefined,
+    };
 }
 
 const SANDBOX_OUTPUTS =

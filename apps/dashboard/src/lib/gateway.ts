@@ -1,5 +1,5 @@
 import { isRecord } from "@armada/core";
-import { type RelayTicketRequest, relayTicketResponse } from "@armada/core/contract";
+import { type RelayTicketRequest, relayTicketResponse, sandboxOperations } from "@armada/core/contract";
 import { ControlError, type createControlClient } from "./control.ts";
 import { describeFailure } from "./failure.ts";
 import type { SendArgs } from "./model-choice.ts";
@@ -16,16 +16,22 @@ export class GatewayError extends Error {
 }
 
 export function sandboxGateway(control: ReturnType<typeof createControlClient>) {
-  async function post<T = unknown>(route: string, body: Record<string, unknown>): Promise<T> {
-    let result: unknown;
+  async function request(route: string, body: Record<string, unknown>) {
     try {
-      result = await control.post<T>(route, body);
+      return await control.post<unknown>(route, body);
     } catch (error) {
       if (!(error instanceof ControlError)) throw error;
-      throw new GatewayError(describeFailure(error.code)?.hint ?? error.message, error.status, error.code);
+      const unconfirmed = error.outcomeUnknown || (!error.code && (error.status === 408 || (error.status ?? 0) >= 500));
+      const code =
+        unconfirmed && (route === "sandbox/send" || route === "sandbox/steer") ? "outcome_unknown" : error.code;
+      throw new GatewayError(describeFailure(code)?.hint ?? error.message, error.status, code);
     }
+  }
+
+  async function post(route: string, body: Record<string, unknown>): Promise<unknown> {
+    const result = await request(route, body);
     if (!isRecord(result)) throw new GatewayError("The Armada server sent something unreadable.");
-    return result as T;
+    return result;
   }
 
   return {
@@ -62,14 +68,34 @@ export function sandboxGateway(control: ReturnType<typeof createControlClient>) 
         );
       }
     },
-    send: (sandboxId: string, prompt: string, override: SendArgs = {}, requestId?: string) =>
-      post("sandbox/send", {
-        id: sandboxId,
-        prompt,
-        ...override,
-        ...(requestId ? { request_id: requestId } : {}),
-      }),
-    steer: (sandboxId: string, text: string) => post("sandbox/steer", { id: sandboxId, text }),
+    async send(sandboxId: string, prompt: string, override: SendArgs = {}, requestId?: string) {
+      const receipt = sandboxOperations.sendPrompt.output.safeParse(
+        await request("sandbox/send", {
+          id: sandboxId,
+          prompt,
+          ...override,
+          ...(requestId ? { request_id: requestId } : {}),
+        }),
+      );
+      if (
+        !receipt.success ||
+        receipt.data.id.toLowerCase() !== sandboxId.toLowerCase() ||
+        (requestId &&
+          receipt.data.requestId !== undefined &&
+          receipt.data.requestId !== requestId &&
+          receipt.data.requestId !== requestId.toLowerCase())
+      )
+        throw new GatewayError("The send could not be confirmed.", undefined, "outcome_unknown");
+      return receipt.data;
+    },
+    async steer(sandboxId: string, text: string) {
+      const receipt = sandboxOperations.steerSandbox.output.safeParse(
+        await request("sandbox/steer", { id: sandboxId, text }),
+      );
+      if (!receipt.success || receipt.data.id.toLowerCase() !== sandboxId.toLowerCase())
+        throw new GatewayError("The steer could not be confirmed.", undefined, "outcome_unknown");
+      return receipt.data;
+    },
     interrupt: (sandboxId: string) => post("sandbox/interrupt", { id: sandboxId }),
     exec: (sandboxId: string, command: string, timeoutSeconds?: number) =>
       post("sandbox/exec", {
