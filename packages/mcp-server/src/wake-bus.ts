@@ -282,6 +282,7 @@ export async function waitForSandboxAdmission<T>(
 // when the write commits, so collect wake keys there instead of publishing on reentry.
 const transactionWakes = new WeakMap<Sql, Set<string>>();
 type TransactionLogs = {
+  exclusive: (<T>(work: (owner: Sql) => Promise<T>) => Promise<T>) | undefined;
   ambiguous?: boolean;
   failed: boolean;
   logs: Array<() => void>;
@@ -336,11 +337,16 @@ export function noteLogSavepoint(query: Sql["query"], text: string) {
   } else savepoints.length = index;
 }
 
-export function collectTransactionWakes(tx: Sql) {
+export function withAdmissionRead<T>(tx: Sql, read: (owner: Sql) => Promise<T>) {
+  const exclusive = transactionLogs.get(tx.query)?.exclusive;
+  return exclusive ? exclusive(read) : read(tx);
+}
+
+export function collectTransactionWakes(tx: Sql, exclusive?: TransactionLogs["exclusive"]) {
   const keys = new Set<string>();
   const logs: Array<() => void> = [];
   transactionWakes.set(tx, keys);
-  const pending: TransactionLogs = { logs, savepoints: [], failed: false };
+  const pending: TransactionLogs = { logs, savepoints: [], failed: false, exclusive };
   transactionLogs.set(tx.query, pending);
   return () => {
     for (const key of keys) runtimeWakes.notify(key);

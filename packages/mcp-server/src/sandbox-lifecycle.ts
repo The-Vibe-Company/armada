@@ -2496,9 +2496,11 @@ export async function reportSandboxTaskOutcome(
   outcome: TaskOutcome,
   expectedGeneration?: number,
 ) {
+  const requestId = currentRequestId();
   async function write(tx: Sql) {
     const result = await queryReport(
       tx,
+      requestId,
       id,
       `update public.sandboxes s set task_outcome=$5::text::jsonb,
        pull_request_reports=(s.pull_request_reports - (s.lifecycle_generation::text || ':' || $4::text)) ||
@@ -2518,7 +2520,7 @@ export async function reportSandboxTaskOutcome(
     if (!result.rows.length) throw new DataError("The turn changed or this sandbox is not reportable.");
   }
   // WARNING: A worker reservation can change delivery xmin immediately after commit.
-  return currentRequestId() ? withReportTransaction(sql, write) : write(sql);
+  return requestId ? withReportTransaction(sql, write) : write(sql);
 }
 
 type Report = { prNumber?: number; prUrl?: string };

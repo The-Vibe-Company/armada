@@ -631,8 +631,7 @@ describe("accepted operation correlation", () => {
     });
   });
 
-  test("failing report diagnostics cannot roll back a successful sibling update", async () => {
-    const { db, report, id, log, admissions } = await reportFixture();
+  function diagnosticBarrier(db: Awaited<ReturnType<typeof reportFixture>>["db"], target: string) {
     const saved = Promise.withResolvers<void>();
     const submitted = Promise.withResolvers<void>();
     let failed = false;
@@ -644,7 +643,7 @@ describe("accepted operation correlation", () => {
         db.transaction((connection) =>
           work({
             unsafe: async (q, args) => {
-              if (q.includes("d.next_attempt_at=now()")) {
+              if (q.includes("d.next_attempt_at=now()") && args[0] === target) {
                 failed = true;
                 return (await connection.query("select 1/0")).rows;
               }
@@ -658,6 +657,12 @@ describe("accepted operation correlation", () => {
           }),
         ),
     });
+    return { pool, saved, submitted, failed: () => failed };
+  }
+
+  test("failing report diagnostics cannot roll back a successful sibling update", async () => {
+    const { db, report, id, log, admissions } = await reportFixture();
+    const { pool, saved, submitted, failed } = diagnosticBarrier(db, id);
     const adapter: Sql = {
       query: pool.query,
       transaction: (work) =>
@@ -677,12 +682,73 @@ describe("accepted operation correlation", () => {
         }),
     };
     await continueRequest(crypto.randomUUID(), () => report(adapter), log);
-    expect(failed).toBe(true);
+    expect(failed()).toBe(true);
     expect(admissions()).toEqual([]);
     expect(
       (await db.query("select stop_when_work_merged,task_outcome->>'state' as state from sandboxes where id=$1", [id]))
         .rows,
     ).toEqual([{ stop_when_work_merged: false, state: "ready" }]);
+  });
+
+  test("an earlier status evidence failure cannot roll back a sibling report", async () => {
+    const { db, id, report, log, admissions } = await reportFixture();
+    const other = crypto.randomUUID();
+    await db.query(
+      `insert into sandboxes(id,org_id,owner_id,boat_id,golden_id,harness,status,stopped_at)
+      select $1,org_id,owner_id,$1::uuid::text,golden_id,harness,'stopped',now() from sandboxes where id=$2`,
+      [other, id],
+    );
+    const { pool, saved, submitted, failed } = diagnosticBarrier(db, other);
+    const owner = crypto.randomUUID();
+    await pool.transaction!(async (tx) => {
+      const status = continueRequest(
+        crypto.randomUUID(),
+        () =>
+          transitionSandbox(scopedRuntimeSql(tx), {
+            sandboxId: other,
+            expectedGeneration: 1,
+            fromStates: ["stopped"],
+            toState: "deleted",
+            actor: "delete_job",
+            code: "sandbox_deleted",
+            effects: [],
+          }),
+        log,
+      );
+      await Promise.race([saved.promise, status]);
+      const sibling = continueRequest(owner, () => report(tx), log);
+      submitted.resolve();
+      const [result] = await Promise.all([status, sibling]);
+      expect(result.kind).toBe("applied");
+    });
+    expect(failed()).toBe(true);
+    expect((await db.query("select task_outcome->>'state' as state from sandboxes where id=$1", [id])).rows).toEqual([
+      { state: "ready" },
+    ]);
+    const jobs = (
+      await db.query<{ id: string }>(
+        `select j.id from jobs j join outbound_webhook_deliveries d using(id)
+        where d.payload->>'sandboxId'=$1 order by j.id`,
+        [id],
+      )
+    ).rows;
+    expect(jobs).toHaveLength(3);
+    expect(admissions().sort((a, b) => a.operationId.localeCompare(b.operationId))).toEqual(
+      jobs.map(({ id }) => ({ event: "job_admitted", operationId: id, requestId: owner, generation: null })),
+    );
+  });
+
+  test.each(["different", "absent"])("transaction callback identity (%s) cannot relabel a report", async (mode) => {
+    const { sql, db, report, log, admissions } = await reportFixture();
+    const callback = mode === "different" ? crypto.randomUUID() : undefined;
+    const adapter: Sql = {
+      query: sql.query,
+      transaction: (work) =>
+        sql.transaction!((tx) => continueRequest(callback, () => work({ query: (q, p) => tx.query(q, p) }), log)),
+    };
+    await continueRequest(crypto.randomUUID(), () => report(adapter), log);
+    expect((await db.query("select id from jobs where kind='webhook'")).rows).toHaveLength(3);
+    expect(admissions()).toEqual([]);
   });
 
   test.each(["observed", "unobserved"])("the first executing report owns the deliveries (%s)", async (mode) => {

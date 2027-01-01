@@ -73,9 +73,8 @@ export function withReportTransaction<T>(sql: Sql, write: (tx: Sql) => Promise<T
   return pool?.transaction ? pool.transaction(write) : write(sql);
 }
 
-export async function queryReport(tx: Sql, id: string, text: string, params: unknown[]) {
-  const requestId = currentRequestId();
-  if (!requestId) return tx.query(text, params);
+export async function queryReport(tx: Sql, requestId: string | undefined, id: string, text: string, params: unknown[]) {
+  if (!requestId || requestId !== currentRequestId()) return tx.query(text, params);
   reports.set(params, { text, id, requestId });
   try {
     return await tx.query(text, params);
@@ -86,6 +85,10 @@ export async function queryReport(tx: Sql, id: string, text: string, params: unk
 
 /** `Sql` over a Bun-style driver: array parameters become array literals, everything else goes through as is. */
 export function sqlOver(driver: SqlDriver): Sql {
+  return createAdapter(driver).adapter;
+}
+
+function createAdapter(driver: SqlDriver) {
   const execute = async <T>(text: string, params: unknown[] = []) => {
     const sent = params.map((param) => (Array.isArray(param) ? pgArray(param) : param));
     // Bun infers a JSONB parameter from a direct cast and JSON-encodes string values again.
@@ -114,27 +117,31 @@ export function sqlOver(driver: SqlDriver): Sql {
     noteLogSavepoint(query, text);
     return { rows: Array.from(rows) };
   };
-  let reportInFlight: Promise<void> | undefined;
+  let evidence: Promise<void> | undefined;
+  async function exclusive<T>(work: (owner: Sql) => Promise<T>) {
+    while (evidence) await evidence;
+    const done = Promise.withResolvers<void>();
+    evidence = done.promise;
+    try {
+      return await work(shareTransactionLogs(adapter, { query: execute }));
+    } finally {
+      evidence = undefined;
+      done.resolve();
+    }
+  }
   const query: Sql["query"] = async <T>(text: string, params: unknown[] = []) => {
-    while (reportInFlight) await reportInFlight;
+    while (evidence) await evidence;
     const report = reports.get(params);
     if (!report || report.text !== text || report.requestId !== currentRequestId() || !hasTransactionLogs(adapter))
       return execute<T>(text, params);
 
-    // WARNING: Only the executing transaction can keep sibling writes outside the evidence savepoints.
     reports.delete(params);
-    const done = Promise.withResolvers<void>();
-    reportInFlight = done.promise;
-    try {
-      const owner = shareTransactionLogs(adapter, { query: execute });
+    return exclusive(async (owner) => {
       const admissions = await observeTriggerJobs(owner, report.id, "report");
       const result = await execute<T>(text, params);
       if (result.rows.length) await admissions?.();
       return result;
-    } finally {
-      reportInFlight = undefined;
-      done.resolve();
-    }
+    });
   };
   const transaction = driver.begin;
   const adapter: Sql = {
@@ -145,8 +152,8 @@ export function sqlOver(driver: SqlDriver): Sql {
           async transaction<T>(work: (sql: Sql) => Promise<T>) {
             let publish: (() => void) | undefined;
             const result = await transaction(async (tx) => {
-              const sql = sqlOver(tx);
-              publish = collectTransactionWakes(sql);
+              const { adapter: sql, exclusive } = createAdapter(tx);
+              publish = collectTransactionWakes(sql, exclusive);
               return work(sql);
             });
             publish?.();
@@ -156,7 +163,7 @@ export function sqlOver(driver: SqlDriver): Sql {
       : {}),
   };
   if (transaction) pools.set(query, adapter);
-  return adapter;
+  return { adapter, exclusive };
 }
 
 function isUnnamedPooler(url: string) {
