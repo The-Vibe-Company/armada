@@ -3,7 +3,7 @@ import { MACHINE_SIZE_CATALOG, type Provider } from "@armada/core";
 import { type Machine, type MachineIdentity, type MachineIncarnation, ProviderError } from "@armada/core/server";
 import { BoatApi, Configuration, type Sandbox } from "@boatdev/sdk";
 import { invalidRequest, toProviderError, unexpectedAnswer } from "./errors.ts";
-import type { BoatProviderOptions } from "./provider.ts";
+import { type BoatProviderOptions, type BoatStopEvidence, traceMachineStop } from "./provider.ts";
 import { startBoatRuntime } from "./runtime-bootstrap.ts";
 
 type Bootstrap = Parameters<Machine["bootstrap"]>[0];
@@ -11,7 +11,10 @@ type Ticket = Omit<Parameters<typeof startBoatRuntime>[1], "sandboxId" | "signal
 type StopBinding = MachineIdentity &
   ({ readonly launchGeneration: number } | { readonly orgId: string; readonly ownerId: string });
 
-export function createBoatMachine(
+export const createBoatMachine = createBoatMachineWithLog.bind(null, undefined);
+
+export function createBoatMachineWithLog(
+  log: ((line: string) => void) | undefined,
   options: BoatProviderOptions & {
     deploymentId: string;
     stopBinding?: StopBinding;
@@ -134,15 +137,37 @@ export function createBoatMachine(
   async function stopCompute(
     request: MachineIdentity & { signal?: AbortSignal },
     tags: Record<string, string | undefined> = labels(request),
+    evidence?: BoatStopEvidence,
   ) {
     const sandbox = await exact(request, request.signal, tags);
-    if (stopped(sandbox)) return sandbox;
-    if (!sandbox.stop || sandbox.stop.status === "superseded")
-      await mutate(request.signal, () =>
-        api.stop({ sandboxId: request.machineId }, { signal: request.signal ?? null }),
-      );
+    if (stopped(sandbox)) {
+      if (evidence) evidence.archive = "already_archived";
+      return sandbox;
+    }
+    if (!sandbox.stop || sandbox.stop.status === "superseded") {
+      const response = await mutate(request.signal, () => {
+        if (evidence) evidence.request = "attempted";
+        return api.stop({ sandboxId: request.machineId }, { signal: request.signal ?? null });
+      });
+      if (
+        evidence &&
+        response?.ok === true &&
+        response.id === request.machineId &&
+        (!response.sandbox || response.sandbox.id === request.machineId)
+      )
+        evidence.request = "acknowledged";
+    } else if (evidence && sandbox.stop.status === "pending") {
+      evidence.request = "already_pending";
+    }
     const archived = await exact(request, request.signal, tags);
-    if (!stopped(archived)) throw invalidRequest("Boat stop is not confirmed.");
+    if (!stopped(archived)) {
+      if (evidence) {
+        if (archived.stop?.status === "pending") evidence.archive = "pending";
+        else if (archived.state === "running") evidence.archive = "running";
+      }
+      throw invalidRequest("Boat stop is not confirmed.");
+    }
+    if (evidence) evidence.archive = "confirmed";
     return archived;
   }
   return {
@@ -160,15 +185,26 @@ export function createBoatMachine(
       await bootstrapRuntime({ ...host, sshKey }, { ...ticket, sandboxId: request.machineId, signal: request.signal });
     },
     async stop(request) {
-      const tags = stopLabels(request);
-      const archived = await stopCompute(request, tags);
-      const stoppedAt = archived.stoppedAt;
-      options.onStopped?.(stoppedAt && Number.isFinite(stoppedAt.getTime()) ? stoppedAt : undefined);
-      if (!request.retain) return null;
-      const info = await host.get(request.machineId, request.signal ? { signal: request.signal } : undefined);
-      if (info.id !== request.machineId || !matches(info, tags) || info.retainedSnapshot !== "usable")
-        throw invalidRequest("Boat disk retention is unconfirmed.");
-      return { sandboxId: request.sandboxId, generation: request.generation, kind: "disk", ref: request.machineId };
+      const evidence: BoatStopEvidence = {
+        request: "not_dispatched",
+        archive: "unconfirmed",
+        retention: request.retain ? "unconfirmed" : "not_required",
+      };
+      try {
+        const tags = stopLabels(request);
+        const archived = await stopCompute(request, tags, evidence);
+        const stoppedAt = archived.stoppedAt;
+        options.onStopped?.(stoppedAt && Number.isFinite(stoppedAt.getTime()) ? stoppedAt : undefined);
+        if (!request.retain) return null;
+        const info = await host.get(request.machineId, request.signal ? { signal: request.signal } : undefined);
+        const retention = info.id === request.machineId && matches(info, tags) ? info.retainedSnapshot : undefined;
+        if (retention === "pending") evidence.retention = "pending";
+        if (retention !== "usable") throw invalidRequest("Boat disk retention is unconfirmed.");
+        evidence.retention = "usable";
+        return { sandboxId: request.sandboxId, generation: request.generation, kind: "disk", ref: request.machineId };
+      } finally {
+        traceMachineStop(log, request.sandboxId, request.generation, evidence);
+      }
     },
     async resume(request) {
       const { predecessor } = request;
