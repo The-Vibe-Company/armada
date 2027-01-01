@@ -2398,6 +2398,8 @@ test.each([
   "stopped",
   "allocation",
   "last attempt allocation",
+  "capture dispute",
+  "dispatched dispute",
   "takeover",
   "expired takeover",
   "restored during hold",
@@ -2512,7 +2514,8 @@ async function actorStop(mode: string) {
   };
   const expired = mode === "expired takeover" || mode === "restored during hold";
   const takeover = mode === "takeover" || expired;
-  const dispute = mode === "allocation" || mode === "last attempt allocation" || takeover;
+  const journalDispute = mode === "capture dispute" || mode === "dispatched dispute";
+  const dispute = journalDispute || mode === "allocation" || mode === "last attempt allocation" || takeover;
   const checkpoint = mode === "ack" || dispute;
   if (mode === "expiry") {
     await db.query("update sandboxes set expires_at=now()-interval '1 second', reconcile_after=now() where id=$1", [
@@ -2569,6 +2572,11 @@ async function actorStop(mode: string) {
     );
   let captures = 0;
   let resolutions = 0;
+  const physicalIdentity = (restore: boolean) =>
+    db.query(
+      "update modal_machines set record=jsonb_set(record,'{physicalId}',to_jsonb($1::text)) where id='physical'",
+      [restore ? "physical" : "replacement"],
+    );
   let interrupted = false;
   const stopProvider = async () => {
     const provider = (await resolve()) as ModalProvider;
@@ -2577,15 +2585,31 @@ async function actorStop(mode: string) {
       delete provider.listOutputEntries;
       provider.readOutputs = async () => {
         captures++;
+        if (mode === "capture dispute") await physicalIdentity(false);
         return [{ name: "last.txt", bytes: new Uint8Array([42]) }];
       };
     }
-    if ((!checkpoint && mode !== "expiry") || interrupted) return provider;
+    if (mode === "last attempt allocation" && resolutions === 2) {
+      const prepare = provider.runtimeStopMachine.bind(provider);
+      provider.runtimeStopMachine = async (input) => {
+        const target = await prepare(input);
+        await physicalIdentity(false);
+        return target;
+      };
+    }
+    if (mode === "capture dispute" || (!checkpoint && mode !== "expiry") || interrupted) return provider;
     const original = provider.runtimeStopMachine.bind(provider);
     provider.runtimeStopMachine = async (input) => {
       const target = await original(input);
       const dispatch = target.machine.stop;
       target.machine.stop = async (request) => {
+        if (mode === "dispatched dispute") {
+          interrupted = true;
+          const result = await dispatch(request);
+          await physicalIdentity(false);
+          await input.write(async () => {});
+          return result;
+        }
         if (takeover) await dispatch(request);
         interrupted = true;
         await db.query("update jobs set lease_until='-infinity' where kind='stop'");
@@ -2618,17 +2642,23 @@ async function actorStop(mode: string) {
     expect((await db.query("select state from jobs where kind='stop'")).rows).toEqual([{ state: "failed" }]);
     return;
   }
-  if (checkpoint || mode === "expiry") {
+  if (journalDispute) {
+    const sent = mode === "dispatched dispute" ? 1 : 0;
+    expect(launch.cleanupEffects().terminations).toBe(sent);
+    expect(
+      (await db.query("select state,attempts,outcome ? 'output' as staged from jobs where kind='stop'")).rows,
+    ).toEqual([{ state: "queued", attempts: sent, staged: true }]);
+    await physicalIdentity(true);
+    await db.query("update jobs set run_after=now() where kind='stop'");
+    await step(createJobsRunner(jobs, { stop }));
+  } else if (checkpoint || mode === "expiry") {
     expect(interrupted).toBe(true);
     expect((await db.query("select id from jobs where kind='stop' and outcome ? 'output'")).rows).toHaveLength(1);
     if (dispute) {
       expect(launch.cleanupEffects().terminations).toBe(takeover ? 1 : 0);
       const replace = (restore: boolean) =>
         takeover
-          ? db.query(
-              "update modal_machines set record=jsonb_set(record,'{physicalId}',to_jsonb($1::text)) where id='physical'",
-              [restore ? "physical" : "replacement"],
-            )
+          ? physicalIdentity(restore)
           : db.query("update jobs set id=$1 where kind='launch'", [restore ? launch.jobId : crypto.randomUUID()]);
       if (mode === "last attempt allocation")
         await db.query("update jobs set attempts=max_attempts-1 where kind='stop'");
@@ -2650,6 +2680,7 @@ async function actorStop(mode: string) {
         await expect(jobs.complete(job, worker, result)).rejects.toThrow("Stop dispute changed.");
         await db.query("update jobs set lease_until='-infinity' where kind='stop'");
         await replace(false);
+        expect(await jobs.complete(job, worker, result)).toBe(false);
       }
       const staged = await evidence();
       await step(createJobsRunner(jobs, { stop }));
@@ -2691,10 +2722,46 @@ async function actorStop(mode: string) {
           await tx.query("update sandboxes set lifecycle_error=null,reconcile_after=now() where id=$1", [id]);
         await tx.query("update jobs set run_after=now() where kind='stop' and sandbox_id=$1", [id]);
       });
+      if (mode === "expired takeover") {
+        const pending = post(`${path}/${actor.id}/events`, {
+          idempotencyKey: "wake-during-recovery",
+          type: "wake",
+          payload: 2,
+        });
+        expect((await route(pending))?.status).toBe(200);
+        await step(wake);
+        expect(
+          (
+            await db.query(
+              `select a.active_sandbox_id,s.status,s.stopped_at from durable_agents a
+           join sandboxes s on s.id=a.active_sandbox_id where a.id=$1`,
+              [actor.id],
+            )
+          ).rows,
+        ).toEqual([{ active_sandbox_id: id, status: "stopping", stopped_at: null }]);
+        expect(await evidence()).toEqual(staged);
+      }
+      if (mode === "restored during hold") {
+        expect((await route(post(`${path}/${actor.id}/archive`, {})))?.status).toBe(200);
+        await step(wake);
+        expect(await evidence()).toEqual(staged);
+      }
+      if (mode === "last attempt allocation") {
+        await step(createJobsRunner(jobs, { stop }));
+        expect(launch.cleanupEffects().terminations).toBe(0);
+        expect(await evidence()).toEqual(staged);
+        await physicalIdentity(true);
+        await db.query("update jobs set run_after=now() where kind='stop'");
+      }
     }
     await step(createJobsRunner(jobs, { stop }));
   }
-  if (dispute) expect(captures).toBe(1);
+  if (dispute) {
+    expect((await db.query("select state,outcome ? 'output' as staged from jobs where kind='stop'")).rows).toEqual([
+      { state: "done", staged: true },
+    ]);
+    expect(captures).toBe(1);
+  }
   expect(launch.cleanupEffects().terminations).toBe(1);
   expect(launch.retentionEffects().checkpoints).toBe(checkpoint ? 1 : 0);
   expect(
