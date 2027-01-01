@@ -1,5 +1,6 @@
 import type { Sql } from "@armada/core";
 import { discardRejectedAliases, FOLLOWUP_COMMAND, UNPUBLISHED_FOLLOWUP } from "./account-turn-recovery.ts";
+import { preserveWebhookAliases } from "./jobs/store.ts";
 import { DELIVERY_PROOF, type PromptMapping, validatedNativeId } from "./queued-prompt-ids.ts";
 
 export async function pruneRuntimeEventsBatch(sql: Sql, sandboxIds: readonly string[], limit = 5000) {
@@ -26,7 +27,9 @@ export async function pruneRuntimeCommandsBatch(sql: Sql, sandboxIds: readonly s
   if (!sandboxIds.length) return 0;
   if (!Number.isSafeInteger(limit) || limit < 1) throw new RangeError("limit must be a positive safe integer");
   const prune = async (tx: Sql) => {
-    const { rows } = await tx.query<PromptMapping & { deleted: number }>(
+    const { rows } = await tx.query<
+      PromptMapping & { deleted: number; removed: string; org_id: string; owner_id: string; queued_generation: string }
+    >(
       `with batch as (
          select ctid as tid,sandbox_id,request_id,epoch from public.runtime_commands
          where sandbox_id = any($1::uuid[])
@@ -48,7 +51,8 @@ export async function pruneRuntimeCommandsBatch(sql: Sql, sandboxIds: readonly s
          where ctid in (select ctid from doomed)
          returning sandbox_id,request_id
        ), mappings as (
-         select q.sandbox_id,q.request_id,q.native_prompt_id,proof.*
+         select q.sandbox_id,q.request_id,q.native_prompt_id,q.org_id,q.owner_id,q.queued_generation::text,
+           c.request_id as removed,proof.*
          from deleted c join public.account_turn_queue q on ${FOLLOWUP_COMMAND}
          join public.sandboxes s on s.id=q.sandbox_id
          ${DELIVERY_PROOF}
@@ -59,11 +63,18 @@ export async function pruneRuntimeCommandsBatch(sql: Sql, sandboxIds: readonly s
       [sandboxIds, limit],
     );
     const rejected = [];
+    const accepted = [];
     for (const row of rows) {
       const { sandbox_id, request_id, native_prompt_id } = row;
-      if (native_prompt_id && !(await validatedNativeId(row, key, "prune")))
-        rejected.push({ sandbox_id, request_id, native_prompt_id });
+      if (!native_prompt_id) continue;
+      const alias = { sandbox_id, request_id, native_prompt_id };
+      if (!(await validatedNativeId(row, key, "prune"))) rejected.push(alias);
+      else if (row.removed === row.command_id) {
+        const { org_id, owner_id, queued_generation } = row;
+        accepted.push({ ...alias, org_id, owner_id, queued_generation });
+      }
     }
+    if (accepted.length && key) await preserveWebhookAliases(tx, accepted, key);
     await discardRejectedAliases(tx, rejected);
     return Number(rows[0]?.deleted ?? 0);
   };

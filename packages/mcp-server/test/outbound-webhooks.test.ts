@@ -157,9 +157,9 @@ test("deliveries batch account_turn_queue in one query and POST rejects streams 
       if (!query.includes("account_turn_queue"))
         return {
           rows: [
-            { payload: { sandboxId: s1, promptId: "native_1" } },
-            { payload: { sandboxId: s1, promptId: "native_1" } },
-            { payload: { sandboxId: s2, promptId: "native_2" } },
+            { id: "one", payload: { sandboxId: s1, promptId: "native_1" } },
+            { id: "two", payload: { sandboxId: s1, promptId: "native_1" } },
+            { id: "three", payload: { sandboxId: s2, promptId: "native_2" } },
           ] as T[],
         };
       expect(query).toContain("sandbox_id = any($1::uuid[])");
@@ -177,12 +177,12 @@ test("deliveries batch account_turn_queue in one query and POST rejects streams 
     caller: { userId: "user", via: "service", orgs: [{ orgId: org, role: "admin" }] },
   }));
   const list = await route(new Request(`https://armada.example/api/v1/webhooks/deliveries?org=${org}`));
-  expect([list?.status, queueParams]).toEqual([200, [[[s1, s2]]]]);
+  expect([list?.status, queueParams]).toEqual([200, [[[s1, s2], org, ["one", "two", "three"]]]]);
   expect(await list?.json()).toEqual({
     deliveries: [
-      { payload: { sandboxId: s1, promptId: "pub_1" } },
-      { payload: { sandboxId: s1, promptId: "pub_1" } },
-      { payload: { sandboxId: s2, promptId: "pub_2" } },
+      { id: "one", payload: { sandboxId: s1, promptId: "pub_1" } },
+      { id: "two", payload: { sandboxId: s1, promptId: "pub_1" } },
+      { id: "three", payload: { sandboxId: s2, promptId: "pub_2" } },
     ],
   });
   let pulled = 0;
