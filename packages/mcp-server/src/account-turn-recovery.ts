@@ -132,8 +132,6 @@ export const UNPUBLISHED_FOLLOWUP = `q.state='failed' and q.failure_reason='${UN
 export const FOLLOWUP_COMMAND = `c.sandbox_id=q.sandbox_id
   and c.request_id in ('follow_'||q.request_id::text,'docker_prompt_'||q.request_id::text)`;
 
-// Remove only the rejected alias when its last validation evidence is being pruned.
-// A concurrent publication, replacement mapping or active dispatch must be left alone.
 export async function discardRejectedAliases(
   tx: Sql,
   rejected: { sandbox_id: string; request_id: string; native_prompt_id: string }[],

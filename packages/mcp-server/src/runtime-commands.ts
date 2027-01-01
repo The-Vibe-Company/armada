@@ -131,8 +131,6 @@ export type CommandEvidence = Pick<CommandEntry, "sandbox_id" | "request_id"> & 
 };
 
 export function commandEvidence(purpose: "dispatch" | "projection") {
-  // Owner stop advances the sandbox before the enrolled runtime exits. Physical exit
-  // clears the capacity claim, but a retained resume is still recorded in the journal.
   const generation =
     purpose === "projection"
       ? `e.lifecycle_generation<=s.lifecycle_generation and (

@@ -12,6 +12,7 @@ import { AccountCapacityRefusal, admitAccountCapacity, checkAccountLimits } from
 import { admitClaimedAccountTurn, createTurnDispatchJob } from "../src/account-turn-dispatch.ts";
 import { createTurnExecutor } from "../src/account-turn-execute.ts";
 import { createAccountTurnQueue } from "../src/account-turn-queue.ts";
+import { UNCERTAIN_DISPATCH_MESSAGE } from "../src/account-turn-recovery.ts";
 import { createSqlCredentialList } from "../src/credential-list-sql.ts";
 import { createSqlData } from "../src/data.ts";
 import { createDockerBootstrapService } from "../src/docker-bootstrap-service.ts";
@@ -605,6 +606,43 @@ async function finishPrompt(
   );
   expect(response?.status).toBe(200);
 }
+
+test("Docker host acceptance keeps its unpublished identity during owner stop", async () => {
+  const f = await fixture();
+  const session = await ready(f);
+  const { id } = f.sandbox;
+  const { orgId, userId } = f.actor;
+  const caller = { userId, via: "service" as const, orgs: [{ orgId, role: "member" as const }] };
+  const queue = createAccountTurnQueue(sql, key);
+  const request_id = randomUUID(),
+    promptId = randomUUID(),
+    prompt = "continue";
+  await queue.accept(caller, { id, request_id, prompt });
+  await sql.query(
+    "insert into outbound_webhook_endpoints(org_id,url,secret_enc) values($1,'https://receiver.example/events',$2)",
+    [orgId, new Uint8Array([1])],
+  );
+  await sql.query(
+    "update account_turn_queue set state='dispatching',dispatch_generation=queued_generation,dispatch_until='infinity' where sandbox_id=$1",
+    [id],
+  );
+  await service.prompt(f.actor, id, { requestId: request_id, text: prompt });
+  await complete(session, { promptId, conversationId: randomUUID(), status: "running" });
+  await sql.query(
+    "update account_turn_queue set state='failed',failure_reason=$2,dispatch_until=null where sandbox_id=$1 and result_enc is null",
+    [id, UNCERTAIN_DISPATCH_MESSAGE],
+  );
+  await finishPrompt(f, session, promptId, prompt);
+  const check = async () => {
+    expect(await queue.status(caller, id, request_id)).toEqual({ nativePromptId: promptId });
+    expect(await queue.publicPromptIds(caller, id, [promptId])).toEqual(new Map([[promptId, request_id]]));
+    expect(await deliveryIds(sql, orgId, userId, key)).toContain(request_id);
+  };
+  await check();
+  await queueMailboxStop(sql, key, f.actor, id, randomUUID());
+  expect((await reservations.get(f.actor, id)).status).toBe("stopping");
+  await check();
+});
 
 const takeoverModes = [
   "changed role",
@@ -1507,6 +1545,19 @@ test.each([
       expect(before).toContain(conflict ? native : input.request_id);
       const day = 86400000;
       const now = new Date(Date.now() + 4 * day);
+      if (conflict) {
+        const interrupted = bunLikeSql(f.db, (statement) => {
+          if (statement.includes("set native_prompt_id=null")) throw Error("alias cleanup interrupted");
+        });
+        await expect(
+          pruneExpiredSandboxHistory(interrupted, new Date(now.getTime() - 3 * day), {
+            now,
+            encryptionKey: ENCRYPTION_KEY,
+          }),
+        ).rejects.toThrow("alias cleanup interrupted");
+        expect(await deliveryIds(sql, org, owner)).toEqual(before);
+        expect(await turn.receipt()).toMatchObject([{ native_prompt_id: native, accepted_prompt_id: native }]);
+      }
       const result = await pruneExpiredSandboxHistory(sql, new Date(now.getTime() - 3 * day), {
         now,
         encryptionKey: ENCRYPTION_KEY,
@@ -1524,8 +1575,10 @@ test.each([
     return;
   }
   let published = false;
+  let reads = 0;
   const racing: Sql = {
     async query<T>(query: string, values?: unknown[]) {
+      reads++;
       const result = await sql.query<T>(query, values);
       if (!published && query.includes("account_turn_queue")) {
         published = true;
@@ -1541,6 +1594,7 @@ test.each([
     expect(await queue.publicPromptIds(f.caller, input.id, [native])).toEqual(new Map([[native, input.request_id]]));
   else expect(await deliveryIds(racing, org, owner)).toContain(input.request_id);
   expect(published).toBe(true);
+  expect(reads).toBe(surface === "delivery" ? 2 : 1);
   expect(await turn.receipt()).toMatchObject([{ state: "admitted", published: true }]);
   expect(await deliveryIds(sql, org, owner)).toContain(input.request_id);
 });

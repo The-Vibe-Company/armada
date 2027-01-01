@@ -480,8 +480,8 @@ export function restoredModalInfo(id: string) {
   return { id, physicalGeneration: "8", state: "ready", expiresAt: new Date(Date.now() + 86_400_000) };
 }
 
-export async function deliveryIds(sql: Sql, org: string, owner: string) {
-  const route = createOutboundWebhooks(sql, ENCRYPTION_KEY, "https://armada.example").route(async () => ({
+export async function deliveryIds(sql: Sql, org: string, owner: string, key = ENCRYPTION_KEY) {
+  const route = createOutboundWebhooks(sql, key, "https://armada.example").route(async () => ({
     ok: true,
     caller: { userId: owner, via: "service", orgs: [{ orgId: org, role: "admin" }] },
   }));

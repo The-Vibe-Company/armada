@@ -26,8 +26,6 @@ export async function pruneRuntimeCommandsBatch(sql: Sql, sandboxIds: readonly s
   if (!sandboxIds.length) return 0;
   if (!Number.isSafeInteger(limit) || limit < 1) throw new RangeError("limit must be a positive safe integer");
   const prune = async (tx: Sql) => {
-    // The SELECT sees the pre-delete snapshot, including competing commands outside
-    // this batch. Commit the mapping decision and the command deletion together.
     const { rows } = await tx.query<PromptMapping & { deleted: number }>(
       `with doomed as (
          select ctid from public.runtime_commands
