@@ -27,10 +27,18 @@ export async function pruneRuntimeCommandsBatch(sql: Sql, sandboxIds: readonly s
   if (!Number.isSafeInteger(limit) || limit < 1) throw new RangeError("limit must be a positive safe integer");
   const prune = async (tx: Sql) => {
     const { rows } = await tx.query<PromptMapping & { deleted: number }>(
-      `with doomed as (
-         select ctid from public.runtime_commands
+      `with batch as (
+         select ctid as tid,sandbox_id,request_id,epoch from public.runtime_commands
          where sandbox_id = any($1::uuid[])
          limit $2
+       ), doomed as (
+         select coalesce(stale.ctid,b.tid) as ctid from batch b
+         left join public.runtime_enrolments e on e.sandbox_id=b.sandbox_id and e.epoch=b.epoch
+         left join public.runtime_commands stale on stale.sandbox_id=e.sandbox_id and stale.epoch<>e.epoch
+           and stale.request_id=case
+             when starts_with(b.request_id,'follow_') then 'docker_prompt_'||substr(b.request_id,8)
+             when starts_with(b.request_id,'docker_prompt_') then 'follow_'||substr(b.request_id,15)
+           end and stale.ctid not in (select tid from batch)
        ), deleted as (
          delete from public.runtime_commands
          where ctid in (select ctid from doomed)

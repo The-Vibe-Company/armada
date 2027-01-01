@@ -33,6 +33,7 @@ import { RuntimeCheckpointRejected } from "../src/runtime-checkpoint.ts";
 import { createRuntimeCommands } from "../src/runtime-commands.ts";
 import { createRuntimeEnrolments, scopedRuntimeSql } from "../src/runtime-enrolment.ts";
 import { createRuntimeEvents } from "../src/runtime-events.ts";
+import { pruneRuntimeCommandsBatch } from "../src/runtime-history-prune.ts";
 import { createRuntimeMcp } from "../src/runtime-mcp.ts";
 import { createSandboxLifecycle } from "../src/sandbox-lifecycle.ts";
 import { callSharedTool } from "../src/tool-api.ts";
@@ -1533,6 +1534,10 @@ test.each([
   "retention conflict",
   "retention missing reply",
   "retention match",
+  "retention stale first",
+  "retention stale last",
+  "retention ambiguous first",
+  "retention ambiguous last",
 ])("draining receipt preserves identity across %s", async (surface) => {
   await using resources = new AsyncDisposableStack();
   const { turn, native } = await drainingWriter(resources, true);
@@ -1592,6 +1597,37 @@ test.each([
       expect(await deliveryIds(sql, org, owner)).toContain(native);
     }
     if (surface.startsWith("retention")) {
+      if (surface.endsWith("first") || surface.endsWith("last")) {
+        const stale = surface.includes("stale");
+        await sql.query(
+          `insert into runtime_commands(sandbox_id,request_id,epoch,request_enc)
+           select sandbox_id,$2,epoch+$3::int,request_enc from runtime_commands where sandbox_id=$1 and request_id=$4`,
+          [input.id, `docker_prompt_${input.request_id}`, stale ? 1 : 0, `follow_${input.request_id}`],
+        );
+        const direction = surface.endsWith("first") ? "asc" : "desc";
+        const delivery = () =>
+          sql.query("select id from outbound_webhook_deliveries where payload->>'promptId'=$1", [native]);
+        const ids = (await delivery()).rows;
+        expect(ids).toHaveLength(1);
+        const expected = [stale ? input.request_id : native];
+        expect(await deliveryIds(sql, org, owner)).toEqual(expected);
+        for (let batch = 0; batch < 2; batch++) {
+          const ordered: Sql = {
+            transaction: (work) =>
+              sql.transaction!((tx) =>
+                work({
+                  query: (statement, params) =>
+                    tx.query(statement.replace("limit $2", `order by request_id ${direction} limit $2`), params),
+                }),
+              ),
+            query: sql.query,
+          };
+          expect(await pruneRuntimeCommandsBatch(ordered, [input.id], 1, ENCRYPTION_KEY)).toBe(1);
+          expect((await delivery()).rows).toEqual(ids);
+          expect(await deliveryIds(sql, org, owner)).toEqual(expected);
+        }
+        return;
+      }
       const conflict = surface !== "retention match";
       if (surface === "retention missing reply")
         await sql.query("update runtime_commands set result_enc=null where sandbox_id=$1 and request_id=$2", [
