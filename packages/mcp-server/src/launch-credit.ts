@@ -9,7 +9,7 @@ export const lockOwnedLaunchAccount = `exists(${selectedAccount} for share of c 
 
 export const launchAccountBinding = `(select jsonb_build_object(
     'job',j.id,'generation',j.generation::text,'machine',s.provider_sandbox_id,'allocation',s.docker_generation,
-    'owner',s.owner_id,'org',s.org_id,'scope',a.scope,'principal',a.owner_id,'kind',a.kind,
+    'owner',s.owner_id,'org',s.org_id,'kind',a.kind,
     'account',s.credential_id,'version',s.credential_version,'model',s.model,'harness',s.harness)
   from public.jobs j left join public.credentials a on a.id=s.credential_id
   where j.sandbox_id=s.id and j.generation=s.lifecycle_generation

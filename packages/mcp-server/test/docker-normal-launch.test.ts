@@ -4931,20 +4931,20 @@ test.each(Object.keys(creditKinds) as (keyof typeof creditKinds)[])(
   },
 );
 
-async function previousWriter(f: Fixture) {
-  const id = await borrow(f);
+async function previousWriter(f: Fixture, sandboxId = f.body.requestId, account?: string) {
+  const id = account ?? (await borrow(f));
   const { rows } = await sql.query<{ payload_enc: Uint8Array<ArrayBuffer> }>(
     "select payload_enc from jobs where sandbox_id=$1 and kind='launch'",
-    [f.body.requestId],
+    [sandboxId],
   );
   const manifest = JSON.parse(await decryptSecret(rows[0]!.payload_enc, key));
   manifest.credentialId = manifest.request.credentialId = id;
   await sql.query("update jobs set payload_enc=$2,request_digest=$3 where sandbox_id=$1 and kind='launch'", [
-    f.body.requestId,
+    sandboxId,
     await encryptSecret(JSON.stringify(manifest), key),
     dockerLaunchRequestHash(manifest.request),
   ]);
-  await sql.query("update sandboxes set credential_id=$1 where id=$2", [id, f.body.requestId]);
+  await sql.query("update sandboxes set credential_id=$1 where id=$2", [id, sandboxId]);
   return id;
 }
 
@@ -5071,5 +5071,129 @@ test.each(["starting", "deleted", "failed then deleted"])(
     expect(f.jobs.map((job) => (job as { operation: string }).operation)).toEqual(
       scenario === "starting" ? [] : ["delete"],
     );
+  },
+);
+
+async function admitOtherBorrower(f: Fixture, account: string, lender: string) {
+  const caller: Caller = { ...f.caller, userId: f.admin.userId, orgs: [{ orgId: f.admin.orgId, role: "admin" }] };
+  const credentialId = await seedCreditAccount(sql, key, caller.userId, "claude_oauth");
+  const requestId = randomUUID();
+  await f.service(sql, true, 10000, officialImage, true).launch(caller, { ...f.body, requestId, credentialId });
+  await approveLaunchCredit(sql, f.actor.orgId, lender, caller.userId, account, 2);
+  await previousWriter(f, requestId, account);
+  return { requestId, caller };
+}
+
+test.each(["unattempted", "stopped"])("two unstarted borrowers owe nothing through deletion (%s)", async (scenario) => {
+  const f = await fixture({ harness: "claude" });
+  const service = f.service(sql, true, 10000, officialImage, true);
+  const sandboxId = f.body.requestId;
+  await service.launch(f.caller, f.body);
+  const id = await previousWriter(f);
+  const stop = async () => {
+    const controls = createDockerSandboxControls(sql, key, { clock: f.clock, sendEnabled: true });
+    await controls.invoke(f.caller, "stop", { id: sandboxId });
+    expect(
+      (
+        await sql.query("select from_status,to_status from sandbox_transitions where sandbox_id=$1 order by id", [
+          sandboxId,
+        ])
+      ).rows,
+    ).toEqual([
+      { from_status: "starting", to_status: "stopping" },
+      { from_status: "stopping", to_status: "stopped" },
+    ]);
+  };
+  if (scenario === "unattempted") {
+    const jobs = createJobsStore(sql, key);
+    const worker = randomUUID();
+    const job = (await jobs.claim("launch", worker, 30, 1))!;
+    expect(job.sandbox_id).toBe(sandboxId);
+    expect(await jobs.complete(job, worker, { status: "retry", after: new Date(0), unattempted: true })).toBe(true);
+    expect(
+      (
+        await sql.query("select state,attempts,lease_epoch::int from jobs where sandbox_id=$1 and kind='launch'", [
+          sandboxId,
+        ])
+      ).rows,
+    ).toEqual([{ state: "queued", attempts: 0, lease_epoch: 1 }]);
+  } else await stop();
+
+  const { requestId: second } = await admitOtherBorrower(f, id, f.otherId);
+  const before = await snapshotUsage(sql, id, 2, 25);
+  if (scenario === "unattempted") await stop();
+  await hosts.enqueueCleanup(f.actor, sandboxId, { requestId: randomUUID(), operation: "delete" });
+  await f.step();
+  expect((await sql.query("select status from sandboxes where id=$1", [sandboxId])).rows).toEqual([
+    { status: "deleted" },
+  ]);
+  const after = await snapshotUsage(sql, id, 2, 30);
+  expect(f.jobs.map((job) => (job as { operation: string }).operation)).toEqual(["delete"]);
+  expect(f.native).toHaveLength(0);
+  expect(
+    (await sql.query("select 1 from runtime_commands where sandbox_id in ($1,$2)", [sandboxId, second])).rows,
+  ).toEqual([]);
+  const zero = [{ used: 0 }, { used: 0 }];
+  expect([before, after]).toEqual([zero, zero]);
+});
+
+test("a failed launch retains measured usage alongside direct account usage", async () => {
+  const f = await fixture({ harness: "claude" });
+  const service = f.service(sql, true, 10000, officialImage, true);
+  const id = await seedCreditAccount(sql, key, f.actor.userId, "claude_oauth");
+  await service.launch(f.caller, { ...f.body, credentialId: id });
+  await service.drain();
+  expect(f.promptReceipts.size).toBe(1);
+  const { requestId: failed, caller: admin } = await admitOtherBorrower(f, id, f.actor.userId);
+  await service.runClaim();
+  expect((await sql.query("select state from jobs where kind='launch' and sandbox_id=$1", [failed])).rows).toEqual([
+    { state: "failed" },
+  ]);
+  const usage = createSqlData(sql)(admin).sandboxes.recordUsage!;
+  await usage(failed, { turnCount: 0, turns: [] });
+  expect(await snapshotUsage(sql, id, 2, 25)).toEqual([{ used: 0 }]);
+  const measured = (promptId: string, inputTokens: number) => ({
+    turnCount: 1,
+    turns: [{ promptId, model: "claude", inputTokens, outputTokens: 0, cachedTokens: 0 }],
+  });
+  await usage(f.body.requestId, measured(f.receipt.promptId, 300));
+  await usage(failed, measured(randomUUID(), 100));
+  expect(await snapshotUsage(sql, id, 2, 29)).toEqual([{ used: 1 }]);
+  expect(await snapshotUsage(sql, id, 2, 33)).toEqual([{ used: 2 }]);
+});
+
+test.each(["pending receipt", "owner stop"])(
+  "issued Docker prompts retain unmetered fallback (%s)",
+  async (scenario) => {
+    const f = await fixture({ harness: "claude" });
+    const service = f.service(sql, true, 10000, officialImage, true);
+    await service.launch(f.caller, f.body);
+    const id = await borrow(f);
+    if (scenario === "pending receipt") f.deferFirstPrompt();
+    await service.drain();
+    expect(f.promptReceipts.size).toBe(1);
+    const sandbox = f.body.requestId;
+    if (scenario === "owner stop") {
+      await createDockerSandboxControls(sql, key, { clock: f.clock, sendEnabled: true }).invoke(f.caller, "stop", {
+        id: sandbox,
+      });
+    }
+    expect(
+      (
+        await sql.query(
+          `select status,usage_turns,task_prompt_id from sandboxes where id=$1 and exists(
+            select 1 from sandbox_transitions where sandbox_id=$1 and to_status='ready')`,
+          [sandbox],
+        )
+      ).rows,
+    ).toEqual([
+      {
+        status: scenario === "owner stop" ? "stopped" : "ready",
+        usage_turns: null,
+        task_prompt_id: scenario === "owner stop" ? f.receipt.promptId : null,
+      },
+    ]);
+    await sql.query("update sandboxes set credential_id=$1 where id=$2", [id, sandbox]);
+    expect(await snapshotUsage(sql, id, 2, 25)).toEqual([{ used: 5 }]);
   },
 );
