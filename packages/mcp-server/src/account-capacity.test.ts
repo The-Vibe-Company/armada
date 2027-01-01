@@ -50,9 +50,12 @@ beforeAll(async () => {
     create table account_exhaustion(account_id uuid primary key,account_version integer,resets_at timestamptz);
     create table account_quota(account_id uuid primary key,account_version integer not null,source text not null,observed_at timestamptz not null,event_at bigint not null,payload jsonb not null,updated_at timestamptz not null default now());
     create table sandboxes(id uuid primary key,org_id uuid,credential_id uuid,deleted_at timestamptz,stopped_at timestamptz,
-      status text,activity_lease_id uuid,task_prompt_id text,lifecycle_generation bigint default 1);
-    create table account_turn_queue(sandbox_id uuid,state text,dispatch_generation bigint,account_id uuid,dispatch_until timestamptz);
-    create table runtime_commands(sandbox_id uuid,request_id text,result_enc bytea);
+      status text,activity_lease_id uuid,task_prompt_id text,lifecycle_generation bigint default 1,owner_id uuid,credential_version integer);
+    create table account_turn_queue(sandbox_id uuid,state text,dispatch_generation bigint,account_id uuid,dispatch_until timestamptz,
+      request_id uuid,native_prompt_id text,owner_id uuid,org_id uuid,credential_version integer);
+    create table runtime_enrolments(sandbox_id uuid primary key,lifecycle_generation bigint,epoch bigint);
+    create table runtime_commands(sandbox_id uuid,request_id text,result_enc bytea,
+      epoch bigint,sequence bigint generated always as identity,accepted_prompt_id uuid);
     create table runtime_idle_turns(sandbox_id uuid,prompt_id text,settled boolean,primary key(sandbox_id,prompt_id));
     create table account_agent_reservations(sandbox_id uuid primary key,account_id uuid);`);
   await database().query("insert into credentials(id,name,max_agents) values($1,'Shared account',2)", [account]);
@@ -123,7 +126,10 @@ test("pending Docker prompt retains capacity until its receipt transfers ownersh
   // A queued paused Docker wake advances its generation before ready/prompt.
   await database().query("update sandboxes set lifecycle_generation=2,status='ready' where id=$1", [ids[0]]);
   await expect(admitAccountCapacity(sql, account, ids[1]!)).rejects.toThrow("1/1 agents working");
-  await database().query("insert into runtime_commands values($1,'docker_prompt_pending',null)", [ids[0]]);
+  await database().query(
+    "insert into runtime_commands(sandbox_id,request_id,result_enc) values($1,'docker_prompt_pending',null)",
+    [ids[0]],
+  );
   await database().query("update sandboxes set task_prompt_id=null,status='running' where id=$1", [ids[0]]);
   await expect(admitAccountCapacity(sql, account, ids[1]!)).rejects.toThrow("1/1 agents working");
   await database().query("update runtime_commands set result_enc='\\x01' where sandbox_id=$1", [ids[0]]);
