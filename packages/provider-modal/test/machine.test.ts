@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { DEFAULT_DURABLE_STATE_DIR } from "@armada/core/durable-agents";
 import { capabilities, type MachineIdentity, SHARED_ARTIFACT_CACHE_PATH } from "@armada/core/server";
+import { modalAllocationIntent } from "@armada/provider-modal";
 import { ModalClient, NotFoundError, Volume } from "modal";
 import { type MachineConformanceFixture, testMachineConformance } from "../../core/test-support/machine-conformance.ts";
 import { createModalMachine, type ModalMachineJournal, type ModalMachineOptions } from "../src/machine.ts";
@@ -10,8 +11,7 @@ type SDK = ModalMachineOptions["client"];
 type CreateParams = NonNullable<Parameters<SDK["sandboxes"]["create"]>[2]>;
 type Scope = Parameters<MachineConformanceFixture["adapter"]>[0];
 
-function fixture() {
-  const entries = new Map<string, Entry>();
+function fixture(entries = new Map<string, Entry>()) {
   const images = new Map<string, string>([["source", ""]]);
   const allocations = new Map<
     string,
@@ -226,6 +226,24 @@ testMachineConformance("Modal machine", {
     resume: ["restore response"],
     delete: ["termination response", "delete receipt"],
   },
+});
+
+test("Modal journals the original create and snapshot resume intents", async () => {
+  const entries = new Map<string, Entry>();
+  const machine = fixture(entries).adapter({ deploymentId: "deployment-a", bindingId: "binding-a" });
+  const plan = { size: "medium" as const, computeTtlSeconds: 900 };
+  const request = { sandboxId: "sandbox", generation: 1, source: { kind: "image" as const, ref: "source" }, ...plan };
+  const created = await machine.create(request);
+  const predecessor = await machine.stop({ ...created, retain: true });
+  if (!predecessor) throw new Error("Expected retained image");
+  await machine.resume({ sandboxId: request.sandboxId, generation: 2, predecessor, ...plan });
+  const createIntent = "9c2ca3644bd98af05c450d688de5f92acb64c7f94c0c36bf0f628e66148d95d8";
+  const resumeIntent = "04795d2447542b89fd1638e6aec0d73f91af7649f93871371efcba1360b16ffb";
+  expect(Array.from(entries.values(), (entry) => entry.intent)).toEqual([createIntent, resumeIntent]);
+  expect(modalAllocationIntent("create", request)).toBe(createIntent);
+  expect(modalAllocationIntent("resume", { ...plan, source: { kind: "snapshot", ref: predecessor.ref } })).toBe(
+    resumeIntent,
+  );
 });
 
 for (const recovery of ["bootstrap", "delete"] as const) {
@@ -460,6 +478,7 @@ function createDirectMachineHarness(options: {
     });
 
   return {
+    entries,
     machine: open(),
     open,
     counts,
@@ -527,14 +546,15 @@ test("Modal machine retries actor volume provisioning and mounts it alongside re
   });
   const request = { ...harness.request, durableVolume };
   await expect(harness.machine.create(request)).rejects.toThrow("Lost volume provisioning response");
+  const intent = "1b117b7e2ac82d202db5801470a3308d93d8947b5b6a4604a6d4568c4e7140d1";
+  expect(Array.from(harness.entries.values(), (entry) => entry.intent)).toEqual([intent]);
+  expect(modalAllocationIntent("create", request)).toBe(intent);
+  const otherMount = { ...durableVolume, mountPath: "/var/lib/other-state" };
+  expect(modalAllocationIntent("create", { ...request, durableVolume: otherMount })).not.toBe(intent);
   expect(harness.createParams).toHaveLength(0);
 
   const successor = harness.open();
-  for (const changedVolume of [
-    undefined,
-    { ...durableVolume, name: "armada-durable-other-actor" },
-    { ...durableVolume, mountPath: "/var/lib/other-state" },
-  ]) {
+  for (const changedVolume of [undefined, { ...durableVolume, name: "armada-durable-other-actor" }, otherMount]) {
     await expect(
       successor.create({ ...harness.request, ...(changedVolume && { durableVolume: changedVolume }) }),
     ).rejects.toMatchObject({ code: "conflict" });

@@ -10,7 +10,12 @@ export { executeGoldenCommand } from "./golden-exec.ts";
 export { settleDetachedModalCollections } from "./image-collection.ts";
 export { MODAL_IMAGE_LOCK } from "./image-lock.ts";
 export { createModalMachineInventory, modalDeploymentId } from "./inventory.ts";
-export { createModalMachine, type ModalMachineJournal, type ModalMachineOptions } from "./machine.ts";
+export {
+  createModalMachine,
+  type ModalMachineJournal,
+  type ModalMachineOptions,
+  modalAllocationIntent,
+} from "./machine.ts";
 export type * from "./ports.ts";
 export { captureProcessBaseline, quiesceSandboxProcesses } from "./process-scope.ts";
 export {
