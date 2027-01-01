@@ -35,7 +35,8 @@ import { createRuntimeEnrolments, scopedRuntimeSql } from "../src/runtime-enrolm
 import { createRuntimeEvents } from "../src/runtime-events.ts";
 import { pruneRuntimeCommandsBatch } from "../src/runtime-history-prune.ts";
 import { createRuntimeMcp } from "../src/runtime-mcp.ts";
-import { createSandboxLifecycle } from "../src/sandbox-lifecycle.ts";
+import { createSandboxAccountChange } from "../src/sandbox-account-change.ts";
+import { createSandboxLifecycle, settleBoatStop } from "../src/sandbox-lifecycle.ts";
 import { callSharedTool } from "../src/tool-api.ts";
 import { fixtureMachineId, pollMachineBootstrap, queueMachineCreate } from "./docker-create.fixture.ts";
 import { queueMailboxStop } from "./docker-stop.fixture.ts";
@@ -1471,25 +1472,12 @@ async function ownerStop({ f, queue, sql, input }: Awaited<ReturnType<typeof los
   expect(stopped.rows).toEqual([{ status: "stopping", generation: "2" }]);
 }
 
-test.each([
-  ["exhaustion", true],
-  ["exhaustion", false],
-  ["cancellation", true],
-  ["cancellation", false],
-] as const)("webhook retry across %s keeps identity, conflict=%s", async (action, conflict) => {
-  await using resources = new AsyncDisposableStack();
-  const turn = await lostRuntimeTurn(resources, "modal", true, false, true);
-  const { sql, f, input } = turn;
+async function webhookRetry({ sql, f }: Awaited<ReturnType<typeof lostRuntimeTurn>>) {
   const { org, owner } = f.people;
   await sql.query(
-    "insert into outbound_webhook_endpoints(org_id,url,secret_enc) values($1,'https://receiver.example/events',$2)",
+    "insert into outbound_webhook_endpoints(org_id,url,secret_enc,event_types) values($1,'https://receiver.example/events',$2,array['turn.finished'])",
     [org, await encryptSecret("fixture", ENCRYPTION_KEY)],
   );
-  await turn.expire(false);
-  await sql.query("update jobs set attempts=8 where sandbox_id=$1 and kind='turn_dispatch'", [input.id]);
-  if (conflict) await sql.query("update sandboxes set conversation_ids=array['other'] where id=$1", [input.id]);
-  await f.deliverDroppedReply();
-  await turn.finish();
   const sent: unknown[] = [];
   const worker = createOutboundWebhooks(sql, ENCRYPTION_KEY, "https://armada.example", {
     now: () => Date.UTC(2099, 1, 1),
@@ -1507,6 +1495,25 @@ test.each([
     expect(await store.complete(job, owner, result)).toBeTrue();
     return job.id;
   };
+  return { attempt, sent };
+}
+
+test.each([
+  ["exhaustion", true],
+  ["exhaustion", false],
+  ["cancellation", true],
+  ["cancellation", false],
+] as const)("webhook retry across %s keeps identity, conflict=%s", async (action, conflict) => {
+  await using resources = new AsyncDisposableStack();
+  const turn = await lostRuntimeTurn(resources, "modal", true, false, true);
+  const { sql, f, input } = turn;
+  const { org, owner } = f.people;
+  const { attempt, sent } = await webhookRetry(turn);
+  await turn.expire(false);
+  await sql.query("update jobs set attempts=8 where sandbox_id=$1 and kind='turn_dispatch'", [input.id]);
+  if (conflict) await sql.query("update sandboxes set conversation_ids=array['other'] where id=$1", [input.id]);
+  await f.deliverDroppedReply();
+  await turn.finish();
   expect(await turn.receipt()).toMatchObject([{ state: "dispatching", published: false }]);
   const before = await deliveryIds(sql, org, owner);
   const id = await attempt();
@@ -1531,6 +1538,77 @@ test.each([
     expect(await deliveryIds(sql, org, owner)).toContain(promptId);
   }
 });
+
+test.each(["rebind", "conflicting conversation", "missing version", "valid"] as const)(
+  "webhook retry after confirmed stop preserves identity for %s",
+  async (scenario) => {
+    await using resources = new AsyncDisposableStack();
+    const turn = await lostRuntimeTurn(resources, "boat", true, false, true);
+    const { sql, f, input, queue } = turn;
+    const { org, owner } = f.people;
+    const { attempt, sent } = await webhookRetry(turn);
+    await turn.expire(false);
+    await f.deliverDroppedReply(async (reply) => {
+      const body = reply.body as { version?: number; result: { conversationId: string } };
+      if (scenario === "conflicting conversation") body.result.conversationId = "other";
+      if (scenario === "missing version") delete body.version;
+      await f.bridge.complete(f.active.runtimeToken, f.active.epoch, reply);
+    });
+    await turn.finish();
+    const valid = scenario === "valid" || scenario === "rebind";
+    const native = turn.accepted.native_prompt_id;
+    const promptId = valid ? input.request_id : native;
+    expect(await turn.receipt()).toMatchObject([{ state: "dispatching", native_prompt_id: native, published: false }]);
+    expect(await deliveryIds(sql, org, owner)).toEqual([promptId]);
+    const id = await attempt();
+    if (scenario === "rebind") {
+      await queue.cancelQueued(f.caller, input.id);
+      await turn.observe();
+      await ownerStop(turn);
+      await sql.transaction!((tx) => settleBoatStop(tx, input.id, 2, null, new Date()));
+    } else {
+      await turn.observe(true);
+      await turn.run();
+    }
+    const reason = scenario === "rebind" ? "Queued prompt was cancelled." : "Dispatch cancelled by confirmed stop.";
+    expect(
+      (
+        await sql.query("select state,dispatch_generation,failure_reason from account_turn_queue where request_id=$1", [
+          input.request_id,
+        ])
+      ).rows,
+    ).toEqual([{ state: "failed", dispatch_generation: null, failure_reason: reason }]);
+    if (scenario === "rebind") {
+      const binding = { credentialId: f.account.id, credentialVersion: f.account.version + 1 };
+      await sql.query("update credentials set value_enc=$2 where id=$1", [
+        f.account.id,
+        await encryptSecret("rotated", ENCRYPTION_KEY),
+      ]);
+      const bind = createSandboxAccountChange(sql, {
+        resolve: async () => ({ binding, env: {}, secrets: [], codexAuthJson: true }),
+      });
+      expect(await bind(f.caller, { id: input.id, credentialId: f.account.id })).toMatchObject({
+        ...binding,
+        status: "bound",
+      });
+    }
+    expect(await attempt()).toBe(id);
+    const listing = await deliveryIds(sql, org, owner);
+    expect(await pruneRuntimeCommandsBatch(sql, [input.id], 5000, ENCRYPTION_KEY)).toBeGreaterThan(0);
+    expect({ sent, listing, pruned: await deliveryIds(sql, org, owner) }).toMatchObject({
+      sent: [
+        { id, promptId },
+        { id, promptId },
+      ],
+      listing: [promptId],
+      pruned: [promptId],
+    });
+    expect(await queue.status(f.caller, input.id, input.request_id)).toMatchObject({ failed: true, message: reason });
+    expect(
+      (await sql.query("select native_prompt_id from account_turn_queue where request_id=$1", [input.request_id])).rows,
+    ).toEqual([{ native_prompt_id: valid ? native : null }]);
+  },
+);
 
 async function drainingWriter(resources: AsyncDisposableStack, initial: boolean) {
   const turn = await lostRuntimeTurn(resources, "modal", initial, false, true);

@@ -127,8 +127,10 @@ export const DISPATCH_ABANDONED = `((q.dispatch_until is null or q.dispatch_unti
 export const CANCELLED_TURN_MESSAGE = "Queued prompt was cancelled.";
 export const UNCERTAIN_DISPATCH_MESSAGE = "Dispatch outcome uncertain; inspect sandbox history before resending.";
 
+const CONFIRMED_STOP_MESSAGE = "Dispatch cancelled by confirmed stop.";
+
 export const UNPUBLISHED_FOLLOWUP = `(q.state='dispatching' or (q.state='failed'
-  and q.failure_reason in ('${UNCERTAIN_DISPATCH_MESSAGE}','${CANCELLED_TURN_MESSAGE}')))
+  and q.failure_reason in ('${UNCERTAIN_DISPATCH_MESSAGE}','${CANCELLED_TURN_MESSAGE}','${CONFIRMED_STOP_MESSAGE}')))
   and q.result_enc is null and q.native_prompt_id is not null`;
 export const FOLLOWUP_COMMAND = `c.sandbox_id=q.sandbox_id
   and c.request_id in ('follow_'||q.request_id::text,'docker_prompt_'||q.request_id::text)`;
@@ -162,7 +164,7 @@ export async function failTurnReceipt(tx: Sql, sandboxId: string, requestId: str
   await tx.query(
     `update public.account_turn_queue q set state='failed', failure_reason=case
        when $3 then '${UNCERTAIN_DISPATCH_MESSAGE}'
-       when q.state='dispatching' then 'Dispatch cancelled by confirmed stop.'
+       when q.state='dispatching' then '${CONFIRMED_STOP_MESSAGE}'
        when ${QUEUED_DISPATCH_EVIDENCE}
          then 'Queued receipt already has dispatch evidence; inspect sandbox history before resending.'
        else 'Queued prompt cannot start: sandbox stopped, deleted, expired, or stopping.' end,

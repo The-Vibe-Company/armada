@@ -130,9 +130,17 @@ export type CommandEvidence = Pick<CommandEntry, "sandbox_id" | "request_id"> & 
   conversation_ids: string[];
 };
 
-export function commandEvidence(purpose: "dispatch" | "projection") {
+export function commandEvidence(purpose: "dispatch" | "projection" | "history") {
+  // A stopped sandbox can rebind after releasing dispatch. Only delivery history
+  // and its retention decision can use the previous generation's binding.
+  const binding = "q.account_id=s.credential_id and q.credential_version=s.credential_version";
+  const authority =
+    purpose === "history"
+      ? `((${binding}) or (q.dispatch_generation is null and s.stopped_at is not null
+        and e.lifecycle_generation<s.lifecycle_generation))`
+      : binding;
   const generation =
-    purpose === "projection"
+    purpose !== "dispatch"
       ? `e.lifecycle_generation<=s.lifecycle_generation and (
            q.dispatch_generation=e.lifecycle_generation or
            (q.dispatch_generation is null and (s.stopped_at is not null or
@@ -155,7 +163,7 @@ export function commandEvidence(purpose: "dispatch" | "projection") {
     from public.runtime_enrolments e
     join public.runtime_commands c on c.sandbox_id=e.sandbox_id and c.epoch=e.epoch
     where e.sandbox_id=s.id and ${RUNTIME_LANE}
-      and q.account_id=s.credential_id and q.credential_version=s.credential_version
+      and ${authority}
       and q.org_id=s.org_id and q.owner_id=s.owner_id and ${generation}
       and c.request_id in ('docker_prompt_'||q.request_id::text,'follow_'||q.request_id::text)
     limit 1`;

@@ -1,6 +1,6 @@
 import type { Sql } from "@armada/core";
 import { discardRejectedAliases, FOLLOWUP_COMMAND, UNPUBLISHED_FOLLOWUP } from "./account-turn-recovery.ts";
-import { LATE_PROOF, type PromptMapping, validatedNativeId } from "./queued-prompt-ids.ts";
+import { DELIVERY_PROOF, type PromptMapping, validatedNativeId } from "./queued-prompt-ids.ts";
 
 export async function pruneRuntimeEventsBatch(sql: Sql, sandboxIds: readonly string[], limit = 5000) {
   if (!sandboxIds.length) return 0;
@@ -47,7 +47,7 @@ export async function pruneRuntimeCommandsBatch(sql: Sql, sandboxIds: readonly s
          select q.sandbox_id,q.request_id,q.native_prompt_id,proof.*
          from deleted c join public.account_turn_queue q on ${FOLLOWUP_COMMAND}
          join public.sandboxes s on s.id=q.sandbox_id
-         ${LATE_PROOF}
+         ${DELIVERY_PROOF}
          where ${UNPUBLISHED_FOLLOWUP}
        )
        select totals.deleted,m.* from (select count(*)::int as deleted from deleted) totals

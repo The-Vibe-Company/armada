@@ -7,7 +7,7 @@ import { decryptSecret, encryptSecret, type Sql } from "@armada/core/server";
 import type { CallerResult } from "./caller.ts";
 import type { Route } from "./http.ts";
 import type { Job, JobResult } from "./jobs/runner.ts";
-import { LATE_PROOF, type PromptMapping, queuedPromptAliases, validatedNativeId } from "./queued-prompt-ids.ts";
+import { DELIVERY_PROOF, type PromptMapping, queuedPromptAliases, validatedNativeId } from "./queued-prompt-ids.ts";
 import { recordTriggerAdmission } from "./request-observability.ts";
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -151,7 +151,7 @@ export function createOutboundWebhooks(
     const receipts = await sql.query<PromptMapping>(
       `select q.sandbox_id::text as sandbox_id,q.request_id,q.native_prompt_id,q.result_enc,proof.*
        from public.account_turn_queue q join public.sandboxes s on s.id=q.sandbox_id
-       ${LATE_PROOF}
+       ${DELIVERY_PROOF}
        where q.sandbox_id = any($1::uuid[]) and (q.native_prompt_id is not null or q.result_enc is not null) order by q.sequence`,
       [sandboxIds],
     );

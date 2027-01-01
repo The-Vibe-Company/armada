@@ -11,10 +11,15 @@ export type PromptMapping = CommandEvidence & {
 const LATE_FOLLOWUP = `${UNPUBLISHED_FOLLOWUP}
   and exists(select 1 from public.runtime_commands c where ${FOLLOWUP_COMMAND})`;
 
-export const LATE_PROOF = `left join lateral (
+function lateProof(purpose: "projection" | "history") {
+  return `left join lateral (
    select true as late_followup, evidence.* from (select 1 where ${LATE_FOLLOWUP}) candidate
-   left join lateral (${commandEvidence("projection")}) evidence on true
+   left join lateral (${commandEvidence(purpose)}) evidence on true
  ) proof on true`;
+}
+
+export const LATE_PROOF = lateProof("projection");
+export const DELIVERY_PROOF = lateProof("history");
 
 export async function validatedNativeId(
   row: PromptMapping,
