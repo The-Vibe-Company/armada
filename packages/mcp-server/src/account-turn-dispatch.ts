@@ -17,6 +17,7 @@ import { type createTurnExecutor, requireSendResult } from "./account-turn-execu
 import { type CommandEntry, publishAccountTurnReceipt, publishCommand } from "./account-turn-receipt.ts";
 import {
   ACCEPTED_RUNTIME_RESUME,
+  CANCELLED_TURN_MESSAGE,
   DISPATCH_ABANDONED,
   failTurnReceipt,
   lockTurnReceiptWrites,
@@ -44,6 +45,7 @@ import type { RuntimeFollowupInput } from "./runtime-followup.ts";
 import type { RuntimeTurnClaim } from "./runtime-resume.ts";
 import { boundedSandboxCall } from "./sandbox-call.ts";
 import { refuseConversationSelector, SINGLE_CONVERSATION_GUIDANCE } from "./sandbox-conversation.ts";
+import { restoreFirstConversation } from "./sandbox-lifecycle.ts";
 import { ResumeTurnDeferred, ToolError } from "./tool-error.ts";
 import { runtimeWakes, SANDBOX_ADMISSION_WAKE } from "./wake-bus.ts";
 
@@ -135,6 +137,47 @@ async function settleCommand(tx: Sql, entry: AdmissionEntry, key: string) {
   const receipt = await commandOutcome(tx, entry, key);
   if (!receipt) return false;
   return publishCommand(tx, entry, key, receipt);
+}
+
+async function settleFailedTurns(tx: Sql, sandboxId: string, generation: string, key: string) {
+  const { rows } = await tx.query<CommandEntry & { failure_reason: string }>(
+    `select q.sandbox_id,q.request_id,q.dispatch_generation::text,q.failure_reason
+     from public.account_turn_queue q
+     where q.sandbox_id=$1 and q.dispatch_generation=$2 and q.state='failed'
+       and q.failure_reason in ($3,$4) and q.result_enc is null
+     order by q.sequence for update`,
+    [sandboxId, generation, UNCERTAIN_DISPATCH_MESSAGE, CANCELLED_TURN_MESSAGE],
+  );
+  for (const turn of rows) {
+    const receipt = await commandOutcome(tx, turn, key, true);
+    if (!receipt) continue;
+    if (turn.failure_reason === UNCERTAIN_DISPATCH_MESSAGE || receipt === "busy") {
+      await publishCommand(tx, turn, key, receipt, true);
+    } else if (receipt.runtime?.kind === "armada") {
+      await restoreFirstConversation(
+        tx,
+        sandboxId,
+        turn.request_id,
+        receipt.runtime.epoch,
+        receipt.promptId,
+        receipt.conversationId,
+      );
+      await tx.query(
+        `with settled as (
+           update public.account_turn_queue q set dispatch_generation=null,dispatch_until=null
+           where q.sandbox_id=$1 and q.request_id=$2 and q.dispatch_generation=$3 and q.native_prompt_id=$4
+             and exists(select 1 from public.runtime_idle_turns t
+               where t.sandbox_id=q.sandbox_id and t.prompt_id=q.native_prompt_id and t.settled)
+           returning sandbox_id,account_id)
+         delete from public.account_agent_reservations r using settled a
+         where r.sandbox_id=a.sandbox_id and r.account_id=a.account_id
+           and not exists(select 1 from public.account_turn_queue other
+             where other.sandbox_id=a.sandbox_id and other.state='dispatching')`,
+        [sandboxId, turn.request_id, generation, receipt.promptId],
+      );
+    }
+  }
+  return rows.length > 0;
 }
 
 async function admitAccountTurn(
@@ -261,6 +304,10 @@ async function admitAccountTurn(
         }
       }
       if (recovering && !valid.rows[0]!.runtime) return null;
+      if (!recovering && key && valid.rows[0]!.runtime && valid.rows[0]!.status !== "stopped") {
+        const inspected = await settleFailedTurns(tx, candidate.sandbox_id, live.generation, key);
+        if (inspected && !(await claim.canDispatch(tx))) throw new TurnAdmissionLeaseLost();
+      }
       const busy = await tx.query(
         `select 1 from public.account_turn_queue where sandbox_id=$1 and state='dispatching'
      union all select 1 from public.sandboxes s where s.id=$1 and (s.reconcile_lease_until>now() or s.activity_lease_id is not null
@@ -386,7 +433,7 @@ export function createTurnDispatchJob(
             const {
               rows: [turn],
             } = await tx.query<CommandEntry & { state: string }>(
-              `select q.sandbox_id,q.request_id,q.input_enc,q.dispatch_generation::text,q.state
+              `select q.sandbox_id,q.request_id,q.dispatch_generation::text,q.state
                from public.account_turn_queue q join public.jobs j
                  on j.sandbox_id=q.sandbox_id and j.org_id=q.org_id and j.kind='turn_dispatch'
                  and j.idem_key::jsonb->>5=q.request_id::text

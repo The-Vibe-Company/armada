@@ -124,6 +124,7 @@ export const DISPATCH_ABANDONED = `((q.dispatch_until is null or q.dispatch_unti
   and (s.status in ('ready','running') or (s.status='stopped' and s.lifecycle_generation=q.queued_generation))
   and s.lifecycle_generation=q.dispatch_generation
   and s.activity_lease_id is null and not ${QUEUED_DISPATCH_EVIDENCE})`;
+export const CANCELLED_TURN_MESSAGE = "Queued prompt was cancelled.";
 export const UNCERTAIN_DISPATCH_MESSAGE = "Dispatch outcome uncertain; inspect sandbox history before resending.";
 
 const TURN_LIFECYCLE_CANCELLED = `(s.deleted_at is not null or s.expires_at <= now()

@@ -27,6 +27,7 @@ import {
 } from "@armada/core/server";
 import { RELEASE_UPDATED_SANDBOX_RESERVATIONS, releaseAccountCapacity } from "./account-capacity.ts";
 import { REFUSE_STOPPED_SANDBOX_TURNS } from "./account-turn-queue-sql.ts";
+import { CANCELLED_TURN_MESSAGE } from "./account-turn-recovery.ts";
 import type { ServerSandboxPatch } from "./data.ts";
 import { DataError } from "./data-error.ts";
 import { isDockerPromptRefusal } from "./docker-prompt-refusal.ts";
@@ -214,7 +215,8 @@ export async function restoreFirstConversation(
      join public.runtime_enrolments e on e.sandbox_id=q.sandbox_id and e.lifecycle_generation=q.dispatch_generation
      join public.runtime_commands c on c.sandbox_id=e.sandbox_id and c.epoch=e.epoch
      where s.id=$1 and cardinality(s.conversation_ids)=0 and s.task_prompt_id is null
-       and q.sandbox_id=s.id and q.request_id=$2::uuid and q.state='admitted'
+       and q.sandbox_id=s.id and q.request_id=$2::uuid
+       and (q.state='admitted' or (q.state='failed' and q.failure_reason='${CANCELLED_TURN_MESSAGE}'))
        and q.org_id=s.org_id and q.owner_id=s.owner_id and q.dispatch_generation=s.lifecycle_generation
        and q.account_id=s.credential_id and q.credential_version=s.credential_version
        and e.epoch=$3 and ((c.request_id='follow_'||q.request_id::text and $5='first_'||q.request_id::text)

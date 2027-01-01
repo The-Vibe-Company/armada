@@ -1,11 +1,11 @@
 import type { SendResult } from "@armada/core/contract";
 import { ACCOUNT_WORKING_PREDICATE, encryptSecret, type Sql } from "@armada/core/server";
+import { CANCELLED_TURN_MESSAGE } from "./account-turn-recovery.ts";
 import { releaseRefusedActivity, restoreFirstConversation } from "./sandbox-lifecycle.ts";
 
 export type CommandEntry = {
   sandbox_id: string;
   request_id: string;
-  input_enc: Uint8Array<ArrayBuffer>;
   dispatch_generation: string | null;
 };
 
@@ -21,7 +21,8 @@ export async function publishCommand(
     await releaseRefusedActivity(tx, entry.sandbox_id, entry.dispatch_generation, entry.request_id);
     await tx.query(
       `with refused as (update public.account_turn_queue set state='failed',dispatch_until=null,dispatch_generation=null,
-         failure_reason='Conversation busy. Wait for the current prompt to finish before resending.'
+         failure_reason=case when failure_reason='${CANCELLED_TURN_MESSAGE}' then failure_reason
+           else 'Conversation busy. Wait for the current prompt to finish before resending.' end
          where sandbox_id=$1 and request_id=$2 and state=$4 and dispatch_generation=$3
          returning sandbox_id,account_id)
        delete from public.account_agent_reservations r using refused q

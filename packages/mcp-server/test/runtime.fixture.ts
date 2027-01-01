@@ -148,7 +148,8 @@ export async function runtimeFixture(
   );
   const starts: (string | undefined)[] = [];
   const mcpSnapshots: (import("@armada/agent-runtime").McpConfiguration | undefined)[] = [];
-  let dropped: (() => Promise<unknown>) | undefined;
+  type Reply = { epoch: string; requestId: string; status: number; body: unknown };
+  let dropped: Reply | undefined;
   let dropReplyFor: RunnerRequest["op"] | undefined;
   let eventsBeforePromptReply = false;
   let lost = false,
@@ -245,13 +246,7 @@ export async function runtimeFixture(
       }
       if (dropReplyFor === command.op) {
         dropReplyFor = undefined;
-        dropped = () =>
-          bridge.complete(active.runtimeToken, active.epoch, {
-            epoch: active.epoch,
-            requestId: command.requestId,
-            status: reply.status,
-            body: responseBody,
-          });
+        dropped = { epoch: active.epoch, requestId: command.requestId, status: reply.status, body: responseBody };
         throw Error("Guest reply lost before completion");
       }
       const replyAuthority: typeof authority = {
@@ -443,9 +438,9 @@ export async function runtimeFixture(
     deliverPromptEventsBeforeReply() {
       eventsBeforePromptReply = true;
     },
-    deliverDroppedReply() {
+    deliverDroppedReply(persist?: (reply: Reply) => Promise<unknown>) {
       if (!dropped) throw Error("Missing dropped reply");
-      return dropped();
+      return persist ? persist(dropped) : bridge.complete(active.runtimeToken, active.epoch, dropped);
     },
     dropReplyOnce(op: RunnerRequest["op"]) {
       dropReplyFor = op;
