@@ -1,7 +1,7 @@
 import { expect, spyOn, test } from "bun:test";
 import { buildDurableActorEnv, parseDurableActorConfiguration } from "@armada/agent-runtime";
 import { sha256Hex } from "@armada/auth";
-import { HARNESSES } from "@armada/core";
+import { HARNESSES, MODEL_CATALOG } from "@armada/core";
 import {
   DEFAULT_DURABLE_STATE_DIR,
   modalLaunchReceipt,
@@ -2385,7 +2385,21 @@ test("an interrupted placement read leaves the same launch recoverable and a rep
   expect(await createLaunchResolver(f.sql, f.store, adapters)(next, context)).toBe(ordinary);
 });
 
-test.each(["ack", "refusal", "expiry", "key", "intent"])("ordinary %s stop of an enrolled Modal actor", actorStop);
+test.each([
+  "ack",
+  "refusal",
+  "expiry",
+  "template",
+  "key",
+  "intent",
+  "request",
+  "source",
+  "stopping",
+  "stopped",
+  "allocation",
+  "takeover",
+  "settlement",
+])("ordinary %s stop of an enrolled Modal actor", actorStop);
 async function actorStop(mode: string) {
   const initial = await modalAdmissionFixture();
   const { sql, db, people, store: jobs } = initial;
@@ -2410,12 +2424,41 @@ async function actorStop(mode: string) {
       body: JSON.stringify(body),
     });
   const path = ops.create.route.path;
+  const goldenId = initial.input.sandbox.goldenId;
+  const templateId = crypto.randomUUID();
+  if (mode === "template") {
+    const { defaultModel, defaultReasoningEffort } = MODEL_CATALOG.codex;
+    await db.query(
+      `with template as (
+        insert into launch_templates(id,org_id,owner_id,scope,name,current_revision)
+        values($1,$2,$3,'personal','actor',1) returning id)
+       insert into launch_template_revisions(template_id,revision,definition,digest,created_by)
+       select id,1,$4::jsonb,$5,$3 from template`,
+      [
+        templateId,
+        people.org,
+        people.owner,
+        JSON.stringify({
+          provider: "modal",
+          harness: "codex",
+          model: defaultModel,
+          reasoningEffort: defaultReasoningEffort,
+          skills: [],
+          connections: [],
+          variables: [],
+          goldenId,
+          goldenBinding: { workspace: "workspace", environment: "main", appId: "ap-test" },
+        }),
+        hash(templateId),
+      ],
+    );
+  }
   const created = await route(
     post(path, {
       externalRef: "ordinary-stop",
       provider: "modal",
       entrypoint: ["/app/actor.mjs"],
-      goldenId: initial.input.sandbox.goldenId,
+      ...(mode === "template" ? { templateId, templateRevision: 1 } : { goldenId }),
       stateDir: "/data/actor",
       idleTimeoutSeconds: 90,
     }),
@@ -2464,13 +2507,15 @@ async function actorStop(mode: string) {
     const caller: Caller = { via: "service", userId: people.owner, orgs: [{ orgId: people.org, role: "member" }] };
     return serving(host.provider, (await control.data(caller).sandboxes.get(id))!, caller, host.captureRuntimeWork);
   };
+  const dispute = mode === "allocation" || mode === "takeover";
+  const checkpoint = mode === "ack" || dispute;
   if (mode === "expiry") {
     await db.query("update sandboxes set expires_at=now()-interval '1 second', reconcile_after=now() where id=$1", [
       id,
     ]);
     expect(await createSandboxLifecycle(sql, resolve).reconcileOne(signal)).toBe(true);
   } else {
-    if (mode === "ack")
+    if (checkpoint)
       await db.query(
         "insert into runtime_checkpoints(sandbox_id,epoch,request_id,watermark,completed_at) select sandbox_id,epoch,$2,0,now() from runtime_enrolments where sandbox_id=$1",
         [id, crypto.randomUUID()],
@@ -2480,10 +2525,9 @@ async function actorStop(mode: string) {
       ...handlerOptions,
       ...control,
       providers: { resolve },
-      runtimeStopCheckpoint:
-        mode === "ack"
-          ? createRuntimeStopCheckpoint(sql, createRuntimeCheckpoint(sql, key, commands))
-          : () => Promise.reject(new RuntimeCheckpointRejected()),
+      runtimeStopCheckpoint: checkpoint
+        ? createRuntimeStopCheckpoint(sql, createRuntimeCheckpoint(sql, key, commands))
+        : () => Promise.reject(new RuntimeCheckpointRejected()),
     });
     expect(response?.status).toBe(200);
   }
@@ -2510,36 +2554,109 @@ async function actorStop(mode: string) {
       wrong,
     ]);
   }
+  if (mode === "request") await db.query("update modal_machines set request_key='other' where id='physical'");
+  if (mode === "source") await db.query("update durable_agents set golden_id=null where id=$1", [actor.id]);
+  if (mode === "stopping" || mode === "stopped")
+    await db.query(
+      `update jobs set outcome=jsonb_set(outcome,'{modal_machine,entry}',
+        outcome#>'{modal_machine,entry}' || jsonb_build_object('phase',$1::text,'retain',true)) where kind='launch'`,
+      [mode],
+    );
+  let captures = 0;
+  let resolutions = 0;
   let interrupted = false;
   const stopProvider = async () => {
     const provider = (await resolve()) as ModalProvider;
-    if ((mode !== "ack" && mode !== "expiry") || interrupted) return provider;
+    resolutions++;
+    if (dispute) {
+      delete provider.listOutputEntries;
+      provider.readOutputs = async () => {
+        captures++;
+        return [{ name: "last.txt", bytes: new Uint8Array([42]) }];
+      };
+    }
+    if ((!checkpoint && mode !== "expiry") || interrupted) return provider;
     const original = provider.runtimeStopMachine.bind(provider);
     provider.runtimeStopMachine = async (input) => {
       const target = await original(input);
-      target.machine.stop = async () => {
+      const dispatch = target.machine.stop;
+      target.machine.stop = async (request) => {
+        if (mode === "takeover") await dispatch(request);
         interrupted = true;
         await db.query("update jobs set lease_until='-infinity' where kind='stop'");
-        throw Error("Lost lease after capture");
+        throw Error("Lost stop lease");
       };
       return target;
     };
     return provider;
   };
   const stop = createStopJob(sql, key, undefined, Date.now, stopProvider, undefined, undefined, workers.stop);
-  await step(createJobsRunner(jobs, { stop }));
-  if (mode === "key" || mode === "intent") {
+  if (mode === "settlement") {
+    const worker = crypto.randomUUID();
+    const job = (await jobs.claim("stop", worker, 30, 1))!;
+    const result = await stop.run(job, {
+      signal,
+      canDispatch: async (tx) => (await jobs.inspect(job, worker, tx)) === "dispatch",
+      handoffGeneration: (handoff) => jobs.handoffGeneration(job, worker, handoff),
+    });
+    expect(result.status).toBe("done");
+    await db.query("update modal_machines set request_key='replacement' where id='physical'");
+    await expect(jobs.complete(job, worker, result)).rejects.toThrow("Stop settlement target changed.");
+    expect((await db.query("select stopped_at from sandboxes where id=$1", [id])).rows).toEqual([{ stopped_at: null }]);
+    expect((await db.query("select id from jobs where kind='outputs_capture'")).rows).toBeEmpty();
+    await db.query("update modal_machines set request_key=$1 where id='physical'", [id]);
+    expect(await jobs.complete(job, worker, result)).toBe(true);
+  } else await step(createJobsRunner(jobs, { stop }));
+  if (["key", "intent", "request", "source", "stopping", "stopped"].includes(mode)) {
     expect(launch.cleanupEffects().terminations).toBe(0);
-    expect((await db.query("select id from jobs where kind='stop' and state='done'")).rows).toBeEmpty();
+    expect(resolutions).toBe(0);
+    expect((await db.query("select state from jobs where kind='stop'")).rows).toEqual([{ state: "failed" }]);
     return;
   }
-  if (mode !== "refusal") {
+  if (checkpoint || mode === "expiry") {
     expect(interrupted).toBe(true);
     expect((await db.query("select id from jobs where kind='stop' and outcome ? 'output'")).rows).toHaveLength(1);
+    if (dispute) {
+      const takeover = mode === "takeover";
+      expect(launch.cleanupEffects().terminations).toBe(takeover ? 1 : 0);
+      const replace = (restore: boolean) =>
+        takeover
+          ? db.query(
+              "update modal_machines set record=jsonb_set(record,'{physicalId}',to_jsonb($1::text)) where id='physical'",
+              [restore ? "physical" : "replacement"],
+            )
+          : db.query("update jobs set id=$1 where kind='launch'", [restore ? launch.jobId : crypto.randomUUID()]);
+      await replace(false);
+      await step(createJobsRunner(jobs, { stop }));
+      expect(
+        (
+          await db.query(
+            `select j.state,j.outcome,s.stopped_at from jobs j join sandboxes s on s.id=j.sandbox_id where j.kind='stop'`,
+          )
+        ).rows,
+      ).toMatchObject([
+        {
+          state: "queued",
+          stopped_at: null,
+          outcome: {
+            modal_capture_complete: true,
+            modal_physical: { machineId: "physical", generation: 1 },
+            output: { inline: [{ name: "last.txt" }] },
+          },
+        },
+      ]);
+      expect(resolutions).toBe(1);
+      expect(launch.cleanupEffects().terminations).toBe(takeover ? 1 : 0);
+      expect(launch.retentionEffects().checkpoints).toBe(takeover ? 1 : 0);
+      expect((await db.query("select id from jobs where kind='outputs_capture'")).rows).toBeEmpty();
+      await replace(true);
+      await db.query("update jobs set run_after='-infinity' where kind='stop'");
+    }
     await step(createJobsRunner(jobs, { stop }));
   }
+  if (dispute) expect(captures).toBe(1);
   expect(launch.cleanupEffects().terminations).toBe(1);
-  expect(launch.retentionEffects().checkpoints).toBe(mode === "ack" ? 1 : 0);
+  expect(launch.retentionEffects().checkpoints).toBe(checkpoint ? 1 : 0);
   expect(
     (await db.query("select status,stopped_at is not null as exited from sandboxes where id=$1", [id])).rows,
   ).toEqual([{ status: "stopped", exited: true }]);
