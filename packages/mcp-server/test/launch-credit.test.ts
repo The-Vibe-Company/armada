@@ -1,9 +1,11 @@
 import { expect, test } from "bun:test";
+import { PROTOCOL_VERSION } from "@armada/agent-runtime";
 import { sha256Hex } from "@armada/auth";
 import { HARNESSES } from "@armada/core";
 import { modalLaunchReceipt } from "@armada/core/contract";
-import { createSqlVaultStore, resolveBoatKey } from "@armada/core/server";
+import { createSqlVaultStore, resolveBoatKey, type Sql } from "@armada/core/server";
 import type { ModalMachineOptions } from "@armada/provider-modal";
+import { createAccountTurnQueue } from "../src/account-turn-queue.ts";
 import { createSqlData } from "../src/data.ts";
 import { createLaunchJob } from "../src/jobs/launch.ts";
 import {
@@ -177,6 +179,84 @@ async function run(jobs: ReturnType<typeof createJobsStore>, handlers: Record<st
   await runner.reconcileOne(new AbortController().signal);
   await runner.drain();
 }
+function traceTransactions(
+  sql: Sql,
+  observe: (tx: Sql, statement: string, params: unknown[], rows: unknown[]) => Promise<void>,
+) {
+  return {
+    ...sql,
+    transaction: (work) =>
+      sql.transaction!((tx) =>
+        work({
+          async query<T>(statement: string, params: unknown[] = []) {
+            const result = await tx.query<T>(statement, params);
+            await observe(tx, statement, params, result.rows);
+            return result;
+          },
+        }),
+      ),
+  } satisfies Sql;
+}
+
+function exchange(sql: Sql, ticket: string, protocol = String(PROTOCOL_VERSION)) {
+  return createRuntimeEnrolments(sql, key).route(
+    new Request("https://armada.invalid/api/runtime/enrol", {
+      method: "POST",
+      headers: { authorization: `Bearer ${ticket}`, "x-armada-runtime-protocol": protocol },
+    }),
+  );
+}
+
+// WARNING: PGlite has one connection. Replay the conflict only for the row actually locked by queue admission.
+async function queueContender(
+  sql: Sql,
+  caller: Awaited<ReturnType<typeof setup>>["caller"],
+  id: string,
+  account: string,
+) {
+  const other = crypto.randomUUID();
+  await sql.query(
+    `insert into sandboxes(id,golden_id,org_id,owner_id,provider,provider_sandbox_id,harness,status,runtime_transport,credential_id,credential_version)
+     select $2,golden_id,org_id,owner_id,provider,'other',harness,'ready',runtime_transport,credential_id,credential_version
+     from sandboxes where id=$1`,
+    [id, other],
+  );
+  const locks: string[] = [];
+  const queue = createAccountTurnQueue(
+    traceTransactions(sql, async (_, q, params, rows) => {
+      if (!rows.length) return;
+      if (q.includes("for share of m")) locks.push("member");
+      if (q.includes("from public.credentials") && q.includes("for update") && params[0] === account)
+        locks.push("account");
+      if (q.includes("from public.sandboxes s") && q.includes("for update") && params[0] === other) locks.push("other");
+    }),
+    key,
+  );
+  expect(await queue.accept(caller, { id: other, prompt: "Queue another turn" })).toMatchObject({ status: "queued" });
+  expect(locks).toEqual(["member", "account", "other"]);
+
+  const order: string[] = [];
+  let held = true;
+  const observed = traceTransactions(sql, async (tx, q, params, rows) => {
+    if (!rows.length) return;
+    if (q.includes("for share of m")) order.push("member");
+
+    if (q.includes("as ticket_expiry")) order.push("ticket");
+    if (held && q.includes("for share of c")) {
+      if (q.includes("for share of c nowait")) throw Object.assign(Error("account busy"), { code: "55P03" });
+      if (params.includes(account)) {
+        const budget = await tx.query<{ value: string }>("select current_setting('lock_timeout') as value");
+        if (q.includes("from locked_account) is not null") && q.includes("then '750ms'"))
+          order.push(`account restored ${budget.rows[0]?.value}`);
+        held = false;
+      }
+    }
+    if (q.includes("for update of s")) order.push("sandbox");
+    if (q.includes("set epoch=epoch+1")) order.push("consume");
+  });
+  return { observed, order };
+}
+
 const successes = ["direct", "org"];
 const denied = ["legacy", "version", "membership"];
 const interrupted = ["after create"];
@@ -190,6 +270,7 @@ test.each([...successes, ...denied, ...interrupted, "at exchange"])(
       owner,
       userId,
       actor,
+      caller,
       store,
       binding,
       account,
@@ -228,6 +309,8 @@ test.each([...successes, ...denied, ...interrupted, "at exchange"])(
     if (scenario === "version") await invalidate();
     if (scenario === "membership") await db.query("delete from members where org_id=$1 and user_id=$2", [org, userId]);
     const effects: string[] = [];
+    const contention = successes.includes(scenario) ? await queueContender(sql, caller, id, account.id) : undefined;
+    const statuses: number[] = [];
     const enrolments = createRuntimeEnrolments(sql, key);
     let tags: Record<string, string> = {};
     const machine = {
@@ -254,6 +337,12 @@ test.each([...successes, ...denied, ...interrupted, "at exchange"])(
             if (capture) return 0;
             effects.push("bootstrap");
             if (scenario === "at exchange") await invalidate();
+            if (contention) {
+              const response = await exchange(contention.observed, ticket);
+              statuses.push(response!.status);
+              if (response!.ok) effects.push("enrolled");
+              return 0;
+            }
             await enrolments.enrol(ticket).then(
               () => effects.push("enrolled"),
               (error) => {
@@ -325,7 +414,17 @@ test.each([...successes, ...denied, ...interrupted, "at exchange"])(
       ).toEqual([{ status: "failed", exited: true }]);
       expect(await snapshotUsage(sql, prior!.id, prior!.version, 30)).toEqual([{ used: 0 }]);
     }
-    if (successes.includes(scenario)) {
+    if (contention) {
+      expect(statuses).toEqual([200]);
+      expect(contention.order).toEqual(["member", "account restored 0", "sandbox", "ticket", "consume"]);
+      expect(
+        (
+          await sql.query(
+            "select epoch::text, enrolment_hash is null and runtime_hash is not null as consumed from runtime_enrolments where sandbox_id=$1",
+            [id],
+          )
+        ).rows,
+      ).toEqual([{ epoch: "1", consumed: true }]);
       expect(effects).toEqual(["create", "bootstrap", "enrolled"]);
       expect(rows).toEqual([{ kind: "launch", state: "done" }]);
     } else if (scenario === "at exchange") expect(effects).toEqual(["create", "bootstrap", "denied"]);
@@ -392,4 +491,73 @@ test.each(successes)("Boat %s checks management authority through enrolment", as
   const launch = createLaunchJob(createLaunchResolver(sql, jobs, { boat: { ordinary } }));
   await run(jobs, { launch });
   expect(effects).toEqual(["create", "bootstrap", "enrolled"]);
+});
+
+test.each([
+  "rotation",
+  "replacement account",
+  "physical identity",
+  "ticket replacement",
+  "ticket expiry",
+  "account expiry",
+])("ordinary exchange refuses %s after planning", async (cut) => {
+  const { sql, id, userId, account } = await admit("modal", "org");
+  if (cut === "physical identity") await createJobsStore(sql, key).claim("launch", crypto.randomUUID(), 30, 1);
+  const { enrolmentToken } = await createRuntimeEnrolments(sql, key).issue({
+    sandboxId: id,
+    ownerId: userId,
+    configuration: {},
+  });
+  let changed = false;
+  const observed = traceTransactions(sql, async (tx, q, _, rows) => {
+    if (changed || !rows.length) return;
+    if (cut === "rotation" && q.includes("for share of m")) {
+      await tx.query("update credentials set value_enc=decode('00','hex') where id=$1 returning id", [account.id]);
+    } else if (cut === "account expiry" && q.includes("as ticket_expiry")) {
+      await tx.query("update credentials set expires_at='-infinity' where id=$1", [account.id]);
+    } else if (q.includes("for share of c")) {
+      if (cut === "replacement account") {
+        const replacement = await seedCreditAccount(tx, key, userId, "claude_oauth");
+        await tx.query("update sandboxes set credential_id=$2,credential_version=2 where id=$1", [id, replacement]);
+      } else if (cut === "physical identity") {
+        await tx.query(
+          `update jobs set outcome=coalesce(outcome,'{}'::jsonb)||'{"modal_machine":{"entry":{"operation":"create","phase":"allocated","machineId":"replacement"}}}'::jsonb where sandbox_id=$1 and kind='launch'`,
+          [id],
+        );
+        await tx.query("update sandboxes set provider_sandbox_id='replacement' where id=$1", [id]);
+      } else if (cut === "ticket replacement") {
+        await tx.query("update runtime_enrolments set enrolment_hash=repeat('b',64) where sandbox_id=$1", [id]);
+      } else if (cut === "ticket expiry") {
+        await tx.query("update runtime_enrolments set enrolment_expires_at='-infinity' where sandbox_id=$1", [id]);
+      } else return;
+    } else return;
+    changed = true;
+  });
+  expect((await exchange(observed, enrolmentToken))?.status).toBe(401);
+  expect(changed).toBe(true);
+  expect(
+    (
+      await sql.query(
+        `select s.status,r.epoch::text,r.runtime_hash from sandboxes s
+      join runtime_enrolments r on r.sandbox_id=s.id where s.id=$1`,
+        [id],
+      )
+    ).rows,
+  ).toEqual([{ status: "starting", epoch: "0", runtime_hash: null }]);
+});
+
+test("unsupported ordinary exchange leaves the account unlocked and ticket unspent", async () => {
+  const { sql, id, userId } = await admit("modal", "direct");
+  const { enrolmentToken } = await createRuntimeEnrolments(sql, key).issue({
+    sandboxId: id,
+    ownerId: userId,
+    configuration: {},
+  });
+  const locks: string[] = [];
+  const observed = traceTransactions(sql, async (_, q) => {
+    if (q.includes("for share of c")) locks.push("account");
+  });
+  expect((await exchange(observed, enrolmentToken, "0"))?.status).toBe(409);
+  expect(locks).toBeEmpty();
+  expect((await exchange(sql, enrolmentToken))?.status).toBe(200);
 });
