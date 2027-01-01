@@ -97,21 +97,15 @@ test("delivery logs translate queued native receipts to the public send identity
     JSON.stringify({ promptId: "native_prompt", privateText: "private_receipt" }),
     key,
   );
+  const payload = { sandboxId: "sandbox_id", promptId: "native_prompt", type: "turn.finished" };
+  const mapping = {
+    sandbox_id: "sandbox_id",
+    request_id: "public_request",
+    native_prompt_id: null,
+    result_enc: encrypted,
+  };
   const sql: Sql = {
-    query: async <T>() => ({
-      rows: [
-        {
-          delivery: {
-            id: "one",
-            payload: { sandboxId: "sandbox_id", promptId: "native_prompt", type: "turn.finished" },
-          },
-          sandbox_id: "sandbox_id",
-          request_id: "public_request",
-          native_prompt_id: null,
-          result_enc: encrypted,
-        },
-      ] as T[],
-    }),
+    query: async <T>() => ({ rows: [{ delivery: { id: "one", payload }, ...mapping }] as T[] }),
   };
   const route = createOutboundWebhooks(sql, key, "https://armada.example").route(async () => ({
     ok: true,
@@ -165,19 +159,15 @@ test("deliveries batch account_turn_queue in one query and POST rejects streams 
     query: async <T>(query: string, params?: unknown[]) => {
       expect(query).toContain("account_turn_queue");
       queueParams.push(params ?? []);
-      return {
-        rows: [
-          ["one", s1, "native_1"],
-          ["two", s1, "native_1"],
-          ["three", s2, "native_2"],
-        ].map(([id, sandboxId, promptId]) => ({
-          delivery: { id, payload: { sandboxId, promptId } },
-          sandbox_id: sandboxId,
-          request_id: sandboxId === s1 ? "pub_1" : "pub_2",
-          native_prompt_id: sandboxId === s1 ? promptId : null,
-          result_enc: sandboxId === s1 ? new Uint8Array([1]) : encrypted,
-        })) as T[],
-      };
+      const row = (id: string, sandboxId: string, promptId: string, request_id: string) => ({
+        delivery: { id, payload: { sandboxId, promptId } },
+        sandbox_id: sandboxId,
+        request_id,
+        native_prompt_id: sandboxId === s1 ? promptId : null,
+        result_enc: sandboxId === s1 ? new Uint8Array([1]) : encrypted,
+      });
+      const first = row("one", s1, "native_1", "pub_1");
+      return { rows: [first, row("two", s1, "native_1", "pub_1"), row("three", s2, "native_2", "pub_2")] as T[] };
     },
   };
   const route = createOutboundWebhooks(sql, key, "https://armada.example").route(async () => ({
