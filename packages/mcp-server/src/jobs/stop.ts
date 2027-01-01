@@ -43,6 +43,8 @@ export type BoundStopHandler = (job: Job, context: JobContext, binding: StopBind
 type StopDispute = Extract<Awaited<ReturnType<typeof resolveStopClaim>>, { disputed: boolean }>;
 type StopOperation = (...args: Parameters<BoundStopHandler>) => Promise<JobResult | StopDispute>;
 
+class ModalStopArchived extends Error {}
+
 class ModalStopDisputed extends Error {
   constructor(readonly dispute: StopDispute) {
     super("Modal stop evidence disputed.");
@@ -263,6 +265,18 @@ export function createStopJob(
     const retain = Boolean(checkpoint) || target.retention_required;
     const reconcileOnly = (retain && !checkpoint) || !(deadline > now()) || !(await context.canDispatch());
     let dispatched = false;
+    const checkArchive = (current: StopBinding | undefined) => {
+      if (
+        binding.ordinaryModal &&
+        binding.actor &&
+        binding.actor.status !== "archived" &&
+        current?.actor?.attached &&
+        current.actor.status === "archived" &&
+        current.actor.id === binding.actor.id &&
+        current.actor.generation === binding.actor.generation
+      )
+        throw new ModalStopArchived("Modal stop actor archived.");
+    };
     const write = async (work: (tx: Sql) => Promise<void>) => {
       const current = await withJobLease(sql, job, async (tx) => {
         context.signal.throwIfAborted();
@@ -271,6 +285,7 @@ export function createStopJob(
       });
       context.signal.throwIfAborted();
       if (current && "disputed" in current) throw new ModalStopDisputed(current);
+      checkArchive(current);
       if (!current || !sameStopTarget(binding, current) || current.resuming)
         throw new Error("Modal stop claim changed.");
       if (!current.ownerIsMember) throw new VaultError("forbidden", "Modal stop authority changed.");
@@ -327,6 +342,7 @@ export function createStopJob(
       }
       const current = await resolveStopClaim(sql, job, key);
       if (current && "disputed" in current) return current;
+      checkArchive(current);
       if (!current || !sameStopTarget(binding, current) || current.resuming) return retry;
       if (!current.ownerIsMember) return hold;
       if (!reconcileOnly && !(await context.canDispatch())) return retry;
@@ -353,6 +369,7 @@ export function createStopJob(
     } catch (error) {
       signal.throwIfAborted();
       // WARNING: The write callback also journals effects inside machine.stop. Those attempts stay charged.
+      if (!dispatched && error instanceof ModalStopArchived) return { ...retry, unattempted: true };
       if (!dispatched && error instanceof ModalStopDisputed) return error.dispute;
       if (
         (error instanceof VaultError &&
@@ -533,8 +550,14 @@ export function createStopJob(
   };
   const disputedStop = (job: Job, binding: StopDispute) => {
     const current = now();
-    if (binding.deadline > current)
-      return { status: "retry", after: new Date(current + 30_000), unattempted: true } satisfies JobResult;
+    if (binding.deadline > current) {
+      const slowRetry = 30_000;
+      const dispatchRetry = 1_000;
+      const checkpointBudget = 1_000;
+      const remainingAfterSlowRetry = binding.deadline - current - slowRetry;
+      const delay = remainingAfterSlowRetry >= dispatchRetry + checkpointBudget ? slowRetry : dispatchRetry;
+      return { status: "retry", after: new Date(current + delay), unattempted: true } satisfies JobResult;
+    }
     const hold = modalStopHold(binding.sandboxId, binding.generation);
     return {
       ...hold,
