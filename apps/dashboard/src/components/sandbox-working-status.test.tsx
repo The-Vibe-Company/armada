@@ -18,6 +18,7 @@ import {
   getChatDraft,
   setChatCache,
   setChatDraft,
+  warmChatCache,
 } from "@/lib/chat-cache";
 import { drivingFailureMessage, SEND_KEY_FIELD, STEER_NO_RUNNING_TURN } from "@/lib/composer";
 import * as dockerHosts from "@/lib/data/docker-hosts";
@@ -1269,6 +1270,95 @@ function replyEvent(promptId: string, at: number) {
     tools: [],
   } satisfies ChatEvent;
 }
+
+test("Warming chat preserves server time until a skewed client mounts", async () => {
+  const promptId = "current";
+  const server = 18000;
+  const prompt = { promptId, state: "running", rateLimit: modelRateLimit([waitEvent(promptId)], promptId, server) };
+  installDom(async (input) =>
+    String(input).endsWith("/history")
+      ? Response.json(
+          { status: "running", prompt, events: [], cursor: "latest", hasMore: false },
+          { headers: { Date: new Date(server).toUTCString() } },
+        )
+      : new Promise<Response>(() => {}),
+  );
+  let renderer!: ReactTestRenderer;
+  try {
+    setSystemTime(new Date(server + 5000));
+    await warmChatCache("org-1", replaySandbox);
+    setSystemTime(new Date(server + 6000));
+    await act(async () => {
+      renderer = mountChat(replaySandbox, "ready");
+    });
+    expect(JSON.stringify(renderer.toJSON())).toContain("retrying in 2 s");
+  } finally {
+    setSystemTime();
+    await act(async () => renderer?.unmount());
+  }
+});
+
+test.each([5000, -5000])("Dialout wait survives lost B with %i ms client clock skew", async (skew) => {
+  const { read, receipt, live, targets, cursors } = dockerReads();
+  const promptId = "44444444-4444-4444-8444-444444444444";
+  const server = 18000;
+  const advance = (elapsed: number) => setSystemTime(new Date(server + skew + elapsed));
+  live.prompt = { promptId, conversationId: "c1", state: "running", reason: null };
+  receipt.prompt = { ...live.prompt, rateLimit: modelRateLimit([waitEvent(promptId)], promptId, server) };
+  let lost = "";
+  const { documentEvents } = installDom(async (input, init) => {
+    if (String(input).endsWith("/sandbox/send")) {
+      lost = JSON.parse(String(init?.body)).request_id;
+      receipt.missing = true;
+      throw new TypeError("lost reply");
+    }
+    const response = await read(input, init);
+    if ((!lost || skew > 0) && String(input).includes("/api/sandboxes/"))
+      response.headers.set("Date", new Date(server).toUTCString());
+    return response;
+  });
+  installReplayAction("modal");
+  const streams = installChatStreams();
+  let renderer!: ReactTestRenderer;
+  const page = () => JSON.stringify(renderer.toJSON());
+  try {
+    advance(0);
+    await act(async () => {
+      renderer = mountChat(replaySandbox, "ready", router, (el) => (el.type === "form" ? {} : null));
+    });
+    await act(async () => streams[0]!.onopen!());
+    expect(page()).toContain("retrying in 3 s");
+    const { edit, send } = replayComposer(renderer);
+    await edit("Continue");
+    await send();
+    expect(lost).toMatch(/^[0-9a-f-]{36}$/);
+    advance(1500);
+    await act(async () => {
+      documentEvents.dispatchEvent(new Event("visibilitychange"));
+    });
+    expect(targets).toEqual([undefined, undefined, lost]);
+    expect(cursors).toHaveLength(3);
+    expect(page()).toContain("retrying in 2 s");
+    expect(getChatCache("org-1", replaySandbox)?.turnModel?.rateLimit?.retryAt).toBe(21000);
+    await act(async () => renderer.unmount());
+    installDom(async () => new Promise<Response>(() => {}));
+    advance(2999);
+    await act(async () => {
+      renderer = mountChat(replaySandbox, "ready");
+    });
+    expect(page()).toContain("retrying in 1 s");
+    await act(async () => renderer.unmount());
+    advance(3000);
+    await act(async () => {
+      renderer = mountChat(replaySandbox, "ready");
+    });
+    expect(page()).not.toContain("Rate limited by the model provider");
+  } finally {
+    setSystemTime();
+    mock.restore();
+    await act(async () => renderer?.unmount());
+  }
+});
 
 test.each([
   ["mismatch", "changed ID"],

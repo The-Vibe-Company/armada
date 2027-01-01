@@ -23,7 +23,15 @@ export type ChatCacheEntry = {
   idlePaused: boolean;
   turnModel: ChatTurnModel | null;
   updatedAt: number;
+  serverOffsetMs?: number | null;
 };
+
+export function responseClockOffset(response: Response, receivedAt: number, previous: number | null = null) {
+  const serverSecond = Date.parse(response.headers.get("Date") ?? "");
+  if (!Number.isFinite(serverSecond)) return previous;
+  const offset = serverSecond - receivedAt;
+  return previous === null ? offset : Math.max(previous, offset);
+}
 
 export function chatCacheKey(orgId: string, sandboxId: string) {
   return `${orgId}:${sandboxId}`;
@@ -119,6 +127,7 @@ export function createChatCache(limit = CHAT_CACHE_LIMIT) {
         signal: controller.signal,
       });
       if (!response.ok || controller.signal.aborted || startEpoch !== epoch) return;
+      const serverOffsetMs = responseClockOffset(response, now());
       const body: unknown = await response.json();
       if (controller.signal.aborted || startEpoch !== epoch || !isSuccessfulPage(body)) return;
       const existing = entries.get(key);
@@ -134,6 +143,7 @@ export function createChatCache(limit = CHAT_CACHE_LIMIT) {
         hasLiveStatus: true,
         idlePaused: statusMessage === "Paused — wakes on your next message",
         turnModel: isRecord(body.prompt) ? (body.prompt as ChatTurnModel) : null,
+        serverOffsetMs,
         updatedAt: now(),
       });
     } catch {
