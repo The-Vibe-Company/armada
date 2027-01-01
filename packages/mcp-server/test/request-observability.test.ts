@@ -575,6 +575,36 @@ describe("accepted operation correlation", () => {
     return { ...f, report };
   }
 
+  test.each(["query", "unregistered-transaction", "caught-outer-failure"])(
+    "report admissions match committed jobs through %s",
+    async (shape) => {
+      const { sql, db, report, admissions, log } = await reportFixture();
+      const requestId = crypto.randomUUID();
+      const aborted = shape === "caught-outer-failure";
+      await continueRequest(
+        requestId,
+        async () => {
+          if (shape === "query") return report({ query: sql.query });
+          if (!aborted)
+            return report({
+              query: sql.query,
+              transaction: (work) => sql.transaction!((tx) => work({ query: (q, args) => tx.query(q, args) })),
+            });
+          return sql.transaction!(async (tx) => {
+            await report(tx);
+            await expect(tx.query("select 1/0")).rejects.toThrow();
+          });
+        },
+        log,
+      );
+      const jobs = (await db.query<{ id: string }>("select id from jobs where kind='webhook' order by id")).rows;
+      expect(jobs).toHaveLength(aborted ? 0 : 3);
+      expect(admissions().sort((a, b) => a.operationId.localeCompare(b.operationId))).toEqual(
+        jobs.map(({ id }) => ({ event: "job_admitted", operationId: id, requestId, generation: null })),
+      );
+    },
+  );
+
   test("a reservation at report commit preserves all original request admissions across replay", async () => {
     const { sql, db, report, admissions, log } = await reportFixture();
     const requestId = crypto.randomUUID();
