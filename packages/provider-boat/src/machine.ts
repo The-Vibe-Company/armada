@@ -120,7 +120,7 @@ export function createBoatMachineWithLog(
       throw invalidRequest("Boat machine incarnation changed.");
     return response;
   }
-  function activeStopStatus(stop: unknown): "pending" | "failing" | undefined {
+  function activeStopStatus(stop: unknown) {
     if (!stop || typeof stop !== "object" || !("status" in stop)) return;
     if ("endedAt" in stop && stop.endedAt != null) return;
     if (stop.status === "pending" || stop.status === "failing") return stop.status;
@@ -192,7 +192,6 @@ export function createBoatMachineWithLog(
       const { response, stop } = await mutate(request.signal, async () => {
         if (evidence) evidence.request = "attempted";
         const action = await api.stopRaw({ sandboxId: request.machineId }, { signal: request.signal ?? null });
-        // SDK 1.13 drops the response-level stop when decoding the action.
         const body = (await action.raw.json()) as { stop?: unknown } | null;
         return { response: SandboxActionResponseFromJSON(body), stop: body?.stop };
       });
