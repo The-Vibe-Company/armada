@@ -23,12 +23,13 @@ import { createDockerSandboxService } from "../src/docker-sandbox-service.ts";
 import { createJobsRunner } from "../src/jobs/runner.ts";
 import { createJobsStore } from "../src/jobs/store.ts";
 import { launchCredentials } from "../src/launch-credentials.ts";
+import { pruneExpiredSandboxHistory } from "../src/retention-maintenance.ts";
 import { RuntimeCheckpointRejected } from "../src/runtime-checkpoint.ts";
 import { createRuntimeCommands } from "../src/runtime-commands.ts";
 import { createRuntimeEnrolments, scopedRuntimeSql } from "../src/runtime-enrolment.ts";
 import { createRuntimeEvents } from "../src/runtime-events.ts";
 import { createRuntimeMcp } from "../src/runtime-mcp.ts";
-import { createSandboxLifecycle, pruneExpiredSandboxHistory } from "../src/sandbox-lifecycle.ts";
+import { createSandboxLifecycle } from "../src/sandbox-lifecycle.ts";
 import { callSharedTool } from "../src/tool-api.ts";
 import { fixtureMachineId, pollMachineBootstrap, queueMachineCreate } from "./docker-create.fixture.ts";
 import { queueMailboxStop } from "./docker-stop.fixture.ts";
@@ -618,6 +619,11 @@ test("Docker host acceptance keeps its unpublished identity during owner stop", 
     promptId = randomUUID(),
     prompt = "continue";
   await queue.accept(caller, { id, request_id, prompt });
+  const retired = await sql.query(
+    "delete from jobs where sandbox_id=$1 and kind='turn_dispatch' and state='queued' and idem_key::jsonb->>5=$2 returning id",
+    [id, request_id],
+  );
+  expect(retired.rows).toHaveLength(1);
   await sql.query(
     "insert into outbound_webhook_endpoints(org_id,url,secret_enc) values($1,'https://receiver.example/events',$2)",
     [orgId, new Uint8Array([1])],
