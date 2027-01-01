@@ -1642,7 +1642,7 @@ async function rotateStoppedAccount({ sql, f, input }: Awaited<ReturnType<typeof
 async function admitSuccessor({ sql, f, queue }: Awaited<ReturnType<typeof lostRuntimeTurn>>) {
   const request = f.input("continue");
   const jobs = createJobsStore(sql, ENCRYPTION_KEY);
-  const unavailable = async (): Promise<never> => {
+  const unavailable = async () => {
     throw Error("Admission cannot execute restore.");
   };
   let token: string | undefined;
@@ -1715,6 +1715,19 @@ async function admitSuccessor({ sql, f, queue }: Awaited<ReturnType<typeof lostR
   };
 }
 
+function orderedCommands(sql: Sql, direction: "asc" | "desc") {
+  return {
+    transaction: (work) =>
+      sql.transaction!((tx) =>
+        work({
+          query: (statement, params) =>
+            tx.query(statement.replace("limit $2", `order by request_id ${direction} limit $2`), params),
+        }),
+      ),
+    query: sql.query,
+  } satisfies Sql;
+}
+
 test.each(["owner", "rebind"] as const)("retained resume after %s keeps prior delivery identity", async (stop) => {
   await using resources = new AsyncDisposableStack();
   const turn = await lostRuntimeTurn(resources, "boat", false, false, true);
@@ -1763,6 +1776,16 @@ test.each(["owner", "rebind"] as const)("retained resume after %s keeps prior de
   const next = await f.reboot(restore, true, ticket);
   expect(next.epoch).not.toBe(restore.epoch);
   const enrolled = await listing();
+  if (stop === "owner") {
+    await sql.query(
+      `insert into runtime_commands(sandbox_id,request_id,epoch,request_enc)
+       select sandbox_id,$2,$3,request_enc from runtime_commands where sandbox_id=$1 and request_id=$4`,
+      [input.id, `docker_prompt_${input.request_id}`, next.epoch, `follow_${input.request_id}`],
+    );
+    expect(await listing()).toEqual([promptId]);
+    expect(await pruneRuntimeCommandsBatch(orderedCommands(sql, "desc"), [input.id], 1, ENCRYPTION_KEY)).toBe(1);
+    expect(await listing()).toEqual([promptId]);
+  }
   expect(await pruneRuntimeCommandsBatch(sql, [input.id], 5000, ENCRYPTION_KEY)).toBeGreaterThan(0);
   expect({ sent, admitted, enrolled, pruned: await listing() }).toMatchObject({
     sent: [
@@ -1880,16 +1903,7 @@ test.each([
         const expected = [stale ? input.request_id : native];
         expect(await deliveryIds(sql, org, owner)).toEqual(expected);
         for (let batch = 0; batch < 2; batch++) {
-          const ordered: Sql = {
-            transaction: (work) =>
-              sql.transaction!((tx) =>
-                work({
-                  query: (statement, params) =>
-                    tx.query(statement.replace("limit $2", `order by request_id ${direction} limit $2`), params),
-                }),
-              ),
-            query: sql.query,
-          };
+          const ordered = orderedCommands(sql, direction);
           expect(await pruneRuntimeCommandsBatch(ordered, [input.id], 1, ENCRYPTION_KEY)).toBe(1);
           expect((await delivery()).rows).toEqual(ids);
           expect(await deliveryIds(sql, org, owner)).toEqual(expected);
