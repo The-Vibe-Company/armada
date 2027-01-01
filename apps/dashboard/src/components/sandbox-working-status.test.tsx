@@ -657,10 +657,11 @@ function mountChat(
 
 function chatTree(
   sandboxId: string,
-  initialStatus: "ready" | "running",
+  initialStatus: "ready" | "running" | "stopped",
   routerOverride: AppRouterInstance,
   currentConversation: string | null = "c1",
   harness: "claude" | "codex" = "claude",
+  lifecycle?: { expiresAt: string; initialIdlePaused?: boolean },
 ) {
   return (
     <AppRouterContext.Provider value={routerOverride}>
@@ -674,6 +675,7 @@ function chatTree(
           sandboxId={sandboxId}
           currentConversation={currentConversation ?? undefined}
           initialStatus={initialStatus}
+          {...lifecycle}
           live
           harness={harness}
           catalog={MODEL_CATALOG}
@@ -1275,6 +1277,7 @@ test.each([
   ["rate limit", "progress"],
   ["rate limit", "explicit null"],
   ["rate limit", "SSE expiry"],
+  ["rate limit", "SSE stop"],
   ["rate limit", "buffered cache remount"],
 ] as const)("Dialout keeps %s after an unrelated lost send until %s", async (diagnostic, change) => {
   const { read, receipt, live, targets, cursors } = dockerReads();
@@ -1340,7 +1343,17 @@ test.each([
   try {
     setSystemTime(new Date(2000));
     await act(async () => {
-      renderer = mountChat(replaySandbox, "ready", router, (el) => (el.type === "form" ? {} : null));
+      renderer = create(
+        chatTree(
+          replaySandbox,
+          "ready",
+          router,
+          "c1",
+          "claude",
+          change === "SSE stop" ? { expiresAt: new Date(5000).toISOString() } : undefined,
+        ),
+        { createNodeMock: (el) => (el.type === "form" ? {} : null) },
+      );
     });
     await act(async () => streams[0]!.onopen!());
     const { edit, send } = replayComposer(renderer);
@@ -1355,6 +1368,27 @@ test.each([
     expect(targets.filter(Boolean)).toEqual([lost]);
     const before = JSON.stringify(renderer.toJSON());
     expect(before).toContain(notice);
+    if (change === "SSE stop") {
+      setSystemTime(new Date(5000));
+      for (const [id, status] of [
+        ["1", "stopping"],
+        ["2", "stopped"],
+      ] as const) {
+        await act(async () => {
+          streams[0]!.onmessage!({
+            lastEventId: id,
+            data: JSON.stringify({ sandboxId: replaySandbox, kind: "transition", status, statusReason: "expired" }),
+          });
+        });
+      }
+      expect(targets).toEqual([undefined, undefined, lost]);
+      expect(cursors).toHaveLength(3);
+      expect(getChatCache("org-1", replaySandbox)?.status).toBe("stopped");
+      expect(renderer.root.findAllByProps({ title: "Interrupt · Esc" })).toHaveLength(0);
+      expect(JSON.stringify(renderer.toJSON())).not.toContain(notice);
+      expect(getChatCache("org-1", replaySandbox)?.turnModel?.rateLimit).toBeNull();
+      return;
+    }
     if (change === "SSE expiry") {
       const reply = (sequence: number, text: string) =>
         act(async () => {
@@ -1414,32 +1448,87 @@ test.each([
   }
 });
 
-test.each(["active", "expired", "progress"] as const)("SandboxChat checks a warm chat wait (%s)", async (scenario) => {
+test.each(["active", "expired", "progress", "cached stop", "initial stop", "prop stop"] as const)(
+  "SandboxChat checks a warm chat wait (%s)",
+  async (scenario) => {
+    const promptId = "current";
+    const events: ChatEvent[] = [waitEvent(promptId)];
+    if (scenario === "progress") events.push(replyEvent(promptId, 1000));
+    setChatCache("org-1", replaySandbox, {
+      history: { events, cursor: `ar1_${replaySandbox}_1`, olderCursor: null, loaded: true },
+      status: scenario === "cached stop" ? "stopped" : "running",
+      statusMessage: null,
+      hasLiveStatus: true,
+      idlePaused: false,
+      turnModel: { promptId, state: "running", conversationId: "c1", rateLimit: activeWait(promptId) },
+      updatedAt: 2000,
+    });
+    installDom(async () => new Promise<Response>(() => {}));
+    let renderer!: ReactTestRenderer;
+    try {
+      setSystemTime(new Date(scenario === "expired" ? 21000 : 3000));
+      await act(async () => {
+        renderer = create(chatTree(replaySandbox, scenario === "initial stop" ? "stopped" : "ready", router));
+      });
+      if (scenario === "prop stop") {
+        expect(JSON.stringify(renderer.toJSON())).toContain("Rate limited by the model provider");
+        await act(async () => renderer.update(chatTree(replaySandbox, "stopped", router)));
+      }
+      const page = JSON.stringify(renderer.toJSON());
+      expect(page.includes("Rate limited by the model provider")).toBe(scenario === "active");
+      expect(
+        renderer.root.findAllByType("button").some(({ props }) => props.title === "Interrupt · Esc" && !props.disabled),
+      ).toBe(!scenario.endsWith("stop"));
+      if (scenario.endsWith("stop")) expect(getChatCache("org-1", replaySandbox)?.turnModel?.rateLimit).toBeNull();
+      if (scenario === "active") expect(page).toContain("retrying in 18 s");
+    } finally {
+      setSystemTime();
+      await act(async () => renderer?.unmount());
+    }
+  },
+);
+
+test("SandboxChat clears an active wait on idle pause and accepts fresh evidence after wake", async () => {
   const promptId = "current";
-  const events: ChatEvent[] = [waitEvent(promptId)];
-  if (scenario === "progress") events.push(replyEvent(promptId, 1000));
-  setChatCache("org-1", replaySandbox, {
-    history: { events, cursor: `ar1_${replaySandbox}_1`, olderCursor: null, loaded: true },
-    status: "running",
-    statusMessage: null,
-    hasLiveStatus: true,
-    idlePaused: false,
-    turnModel: { promptId, state: "running", conversationId: "c1", rateLimit: activeWait(promptId) },
-    updatedAt: 2000,
-  });
-  installDom(async () => new Promise<Response>(() => {}));
+  const prompt = { promptId, state: "running", conversationId: "c1", rateLimit: activeWait(promptId) };
+  let status = "stopped";
+  const paused = "Paused — wakes on your next message";
+  const { documentEvents } = installDom(async () =>
+    Response.json({
+      status,
+      statusMessage: status === "stopped" ? paused : null,
+      prompt,
+      events: [],
+      cursor: "latest",
+      hasMore: false,
+      configured: true,
+    }),
+  );
   let renderer!: ReactTestRenderer;
   try {
-    setSystemTime(new Date(scenario === "expired" ? 21000 : 3000));
+    setSystemTime(new Date(3000));
     await act(async () => {
-      renderer = mountChat(replaySandbox, "ready");
+      renderer = create(
+        chatTree(replaySandbox, "stopped", router, "c1", "claude", {
+          initialIdlePaused: true,
+          expiresAt: new Date(60000).toISOString(),
+        }),
+      );
     });
     const page = JSON.stringify(renderer.toJSON());
-    expect(page.includes("Rate limited by the model provider")).toBe(scenario === "active");
+    expect(page).toContain(paused);
+    expect(renderer.root.findByType("textarea").props.disabled).toBeUndefined();
+    expect(renderer.root.findAllByProps({ title: "Interrupt · Esc" })).toHaveLength(0);
+    expect(page).not.toContain("Rate limited by the model provider");
+    expect(getChatCache("org-1", replaySandbox)?.turnModel?.rateLimit).toBeNull();
+    status = "running";
+    await act(async () => {
+      documentEvents.dispatchEvent(new Event("visibilitychange"));
+    });
+    expect(JSON.stringify(renderer.toJSON())).toContain("retrying in 18 s");
     expect(
       renderer.root.findAllByType("button").some(({ props }) => props.title === "Interrupt · Esc" && !props.disabled),
     ).toBe(true);
-    if (scenario === "active") expect(page).toContain("retrying in 18 s");
   } finally {
     setSystemTime();
     await act(async () => renderer?.unmount());

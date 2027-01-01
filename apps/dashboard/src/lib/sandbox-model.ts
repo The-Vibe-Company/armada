@@ -1,6 +1,6 @@
-import type { Harness } from "@armada/core";
+import type { Harness, SandboxStatus } from "@armada/core";
 import type { ChatTurnModel } from "./chat-cache";
-import type { ChatEvent } from "./events";
+import { type ChatEvent, isActiveStatus } from "./events";
 import { modelLabel } from "./template-fields";
 
 const DEFAULT_MODEL_ALIAS = "default";
@@ -72,11 +72,17 @@ export function retainTurnDiagnostics(previous: ChatTurnModel | null, turn: Chat
   };
 }
 
-export function refreshTurnWait(turn: ChatTurnModel | null, events: readonly ChatEvent[], now: number) {
+export function refreshTurnWait(
+  turn: ChatTurnModel | null,
+  status: SandboxStatus,
+  events: readonly ChatEvent[],
+  now: number,
+) {
   const wait = turn?.rateLimit;
   if (!turn || !wait?.waiting) return turn;
   const { promptId } = turn;
-  if (!promptId || turn.state !== "running" || !(wait.retryAt > now)) return { ...turn, rateLimit: null };
+  if (!isActiveStatus(status) || !promptId || turn.state !== "running" || !(wait.retryAt > now))
+    return { ...turn, rateLimit: null };
 
   const startedAt = wait.retryAt - wait.delayMs;
   const matchesTurn = (event: ChatEvent) => event.promptIdSource !== "native" && event.promptId === promptId;

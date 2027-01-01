@@ -272,10 +272,12 @@ export function SandboxChat(props: Props) {
   const [history, setHistory] = useState<ChatHistory>(() => initialCache?.history ?? initialChatHistory);
   const currentHistory = useRef<ChatHistory>(initialCache?.history ?? initialChatHistory);
   const { events, loaded, olderCursor } = history;
-  const [status, setStatus] = useState<SandboxStatus>(() => initialCache?.status ?? initialStatus);
-  const [statusMessage, setStatusMessage] = useState<string | null>(() => initialCache?.statusMessage ?? null);
-  const [hasLiveStatus, setHasLiveStatus] = useState(() => initialCache?.hasLiveStatus ?? false);
-  const [idlePaused, setIdlePaused] = useState(() => initialCache?.idlePaused ?? props.initialIdlePaused === true);
+  const cachedStatus =
+    initialStatus === "stopped" && initialCache && isActiveStatus(initialCache.status) ? undefined : initialCache;
+  const [status, setStatus] = useState<SandboxStatus>(() => cachedStatus?.status ?? initialStatus);
+  const [statusMessage, setStatusMessage] = useState<string | null>(() => cachedStatus?.statusMessage ?? null);
+  const [hasLiveStatus, setHasLiveStatus] = useState(() => cachedStatus?.hasLiveStatus ?? false);
+  const [idlePaused, setIdlePaused] = useState(() => cachedStatus?.idlePaused ?? props.initialIdlePaused === true);
   const [poll, setPoll] = useState<Poll>({
     error: null,
     configured: true,
@@ -284,13 +286,18 @@ export function SandboxChat(props: Props) {
   });
   const [queueNotice, setQueueNotice] = useState<{ id: string; message: string } | null>(null);
   const [turnModel, setTurnModel] = useState<ChatTurnModel | null>(() =>
-    refreshTurnWait(initialCache?.turnModel ?? null, events, Date.now()),
+    refreshTurnWait(initialCache?.turnModel ?? null, status, events, Date.now()),
   );
   const [loadingOlder, setLoadingOlder] = useState(false);
-  const known = useRef<SandboxStatus>(initialCache?.status ?? initialStatus);
+  const known = useRef(status);
   const hasActiveOutboxRef = useRef(false);
   const sessionRef = useRef<PollSession | null>(null);
   const isCurrent = useCallback((session: PollSession) => session.active && sessionRef.current === session, []);
+
+  const recheckWait = useCallback((nextStatus: SandboxStatus) => {
+    const now = Date.now();
+    setTurnModel((current) => refreshTurnWait(current, nextStatus, [], now));
+  }, []);
 
   const applyMetadata = useCallback(
     (
@@ -323,10 +330,12 @@ export function SandboxChat(props: Props) {
           ? { id: prompt.promptId, message: prompt.reason }
           : null,
       );
+      const next = isSandboxStatus(live.status) ? live.status : known.current;
       const now = Date.now();
       setTurnModel((previous) =>
         refreshTurnWait(
           live.prompt === undefined ? previous : retainTurnDiagnostics(previous, turn, target),
+          next,
           historyEvents,
           now,
         ),
@@ -339,7 +348,6 @@ export function SandboxChat(props: Props) {
       setStatusMessage(typeof live.statusMessage === "string" ? live.statusMessage : null);
       setHasLiveStatus(true);
       setIdlePaused(live.statusMessage === "Paused — wakes on your next message");
-      const next = isSandboxStatus(live.status) ? live.status : known.current;
       if (next !== known.current) {
         known.current = next;
         setStatus(next);
@@ -375,14 +383,13 @@ export function SandboxChat(props: Props) {
           setOutbox((current) => failPendingMessage(current, id, reason));
         }
       });
-      const now = Date.now();
-      setTurnModel((current) => refreshTurnWait(current, [], now));
+      recheckWait(known.current);
       if (next !== currentHistory.current) {
         currentHistory.current = next;
         setHistory(next);
       }
     },
-    [isCurrent, sandboxId],
+    [isCurrent, recheckWait, sandboxId],
   );
 
   const applyStreamFrame = useCallback(
@@ -400,6 +407,7 @@ export function SandboxChat(props: Props) {
           { status: nextStatus, statusReason: frame.statusReason ?? null, expiresAt: props.expiresAt ?? null },
           new Date(),
         );
+        recheckWait(nextStatus);
         known.current = nextStatus;
         setStatus(nextStatus);
         setIdlePaused(nextIdlePaused);
@@ -421,7 +429,7 @@ export function SandboxChat(props: Props) {
         }
       }
     },
-    [isCurrent, props.expiresAt],
+    [isCurrent, props.expiresAt, recheckWait],
   );
 
   const read = useCallback(
@@ -688,12 +696,13 @@ export function SandboxChat(props: Props) {
     }
     previousProps.current = { status: initialStatus, idlePaused: nextPropIdlePaused };
     setIdlePaused(nextPropIdlePaused);
+    recheckWait(initialStatus);
     if (initialStatus === known.current) return;
     known.current = initialStatus;
     setStatus(initialStatus);
     if (!isActiveStatus(initialStatus)) sessionRef.current?.stream.close();
     void tick();
-  }, [initialStatus, tick, props.initialIdlePaused]);
+  }, [initialStatus, tick, props.initialIdlePaused, recheckWait]);
 
   useEffect(() => {
     const session: PollSession = {
