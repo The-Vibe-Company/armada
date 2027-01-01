@@ -1163,54 +1163,6 @@ test("claimed delivery rechecks visibility and forwards the same claim to Docker
   }
 });
 
-test("a send ineligible for the account queue reaches Docker directly and still requires a complete receipt", async () => {
-  const input = { id: ids[1]!, request_id: requests[0]!, prompt: "direct instruction" };
-  const receipt = {
-    id: input.id,
-    requestId: input.request_id,
-    promptId: "40000000-0000-4000-8000-000000000001",
-    conversationId: "50000000-0000-4000-8000-000000000001",
-    runtime: { kind: "armada", epoch: "1" },
-    status: "running",
-  } satisfies SendResult;
-  const delivered: unknown[] = [];
-  let result: unknown = receipt;
-  const context = {
-    caller,
-    accountTurns: queue,
-    data: { sandboxes: { get: async () => ({ id: input.id, provider: "docker", status: "ready" }) } },
-    dockerControls: {
-      async invoke(actor: Caller, name: string, args: unknown) {
-        delivered.push({ actor, name, args });
-        return { handled: true, result };
-      },
-    },
-    now: () => new Date(0),
-  } as unknown as ToolContext;
-  await sql.query("update sandboxes set provider='docker',credential_id=null where id=$1", [input.id]);
-  try {
-    const direct = await callRestSend(context, input);
-    expect(sandboxOperations.sendPrompt.output.parse(direct)).toEqual(receipt);
-    expect(delivered).toEqual([{ actor: caller, name: "send", args: input }]);
-    result = { promptId: "incomplete" };
-    await expect(callRestSend(context, { ...input, request_id: requests[1] })).rejects.toMatchObject({
-      code: "internal",
-      message: "Output validation error for tool send.",
-    });
-    for (result of [
-      { ...receipt, id: ids[0] },
-      { ...receipt, requestId: requests[1] },
-    ]) {
-      await expect(callRestSend(context, input)).rejects.toMatchObject({ code: "internal", status: 503 });
-    }
-    expect(delivered).toHaveLength(4);
-    expect((await sql.query("select request_id from account_turn_queue")).rows).toEqual([]);
-    expect((await sql.query("select id from jobs")).rows).toEqual([]);
-  } finally {
-    await sql.query("update sandboxes set credential_id=$2 where id=$1", [input.id, account]);
-  }
-});
-
 test("queued public receipts remain usable across server reads, evidence, outcome and conversation controls", async () => {
   const input = { id: ids[1]!, request_id: requests[0]!, prompt: "queued Docker instruction" };
   const routedPrompts: unknown[] = [];

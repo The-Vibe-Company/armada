@@ -3,10 +3,16 @@ import { createMemoryAuthStore, generateToken, sha256Hex } from "@armada/auth";
 import { GitHubHydrationError, LaunchError, ProviderError, VaultError } from "@armada/core";
 import { sandboxOperations } from "@armada/core/contract";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
+import { createAccountTurnQueue } from "../src/account-turn-queue.ts";
 import { type ControlOptions, handleControlRequest } from "../src/control.ts";
+import { callRestSend } from "../src/control-tool-routes.ts";
+import { createSqlData } from "../src/data.ts";
+import { createDockerSandboxControls } from "../src/docker-sandbox-controls.ts";
 import { createHandler, type HandlerOptions } from "../src/http.ts";
 import { publishedFailure } from "./published-response.ts";
-import { PUBLIC_URL } from "./support.ts";
+import { rowOnlyDatabase } from "./row-only-database.ts";
+import { runtimeFixture } from "./runtime.fixture.ts";
+import { bunLikeSql, ENCRYPTION_KEY, PUBLIC_URL } from "./support.ts";
 
 const id = "aaaa1111-1111-4111-8111-111111111111";
 const requestId = "bbbb2222-2222-4222-8222-222222222222";
@@ -14,10 +20,17 @@ const input = { id, request_id: requestId, prompt: "Continue" };
 const receipt = { id, requestId, promptId: "native", conversationId: "thread", status: "queued" } as const;
 const steer = { id, promptId: "active", conversationId: "thread", delivery: "restart", mode: null } as const;
 
-async function fixture(admit: () => Promise<unknown> = async () => receipt, controlResult: unknown = steer) {
+async function fixture(
+  admit: () => Promise<unknown> = async () => receipt,
+  controlResult: unknown = steer,
+  sandbox?: {
+    people: { owner: string; org: string };
+    services: Pick<ControlOptions, "accountTurns" | "dockerControls" | "data" | "runtimeSend">;
+  },
+) {
   const authStore = createMemoryAuthStore();
-  const userId = crypto.randomUUID();
-  const orgId = crypto.randomUUID();
+  const userId = sandbox?.people.owner ?? crypto.randomUUID();
+  const orgId = sandbox?.people.org ?? crypto.randomUUID();
   const other = crypto.randomUUID();
   const now = () => new Date("2026-11-08T12:00:00Z");
   const token = generateToken("service");
@@ -50,6 +63,7 @@ async function fixture(admit: () => Promise<unknown> = async () => receipt, cont
     data,
     dockerControls: { invoke },
     accountTurns: { accept },
+    ...sandbox?.services,
   } as unknown as ControlOptions;
   const handler = createHandler({
     ...options,
@@ -256,5 +270,109 @@ test("REST send bounds admission with the existing sandbox deadline and keeps fa
     expect(f.invoke).not.toHaveBeenCalled();
   } finally {
     timer.mockRestore();
+  }
+});
+
+const migrated = rowOnlyDatabase();
+
+test("unqueued Docker send refuses REST and MCP before any prompt or launch", async () => {
+  const { db, people } = await migrated();
+  const sql = bunLikeSql(db);
+  const host = crypto.randomUUID();
+  const installation = crypto.randomUUID();
+  const digest = "0".repeat(64);
+  await db.query(
+    "insert into docker_hosts(id,org_id,owner_id,name,installation_id,hash,daemon_protocol,registration_expires_at) values($1,$2,$3,'host',$4,$5,1,now())",
+    [host, people.org, people.owner, installation, digest],
+  );
+  await db.query(
+    `insert into sandboxes(id,org_id,owner_id,provider_sandbox_id,provider,harness,status,boat_runtime,
+      docker_host_id,docker_installation_id,docker_generation,docker_image)
+     values($1,$2,$3,$4,'docker','codex','ready',false,$5,$6,$6,$7)`,
+    [
+      id,
+      people.org,
+      people.owner,
+      `armada-${installation}-${host}-${id}-${installation}`,
+      host,
+      installation,
+      `sha256:${digest}`,
+    ],
+  );
+  const accountTurns = createAccountTurnQueue(sql, ENCRYPTION_KEY);
+  const accept = spyOn(accountTurns, "accept");
+  const prepareMcp = mock(async () => {
+    throw Error("Unexpected Docker prompt preparation");
+  });
+  const runtimeSend = mock(async () => {
+    throw Error("Unexpected runtime fallback");
+  });
+  const dockerControls = createDockerSandboxControls(sql, ENCRYPTION_KEY, { sendEnabled: true, prepareMcp });
+  const invoke = spyOn(dockerControls, "invoke");
+  const f = await fixture(undefined, undefined, {
+    people,
+    services: { data: createSqlData(sql), accountTurns, dockerControls, runtimeSend },
+  });
+  const response = await f.rest(input);
+  expect(prepareMcp).not.toHaveBeenCalled();
+  expect(invoke).toHaveBeenCalledTimes(1);
+  expect(response.status).toBe(502);
+  expect(publishedFailure().parse(await response.json())).toMatchObject({
+    error: { code: "provider_unavailable", message: "Docker send requires the account turn queue." },
+  });
+  expect(accept).toHaveBeenCalledTimes(1);
+  const reply = await f.mcp(input);
+  expect(reply.isError).toBe(true);
+  expect(reply.content).toEqual([
+    { type: "text", text: "Docker send requires the account turn queue." },
+    { type: "text", text: "error code: provider_unavailable" },
+  ]);
+  expect(accept).toHaveBeenCalledTimes(2);
+  expect(invoke).toHaveBeenCalledTimes(2);
+  for (const [, name, args, queued] of invoke.mock.calls) {
+    expect(name).toBe("send");
+    expect(args).toMatchObject(input);
+    expect(queued).toBeUndefined();
+  }
+  expect(prepareMcp).not.toHaveBeenCalled();
+  expect(runtimeSend).not.toHaveBeenCalled();
+  const effects = await db.query(`select
+    (select count(*)::int from runtime_commands) as commands,
+    (select count(*)::int from docker_host_jobs) as mailbox,
+    (select count(*)::int from docker_launch_manifests) as launches,
+    (select count(*)::int from account_turn_queue) as turns,
+    (select count(*)::int from jobs) as jobs`);
+  expect(effects.rows).toEqual([{ commands: 0, mailbox: 0, launches: 0, turns: 0, jobs: 0 }]);
+});
+
+test("direct runtime send requires a complete receipt for the requested turn", async () => {
+  const f = await runtimeFixture(await migrated(), "boat", "codex");
+  try {
+    const turn = f.input();
+    const context = { ...f.context, runtimeSend: f.send, logError() {} };
+    const runtimeSend = spyOn(context, "runtimeSend");
+    const direct = sandboxOperations.sendPrompt.output.parse(await callRestSend(context, turn));
+    expect(runtimeSend).toHaveBeenCalledWith(f.caller, turn);
+    expect(direct).toEqual({
+      id: turn.id,
+      requestId: turn.request_id,
+      promptId: f.journal.prompts().find((entry) => entry.request.text === turn.prompt)!.promptId,
+      conversationId: f.first.conversationId,
+      status: "running",
+      runtime: { kind: "armada", epoch: f.active.epoch },
+    });
+    for (const [result, message] of [
+      [{ promptId: "incomplete" }, "Output validation error for tool send."],
+      [{ ...direct, id }, "Send receipt does not match the requested turn."],
+      [{ ...direct, requestId }, "Send receipt does not match the requested turn."],
+    ] as const) {
+      const damaged = { ...context, runtimeSend: async () => result as Awaited<ReturnType<typeof f.send>> };
+      await expect(callRestSend(damaged, turn)).rejects.toMatchObject({ code: "internal", status: 503, message });
+    }
+    expect(runtimeSend).toHaveBeenCalledTimes(1);
+    expect((await f.sql.query("select request_id from account_turn_queue")).rows).toEqual([]);
+    expect((await f.sql.query("select id from jobs")).rows).toEqual([]);
+  } finally {
+    await f.close();
   }
 });
