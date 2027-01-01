@@ -567,6 +567,140 @@ describe("accepted operation correlation", () => {
     expect(admissions()).toEqual([]);
   });
 
+  async function reportFixture() {
+    const f = await subscriptions();
+    await f.db.query("update sandboxes set task_prompt_id='p' where id=$1", [f.id]);
+    const report = (sql: Sql) =>
+      createSqlData(sql)(f.caller).sandboxes.reportTaskOutcome!(f.id, "p", { state: "ready" }, 7);
+    return { ...f, report };
+  }
+
+  test("a reservation at report commit preserves all original request admissions across replay", async () => {
+    const { sql, db, report, admissions, log } = await reportFixture();
+    const requestId = crypto.randomUUID();
+    let reserved = false;
+    async function reserve() {
+      const job = await createJobsStore(sql).claim("webhook", crypto.randomUUID(), 60, 1);
+      expect(job).toBeDefined();
+      const result = await sql.query(
+        `with claim as (
+           select id from public.jobs where id=$1 and kind='webhook' and state='leased'
+             and lease_epoch=$2 and lease_until>clock_timestamp()
+           for update
+         ) update public.outbound_webhook_deliveries d set attempts=d.attempts+1
+           from claim where d.id=claim.id and d.attempts=$3 returning d.attempts`,
+        [job!.id, job!.lease_epoch, 0],
+      );
+      expect(result.rows).toEqual([{ attempts: 1 }]);
+      reserved = true;
+    }
+    const racing = sqlOver({
+      unsafe: async (q, args) => {
+        const { rows } = await db.query(q, args);
+        if (q.includes("set task_outcome=")) await reserve();
+        return rows;
+      },
+      begin: async (work) => {
+        const result = await db.transaction((tx) =>
+          work({ unsafe: async (q, args) => (await tx.query(q, args)).rows }),
+        );
+        expect(admissions()).toEqual([]);
+        await reserve();
+        return result;
+      },
+    });
+    await continueRequest(requestId, () => report(racing), log);
+    expect(reserved).toBe(true);
+    await continueRequest(crypto.randomUUID(), () => report(sql), log);
+    const jobs = (await db.query<{ id: string }>("select id from jobs where kind='webhook' order by id")).rows;
+    expect(jobs).toHaveLength(3);
+    expect(admissions().sort((a, b) => a.operationId.localeCompare(b.operationId))).toEqual(
+      jobs.map(({ id }) => ({ event: "job_admitted", operationId: id, requestId, generation: null })),
+    );
+  });
+
+  test("report deliveries created by a trigger subtransaction can have a different xmin", async () => {
+    const { sql, db, report, admissions, log } = await reportFixture();
+    const { rows } = await db.query<{ definition: string }>(
+      "select pg_get_functiondef('public.enqueue_sandbox_webhooks()'::regprocedure) as definition",
+    );
+    const original = rows[0]!.definition;
+    await db.exec(original.replace("return new;", "return new; exception when others then raise;"));
+    const owner = crypto.randomUUID();
+    try {
+      await continueRequest(owner, () => report(sql), log);
+    } finally {
+      await db.exec(original);
+    }
+    expect(
+      (
+        await db.query(`select d.id from outbound_webhook_deliveries d join sandboxes s
+      on s.id::text=d.payload->>'sandboxId' where d.xmin<>s.xmin`)
+      ).rows,
+    ).toHaveLength(3);
+    expect(admissions().map((e) => e.requestId)).toEqual([owner, owner, owner]);
+  });
+
+  test.each(["savepoint", "rollback to savepoint", "release savepoint"])(
+    "failed %s after the report rejects the transaction and discards earlier admissions",
+    async (command) => {
+      const { sql, db, caller, report, log, admissions } = await reportFixture();
+      let reads = 0;
+      let injected = false;
+      const write = sql.transaction!(async (tx) => {
+        const wrapper = shareTransactionLogs(tx, {
+          query: (q, args) => {
+            if (q === "savepoint admission_read") reads++;
+            if (reads === 2) {
+              if (q === command + " admission_read") {
+                injected = true;
+                return tx.query("select 1/0");
+              }
+              if (command === "rollback to savepoint" && q.includes("d.next_attempt_at=now()"))
+                return tx.query("select 1/0");
+            }
+            return tx.query(q, args);
+          },
+        });
+        await continueRequest(
+          crypto.randomUUID(),
+          async () => {
+            await createJobsStore(tx).enqueue("webhook", null, null, "ordinary", null, {
+              orgId: caller.orgs[0]!.orgId,
+              maxAttempts: 2,
+            });
+            await report(wrapper);
+          },
+          log,
+        );
+      });
+      const rejected = await write.then(
+        () => false,
+        () => true,
+      );
+      const jobs = (await db.query("select id from jobs")).rows;
+      expect({ injected, rejected, jobs, admissions: admissions() }).toEqual({
+        injected: true,
+        rejected: true,
+        jobs: [],
+        admissions: [],
+      });
+    },
+  );
+
+  test("unobserved report uses only the business update", async () => {
+    const { db, report } = await reportFixture();
+    const statements: string[] = [];
+    const sql = bunLikeSql(db, (q) => statements.push(q));
+    await report({
+      query: sql.query,
+      transaction: async () => {
+        throw Error("unexpected transaction");
+      },
+    });
+    expect(statements).toEqual([expect.stringContaining("update public.sandboxes")]);
+  });
+
   test("report retries and unchanged output captures do not repeat trigger admissions", async () => {
     const { sql, db, caller, id, log, admissions } = await subscriptions();
     await db.query("update sandboxes set task_prompt_id='p' where id=$1", [id]);
@@ -601,27 +735,21 @@ describe("accepted operation correlation", () => {
     expect(admissions().map((e) => e.requestId)).toEqual([owner, owner, owner]);
   });
 
-  test("failed admission evidence leaves the writer able to commit", async () => {
-    const { sql, db, caller, id, log, admissions } = await subscriptions();
-    await db.query("update sandboxes set task_prompt_id='p' where id=$1", [id]);
-    let failed = false;
+  test.each([1, 2])("failed admission evidence read %i leaves the writer able to commit", async (fault) => {
+    const { sql, db, report, log, admissions } = await reportFixture();
+    let reads = 0;
     await sql.transaction!(async (tx) => {
       const wrapper = shareTransactionLogs(tx, {
         query: (q, args) => {
-          if (q.includes("d.next_attempt_at=now()")) {
-            failed = true;
+          if (q.includes("d.next_attempt_at=now()") && ++reads === fault) {
             return tx.query("select 1/0");
           }
           return tx.query(q, args);
         },
       });
-      await continueRequest(
-        crypto.randomUUID(),
-        () => createSqlData(wrapper)(caller).sandboxes.reportTaskOutcome!(id, "p", { state: "ready" }),
-        log,
-      );
+      await continueRequest(crypto.randomUUID(), () => report(wrapper), log);
     });
-    expect(failed).toBe(true);
+    expect(reads).toBe(fault);
     expect(admissions()).toEqual([]);
     expect((await db.query("select id from jobs")).rows).toHaveLength(3);
   });

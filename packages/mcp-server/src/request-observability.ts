@@ -94,11 +94,11 @@ export async function observeTriggerJobs(
     : "";
   // WARNING: A visible in-progress row can belong to a savepoint with its own xmin.
   async function read() {
+    await tx.query("savepoint admission_read");
+    let ids: Set<string> | undefined;
     try {
-      await tx.query("savepoint admission_read");
-      try {
-        const { rows } = await tx.query<{ id: string }>(
-          `with candidates(id,writer) as materialized (
+      const { rows } = await tx.query<{ id: string }>(
+        `with candidates(id,writer) as materialized (
              select d.id,d.xmin from public.outbound_webhook_deliveries d
              where d.next_attempt_at=now() and d.delivered_at is null and d.attempts<5
                and d.payload->>'sandboxId'=$1::uuid::text and d.payload->>'type'=any($2::text[])
@@ -110,40 +110,21 @@ export async function observeTriggerJobs(
            where writer=pg_current_xact_id_if_assigned()::xid
               or (writer::text::bigint > (top_id & 4294967295)
                   and pg_xact_status(((top_id & ~4294967295::bigint) | writer::text::bigint)::text::xid8)='in progress')`,
-          turns ? [sandboxId, types, source] : [sandboxId, types],
-        );
+        turns ? [sandboxId, types, source] : [sandboxId, types],
+      );
 
-        return new Set(rows.map((row) => row.id));
-      } catch {
-        await tx.query("rollback to savepoint admission_read");
-      } finally {
-        await tx.query("release savepoint admission_read");
-      }
+      ids = new Set(rows.map((row) => row.id));
     } catch {
-      return;
+      await tx.query("rollback to savepoint admission_read");
     }
+    await tx.query("release savepoint admission_read");
+    return ids;
   }
   const before = await read();
   if (!before) return;
   return async () => {
     for (const id of (await read()) ?? []) if (!before.has(id)) recordTriggerAdmission(tx, id);
   };
-}
-
-export async function observeCommittedReport(sql: Sql, id: string, writer: string, started: string) {
-  if (!currentRequestId() || !writer || !started || hasTransactionLogs(sql)) return;
-  try {
-    const { rows } = await sql.query<{ id: string }>(
-      `select id from public.outbound_webhook_deliveries
-       where next_attempt_at=$3::timestamptz and delivered_at is null and attempts<5
-         and xmin=$2::xid and pg_current_xact_id_if_assigned() is null
-         and payload->>'sandboxId'=$1::uuid::text and payload->>'type' in ('agent.report.ready','agent.report.blocked')`,
-      [id, writer, started],
-    );
-    for (const row of rows) recordJobAdmission(sql, row.id, null, true);
-  } catch {
-    return;
-  }
 }
 
 type TurnOutcome = "admitted" | "deferred" | "denied" | "uncertain";
