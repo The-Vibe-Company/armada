@@ -24,7 +24,7 @@ import {
 } from "./durable-agents-accounts.ts";
 import { resumeDispatchBlocked, resumeTicketMatches } from "./jobs/resume-authority.ts";
 import { dockerLaunchDispatchAllowed, recordDockerEnrolment } from "./jobs/store.ts";
-import { lockOwnedLaunchAccount } from "./launch-credit.ts";
+import { launchAccountBinding, launchAccountGuard, ownedLaunchAccount } from "./launch-credit.ts";
 import { recordLaunchStage } from "./launch-stage-record.ts";
 import { usesHostLaunch } from "./provider-runtime-admission.ts";
 import { runtimeHealthMatches } from "./runtime-health.ts";
@@ -136,11 +136,12 @@ export function createRuntimeEnrolments(
       docker_host_id: string | null;
       docker_installation_id: string | null;
       issuer_id: string | null;
+      launch?: { account: string } | null;
       durable?: DockerDurableTicket | null;
       hint?: Uint8Array<ArrayBuffer> | null;
     }>(
       `${ticket ? enrolmentTicket + "\n" : ""}select m.user_id,s.id,s.provider,s.org_id,s.owner_id,
-       s.docker_host_id,s.docker_installation_id,h.owner_id as issuer_id${ticket ? ",ticket.durable,ticket.hint" : ""}
+       s.docker_host_id,s.docker_installation_id,h.owner_id as issuer_id${ticket ? `,ticket.durable,ticket.hint,case when $3::boolean then ${launchAccountBinding} end as launch` : ""}
        from public.sandboxes s${ticket ? " cross join ticket" : ""}
        left join public.docker_hosts h on h.id=s.docker_host_id and h.org_id=s.org_id
        join public.members m on m.org_id=s.org_id and (m.user_id=s.owner_id or (s.provider='docker' and m.user_id=h.owner_id))
@@ -175,6 +176,7 @@ export function createRuntimeEnrolments(
   // WARNING: The unlocked ciphertext only plans locks. Authorize against the ticket read under FOR UPDATE.
   async function lockExchangePrerequisites(tx: Sql, candidate: Awaited<ReturnType<typeof lockMemberRows>>) {
     if (!candidate.hint && !candidate.durable) return;
+    if (candidate.launch) throw new RuntimeEnrolmentDenied();
     try {
       const configuration: unknown = candidate.hint
         ? JSON.parse(await decryptSecret(candidate.hint, encryptionKey))
@@ -205,15 +207,25 @@ export function createRuntimeEnrolments(
       (ownerId !== undefined && candidate.owner_id !== ownerId)
     )
       throw new RuntimeEnrolmentDenied();
+    const launch = candidate.launch ? JSON.stringify(candidate.launch) : null;
+    const hosted = usesHostLaunch(candidate.provider);
     let docker_issuer_fence: string | null = null;
-    if (usesHostLaunch(candidate.provider)) {
+    if (hosted) {
       const host = (
         await tx.query<{ epoch: string }>(
           `select e.epoch::text from public.docker_hosts h
            join public.mcp_actor_epochs e on e.org_id=h.org_id and e.user_id=h.owner_id
            where h.id=$1 and h.org_id=$2 and h.owner_id=$3 and h.installation_id=$4
-             and h.hash is not null and h.registration_hash is null and h.revoked_at is null for share of h`,
-          [candidate.docker_host_id, candidate.org_id, candidate.issuer_id, candidate.docker_installation_id],
+             and h.hash is not null and h.registration_hash is null and h.revoked_at is null
+             ${candidate.launch ? launchAccountGuard("$5", "$6", "$7") : ""}
+           for share of h`,
+          [
+            candidate.docker_host_id,
+            candidate.org_id,
+            candidate.issuer_id,
+            candidate.docker_installation_id,
+            ...(candidate.launch ? [candidate.id, candidate.launch.account, launch] : []),
+          ],
         )
       ).rows[0];
       if (!host) throw new RuntimeEnrolmentDenied();
@@ -238,6 +250,7 @@ export function createRuntimeEnrolments(
        and s.stop_requested_at is null and s.deleted_at is null and s.expires_at>now()
        and s.org_id=$2 and s.owner_id=$3 and s.provider=$4
        and s.docker_host_id is not distinct from $5::uuid and s.docker_installation_id is not distinct from $6::uuid
+       ${candidate.launch && !hosted ? launchAccountGuard("$1", "$7", "$8") : ""}
        for update of s`,
         [
           candidate.id,
@@ -246,6 +259,7 @@ export function createRuntimeEnrolments(
           candidate.provider,
           candidate.docker_host_id,
           candidate.docker_installation_id,
+          ...(candidate.launch && !hosted ? [candidate.launch.account, launch] : []),
         ],
       )
     ).rows[0];
@@ -257,6 +271,7 @@ export function createRuntimeEnrolments(
       docker_issuer_fence,
       durable,
       hint: candidate.hint,
+      launch,
     };
   }
   async function issue(input: {
@@ -395,15 +410,15 @@ export function createRuntimeEnrolments(
         }>(
           `select case when $5::boolean then configuration_enc end as configuration_enc,enrolment_expires_at::text as ticket_expiry,
           exists(select 1 from public.jobs where sandbox_id=$1 and generation=$3 and kind='resume') as resuming,
-          exists(select 1 from public.jobs j join public.sandboxes s on s.id=j.sandbox_id
-            where j.sandbox_id=$1 and j.generation=$3 and j.kind='launch' and s.credential_id is not null
-              and not ${lockOwnedLaunchAccount}) as unowned
+          exists(select 1 from public.sandboxes s where s.id=$1 and $5::boolean
+            and (${launchAccountBinding} is distinct from $6::jsonb
+              or ($6::jsonb is not null and not ${ownedLaunchAccount}))) as unowned
          from public.runtime_enrolments where sandbox_id=$1 and enrolment_hash=$2
          and lifecycle_generation=$3::bigint and enrolment_expires_at>clock_timestamp()
          and ${dockerLaunchDispatchAllowed("$1", "$3")}
          and not ${resumeDispatchBlocked("$1", true)}
          and docker_issuer_fence is not distinct from $4::text for update`,
-          [sandbox.id, hash, sandbox.lifecycle_generation, sandbox.docker_issuer_fence, supported],
+          [sandbox.id, hash, sandbox.lifecycle_generation, sandbox.docker_issuer_fence, supported, sandbox.launch],
         )
       ).rows[0];
       if (!row) throw new RuntimeEnrolmentDenied();
@@ -427,7 +442,7 @@ export function createRuntimeEnrolments(
         }>(
           `select j.outcome->>'boat_authority_sha256' as key_digest,s.owner_id,s.org_id,s.source_golden_visibility as visibility,
                   not (j.state in ('queued','leased') and j.deadline_at>clock_timestamp()
-                         and j.attempts<=j.max_attempts and ${lockOwnedLaunchAccount}) as expired
+                         and j.attempts<=j.max_attempts and ${ownedLaunchAccount}) as expired
            from public.jobs j join public.sandboxes s on s.id=j.sandbox_id
            where j.sandbox_id=$1 and j.kind='launch' and j.generation=$2
              and j.payload_enc is not null
@@ -480,9 +495,10 @@ export function createRuntimeEnrolments(
          enrolment_expires_at=null,configuration_enc=null,runtime_protocol_version=$3
          where sandbox_id=$1 and enrolment_hash=$4 and lifecycle_generation=$5
            and enrolment_expires_at>clock_timestamp() and ${dockerLaunchDispatchAllowed("$1", "$5", "durable")}
-           and exists(select 1 from public.sandboxes s where s.id=$1 and s.expires_at>clock_timestamp())
+           and exists(select 1 from public.sandboxes s where s.id=$1 and s.expires_at>clock_timestamp()
+             and ($6::jsonb is null or (${launchAccountBinding}=$6::jsonb and ${ownedLaunchAccount})))
          returning epoch::text`,
-          [sandbox.id, runtimeHash, version, hash, sandbox.lifecycle_generation],
+          [sandbox.id, runtimeHash, version, hash, sandbox.lifecycle_generation, sandbox.launch],
         )
       ).rows[0];
       if (!updated) throw new RuntimeEnrolmentDenied();
