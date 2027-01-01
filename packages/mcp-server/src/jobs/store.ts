@@ -594,6 +594,27 @@ interface EnqueueOptions {
   manualStopActorId?: string;
 }
 
+type TurnCommit = (tx: Sql) => Promise<void>;
+
+export class ExhaustedTurn {
+  readonly reason = TURN_DISPATCH_BUDGET_EXPIRED;
+  readonly unattempted = true;
+  status: "fail" | "done" = "fail";
+
+  constructor(
+    readonly inspect: (tx: Sql) => Promise<TurnCommit | undefined>,
+    public commit: TurnCommit,
+  ) {}
+
+  async reconcile(tx: Sql) {
+    const publish = await this.inspect(tx);
+    if (publish) {
+      this.status = "done";
+      this.commit = publish;
+    }
+  }
+}
+
 export function createJobsStore(sql: Sql, encryptionKey?: string) {
   type TurnClaim = { job?: Job; settlement?: ClaimSettlement };
   async function reconcileTurnClaim(job: Job, owner: string, phase: "claim" | "no_dispatch" | "after_handler") {
@@ -1166,16 +1187,11 @@ export function createJobsStore(sql: Sql, encryptionKey?: string) {
       );
     },
     async complete(job, owner, result) {
-      const state = result.status === "retry" ? "queued" : result.status === "fail" ? "failed" : "done";
       const outcome = result.outcome === undefined ? null : JSON.stringify(result.outcome);
       const refundAttempt = result.status === "retry" && result.unattempted;
       const complete = async (db: Sql, generation: string | null) => {
         noteJobGeneration(generation);
-        if (
-          job.kind === "turn_dispatch" &&
-          result.status === "fail" &&
-          result.reason === TURN_DISPATCH_BUDGET_EXPIRED
-        ) {
+        if (job.kind === "turn_dispatch" && result instanceof ExhaustedTurn) {
           const { requestId } = turnJobRequest(job);
           // WARNING: Check under the sandbox lock because a draining replica can admit after the claim.
           const { rows: deferred } = await db.query(
@@ -1193,7 +1209,9 @@ export function createJobsStore(sql: Sql, encryptionKey?: string) {
             trackJobCommit(db);
             return true;
           }
+          await result.reconcile(db);
         }
+        const state = result.status === "retry" ? "queued" : result.status === "fail" ? "failed" : "done";
         const { rows } = await db.query<{ completed: boolean }>(
           `select public.complete_job($1,$2,$3,$4,$5,
              case when $5 = 'failed' and kind = '${DURABLE_WAKE}'

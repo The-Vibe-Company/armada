@@ -1,5 +1,5 @@
 import { API_FAILURE_STATUS, type CredentialKind, type Harness } from "@armada/core";
-import { sandboxOperations } from "@armada/core/contract";
+import { type SendResult, sandboxOperations } from "@armada/core/contract";
 import {
   ACCOUNT_WORKING_PREDICATE,
   decryptSecret,
@@ -24,7 +24,6 @@ import {
   RUNTIME_LANE,
   RUNTIME_REQUEST_EVIDENCE,
   resetAbandonedTurn,
-  TURN_DISPATCH_BUDGET_EXPIRED,
   TURN_FIFO_ELIGIBLE,
   TURN_LIFECYCLE_WAITING,
   TURN_RECOVERY_ELIGIBLE,
@@ -36,7 +35,7 @@ import { apiFailureCode } from "./api-failure.ts";
 import type { Caller } from "./caller.ts";
 import { DataError } from "./data-error.ts";
 import { type Job, type JobKind, MODAL_INITIAL_TURN } from "./jobs/runner.ts";
-import { createJobsStore } from "./jobs/store.ts";
+import { createJobsStore, ExhaustedTurn } from "./jobs/store.ts";
 import { type LaunchAuthority, launchAuthorityCurrent } from "./jobs/template-launch-authority.ts";
 import { usesHostLaunch } from "./provider-runtime-admission.ts";
 import { continueRequest, noteTurnOutcome, recordOperatorDiagnostic } from "./request-observability.ts";
@@ -46,6 +45,7 @@ import type { RuntimeFollowupInput } from "./runtime-followup.ts";
 import type { RuntimeTurnClaim } from "./runtime-resume.ts";
 import { boundedSandboxCall } from "./sandbox-call.ts";
 import { refuseConversationSelector, SINGLE_CONVERSATION_GUIDANCE } from "./sandbox-conversation.ts";
+import { releaseRefusedActivity, restoreFirstConversation } from "./sandbox-lifecycle.ts";
 import { ResumeTurnDeferred, ToolError } from "./tool-error.ts";
 import { runtimeWakes, SANDBOX_ADMISSION_WAKE } from "./wake-bus.ts";
 
@@ -134,13 +134,13 @@ function refuseQueuedTurn(tx: Sql, candidate: AdmissionEntry, reason: string) {
 }
 
 // WARNING: Replaying a send can acquire activity or publish a task under revoked authority.
-async function acceptedCommand(tx: Sql, entry: AdmissionEntry, key: string) {
+async function commandOutcome(tx: Sql, entry: AdmissionEntry, key: string) {
   const { rows } = await tx.query<{
     request_id: string;
     epoch: string;
     request_enc: Uint8Array<ArrayBuffer>;
     result_enc: Uint8Array<ArrayBuffer>;
-    native_prompt_id: string;
+    native_prompt_id: string | null;
     provider: string;
   }>(
     `select c.request_id,c.epoch::text,c.request_enc,c.result_enc,q.native_prompt_id,s.provider
@@ -150,7 +150,7 @@ async function acceptedCommand(tx: Sql, entry: AdmissionEntry, key: string) {
     where q.sandbox_id=$1 and q.request_id=$2 and ${RUNTIME_LANE}
       and q.org_id=s.org_id and q.owner_id=s.owner_id and q.dispatch_generation=s.lifecycle_generation
       and c.request_id in ('docker_prompt_'||q.request_id::text,'follow_'||q.request_id::text)
-      and c.result_enc is not null and c.accepted_prompt_id::text=q.native_prompt_id`,
+      and c.result_enc is not null and c.accepted_prompt_id::text is not distinct from q.native_prompt_id`,
     [entry.sandbox_id, entry.request_id],
   );
   const command = rows[0];
@@ -161,11 +161,7 @@ async function acceptedCommand(tx: Sql, entry: AdmissionEntry, key: string) {
     const reply = JSON.parse(await decryptSecret(command.result_enc, key));
     const host = usesHostLaunch(command.provider);
     if (command.request_id !== (host ? "docker_prompt_" : "follow_") + entry.request_id) return;
-    const read = host ? readDockerPromptReceipt : readRuntimeCommandSuccess;
-    const accepted = read(reply, command.epoch, command.request_id);
     if (
-      !accepted ||
-      accepted.promptId !== command.native_prompt_id ||
       saved.id.toLowerCase() !== entry.sandbox_id ||
       saved.request_id !== entry.request_id ||
       request.version !== 1 ||
@@ -173,7 +169,24 @@ async function acceptedCommand(tx: Sql, entry: AdmissionEntry, key: string) {
       request.requestId !== command.request_id ||
       request.sandboxId !== entry.sandbox_id ||
       request.input.sandboxId !== entry.sandbox_id ||
-      request.input.text !== saved.prompt ||
+      request.input.text !== saved.prompt
+    )
+      return;
+    if (
+      !host &&
+      command.native_prompt_id === null &&
+      reply.epoch === command.epoch &&
+      reply.requestId === command.request_id &&
+      reply.status === 409 &&
+      reply.body?.error === "conversation_busy" &&
+      Object.keys(reply.body).length === 1
+    )
+      return "busy";
+    const read = host ? readDockerPromptReceipt : readRuntimeCommandSuccess;
+    const accepted = read(reply, command.epoch, command.request_id);
+    if (
+      !accepted ||
+      accepted.promptId !== command.native_prompt_id ||
       (request.input.conversationId !== undefined && request.input.conversationId !== accepted.conversationId)
     )
       return;
@@ -191,12 +204,32 @@ async function acceptedCommand(tx: Sql, entry: AdmissionEntry, key: string) {
   }
 }
 
-async function settleAcceptedCommand(tx: Sql, entry: AdmissionEntry, key: string) {
-  const receipt = await acceptedCommand(tx, entry, key);
+async function settleCommand(tx: Sql, entry: AdmissionEntry, key: string) {
+  const receipt = await commandOutcome(tx, entry, key);
   if (!receipt) return false;
+  return publishCommand(tx, entry, key, receipt);
+}
+
+async function publishCommand(tx: Sql, entry: AdmissionEntry, key: string, receipt: SendResult | "busy") {
+  if (receipt === "busy") {
+    if (!entry.dispatch_generation) throw new Error("Missing turn generation.");
+    await releaseRefusedActivity(tx, entry.sandbox_id, entry.dispatch_generation, entry.request_id);
+    await tx.query(
+      `with refused as (update public.account_turn_queue set state='failed',dispatch_until=null,dispatch_generation=null,
+         failure_reason='Conversation busy. Wait for the current prompt to finish before resending.'
+         where sandbox_id=$1 and request_id=$2 and state='dispatching' and dispatch_generation=$3
+         returning sandbox_id,account_id)
+       delete from public.account_agent_reservations r using refused q
+       where r.sandbox_id=q.sandbox_id and r.account_id=q.account_id
+         and not exists(select 1 from public.account_turn_queue other where other.sandbox_id=q.sandbox_id
+           and other.request_id<>$2 and other.state='dispatching')`,
+      [entry.sandbox_id, entry.request_id, entry.dispatch_generation],
+    );
+    return "failed";
+  }
   const sealed = await encryptSecret(JSON.stringify(receipt), key);
-  await publishAccountTurnReceipt(tx, entry.sandbox_id, entry.request_id, sealed);
-  return true;
+  await publishAccountTurnReceipt(tx, entry.sandbox_id, entry.request_id, sealed, receipt);
+  return "admitted";
 }
 
 async function admitAccountTurn(
@@ -265,7 +298,7 @@ async function admitAccountTurn(
       );
       if (!current.rows.length) return null;
       if (claim.reconcileOnly) {
-        if (key && current.rows[0]!.expired) await settleAcceptedCommand(tx, candidate, key);
+        if (key && current.rows[0]!.expired) await settleCommand(tx, candidate, key);
         if (!(await claim.canDispatch(tx))) throw new TurnAdmissionLeaseLost();
         return null;
       }
@@ -297,7 +330,7 @@ async function admitAccountTurn(
       );
       const refuse = async (reason: string) => {
         if (!recovering) await refuseQueuedTurn(tx, candidate, reason);
-        else if (key && current.rows[0]!.expired && !(await settleAcceptedCommand(tx, candidate, key)))
+        else if (key && current.rows[0]!.expired && !(await settleCommand(tx, candidate, key)))
           await failTurnReceipt(tx, candidate.sandbox_id, candidate.request_id, true);
         if (!(await claim.canDispatch(tx))) throw new TurnAdmissionLeaseLost();
         return null;
@@ -450,11 +483,31 @@ export function createTurnDispatchJob(
             return { status: "done" };
           }
         }
-        return {
-          status: "fail",
-          reason: TURN_DISPATCH_BUDGET_EXPIRED,
-          unattempted: true,
-          async commit(tx) {
+        return new ExhaustedTurn(
+          async (tx) => {
+            // WARNING: The window can expire or a reply can arrive after admission inspection.
+            const {
+              rows: [turn],
+            } = await tx.query<AdmissionEntry>(
+              `select q.* from public.account_turn_queue q join public.jobs j
+                 on j.sandbox_id=q.sandbox_id and j.org_id=q.org_id and j.kind='turn_dispatch'
+                 and j.idem_key::jsonb->>5=q.request_id::text
+               where q.sandbox_id=$1 and q.request_id=$2 and j.id=$3 and j.lease_epoch=$4
+               for update of q nowait`,
+              [sandboxId, requestId, job.id, job.lease_epoch],
+            );
+            if (!turn) throw new Error("Exhausted turn receipt changed.");
+            if (turn.state === "admitted") return async () => noteTurnOutcome("admitted");
+            if (turn.state !== "dispatching") return;
+            const receipt = await commandOutcome(tx, turn, key);
+            if (!receipt) return;
+            return async (locked) => {
+              await locked.query("lock table public.account_turn_queue in row exclusive mode nowait");
+              const outcome = await publishCommand(locked, turn, key, receipt);
+              noteTurnOutcome(outcome === "admitted" ? "admitted" : "denied");
+            };
+          },
+          async (tx) => {
             // WARNING: Waiting for the receipt here can deadlock with receipt-first claim reconciliation.
             await tx.query("lock table public.account_turn_queue in row exclusive mode nowait");
             const { rows } = await tx.query<{ uncertain: boolean }>(
@@ -473,7 +526,7 @@ export function createTurnDispatchJob(
             );
             if (rows[0]) noteTurnOutcome(rows[0].uncertain ? "uncertain" : "denied");
           },
-        };
+        );
       }
       const claim = { job, canDispatch: context.canDispatch, handoffGeneration: context.handoffGeneration };
       const admitted = await admitClaimedAccountTurn(sql, claim, now, { key, pause, signal: context.signal });
@@ -504,7 +557,15 @@ export function createTurnDispatchJob(
   } satisfies JobKind;
 }
 
-export function publishAccountTurnReceipt(tx: Sql, sandboxId: string, requestId: string, result: Uint8Array) {
+async function publishAccountTurnReceipt(
+  tx: Sql,
+  sandboxId: string,
+  requestId: string,
+  result: Uint8Array,
+  receipt: SendResult,
+) {
+  if (receipt.runtime?.kind === "armada" && receipt.conversationId === `first_${requestId}`)
+    await restoreFirstConversation(tx, sandboxId, requestId, receipt.runtime.epoch, receipt.promptId);
   return tx.query(
     `with admitted as (update public.account_turn_queue set state='admitted',result_enc=$3,failure_reason=null
         where sandbox_id=$1 and request_id=$2 and state='dispatching' returning sandbox_id,account_id,native_prompt_id)
@@ -689,8 +750,8 @@ export async function dispatchAccountTurn(
     phase = "publish_receipt";
     const resultEnc = await encryptSecret(JSON.stringify(result), key);
     await settleAccountTurn(sql, entry, claim, async (tx, currentActor) => {
-      if (currentActor) await publishAccountTurnReceipt(tx, entry.sandbox_id, entry.request_id, resultEnc);
-      else if (!(await settleAcceptedCommand(tx, entry, key))) await failTurnReceipt(tx, sandboxId, requestId, true);
+      if (currentActor) await publishAccountTurnReceipt(tx, entry.sandbox_id, entry.request_id, resultEnc, result);
+      else if (!(await settleCommand(tx, entry, key))) await failTurnReceipt(tx, sandboxId, requestId, true);
     });
     runtimeWakes.notify(SANDBOX_ADMISSION_WAKE);
   } catch (error) {
@@ -703,7 +764,8 @@ export async function dispatchAccountTurn(
       error instanceof TemplateLaunchRefusal &&
       (error.reason === "secret_unavailable" || error.reason === "secret_version_changed");
     const outcome = await settleAccountTurn(sql, entry, claim, async (tx, currentActor) => {
-      if (!currentActor && (await settleAcceptedCommand(tx, entry, key))) return "admitted";
+      const settled = await settleCommand(tx, entry, key);
+      if (settled) return settled;
       const unchanged = await tx.query<{ stopped_runtime: boolean }>(
         `select (s.status='stopped' and coalesce(${RUNTIME_LANE},false)) as stopped_runtime from public.sandboxes s
         join public.account_turn_queue q on q.sandbox_id=s.id and q.request_id=$2
