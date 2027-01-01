@@ -14,6 +14,8 @@ import { dockerPoolOpenCodeModel } from "./docker-launch-account.ts";
 import { readPoolAccounts } from "./launch-account-pool.ts";
 import { launchCredentials } from "./launch-credentials.ts";
 
+export type RecoverTemplateCapacity = (accountId: string, model?: string) => Promise<"settled" | "pending" | false>;
+
 export async function selectTemplateAccount(
   tx: Sql,
   actor: GoldenActor,
@@ -23,6 +25,7 @@ export async function selectTemplateAccount(
   encryptionKey: string | undefined,
   sandboxId: string | null = null,
   clock: () => number = Date.now,
+  recover?: RecoverTemplateCapacity,
 ) {
   const { harness, accountSteps: steps } = definition;
   if (!steps?.length) throw new VaultError("invalid", "This template has no account steps.");
@@ -79,16 +82,7 @@ export async function selectTemplateAccount(
         throw error;
       }
     } else models.push(...requested.map((step) => step.model ?? definition.model));
-    const fullModels = new Set<string>();
-    for (const model of models) {
-      try {
-        await checkAccountLimits(tx, row, row.id, sandboxId, model);
-      } catch (error) {
-        if (!(error instanceof AccountCapacityRefusal)) throw error;
-        fullModels.add(model);
-      }
-    }
-    const base = { ...candidate, models, fullModels };
+    const base = { ...candidate, models, fullModels: new Set<string>() };
     candidates.set(
       row.id,
       metered
@@ -96,19 +90,38 @@ export async function selectTemplateAccount(
         : { ...base, billing: "subscription", windows },
     );
   }
-  const decision = chooseTemplateAccount(harness, definition.model, steps, {
+  const facts = {
     now: budgets.now,
     candidates,
     allowOrgScope: true,
     canWait: sandboxId !== null,
     ...(budgets.template ? { templateBudget: budgets.template } : {}),
-  });
-  if (decision.kind === "account") return { index: decision.skips.length, ...decision };
+  };
+  // Credential locks are acquired by id. Inspect capacity in policy order only for eligible steps.
+  let pending = false;
+  let decision = chooseTemplateAccount(harness, definition.model, steps, facts);
+  while (decision.kind === "account") {
+    const { credentialId, model } = decision;
+    const row = visible.get(credentialId)!;
+    try {
+      await checkAccountLimits(tx, row, credentialId, sandboxId, model, async (limit) => {
+        const result = await recover?.(credentialId, limit);
+        pending ||= result === "pending";
+        return result === "settled";
+      });
+      return { index: decision.skips.length, ...decision };
+    } catch (error) {
+      if (!(error instanceof AccountCapacityRefusal)) throw error;
+      const candidate = candidates.get(credentialId)!;
+      candidates.set(credentialId, { ...candidate, fullModels: new Set([...(candidate.fullModels ?? []), model]) });
+      decision = chooseTemplateAccount(harness, definition.model, steps, facts);
+    }
+  }
+  if (pending || decision.kind === "wait")
+    throw new AccountCapacityRefusal("account_full", "Waiting for a template account slot.");
   const reasons = decision.skips.map(({ reason }) => reason);
   const budget = reasons.find(isBudgetRefusal);
   if (budget) throw budgetError(budget);
-  if (decision.kind === "wait")
-    throw new AccountCapacityRefusal("account_full", "Waiting for a template account slot.");
   const quota = reasons.find(
     (reason): reason is Extract<AccountRefusal, { code: "account_low_quota" }> => reason.code === "account_low_quota",
   );

@@ -3,7 +3,7 @@ import { templateAccountSteps } from "@armada/core/contract";
 import { createSqlVaultStore, type Sql, VaultError } from "@armada/core/server";
 import { releaseAccountCapacity } from "./account-capacity.ts";
 import { launchCredentials } from "./launch-credentials.ts";
-import { selectTemplateAccount } from "./template-account-selection.ts";
+import { type RecoverTemplateCapacity, selectTemplateAccount } from "./template-account-selection.ts";
 import { recordSandboxAccountUsagePricing } from "./turn-pricing.ts";
 
 type Binding = {
@@ -87,6 +87,7 @@ export async function templateTurnChange(
   id: string,
   key: string | undefined,
   clock = Date.now,
+  recover?: RecoverTemplateCapacity,
 ) {
   const { actor, templateId, scope, definition } = policy;
   const { credentialId, credentialVersion, model } = await selectTemplateAccount(
@@ -98,6 +99,7 @@ export async function templateTurnChange(
     key,
     id,
     clock,
+    recover,
   );
   if (
     credentialId === policy.current.credentialId &&
