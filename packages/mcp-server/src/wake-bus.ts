@@ -294,8 +294,7 @@ export function shareTransactionLogs(tx: Sql, wrapper: Sql) {
   return wrapper;
 }
 
-// PostgreSQL can acknowledge COMMIT as ROLLBACK after a swallowed SQL error.
-// Only a successful rollback to a tracked savepoint restores the earlier logs.
+// WARNING: PostgreSQL can acknowledge COMMIT as ROLLBACK after a swallowed SQL error.
 export function noteLogQueryFailure(query: Sql["query"]) {
   const pending = transactionLogs.get(query);
   if (pending) pending.failed = true;

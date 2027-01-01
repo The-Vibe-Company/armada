@@ -64,18 +64,15 @@ export function pgArray(items: readonly unknown[]): string {
   return `{${items.map(element).join(",")}}`;
 }
 
-// Only an intact pool query can recover a missing transaction method. A forwarding
-// callback may hide the transaction query, so track the owner during that call only.
 const pools = new WeakMap<Sql["query"], Sql>();
 const transactionOwner = new AsyncLocalStorage<Sql | null>();
 
-export function withReportTransaction<T>(sql: Sql, write: (tx: Sql) => Promise<T>): Promise<T> {
+export function withReportTransaction<T>(sql: Sql, write: (tx: Sql) => Promise<T>) {
   if (hasTransactionLogs(sql)) return write(sql);
   const pool = sql.transaction ? sql : pools.get(sql.query);
   if (!pool?.transaction) return write(sql);
 
-  // Mask unrelated outer transactions. Opaque adapters still write, without
-  // asserting a commit unless the callback runs under a registered owner.
+  // WARNING: Mask any outer owner so a forwarding adapter cannot inherit an unrelated commit.
   return transactionOwner.run(null, () =>
     pool.transaction!((tx) => {
       const owner = transactionOwner.getStore();
@@ -117,11 +114,12 @@ export function sqlOver(driver: SqlDriver): Sql {
     ...(transaction
       ? {
           async transaction<T>(work: (sql: Sql) => Promise<T>) {
+            const observingReport = transactionOwner.getStore() !== undefined;
             let publish: (() => void) | undefined;
             const result = await transaction(async (tx) => {
               const sql = sqlOver(tx);
               publish = collectTransactionWakes(sql);
-              return transactionOwner.getStore() !== undefined ? transactionOwner.run(sql, () => work(sql)) : work(sql);
+              return observingReport ? transactionOwner.run(sql, () => work(sql)) : work(sql);
             });
             publish?.();
             return result;
