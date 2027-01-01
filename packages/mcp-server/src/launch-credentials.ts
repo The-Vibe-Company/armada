@@ -184,9 +184,11 @@ export function launchCredentials(
     ...(ownership ? { launchAccountDefault: ownership.launchAccountDefault } : {}),
     ...(repositoryAccess
       ? ({
-          async authorizeRepositories(actor, credentials, repositories) {
-            // Only a visible, resolved account can preempt repository metadata errors.
-            // The reservation transaction still checks the final account under lock.
+          async authorizeRepositories(
+            actor,
+            credentials: Pick<HarnessCredentials, "github" | "binding">,
+            repositories,
+          ) {
             const binding = credentials.binding;
             if (binding && repositories.length) {
               const borrowed = await reader.borrowedCredential?.(actor.userId, actor.orgId, binding.credentialId);

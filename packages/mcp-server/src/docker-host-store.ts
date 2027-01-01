@@ -251,7 +251,6 @@ function notRunning(n: number): string {
       and (j.bound_operation is distinct from 'restore' or r.bound_operation not in ('stop','delete','deletePhysical')))
       or (r.snapshot_id is not null and j.snapshot_id is not null)))`;
 }
-// Rank only deliverable startup work. Recheck the same pin under lock at final pickup.
 function eligibleMachineLaunch(capability: number, pickup = false) {
   return `not exists(select 1 from public.jobs launch
     join public.docker_machine_bindings b on b.sandbox_id=launch.sandbox_id and b.machine_generation=launch.generation

@@ -20,7 +20,13 @@ import { launchCredentials } from "../src/launch-credentials.ts";
 import { createLaunchCleanupJob, createLaunchResolver } from "../src/machine-binding.ts";
 import { createRuntimeEnrolments, RuntimeEnrolmentDenied } from "../src/runtime-enrolment.ts";
 import { runtimeConfigurationWithVariables } from "../src/runtime-readable-variables.ts";
-import { approveLaunchCredit, creditKinds, expectBorrowRefusal, seedCreditAccount } from "./launch-credit.fixture.ts";
+import {
+  approveLaunchCredit,
+  creditKinds,
+  expectBorrowRefusal,
+  seedCreditAccount,
+  snapshotUsage,
+} from "./launch-credit.fixture.ts";
 import { modalAdmissionFixture } from "./modal-admission.fixture.ts";
 import { rowOnlyDatabase } from "./row-only-database.ts";
 import { bunLikeSql, fakeBoat, ENCRYPTION_KEY as key } from "./support.ts";
@@ -63,6 +69,7 @@ async function setup(provider: "modal" | "boat", scenario: string, kind: keyof t
     values($1,$2,'credit','private','modal','workspace','main','ap-test','image',$3)`,
       [org, userId, { repos: [{ url: "https://github.com/example/web", dir: "web", branch: "main" }], init: [] }],
     );
+  let metadataRequests = 0;
   const admitModalLaunch = await modalAdmissionFixture(
     sql,
     key,
@@ -71,6 +78,17 @@ async function setup(provider: "modal" | "boat", scenario: string, kind: keyof t
     provider === "modal"
       ? { ...fakeBoat().provider, id: "modal", harnesses: HARNESSES }
       : { ...fakeBoat().provider, managementIdentity: async () => ({ scope: "org", ownerId: org }) },
+    scenario === "approved"
+      ? launchCredentials(store, key, undefined, undefined, {
+          store,
+          app: null,
+          fetch: (async () => {
+            metadataRequests++;
+            if (metadataRequests === 1) throw Error("metadata outage");
+            return Response.json({ private: false });
+          }) as unknown as typeof fetch,
+        })
+      : undefined,
   );
   const input = {
     org,
@@ -105,6 +123,7 @@ async function setup(provider: "modal" | "boat", scenario: string, kind: keyof t
     caller,
     launch,
     request,
+    metadataRequests: () => metadataRequests,
     context: { caller, data: data(caller), admitModalLaunch },
   };
 }
@@ -119,13 +138,23 @@ const borrowedCases = [
   ["boat", "zai"],
 ] as const;
 test.each(borrowedCases)("approved borrowed %s %s launch refuses before admission", async (provider, kind) => {
-  const { sql, org, owner, userId, account, launch, context, request } = await setup(provider, "approved", kind);
+  const { sql, org, owner, userId, account, launch, context, request, metadataRequests } = await setup(
+    provider,
+    "approved",
+    kind,
+  );
   const revoke = await approveLaunchCredit(sql, org, owner, userId, account.id, account.version);
   await expectBorrowRefusal(sql, () => launch(true), context, request);
+  expect(metadataRequests()).toBe(0);
   await revoke();
   await expect(launch(true)).rejects.toMatchObject({ code: "missing_credential" });
   const own = await seedCreditAccount(sql, key, userId, kind);
-  expect(await launch(false, own)).toMatchObject({ sandbox: { status: "starting" } });
+  await expect(launch(false, own)).rejects.toMatchObject({ code: "no_credentials" });
+  expect(metadataRequests()).toBe(1);
+  const accepted = await launch(false, own);
+  expect(accepted).toMatchObject({ sandbox: { status: "starting" } });
+  expect(await launch(false, own)).toEqual(accepted);
+  expect(metadataRequests()).toBe(2);
 });
 
 async function admit(provider: "modal" | "boat", scenario: string) {
@@ -180,12 +209,14 @@ test.each([...successes, ...denied, ...interrupted, "at exchange"])(
       )
     ).rows[0]!;
     const invalidate = () => db.query("update credentials set value_enc=decode('00','hex') where id=$1", [account.id]);
+    let prior: { id: string; version: number } | undefined;
     if (scenario === "legacy") {
       const lender = await db.query<{ id: string; version: number }>(
         "select id,version from credentials where owner_id=$1 and kind='claude_oauth'",
         [owner],
       );
       const borrowed = lender.rows[0]!;
+      prior = borrowed;
       await db.query("update sandboxes set credential_id=$1,credential_version=$2 where id=$3", [
         borrowed.id,
         borrowed.version,
@@ -286,6 +317,13 @@ test.each([...successes, ...denied, ...interrupted, "at exchange"])(
       const before = await jobState();
       expect(await replay()).toMatchObject({ sandbox: { id, status: "failed" } });
       expect(await jobState()).toEqual(before);
+      expect(await snapshotUsage(sql, prior!.id, prior!.version, 25)).toEqual([{ used: 0 }]);
+      const cleanup = createModalLaunchCleanupJob(sql, open);
+      await run(jobs, { delete: createLaunchCleanupJob(sql, jobs, { modal: cleanup.run }, cleanup) });
+      expect(
+        (await db.query("select status,stopped_at is not null as exited from sandboxes where id=$1", [id])).rows,
+      ).toEqual([{ status: "failed", exited: true }]);
+      expect(await snapshotUsage(sql, prior!.id, prior!.version, 30)).toEqual([{ used: 0 }]);
     }
     if (successes.includes(scenario)) {
       expect(effects).toEqual(["create", "bootstrap", "enrolled"]);

@@ -40,7 +40,6 @@ import { insertSandboxFixture } from "../../core/test/sandbox.fixture.ts";
 import { type Executor, type State, tick } from "../../docker-host/src/daemon.ts";
 import { httpApi } from "../../docker-host/src/host.ts";
 import { Armada, ArmadaError, type SendInput } from "../../sdk/src/index.ts";
-import { recordAccountQuotaSnapshot } from "../src/account-quota.ts";
 import { createTurnDispatchJob } from "../src/account-turn-dispatch.ts";
 import { createTurnExecutor } from "../src/account-turn-execute.ts";
 import { createAccountTurnQueue } from "../src/account-turn-queue.ts";
@@ -69,7 +68,7 @@ import { createLaunchResolver, resolveLaunchBinding } from "../src/machine-bindi
 import { controlRoutes } from "../src/modules.ts";
 import { continueRequest, observeRequest } from "../src/request-observability.ts";
 import { createRuntimeCommands } from "../src/runtime-commands.ts";
-import { createRuntimeEnrolments } from "../src/runtime-enrolment.ts";
+import { createRuntimeEnrolments, RuntimeEnrolmentDenied } from "../src/runtime-enrolment.ts";
 import { createRuntimeEvents } from "../src/runtime-events.ts";
 import { createRuntimeGitHub } from "../src/runtime-github.ts";
 import { createRuntimeMcp } from "../src/runtime-mcp.ts";
@@ -78,7 +77,13 @@ import { createSandboxDockerDetail, projectDockerLaunchRepositories } from "../s
 import { createServerRoutineScheduler } from "../src/server-routines.ts";
 import { collectTransactionWakes, runtimeWakes } from "../src/wake-bus.ts";
 import { runDockerStop } from "./docker-stop.fixture.ts";
-import { approveLaunchCredit, creditKinds, expectBorrowRefusal, seedCreditAccount } from "./launch-credit.fixture.ts";
+import {
+  approveLaunchCredit,
+  creditKinds,
+  expectBorrowRefusal,
+  seedCreditAccount,
+  snapshotUsage,
+} from "./launch-credit.fixture.ts";
 import { useMigratedDatabase } from "./migrated-database.ts";
 import { publishedRequest, publishedResponse } from "./published-response.ts";
 
@@ -428,7 +433,7 @@ async function fixture(
             if (path === "https://api.github.com/user")
               return Response.json({ id: 123, login: "owner", name: "Owner" });
             expect(new Headers(init?.headers).has("authorization")).toBe(false);
-            if (options.metadataOutage?.()) return new Response(null, { status: 503 });
+            if (options.metadataOutage?.()) throw Error("metadata outage");
             return Response.json({ private: false, full_name: "example/project" });
           }) as typeof fetch,
         }).authorizeRepositories
@@ -2354,7 +2359,7 @@ const inactiveFirstPromptCases = [
   "attempts exhausted",
   "account rotated",
   "rotated after start",
-] as const;
+];
 test.each(inactiveFirstPromptCases)(
   "an inactive Docker first prompt only reads the existing journal (%s)",
   async (delivery) => {
@@ -2411,8 +2416,15 @@ test.each(inactiveFirstPromptCases)(
           delivery === "attempts exhausted",
         ],
       );
+      if (delivery === "account rotated" || delivery === "rotated after start") {
+        await server.runClaim();
+        await sql.query("update jobs set run_after=now() where sandbox_id=$1 and kind='launch'", [f.body.requestId]);
+      }
       const { runtimeToken, epoch } = f.session()!;
       const commands = createRuntimeCommands(authority, key);
+      await expect(commands.next(runtimeToken, String(Number(epoch) + 1))).rejects.toBeInstanceOf(
+        RuntimeEnrolmentDenied,
+      );
       const { command } = await commands.next(runtimeToken, epoch);
       expect(command?.op).toBe("getPrompt");
       const restarted = new Runner(journal, grant, drivers);
@@ -4890,6 +4902,10 @@ test.each(Object.keys(creditKinds) as (keyof typeof creditKinds)[])(
     for (const request of [host, snapshot])
       await expectBorrowRefusal(sql, () => context.launchDocker(request), context, request);
     if (kind === "claude_oauth") {
+      const hidden = await seedReadySnapshot({ ...f, actor: f.admin }, snapshotConfig, { name: "private-snapshot" });
+      for (const snapshotId of [hidden, randomUUID()]) {
+        await expect(context.launchDocker({ ...snapshot, snapshotId })).rejects.toMatchObject({ code: "not_found" });
+      }
       await sql.query("insert into agent_defaults(user_id,harness,credential_id) values($1,$2,$3)", [
         f.actor.userId,
         harness,
@@ -4907,14 +4923,14 @@ test.each(Object.keys(creditKinds) as (keyof typeof creditKinds)[])(
     });
     expect(requests).toBe(1);
     outage = false;
-    expect(await context.launchDocker({ ...snapshot, credentialId: own })).toMatchObject({
-      sandbox: { status: "starting" },
-    });
+    const accepted = await context.launchDocker({ ...snapshot, credentialId: own });
+    expect(accepted).toMatchObject({ sandbox: { status: "starting" } });
+    outage = true;
+    expect(await context.launchDocker({ ...snapshot, credentialId: own })).toEqual(accepted);
+    expect(requests).toBe(2);
   },
 );
 
-// Reproduce d8c95a71d's persisted pin in both the launch job and sandbox. Changing
-// the sandbox alone would fail machine binding before the claimant can reconcile.
 async function previousWriter(f: Fixture) {
   const id = await borrow(f);
   const { rows } = await sql.query<{ payload_enc: Uint8Array<ArrayBuffer> }>(
@@ -4930,30 +4946,6 @@ async function previousWriter(f: Fixture) {
   ]);
   await sql.query("update sandboxes set credential_id=$1 where id=$2", [id, f.body.requestId]);
   return id;
-}
-
-async function snapshotUsage(id: string, usedPercent: number) {
-  const eventAt = Date.now() + usedPercent * 1000;
-  await recordAccountQuotaSnapshot(sql, {
-    id,
-    version: 2,
-    source: "claude_rate_limit",
-    eventAt,
-    observedAt: new Date(eventAt).toISOString(),
-    payload: {
-      windows: [
-        {
-          id: "seven_day",
-          label: "7d",
-          kind: "seven_day",
-          usedPercent,
-          resetsAt: new Date(eventAt + 86400000).toISOString(),
-        },
-      ],
-    },
-  });
-  return (await sql.query("select used_percent::float8 as used from account_credit_requests where account_id=$1", [id]))
-    .rows;
 }
 
 test.each(["direct", "org", "before dispatch", "before pickup", "after create", "before bootstrap pickup"] as const)(
@@ -4977,7 +4969,8 @@ test.each(["direct", "org", "before dispatch", "before pickup", "after create", 
       const pending = "select bound_operation from docker_host_jobs where bound_sandbox_id=$1 and outcome is null";
       const { rows } = await sql.query(pending, [f.body.requestId]);
       expect(rows).toEqual([{ bound_operation: scenario === "before pickup" ? "create" : "bootstrap" }]);
-      await previousWriter(f);
+      if (scenario === "before pickup") await previousWriter(f);
+      else await sql.query("update credentials set value_enc=decode('00','hex') where id=$1", [f.body.credentialId]);
       await f.step();
       expect(f.jobs.length).toBe(scenario === "before pickup" ? 0 : 1);
       return;
@@ -4996,7 +4989,7 @@ test.each(["direct", "org", "before dispatch", "before pickup", "after create", 
       expect((await sql.query("select status from sandboxes where id=$1", [f.body.requestId])).rows).toEqual([
         { status: "failed" },
       ]);
-      for (const pct of [25, 30]) expect(await snapshotUsage(legacy, pct)).toEqual([{ used: 0 }]);
+      for (const pct of [25, 30]) expect(await snapshotUsage(sql, legacy, 2, pct)).toEqual([{ used: 0 }]);
     }
   },
 );
@@ -5018,7 +5011,6 @@ test.each(["legacy create", "rotated create", "rotated bootstrap"] as const)(
       ]);
     };
     await queue(first);
-    // d8c95a71d could queue a borrowed create. Bootstrap coverage uses a supported owner launch.
     if (scenario === "legacy create") await previousWriter(f);
     else await sql.query("update credentials set value_enc=decode('00','hex') where id=$1", [f.body.credentialId]);
     const later = [randomUUID(), randomUUID()];
@@ -5043,7 +5035,6 @@ test.each(["legacy create", "rotated create", "rotated bootstrap"] as const)(
     await f.step();
     expect(f.jobs).toHaveLength(bootstrap ? 3 : 2);
     expect(await pending()).toEqual([denied]);
-    // Completing the later creates wakes their launch workers. Let the refused claimant run first.
     await sql.query("update jobs set run_after=now()+interval '1 minute' where sandbox_id=any($1::uuid[])", [later]);
     await sql.query("update jobs set run_after=now() where sandbox_id=$1 and kind='launch'", [first]);
     await service.runClaim();

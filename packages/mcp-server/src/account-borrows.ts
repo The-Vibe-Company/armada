@@ -75,9 +75,6 @@ const toMs = (v: string | Date | null | undefined) =>
 
 const ALLOW_SQL = `select window_id as "windowId",granted_percent::float8 as "grantedPercent",baseline_used_percent::float8 as "baselineUsedPercent" from public.account_credit_requests where account_id=$1 and account_version=$2 and org_id=$3 and borrower_id=$4 and status='approved' and revoked_at is null and expires_at>$5::timestamptz and granted_percent is not null and used_percent<granted_percent for share`;
 const METER_GRANTS_SQL = `select id,borrower_id as "borrowerId",window_id as "windowId",granted_percent::float8 as "grantedPercent",baseline_used_percent::float8 as "baselineUsedPercent",used_percent::float8 as "usedPercent",last_observed_used_percent::float8 as "lastObservedUsedPercent",coalesce(last_attributed_at,decided_at,created_at) as since from public.account_credit_requests where account_id=$1 and account_version=$2 and status='approved' and revoked_at is null and expires_at>$3::timestamptz and granted_percent is not null order by id for update`;
-// A first transition straight from starting to failed proves the launch never
-// reached readiness. Keep the zero-weight fallback for live or previously active
-// work and retain any recorded usage even on a failed launch.
 const METER_SB_SQL = `select owner_id as "ownerId",harness::text as harness,created_at as "createdAt",stopped_at as "stoppedAt",deleted_at as "deletedAt",last_observed_at as "lastObservedAt",usage_turns as "usageTurns" from public.sandboxes s
   where credential_id=$1 and credential_version=$2
     and not (s.status='failed' and s.usage_turns is null and s.task_prompt_id is null
