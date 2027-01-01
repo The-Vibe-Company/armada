@@ -275,7 +275,6 @@ export async function enqueueGoldenRetirement(
   onInsert?: (tx: Sql, id: string) => void,
 ): Promise<void> {
   if (old.snapshot === next.snapshot) throw new GoldenError("conflict", "Saved revision names cannot be reused.");
-  // A review can update an existing intent. Only the proposed UUID fires the insert trigger.
   const id = randomUUID();
   const { rows } = await sql.query<{ id: string }>(
     `insert into public.golden_snapshot_retirements

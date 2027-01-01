@@ -67,9 +67,55 @@ export function recordJobAdmission(db: Sql, operationId: string, generation: num
   if (!deferTransactionLog(db, write) && autocommit) write();
 }
 
-// Golden and delivery triggers use the receipt UUID and no sandbox generation.
 export function recordTriggerAdmission(tx: Sql, id: string) {
   bestEffortLog(() => recordJobAdmission(tx, id, null));
+}
+
+export async function observeTriggerJobs(
+  tx: Sql,
+  sandboxId: string,
+  source: "status" | "output" | "report" | readonly string[],
+) {
+  if (!currentRequestId()) return;
+  const turns = typeof source !== "string";
+  const types = turns
+    ? ["turn.finished", "turn.failed"]
+    : source === "status"
+      ? ["sandbox.stopped", "sandbox.expired", "sandbox.reclaimed"]
+      : source === "output"
+        ? ["sandbox.output.available"]
+        : ["agent.report.ready", "agent.report.blocked"];
+  async function read() {
+    try {
+      await tx.query("savepoint admission_read");
+      const { rows } = await tx.query<{ id: string }>(
+        `select d.id from public.outbound_webhook_deliveries d
+         where d.next_attempt_at=now() and d.delivered_at is null and d.attempts<5
+           and d.xmin=pg_current_xact_id_if_assigned()::xid
+           and d.payload->>'sandboxId'=$1::uuid::text and d.payload->>'type'=any($2::text[])
+         ${
+           turns
+             ? `and d.payload->>'promptId'=any($3::text[])
+         union all
+         select j.id from public.langfuse_turn_exports r
+           join public.jobs j on j.idem_key=jsonb_build_array('internal',r.org_id,'langfuse_export',r.sandbox_id,null,r.prompt_id)::text
+         where r.sandbox_id=$1::uuid and r.prompt_id=any($3::text[]) and r.completed_at is null
+           and r.xmin=pg_current_xact_id_if_assigned()::xid and j.xmin=r.xmin and j.kind='langfuse_export'`
+             : ""
+         }`,
+        turns ? [sandboxId, types, source] : [sandboxId, types],
+      );
+      await tx.query("release savepoint admission_read");
+      return new Set(rows.map((row) => row.id));
+    } catch {
+      await tx.query("rollback to savepoint admission_read").catch(() => {});
+    }
+  }
+  const before = await read();
+  if (!before) return;
+  return async () => {
+    for (const id of (await read()) ?? []) if (!before.has(id)) recordTriggerAdmission(tx, id);
+  };
 }
 
 type TurnOutcome = "admitted" | "deferred" | "denied" | "uncertain";

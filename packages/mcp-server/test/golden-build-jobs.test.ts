@@ -1308,7 +1308,6 @@ test("trigger admissions follow new REST builds and approved retirement only", a
       await dispatchGoldenBuild(s.db, s.builds);
       expect((await s.builds.status(s.people.admin, job.jobId)).state).toBe("succeeded");
     }
-    // Simulate a historical publication without an outbox entry.
     await s.db.exec("delete from jobs where kind='snapshot_retirement'; truncate golden_snapshot_retirements");
     const { id } = (await s.db.query<{ id: string }>("select id from goldens where name='observed'")).rows[0]!;
     const dry = await post("retirement/dry-run", { id, org: s.people.org });

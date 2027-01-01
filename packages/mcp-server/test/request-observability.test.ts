@@ -13,7 +13,8 @@ import { createJobsRunner, type Job } from "../src/jobs/runner.ts";
 import { createJobsStore } from "../src/jobs/store.ts";
 import { continueRequest, observeProvider, observeProviderCall, observeRequest } from "../src/request-observability.ts";
 import { type ControlRoutes, defineRoutes, registerRoutes } from "../src/routes.ts";
-import { runtimeTransaction, scopedRuntimeSql } from "../src/runtime-enrolment.ts";
+import { createRuntimeEnrolments, runtimeTransaction, scopedRuntimeSql } from "../src/runtime-enrolment.ts";
+import { createRuntimeEvents } from "../src/runtime-events.ts";
 import { transitionSandbox } from "../src/sandbox-lifecycle.ts";
 import { controlMountModule } from "../src/server-mounts.ts";
 import { registerServer } from "../src/server-registration.ts";
@@ -431,6 +432,115 @@ describe("accepted operation correlation", () => {
     },
   );
 
+  async function subscriptions() {
+    const f = await turnFixture();
+    await f.db.query(
+      `insert into outbound_webhook_endpoints(org_id,url,secret_enc,event_types)
+       select $1,'https://example.test/'||i,'x',case when i=4 then array['unrelated'] end
+       from generate_series(1,4) i`,
+      [f.caller.orgs[0]!.orgId],
+    );
+    return {
+      ...f,
+      admissions: () => f.lines.map((line) => JSON.parse(line)).filter((e) => e.event === "job_admitted"),
+    };
+  }
+
+  test("deletion fanout waits for the outer owner and excludes rollback", async () => {
+    const { sql, db, log, admissions } = await subscriptions();
+    const sandboxId = crypto.randomUUID();
+    await db.query(
+      `insert into sandboxes(id,org_id,owner_id,boat_id,golden_id,harness,status,stopped_at)
+      select $1,org_id,owner_id,$1::uuid::text,golden_id,harness,'stopped',now() from sandboxes limit 1`,
+      [sandboxId],
+    );
+    const requestId = crypto.randomUUID();
+    const remove = (rollback: boolean) =>
+      sql.transaction!((tx) =>
+        runtimeTransaction(tx).transaction!(async (inner) => {
+          const result = await continueRequest(
+            requestId,
+            () =>
+              transitionSandbox(inner, {
+                sandboxId,
+                expectedGeneration: 1,
+                fromStates: ["stopped", "failed"],
+                toState: "deleted",
+                actor: "delete_job",
+                code: "sandbox_deleted",
+                effects: [],
+              }),
+            log,
+          );
+          expect(admissions()).toEqual([]);
+          if (rollback) throw Error("outer rollback");
+          return result.kind;
+        }),
+      );
+    await expect(remove(true)).rejects.toThrow("outer rollback");
+    expect((await db.query("select id from jobs")).rows).toEqual([]);
+    expect(admissions()).toEqual([]);
+    expect(await remove(false)).toBe("applied");
+    const jobs = (await db.query<{ id: string }>("select id from jobs where kind='webhook'")).rows;
+    expect(jobs).toHaveLength(3);
+    expect(admissions()).toHaveLength(3);
+    expect(admissions()).toEqual(
+      expect.arrayContaining(
+        jobs.map(({ id }) => ({ event: "job_admitted", requestId, operationId: id, generation: null })),
+      ),
+    );
+  });
+
+  test("runtime completion associates each delivery and export once across replays", async () => {
+    const { sql, db, id, caller, log, admissions } = await subscriptions();
+    await db.query("insert into org_langfuse(org_id,enabled,content_mode,config_enc) values($1,true,'metadata','x')", [
+      caller.orgs[0]!.orgId,
+    ]);
+    await db.query("update sandboxes set expires_at=now()+interval '1 hour' where id=$1", [id]);
+    const authority = createRuntimeEnrolments(sql, ENCRYPTION_KEY);
+    const session = await authority.enrol(
+      (await authority.issue({ ownerId: caller.userId, sandboxId: id, configuration: {} })).enrolmentToken,
+    );
+    const { route } = createRuntimeEvents(authority, ENCRYPTION_KEY);
+    const post = (sequence: number) =>
+      observeRequest(
+        async () =>
+          (await route(
+            new Request("https://example.test/api/runtime/events", {
+              method: "POST",
+              headers: { authorization: "Bearer " + session.runtimeToken, "x-armada-runtime-epoch": session.epoch },
+              body: JSON.stringify({
+                sandboxId: id,
+                generation: session.epoch,
+                events: [
+                  {
+                    sequence,
+                    event: { kind: "prompt", id: "p", at: 1, status: "finished", promptId: "private", text: "private" },
+                  },
+                ],
+              }),
+            }),
+          ))!,
+        log,
+      );
+    const first = await post(1);
+    expect(first.status).toBe(200);
+    expect((await post(1)).status).toBe(200);
+    expect((await post(2)).status).toBe(200);
+    const jobs = (await db.query<{ id: string; kind: string }>("select id,kind from jobs order by kind")).rows;
+    expect(jobs.map((j) => j.kind)).toEqual(["langfuse_export", "webhook", "webhook", "webhook"]);
+    expect(admissions()).toHaveLength(4);
+    expect(admissions()).toEqual(
+      expect.arrayContaining(
+        jobs.map(({ id }) => ({
+          event: "job_admitted",
+          requestId: first.headers.get("x-request-id"),
+          operationId: id,
+          generation: null,
+        })),
+      ),
+    );
+  });
   test.each(["admitted", "failed", "lost", "rollback"] as const)(
     "a replacement observes the fenced receipt settlement (%s)",
     async (scenario) => {

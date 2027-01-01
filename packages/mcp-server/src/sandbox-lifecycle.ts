@@ -56,7 +56,7 @@ import {
   usesDiskStopJob,
   usesHostLaunch,
 } from "./provider-runtime-admission.ts";
-import { recordOperatorFailure } from "./request-observability.ts";
+import { observeTriggerJobs, recordOperatorFailure } from "./request-observability.ts";
 import { dispatchableRuntimeCommand } from "./runtime-authority-extension.ts";
 import { pruneRuntimeCommandsBatch, pruneRuntimeEventsBatch } from "./runtime-history-prune.ts";
 import { unsettledRuntimeCommands } from "./runtime-idle-evidence.ts";
@@ -569,6 +569,10 @@ interface SandboxTransition {
 type SandboxTransitionResult = { kind: "applied"; generation: number } | { kind: "conflict" };
 
 export async function transitionSandbox(tx: Sql, input: SandboxTransition) {
+  const admissions =
+    input.toState === "stopped" || input.toState === "deleted"
+      ? await observeTriggerJobs(tx, input.sandboxId, "status")
+      : undefined;
   const settlement = input.settlement;
   const activityLease = settlement?.activityLease;
   const {
@@ -597,6 +601,7 @@ export async function transitionSandbox(tx: Sql, input: SandboxTransition) {
   if (!result) throw new Error("Sandbox transition did not return a result.");
   if (!result.applied) return { kind: "conflict" } satisfies SandboxTransitionResult;
   if (result.generation === null) throw new Error("Applied sandbox transition did not return a generation.");
+  await admissions?.();
   if (input.toState === "deleted") await purgeWorkRecovery(tx, input.sandboxId);
   const wakeKey = eventFeedWakeKey(input.sandboxId);
   if (!deferTransactionWake(tx, wakeKey)) runtimeWakes.notify(wakeKey);
