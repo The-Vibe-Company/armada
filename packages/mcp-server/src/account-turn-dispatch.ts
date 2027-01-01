@@ -133,8 +133,10 @@ function refuseQueuedTurn(tx: Sql, candidate: AdmissionEntry, reason: string) {
   );
 }
 
+type CommandEntry = Pick<AdmissionEntry, "sandbox_id" | "request_id" | "input_enc" | "dispatch_generation">;
+
 // WARNING: Replaying a send can acquire activity or publish a task under revoked authority.
-async function commandOutcome(tx: Sql, entry: AdmissionEntry, key: string) {
+async function commandOutcome(tx: Sql, entry: CommandEntry, key: string) {
   const { rows } = await tx.query<{
     request_id: string;
     epoch: string;
@@ -147,7 +149,8 @@ async function commandOutcome(tx: Sql, entry: AdmissionEntry, key: string) {
     from public.account_turn_queue q join public.sandboxes s on s.id=q.sandbox_id
     join public.runtime_enrolments e on e.sandbox_id=s.id and e.lifecycle_generation=s.lifecycle_generation
     join public.runtime_commands c on c.sandbox_id=s.id and c.epoch=e.epoch
-    where q.sandbox_id=$1 and q.request_id=$2 and ${RUNTIME_LANE}
+    where q.sandbox_id=$1 and q.request_id=$2 and q.state='dispatching' and ${RUNTIME_LANE}
+      and q.account_id=s.credential_id and q.credential_version=s.credential_version
       and q.org_id=s.org_id and q.owner_id=s.owner_id and q.dispatch_generation=s.lifecycle_generation
       and c.request_id in ('docker_prompt_'||q.request_id::text,'follow_'||q.request_id::text)
       and c.result_enc is not null and c.accepted_prompt_id::text is not distinct from q.native_prompt_id`,
@@ -210,7 +213,7 @@ async function settleCommand(tx: Sql, entry: AdmissionEntry, key: string) {
   return publishCommand(tx, entry, key, receipt);
 }
 
-async function publishCommand(tx: Sql, entry: AdmissionEntry, key: string, receipt: SendResult | "busy") {
+async function publishCommand(tx: Sql, entry: CommandEntry, key: string, receipt: SendResult | "busy") {
   if (receipt === "busy") {
     if (!entry.dispatch_generation) throw new Error("Missing turn generation.");
     await releaseRefusedActivity(tx, entry.sandbox_id, entry.dispatch_generation, entry.request_id);
@@ -488,13 +491,14 @@ export function createTurnDispatchJob(
             // WARNING: The window can expire or a reply can arrive after admission inspection.
             const {
               rows: [turn],
-            } = await tx.query<AdmissionEntry>(
-              `select q.* from public.account_turn_queue q join public.jobs j
+            } = await tx.query<CommandEntry & { state: string }>(
+              `select q.sandbox_id,q.request_id,q.input_enc,q.dispatch_generation::text,q.state
+               from public.account_turn_queue q join public.jobs j
                  on j.sandbox_id=q.sandbox_id and j.org_id=q.org_id and j.kind='turn_dispatch'
                  and j.idem_key::jsonb->>5=q.request_id::text
-               where q.sandbox_id=$1 and q.request_id=$2 and j.id=$3 and j.lease_epoch=$4
+               where q.sandbox_id=$1 and q.request_id=$2 and j.id=$3 and j.lease_epoch=$4 and j.generation=$5
                for update of q nowait`,
-              [sandboxId, requestId, job.id, job.lease_epoch],
+              [sandboxId, requestId, job.id, job.lease_epoch, job.generation],
             );
             if (!turn) throw new Error("Exhausted turn receipt changed.");
             if (turn.state === "admitted") return async () => noteTurnOutcome("admitted");
@@ -511,16 +515,12 @@ export function createTurnDispatchJob(
             // WARNING: Waiting for the receipt here can deadlock with receipt-first claim reconciliation.
             await tx.query("lock table public.account_turn_queue in row exclusive mode nowait");
             const { rows } = await tx.query<{ uncertain: boolean }>(
-              `with locked as materialized (
-                 select sandbox_id, request_id from public.account_turn_queue
-                 where sandbox_id=$1 and request_id=$2 and state in ('queued','dispatching') for update nowait
-               )
-               update public.account_turn_queue q set state='failed', dispatch_until=null,
+              `update public.account_turn_queue q set state='failed', dispatch_until=null,
                  failure_reason=case when q.state='dispatching' or ${QUEUED_DISPATCH_EVIDENCE}
                    then '${UNCERTAIN_DISPATCH_MESSAGE}'
                    else 'Queued prompt could not start before its dispatch budget expired.' end
-               from locked join public.sandboxes s on s.id=locked.sandbox_id
-               where q.sandbox_id=locked.sandbox_id and q.request_id=locked.request_id
+               from public.sandboxes s where s.id=q.sandbox_id
+                 and q.sandbox_id=$1 and q.request_id=$2 and q.state in ('queued','dispatching')
                returning q.failure_reason='${UNCERTAIN_DISPATCH_MESSAGE}' as uncertain`,
               [sandboxId, requestId],
             );
@@ -764,8 +764,8 @@ export async function dispatchAccountTurn(
       error instanceof TemplateLaunchRefusal &&
       (error.reason === "secret_unavailable" || error.reason === "secret_version_changed");
     const outcome = await settleAccountTurn(sql, entry, claim, async (tx, currentActor) => {
-      const settled = await settleCommand(tx, entry, key);
-      if (settled) return settled;
+      const receipt = await commandOutcome(tx, entry, key);
+      if (receipt && (!currentActor || receipt === "busy")) return publishCommand(tx, entry, key, receipt);
       const unchanged = await tx.query<{ stopped_runtime: boolean }>(
         `select (s.status='stopped' and coalesce(${RUNTIME_LANE},false)) as stopped_runtime from public.sandboxes s
         join public.account_turn_queue q on q.sandbox_id=s.id and q.request_id=$2

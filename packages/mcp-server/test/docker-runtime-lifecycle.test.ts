@@ -1334,6 +1334,12 @@ test("a terminal event before runtime acknowledgement cannot reopen capacity dur
     expect(await turn.receipt()).toEqual([{ ...accepted, state: "admitted", published: true }]);
     await turn.counts(0);
   }
+  const followup = f.input("continue after idle");
+  await turn.queue.accept(f.caller, followup);
+  await turn.run();
+  expect(f.starts).toHaveLength(2);
+  expect(f.journal.prompts().map((p) => p.conversationId)).toEqual(Array(2).fill(`first_${input.request_id}`));
+  await turn.counts(0);
 });
 
 test("confirmed physical exit releases an unpublished turn and its old generation stays free", async () => {
