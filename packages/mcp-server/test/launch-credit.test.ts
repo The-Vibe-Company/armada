@@ -20,7 +20,7 @@ import { launchCredentials } from "../src/launch-credentials.ts";
 import { createLaunchCleanupJob, createLaunchResolver } from "../src/machine-binding.ts";
 import { createRuntimeEnrolments, RuntimeEnrolmentDenied } from "../src/runtime-enrolment.ts";
 import { runtimeConfigurationWithVariables } from "../src/runtime-readable-variables.ts";
-import { approveLaunchCredit } from "./launch-credit.fixture.ts";
+import { approveLaunchCredit, expectBorrowRefusal } from "./launch-credit.fixture.ts";
 import { modalAdmissionFixture } from "./modal-admission.fixture.ts";
 import { rowOnlyDatabase } from "./row-only-database.ts";
 import { bunLikeSql, fakeBoat, ENCRYPTION_KEY as key } from "./support.ts";
@@ -38,7 +38,7 @@ const unexpected = () => {
   throw Error("Unexpected operation");
 };
 
-async function admit(provider: "modal" | "boat", scenario: string) {
+async function setup(provider: "modal" | "boat", scenario: string) {
   const {
     db,
     people: { org, owner, member },
@@ -54,12 +54,6 @@ async function admit(provider: "modal" | "boat", scenario: string) {
       [scenario === "org" ? org : owner],
     )
   ).rows[0]!;
-  const offset = scenario === "approved" ? 2000 : 0;
-  const credit =
-    userId === owner || scenario === "org"
-      ? undefined
-      : await approveLaunchCredit(sql, org, owner, userId, account.id, account.version, offset);
-  const replace = scenario.startsWith("replaced") ? await credit!.pending() : undefined;
   if (provider === "modal")
     await db.query(
       `insert into goldens(org_id,owner_id,name,visibility,provider,modal_workspace,modal_environment,modal_app_id,provider_snapshot_id,config)
@@ -77,20 +71,54 @@ async function admit(provider: "modal" | "boat", scenario: string) {
   );
   const input = { org, harness: "claude" as const, credentialId: account.id, prompt: "Reply once" };
   const caller = { via: "service" as const, userId, orgs: [{ orgId: org, role: actor.role }] };
-  const response = await launchRoute(
-    { data: createSqlData(sql), providerFor: unexpected, store, encryptionKey: key, admitModalLaunch },
+  const request = {
+    ...input,
+    ...(provider === "modal" ? { provider, golden: "credit" } : { provider, golden: "shared" }),
+    idempotencyKey: crypto.randomUUID(),
+  };
+  const data = createSqlData(sql);
+  const launch = (force = false) =>
+    launchRoute({ data, providerFor: unexpected, store, encryptionKey: key, admitModalLaunch }, caller, {
+      ...request,
+      force,
+    });
+  return {
+    db,
+    sql,
+    org,
+    owner,
+    userId,
+    actor,
+    store,
+    binding,
+    account,
     caller,
-    provider === "modal" ? { ...input, provider, golden: "credit" } : { ...input, provider, golden: "shared" },
-  );
+    launch,
+    request,
+    context: { caller, data: data(caller), admitModalLaunch },
+  };
+}
+
+test.each(["modal", "boat"] as const)("approved borrowed %s launch refuses before admission", async (provider) => {
+  const { sql, org, owner, userId, account, launch, context, request } = await setup(provider, "approved");
+  const revoke = await approveLaunchCredit(sql, org, owner, userId, account.id, account.version);
+  await expectBorrowRefusal(sql, () => launch(true), context, request);
+  await revoke();
+});
+
+async function admit(provider: "modal" | "boat", scenario: string) {
+  const f = await setup(provider, scenario === "direct" ? "direct" : "org");
+  const { db, userId, account } = f;
+  const response = await f.launch();
   const id = modalLaunchReceipt.parse(response).sandbox.id;
   const { rows } = await db.query(
-    `select s.owner_id,s.credential_id,s.credential_version,j.state,j.outcome->>'credit_request_id' as grant_id
+    `select s.owner_id,s.credential_id,s.credential_version,j.state
     from sandboxes s join jobs j on s.id=j.sandbox_id where s.id=$1 and j.kind='launch'`,
     [id],
   );
   const expected = { owner_id: userId, credential_id: account.id, credential_version: account.version };
-  expect(rows).toEqual([{ ...expected, state: "queued", grant_id: credit?.grant ?? null }]);
-  return { db, sql, org, owner, userId, actor, store, binding, account, credit, id, replace, caller };
+  expect(rows).toEqual([{ ...expected, state: "queued" }]);
+  return { ...f, id };
 }
 const noop = () => {};
 async function run(jobs: ReturnType<typeof createJobsStore>, handlers: Record<string, JobKind>) {
@@ -98,16 +126,25 @@ async function run(jobs: ReturnType<typeof createJobsStore>, handlers: Record<st
   await runner.reconcileOne(new AbortController().signal);
   await runner.drain();
 }
-const successes = ["approved", "direct", "org", "after enrolment"];
-const denied = ["expired", "revoked", "spent", "replaced", "legacy", "cap", "version", "lender", "borrower"];
-const interrupted = ["after create", "replaced after create"];
+const successes = ["direct", "org"];
+const denied = ["legacy", "version", "membership"];
+const interrupted = ["after create"];
 test.each([...successes, ...denied, ...interrupted, "at exchange"])(
   "ordinary Modal launch credit %s",
   async (scenario) => {
-    const { db, sql, org, owner, userId, actor, store, binding, account, credit, id, replace } = await admit(
-      "modal",
-      scenario,
-    );
+    const {
+      db,
+      sql,
+      org,
+      owner,
+      userId,
+      actor,
+      store,
+      binding,
+      account,
+      id,
+      launch: replay,
+    } = await admit("modal", scenario);
     await db.query(
       `insert into modal_server_apps(org_id,authority,authority_scope,authority_owner_id,app_name,app_id,environment)
     values($1,'owner','user',$2,'test','ap-test','main')`,
@@ -120,21 +157,23 @@ test.each([...successes, ...denied, ...interrupted, "at exchange"])(
         [userId],
       )
     ).rows[0]!;
-    if (scenario === "legacy")
-      await db.query("update jobs set outcome=null where sandbox_id=$1 and kind='launch'", [id]);
-    if (scenario === "expired") await credit!.expire();
-    if (scenario === "spent")
-      await db.query("update account_credit_requests set used_percent=granted_percent where id=$1", [credit!.grant]);
-    if (scenario === "revoked") await credit!.revoke();
-    if (scenario === "cap") await credit!.cap();
-    if (scenario === "replaced") await replace!();
-    if (scenario === "version")
-      await db.query("update credentials set value_enc=decode('00','hex') where id=$1", [account.id]);
-    if (scenario === "lender" || scenario === "borrower")
-      await db.query("delete from members where org_id=$1 and user_id=$2", [
-        org,
-        scenario === "lender" ? owner : userId,
+    const invalidate = () => db.query("update credentials set value_enc=decode('00','hex') where id=$1", [account.id]);
+    if (scenario === "legacy") {
+      const lender = await db.query<{ id: string; version: number }>(
+        "select id,version from credentials where owner_id=$1 and kind='claude_oauth'",
+        [owner],
+      );
+      const borrowed = lender.rows[0]!;
+      await db.query("update sandboxes set credential_id=$1,credential_version=$2 where id=$3", [
+        borrowed.id,
+        borrowed.version,
+        id,
       ]);
+      await approveLaunchCredit(sql, org, owner, userId, borrowed.id, borrowed.version);
+      expect(await replay()).toMatchObject({ sandbox: { id, status: "starting" } });
+    }
+    if (scenario === "version") await invalidate();
+    if (scenario === "membership") await db.query("delete from members where org_id=$1 and user_id=$2", [org, userId]);
     const effects: string[] = [];
     const enrolments = createRuntimeEnrolments(sql, key);
     let tags: Record<string, string> = {};
@@ -161,7 +200,7 @@ test.each([...successes, ...denied, ...interrupted, "at exchange"])(
           async wait() {
             if (capture) return 0;
             effects.push("bootstrap");
-            if (scenario === "at exchange") await credit!.revoke();
+            if (scenario === "at exchange") await invalidate();
             await enrolments.enrol(ticket).then(
               () => effects.push("enrolled"),
               (error) => {
@@ -169,7 +208,7 @@ test.each([...successes, ...denied, ...interrupted, "at exchange"])(
                 effects.push("denied");
               },
             );
-            if (scenario === "after enrolment") await credit!.revoke();
+
             return 0;
           },
         };
@@ -184,8 +223,8 @@ test.each([...successes, ...denied, ...interrupted, "at exchange"])(
         async experimentalCreate(_app: unknown, _image: unknown, options: { tags: Record<string, string> }) {
           effects.push("create");
           tags = options.tags;
-          if (scenario === "after create") await credit!.cap();
-          if (scenario === "replaced after create") await replace!();
+          if (scenario === "after create") await invalidate();
+
           return machine;
         },
       },
@@ -207,7 +246,7 @@ test.each([...successes, ...denied, ...interrupted, "at exchange"])(
       return { ...plan, ownerId: userId, serverUrl: "https://armada.invalid", ...modalLaunchTicketGuard(sandbox) };
     });
     const jobs = createJobsStore(sql, key);
-    if (scenario === "approved") {
+    if (scenario === "direct") {
       const worker = crypto.randomUUID();
       const first = (await jobs.claim("launch", worker, 30, 1))!;
       const retry = { status: "retry" as const, after: new Date(0), unattempted: true as const, outcome: "retry" };
@@ -219,6 +258,13 @@ test.each([...successes, ...denied, ...interrupted, "at exchange"])(
       "select kind,state from jobs where sandbox_id=$1 and kind in ('launch','delete') order by kind",
       [id],
     );
+    if (scenario === "legacy") {
+      const jobState = async () =>
+        (await db.query("select id,kind,state from jobs where sandbox_id=$1 order by id", [id])).rows;
+      const before = await jobState();
+      expect(await replay()).toMatchObject({ sandbox: { id, status: "failed" } });
+      expect(await jobState()).toEqual(before);
+    }
     if (successes.includes(scenario)) {
       expect(effects).toEqual(["create", "bootstrap", "enrolled"]);
       expect(rows).toEqual([{ kind: "launch", state: "done" }]);
@@ -229,11 +275,6 @@ test.each([...successes, ...denied, ...interrupted, "at exchange"])(
         { kind: "delete", state: "queued" },
         { kind: "launch", state: "failed" },
       ]);
-      const archived = await db.query(
-        "select outcome#>>'{evidence,credit_request_id}' as pin from jobs where sandbox_id=$1 and kind='launch'",
-        [id],
-      );
-      expect(archived.rows).toEqual([{ pin: credit!.grant }]);
       const cleanup = createModalLaunchCleanupJob(sql, open);
       await run(jobs, { delete: createLaunchCleanupJob(sql, jobs, { modal: cleanup.run }, cleanup) });
       expect(effects).toEqual(["create", "terminate"]);
@@ -241,8 +282,8 @@ test.each([...successes, ...denied, ...interrupted, "at exchange"])(
   },
 );
 
-test("ordinary Boat launch credit retains separate management authority through exchange", async () => {
-  const { sql, store, id, userId, org, caller } = await admit("boat", "approved");
+test.each(successes)("Boat %s checks management authority through enrolment", async (scenario) => {
+  const { sql, store, id, userId, org, caller } = await admit("boat", scenario);
   const sandbox = (await createSqlData(sql)(caller).sandboxes.get(id))!;
   const management = await resolveBoatKey(store, key, { userId, orgId: org, visibility: "org" });
   const boat = await sha256Hex(JSON.stringify([management.scope, management.key]));

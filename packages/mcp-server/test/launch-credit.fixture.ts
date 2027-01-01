@@ -1,6 +1,15 @@
+import { expect } from "bun:test";
+import { API_FAILURE_HELP, LaunchError } from "@armada/core";
 import { createSqlVaultStore, type Sql } from "@armada/core/server";
 import { createAccountBorrows } from "../src/account-borrows.ts";
 import { recordAccountQuotaSnapshot } from "../src/account-quota.ts";
+import { controlFailureResponse } from "../src/control-errors.ts";
+import { JOBS_WAKE } from "../src/jobs/store.ts";
+import { runMcpLaunch } from "../src/mcp-launch-tool.ts";
+import { describeToolFailure } from "../src/tool-failure.ts";
+import type { ToolContext } from "../src/tools.ts";
+import { runtimeWakes } from "../src/wake-bus.ts";
+import { publishedFailure } from "./published-response.ts";
 
 export async function approveLaunchCredit(
   sql: Sql,
@@ -9,10 +18,9 @@ export async function approveLaunchCredit(
   borrower: string,
   id: string,
   version: number,
-  offset = 0,
 ) {
   const store = createSqlVaultStore(sql);
-  const api = createAccountBorrows({ sql, store, now: () => new Date(Date.now() + offset) });
+  const api = createAccountBorrows({ sql, store });
   const observed = Date.now() - 60000;
   const resetsAt = new Date(observed + 86400000).toISOString();
   await recordAccountQuotaSnapshot(sql, {
@@ -26,23 +34,46 @@ export async function approveLaunchCredit(
   const terms = { orgId, accountId: id, requestedPercent: 15, windowId: "seven_day" as const };
   const { request } = await api.createCreditRequest({ userId: borrower }, terms);
   await api.decideCreditRequest({ userId: lender }, { requestId: request.id, decision: "approve" });
-  return {
-    grant: request.id,
-    async pending() {
-      const started = new Date();
-      const delayed = createAccountBorrows({ sql, store, now: () => started });
-      const { request: next } = await delayed.createCreditRequest({ userId: borrower }, terms);
-      return async () => {
-        await api.revokeCreditGrant({ userId: lender }, request.id);
-        await delayed.decideCreditRequest({ userId: lender }, { requestId: next.id, decision: "approve" });
-      };
-    },
-    expire: () => sql.query("update account_credit_requests set expires_at=now() where id=$1", [request.id]),
-    revoke: () => api.revokeCreditGrant({ userId: lender }, request.id),
-    cap: () =>
-      sql.query(
-        `update account_quota set payload=jsonb_set(payload,'{windows,0,usedPercent}','35') where account_id=$1`,
-        [id],
-      ),
-  };
+  return () => api.revokeCreditGrant({ userId: lender }, request.id);
+}
+
+export async function expectBorrowRefusal(
+  sql: Sql,
+  rest: () => Promise<unknown>,
+  context: Pick<ToolContext, "caller" | "data" | "admitModalLaunch" | "launchDocker">,
+  input: unknown,
+) {
+  const code = "borrowed_credit_unsupported";
+  const error = { code, message: API_FAILURE_HELP[code] };
+  const effects = async () =>
+    (
+      await sql.query(`select
+    (select count(*) from sandboxes) as sandboxes,
+    (select count(*) from jobs) as jobs,
+    (select count(*) from docker_launch_manifests) as manifests,
+    (select count(*) from docker_host_jobs) as mailbox,
+    (select count(*) from runtime_commands) as commands,
+    (select count(*) from account_turn_queue) as turns,
+    (select count(*) from account_agent_reservations) as slots,
+    (select count(*) from sandbox_account_usage_pricing) as pricing,
+    (select sum(used_percent) from account_credit_requests) as usage`)
+    ).rows;
+  const before = await effects();
+  let wakes = 0;
+  const unsubscribe = runtimeWakes.subscribe(JOBS_WAKE, () => {
+    wakes++;
+  });
+  try {
+    const failure = await rest().catch((e: unknown) => e);
+    expect(failure).toBeInstanceOf(LaunchError);
+    const response = controlFailureResponse(failure);
+    expect(response.status).toBe(422);
+    expect(publishedFailure().parse(await response.json())).toEqual({ error });
+    const mcp = await runMcpLaunch(context as ToolContext, input).catch((e: unknown) => e);
+    expect(describeToolFailure(mcp)).toEqual(error);
+    expect(await effects()).toEqual(before);
+    expect(wakes).toBe(0);
+  } finally {
+    unsubscribe();
+  }
 }

@@ -4,7 +4,6 @@ import { decryptSecret, retainFailureDiagnostic } from "@armada/core/server";
 import { admitAccountCapacity } from "./account-capacity.ts";
 import { createSqlData } from "./data.ts";
 import { createDockerSandboxService } from "./docker-sandbox-service.ts";
-import { borrowedLaunchAllowed } from "./launch-credit.ts";
 import { createRuntimeCommands, readDockerPromptReceipt, readRuntimeCommandSuccess } from "./runtime-commands.ts";
 import { createRuntimeEnrolments, scopedRuntimeSql } from "./runtime-enrolment.ts";
 import { clearDockerTaskOutcome, recordDockerPromptProjection } from "./sandbox-lifecycle.ts";
@@ -105,7 +104,6 @@ export function createDockerRuntimeLifecycle(sql: Sql, key: string) {
     reserveTurn = false,
     expectedLifecycleGeneration?: string,
     assertClaim?: (tx: Sql) => Promise<void>,
-    launch = false,
   ) {
     return transaction(async (tx) => {
       identity(actor, sandboxId);
@@ -122,11 +120,7 @@ export function createDockerRuntimeLifecycle(sql: Sql, key: string) {
          and ((scope='user' and owner_id=$3) or (scope='org' and owner_id=$4)) ${reserveTurn ? "for update" : "for share"}`,
         [snapshot.credentialId, snapshot.credentialVersion, actor.userId, actor.orgId, HARNESS_KINDS[snapshot.harness]],
       );
-      if (
-        !credential.rows.length &&
-        !(launch && assertClaim && (await borrowedLaunchAllowed(tx, sandboxId, reserveTurn)))
-      )
-        deny();
+      if (!credential.rows.length) deny();
       if (reserveTurn && snapshot.credentialId) await admitAccountCapacity(tx, snapshot.credentialId, sandboxId);
       if (allowPending) {
         const host = await tx.query(
@@ -205,7 +199,6 @@ export function createDockerRuntimeLifecycle(sql: Sql, key: string) {
         false,
         expectedLifecycleGeneration,
         assertClaim,
-        true,
       );
     },
     prompt(
@@ -345,7 +338,6 @@ export function createDockerRuntimeLifecycle(sql: Sql, key: string) {
         true,
         undefined,
         assertClaim,
-        preparedLaunchEpoch !== undefined,
       );
     },
   };

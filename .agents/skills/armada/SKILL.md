@@ -16,8 +16,11 @@ Most CLI commands (sandbox, snapshot, template, host, account, org, `whoami`, an
 `logout`) emit JSON automatically when stdout is piped or redirected; pass `--json`
 explicitly in interactive terminals (and on `armada login` or `armada port-forward`). On failure,
 parse the final stderr line for `error.code`, `error.message`, and `error.hint`.
-If a launch reports `borrowed_credit_unsupported`, select your own model account
-or an organization account before retrying.
+An ordinary `armada new` launch on approved borrowed credit returns HTTP 422
+`borrowed_credit_unsupported` before admission. Select your own model account
+or an organization account. Force cannot override this refusal. A template
+may reject the account earlier with HTTP 409 `conflict` and reason
+`model_account_unavailable`. Check the template's account selection before retrying.
 For sandbox controls, HTTP 404 `not_found` means missing or inaccessible.
 For HTTP 409 `sandbox_not_ready` check status first. For `no_running_turn`,
 steer only after a new turn starts.

@@ -64,10 +64,10 @@ import { createDockerSandboxService, dockerSandboxDenialCode } from "./docker-sa
 import { resolveDockerSnapshot } from "./docker-snapshot-data.ts";
 import { enqueueLaunch } from "./jobs/launch.ts";
 import type { Job, JobContext } from "./jobs/runner.ts";
-import { createJobsStore, JOBS_WAKE, pinLaunchCredit, recordDockerLaunchEvidence, withJobLease } from "./jobs/store.ts";
+import { createJobsStore, JOBS_WAKE, recordDockerLaunchEvidence, withJobLease } from "./jobs/store.ts";
 import { admitAccount, preparePoolCandidates, readOrgFailoverPool } from "./launch-account-pool.ts";
 import type { launchCredentials } from "./launch-credentials.ts";
-import { borrowedLaunchAllowed, ownedLaunchAccount } from "./launch-credit.ts";
+import { ownedLaunchAccount } from "./launch-credit.ts";
 import { recordLaunchStageQuietly } from "./launch-stage-record.ts";
 import { usesHostLaunch } from "./provider-runtime-admission.ts";
 import { isRepositoryAccessRefusal, storedRepositoryAccessMessage } from "./repository-access-refusal.ts";
@@ -678,7 +678,6 @@ export function createDockerLaunchPlacement(sql: Sql, key: string, options: Opti
             dispatchPossible = true;
             return load(tx, actor, request, hash, explicitModel);
           }
-          let grantId: string | undefined;
           await createDockerSandboxService(scopedRuntimeSql(tx)).reserve(
             actor,
             {
@@ -720,9 +719,6 @@ export function createDockerLaunchPlacement(sql: Sql, key: string, options: Opti
               : undefined,
             () => resolved.usagePricing,
             launchAdmission?.thresholdPercent,
-            (id) => {
-              grantId = id;
-            },
           );
           if (resolved.usagePricing)
             await createSqlSandboxStore(scopedRuntimeSql(tx), { turnModels: true }).recordUsagePricingContext?.(
@@ -760,7 +756,6 @@ export function createDockerLaunchPlacement(sql: Sql, key: string, options: Opti
             },
             tx,
           );
-          if (inserted && grantId) await pinLaunchCredit(tx, id, grantId);
           await recordDockerLaunchEvidence(tx, id, {
             docker_actor_epoch: current.epoch,
             docker_launch_repositories: request.snapshotId ? [] : projectDockerLaunchRepositories(request.repos),
@@ -787,6 +782,7 @@ export function createDockerLaunchPlacement(sql: Sql, key: string, options: Opti
       });
       warnLaunchFailure(error, reason, dispatchPossible);
       if (!dispatchPossible) {
+        if (error instanceof LaunchError && error.code === "borrowed_credit_unsupported") throw error;
         if (admission) {
           const publicError = error instanceof ProviderError || error instanceof VaultError;
           throw new DockerTemplateAdmissionRefused(
@@ -1291,7 +1287,7 @@ export function createDockerLaunchPlacement(sql: Sql, key: string, options: Opti
       const { rows } = await tx.query(`select 1 from public.sandboxes s where s.id=$1 and ${ownedLaunchAccount}`, [
         sandboxId,
       ]);
-      if (!rows.length && !(await borrowedLaunchAllowed(tx, sandboxId))) throw failure("unavailable");
+      if (!rows.length) throw failure("unavailable");
       return true;
     };
     const startup = placement.create_queued
@@ -1416,12 +1412,7 @@ export function createDockerLaunchPlacement(sql: Sql, key: string, options: Opti
       }
       return { status: "fail" as const, reason: "docker_launch_inactive" };
     };
-    if (
-      !role ||
-      (!membership.rows[0]?.authorized && !(await borrowedLaunchAllowed(sql, request.requestId))) ||
-      !(await context.canDispatch())
-    )
-      return settleInactive();
+    if (!role || !membership.rows[0]?.authorized || !(await context.canDispatch())) return settleInactive();
     try {
       const result = await continueRequest(manifest.correlationId, () =>
         observeProviderCall(

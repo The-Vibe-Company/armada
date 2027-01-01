@@ -77,7 +77,7 @@ import { createSandboxDockerDetail, projectDockerLaunchRepositories } from "../s
 import { createServerRoutineScheduler } from "../src/server-routines.ts";
 import { collectTransactionWakes, runtimeWakes } from "../src/wake-bus.ts";
 import { runDockerStop } from "./docker-stop.fixture.ts";
-import { approveLaunchCredit } from "./launch-credit.fixture.ts";
+import { approveLaunchCredit, expectBorrowRefusal } from "./launch-credit.fixture.ts";
 import { useMigratedDatabase } from "./migrated-database.ts";
 import { publishedRequest, publishedResponse } from "./published-response.ts";
 
@@ -911,18 +911,18 @@ test("the operator can distinguish a rejected Docker binding from SQL failure be
     detail: "private_detail",
     hint: "private_hint",
   });
-  const failing: Sql = {
+  const failing: (error: Error) => Sql = (error) => ({
     ...sql,
     transaction: (work) =>
       sql.transaction!((tx) =>
         work({
           query(q, v) {
-            if (q.includes("select c.id from public.credentials c where c.id=$1 and c.version=$2")) throw failure;
+            if (q.includes("select c.id from public.credentials c where c.id=$1 and c.version=$2")) throw error;
             return tx.query(q, v);
           },
         }),
       ),
-  };
+  });
   const attempt = async (target: Sql) => {
     const requestId = randomUUID();
     const logs: string[] = [];
@@ -940,7 +940,8 @@ test("the operator can distinguish a rejected Docker binding from SQL failure be
     expect(record.requestId).toBe(requestId);
     return { record, message: (caught as Error).message };
   };
-  const dbFailure = await attempt(failing);
+  const dbFailure = await attempt(failing(failure));
+  await attempt(failing(new LaunchError("start_failed", "private_diagnostic")));
   await hosts.revoke(f.admin, f.hostId);
   const denied = await attempt(sql);
   expect(dbFailure.message).toBe(denied.message);
@@ -4829,34 +4830,77 @@ test("Docker launch yields the shared launch worker slot after bounded inline wa
   expect(offlineTick.result).toMatchObject({ status: "retry", unattempted: true });
 });
 
-async function borrow(f: Fixture, native = false) {
+const creditKinds = { claude_oauth: "claude", codex_auth: "codex", zai: "claude", antigravity: "antigravity" } as const;
+async function borrow(f: Fixture, kind: keyof typeof creditKinds = "claude_oauth") {
   const id = randomUUID();
-  f.body.credentialId = id;
-  const value = native
-    ? JSON.stringify({ tokens: { account_id: "offline", access_token: f.secret, refresh_token: f.secret } })
-    : f.secret;
+  const value = {
+    codex_auth: JSON.stringify({ tokens: { account_id: "offline", access_token: f.secret, refresh_token: f.secret } }),
+    claude_oauth: f.secret,
+    zai: JSON.stringify({ apiKey: f.secret, models: ["glm-5"] }),
+    antigravity: JSON.stringify({ method: "gemini-api-key", apiKey: f.secret }),
+  }[kind];
   await sql.query(
     "insert into credentials(id,version,scope,owner_id,kind,value_enc,share_quota_with_org) values($1,2,'user',$2,$3,$4,true)",
-    [id, f.otherId, native ? "codex_auth" : "claude_oauth", await encryptSecret(value, key)],
+    [id, f.otherId, kind, await encryptSecret(value, key)],
   );
-  return approveLaunchCredit(sql, f.actor.orgId, f.otherId, f.actor.userId, id, 2);
+  await approveLaunchCredit(sql, f.actor.orgId, f.otherId, f.actor.userId, id, 2);
+  return id;
 }
-test("borrowed native Codex launch refuses before a receipt or worker claim", async () => {
-  const f = await fixture();
-  await borrow(f, true);
-  const service = f.service(sql, true, 10000, officialImage, true);
-  await expect(service.launch(f.caller, f.body).then(() => true)).rejects.toMatchObject({ code: "credential_refused" });
-  expect(await service.runClaim()).toBe(false);
-  expect((await counts(f))?.sandboxes).toBe(0);
-});
+test.each(Object.keys(creditKinds) as (keyof typeof creditKinds)[])(
+  "Docker refuses approved %s before host or snapshot admission",
+  async (kind) => {
+    const harness = creditKinds[kind];
+    const f = await snapshotFixture(true, { harness });
+    const credentialId = await borrow(f, kind);
+    const service = f.service(sql, true, 10000, officialImage, true);
+    const options = { admitHostLaunch: service.admit, store: createSqlVaultStore(sql), encryptionKey: key };
+    const context = {
+      caller: f.caller,
+      data: createSqlData(sql)(f.caller),
+      launchDocker: (args: Parameters<typeof launchDockerSandbox>[2]) => launchDockerSandbox(options, f.caller, args),
+    };
+    const base = {
+      org: f.actor.orgId,
+      provider: "docker" as const,
+      harness,
+      prompt: f.body.prompt,
+      idempotencyKey: randomUUID(),
+      ...(kind === "zai" ? { model: "glm-5" } : {}),
+    };
+    const host = { ...base, hostId: f.hostId, credentialId };
+    const snapshot = { ...base, snapshotId: await seedReadySnapshot(f), force: true, credentialId };
+    for (const request of [host, snapshot])
+      await expectBorrowRefusal(sql, () => context.launchDocker(request), context, request);
+    if (kind === "claude_oauth") {
+      await sql.query("insert into agent_defaults(user_id,harness,credential_id) values($1,$2,$3)", [
+        f.actor.userId,
+        harness,
+        credentialId,
+      ]);
+      const request = { ...base, hostId: f.hostId };
+      await expectBorrowRefusal(sql, () => context.launchDocker(request), context, request);
+    }
+    expect(f.jobs).toHaveLength(0);
+    expect(await service.runClaim()).toBe(false);
+  },
+);
 
-test.each(["approved", "before dispatch", "before pickup", "after create", "before bootstrap pickup"] as const)(
+test.each(["direct", "org", "before dispatch", "before pickup", "after create", "before bootstrap pickup"] as const)(
   "ordinary Docker launch credit %s",
   async (scenario) => {
     const f = await fixture({ harness: "claude" });
-    const credit = await borrow(f);
+    if (scenario === "org") {
+      const id = randomUUID();
+      await sql.query(
+        "insert into credentials(id,version,scope,owner_id,kind,value_enc) values($1,2,'org',$2,'anthropic',$3)",
+        [id, f.actor.orgId, await encryptSecret(f.secret, key)],
+      );
+      f.body.credentialId = id;
+    }
     const service = f.service(sql, true, 10000, officialImage, true);
     await service.launch(f.caller, f.body);
+    const previousWriter = async () =>
+      sql.query("update sandboxes set credential_id=$1 where id=$2", [await borrow(f), f.body.requestId]);
     if (scenario === "before pickup" || scenario === "before bootstrap pickup") {
       if (scenario === "before bootstrap pickup") await service.runClaim();
       f.setDrive(false);
@@ -4864,19 +4908,20 @@ test.each(["approved", "before dispatch", "before pickup", "after create", "befo
       const pending = "select bound_operation from docker_host_jobs where bound_sandbox_id=$1 and outcome is null";
       const { rows } = await sql.query(pending, [f.body.requestId]);
       expect(rows).toEqual([{ bound_operation: scenario === "before pickup" ? "create" : "bootstrap" }]);
-      await credit.revoke();
+      await previousWriter();
       await f.step();
       expect(f.jobs.length).toBe(scenario === "before pickup" ? 0 : 1);
       return;
     }
-    if (scenario === "before dispatch") await credit.cap();
+    if (scenario === "before dispatch") await previousWriter();
     await service.runClaim();
-    if (scenario === "after create") await credit.revoke();
+    if (scenario === "after create") await previousWriter();
     await service.drain();
+    const owned = scenario === "direct" || scenario === "org";
     expect(f.jobs.map((job) => (job as { operation: string }).operation)).toEqual(
-      scenario === "approved" ? ["create", "bootstrap"] : scenario === "before dispatch" ? [] : ["create"],
+      owned ? ["create", "bootstrap"] : scenario === "before dispatch" ? [] : ["create"],
     );
-    expect(Boolean(f.session())).toBe(scenario === "approved");
-    if (scenario === "approved") expect(f.promptReceipts.size).toBe(1);
+    expect(Boolean(f.session())).toBe(owned);
+    if (owned) expect(f.promptReceipts.size).toBe(1);
   },
 );
