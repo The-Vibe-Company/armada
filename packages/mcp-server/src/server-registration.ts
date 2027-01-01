@@ -53,7 +53,7 @@ export function registerServer(controlRoutes: ControlRoutes, modules: readonly S
           for (const start of workers.beforeListen) start(services);
         },
         planWorkers() {
-          const context = createWorkerServices(services, controlRoutes);
+          const context = createWorkerServices(services);
           const resolve = (entries: Map<string, LaneFactory>) =>
             Array.from(entries).flatMap(([name, create]) => {
               const lane = create(context);

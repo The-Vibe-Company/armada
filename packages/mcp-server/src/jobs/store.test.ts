@@ -1,6 +1,6 @@
 import { expect, spyOn, test } from "bun:test";
 import { buildDurableActorEnv, parseDurableActorConfiguration } from "@armada/agent-runtime";
-import { createMemoryAuthStore, sha256Hex } from "@armada/auth";
+import { sha256Hex } from "@armada/auth";
 import { HARNESSES } from "@armada/core";
 import {
   DEFAULT_DURABLE_STATE_DIR,
@@ -29,9 +29,9 @@ import { archivedBoat, runBoatStop } from "../../test/boat-stop.fixture.ts";
 import { rowOnlyDatabase } from "../../test/row-only-database.ts";
 import { ENCRYPTION_KEY, fakeBoat } from "../../test/support.ts";
 import { admitClaimedAccountTurn, createTurnDispatchJob, type DispatchTurn } from "../account-turn-dispatch.ts";
+import { createTurnExecutor } from "../account-turn-execute.ts";
 import { createAccountTurnQueue } from "../account-turn-queue.ts";
 import type { Caller } from "../caller.ts";
-import { createQueuedSandboxDispatch } from "../control.ts";
 import { readLogs } from "../control-logs.ts";
 import { createSqlData } from "../data.ts";
 import { createGoldenRuntimeEnvironment } from "../golden-runtime-environment.ts";
@@ -2406,17 +2406,7 @@ test("the Modal launch prompt dispatches its own receipt through the account wor
   });
   const runtimeSend = createRuntimeFollowup(f.sql, launchEncryptionKey, commands);
   const caller = { userId: f.people.owner, orgs: [{ orgId: f.people.org, role: "member" }], via: "service" } as const;
-  const dispatch = createQueuedSandboxDispatch(controlRoutes, {
-    authStore: createMemoryAuthStore(),
-    supabase: { supabaseUrl: "https://unused.test", anonKey: "fixture" },
-    store: createSqlVaultStore(f.sql),
-    encryptionKey: launchEncryptionKey,
-    data: createSqlData(f.sql),
-    providers: {
-      async resolve() {
-        throw new Error("Modal launch prompt must use the runtime.");
-      },
-    },
+  const dispatch = createTurnExecutor(createSqlData(f.sql), {
     runtimeSend,
   });
   const turns = createJobsRunner(

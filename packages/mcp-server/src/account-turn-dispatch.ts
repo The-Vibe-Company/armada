@@ -1,10 +1,19 @@
 import { API_FAILURE_STATUS, type CredentialKind, type Harness } from "@armada/core";
 import { sandboxOperations } from "@armada/core/contract";
-import { decryptSecret, encryptSecret, failureDiagnostic, type Sql, VaultError } from "@armada/core/server";
+import {
+  decryptSecret,
+  encryptSecret,
+  failureDiagnostic,
+  ProviderError,
+  type Sql,
+  TemplateLaunchRefusal,
+  VaultError,
+} from "@armada/core/server";
 import { budgetError, sandboxBudgetRefusal, supportsApiBudget } from "./account-budget-admission.ts";
 import { AccountCapacityRefusal, admitAccountCapacity } from "./account-capacity.ts";
 import { hasTemplatePause, type TemplatePause, templatePauseTarget } from "./account-template-pause.ts";
 import { hasTemplateSteps, readTemplateTurn, templateTurnChange } from "./account-template-turn.ts";
+import { type createTurnExecutor, requireSendResult } from "./account-turn-execute.ts";
 import {
   ACCEPTED_RUNTIME_RESUME,
   DISPATCH_ABANDONED,
@@ -21,14 +30,17 @@ import {
   UNCERTAIN_DISPATCH_MESSAGE,
   UNSETTLED_TASK,
 } from "./account-turn-recovery.ts";
+import { apiFailureCode } from "./api-failure.ts";
 import type { Caller } from "./caller.ts";
+import { DataError } from "./data-error.ts";
 import { type Job, type JobKind, MODAL_INITIAL_TURN } from "./jobs/runner.ts";
 import { type LaunchAuthority, launchAuthorityCurrent } from "./jobs/template-launch-authority.ts";
 import { continueRequest, recordOperatorDiagnostic } from "./request-observability.ts";
 import { RuntimeCheckpointRejected } from "./runtime-checkpoint.ts";
 import type { RuntimeFollowupInput } from "./runtime-followup.ts";
 import type { RuntimeTurnClaim } from "./runtime-resume.ts";
-import { ToolApiError } from "./tool-api.ts";
+import { boundedSandboxCall } from "./sandbox-call.ts";
+import { refuseConversationSelector, SINGLE_CONVERSATION_GUIDANCE } from "./sandbox-conversation.ts";
 import { ResumeTurnDeferred, ToolError } from "./tool-error.ts";
 import { runtimeWakes, SANDBOX_ADMISSION_WAKE } from "./wake-bus.ts";
 
@@ -311,7 +323,7 @@ async function admitAccountTurn(
     });
 }
 
-export type DispatchTurn = (caller: Caller, input: RuntimeFollowupInput, claim?: RuntimeTurnClaim) => Promise<unknown>;
+export type DispatchTurn = ReturnType<typeof createTurnExecutor>;
 
 export function createTurnDispatchJob(
   sql: Sql,
@@ -409,6 +421,14 @@ async function settleAccountTurn<T>(sql: Sql, entry: AdmittedEntry, claim: TurnC
   }
 }
 
+function dispatchFailureCode(error: unknown) {
+  const code = apiFailureCode(error);
+  if (code) return code;
+  if (error instanceof VaultError || error instanceof ToolError || error instanceof ProviderError) return error.code;
+  if (error instanceof DataError) return error.code === "unavailable" ? "dependency_unavailable" : error.code;
+  return undefined;
+}
+
 export async function dispatchAccountTurn(
   sql: Sql,
   key: string,
@@ -423,24 +443,30 @@ export async function dispatchAccountTurn(
   let correlationId: string | undefined;
   let phase = "decrypt";
   try {
-    const {
-      correlationId: savedCorrelationId,
-      launchAuthority,
-      id,
-      request_id,
-      prompt,
-      model,
-      reasoning_effort,
-    } = JSON.parse(await decryptSecret(entry.input_enc, key)) as RuntimeFollowupInput & {
+    const saved = JSON.parse(await decryptSecret(entry.input_enc, key)) as RuntimeFollowupInput & {
       correlationId?: string;
       launchAuthority?: LaunchAuthority;
     };
-    correlationId = savedCorrelationId;
+    const { launchAuthority, id, request_id, prompt, model, reasoning_effort } = saved;
+    correlationId = saved.correlationId;
     phase = "dispatch_fence";
     if (id.toLowerCase() !== entry.sandbox_id || request_id !== entry.request_id)
       throw new Error("Encrypted turn input does not match its receipt.");
     if (!(await claim.canDispatch())) return;
     phase = "send";
+    try {
+      refuseConversationSelector(saved);
+    } catch {
+      throw new ToolError("conflict", SINGLE_CONVERSATION_GUIDANCE);
+    }
+    const input = sandboxOperations.sendPrompt.input.body.safeParse({
+      id,
+      request_id,
+      prompt,
+      model: entry.ordered ? undefined : model,
+      reasoning_effort,
+    });
+    if (!input.success) throw new ToolError("internal", "Invalid queued send input.");
     const assertLaunchAuthority = async (tx: Sql) => {
       if (!launchAuthority || (await launchAuthorityCurrent(tx, id, launchAuthority))) return;
       const saved = await tx.query(
@@ -467,8 +493,11 @@ export async function dispatchAccountTurn(
       : claim;
     await checkLaunchAuthority();
     const result = await continueRequest(correlationId, () =>
-      dispatch(caller, { id, request_id, prompt, model: entry.ordered ? undefined : model, reasoning_effort }, guarded),
+      boundedSandboxCall(() => dispatch(caller, input.data, guarded)),
     );
+    requireSendResult(result);
+    if (result.id.toLowerCase() !== sandboxId || (result.requestId !== undefined && result.requestId !== requestId))
+      throw new ToolError("internal", "Send receipt does not match the claimed turn.");
     phase = "publish_receipt";
     const resultEnc = await encryptSecret(JSON.stringify(result), key);
     await settleAccountTurn(sql, entry, claim, (tx) =>
@@ -477,20 +506,14 @@ export async function dispatchAccountTurn(
     runtimeWakes.notify(SANDBOX_ADMISSION_WAKE);
   } catch (error) {
     if (phase === "publish_receipt" || phase === "dispatch_fence") throw error;
-    const origin = error instanceof ToolApiError ? (error.cause ?? error) : error;
-    if (origin instanceof ResumeTurnDeferred) return;
-    const refusalCode =
-      error instanceof ToolApiError || error instanceof VaultError || error instanceof ToolError
-        ? error.code
-        : undefined;
-    const dbError = origin as { errno?: string; code?: string } | null;
+    if (error instanceof ResumeTurnDeferred) return;
+    const refusalCode = dispatchFailureCode(error);
+    const dbError = error as { errno?: string; code?: string } | null;
     const lockContended = (dbError?.errno ?? dbError?.code) === "55P03";
     const secretRefused =
-      (error instanceof ToolApiError || error instanceof VaultError) &&
-      error.code === "conflict" &&
-      (error.message === "Template launch refused: secret_unavailable." ||
-        error.message === "Template launch refused: secret_version_changed.");
-    const rejected = await settleAccountTurn(sql, entry, claim, async (tx) => {
+      error instanceof TemplateLaunchRefusal &&
+      (error.reason === "secret_unavailable" || error.reason === "secret_version_changed");
+    const outcome = await settleAccountTurn(sql, entry, claim, async (tx) => {
       const unchanged = await tx.query<{ stopped_runtime: boolean }>(
         `select (s.status='stopped' and coalesce(${RUNTIME_LANE},false)) as stopped_runtime from public.sandboxes s
         join public.account_turn_queue q on q.sandbox_id=s.id and q.request_id=$2
@@ -499,7 +522,7 @@ export async function dispatchAccountTurn(
         and ((s.activity_lease_id is null and (s.status in ('ready','running')
           or ($3 and (s.provider='modal' or s.boat_runtime) and s.status='stopped')))
           or ($4 and s.status='stopped' and coalesce(${RUNTIME_LANE},false)))
-        and not coalesce(${RUNTIME_REQUEST_EVIDENCE},false)
+        and not ${QUEUED_DISPATCH_EVIDENCE}
         for update of s,q`,
         [entry.sandbox_id, entry.request_id, secretRefused, refusalCode !== undefined],
       );
@@ -509,7 +532,7 @@ export async function dispatchAccountTurn(
           !target.stopped_runtime &&
           !secretRefused &&
           (lockContended ||
-            (origin instanceof VaultError && (origin.code === "conflict" || origin.code === "unavailable")));
+            (error instanceof VaultError && (error.code === "conflict" || error.code === "unavailable")));
         await tx.query(
           `with retried as (update public.account_turn_queue set state=$3,failure_reason=$4,dispatch_generation=null,dispatch_until=null
           where sandbox_id=$1 and request_id=$2 and state='dispatching' returning sandbox_id)
@@ -523,7 +546,7 @@ export async function dispatchAccountTurn(
               : "Queued prompt rejected before dispatch; inspect sandbox and account settings before resending.",
           ],
         );
-        return !retry;
+        return retry ? "queued" : "failed";
       } else {
         await tx.query(
           `update public.account_turn_queue q set failure_reason='${UNCERTAIN_DISPATCH_MESSAGE}',
@@ -534,16 +557,11 @@ export async function dispatchAccountTurn(
           [entry.sandbox_id, entry.request_id],
         );
       }
-      return false;
+      return "uncertain";
     });
-    if (rejected) {
-      const diagnostic = failureDiagnostic(origin);
-      const errorClass =
-        origin instanceof ToolApiError
-          ? "ToolApiError"
-          : origin instanceof ToolError
-            ? "ToolError"
-            : diagnostic.errorClass;
+    if (outcome === "failed") {
+      const diagnostic = failureDiagnostic(error);
+      const errorClass = error instanceof ToolError ? "ToolError" : diagnostic.errorClass;
       recordOperatorDiagnostic(
         `account_turn.dispatch.${phase}`,
         { ...diagnostic, errorClass },

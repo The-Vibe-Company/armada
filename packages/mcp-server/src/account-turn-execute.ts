@@ -1,7 +1,7 @@
 import { type SendResult, sandboxOperations } from "@armada/core/contract";
 import type { Caller } from "./caller.ts";
 import type { ControlOptions } from "./control-options.ts";
-import type { ScopedData } from "./data.ts";
+import type { DataSource, ScopedData } from "./data.ts";
 import type { RuntimeFollowupInput } from "./runtime-followup.ts";
 import type { RuntimeTurnClaim } from "./runtime-resume.ts";
 import { checkSandboxControl, visibleSandbox } from "./sandbox-control-refusal.ts";
@@ -41,3 +41,12 @@ export const dispatchTurn: (
     ? runtimeSend(caller, input)
     : runtimeSend(caller, input, authority, { fromQueue: true });
 };
+
+export function createTurnExecutor(
+  data: DataSource,
+  services: Pick<ControlOptions, "dockerControls" | "runtimeSend" | "now">,
+) {
+  const now = services.now ?? (() => new Date());
+  return (caller: Caller, input: RuntimeFollowupInput, claim: RuntimeTurnClaim) =>
+    dispatchTurn({ ...services, caller, data: data(caller), now }, input, claim);
+}

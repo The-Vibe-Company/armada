@@ -2,8 +2,9 @@ import { describe, expect, spyOn, test } from "bun:test";
 import { createMemoryAuthStore, sha256Hex } from "@armada/auth";
 import { createSqlVaultStore, type Harness, type Provider } from "@armada/core/server";
 import { createTurnDispatchJob } from "../src/account-turn-dispatch.ts";
+import { createTurnExecutor } from "../src/account-turn-execute.ts";
 import { createAccountTurnQueue } from "../src/account-turn-queue.ts";
-import { createQueuedSandboxDispatch, dispatchControlCommand } from "../src/control.ts";
+import { dispatchControlCommand } from "../src/control.ts";
 import { createSqlData } from "../src/data.ts";
 import { providerRegistry } from "../src/http.ts";
 import { createResumeJob } from "../src/jobs/resume.ts";
@@ -336,17 +337,7 @@ describe.each(["boat", "modal"] as const)("%s resume job", (placement) => {
       turn_dispatch: createTurnDispatchJob(
         f.sql,
         ENCRYPTION_KEY,
-        createQueuedSandboxDispatch(controlRoutes, {
-          authStore: createMemoryAuthStore(),
-          supabase: { supabaseUrl: "https://unused.test", anonKey: "fixture" },
-          store: createSqlVaultStore(f.sql),
-          encryptionKey: ENCRYPTION_KEY,
-          data: createSqlData(f.sql),
-          providers: {
-            async resolve() {
-              throw Error("Queued Modal resume must not resolve directly.");
-            },
-          },
+        createTurnExecutor(createSqlData(f.sql), {
           runtimeSend: send,
         }),
       ),
@@ -364,7 +355,7 @@ describe.each(["boat", "modal"] as const)("%s resume job", (placement) => {
     };
     const wake = Promise.withResolvers<void>();
     const unsubscribe = runtimeWakes.subscribe(JOBS_WAKE, wake.resolve);
-    const toolFailures = spyOn(console, "error");
+    const dispatchFailures = spyOn(console, "error");
     try {
       const readReceipt = () =>
         explicit(f.caller, request).then(
@@ -381,9 +372,16 @@ describe.each(["boat", "modal"] as const)("%s resume job", (placement) => {
       }
       await runTurn();
       if (!waiting && scenario !== "exhausted") {
-        expect(toolFailures).not.toHaveBeenCalledWith(expect.stringContaining('"phase":"tool.send"'));
+        expect(dispatchFailures).not.toHaveBeenCalledWith(
+          expect.stringContaining('"phase":"account_turn.dispatch.send"'),
+        );
+        const deferred = await f.sql.query(
+          "select state, failure_reason, result_enc from account_turn_queue where sandbox_id=$1 and request_id=$2",
+          [request.id, request.request_id],
+        );
+        expect(deferred.rows).toEqual([{ state: "dispatching", failure_reason: null, result_enc: null }]);
       }
-      toolFailures.mockRestore();
+      dispatchFailures.mockRestore();
       if (scenario === "exhausted") {
         expect(await createSqlData(f.sql)(f.caller).sandboxes.get(f.row.id)).toMatchObject({
           status: "stopped",
@@ -523,7 +521,7 @@ describe.each(["boat", "modal"] as const)("%s resume job", (placement) => {
       expect(await explicit(f.caller, request)).toEqual(accepted.value);
     } finally {
       unsubscribe();
-      toolFailures.mockRestore();
+      dispatchFailures.mockRestore();
     }
   });
 });
@@ -585,17 +583,7 @@ test("Modal resume skips re-bootstrap after bootstrap_acknowledged and wakes imm
     turn_dispatch: createTurnDispatchJob(
       f.sql,
       ENCRYPTION_KEY,
-      createQueuedSandboxDispatch(controlRoutes, {
-        authStore: createMemoryAuthStore(),
-        supabase: { supabaseUrl: "https://unused.test", anonKey: "fixture" },
-        store: createSqlVaultStore(f.sql),
-        encryptionKey: ENCRYPTION_KEY,
-        data: createSqlData(f.sql),
-        providers: {
-          resolve: async () => {
-            throw Error("unused");
-          },
-        },
+      createTurnExecutor(createSqlData(f.sql), {
         runtimeSend: createRuntimeFollowup(f.sql, ENCRYPTION_KEY, f.bridge, undefined, undefined, service.wake),
       }),
     ),
