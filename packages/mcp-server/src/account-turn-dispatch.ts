@@ -1,7 +1,7 @@
 import { API_FAILURE_STATUS, type CredentialKind, type Harness } from "@armada/core";
 import { sandboxOperations } from "@armada/core/contract";
 import {
-  ACCOUNT_ACTIVE_WORK_PREDICATE,
+  ACCOUNT_WORKING_PREDICATE,
   decryptSecret,
   encryptSecret,
   failureDiagnostic,
@@ -513,7 +513,7 @@ export function publishAccountTurnReceipt(tx: Sql, sandboxId: string, requestId:
           -- Ordinary runtime idle can settle without a status write when the task was never published.
           -- Once execution evidence owns the charge, a retained reservation would outlive that turn.
           and not ((s.boat_runtime is true or s.runtime_transport is not distinct from 'dialout')
-            and (${ACCOUNT_ACTIVE_WORK_PREDICATE}))
+            and (${ACCOUNT_WORKING_PREDICATE}))
           and s.activity_lease_id is null and a.native_prompt_id is not null and s.task_prompt_id is distinct from a.native_prompt_id
           and not exists(select 1 from public.runtime_idle_turns t where t.sandbox_id=s.id and t.prompt_id=a.native_prompt_id and t.settled))
         and not exists(select 1 from public.account_turn_queue other where other.sandbox_id=a.sandbox_id and other.request_id<>$2 and other.state='dispatching')`,
