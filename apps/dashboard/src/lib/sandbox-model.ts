@@ -72,11 +72,7 @@ export function retainTurnDiagnostics(previous: ChatTurnModel | null, turn: Chat
   };
 }
 
-export function refreshTurnWait(
-  turn: ChatTurnModel | null,
-  events: readonly ChatEvent[],
-  now: number,
-): ChatTurnModel | null {
+export function refreshTurnWait(turn: ChatTurnModel | null, events: readonly ChatEvent[], now: number) {
   const wait = turn?.rateLimit;
   if (!turn || !wait?.waiting) return turn;
   const { promptId } = turn;

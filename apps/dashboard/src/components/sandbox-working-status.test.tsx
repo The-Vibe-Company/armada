@@ -1247,7 +1247,7 @@ function activeWait(promptId: string) {
   return modelRateLimit([waitEvent(promptId)], promptId, 2000);
 }
 
-function replyEvent(promptId: string, at: number): ChatEvent {
+function replyEvent(promptId: string, at: number) {
   return {
     id: `reply-${at}`,
     at,
@@ -1257,7 +1257,7 @@ function replyEvent(promptId: string, at: number): ChatEvent {
     text: "Running",
     partial: true,
     tools: [],
-  };
+  } satisfies ChatEvent;
 }
 
 test.each([
