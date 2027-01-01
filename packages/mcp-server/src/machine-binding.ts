@@ -14,6 +14,7 @@ import type { LaunchResolver } from "./jobs/launch.ts";
 import {
   type BoatAuthority,
   boatLaunchPayload,
+  durableModalLaunchTarget,
   lockLaunchCleanupBinding,
   modalLaunchPayload,
 } from "./jobs/modal-launch.ts";
@@ -687,16 +688,15 @@ export const resolveLaunchBinding: (sql: Sql, job: Job) => Promise<MachineBindin
     modal.workspace !== row.modal_workspace ||
     modal.environment !== row.environment ||
     modal.appId !== row.app_id ||
-    (actor
-      ? !row.actor_current ||
-        durableActor?.actorId !== actor.id ||
-        !matchesActor(row, durableActor) ||
-        allocation.durableVolume?.name !== row.volume_name ||
-        allocation.durableVolume.mountPath !== row.state_dir
-      : durableActor || allocation.durableVolume)
+    (!actor && (durableActor || allocation.durableVolume))
   )
     return;
-  return { ...binding, placement: { snapshot, ...modal, imageId: allocation.source.ref }, current: true };
+  const placement = { snapshot, ...modal, imageId: allocation.source.ref };
+  if (!actor) return { ...binding, placement, current: true };
+  if (actor.id !== durableActor?.actorId) return;
+  const target = await durableModalLaunchTarget(sql, job, parsed.data);
+  if (!target || target.generation !== actor.generation || target.org_id !== orgId) return;
+  return { ...binding, placement, current: !target.archived };
 };
 
 function matchesActor(row: Row, actor: DockerDurableLaunchPayload["durableActor"]) {
@@ -729,6 +729,10 @@ export function createLaunchResolver(
     if (!binding) return;
     const adapter = adapters[binding.provider];
     if (!binding.current) {
+      if (runtimeBridgeProfile(binding.provider)?.placement === "dialout") {
+        const reconcile = adapter?.durable;
+        return reconcile && ((claim, context) => reconcile(claim, { ...context, canDispatch: async () => false }));
+      }
       const inactive = adapter?.inactive;
       return inactive && (async () => inactive(job));
     }
