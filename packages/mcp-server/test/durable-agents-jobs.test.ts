@@ -640,7 +640,7 @@ async function alarmWake({ spoof = false, healthy = true, generation = 0 } = {})
     },
     canDispatch: async (tx?: typeof sql) => (await jobs.inspect(job, owner, tx)) === "dispatch",
   });
-  const prepare = async (at?: (step: "volume" | "create" | "prepare") => Promise<void>) => {
+  const prepare = async (at?: (step: "volume" | "lookup" | "create" | "prepare") => Promise<void>) => {
     const launch = (await claim("launch"))!;
     const current = await read();
     const id = current.activeSandboxId!;
@@ -676,7 +676,10 @@ async function alarmWake({ spoof = false, healthy = true, generation = 0 } = {})
             if (options.createIfMissing) {
               await at?.("volume");
               storage.add(name);
-            } else if (!storage.has(name)) throw new NotFoundError("Missing volume");
+            } else {
+              await at?.("lookup");
+              if (!storage.has(name)) throw new NotFoundError("Missing volume");
+            }
           }
           return { withMountOptions: () => ({}) };
         },
@@ -770,6 +773,120 @@ async function alarmWake({ spoof = false, healthy = true, generation = 0 } = {})
     (await db.query<{ last_error: string | null }>("select last_error from durable_agents")).rows[0]!.last_error;
   return { f, event, delivered, step, fail, diagnostic, removed, prepare, context, storage };
 }
+
+async function retainedWake() {
+  const fixture = await alarmWake();
+  const { f, prepare, step, storage } = fixture;
+  const first = await prepare();
+  await first.allocate(true);
+  expect(await f.jobs.complete(first.launch, f.owner, { status: "done" })).toBe(true);
+  await boot(f, first.launch.sandbox_id!);
+  await step();
+  await step();
+  await lose(f, first.launch.sandbox_id!);
+  await enqueue(f, f.actor, "again");
+  await step();
+  expect(await f.read()).toMatchObject({ status: "sleeping", activeSandboxId: null });
+  expect(storage.has("fixture-volume")).toBe(true);
+  await step();
+  await step();
+  return fixture;
+}
+
+async function finishVolumeArchive(
+  fixture: Awaited<ReturnType<typeof alarmWake>>,
+  worker: Awaited<ReturnType<typeof fixture.prepare>>,
+  job: Job,
+  result: Awaited<ReturnType<typeof worker.run>>,
+) {
+  const { f, context, step, removed, storage } = fixture;
+  expect(result.status).toBe("fail");
+  expect(await f.jobs.complete(job, f.owner, result)).toBe(true);
+  const cleanup = (await f.claim("delete"))!;
+  expect(cleanup.payload).toEqual({ launchJobId: job.id, machineId: null });
+  const exit = await runFailedModalLaunchDelete(f.sql, cleanup, context(cleanup), async () => worker.machine);
+  expect(exit.status).toBe("done");
+  expect(await f.jobs.complete(cleanup, f.owner, exit)).toBe(true);
+  await step();
+  if ((await f.read()).activeSandboxId) await step();
+  expect(await f.read()).toMatchObject({ status: "archived", activeSandboxId: null });
+  expect(removed).toEqual(["fixture-volume"]);
+  expect(storage.size).toBe(0);
+  await f.db.query("update jobs set run_after='-infinity' where kind='durable_wake' and state='queued'");
+  const idle = await f.claim(DURABLE_WAKE);
+  if (idle) expect(await f.jobs.complete(idle, f.owner, await f.run(idle))).toBe(true);
+  expect(
+    (
+      await f.db.query(
+        "select kind from jobs where state in ('leased','queued') and kind in ('launch','delete','durable_wake')",
+      )
+    ).rows,
+  ).toEqual([]);
+}
+
+test("archive cannot be undone by a paused second wake on retained storage", async () => {
+  const fixture = await retainedWake();
+  const { f, storage, context, prepare } = fixture;
+  const paused = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const controller = new AbortController();
+  const calls: string[] = [];
+  const worker = await prepare(async (point) => {
+    if (point !== "volume" && point !== "lookup") return;
+    calls.push(point);
+    if (calls.length === 1) {
+      paused.resolve();
+      await release.promise;
+    }
+  });
+  const { launch, run, effects } = worker;
+  const late = run(launch, { ...context(launch), signal: controller.signal }).catch((error) => error);
+  await paused.promise;
+  await f.archiveAsOwner();
+  controller.abort(Error("cancelled"));
+  await f.db.query("update jobs set lease_until='-infinity' where id=$1", [launch.id]);
+  const successor = (await f.claim("launch"))!;
+  await finishVolumeArchive(fixture, worker, successor, await run(successor));
+  release.resolve();
+  await late;
+  expect(storage.size).toBe(0);
+  expect(calls).toEqual(["lookup"]);
+  expect(effects).toEqual([]);
+});
+
+test.each([false, true])("archive after fresh volume intent lost authorization, exhausted=%s", async (exhausted) => {
+  const fixture = await alarmWake();
+  const { f, prepare } = fixture;
+  if (exhausted) await f.db.query("update jobs set max_attempts=1 where kind='launch'");
+  let expired = false;
+  let creates = 0;
+  const worker = await prepare(async (point) => {
+    if (point === "volume") creates++;
+  });
+  const transaction = f.sql.transaction!.bind(f.sql);
+  f.sql.transaction = async (work) => {
+    const value = await transaction(work);
+    if (!expired)
+      expired =
+        (
+          await f.db.query(`update jobs set deadline_at=now()-interval '1 day' where kind='launch'
+        and outcome#>>'{modal_machine,entry,durableVolume}'='provisioning' returning id`)
+        ).rows.length === 1;
+    return value;
+  };
+  const { launch, run, effects } = worker;
+  const result = await run(launch);
+  expect(expired).toBe(true);
+  expect(creates).toBe(0);
+  await f.archiveAsOwner();
+  if (exhausted) {
+    await f.db.query("update jobs set lease_until='-infinity' where id=$1", [launch.id]);
+    const successor = (await f.claim("launch"))!;
+    expect(successor.attempts).toBeGreaterThan(successor.max_attempts);
+    await finishVolumeArchive(fixture, worker, successor, await run(successor));
+  } else await finishVolumeArchive(fixture, worker, launch, result);
+  expect(effects).toEqual([]);
+});
 
 test.each([
   ["before", false, []],
