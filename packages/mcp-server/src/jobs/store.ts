@@ -633,7 +633,7 @@ export function createJobsStore(sql: Sql, encryptionKey?: string) {
              where ${fence} and (j.generation = $4 or $5::boolean) returning j.id`,
             [...claim, retiring],
           );
-          if (!rows.length) return { job, settlement: { outcome: "lost" } };
+          if (!rows.length) return { job };
           if (!receipt) return { job, settlement: settled({ outcome: "done" }) };
           const turnOutcome = receipt.state === "admitted" ? "admitted" : receipt.uncertain ? "uncertain" : "denied";
           return { job, settlement: settled({ outcome: "done", turnOutcome }) };
@@ -675,13 +675,15 @@ export function createJobsStore(sql: Sql, encryptionKey?: string) {
           [sandboxId, requestId, job.generation],
         );
         if (sandbox?.resuming && sandbox.defer_dispatch_until && !sandbox.cancelled) {
-          const { rows } = await tx.query(
+          const { rows } = await tx.query<{ generation: string }>(
             `update public.jobs j set state='queued',lease_owner=null,lease_until=null,run_after=$4,
-               attempts=greatest(attempts-1,0) where ${fence} returning j.id`,
+               attempts=greatest(attempts-1,0) where ${fence} returning j.generation::text`,
             [...claimIdentity(job, owner), sandbox.defer_dispatch_until],
           );
           return {
-            settlement: rows.length ? settled({ outcome: "retry", turnOutcome: "deferred" }) : { outcome: "lost" },
+            settlement: rows[0]
+              ? settled({ outcome: "retry", turnOutcome: "deferred", generation: rows[0].generation })
+              : { outcome: "lost" },
           };
         }
         if (sandbox?.cancelled || sandbox?.queued_with_evidence || sandbox?.native_uncertain) {
@@ -690,11 +692,18 @@ export function createJobsStore(sql: Sql, encryptionKey?: string) {
             : sandbox.queued_with_evidence
               ? "queued_dispatch_evidence"
               : "native_dispatch_uncertain";
-          if (!(await retireClaim(tx, job, owner, sandbox.generation, reason)))
-            return { job, settlement: { outcome: "lost" } };
+          const retired = await retireClaim(tx, job, owner, sandbox.generation, reason);
+          if (!retired) return { job, settlement: { outcome: "lost" } };
           const uncertain = reason === "native_dispatch_uncertain";
           await failTurnReceipt(tx, sandboxId, requestId, uncertain);
-          return { job, settlement: settled({ outcome: "fail", turnOutcome: uncertain ? "uncertain" : "denied" }) };
+          return {
+            job,
+            settlement: settled({
+              outcome: "fail",
+              generation: retired.generation,
+              turnOutcome: uncertain ? "uncertain" : "denied",
+            }),
+          };
         }
         let reset = false;
         if (!retiring && sandbox?.abandoned) {
@@ -765,10 +774,9 @@ export function createJobsStore(sql: Sql, encryptionKey?: string) {
            where ${fence} and j.generation = $4 returning j.id`,
         claim,
       );
-      const settlement: ClaimSettlement = rows.length
-        ? { outcome: "retry", turnOutcome: "deferred" }
-        : { outcome: "lost" };
-      if (!retiring && rows.length) trackJobCommit(sql, settlement);
+      if (!rows.length) return { job };
+      const settlement: ClaimSettlement = { outcome: "retry", turnOutcome: "deferred" };
+      if (!retiring) trackJobCommit(sql, settlement);
       return { job, settlement };
     }
   }
@@ -785,15 +793,15 @@ export function createJobsStore(sql: Sql, encryptionKey?: string) {
       | "docker_wake_failed"
       | "native_dispatch_uncertain" = "stale_generation",
   ) {
-    const { rows } = await tx.query(
+    const { rows } = await tx.query<{ generation: string }>(
       `update public.jobs j set state = 'failed', lease_owner = null, lease_until = null,
          outcome = coalesce(case when kind in ('launch','resume') and jsonb_typeof(outcome)='object'
                                  then outcome - 'bootstrap_ticket_enc' - 'modal_handoff' - 'boat_authority_sha256' - 'docker_startup_enc' - 'docker_enrolment' else outcome end, '{}'::jsonb) || jsonb_build_object('reason', $6::text)
        where ${fence} and (j.kind = 'turn_dispatch' or j.generation = $4)
-         and (j.generation is distinct from $5 or $6 <> 'stale_generation') returning j.id`,
+         and (j.generation is distinct from $5 or $6 <> 'stale_generation') returning j.generation::text`,
       [...claimKey(job, owner), generation, reason],
     );
-    return rows.length > 0;
+    return rows[0];
   }
 
   async function withLockedJobGeneration<T>(

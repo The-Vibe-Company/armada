@@ -31,7 +31,7 @@ import { runtimeHealthMatches } from "./runtime-health.ts";
 import { runtimeHttpFailure } from "./runtime-http-failure.ts";
 import { publishRuntimeReadiness } from "./sandbox-lifecycle.ts";
 import type { ConnectionSlot } from "./sql.ts";
-import { runtimeWakes } from "./wake-bus.ts";
+import { runtimeWakes, shareTransactionLogs } from "./wake-bus.ts";
 
 const ENROL_PATH = "/api/runtime/enrol";
 const SESSION_PATH = "/api/runtime/session";
@@ -72,14 +72,16 @@ export interface RuntimeOwnerScope extends RuntimeSessionScope {
 }
 
 /** Reenter an owner-held transaction without opening another connection or changing the callback's SQL object. */
-export const runtimeTransaction = (tx: Sql): Sql => ({
-  ...tx,
-  query: tx.query.bind(tx),
-  transaction: async (work) => work(tx),
-});
+export const runtimeTransaction = (tx: Sql): Sql =>
+  shareTransactionLogs(tx, {
+    ...tx,
+    query: tx.query.bind(tx),
+    transaction: async (work) => work(tx),
+  });
 
 /** Query-only reentry: preserve synchronous forwarding and pass the original owner-held transaction. */
-export const scopedRuntimeSql = (tx: Sql): Sql => ({ query: tx.query.bind(tx), transaction: (work) => work(tx) });
+export const scopedRuntimeSql = (tx: Sql): Sql =>
+  shareTransactionLogs(tx, { query: tx.query.bind(tx), transaction: (work) => work(tx) });
 
 export const liveRuntime = (r: string, s: string) => `(${r}.runtime_hash is not null
   and ${r}.lifecycle_generation=${s}.lifecycle_generation

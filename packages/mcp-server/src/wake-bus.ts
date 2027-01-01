@@ -280,12 +280,47 @@ export async function waitForSandboxAdmission<T>(
 
 // Scoped authority calls reuse the original SQL transaction object. Only its owner knows
 // when the write commits, so collect wake keys there instead of publishing on reentry.
-const transactionWakes = new WeakMap<Sql, { keys: Set<string>; logs: Array<() => void> }>();
+const transactionWakes = new WeakMap<Sql, Set<string>>();
+type TransactionLogs = {
+  logs: Array<() => void>;
+  savepoints: Array<{ name: string; offset: number }>;
+};
+const transactionLogs = new WeakMap<Sql["query"], TransactionLogs>();
+
+export function shareTransactionLogs(tx: Sql, wrapper: Sql) {
+  const pending = transactionLogs.get(tx.query);
+  if (pending) transactionLogs.set(wrapper.query, pending);
+  return wrapper;
+}
+
+export function noteLogSavepoint(query: Sql["query"], text: string) {
+  const command =
+    /^\s*(savepoint|rollback\s+to(?:\s+savepoint)?|release(?:\s+savepoint)?)\s+([a-z_][a-z0-9_]{0,62})\s*(?:;\s*)?$/i.exec(
+      text,
+    );
+  if (!command) return;
+  const pending = transactionLogs.get(query);
+  if (!pending) return;
+  const { logs, savepoints } = pending;
+  const action = command[1]!.toLowerCase();
+  const name = command[2]!.toLowerCase();
+  if (action === "savepoint") {
+    savepoints.push({ name, offset: logs.length });
+    return;
+  }
+  const index = savepoints.findLastIndex((point) => point.name === name);
+  if (index < 0) return;
+  if (action.startsWith("rollback")) {
+    logs.length = savepoints[index]!.offset;
+    savepoints.length = index + 1;
+  } else savepoints.length = index;
+}
 
 export function collectTransactionWakes(tx: Sql) {
   const keys = new Set<string>();
   const logs: Array<() => void> = [];
-  transactionWakes.set(tx, { keys, logs });
+  transactionWakes.set(tx, keys);
+  transactionLogs.set(tx.query, { logs, savepoints: [] });
   return () => {
     for (const key of keys) runtimeWakes.notify(key);
     for (const log of logs) log();
@@ -293,20 +328,20 @@ export function collectTransactionWakes(tx: Sql) {
 }
 
 export function deferTransactionLog(tx: Sql, log: () => void) {
-  const pending = transactionWakes.get(tx);
+  const pending = transactionLogs.get(tx.query);
   pending?.logs.push(log);
   return pending !== undefined;
 }
 
 export function deferTransactionWake(tx: Sql, key: string) {
-  const keys = transactionWakes.get(tx)?.keys;
+  const keys = transactionWakes.get(tx);
   keys?.add(key);
   return keys !== undefined;
 }
 export function shareTransactionWakes(tx: Sql, wrapper: Sql) {
   const pending = transactionWakes.get(tx);
   if (pending) transactionWakes.set(wrapper, pending);
-  return wrapper;
+  return shareTransactionLogs(tx, wrapper);
 }
 
 export async function broadcastTransactionWake(tx: Sql, key: string) {

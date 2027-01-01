@@ -1,6 +1,6 @@
 import type { Sql } from "@armada/core";
 import { measureDbAcquire, measureSqlQuery } from "./request-timing.ts";
-import { collectTransactionWakes, type PgNotifyClient } from "./wake-bus.ts";
+import { collectTransactionWakes, noteLogSavepoint, type PgNotifyClient } from "./wake-bus.ts";
 
 /** The one method of Bun's Postgres client the server uses. */
 export interface SqlDriver {
@@ -75,6 +75,7 @@ export function sqlOver(driver: SqlDriver): Sql {
         connection.release();
       }
     })) as unknown as T[];
+    noteLogSavepoint(query, text);
     return { rows: Array.from(rows) };
   };
   const transaction = driver.begin;
