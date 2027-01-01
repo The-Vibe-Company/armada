@@ -152,10 +152,7 @@ const RETAINED_COMMAND = `q.dispatch_generation is null and c.epoch<=e.epoch
       and ${queuedInGeneration("stopped.generation-1")}
       and ((stopped.code='owner_stop_settled' and q.state='failed' and checkpoint.epoch is not null)
         or (stopped.code='docker_stop_completed' and wake.from_status='stopped'
-          and (q.state='failed' or (q.state='dispatching' and exists(
-            select 1 from public.runtime_idle_turns t
-            where t.sandbox_id=q.sandbox_id and t.prompt_id=q.native_prompt_id and t.settled
-          )))
+          and q.state in ('failed','dispatching')
           and not exists(select 1 from public.sandbox_transitions intervening
             where intervening.sandbox_id=stopped.sandbox_id and intervening.id>stopped.id and intervening.id<wake.id)
           and exists(

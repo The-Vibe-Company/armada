@@ -626,13 +626,17 @@ test.each([
   { mode: "rebind", cancel: true },
   { mode: "rebind", cancel: false },
   { mode: "direct", cancel: false },
+  { mode: "stopped running", cancel: false },
+  { mode: "stopped finished", cancel: false },
   { mode: "wrong watermark", cancel: false },
   { mode: "wrong target", cancel: false },
 ] as const)(
   "Docker retained resume checks retry and retention via $mode, cancelled before stop=$cancel",
   async ({ mode, cancel }) => {
     const rebind = mode === "rebind" || mode === "wrong watermark";
-    const direct = mode === "direct" || mode === "wrong target";
+    const stopped = mode === "stopped running" || mode === "stopped finished";
+    const event = stopped ? "sandbox.stopped" : "turn.finished";
+    const direct = stopped || mode === "direct" || mode === "wrong target";
     const f = await fixture();
     const session = await ready(f);
     const { id } = f.sandbox;
@@ -645,7 +649,7 @@ test.each([
     const queue = createAccountTurnQueue(sql, key);
     const jobs = createJobsStore(sql, key);
     const worker = randomUUID();
-    const admit = async (prompt: string) => {
+    const claimTurn = async (prompt: string) => {
       const request_id = randomUUID();
       await queue.accept(caller, { id, request_id, prompt });
       const job = (await jobs.claim("turn_dispatch", worker, 30, 1))!;
@@ -653,14 +657,54 @@ test.each([
         canDispatch: async (tx) => (await jobs.inspect(job, worker, tx)) === "dispatch",
         handoffGeneration: (handoff) => jobs.handoffGeneration(job, worker, handoff),
       };
-      expect(await admitClaimedAccountTurn(sql, { job, ...claim })).toHaveProperty("entry");
       return { job, claim, request_id };
     };
-    const { attempt, sent, cleanup } = await webhookRetry(sql, orgId, userId, key);
+    const admit = async (prompt: string) => {
+      const turn = await claimTurn(prompt);
+      expect(await admitClaimedAccountTurn(sql, { job: turn.job, ...turn.claim })).toHaveProperty("entry");
+      return turn;
+    };
+    const { attempt, sent, cleanup } = await webhookRetry(sql, orgId, userId, key, event);
     resources.defer(cleanup);
+    const release = Promise.withResolvers<void>();
+    let dispatch: Promise<unknown> | undefined;
     const send = async () => {
-      const { job, request_id } = await admit("continue");
       const native = randomUUID();
+      if (stopped) {
+        const { job, request_id, claim } = await claimTurn("continue");
+        const execute = createTurnExecutor(createSqlData(sql), {
+          dockerControls: createDockerSandboxControls(sql, key, {
+            sendEnabled: true,
+            clock: {
+              now: Date.now,
+              async wait() {
+                await complete(session, { promptId: native, conversationId: randomUUID(), status: "running" });
+              },
+            },
+          }),
+        });
+        const acknowledged = Promise.withResolvers<void>();
+        const handler = createTurnDispatchJob(sql, key, async (actor, input, authority) => {
+          const receipt = await execute(actor, input, authority);
+          acknowledged.resolve();
+          await release.promise;
+          return receipt;
+        });
+        dispatch = handler.run(job, { ...claim, signal: new AbortController().signal });
+        resources.defer(async () => {
+          release.resolve();
+          await dispatch;
+        });
+        await Promise.race([
+          acknowledged.promise,
+          dispatch.then(() => {
+            throw Error("Dispatch ended before ACK");
+          }),
+        ]);
+        if (mode === "stopped finished") await finishPrompt(f, session, native, "continue");
+        return { job, promptId: request_id, native, delivery: undefined };
+      }
+      const { job, request_id } = await admit("continue");
       await service.prompt(f.actor, id, { requestId: request_id, text: "continue" });
       await complete(session, { promptId: native, conversationId: randomUUID(), status: "running" });
       await finishPrompt(f, session, native, "continue");
@@ -722,7 +766,31 @@ test.each([
       "stop",
       { id },
     );
-    const { job, promptId, delivery, native } = turn!;
+    const { job, promptId, native } = turn!;
+    const delivery = turn!.delivery ?? (await attempt());
+    if (stopped) {
+      expect(
+        (
+          await sql.query(
+            `select c.accepted_prompt_id,q.native_prompt_id,q.result_enc is null as unpublished,
+        c.result_enc is not null as acknowledged,coalesce(t.settled,false) as settled
+        from account_turn_queue q join runtime_commands c on c.sandbox_id=q.sandbox_id
+          and c.request_id='docker_prompt_'||q.request_id::text
+        left join runtime_idle_turns t on t.sandbox_id=q.sandbox_id and t.prompt_id=q.native_prompt_id
+        where q.sandbox_id=$1 and q.request_id=$2`,
+            [id, promptId],
+          )
+        ).rows,
+      ).toEqual([
+        {
+          accepted_prompt_id: native,
+          native_prompt_id: native,
+          unpublished: true,
+          acknowledged: true,
+          settled: mode === "stopped finished",
+        },
+      ]);
+    }
     if (!direct) await jobs.retireStale(job, worker, undefined);
     if (rebind) await rotateAccount(sql, caller, id, f.credentialId, 1, key);
     expect(await deliveryIds(sql, orgId, userId, key)).toEqual([promptId]);
@@ -786,6 +854,8 @@ test.each([
           randomUUID(),
         ),
       ).rejects.toBe(admitted);
+      release.resolve();
+      await dispatch;
       await jobs.retireStale(job, worker, undefined);
       expect(
         (await sql.query("select state,dispatch_generation from account_turn_queue where request_id=$1", [promptId]))
@@ -817,8 +887,8 @@ test.each([
     expect(await pruneRuntimeCommandsBatch(sql, [id], 5000, key)).toBeGreaterThan(0);
     expect({ sent, listing, pruned: await deliveryIds(sql, orgId, userId, key) }).toMatchObject({
       sent: [
-        { id: delivery, promptId },
-        { id: delivery, promptId: expected },
+        { id: delivery, promptId, type: event },
+        { id: delivery, promptId: expected, type: event },
       ],
       listing: [expected],
       pruned: [expected],
@@ -1683,11 +1753,17 @@ async function ownerStop({ f, queue, sql, input }: Awaited<ReturnType<typeof los
   expect(stopped.rows).toEqual([{ status: "stopping", generation: "2" }]);
 }
 
-async function webhookRetry(sql: Sql, org: string, owner: string, encryptionKey = ENCRYPTION_KEY) {
+async function webhookRetry(
+  sql: Sql,
+  org: string,
+  owner: string,
+  encryptionKey = ENCRYPTION_KEY,
+  event = "turn.finished",
+) {
   const endpoint = randomUUID();
   await sql.query(
-    "insert into outbound_webhook_endpoints(org_id,url,secret_enc,event_types,id) values($1,'https://receiver.example/events',$2,array['turn.finished'],$3)",
-    [org, await encryptSecret("fixture", encryptionKey), endpoint],
+    "insert into outbound_webhook_endpoints(org_id,url,secret_enc,event_types,id) values($1,'https://receiver.example/events',$2,array[$4::text],$3)",
+    [org, await encryptSecret("fixture", encryptionKey), endpoint, event],
   );
   const sent: unknown[] = [];
   const worker = createOutboundWebhooks(sql, encryptionKey, "https://armada.example", {
