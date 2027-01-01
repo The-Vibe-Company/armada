@@ -1,6 +1,6 @@
 "use client";
 
-import { type Harness, idlePauseMessage, PROMPT_STATUSES, type SandboxStatus } from "@armada/core";
+import { type Harness, idlePauseMessage, type SandboxStatus } from "@armada/core";
 import {
   AlertTriangleIcon,
   ArrowDownIcon,
@@ -86,6 +86,8 @@ import {
   modelChange,
   PINNED_MODEL,
   SEND_KEY_FIELD,
+  type SendResolution,
+  sendResolution,
   UNCONFIRMED_ACTION,
 } from "@/lib/composer";
 import { mergeRuntimeFrames, runtimeEventBuffer } from "@/lib/event-buffer";
@@ -224,32 +226,31 @@ export function SandboxChat(props: Props) {
   const router = useRouter();
   const setThreadState = useContext(ThreadStateSetterContext);
   /** Compare submitted fields, since retyping an unconfirmed message can be an explicit retry. */
-  const sendKey = useRef<(LaunchKey & { confirmed: () => void }) | null>(null);
-  const beginSend = useCallback((data: FormData, confirmed: () => void) => {
+  const sendKey = useRef<(LaunchKey & { resolve: (resolution: SendResolution) => void }) | null>(null);
+  const beginSend = useCallback((data: FormData, resolve: (resolution: SendResolution) => void) => {
     const submitted = messageKeyFor(sendKey.current, data);
-    sendKey.current = { ...submitted, confirmed };
+    sendKey.current = { ...submitted, resolve };
     return submitted.key;
   }, []);
-  const confirmSend = useCallback((id: unknown) => {
+  const resolveSend = useCallback((id: unknown, resolution: SendResolution) => {
     const submitted = sendKey.current;
     if (!submitted || id !== submitted.key) return;
     sendKey.current = null;
-    submitted.confirmed();
+    submitted.resolve(resolution);
   }, []);
   const observeStatus = useCallback(
-    (prompt: unknown) => {
-      if (!isRecord(prompt)) return;
-      // WARNING: Queue status can project unconfirmed dispatch as failed or as running with a waiting reason.
-      if (prompt.state === "failed" || (prompt.state === "running" && prompt.reason != null)) return;
-      if (PROMPT_STATUSES.some((state) => state === prompt.state)) confirmSend(prompt.promptId);
+    (prompt: unknown, statusMessage: unknown) => {
+      if (!sendKey.current || !isRecord(prompt) || prompt.promptId !== sendKey.current.key) return;
+      const resolution = sendResolution(prompt, statusMessage);
+      if (resolution) resolveSend(prompt.promptId, resolution);
     },
-    [confirmSend],
+    [resolveSend],
   );
   const observePrompt = useCallback(
     (event: ChatEvent) => {
-      if (event.kind === "prompt") confirmSend(event.promptId);
+      if (event.kind === "prompt") resolveSend(event.promptId, "delivered");
     },
-    [confirmSend],
+    [resolveSend],
   );
   const pendingRuntimePrompt = useRef<string | undefined>(undefined);
   const [initialCache] = useState(() => getChatCache(orgId, sandboxId));
@@ -280,7 +281,7 @@ export function SandboxChat(props: Props) {
       const prompt = isRecord(body.prompt)
         ? (body.prompt as ChatTurnModel & { promptId?: unknown; reason?: unknown })
         : null;
-      observeStatus(prompt);
+      observeStatus(prompt, body.statusMessage);
       if (body.prompt !== undefined) setTurnModel(prompt);
       if (prompt?.state === "failed" && typeof prompt.promptId === "string") {
         const id = prompt.promptId;
@@ -466,7 +467,7 @@ export function SandboxChat(props: Props) {
       const response = await fetch(url, { cache: "no-store" });
       const body: unknown = await response.json();
       if (!isCurrent(session)) return;
-      if (isRecord(body)) observeStatus(body.prompt);
+      if (isRecord(body)) observeStatus(body.prompt, body.statusMessage);
       if (!response.ok || !isSuccessfulPage(body)) throw Error("Older messages could not be read.");
       const page = parseEventPage(body);
       page.events.forEach(observePrompt);
@@ -665,7 +666,7 @@ export function SandboxChat(props: Props) {
         },
         onFrame: (frame) => {
           if (!isCurrent(session) || session.paused || document.hidden) return;
-          if (frame.kind === "runtime_event" && frame.event) observePrompt(frame.event);
+          // WARNING: Stream IDs are native. Only HTTP history projects them to public request IDs.
           if (!session.synced || session.reading) {
             session.bufferedFrames.push(frame);
             return;
@@ -722,7 +723,7 @@ export function SandboxChat(props: Props) {
       session.controller?.abort();
       if (sessionRef.current === session) sessionRef.current = null;
     };
-  }, [applyRuntimeEvents, applyStreamFrame, isCurrent, observePrompt, props.configured, sandboxId, tick]);
+  }, [applyRuntimeEvents, applyStreamFrame, isCurrent, props.configured, sandboxId, tick]);
 
   useEffect(() => {
     if (!history.loaded || poll.accessEnded) return;
@@ -842,7 +843,7 @@ export function SandboxChat(props: Props) {
   }, []);
   const onSendSettled = useCallback(
     (requestId: string, promptId: string | undefined) => {
-      if (promptId) confirmSend(requestId);
+      if (promptId) resolveSend(requestId, "delivered");
       setOutbox((current) =>
         current.flatMap((message) => {
           if (message.requestId !== requestId) return [message];
@@ -850,7 +851,7 @@ export function SandboxChat(props: Props) {
         }),
       );
     },
-    [confirmSend],
+    [resolveSend],
   );
   const technical = useDeferredValue(chat.technical);
 
@@ -1502,7 +1503,7 @@ function ComposerView({
   running: boolean;
   idlePaused: boolean;
   onDone: () => void;
-  beginSend: (data: FormData, confirmed: () => void) => string;
+  beginSend: (data: FormData, resolve: (resolution: SendResolution) => void) => string;
   onSending: (message: PendingMessage) => void;
   onSendSettled: (requestId: string, promptId: string | undefined) => void;
 }) {
@@ -1588,18 +1589,22 @@ function ComposerView({
       return;
     }
     data.set("prompt", submittedDraft);
-    let confirmed = false;
+    let resolution: SendResolution | undefined;
     let failure: ActionResult | undefined;
-    let restored: (() => boolean) | undefined;
-    function confirmDelivery() {
-      confirmed = true;
+    let retryDraft: (() => boolean) | undefined;
+    const rejected = {
+      ok: false as const,
+      error: "Your message was not delivered. Check the sandbox status, then try again.",
+    };
+    function resolveDelivery(next: SendResolution) {
+      resolution = next;
       if (!failure) return;
-      setResult((current) => (current === failure ? null : current));
-      if (restored?.()) setDraft("");
+      setResult((current) => (current === failure ? (next === "rejected" ? rejected : null) : current));
+      if (retryDraft?.()) setDraft(next === "rejected" ? submittedDraft : "");
     }
     const requestId =
       intent === "send"
-        ? beginSend(data, confirmDelivery)
+        ? beginSend(data, resolveDelivery)
         : intent === "steer"
           ? typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
             ? crypto.randomUUID()
@@ -1630,22 +1635,23 @@ function ComposerView({
       } catch {
         outcome = { ok: false, error: UNCONFIRMED_ACTION };
       }
+      if (resolution === "rejected") outcome = rejected;
       if (requestId) onSendSettled(requestId, outcome.ok ? (outcome.promptId ?? requestId) : undefined);
       const untouched = submission?.();
       setPending(null);
       setWaking(false);
       if (pendingDraft.current === submission) {
         pendingDraft.current = null;
-        if (!outcome.ok && confirmed) return;
+        if (!outcome.ok && resolution === "delivered") return;
         setResult(outcome);
       }
       if (!outcome.ok) {
         failure = outcome;
-        if (untouched && isDefiniteComposerRefusal(outcome)) {
-          setDraft(submittedDraft);
-          if (intent === "send") {
-            restored = trackChatDraftSubmission(orgId, sandboxId);
-            pendingDraft.current = restored;
+        if (untouched) {
+          if (isDefiniteComposerRefusal(outcome)) setDraft(submittedDraft);
+          if (intent === "send" && !resolution) {
+            retryDraft = trackChatDraftSubmission(orgId, sandboxId);
+            pendingDraft.current = retryDraft;
           }
         }
         return;

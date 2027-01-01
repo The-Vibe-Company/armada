@@ -1,5 +1,6 @@
 import { afterEach, expect, mock, spyOn, test } from "bun:test";
-import { MODEL_CATALOG } from "@armada/core";
+import { MODEL_CATALOG, promptFailureReason, turnModelEvidence } from "@armada/core";
+import type { SandboxStatus } from "@armada/core/contract";
 import { AppRouterContext, type AppRouterInstance } from "next/dist/shared/lib/app-router-context.shared-runtime";
 import { PathnameContext, SearchParamsContext } from "next/dist/shared/lib/hooks-client-context.shared-runtime";
 import { useContext, useEffect } from "react";
@@ -1056,6 +1057,184 @@ test.each(["history first", "refusal first", "edited after refusal", "different 
   },
 );
 
+const expired = "Queued prompt could not start before its dispatch budget expired.";
+const uncertain = "Dispatch outcome uncertain; inspect sandbox history before resending.";
+
+test.each([
+  [expired, true],
+  ["The account API budget has been reached. It resets at 2027-01-02T00:00:00.000Z.", true],
+  ["No template account is eligible. A subscription has reached its threshold.", true],
+  ["Queued prompt cannot start: sandbox stopped, deleted, expired, or stopping.", true],
+  ["Queued prompt rejected before dispatch; inspect sandbox and account settings before resending.", true],
+  ["Authorization or sandbox lifecycle changed.", true],
+  ["Conversation busy. Wait for the current prompt to finish before resending.", true],
+  [uncertain, false],
+  ["Queued receipt already has dispatch evidence; inspect sandbox history before resending.", false],
+  ["Dispatch cancelled by confirmed stop.", false],
+  ["Dispatch refused by owner stop.", false],
+  ["Queued prompt was cancelled.", false],
+  [expired + " " + uncertain, false],
+] as const)("SandboxChat reconciles lost admission with queue failure %s", async (reason, rejected) => {
+  const keys: string[] = [];
+  let prompt: SandboxStatus["prompt"] = null;
+  const { documentEvents } = installDom(async (input, init) => {
+    if (!String(input).endsWith("/sandbox/send"))
+      return Response.json({
+        status: "ready",
+        statusMessage: prompt?.reason ?? null,
+        prompt,
+        events: [],
+        hasMore: false,
+      });
+    keys.push(JSON.parse(String(init?.body)).request_id);
+    throw new TypeError("lost reply");
+  });
+  installReplayAction();
+  let renderer!: ReactTestRenderer;
+  try {
+    await act(async () => {
+      renderer = mountChat(replaySandbox, "ready", router, (el) => (el.type === "form" ? {} : null));
+    });
+    const { edit, field, send } = replayComposer(renderer);
+    await edit("Continue");
+    await send();
+    const first = keys[0]!;
+    await act(async () => {
+      prompt = { promptId: first, conversationId: "c1", state: "failed", reason };
+      documentEvents.dispatchEvent(new Event("visibilitychange"));
+    });
+    expect(JSON.stringify(renderer.toJSON())).not.toContain("Sent.");
+    const draft = field().value;
+    await edit("Continue");
+    await send();
+    expect(keys).toHaveLength(2);
+    expect(keys[1] !== first).toBe(rejected);
+    expect(draft).toBe(rejected ? "Continue" : "");
+  } finally {
+    mock.restore();
+    await act(async () => renderer?.unmount());
+  }
+});
+
+test.each([
+  "follow",
+  "older",
+  "late refusal",
+  "host",
+  "edited",
+  "other id",
+  "uncertain",
+  "expired",
+  "late expiry",
+  "edited before expiry",
+  "missing evidence",
+])("SandboxChat reconciles a retry 503 with failed public metadata after native frames (%s)", async (scenario) => {
+  const keys: string[] = [];
+  const delayed = Promise.withResolvers<Response>();
+  const prefix = `ar1_${replaySandbox}_`;
+  let prompt: SandboxStatus["prompt"] = null;
+  let statusMessage: string | null = null;
+  const cursors: (string | null)[] = [];
+  const { documentEvents } = installDom(async (input, init) => {
+    if (String(input).endsWith("/sandbox/send")) {
+      keys.push(JSON.parse(String(init?.body)).request_id);
+      if (keys.length === 2) return delayed.promise;
+      throw new TypeError("lost reply");
+    }
+    const cursor = new URL(String(input)).searchParams.get("cursor");
+    cursors.push(cursor);
+    const older = cursor === "start";
+    return Response.json({
+      status: "ready",
+      statusMessage,
+      prompt,
+      backward: !cursor || older,
+      cursor: cursor ?? prefix + "0",
+      olderCursor: older ? "earlier" : "start",
+      hasMore: !cursor,
+      events: older ? [promptEvent("other", "finished")] : [],
+    });
+  });
+  installReplayAction();
+  const streams = installChatStreams();
+  let renderer!: ReactTestRenderer;
+  try {
+    await act(async () => {
+      renderer = mountChat(replaySandbox, "ready", router, (el) => (el.type === "form" ? {} : null));
+    });
+    await act(async () => streams[0]!.onopen!());
+    const { edit, field, send } = replayComposer(renderer);
+    await edit("Continue");
+    await send();
+    const first = keys[0]!;
+    await edit("Continue");
+    await send();
+    expect(keys).toEqual([first, first]);
+    const refusal = () =>
+      act(async () => delayed.resolve(Response.json({ error: "temporarily_unavailable" }, { status: 503 })));
+    const late = scenario === "late refusal" || scenario === "expired";
+    const guidance = "Armada could not accept your message. Try again in a few seconds.";
+    if (!late) {
+      await refusal();
+      expect(JSON.stringify(renderer.toJSON())).toContain(guidance);
+    }
+    const edited = scenario === "edited" || scenario === "edited before expiry";
+    if (edited) await edit("Next");
+    await act(async () => {
+      for (const [index, status] of ["queued", "running", "failed"].entries()) {
+        const id = String(index + 1);
+        const event = {
+          ...promptEvent("native", status),
+          id,
+          ...(status === "failed" ? { reason: "harness_failed" } : {}),
+        };
+        streams[0]!.onmessage!({
+          lastEventId: id,
+          data: JSON.stringify({ id, sandboxId: replaySandbox, sequence: id, kind: "runtime_event", event }),
+        });
+      }
+    });
+    const rejected = scenario === "expired" || scenario === "late expiry" || scenario === "edited before expiry";
+    const unresolved = scenario === "uncertain" || scenario === "other id" || scenario === "missing evidence";
+    statusMessage = rejected ? expired : scenario === "uncertain" ? uncertain : null;
+    prompt = {
+      promptId: scenario === "other id" ? "other" : first,
+      conversationId: statusMessage || scenario === "host" ? "c1" : null,
+      state: "failed",
+      reason: statusMessage ?? (scenario === "missing evidence" ? null : promptFailureReason("harness_failed")),
+      ...(statusMessage || scenario === "host" || scenario === "missing evidence"
+        ? {}
+        : {
+            rateLimit: null,
+            ...turnModelEvidence([], { promptId: "native", requestedModel: null, complete: true }),
+          }),
+    };
+    await act(async () => {
+      if (scenario === "older")
+        await renderer.root
+          .findAllByType("button")
+          .find((b) => b.children.includes("Load older messages"))!
+          .props.onClick();
+      else documentEvents.dispatchEvent(new Event("visibilitychange"));
+    });
+    expect(cursors.at(-1)).toBe(scenario === "older" ? "start" : prefix + "3");
+    if (late) await refusal();
+    const expected = edited ? "Next" : unresolved || rejected ? "Continue" : "";
+    expect(field().value).toBe(expected);
+    expect(getChatDraft("org-1", replaySandbox)).toBe(expected);
+    expect(JSON.stringify(renderer.toJSON()).includes(guidance)).toBe(unresolved);
+    expect(JSON.stringify(renderer.toJSON()).includes("Your message was not delivered.")).toBe(rejected);
+    expect(JSON.stringify(renderer.toJSON())).not.toContain("Sent.");
+    await edit("Continue");
+    await send();
+    expect(keys).toHaveLength(3);
+    expect(keys[2] === first).toBe(unresolved);
+  } finally {
+    mock.restore();
+    await act(async () => renderer?.unmount());
+  }
+});
+
 test.each(["follow", "older", "connected stream"])(
   "SandboxChat waits for public delivery evidence on %s reads",
   async (source) => {
@@ -1223,7 +1402,7 @@ test.each(["running", "finished"] as const)(
   },
 );
 
-test("SandboxChat observes a matching live prompt only on its own stream before history drains", async () => {
+test("SandboxChat cannot confirm public identity from a native stream before history drains", async () => {
   installDom(async () => new Promise<Response>(() => {}));
   const streams = installChatStreams();
   const { sentKeys, resolveSend } = holdComposerActions();
@@ -1263,7 +1442,7 @@ test("SandboxChat observes a matching live prompt only on its own stream before 
     await edit("Continue");
     await send();
     expect(sentKeys).toHaveLength(3);
-    expect(sentKeys[2]).not.toBe(first);
+    expect(sentKeys[2]).toBe(first);
     await act(async () => resolveSend(unknown));
   } finally {
     mock.restore();
@@ -1281,7 +1460,7 @@ test("SandboxChat retains an unresolved send across a steer until matching promp
       status: "running",
       hasMore: false,
       events: [],
-      prompt: { state: "running", conversationId: "c1", promptId },
+      prompt: { state: "running", conversationId: "c1", promptId, reason: null },
     }),
   );
   const actions = holdComposerActions();

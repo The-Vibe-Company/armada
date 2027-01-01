@@ -1,4 +1,5 @@
-import { sandboxControlRefusal } from "@armada/core";
+import { API_FAILURE_HELP, planLimitFromMessage, promptFailureReason, sandboxControlRefusal } from "@armada/core";
+import { sandboxOperations } from "@armada/core/contract";
 import { describeFailure } from "./failure.ts";
 import { type LaunchKey, launchKeyFor } from "./launch-key.ts";
 import { type ModelFields, OTHER_MODEL } from "./model-choice.ts";
@@ -77,6 +78,56 @@ function plainSendFailure(message: string): string {
   return /\b(pending|uncertain|unknown)\b/i.test(message)
     ? UNCERTAIN_SEND_MESSAGE
     : "The host could not confirm delivery. Send the same message again without editing it to check.";
+}
+
+// WARNING: Stop and cancellation can cover dispatching rows. Only these queue refusals rule out delivery.
+const QUEUE_REFUSALS = new Set([
+  "Queued prompt could not start before its dispatch budget expired.",
+  "Queued prompt rejected before dispatch; inspect sandbox and account settings before resending.",
+  "Queued prompt cannot start: sandbox stopped, deleted, expired, or stopping.",
+  "Conversation busy. Wait for the current prompt to finish before resending.",
+  "Authorization or sandbox lifecycle changed.",
+  "The runtime refused the account change checkpoint. Inspect the sandbox before retrying.",
+  "This sandbox cannot safely change template accounts. Launch a new sandbox.",
+  "No retained runtime checkpoint is available for this account change.",
+  "This workspace cannot safely resume with another template account.",
+  "No template account is eligible. Check account versions, model compatibility, capacity and reset times.",
+  API_FAILURE_HELP.budget_unavailable,
+  API_FAILURE_HELP.pricing_unknown,
+]);
+
+function queueRefusal(reason: string) {
+  if (QUEUE_REFUSALS.has(reason)) return true;
+  return (
+    /^The (account|template) API budget has been reached\. (Choose a subscription or adjust the limit|It resets at \d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z)\.$/.test(
+      reason,
+    ) ||
+    /^No template account is eligible\. A subscription has reached its threshold( until \d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?Z)?\.$/.test(
+      reason,
+    )
+  );
+}
+
+export type SendResolution = "delivered" | "rejected";
+
+export function sendResolution(value: unknown, statusMessage: unknown) {
+  const result = sandboxOperations.sandboxStatus.output.shape.prompt.safeParse(value);
+  if (!result.success || !result.data) return;
+  const prompt = result.data;
+  if (prompt.state === "running" && prompt.reason !== null) return;
+  if (prompt.state !== "failed") return "delivered";
+  if (!prompt.reason?.trim()) return;
+  if (prompt.reason === statusMessage) {
+    if (queueRefusal(prompt.reason)) return "rejected";
+    return;
+  }
+  if (prompt.rateLimit !== undefined && prompt.requestedModel !== undefined && prompt.observedModel !== undefined)
+    return "delivered";
+  if (
+    statusMessage === null &&
+    (prompt.reason === promptFailureReason(prompt.reason) || planLimitFromMessage(prompt.reason))
+  )
+    return "delivered";
 }
 
 /** Identical retry keeps its key; every submitted instruction/model choice participates. */
