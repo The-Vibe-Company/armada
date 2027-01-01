@@ -394,7 +394,6 @@ export async function observeProviderCall<T>(
     return result;
   } catch (error) {
     bestEffortLog(() => {
-      // Resume admission hands the turn back to the queue before any provider call.
       if (error instanceof ResumeTurnDeferred) {
         outcome = null;
         return;
