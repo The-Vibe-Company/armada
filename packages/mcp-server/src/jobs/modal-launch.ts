@@ -48,7 +48,7 @@ import { lockAndCheckStartingLaunchAccount, refuseBorrowedLaunch } from "../acco
 import type { AccountTurnQueue } from "../account-turn-queue.ts";
 import type { Caller } from "../caller.ts";
 import { durableActorAccountPinsCurrent } from "../durable-agents-accounts.ts";
-import { hash, token } from "../durable-agents-store.ts";
+import { hash, recordVolumeHold, token, VOLUME_DIAGNOSTIC, VOLUME_HOLD, volumeHold } from "../durable-agents-store.ts";
 import type { createGoldenRuntimeEnvironment } from "../golden-runtime-environment.ts";
 import { admitAccount } from "../launch-account-pool.ts";
 import { launchCredentials } from "../launch-credentials.ts";
@@ -1148,7 +1148,7 @@ export async function durableModalLaunchTarget(
   tx: Sql,
   job: Job,
   payload: z.infer<typeof modalLaunchPayload>,
-  settling = false,
+  settling?: "failed" | { checkpoint: string },
 ) {
   const {
     durableActor: actor,
@@ -1163,6 +1163,7 @@ export async function durableModalLaunchTarget(
     generation: number;
     machine_id: string | null;
     provisioning: boolean;
+    exhausted: boolean;
     retained: boolean;
     checkpoint: {
       key: string;
@@ -1170,6 +1171,7 @@ export async function durableModalLaunchTarget(
     } | null;
   }>(
     `select a.status='archived' as archived,a.org_id,d.generation,entry->>'machineId' as machine_id,
+            j.attempts>=j.max_attempts or j.deadline_at<=clock_timestamp() as exhausted,
             entry->>'durableVolume'='provisioning' as provisioning, evidence->'modal_machine' as checkpoint,
             exists(select 1 from public.durable_agent_sandboxes prior
               join public.jobs launch on launch.sandbox_id=prior.sandbox_id and launch.org_id=prior.org_id
@@ -1188,7 +1190,9 @@ export async function durableModalLaunchTarget(
      cross join lateral (select case when j.state='failed' then j.outcome->'evidence' else j.outcome end as evidence) source
      cross join lateral (select evidence #> '{modal_machine,entry}' as entry) journal
      where j.id=$1 and j.kind='launch' and j.sandbox_id=$2 and j.generation=$3 and j.lease_epoch=$4
-       and (case when $14 then j.state='failed' else
+       and (case when $15::jsonb is not null then j.state='queued' and j.outcome->'modal_machine'=$15::jsonb
+           and s.status='starting' and s.provider_sandbox_id is null
+         when $14 then j.state='failed' else
          j.state='leased' and j.lease_owner=$5 and j.lease_until>clock_timestamp() end)
        and s.deleted_at is null and s.provider='modal' and s.runtime_transport='dialout' and not s.boat_runtime
        and s.credential_id is null and s.credential_version is null and ${uniqueLaunch}
@@ -1214,7 +1218,8 @@ export async function durableModalLaunchTarget(
       modal.workspace,
       modal.environment,
       modal.appId,
-      settling,
+      settling === "failed",
+      typeof settling === "object" ? settling.checkpoint : null,
     ],
   );
   return rows.length === 1 ? rows[0] : undefined;
@@ -1390,7 +1395,7 @@ export async function runModalLaunch(
     job.payload && typeof job.payload === "object" && "durableActor" in job.payload
       ? modalLaunchPayload.parse(job.payload)
       : undefined;
-  const actorTarget = async (tx: Sql, settling = false) => {
+  const actorTarget = async (tx: Sql, settling?: "failed" | { checkpoint: string }) => {
     if (!durable?.durableActor) return;
     const target = await durableModalLaunchTarget(tx, job, durable, settling);
     if (
@@ -1492,6 +1497,30 @@ export async function runModalLaunch(
   const { pending, waitForEnrolment } = initial;
   const attachment = await actorTarget(sql);
   if (durable && !attachment) return retryPlacement();
+  const unresolvedVolume = (target: NonNullable<typeof attachment>) => {
+    const actor = durable?.durableActor;
+    if (!target.exhausted || !actor || !target.checkpoint)
+      return { ...retryPlacement(), outcome: RECONCILING_ALLOCATION } satisfies JobResult;
+    const checkpoint = JSON.stringify(target.checkpoint);
+    return {
+      ...volumeHold(),
+      outcome: VOLUME_HOLD,
+      async commit(tx) {
+        await recordVolumeHold(tx, { id: actor.actorId, orgId: target.org_id }, sandboxId, target.generation);
+        const held = await actorTarget(tx, { checkpoint });
+        if (!held?.provisioning || !held.exhausted || held.generation !== target.generation)
+          throw new Error("Durable volume attachment changed before operator handoff.");
+        recordOperatorDiagnostic(
+          "modal.volume",
+          { errorClass: "LaunchError", message: VOLUME_DIAGNOSTIC, stack: [] },
+          { sandboxId, operationId: job.id, operationSequence: job.lease_epoch, code: VOLUME_HOLD },
+        );
+      },
+    } satisfies JobResult;
+  };
+  // WARNING: Only a retained baseline rules out a pending create. A later lookup cannot identify its writer.
+  if (attachment?.provisioning && attachment.checkpoint?.entry.volumeBaseline !== "present")
+    return unresolvedVolume(attachment);
   if (waitForEnrolment && pending.check_after)
     return {
       ...retryUnattempted(new Date(pending.check_after)),
@@ -1512,6 +1541,7 @@ export async function runModalLaunch(
       plan = await preparePlan();
     } catch (error) {
       context.signal.throwIfAborted();
+      if (attachment?.provisioning) return unresolvedVolume(attachment);
       if (await context.canDispatch()) {
         if (!hasJournal) throw error;
         return retryUnattempted();
@@ -1634,6 +1664,7 @@ export async function runModalLaunch(
   const target = settlement;
   const finalAttachment = await actorTarget(sql);
   if (durable && !finalAttachment) return retryPlacement();
+  if (finalAttachment?.provisioning) return unresolvedVolume(finalAttachment);
   if (dispatch?.kind === "dispatch_deferred" && !target.stop_requested) return retryUnattempted();
   if (dispatch?.kind === "bootstrapped" && !target.stop_requested) {
     return {
@@ -1686,7 +1717,7 @@ export async function runModalLaunch(
     reason: MODAL_LAUNCH_FAILURE,
     async commit(tx) {
       const current = await readEnrolment(tx);
-      if (durable && (await actorTarget(tx, true))?.machine_id !== (known ?? observed))
+      if (durable && (await actorTarget(tx, "failed"))?.machine_id !== (known ?? observed))
         throw new Error("Durable launch attachment changed before settlement.");
       if (!current?.starting || current.enrolled) throw new Error("Modal launch settlement target changed.");
       const transition = await transitionSandbox(tx, {
@@ -1848,6 +1879,7 @@ async function dispatchModalLaunch(
   type Volume = Awaited<ReturnType<NonNullable<ModalMachineOptions["client"]["volumes"]>["fromName"]>>;
   let existing: Volume | undefined;
   let volumeIssued = false;
+  let volumeReady = false;
   type Checkpoint = NonNullable<Awaited<ReturnType<typeof actorTarget>>>["checkpoint"];
   let freshVolume: Checkpoint = null;
   const authorizeVolume = (checkpoint: NonNullable<Checkpoint>) =>
@@ -1879,6 +1911,7 @@ async function dispatchModalLaunch(
       if (!options?.createIfMissing) return service.fromName(name, options);
       const checkpoint = freshVolume ?? pendingVolume?.checkpoint;
       if (name !== volume.name || !checkpoint || !(await authorizeVolume(checkpoint))) throw dispatchRevoked;
+      signal.throwIfAborted();
       if (existing) return existing;
       if (!freshVolume || volumeIssued) throw dispatchRevoked;
       volumeIssued = true;
@@ -1913,13 +1946,18 @@ async function dispatchModalLaunch(
             signal.throwIfAborted();
             if (!existing && (await actorTarget(sql))?.retained !== false) throw dispatchRevoked;
             const entry = { ...next, volumeBaseline: existing ? "present" : "absent", volumeEpoch: job.lease_epoch };
-            if (!(await storeJournal.compareAndSet(key, revision, entry))) return false;
+            // WARNING: A lost commit reply still needs the exact proposal to prove non-dispatch.
             freshVolume = { key, entry };
+            if (!(await storeJournal.compareAndSet(key, revision, entry))) {
+              freshVolume = null;
+              return false;
+            }
             return true;
           }
           if (!(await target())) throw dispatchRevoked;
           if (!(await storeJournal.compareAndSet(key, revision, next))) return false;
           if ((await target())?.provider_sandbox_id !== null) throw dispatchRevoked;
+          volumeReady = true;
           return true;
         },
       }
@@ -2024,16 +2062,16 @@ async function dispatchModalLaunch(
       BigInt(entry.volumeEpoch) > BigInt(job.lease_epoch) ||
       checkpoint.key !== modalPhysicalKey(binding.appId, deploymentId, sandboxId, generation) ||
       entry.intent !== modalAllocationIntent("create", plan.allocation) ||
-      (entry.volumeBaseline !== "absent" && entry.volumeBaseline !== "present")
+      entry.volumeBaseline !== "present"
     )
       return unknown;
-    if (!current && entry.volumeBaseline === "present") return retireVolume(checkpoint);
+    if (!current) return retireVolume(checkpoint);
     signal.throwIfAborted();
     const app = await client.apps.fromName(appName, { environment: binding.environment, createIfMissing: false });
     if (app.appId !== binding.appId || !(await actorTarget(sql))?.provisioning) return unknown;
     existing = await lookupVolume();
     if (!existing) return unknown;
-    if (!current || !(await target())) return retireVolume(checkpoint);
+    if (!(await target())) return retireVolume(checkpoint);
   }
   if (!current) return reconcile();
 
@@ -2079,9 +2117,10 @@ async function dispatchModalLaunch(
         observed?.kind === "present" ? observed.machine : await machine.create({ ...plan.allocation, ...incarnation });
     } catch (error) {
       const refused = freshCreateIntent && isNonMutatingProviderRefusal(boat ? error : modalError(error));
-      if (freshVolume && (!volumeIssued || refused || error === dispatchRevoked)) {
-        const attachment = await actorTarget(sql);
-        if (attachment?.provisioning) return retireVolume(freshVolume);
+      if (freshVolume && !volumeReady) {
+        if (!volumeIssued || error === dispatchRevoked || (refused && modalError(error).code !== "not_found"))
+          return retireVolume(freshVolume);
+        throw error;
       }
       if (error === dispatchRevoked) return reconcile();
       if (!refused || !(await withJobLease(sql, job, (tx) => clearUnboundCreatingModalMachine(tx, job)))) throw error;

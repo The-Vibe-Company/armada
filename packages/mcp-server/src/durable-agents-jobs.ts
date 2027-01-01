@@ -20,6 +20,8 @@ import {
   first,
   token,
   unavailable,
+  VOLUME_HOLD,
+  volumeHold,
   type Wake,
 } from "./durable-agents-store.ts";
 import { admitModalLaunch, type ModalLaunchAdmission } from "./jobs/modal-launch.ts";
@@ -79,6 +81,7 @@ type Sandbox = {
   allocation: string | null;
   launch_generation: string | null;
   launch_failed: boolean;
+  volume_held: boolean;
   ready_at: Date | null;
   unhealthy: boolean;
   expired: boolean;
@@ -152,6 +155,8 @@ async function sandboxRow(tx: Sql, actor: Actor, lock = false) {
       case when s.status in ('starting','ready','running') and s.stop_requested_at is null and s.deleted_at is null
         and s.expires_at>now() then r.epoch::text end as epoch,case when j.state='done' then j.id end as allocation,j.state='failed' as launch_failed,
       j.generation::text as launch_generation,
+      j.generation=s.lifecycle_generation and j.state='queued' and j.outcome->>'result'='${VOLUME_HOLD}'
+        and j.outcome#>>'{modal_machine,entry,durableVolume}'='provisioning' as volume_held,
       ${observation}
       case when s.status in ('ready','running') then (select max(t.at) from public.sandbox_transitions t
         where t.sandbox_id=s.id and t.to_status='ready' and t.generation=s.lifecycle_generation) end as ready_at,
@@ -600,6 +605,11 @@ export function durableWorkers(
           });
           if (result) return result;
         }
+        if (!host && sandbox?.volume_held)
+          return commit(volumeHold(), async (tx, current) => {
+            const held = await sandboxRow(tx, current);
+            if (!held?.volume_held || held.generation !== sandbox.generation) throw unavailable();
+          });
         const failed = !host && sandbox && (sandbox.launch_failed || sandbox.status_reason === MODAL_LAUNCH_FAILURE);
         if (archiving || actor.status === "draining") {
           if (!host && actor.activeSandboxId && !sandbox) return done;
