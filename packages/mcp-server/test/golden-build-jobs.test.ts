@@ -6,6 +6,7 @@ import {
   type GoldenBuildStatus,
   type GoldenCreateOptions,
   GoldenError,
+  GoldenSnapshotRetirements,
   goldenBuildFailureText,
   ProviderError,
 } from "@armada/core/server";
@@ -17,19 +18,22 @@ import { createSqlData } from "../src/data.ts";
 import { createGoldenBuildJob } from "../src/golden-worker.ts";
 import { createJobsRunner } from "../src/jobs/runner.ts";
 import { createJobsStore } from "../src/jobs/store.ts";
+import { observeRequest } from "../src/request-observability.ts";
 import { rowOnlyDatabase } from "./row-only-database.ts";
-import { ENCRYPTION_KEY, GITHUB_APP, harness, PUBLIC_URL, type TestServer } from "./support.ts";
+import { bunLikeSql, ENCRYPTION_KEY, GITHUB_APP, harness, PUBLIC_URL, type TestServer } from "./support.ts";
 
 const sharedDatabase = rowOnlyDatabase();
 
 async function fixture({
+  observed,
   repositoryFetch,
   buildSsh,
 }: {
+  observed?: boolean;
   repositoryFetch?: typeof fetch;
   buildSsh?: GoldenCreateOptions["ssh"];
 } = {}) {
-  const server = await harness({ buildSsh }, await sharedDatabase());
+  const server = await harness({ buildSsh, ...(observed ? { sql: bunLikeSql } : {}) }, await sharedDatabase());
   const { boat, people } = server;
   const exec = boat.provider.exec;
   boat.provider.exec = async (request) => {
@@ -87,6 +91,11 @@ async function fixture({
     data: createSqlData(server.db),
     providerFor: boat.providerFor,
     goldenBuilds: builds,
+    goldenRetirements: new GoldenSnapshotRetirements({
+      sql: bunLikeSql(server.db),
+      encryptionKey: ENCRYPTION_KEY,
+      provider: async () => boat.provider,
+    }),
   };
   const http = async (token: string, route: string, body: object) =>
     (await handleControlRequest(
@@ -1265,3 +1274,60 @@ test.each(["org", "private"])(
     }
   },
 );
+
+test("trigger admissions follow new REST builds and approved retirement only", async () => {
+  const s = await fixture({ observed: true });
+  s.boat.provider.managementIdentity = async () => ({ scope: "org", ownerId: s.people.org });
+  const get = s.boat.provider.getSnapshot;
+  s.boat.provider.getSnapshot = async (name) => ({ ...(await get(name)), artifactId: "disk-" + name });
+  try {
+    const token = await s.token(s.people.admin);
+    const lines: string[] = [];
+    const post = (route: string, body: object) =>
+      observeRequest(
+        () => s.http(token, "golden/" + route, body),
+        (line) => lines.push(line),
+      );
+    const expected = [];
+    const base = { name: "observed", org: s.people.org };
+    for (const [route, input] of [
+      ["create", { repos: ["acme/web"] }],
+      ["update", { config: { repos: [{ url: "https://github.com/acme/web.git", branch: "next" }], init: [] } }],
+    ] as const) {
+      const body = { ...base, ...input, idempotencyKey: crypto.randomUUID() };
+      const response = await post(route, body);
+      expect(response.status).toBe(202);
+      const job = (await response.json()) as GoldenBuildStatus;
+      expected.push({
+        event: "job_admitted",
+        requestId: response.headers.get("x-request-id"),
+        operationId: job.jobId,
+        generation: null,
+      });
+      expect(await (await post(route, body)).json()).toEqual(job);
+      await dispatchGoldenBuild(s.db, s.builds);
+      expect((await s.builds.status(s.people.admin, job.jobId)).state).toBe("succeeded");
+    }
+    // Simulate a historical publication without an outbox entry.
+    await s.db.exec("delete from jobs where kind='snapshot_retirement'; truncate golden_snapshot_retirements");
+    const { id } = (await s.db.query<{ id: string }>("select id from goldens where name='observed'")).rows[0]!;
+    const dry = await post("retirement/dry-run", { id, org: s.people.org });
+    const report = (await dry.json()) as { results: { outcome: string; receipt: string }[] };
+    expect(report.results[0]).toMatchObject({ outcome: "eligible" });
+    const approval = { id, org: s.people.org, receipts: [report.results[0]!.receipt] };
+    const approved = await post("retirement/reconcile", approval);
+    expect(approved.status).toBe(200);
+    expect((await post("retirement/reconcile", approval)).status).toBe(200);
+    const rows = (await s.db.query<{ id: string }>("select id from jobs where kind='snapshot_retirement'")).rows;
+    expect(rows).toHaveLength(1);
+    expected.push({
+      event: "job_admitted",
+      requestId: approved.headers.get("x-request-id"),
+      operationId: rows[0]!.id,
+      generation: null,
+    });
+    expect(lines.map((line) => JSON.parse(line)).filter((e) => e.event === "job_admitted")).toEqual(expected);
+  } finally {
+    await s.close();
+  }
+});

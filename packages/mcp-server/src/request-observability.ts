@@ -67,6 +67,11 @@ export function recordJobAdmission(db: Sql, operationId: string, generation: num
   if (!deferTransactionLog(db, write) && autocommit) write();
 }
 
+// Golden and delivery triggers use the receipt UUID and no sandbox generation.
+export function recordTriggerAdmission(tx: Sql, id: string) {
+  bestEffortLog(() => recordJobAdmission(tx, id, null));
+}
+
 type TurnOutcome = "admitted" | "deferred" | "denied" | "uncertain";
 type JobCommit = { pending?: { write?: () => void } };
 
