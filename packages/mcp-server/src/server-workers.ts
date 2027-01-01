@@ -1,4 +1,5 @@
 import { JOBS_WAKE } from "./jobs/store.ts";
+import { bestEffortLog } from "./request-observability.ts";
 import { runtimeWakes, SANDBOX_ADMISSION_WAKE, waitForTimeout } from "./wake-bus.ts";
 
 export interface ServerLifecycleLane {
@@ -44,7 +45,7 @@ export function startServerWorkers(
         }
         if (processed) continue;
       } catch {
-        log("armada: sandbox lifecycle tick unavailable; durable leases remain fenced.");
+        bestEffortLog(() => log("armada: sandbox lifecycle tick unavailable; durable leases remain fenced."));
       } finally {
         clearTimeout(timeout);
         if (admissionWakes && performance.now() >= nextAdmissionWake) {
