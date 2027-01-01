@@ -436,47 +436,51 @@ test.each([
       .then(({ rows }) => rows[0]);
   const current = scenario === "current owner";
   const changed = scenario !== "unchanged";
-  if (!current) {
-    const held = { slots: 1, commands: 1, working: 1, task_prompt_id: null };
-    expect(await state()).toMatchObject({ ...held, state: "dispatching", lease_epoch: 1 });
-    if (scenario === "revoked") await sql.query("delete from members");
-    else if (changed) await sql.query("update members set role='admin'");
-    if (scenario === "published task") await publish();
-    if (scenario === "epoch mismatch") await sql.query("update runtime_enrolments set epoch=2");
-    await database().exec(
-      "update account_turn_queue set dispatch_until=now()-interval '1 second'; update jobs set run_after='-infinity'",
-    );
-    await run();
-    for (let i = 0; i < 8 && (await state())?.job === "queued"; i++) {
-      await sql.query("update jobs set run_after='-infinity'");
+  try {
+    if (!current) {
+      const held = { slots: 1, commands: 1, working: 1, task_prompt_id: null };
+      expect(await state()).toMatchObject({ ...held, state: "dispatching", lease_epoch: 1 });
+      if (scenario === "revoked") await sql.query("delete from members");
+      else if (changed) await sql.query("update members set role='admin'");
+      if (scenario === "published task") await publish();
+      if (scenario === "epoch mismatch") await sql.query("update runtime_enrolments set epoch=2");
+      await database().exec(
+        "update account_turn_queue set dispatch_until=now()-interval '1 second'; update jobs set run_after='-infinity'",
+      );
       await run();
+      for (let i = 0; i < 8 && (await state())?.job === "queued"; i++) {
+        await sql.query("update jobs set run_after='-infinity'");
+        await run();
+      }
     }
-  }
-  const uncertain = ["pending", "epoch mismatch", "different prompt"].includes(scenario);
-  const published = !changed || scenario === "published task";
-  expect(await state()).toEqual({
-    state: uncertain ? "failed" : "admitted",
-    failure_reason: uncertain ? expect.stringContaining("uncertain") : null,
-    job: "done",
-    lease_epoch: current ? 1 : 2,
-    attempts: current ? 1 : 2,
-    slots: uncertain ? 1 : 0,
-    commands: 1,
-    working: 1,
-    activity_lease_id: published ? null : input.request_id,
-    task_prompt_id: published ? promptId : null,
-  });
-  if (scenario === "revoked") {
-    try {
+    const uncertain = ["pending", "epoch mismatch", "different prompt"].includes(scenario);
+    const published = !changed || scenario === "published task";
+    expect(await state()).toEqual({
+      state: uncertain ? "failed" : "admitted",
+      failure_reason: uncertain ? expect.stringContaining("uncertain") : null,
+      job: "done",
+      lease_epoch: current ? 1 : 2,
+      attempts: current ? 1 : 2,
+      slots: uncertain ? 1 : 0,
+      commands: 1,
+      working: 1,
+      activity_lease_id: published ? null : input.request_id,
+      task_prompt_id: published ? promptId : null,
+    });
+    if (scenario === "revoked") {
       expect(await queue.status(caller, input.id, input.request_id)).toBeNull();
       expect(await queue.publicPromptIds(caller, input.id, [promptId])).toEqual(new Map());
       await expect(queue.accept(caller, input)).rejects.toMatchObject({ code: "not_found" });
-    } finally {
-      await sql.query("insert into members values($1,$2,'member')", [org, owner]);
-    }
-  } else if (changed) await expect(queue.accept(caller, input)).rejects.toMatchObject({ code: "conflict" });
-  else expect(await queue.accept(caller, input)).toEqual(turnReceipt(input, promptId));
-  expect(calls).toBe(changed ? 1 : 2);
+    } else if (changed) await expect(queue.accept(caller, input)).rejects.toMatchObject({ code: "conflict" });
+    else expect(await queue.accept(caller, input)).toEqual(turnReceipt(input, promptId));
+    expect(calls).toBe(changed ? 1 : 2);
+  } finally {
+    if (scenario === "revoked")
+      await sql.query(
+        "insert into members select $1,$2,'member' where not exists(select 1 from members where org_id=$1 and user_id=$2)",
+        [org, owner],
+      );
+  }
 });
 
 test.each(["role", "owner", "epoch", "window", "generation"])("dispatch after a change of %s", async (race) => {
