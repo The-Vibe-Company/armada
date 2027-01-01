@@ -2,6 +2,7 @@ import { describe, expect, jest, spyOn, test } from "bun:test";
 import { mkdtemp, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { sandboxOperations } from "@armada/core/contract";
 import {
   createSqlMcpRegistry,
   createSqlVaultStore,
@@ -62,14 +63,17 @@ describe.each([
       await expect(callSharedTool(f.context, "send", { ...input, model: original.model })).rejects.toThrow(
         "Runtime follow-up uses the launch model and effort.",
       );
-    const receipt = (await callSharedTool(f.context, "send", input)) as Awaited<ReturnType<typeof f.send>>;
-    expect(receipt).toMatchObject({
+    const receipt = sandboxOperations.sendPrompt.output.parse(await callSharedTool(f.context, "send", input));
+    expect(receipt).toEqual({
       id: f.row.id,
+      requestId: input.request_id,
+      promptId: f.journal.prompts().find((turn) => turn.request.text === input.prompt)!.promptId,
       conversationId: f.first.conversationId,
+      status: "running",
       runtime: { kind: "armada", epoch: f.active.epoch },
     });
     expect(receipt.promptId).not.toBe(f.first.promptId);
-    const next = (await callSharedTool(f.context, "send", f.input("another"))) as Awaited<ReturnType<typeof f.send>>;
+    const next = sandboxOperations.sendPrompt.output.parse(await callSharedTool(f.context, "send", f.input("another")));
     expect(f.starts).toEqual([undefined, "native-thread", "native-thread"]);
     expect(await callSharedTool(f.context, "send", input)).toEqual(receipt);
     if (provider === "boat")
@@ -77,7 +81,7 @@ describe.each([
         await callSharedTool(f.context, "send", { ...input, model: undefined, reasoning_effort: undefined }),
       ).toEqual(receipt);
     const row = (await createSqlData(f.sql)(f.caller).sandboxes.get(f.row.id))!;
-    expect(row.taskPromptId).toBe(next.promptId as string);
+    expect(row.taskPromptId).toBe(next.promptId);
     expect(row.lifecycleGeneration).toBe(originalGeneration);
     expect(f.starts).toHaveLength(3);
     if (provider === "modal") expect(preparations).toBe(2);
@@ -89,12 +93,40 @@ test("uncertain send reconciles the same durable identity/lease; changed input a
   const f = await fixture(await sharedDatabase());
   try {
     const input = f.input();
+    const commandId = `follow_${input.request_id}`;
+    const evidence = async () =>
+      (
+        await f.sql.query(
+          `select s.activity_lease_id,s.task_prompt_id,c.request_id,c.epoch::text,c.accepted_prompt_id,
+                  c.result_enc is not null as replied
+           from sandboxes s left join runtime_commands c on c.sandbox_id=s.id and starts_with(c.request_id,'follow_')
+           where s.id=$1`,
+          [input.id],
+        )
+      ).rows;
     f.lose();
-    await expect(f.send(f.caller, input)).rejects.toMatchObject({ details: { runtimeOutcome: "unknown" } });
-    const recovered = await createRuntimeFollowup(f.sql, ENCRYPTION_KEY, f.bridge)(f.caller, input);
-    expect(recovered.conversationId).toBe(f.first.conversationId);
-    expect(f.starts).toHaveLength(2);
-    await expect(f.send(f.caller, { ...input, prompt: "different" })).rejects.toThrow();
+    await expect(f.send(f.caller, input)).rejects.toMatchObject({
+      details: { runtimeRequestId: commandId, runtimeOutcome: "unknown" },
+    });
+    const promptId = f.journal.prompts().find((turn) => turn.request.text === input.prompt)!.promptId;
+    const accepted = { request_id: commandId, epoch: f.active.epoch, accepted_prompt_id: promptId, replied: true };
+    expect(await evidence()).toEqual([{ ...accepted, activity_lease_id: input.request_id, task_prompt_id: null }]);
+    const context = { ...f.context, runtimeSend: createRuntimeFollowup(f.sql, ENCRYPTION_KEY, f.bridge) };
+    const recovered = sandboxOperations.sendPrompt.output.parse(await callSharedTool(context, "send", input));
+    expect(recovered).toEqual({
+      id: input.id,
+      requestId: input.request_id,
+      promptId,
+      conversationId: f.first.conversationId,
+      status: "running",
+      runtime: { kind: "armada", epoch: f.active.epoch },
+    });
+    await expect(callSharedTool(context, "send", { ...input, prompt: "different" })).rejects.toMatchObject({
+      code: "outcome_unknown",
+    });
+    expect(await callSharedTool(context, "send", input)).toEqual(recovered);
+    expect(await evidence()).toEqual([{ ...accepted, activity_lease_id: null, task_prompt_id: promptId }]);
+    expect(f.starts).toEqual([undefined, "native-thread"]);
     for (const extra of [
       { request_id: undefined },
       { conversation_id: "foreign" },
@@ -115,7 +147,7 @@ test("uncertain send reconciles the same durable identity/lease; changed input a
       f.active.epoch,
       crypto.randomUUID(),
     ]);
-    expect(await f.send(f.caller, input)).toEqual(recovered);
+    expect(sandboxOperations.sendPrompt.output.parse(await f.send(f.caller, input))).toEqual(recovered);
     await expect(f.send(f.caller, f.input())).rejects.toThrow("Runtime checkpoint is pending or complete");
     await f.db.query("update sandboxes set stop_requested_at=now() where id=$1", [f.row.id]);
     await expect(f.send(f.caller, f.input())).rejects.toMatchObject({ code: "conflict" });

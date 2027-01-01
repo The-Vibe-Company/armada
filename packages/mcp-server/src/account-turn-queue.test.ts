@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, beforeEach, expect, spyOn, test } from "bun:test";
 import type { RunnerRequest } from "@armada/agent-runtime";
+import { type SendResult, sandboxOperations } from "@armada/core/contract";
 import {
   accountModelCountsSql,
   accountWaitingCountSql,
@@ -21,7 +22,7 @@ import type { Caller } from "./caller.ts";
 import { createJobsRunner, type Job } from "./jobs/runner.ts";
 import { createJobsStore } from "./jobs/store.ts";
 import { currentRequestId, observeRequest } from "./request-observability.ts";
-
+import type { RuntimeFollowupInput } from "./runtime-followup.ts";
 import { callSharedTool, ToolApiError } from "./tool-api.ts";
 import type { ToolContext } from "./tools.ts";
 
@@ -200,6 +201,17 @@ async function claimTurn(requestId: string) {
   };
 }
 
+function turnReceipt(input: RuntimeFollowupInput, promptId = input.request_id) {
+  if (!input.request_id || !promptId) throw new Error("Expected a queued request ID.");
+  return {
+    id: input.id,
+    requestId: input.request_id,
+    promptId,
+    conversationId: "history",
+    status: "running",
+  } satisfies SendResult;
+}
+
 function sharedRunner(send: DispatchTurn) {
   const key = btoa("x".repeat(32));
   return createJobsRunner(
@@ -246,7 +258,7 @@ test.each(["boat", "modal"] as const)("%s initial turn precedes follow-ups", asy
   const run = sharedDispatcher(async (_actor, input) => {
     sent.push(input.prompt);
     await sql.query("update sandboxes set status='running',task_prompt_id=$2 where id=$1", [id, "runtime-turn"]);
-    return { promptId: "runtime-turn" };
+    return turnReceipt(input, "runtime-turn");
   });
   await run();
   expect(await queue.status(caller, id, followup.request_id)).toMatchObject({ failed: false });
@@ -290,7 +302,7 @@ test.each(["done", "failed"] as const)("a launch without an initial turn leaves 
   expect(await queue.accept(caller, followup)).toMatchObject({ status: "queued" });
   await sql.query("update sandboxes set status='ready' where id=$1", [id]);
   await sql.query("update jobs set state=$2 where id=$1", [setup, state]);
-  const send = spyOn({ send: async () => ({ promptId: "runtime-turn" }) }, "send");
+  const send = spyOn({ send: async () => turnReceipt(followup, "runtime-turn") }, "send");
   await sharedDispatcher(send)();
   expect(send).toHaveBeenCalledTimes(state === "done" ? 1 : 0);
   expect(await queue.status(caller, id, followup.request_id)).toMatchObject(
@@ -304,7 +316,7 @@ test("a Docker follow-up waits for deferred launch publication and runtime turn 
   await sql.query("update sandboxes set status='starting',provider='docker' where id=$1", [id]);
   await sql.query("insert into docker_launch_manifests values($1,true,null)", [id]);
   expect(await queue.accept(caller, input)).toMatchObject({ status: "queued", promptId: input.request_id });
-  const send = spyOn({ send: async () => ({ promptId: "follow-up-turn" }) }, "send");
+  const send = spyOn({ send: async () => turnReceipt(input, "follow-up-turn") }, "send");
   const run = sharedDispatcher(send);
   await run();
   expect(await queue.status(caller, id, input.request_id)).toMatchObject({ failed: false });
@@ -340,7 +352,7 @@ test.each(["provider replies", "provider refuses"])(
         sent = true;
         await sql.query("update public.jobs set lease_until='-infinity' where id=$1", [claim.job.id]);
         if (outcome === "provider refuses") throw new VaultError("conflict", "Account is busy.");
-        return { status: "running" };
+        return turnReceipt(input, "late-turn");
       },
       claim,
     );
@@ -360,7 +372,7 @@ test("the shared claim publishes an uppercase sandbox UUID receipt after a gener
   const claim = await claimTurn(input.request_id);
   const admitted = await admitClaimedAccountTurn(sql, claim);
   if (!admitted) throw new Error("Expected the turn to be admitted.");
-  const result = { status: "running" };
+  const result = turnReceipt(input, "handoff-turn");
   await dispatchAccountTurn(
     sql,
     btoa("x".repeat(32)),
@@ -425,7 +437,7 @@ test("lease expiry during shared receipt publication rolls back settlement and c
     btoa("x".repeat(32)),
     admitted.entry,
     admitted.caller,
-    async () => ({ status: "running" }),
+    async () => turnReceipt(input, "unpublished-turn"),
     expiring,
   );
   expect((await sql.query("select state,result_enc from public.account_turn_queue")).rows).toEqual([
@@ -660,12 +672,12 @@ test("a rejected first Modal turn logs bounded evidence and releases its reserva
 
 test("send replay keeps the original receipt while new sends target the current conversation", async () => {
   const input = { id: ids[0]!, request_id: requests[0]!, prompt: "Original instruction" };
-  const receipt = { id: input.id, promptId: "original_turn", conversationId: "history", status: "running" };
+  const receipt = turnReceipt(input, "original_turn");
   await queue.accept(caller, input);
   await sharedDispatcher(async () => receipt)();
   await database().query("update sandboxes set conversation_ids=array['history','current'] where id=$1", [input.id]);
   try {
-    await expect(queue.accept(caller, input)).resolves.toMatchObject(receipt);
+    await expect(queue.accept(caller, input)).resolves.toEqual(receipt);
     await expect(queue.accept(caller, { ...input, request_id: requests[1]! })).resolves.toMatchObject({
       conversationId: "current",
     });
@@ -688,7 +700,7 @@ test.each(["after settlement", "before settlement"])(
     const dispatchNext = sharedDispatcher(async (_caller, input, claim) => {
       dispatched.push(input.id);
       if (input.request_id === second.request_id) {
-        return { promptId: "actual_next", conversationId: "history", status: "running" };
+        return turnReceipt(input, "actual_next");
       }
       if (!claim) throw new Error("Shared dispatch lost the job authority.");
       await claim.handoffGeneration({
@@ -775,7 +787,7 @@ test("a shared successor cancelling an in-flight dispatch keeps the model charge
   const dispatched: Array<string | undefined> = [];
   const successor = sharedDispatcher(async (_caller, input) => {
     dispatched.push(input.request_id);
-    return { promptId: "actual_next", conversationId: "history", status: "running" };
+    return turnReceipt(input, "actual_next");
   });
   const readRetirement = () =>
     sql.query("select state, lease_epoch::text, outcome->>'reason' as reason from jobs where sandbox_id=$1", [
@@ -842,10 +854,49 @@ test("a shared successor cancelling an in-flight dispatch keeps the model charge
   expect(await queue.status(caller, second.id, second.request_id)).toEqual({ nativePromptId: "actual_next" });
 });
 
+test("a send ineligible for the account queue reaches Docker directly and still requires a complete receipt", async () => {
+  const input = { id: ids[1]!, request_id: requests[0]!, prompt: "direct instruction" };
+  const receipt = {
+    id: input.id,
+    requestId: input.request_id,
+    promptId: "40000000-0000-4000-8000-000000000001",
+    conversationId: "50000000-0000-4000-8000-000000000001",
+    runtime: { kind: "armada", epoch: "1" },
+    status: "running",
+  } satisfies SendResult;
+  const delivered: unknown[] = [];
+  const context = {
+    caller,
+    accountTurns: queue,
+    data: { sandboxes: { get: async () => ({ id: input.id, provider: "docker", status: "ready" }) } },
+    dockerControls: {
+      async invoke(actor: Caller, name: string, args: unknown) {
+        delivered.push({ actor, name, args });
+        return { handled: true, result: delivered.length === 1 ? receipt : { promptId: "incomplete" } };
+      },
+    },
+    now: () => new Date(0),
+  } as unknown as ToolContext;
+  await sql.query("update sandboxes set provider='docker',credential_id=null where id=$1", [input.id]);
+  try {
+    const direct = await callSharedTool(context, "send", input);
+    expect(sandboxOperations.sendPrompt.output.parse(direct)).toEqual(receipt);
+    expect(delivered).toEqual([{ actor: caller, name: "send", args: input }]);
+    await expect(callSharedTool(context, "send", { ...input, request_id: requests[1] })).rejects.toMatchObject({
+      code: "internal",
+      message: "Output validation error for tool send.",
+    });
+    expect((await sql.query("select request_id from account_turn_queue")).rows).toEqual([]);
+    expect((await sql.query("select id from jobs")).rows).toEqual([]);
+  } finally {
+    await sql.query("update sandboxes set credential_id=$2 where id=$1", [input.id, account]);
+  }
+});
+
 test("queued public receipts remain usable across server reads, evidence, outcome and conversation controls", async () => {
-  const { callSharedTool } = await import("./tool-api.ts");
   const input = { id: ids[1]!, request_id: requests[0]!, prompt: "queued Docker instruction" };
   const routedPrompts: unknown[] = [];
+  const directSends: unknown[] = [];
   const events = () => [
     {
       id: "positive_tool",
@@ -874,6 +925,7 @@ test("queued public receipts remain usable across server reads, evidence, outcom
     },
     dockerControls: {
       invoke: async (_caller: Caller, name: string, args: Record<string, unknown>) => {
+        if (name === "send") directSends.push(args);
         if (name === "logs")
           return { handled: true, result: { events: events(), cursor: null, hasMore: false, settled: true } };
         if (name === "report") {
@@ -938,7 +990,22 @@ test("queued public receipts remain usable across server reads, evidence, outcom
       throw Error("No real waits");
     },
   } as unknown as import("./tools.ts").ToolContext;
-  expect(await callSharedTool(context, "send", input)).toMatchObject({ promptId: input.request_id, status: "queued" });
+  const queued = sandboxOperations.sendPrompt.output.parse(await callSharedTool(context, "send", input));
+  expect(queued).toEqual({
+    id: input.id,
+    requestId: input.request_id,
+    promptId: input.request_id,
+    conversationId: "history",
+    status: "queued",
+    statusMessage: "Prompt accepted; waiting for sandbox dispatch, not an account slot.",
+  });
+  expect(await callSharedTool(context, "send", input)).toEqual(queued);
+  const refuseChanged = () =>
+    expect(callSharedTool(context, "send", { ...input, prompt: "changed instruction" })).rejects.toMatchObject({
+      code: "conflict",
+      message: "Reuse the original request_id and identical input.",
+    });
+  await refuseChanged();
   const waiting = await callSharedTool(context, "status", {
     id: input.id,
     prompt_id: input.request_id,
@@ -952,11 +1019,17 @@ test("queued public receipts remain usable across server reads, evidence, outcom
     await callSharedTool(context, "wait", { id: input.id, prompt_id: input.request_id, timeout_seconds: 0 }),
   ).toMatchObject({ settled: false, timedOut: true });
   const dispatch = sharedDispatcher(async (_caller, request) => ({
-    promptId: request.request_id === input.request_id ? "actual_docker_prompt" : "second_native",
-    conversationId: "history",
+    ...turnReceipt(request, request.request_id === input.request_id ? "actual_docker_prompt" : "second_native"),
     status: "finished",
   }));
   await dispatch();
+  await refuseChanged();
+  expect(await callSharedTool(context, "send", input)).toEqual({
+    ...turnReceipt(input, "actual_docker_prompt"),
+    status: "finished",
+  });
+  expect(directSends).toEqual([]);
+  expect((await sql.query("select state from jobs where kind='turn_dispatch'")).rows).toEqual([{ state: "done" }]);
   expect(await callSharedTool(context, "status", { id: input.id, prompt_id: input.request_id })).toMatchObject({
     settled: true,
     prompt: { promptId: input.request_id },
@@ -1045,7 +1118,7 @@ test("a full account defers its turn without starving another account", async ()
   const dispatched: string[] = [];
   const dispatch = sharedDispatcher(async (_caller, input) => {
     dispatched.push(input.id);
-    return { promptId: "actual", conversationId: "history", status: "running" };
+    return turnReceipt(input, "actual");
   });
 
   await dispatch();
@@ -1091,7 +1164,7 @@ test("a proven pre-dispatch rejection requeues without leaking the account reser
       const cause = new VaultError("conflict", "reconcile lease won admission after getPrompt probe");
       throw new ToolApiError("conflict", cause.message, undefined, { cause });
     }
-    return { promptId: "accepted_after_retry", conversationId: "history", status: "running" };
+    return turnReceipt(dispatched, "accepted_after_retry");
   });
   await dispatchNext();
   expect((await database().query("select * from account_agent_reservations")).rows).toEqual([]);
@@ -1121,7 +1194,7 @@ test("uppercase request UUIDs preserve one queue identity and status alias", asy
   });
   await sharedDispatcher(async (_caller, request) => {
     expect(request.request_id).toBe(uppercase.toLowerCase());
-    return { promptId: "case_actual_prompt", conversationId: "history", status: "running" };
+    return turnReceipt(request, "case_actual_prompt");
   })();
   expect(await queue.status(caller, input.id, uppercase)).toEqual({ nativePromptId: "case_actual_prompt" });
 });
@@ -1142,18 +1215,35 @@ test("recovering a runtime receipt clears uncertainty and replays the original r
   const input = { id: ids[1]!, request_id: requests[0]!, prompt: "work" };
   await sql.query("update sandboxes set provider='modal',runtime_transport='dialout' where id=$1", [input.id]);
   await queue.accept(caller, input);
-  const receipt = { promptId: "native", conversationId: "history", status: "running" };
+  const receipt = { ...turnReceipt(input, "native"), runtime: { kind: "armada", epoch: "1" } } satisfies SendResult;
   await sharedDispatcher(async () => {
     await recordFollowupCommand(input);
     throw Error("reply lost");
   })();
-  const state = async () => (await sql.query("select state,failure_reason from account_turn_queue")).rows[0];
-  expect(await state()).toMatchObject({ state: "dispatching", failure_reason: expect.stringContaining("uncertain") });
+  const state = async () =>
+    (
+      await sql.query(
+        `select q.state,q.failure_reason,q.result_enc is not null as published,r.account_id
+         from account_turn_queue q left join account_agent_reservations r using(sandbox_id)
+         where q.sandbox_id=$1 and q.request_id=$2`,
+        [input.id, input.request_id],
+      )
+    ).rows;
+  expect(await state()).toEqual([
+    {
+      state: "dispatching",
+      failure_reason: expect.stringContaining("uncertain"),
+      published: false,
+      account_id: account,
+    },
+  ]);
   await sql.query("update jobs set run_after='-infinity' where sandbox_id=$1", [input.id]);
   await sharedDispatcher(async () => receipt)();
-  expect(await state()).toEqual({ state: "admitted", failure_reason: null });
+  expect(await state()).toEqual([{ state: "admitted", failure_reason: null, published: true, account_id: null }]);
   expect(await queue.accept(caller, input)).toEqual(receipt);
-  expect((await sql.query("select request_id from runtime_commands")).rows).toHaveLength(1);
+  expect((await sql.query("select request_id from runtime_commands")).rows).toEqual([
+    { request_id: `follow_${input.request_id}` },
+  ]);
 });
 
 test("a native request with its own durable mutating command stays uncertain rather than replaying", async () => {
@@ -1214,6 +1304,7 @@ test("cutover waits for a live native dispatch window before settling uncertaint
   const sent: unknown[] = [];
   const run = sharedDispatcher(async (_caller, request) => {
     sent.push(request);
+    return turnReceipt(request);
   });
   await run();
   expect((await sql.query("select state, attempts from jobs")).rows).toEqual([{ state: "queued", attempts: 0 }]);
@@ -1239,7 +1330,7 @@ test("a restarted Docker runner waits for the claim lease before recovering a di
   const sent: unknown[] = [];
   const successor = sharedRunner(async (_caller, request) => {
     sent.push(request);
-    return { promptId: "recovered_prompt", conversationId: "history", status: "running" };
+    return turnReceipt(request, "recovered_prompt");
   });
   const signal = new AbortController().signal;
   expect(await successor.reconcileOne(signal)).toBe(false);
@@ -1295,6 +1386,7 @@ test("explicit owner stop cancels waiting prompts before Docker no-op routing, b
   const sent: string[] = [];
   const dispatch = sharedDispatcher(async (_caller, prompt) => {
     sent.push(prompt.request_id!);
+    return turnReceipt(prompt);
   });
   await dispatch();
   await dispatch();
@@ -1326,7 +1418,7 @@ test("unlimited accounts dispatch three turns without waiting for another dispat
         started.push(input.id);
         entered.resolve("sent");
         await release.promise;
-        return { promptId: input.request_id, conversationId: "history", status: "running" };
+        return turnReceipt(input);
       });
       workers.push(worker);
       expect(await worker.reconcileOne(signal)).toBe(true);
@@ -1336,6 +1428,7 @@ test("unlimited accounts dispatch three turns without waiting for another dispat
         const competingSends: string[] = [];
         await sharedDispatcher(async (_caller, input) => {
           competingSends.push(input.id);
+          return turnReceipt(input);
         })();
         expect(competingSends).toEqual([]);
         expect(await queue.status(caller, waiting.id, waiting.request_id)).toMatchObject({
@@ -1351,11 +1444,7 @@ test("unlimited accounts dispatch three turns without waiting for another dispat
   }
 
   await sql.query("update jobs set run_after='-infinity' where state='queued'");
-  await sharedDispatcher(async (_caller, input) => ({
-    promptId: input.request_id,
-    conversationId: "history",
-    status: "running",
-  }))();
+  await sharedDispatcher(async (_caller, input) => turnReceipt(input))();
   expect(await queue.status(caller, waiting.id, waiting.request_id)).toEqual({ nativePromptId: waiting.request_id });
 });
 
@@ -1367,6 +1456,7 @@ test("a stop after acceptance fails waiting work instead of resurrecting it", as
   const sent: string[] = [];
   await sharedDispatcher(async (_caller, input) => {
     sent.push(input.id);
+    return turnReceipt(input);
   })();
   expect(sent).toEqual([]);
   expect(await queue.status(caller, ids[0]!)).toMatchObject({
@@ -1391,7 +1481,7 @@ test("forward repair fails historical stopped rows and preserves live queued wor
   const sent: string[] = [];
   const dispatch = sharedDispatcher(async (_caller, input) => {
     sent.push(input.id);
-    return { promptId: "preserved_history", status: "running" };
+    return turnReceipt(input, "preserved_history");
   });
   await dispatch();
   await dispatch();
@@ -1436,7 +1526,7 @@ test("stranded receipts settle without replay while safe unlimited and paused wo
   const dispatch = sharedDispatcher(async (_caller, input) => {
     sent.push(input.id);
     if (input.id === ids[2]) throw new VaultError("invalid", "Invalid historical input");
-    return { promptId: "preserved_paused_turn", status: "running" };
+    return turnReceipt(input, "preserved_paused_turn");
   });
   for (const _id of ids) await dispatch();
   expect(sent.toSorted()).toEqual([ids[1]!, ids[2]!]);
@@ -1460,7 +1550,7 @@ test.each(["boat", "modal"])("native %s restart replays only a proven pre-dispat
   const sent: unknown[] = [];
   await sharedDispatcher(async (_caller, request) => {
     sent.push(request);
-    return { promptId: "recovered_native" };
+    return turnReceipt(request, "recovered_native");
   })();
 
   expect(sent).toEqual([input]);
@@ -1530,7 +1620,7 @@ test("the seventh Morph turn waits on the shared upstream limit until its OpenCo
     const sent: string[] = [];
     const dispatchNext = sharedDispatcher(async (_actor, input) => {
       sent.push(input.id);
-      return { promptId: input.request_id, status: "running" };
+      return turnReceipt(input);
     });
     await dispatchNext();
     expect(sent).toEqual([]);
@@ -1581,7 +1671,7 @@ test("a full model queues its override without blocking another model and report
   const dispatched: string[] = [];
   const dispatchNext = sharedDispatcher(async (_caller, input) => {
     dispatched.push(input.model!);
-    return { promptId: input.request_id, status: "running" };
+    return turnReceipt(input);
   });
   await sql.query("update jobs set run_after='-infinity' where sandbox_id=$1", [ids[1]]);
   await dispatchNext();
@@ -1657,7 +1747,7 @@ test.each(["boat", "docker"])("%s stopped runtime receipts are refused instead o
   let calls = 0;
   await sharedDispatcher(async () => {
     calls++;
-    return { promptId: "unwanted_turn" };
+    return turnReceipt(input, "unwanted_turn");
   })();
   expect(calls).toBe(0);
   expect(await queue.status(caller, input.id, input.request_id)).toMatchObject({ failed: true });
@@ -1693,6 +1783,7 @@ test.each([
   const sent: unknown[] = [];
   await sharedDispatcher(async (_caller, request) => {
     sent.push(request);
+    return turnReceipt(request);
   })();
 
   expect(sent).toEqual([]);
@@ -1743,7 +1834,7 @@ test.each(["modal", "boat", "docker"])(
     const sent: (typeof input)[] = [];
     const run = sharedDispatcher(async (_actor, request) => {
       sent.push({ id: request.id, request_id: request.request_id!, prompt: request.prompt });
-      return { promptId: "resumed-turn" };
+      return turnReceipt(request, "resumed-turn");
     });
 
     await run();

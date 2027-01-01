@@ -2,7 +2,12 @@ import { expect, spyOn, test } from "bun:test";
 import { buildDurableActorEnv, parseDurableActorConfiguration } from "@armada/agent-runtime";
 import { createMemoryAuthStore, sha256Hex } from "@armada/auth";
 import { HARNESSES } from "@armada/core";
-import { DEFAULT_DURABLE_STATE_DIR, modalLaunchReceipt, sandboxOperations } from "@armada/core/contract";
+import {
+  DEFAULT_DURABLE_STATE_DIR,
+  modalLaunchReceipt,
+  type SendResult,
+  sandboxOperations,
+} from "@armada/core/contract";
 import {
   createSqlVaultStore,
   decryptSecret,
@@ -41,7 +46,7 @@ import { createRuntimeCheckpoint, createRuntimeStopCheckpoint } from "../runtime
 import { createRuntimeCommands } from "../runtime-commands.ts";
 import { createRuntimeEnrolments, scopedRuntimeSql } from "../runtime-enrolment.ts";
 import { createRuntimeEvents } from "../runtime-events.ts";
-import { createRuntimeFollowup } from "../runtime-followup.ts";
+import { createRuntimeFollowup, type RuntimeFollowupInput } from "../runtime-followup.ts";
 import { createRuntimeGitHub } from "../runtime-github.ts";
 import { createModalJobReader, createModalLogReader } from "../runtime-history.ts";
 import { createRuntimeMcp, type RuntimeMcp } from "../runtime-mcp.ts";
@@ -4244,7 +4249,13 @@ test("enrolled Modal launch jobs report and settle turns from the runtime journa
   await f.db.query("update sandboxes set task_prompt_id=$2 where id=$1", [id, promptId]);
   await f.db.query("update account_turn_queue set state='admitted',result_enc=$2 where sandbox_id=$1", [
     id,
-    await encryptSecret(JSON.stringify({ promptId }), launchEncryptionKey),
+    await encryptSecret(
+      JSON.stringify({
+        ...firstTurnReceipt({ id, request_id: publicPromptId }, promptId),
+        runtime: { kind: "armada", epoch },
+      } satisfies SendResult),
+      launchEncryptionKey,
+    ),
   ]);
   expect(await callSharedTool(context, "status", { id, prompt_id: publicPromptId })).toMatchObject({
     prompt: { promptId: publicPromptId, state: "running" },
@@ -5896,6 +5907,12 @@ test.each(["expiry", "revoked membership"] as const)(
   },
 );
 
+function firstTurnReceipt(input: Pick<RuntimeFollowupInput, "id" | "request_id">, promptId = input.request_id) {
+  const { id, request_id: requestId } = input;
+  if (!requestId || !promptId) throw new Error("Expected a queued request ID.");
+  return { id, requestId, promptId, conversationId: `first_${requestId}`, status: "running" } satisfies SendResult;
+}
+
 async function turnFixture() {
   const f = await fixture();
   const key = btoa("\0".repeat(32));
@@ -5956,7 +5973,10 @@ test("shared turn admission defers without spending an attempt during model repa
   const id = await sandbox(f, true);
   await f.accept(id);
   const sent: string[] = [];
-  const send: DispatchTurn = async (_caller, input) => sent.push(input.id);
+  const send: DispatchTurn = async (_caller, input) => {
+    sent.push(input.id);
+    return firstTurnReceipt(input);
+  };
   const runner = f.runnerFor(send, f.store, queueLockRefusalSql(f, "admission"));
   expect(await runner.reconcileOne(signal)).toBe(true);
   await runner.drain();
@@ -5990,8 +6010,8 @@ test.each([
     const id = await sandbox(f, true);
     const request = await f.accept(id);
     let attempts = 0;
-    const runner = f.runnerFor(async () => {
-      if (++attempts > refusals) return { promptId: "delivered" };
+    const runner = f.runnerFor(async (_caller, input) => {
+      if (++attempts > refusals) return firstTurnReceipt(input, "delivered");
       if (leased) await f.db.query("update sandboxes set activity_lease_id=$2 where id=$1", [id, request]);
       throw Object.assign(new Error("A template row is locked"), { code: "55P03" });
     });
@@ -6072,7 +6092,10 @@ test.each(["deadline", "attempts"] as const)(
       await f.db.query("update jobs set deadline_at='-infinity' where sandbox_id=$1", [id]);
     }
     const sent: string[] = [];
-    const send: DispatchTurn = async (_caller, input) => sent.push(input.id);
+    const send: DispatchTurn = async (_caller, input) => {
+      sent.push(input.id);
+      return firstTurnReceipt(input);
+    };
     const runner = f.runnerFor(send);
     if (uncertain) {
       const repair = createJobsStore(queueLockRefusalSql(f, "completion"), btoa("\0".repeat(32)));
@@ -6132,7 +6155,7 @@ test("the turn handler waits for FIFO and capacity without spending its dispatch
     sent.push(input.id);
     const promptId = `actual_${input.request_id}`;
     await f.db.query("update sandboxes set status='running',task_prompt_id=$2 where id=$1", [input.id, promptId]);
-    return { promptId, status: "running" };
+    return firstTurnReceipt(input, promptId);
   });
   const tick = async () => {
     expect(await runner.reconcileOne(signal)).toBe(true);
@@ -6190,7 +6213,7 @@ test.each(["unsettled prompt", "revoked actor"] as const)("the turn handler resp
   const sent: string[] = [];
   const runner = f.runnerFor(async (_caller, input) => {
     sent.push(input.id);
-    return { promptId: input.request_id, status: "running" };
+    return firstTurnReceipt(input);
   });
   expect(await runner.reconcileOne(signal)).toBe(true);
   await runner.drain();
@@ -6229,7 +6252,7 @@ test("interrupted turn deferral leaves the claim available to a successor after 
   const sent: string[] = [];
   const send: DispatchTurn = async (_caller, input) => {
     sent.push(input.id);
-    return { promptId: input.request_id, status: "running" };
+    return firstTurnReceipt(input);
   };
   const first = f.runnerFor(send, { ...f.store, complete: interrupted.complete });
   expect(await first.reconcileOne(signal)).toBe(true);
@@ -6260,7 +6283,7 @@ test("the turn handler defers an open dispatch window and recovers after it expi
   const sent: string[] = [];
   const runner = f.runnerFor(async (_caller, input) => {
     sent.push(input.id);
-    return { promptId: input.request_id, status: "running" };
+    return firstTurnReceipt(input);
   });
   expect(await runner.reconcileOne(signal)).toBe(true);
   await runner.drain();
@@ -6278,12 +6301,14 @@ test("a late runtime acknowledgement resolves an expired sender's uncertain turn
   const f = await turnFixture();
   const id = await sandbox(f, true);
   await f.db.query("update sandboxes set expires_at=$2 where id=$1", [id, f.retryAt]);
+  await f.db.query("update credentials set max_agents=1 where id=$1", [f.openaiCredentialId]);
   const request = await f.accept(id);
   const authority = createRuntimeEnrolments(f.sql, ENCRYPTION_KEY);
   const ticket = await authority.issue({ ownerId: f.people.owner, sandboxId: id, configuration: {} });
   const { runtimeToken, epoch } = await authority.enrol(ticket.enrolmentToken);
   const commands = createRuntimeCommands(authority, ENCRYPTION_KEY);
   const requestId = `follow_${request}`;
+  const conversationId = `first_${request}`;
   const sent: string[] = [];
   const send: DispatchTurn = async (_caller, input) => {
     sent.push(input.id);
@@ -6292,15 +6317,27 @@ test("a late runtime acknowledgement resolves an expired sender's uncertain turn
       sandboxId: id,
       requestId,
       op: "prompt",
-      input: { sandboxId: id, harness: "codex", text: input.prompt },
+      input: { sandboxId: id, harness: "codex", text: input.prompt, conversationId },
     });
     await f.db.query("update jobs set lease_until='-infinity' where sandbox_id=$1", [id]);
-    return { promptId: "stale-sender" };
+    return { ...firstTurnReceipt(input, "stale-sender"), runtime: { kind: "armada", epoch } } satisfies SendResult;
   };
   await f.db.query("update jobs set max_attempts=1 where sandbox_id=$1", [id]);
+  const unpublished = async () =>
+    (
+      await f.db.query(
+        `select q.state,q.result_enc,q.native_prompt_id,r.account_id,j.state as job
+         from account_turn_queue q join jobs j using(sandbox_id)
+         left join account_agent_reservations r using(sandbox_id)
+         where q.sandbox_id=$1 and q.request_id=$2 and j.kind='turn_dispatch'`,
+        [id, request],
+      )
+    ).rows;
+  const pending = { result_enc: null, native_prompt_id: null, account_id: f.openaiCredentialId };
   const first = f.runnerFor(send);
   expect(await first.reconcileOne(signal)).toBe(true);
   await first.drain();
+  expect(await unpublished()).toEqual([{ ...pending, state: "dispatching", job: "leased" }]);
   expect(await f.queue.status(f.caller, id, request)).toMatchObject({ requestId: request, failed: false });
 
   await f.db.query("update account_turn_queue set dispatch_until='-infinity' where request_id=$1", [request]);
@@ -6312,12 +6349,13 @@ test("a late runtime acknowledgement resolves an expired sender's uncertain turn
     message: "Dispatch outcome uncertain; inspect sandbox history before resending.",
   });
 
-  const promptId = crypto.randomUUID();
+  expect(await unpublished()).toEqual([{ ...pending, state: "failed", job: "failed" }]);
+  const promptId = "30000000-0000-4000-8000-000000000009";
   await commands.complete(runtimeToken, epoch, {
     epoch,
     requestId,
     status: 200,
-    body: { version: 1, requestId, result: { promptId, status: "running" } },
+    body: { version: 1, requestId, result: { promptId, conversationId, status: "running" } },
   });
   expect(await f.queue.status(f.caller, id, request)).toEqual({ nativePromptId: promptId });
   expect(await successor.reconcileOne(signal)).toBe(false);
@@ -6333,7 +6371,7 @@ test("a generation change before turn admission retargets the job without chargi
   const runner = f.runnerFor(
     async (_caller, input) => {
       sent.push(input.id);
-      return { promptId: input.request_id, status: "running" };
+      return firstTurnReceipt(input);
     },
     {
       ...f.store,
