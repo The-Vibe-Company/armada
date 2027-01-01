@@ -77,7 +77,7 @@ import { createSandboxDockerDetail, projectDockerLaunchRepositories } from "../s
 import { createServerRoutineScheduler } from "../src/server-routines.ts";
 import { collectTransactionWakes, runtimeWakes } from "../src/wake-bus.ts";
 import { runDockerStop } from "./docker-stop.fixture.ts";
-import { approveLaunchCredit, expectBorrowRefusal } from "./launch-credit.fixture.ts";
+import { approveLaunchCredit, creditKinds, expectBorrowRefusal, seedCreditAccount } from "./launch-credit.fixture.ts";
 import { useMigratedDatabase } from "./migrated-database.ts";
 import { publishedRequest, publishedResponse } from "./published-response.ts";
 
@@ -4830,19 +4830,8 @@ test("Docker launch yields the shared launch worker slot after bounded inline wa
   expect(offlineTick.result).toMatchObject({ status: "retry", unattempted: true });
 });
 
-const creditKinds = { claude_oauth: "claude", codex_auth: "codex", zai: "claude", antigravity: "antigravity" } as const;
 async function borrow(f: Fixture, kind: keyof typeof creditKinds = "claude_oauth") {
-  const id = randomUUID();
-  const value = {
-    codex_auth: JSON.stringify({ tokens: { account_id: "offline", access_token: f.secret, refresh_token: f.secret } }),
-    claude_oauth: f.secret,
-    zai: JSON.stringify({ apiKey: f.secret, models: ["glm-5"] }),
-    antigravity: JSON.stringify({ method: "gemini-api-key", apiKey: f.secret }),
-  }[kind];
-  await sql.query(
-    "insert into credentials(id,version,scope,owner_id,kind,value_enc,share_quota_with_org) values($1,2,'user',$2,$3,$4,true)",
-    [id, f.otherId, kind, await encryptSecret(value, key)],
-  );
+  const id = await seedCreditAccount(sql, key, f.otherId, kind);
   await approveLaunchCredit(sql, f.actor.orgId, f.otherId, f.actor.userId, id, 2);
   return id;
 }
@@ -4882,6 +4871,10 @@ test.each(Object.keys(creditKinds) as (keyof typeof creditKinds)[])(
     }
     expect(f.jobs).toHaveLength(0);
     expect(await service.runClaim()).toBe(false);
+    const own = kind === "antigravity" ? f.body.credentialId : await seedCreditAccount(sql, key, f.actor.userId, kind);
+    expect(await context.launchDocker({ ...snapshot, credentialId: own })).toMatchObject({
+      sandbox: { status: "starting" },
+    });
   },
 );
 

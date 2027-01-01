@@ -1,6 +1,6 @@
 import { expect } from "bun:test";
 import { API_FAILURE_HELP, LaunchError } from "@armada/core";
-import { createSqlVaultStore, type Sql } from "@armada/core/server";
+import { createSqlVaultStore, encryptSecret, type Sql } from "@armada/core/server";
 import { createAccountBorrows } from "../src/account-borrows.ts";
 import { recordAccountQuotaSnapshot } from "../src/account-quota.ts";
 import { controlFailureResponse } from "../src/control-errors.ts";
@@ -76,4 +76,26 @@ export async function expectBorrowRefusal(
   } finally {
     unsubscribe();
   }
+}
+
+export const creditKinds = {
+  claude_oauth: "claude",
+  codex_auth: "codex",
+  zai: "claude",
+  antigravity: "antigravity",
+} as const;
+export async function seedCreditAccount(sql: Sql, key: string, owner: string, kind: keyof typeof creditKinds) {
+  const id = crypto.randomUUID();
+  const secret = "offline";
+  const value = {
+    codex_auth: JSON.stringify({ tokens: { account_id: "offline", access_token: secret, refresh_token: secret } }),
+    claude_oauth: secret,
+    zai: JSON.stringify({ apiKey: secret, models: ["glm-5"] }),
+    antigravity: JSON.stringify({ method: "gemini-api-key", apiKey: secret }),
+  }[kind];
+  await sql.query(
+    "insert into credentials(id,version,scope,owner_id,kind,value_enc,share_quota_with_org) values($1,2,'user',$2,$3,$4,true)",
+    [id, owner, kind, await encryptSecret(value, key)],
+  );
+  return id;
 }

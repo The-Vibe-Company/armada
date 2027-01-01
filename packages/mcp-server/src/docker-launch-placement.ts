@@ -49,6 +49,7 @@ import {
   validateLaunchSkillPins,
 } from "@armada/core/server";
 import { z } from "zod";
+import { refuseBorrowedLaunch } from "./account-capacity.ts";
 import type { Caller } from "./caller.ts";
 import { isLaunchConnectionList, UUID } from "./control-input.ts";
 import type { createDockerBootstrapService } from "./docker-bootstrap-service.ts";
@@ -719,6 +720,7 @@ export function createDockerLaunchPlacement(sql: Sql, key: string, options: Opti
               : undefined,
             () => resolved.usagePricing,
             launchAdmission?.thresholdPercent,
+            refuseBorrowedLaunch,
           );
           if (resolved.usagePricing)
             await createSqlSandboxStore(scopedRuntimeSql(tx), { turnModels: true }).recordUsagePricingContext?.(

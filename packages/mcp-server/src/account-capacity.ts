@@ -35,7 +35,7 @@ export function refuseBorrowedLaunch(): never {
 }
 
 export interface LaunchAccountAuthorization {
-  onBorrow?: () => never;
+  onBorrow?: (() => never) | undefined;
   thresholdPercent?: number | undefined;
   ownerId: string;
   orgId: string;

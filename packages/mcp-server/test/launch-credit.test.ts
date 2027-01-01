@@ -20,7 +20,7 @@ import { launchCredentials } from "../src/launch-credentials.ts";
 import { createLaunchCleanupJob, createLaunchResolver } from "../src/machine-binding.ts";
 import { createRuntimeEnrolments, RuntimeEnrolmentDenied } from "../src/runtime-enrolment.ts";
 import { runtimeConfigurationWithVariables } from "../src/runtime-readable-variables.ts";
-import { approveLaunchCredit, expectBorrowRefusal } from "./launch-credit.fixture.ts";
+import { approveLaunchCredit, creditKinds, expectBorrowRefusal, seedCreditAccount } from "./launch-credit.fixture.ts";
 import { modalAdmissionFixture } from "./modal-admission.fixture.ts";
 import { rowOnlyDatabase } from "./row-only-database.ts";
 import { bunLikeSql, fakeBoat, ENCRYPTION_KEY as key } from "./support.ts";
@@ -38,7 +38,7 @@ const unexpected = () => {
   throw Error("Unexpected operation");
 };
 
-async function setup(provider: "modal" | "boat", scenario: string) {
+async function setup(provider: "modal" | "boat", scenario: string, kind: keyof typeof creditKinds = "claude_oauth") {
   const {
     db,
     people: { org, owner, member },
@@ -48,12 +48,15 @@ async function setup(provider: "modal" | "boat", scenario: string) {
   const actor = { orgId: org, userId, role: "member" as const };
   const store = createSqlVaultStore(sql);
   const binding = { workspace: "workspace", environment: "main", appId: "ap-test" };
-  const account = (
-    await db.query<{ id: string; version: number }>(
-      "select id,version from credentials where owner_id=$1 and kind='claude_oauth'",
-      [scenario === "org" ? org : owner],
-    )
-  ).rows[0]!;
+  const account =
+    kind !== "claude_oauth"
+      ? { id: await seedCreditAccount(sql, key, owner, kind), version: 2 }
+      : (
+          await db.query<{ id: string; version: number }>(
+            "select id,version from credentials where owner_id=$1 and kind='claude_oauth'",
+            [scenario === "org" ? org : owner],
+          )
+        ).rows[0]!;
   if (provider === "modal")
     await db.query(
       `insert into goldens(org_id,owner_id,name,visibility,provider,modal_workspace,modal_environment,modal_app_id,provider_snapshot_id,config)
@@ -69,7 +72,13 @@ async function setup(provider: "modal" | "boat", scenario: string) {
       ? { ...fakeBoat().provider, id: "modal", harnesses: HARNESSES }
       : { ...fakeBoat().provider, managementIdentity: async () => ({ scope: "org", ownerId: org }) },
   );
-  const input = { org, harness: "claude" as const, credentialId: account.id, prompt: "Reply once" };
+  const input = {
+    org,
+    harness: creditKinds[kind],
+    credentialId: account.id,
+    prompt: "Reply once",
+    ...(kind === "zai" ? { model: "glm-5" } : {}),
+  };
   const caller = { via: "service" as const, userId, orgs: [{ orgId: org, role: actor.role }] };
   const request = {
     ...input,
@@ -77,9 +86,10 @@ async function setup(provider: "modal" | "boat", scenario: string) {
     idempotencyKey: crypto.randomUUID(),
   };
   const data = createSqlData(sql);
-  const launch = (force = false) =>
+  const launch = (force = false, credentialId = account.id) =>
     launchRoute({ data, providerFor: unexpected, store, encryptionKey: key, admitModalLaunch }, caller, {
       ...request,
+      credentialId,
       force,
     });
   return {
@@ -99,11 +109,23 @@ async function setup(provider: "modal" | "boat", scenario: string) {
   };
 }
 
-test.each(["modal", "boat"] as const)("approved borrowed %s launch refuses before admission", async (provider) => {
-  const { sql, org, owner, userId, account, launch, context, request } = await setup(provider, "approved");
+const borrowedCases = [
+  ["modal", "claude_oauth"],
+  ["modal", "codex_auth"],
+  ["modal", "zai"],
+  ["modal", "antigravity"],
+  ["boat", "claude_oauth"],
+  ["boat", "codex_auth"],
+  ["boat", "zai"],
+] as const;
+test.each(borrowedCases)("approved borrowed %s %s launch refuses before admission", async (provider, kind) => {
+  const { sql, org, owner, userId, account, launch, context, request } = await setup(provider, "approved", kind);
   const revoke = await approveLaunchCredit(sql, org, owner, userId, account.id, account.version);
   await expectBorrowRefusal(sql, () => launch(true), context, request);
   await revoke();
+  await expect(launch(true)).rejects.toMatchObject({ code: "missing_credential" });
+  const own = await seedCreditAccount(sql, key, userId, kind);
+  expect(await launch(false, own)).toMatchObject({ sandbox: { status: "starting" } });
 });
 
 async function admit(provider: "modal" | "boat", scenario: string) {
