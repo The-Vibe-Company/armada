@@ -28,6 +28,10 @@ beforeAll(async () => {
       deleted_at timestamptz,stopped_at timestamptz,activity_lease_id uuid,task_prompt_id text,lifecycle_generation bigint default 1);
     create table runtime_idle_turns(sandbox_id uuid,prompt_id text,settled boolean);
     create table account_turn_queue(sandbox_id uuid,request_id uuid,input_enc bytea,state text,sequence bigint,dispatch_generation bigint,account_id uuid,dispatch_until timestamptz);
+    create table runtime_enrolments(sandbox_id uuid primary key,lifecycle_generation bigint,epoch bigint);
+    create table runtime_commands(sandbox_id uuid,request_id text,result_enc bytea,epoch bigint,sequence bigint,accepted_prompt_id uuid);
+    alter table sandboxes add column owner_id uuid,add column credential_version integer;
+    alter table account_turn_queue add column native_prompt_id text,add column owner_id uuid,add column org_id uuid,add column credential_version integer;
     create table account_agent_reservations(sandbox_id uuid primary key,account_id uuid);`);
   await query("insert into credentials values($1,'Upgrade account',10)", [account]);
   for (const [i, id] of ids.entries()) {
