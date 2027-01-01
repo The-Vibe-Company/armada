@@ -1,9 +1,11 @@
 import { isDeepStrictEqual } from "node:util";
 import { isSandboxPlacementProvider, type SandboxPlacementProviderId, type Sql } from "@armada/core";
 import { capabilities, type MachineCapabilities } from "@armada/core/machine-capabilities";
+import type { SandboxView } from "./data.ts";
 import type { DockerDurableLaunchPayload } from "./docker-durable-admission.ts";
 import { durableDockerTarget } from "./docker-durable-stop.ts";
 import type { Manifest } from "./docker-launch-placement.ts";
+import type { createDockerSandboxService } from "./docker-sandbox-service.ts";
 import { hash } from "./durable-agents-store.ts";
 import type { LaunchResolver } from "./jobs/launch.ts";
 import {
@@ -15,7 +17,8 @@ import {
 import type { Job, JobKind, JobResult, JobStore } from "./jobs/runner.ts";
 import { withJobLease } from "./jobs/store.ts";
 import { unresolvedResume } from "./modal-launch-handoff.ts";
-import { runtimeBridgeProfile } from "./provider-runtime-admission.ts";
+import { runtimeBridgeProfile, usesHostLaunch } from "./provider-runtime-admission.ts";
+import { requireGenerationHeadroom } from "./sandbox-activity.ts";
 
 type Placement =
   | { hostId: string; installationId: string; daemonGeneration: string }
@@ -32,6 +35,99 @@ export interface MachineBinding {
   placement: Placement;
   actor: { id: string; generation: number } | null;
   current: boolean;
+}
+
+type DockerSandbox = Awaited<ReturnType<ReturnType<typeof createDockerSandboxService>["get"]>>;
+export type ResumeTarget = SandboxView | DockerSandbox;
+
+export function isHostResume(target: ResumeTarget): target is DockerSandbox {
+  return usesHostLaunch(target.provider);
+}
+
+// WARNING: Lock membership, account and host first. A credential change may advance only the sandbox generation.
+export async function lockResumeBinding(tx: Sql, expected: ResumeTarget) {
+  const host = isHostResume(expected) ? expected : undefined;
+  const {
+    rows: [row],
+  } = await tx.query<{
+    provider: string;
+    provider_sandbox_id: string;
+    generation: string;
+    expires_at: Date;
+    boat_runtime: boolean;
+    runtime_transport: string | null;
+    ordinary_docker_stop: boolean;
+    conversation_ids: string[];
+    task_prompt_id: string | null;
+  }>(
+    `select s.provider,s.provider_sandbox_id,s.lifecycle_generation::text as generation,s.expires_at,
+       s.boat_runtime,s.runtime_transport,s.conversation_ids,s.task_prompt_id,
+       (s.status_reason is null and exists(
+         select 1 from public.sandbox_transitions t where t.sandbox_id=s.id
+           and t.generation=s.lifecycle_generation and t.code='docker_stop_completed'
+       )) as ordinary_docker_stop
+     from public.sandboxes s
+     where s.id=$1 and s.owner_id=$2 and s.org_id=$3 and s.credential_id=$4 and s.credential_version=$5
+       and s.provider=$6 and s.provider_sandbox_id=$7 and s.lifecycle_generation=$8
+       and s.harness=$9 and s.model is not distinct from $10 and s.reasoning_effort is not distinct from $11
+       and s.status='stopped' and s.stopped_at is not null and s.stop_requested_at is null and s.deleted_at is null
+       and not s.application_secret_tainted and s.activity_lease_id is null and s.activity_until is null
+       and coalesce(s.reconcile_lease_until<=clock_timestamp(),true) and s.expires_at>clock_timestamp()
+       and not exists(select 1 from public.durable_agent_sandboxes d where d.sandbox_id=s.id)
+       and not exists(select 1 from public.jobs j where j.sandbox_id=s.id and j.kind='resume'
+         and j.generation=s.lifecycle_generation+1)
+       and (not s.boat_runtime or not exists(select 1 from public.jobs stop where stop.sandbox_id=s.id
+         and stop.kind='stop' and stop.generation=s.lifecycle_generation and stop.state in ('queued','leased')))
+       and s.docker_host_id is not distinct from $12 and s.docker_installation_id is not distinct from $13
+       and s.docker_generation is not distinct from $14
+       and (s.docker_host_id is null or (
+         not exists(select 1 from public.docker_host_jobs d where d.bound_sandbox_id=s.id
+           and d.bound_operation='delete' and d.outcome is null)
+         and not exists(select 1 from public.docker_machine_bindings target where target.sandbox_id=s.id
+           and target.machine_generation=s.lifecycle_generation+1)
+         and exists(
+           select 1 from public.docker_machine_bindings b join public.docker_host_jobs a
+             on a.request_id=b.daemon_generation and a.host_id=b.host_id and a.bound_sandbox_id=b.sandbox_id
+           where b.sandbox_id=s.id and b.host_id=s.docker_host_id and b.installation_id=s.docker_installation_id
+             and b.daemon_generation=s.docker_generation and b.machine_generation<=s.lifecycle_generation
+             and s.provider_sandbox_id=concat('armada-',b.installation_id,'-',b.host_id,'-',s.id,'-',b.daemon_generation)
+             and a.bound_actor_id=s.owner_id and a.bound_operation in ('create','restore') and a.outcome='completed'
+             and a.cancelled_at is null and a.result_machine_id is not null)))
+     for update of s`,
+    [
+      expected.id,
+      expected.ownerId,
+      expected.orgId,
+      expected.credentialId,
+      expected.credentialVersion,
+      expected.provider,
+      expected.providerSandboxId,
+      expected.lifecycleGeneration,
+      expected.harness,
+      expected.model,
+      expected.reasoningEffort,
+      host?.hostId ?? null,
+      host?.installationId ?? null,
+      host?.generation ?? null,
+    ],
+  );
+  if (!row || !row.provider_sandbox_id || !isSandboxPlacementProvider(row.provider)) return;
+  const policy = capabilities(row.provider);
+  if (!policy.resumeAfterStop) return;
+  const disk = policy.stopRetention === "disk";
+  if (disk !== row.boat_runtime || (policy.stopRetention === "image" && row.runtime_transport !== "dialout")) return;
+  const generation = requireGenerationHeadroom(row.generation, policy.stopRetention === "image" ? 1 : 2);
+  return {
+    provider: row.provider,
+    generation,
+    targetGeneration: generation + 1,
+    expiresAt: new Date(row.expires_at),
+    conversationId: row.conversation_ids.at(-1) ?? null,
+    taskPromptId: row.task_prompt_id,
+    boatMachineId: disk ? row.provider_sandbox_id : undefined,
+    ordinaryDockerStop: policy.stopRetention === "container" && row.ordinary_docker_stop,
+    capabilities: policy,
+  };
 }
 
 export interface StopBinding

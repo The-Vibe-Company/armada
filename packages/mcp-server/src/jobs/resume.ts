@@ -21,7 +21,7 @@ import type { startBoatRuntime } from "@armada/provider-boat";
 import type { ModalProvider } from "@armada/provider-modal";
 import { lockTemplateResume, recordTemplateResume } from "../account-template-turn.ts";
 import { type AccountTurnQueue, accountTurnInputDigest } from "../account-turn-queue.ts";
-import { failTurnReceipt, lockTurnReceiptWrites, resetResumeTurn } from "../account-turn-recovery.ts";
+import { failTurnReceipt, lockTurnReceiptWrites, resetResumeTurn, turnJobRequest } from "../account-turn-recovery.ts";
 import type { Caller } from "../caller.ts";
 import { createSqlData, type SandboxView } from "../data.ts";
 import { admitDockerCapacity } from "../docker-capacity.ts";
@@ -31,6 +31,7 @@ import { createDockerLaunchEnvironment } from "../docker-launch-environment.ts";
 import { DockerMachinePending } from "../docker-machine-adapter.ts";
 import { createDockerSandboxService } from "../docker-sandbox-service.ts";
 import { createGoldenRuntimeEnvironment } from "../golden-runtime-environment.ts";
+import { isHostResume, lockResumeBinding, type ResumeTarget } from "../machine-binding.ts";
 import type { createObservedBoatProvider } from "../observed-boat.ts";
 import { recordOperatorDiagnostic } from "../request-observability.ts";
 import { lockRuntimeAccount } from "../runtime-account-admission.ts";
@@ -40,7 +41,6 @@ import { createRuntimeEnrolments } from "../runtime-enrolment.ts";
 import type { RuntimeGitHub } from "../runtime-github.ts";
 import type { RuntimeMcp } from "../runtime-mcp.ts";
 import type { RuntimeResumeInput, RuntimeResumeReceipt, RuntimeTurnClaim } from "../runtime-resume.ts";
-import { requireGenerationHeadroom } from "../sandbox-activity.ts";
 import type { RestoreScopedRuntimeAccess } from "../sandbox-armada-access.ts";
 import {
   failDockerStartup,
@@ -64,8 +64,6 @@ import {
   wakeEnrolledSandboxJobs,
   withJobLease,
 } from "./store.ts";
-
-type DockerSandbox = Awaited<ReturnType<ReturnType<typeof createDockerSandboxService>["get"]>>;
 
 type Payload = {
   ownerId: string;
@@ -133,30 +131,37 @@ export function createResumeJob(options: {
   const environment = createGoldenRuntimeEnvironment(sql, key);
   const admitResume = async (
     caller: Caller,
-    found: SandboxView | DockerSandbox,
+    found: ResumeTarget,
     requestId: string,
-    claim?: RuntimeTurnClaim,
-    withoutPrompt = false,
+    admission:
+      | { withoutPrompt: true; readReceipt(tx: Sql): Promise<{ state: string } | undefined> }
+      | { withoutPrompt: false; claim: RuntimeTurnClaim | undefined },
   ) => {
+    const { withoutPrompt } = admission;
+    const claim = withoutPrompt ? undefined : admission.claim;
     if (!HARNESS_CAPABILITIES[found.harness].resume)
       throw new VaultError("unavailable", "This harness cannot resume a stopped conversation.");
     if (!sql.transaction) throw new Error("Resume requires transactional admission.");
     const id = found.id;
-    const docker = "hostId" in found;
-    const provider = found.provider;
-    const boatRuntime = !docker && found.boatRuntime;
+    if (found.ownerId !== caller.userId || !caller.orgs.some((org) => org.orgId === found.orgId))
+      throw new VaultError("not_found", "No owned runtime resume target.");
+    const docker = isHostResume(found) ? found : undefined;
     if (docker && !options.docker) throw conflict("Docker resume is unavailable.");
-    if (isSandboxProvider(provider))
-      await environment.validate(provider, { userId: caller.userId, orgId: found.orgId }, id);
+    if (isSandboxProvider(found.provider))
+      await environment.validate(found.provider, { userId: caller.userId, orgId: found.orgId }, id);
     let step: Awaited<ReturnType<typeof lockTemplateResume>>;
     const lockAccount = async (tx: Sql) => {
       await lockTurnReceiptWrites(tx);
+      let issuerId: string | undefined;
       if (docker) {
-        await tx.query(
-          `select m.user_id from public.members m join public.docker_hosts h on h.org_id=m.org_id
-           where h.id=$1 and m.user_id in ($2,h.owner_id) order by m.user_id for update of m`,
-          [found.hostId, caller.userId],
+        const members = await tx.query<{ user_id: string; issuer: boolean }>(
+          `select m.user_id,m.user_id=h.owner_id as issuer from public.members m join public.docker_hosts h on h.org_id=m.org_id
+           where h.id=$1 and h.org_id=$3 and m.user_id in ($2,h.owner_id) order by m.user_id for update of m`,
+          [docker.hostId, caller.userId, found.orgId],
         );
+        if (admission.withoutPrompt && (await admission.readReceipt(tx))) throw conflict();
+        issuerId = members.rows.find((member) => member.issuer)?.user_id;
+        if (!issuerId) throw conflict("The retained Docker host is unavailable.");
       }
       if (claim) step = await lockTemplateResume(tx, id, caller.userId, found.orgId, key);
       await lockRuntimeAccount(
@@ -172,59 +177,19 @@ export function createResumeJob(options: {
       if (docker) {
         const host = await tx.query<{ restore_recovery_supported: boolean }>(
           `select restore_recovery_supported from public.docker_hosts where id=$1 and org_id=$2 and installation_id=$3
-             and revoked_at is null and hash is not null and draining_at is null for update`,
-          [found.hostId, found.orgId, found.installationId],
+             and owner_id=$4 and revoked_at is null and hash is not null and registration_hash is null
+             and draining_at is null for update`,
+          [docker.hostId, found.orgId, docker.installationId, issuerId],
         );
         if (!host.rows.length) throw conflict("The retained Docker host is unavailable.");
         if (!host.rows[0]?.restore_recovery_supported) throw new DockerHostUpgradeRequired();
-        await admitDockerCapacity(tx, found.hostId);
+        await admitDockerCapacity(tx, docker.hostId);
       }
     };
     const admit = async (tx: Sql) => {
-      const {
-        rows: [row],
-      } = await tx.query<{ generation: string; expires_at: Date; ordinary_docker_stop: boolean }>(
-        `select lifecycle_generation::text as generation,expires_at,
-           (provider='docker' and status_reason is null and exists(
-             select 1 from public.sandbox_transitions t where t.sandbox_id=sandboxes.id
-               and t.generation=sandboxes.lifecycle_generation and t.code='docker_stop_completed'
-           )) as ordinary_docker_stop
-         from public.sandboxes where id=$1 and owner_id=$2 and org_id=$3 and provider=$6::public.sandbox_provider and provider_sandbox_id=$7
-           and (provider='docker' or boat_runtime or runtime_transport='dialout')
-           and (provider<>'docker' or (exists(
-             select 1 from public.docker_hosts h where h.id=sandboxes.docker_host_id
-               and h.installation_id=sandboxes.docker_installation_id and h.revoked_at is null
-               and h.hash is not null and h.draining_at is null)
-             and not exists(select 1 from public.durable_agent_sandboxes d where d.sandbox_id=sandboxes.id)
-             and not exists(select 1 from public.docker_host_jobs d where d.bound_sandbox_id=sandboxes.id
-               and d.bound_operation='delete' and d.outcome is null)
-             and exists(
-             select 1 from public.docker_machine_bindings b join public.docker_host_jobs a
-               on a.request_id=b.daemon_generation and a.host_id=b.host_id and a.bound_sandbox_id=b.sandbox_id
-             where b.sandbox_id=sandboxes.id and b.host_id=sandboxes.docker_host_id
-               and b.installation_id=sandboxes.docker_installation_id and b.daemon_generation=sandboxes.docker_generation
-               and b.machine_generation<=sandboxes.lifecycle_generation
-               and a.bound_operation in ('create','restore') and a.outcome='completed'
-               and a.cancelled_at is null and a.result_machine_id is not null)))
-           and credential_id=$4 and credential_version=$5
-           and status='stopped' and stopped_at is not null and stop_requested_at is null and deleted_at is null
-           and not application_secret_tainted and activity_lease_id is null and activity_until is null
-           and (not boat_runtime or not exists(select 1 from public.jobs stop where stop.sandbox_id=sandboxes.id
-             and stop.kind='stop' and stop.generation=sandboxes.lifecycle_generation and stop.state in ('queued','leased')))
-           and coalesce(reconcile_lease_until<=clock_timestamp(),true) and expires_at>clock_timestamp() for update`,
-        [
-          id,
-          caller.userId,
-          found.orgId,
-          found.credentialId,
-          found.credentialVersion,
-          provider,
-          found.providerSandboxId,
-        ],
-      );
-      if (!row || String(found.lifecycleGeneration) !== row.generation)
-        throw conflict("Resume requires the admitted retained stop.");
-      const generation = requireGenerationHeadroom(row.generation, boatRuntime || docker ? 2 : 1);
+      const binding = await lockResumeBinding(tx, found);
+      if (!binding) throw conflict("Resume requires the admitted retained stop.");
+      const { generation, conversationId, boatMachineId, expiresAt } = binding;
       if (await pendingModalStopOutput(tx, id, generation))
         throw conflict("Final stop outputs are awaiting publication.");
       const {
@@ -235,38 +200,43 @@ export function createResumeJob(options: {
           from public.runtime_enrolments e
           cross join lateral (select coalesce(max(sequence),0) as watermark from public.runtime_events where sandbox_id=$1) archive
           left join public.runtime_checkpoints c on c.sandbox_id=e.sandbox_id and (not $6::boolean or (c.epoch=e.epoch and c.completed_at is not null))
-          where e.sandbox_id=$1 and e.runtime_hash is null
+          where e.sandbox_id=$1 and e.runtime_hash is null and e.lifecycle_generation<=$3::bigint
             and (($6::boolean and c.epoch is null and e.epoch>0)
               or (c.completed_at is not null and c.watermark=archive.watermark
             and (c.epoch=e.epoch or exists(select 1 from public.jobs wake
-              where wake.sandbox_id=e.sandbox_id and wake.kind='resume'
+              where wake.sandbox_id=e.sandbox_id and wake.org_id=$7 and wake.kind='resume'
               and wake.generation between $3::bigint-1 and $3::bigint
               and (wake.state='failed' or (wake.generation<$3::bigint and wake.state in ('queued','leased')))
               and coalesce(wake.outcome->'evidence',wake.outcome)->>'boatMachineId'=$4
               and coalesce(wake.outcome->'evidence',wake.outcome)#>>'{checkpoint,epoch}'=c.epoch::text
               and coalesce(wake.outcome->'evidence',wake.outcome)#>>'{checkpoint,watermark}'=c.watermark::text
               and coalesce(wake.outcome->'evidence',wake.outcome)#>>'{checkpoint,target}'=e.epoch::text)
-            or exists(select 1 from public.jobs stop where stop.sandbox_id=e.sandbox_id
+            or exists(select 1 from public.jobs stop where $8::boolean and stop.sandbox_id=e.sandbox_id and stop.org_id=$7
               and stop.kind='stop' and stop.state='done' and stop.generation=$3::bigint
               and stop.outcome#>>'{modal_checkpoint,epoch}'=c.epoch::text
               and stop.outcome#>>'{modal_checkpoint,watermark}'=c.watermark::text))))
             and ($5::boolean or exists(select 1 from public.account_turn_queue q
               join public.mcp_actor_epochs a on a.org_id=q.org_id and a.user_id=q.owner_id and a.epoch=q.actor_epoch
               where q.sandbox_id=e.sandbox_id and q.request_id=$2 and q.state='dispatching'
-                and q.dispatch_generation=$3::bigint for update of q)) order by c.epoch desc limit 1`,
+                and q.org_id=$7 and q.owner_id=$9 and q.account_id=$10 and q.credential_version=$11
+                and q.queued_generation=$3::bigint and q.dispatch_generation=$3::bigint for update of q)) order by c.epoch desc limit 1`,
         [
           id,
           requestId,
-          row.generation,
-          boatRuntime ? found.providerSandboxId : null,
+          generation,
+          boatMachineId ?? null,
           withoutPrompt,
-          row.ordinary_docker_stop,
+          binding.ordinaryDockerStop,
+          found.orgId,
+          binding.capabilities.stopRetention === "image",
+          caller.userId,
+          found.credentialId,
+          found.credentialVersion,
         ],
       );
-      const conversationId = found.conversationIds.at(-1) ?? null;
-      if (!checkpoint || (!conversationId && found.taskPromptId) || !found.model || !found.reasoningEffort)
+      if (!checkpoint || (!conversationId && binding.taskPromptId) || !found.model || !found.reasoningEffort)
         throw conflict("No verified runtime checkpoint and pinned settings are available.");
-      const expiresAt = new Date(row.expires_at).toISOString();
+      if (!withoutPrompt && !claim) throw conflict("The queued request changed.");
       const intent: Payload = {
         ownerId: caller.userId,
         orgId: found.orgId,
@@ -277,11 +247,11 @@ export function createResumeJob(options: {
         conversationId,
         ...(checkpoint.retained_workspace ? { retainedWorkspace: true } : {}),
         ...(withoutPrompt ? { withoutPrompt: true } : {}),
-        ...(boatRuntime ? { boatMachineId: found.providerSandboxId } : {}),
+        ...(boatMachineId ? { boatMachineId } : {}),
       };
       const moved = await transitionSandbox(tx, {
         sandboxId: id,
-        expectedGeneration: row.generation,
+        expectedGeneration: generation,
         fromStates: ["stopped"],
         toState: "starting",
         actor: "resume_admission",
@@ -289,14 +259,15 @@ export function createResumeJob(options: {
         effects: [
           {
             kind: "resume",
-            idem_key: provider,
+            idem_key: binding.provider,
             max_attempts: 240,
             payload_enc: toBytea(await encryptSecret(JSON.stringify(intent), key)),
-            deadline_at: new Date(Math.min(new Date(row.expires_at).getTime(), Date.now() + 240_000)).toISOString(),
+            deadline_at: new Date(Math.min(expiresAt.getTime(), Date.now() + 240_000)).toISOString(),
           },
         ],
       });
-      if (moved.kind !== "applied") throw conflict("Resume admission lost its stopped generation.");
+      if (moved.kind !== "applied" || moved.generation !== binding.targetGeneration)
+        throw conflict("Resume admission lost its stopped generation.");
       await prepareResumeGeneration(tx, id, moved.generation, step);
       if (step) await recordTemplateResume(tx, id, requestId, step);
       if (
@@ -305,7 +276,7 @@ export function createResumeJob(options: {
           id,
           moved.generation,
           requestId,
-          expiresAt,
+          expiresAt.toISOString(),
           resumeProof(intent),
           intent.boatMachineId,
           withoutPrompt,
@@ -317,7 +288,12 @@ export function createResumeJob(options: {
       await claim.handoffGeneration({
         lockPrerequisites: lockAccount,
         async advance(tx, job) {
-          if (job.sandbox_id !== id || (job.payload as { requestId?: string }).requestId !== requestId)
+          const turn = turnJobRequest(job);
+          if (
+            turn.sandboxId !== id ||
+            turn.requestId !== requestId ||
+            job.generation !== String(found.lifecycleGeneration)
+          )
             throw conflict("The queued request changed.");
           await admit(tx);
         },
@@ -331,13 +307,8 @@ export function createResumeJob(options: {
     runtimeWakes.notify(JOBS_WAKE);
   };
 
-  const wake = async (
-    caller: Caller,
-    found: SandboxView | DockerSandbox,
-    requestId: string,
-    claim?: RuntimeTurnClaim,
-  ) => {
-    await admitResume(caller, found, requestId, claim);
+  const wake = async (caller: Caller, found: ResumeTarget, requestId: string, claim?: RuntimeTurnClaim) => {
+    await admitResume(caller, found, requestId, { withoutPrompt: false, claim });
     throw new ResumeTurnDeferred();
   };
 
@@ -347,7 +318,7 @@ export function createResumeJob(options: {
       id: string;
       owner_id: string;
       org_id: string;
-      harness: DockerSandbox["harness"];
+      harness: ResumeTarget["harness"];
       status: string;
       status_reason: string | null;
       docker_host_id: string;
@@ -382,10 +353,10 @@ export function createResumeJob(options: {
     if (!supportsDockerHostProtocol(host?.daemon_protocol)) throw new DockerHostUpgradeRequired();
     const sandbox = await createDockerSandboxService(sql).get({ userId: caller.userId, orgId: target.org_id }, id);
     if (sandbox.ownerId !== caller.userId) throw new VaultError("not_found", "No owned Docker resume target.");
-    const readReceipt = async () => {
+    const readReceipt = async (db: Sql = sql) => {
       const {
         rows: [prior],
-      } = await sql.query<{ state: string; reason: string | null }>(
+      } = await db.query<{ state: string; reason: string | null }>(
         `select j.state,j.outcome->>'reason' as reason from public.jobs j join public.sandboxes s on s.id=j.sandbox_id
            join public.members m on m.org_id=s.org_id and m.user_id=s.owner_id
            join public.mcp_actor_epochs e on e.org_id=m.org_id and e.user_id=m.user_id
@@ -409,7 +380,7 @@ export function createResumeJob(options: {
           throw conflict(prior.reason === "disk_full" ? DOCKER_LAUNCH_FAILURE_MESSAGES.disk : "Docker resume failed.");
         if (!prior && !admitted) {
           try {
-            await admitResume(caller, sandbox, requestId, undefined, true);
+            await admitResume(caller, sandbox, requestId, { withoutPrompt: true, readReceipt });
           } catch (error) {
             if (!(error instanceof VaultError) || error.code !== "conflict" || !(await readReceipt())) throw error;
           }

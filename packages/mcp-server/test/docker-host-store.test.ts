@@ -21,7 +21,7 @@ import { DockerMachineError } from "../../core/src/docker-machine.ts";
 import { type Api, type Executor, type State, type Store, tick } from "../../docker-host/src/daemon.ts";
 import { httpApi } from "../../docker-host/src/host.ts";
 import { templatePauseTarget } from "../src/account-template-pause.ts";
-import { createTurnDispatchJob } from "../src/account-turn-dispatch.ts";
+import { admitClaimedAccountTurn, createTurnDispatchJob } from "../src/account-turn-dispatch.ts";
 import { createTurnExecutor } from "../src/account-turn-execute.ts";
 import { createAccountTurnQueue } from "../src/account-turn-queue.ts";
 import { createSqlData } from "../src/data.ts";
@@ -36,6 +36,7 @@ import {
 } from "../src/docker-host-store.ts";
 import { createDockerMachineGenerationBindings } from "../src/docker-machine-bindings.ts";
 import { createDockerSandboxControls } from "../src/docker-sandbox-controls.ts";
+import { createDockerSandboxService } from "../src/docker-sandbox-service.ts";
 import { SNAPSHOT_COLUMNS } from "../src/docker-snapshot-data.ts";
 import { durableStore } from "../src/durable-agents-store.ts";
 import { createResumeJob } from "../src/jobs/resume.ts";
@@ -1770,6 +1771,8 @@ test("durable Docker history excludes detached backing machines from restore", a
 test.each([
   "detached backing",
   "explicit replay",
+  "stale daemon generation",
+  "revoked host issuer",
   "queued send",
   "ordinary retained stop",
   "full host",
@@ -1918,6 +1921,33 @@ test.each([
       expect((await lifecycle(a.sandboxId))?.status).toBe("stopped");
       return;
     }
+    if (scenario === "stale daemon generation" || scenario === "revoked host issuer") {
+      await queue.accept(caller, input);
+      const worker = randomUUID();
+      const job = (await jobs.claim("turn_dispatch", worker, 30, 1))!;
+      const claim = {
+        job,
+        canDispatch: async (tx?: Sql) => (await jobs.inspect(job, worker, tx)) === "dispatch",
+        handoffGeneration: (handoff: Parameters<typeof jobs.handoffGeneration>[2]) =>
+          jobs.handoffGeneration(job, worker, handoff),
+      };
+      expect(await admitClaimedAccountTurn(sql, claim)).toHaveProperty("entry");
+      const found = await createDockerSandboxService(sql).get(a.owner, a.sandboxId);
+      if (scenario === "stale daemon generation") found.generation = randomUUID();
+      else await sql.query("delete from members where user_id=$1", [a.actor.userId]);
+      try {
+        await expect(resume.wake(caller, found, requestId, claim)).rejects.toMatchObject({ code: "conflict" });
+      } finally {
+        await jobs.complete(job, worker, { status: "fail", reason: "resume_refused" });
+      }
+      expect(await lifecycle(a.sandboxId)).toMatchObject({ status: "stopped", lifecycle_generation: "1" });
+      expect((await sql.query("select 1 from jobs where kind='resume' and sandbox_id=$1", [a.sandboxId])).rows).toEqual(
+        [],
+      );
+      return;
+    }
+    if (scenario === "full host" || scenario === "explicit replay")
+      await sql.query("update credentials set max_agents=1 where id=$1", [a.credential]);
     if (scenario === "full host") {
       await sql.query(
         "update docker_hosts set machine_cpus=4,machine_memory_bytes=$2,available_cpus=0,available_memory_bytes=0 where id=$1",
@@ -1932,6 +1962,9 @@ test.each([
       expect((await sql.query("select 1 from jobs where kind='resume' and sandbox_id=$1", [a.sandboxId])).rows).toEqual(
         [],
       );
+      expect(
+        (await sql.query("select 1 from account_agent_reservations where sandbox_id=$1", [a.sandboxId])).rows,
+      ).toEqual([]);
       return;
     }
     let receipts: Promise<unknown> | undefined;
@@ -1948,6 +1981,21 @@ test.each([
       } finally {
         unsubscribe();
       }
+    }
+    if (scenario === "explicit replay") {
+      await expect(
+        controls.invoke(caller, "resume", { id: a.sandboxId, request_id: randomUUID() }),
+      ).rejects.toMatchObject({ code: "conflict" });
+      expect(
+        (await sql.query("select account_id from account_agent_reservations where sandbox_id=$1", [a.sandboxId])).rows,
+      ).toEqual([{ account_id: a.credential }]);
+      expect(
+        (
+          await sql.query("select 1 from docker_host_jobs where bound_sandbox_id=$1 and bound_operation='restore'", [
+            a.sandboxId,
+          ])
+        ).rows,
+      ).toEqual([]);
     }
     expect(await run("resume", resume.handler)).toBe("retry");
     if (scenario.startsWith("fused resume")) {
