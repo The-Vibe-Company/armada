@@ -4931,20 +4931,20 @@ test.each(Object.keys(creditKinds) as (keyof typeof creditKinds)[])(
   },
 );
 
-async function previousWriter(f: Fixture) {
-  const id = await borrow(f);
+async function previousWriter(f: Fixture, sandboxId = f.body.requestId, account?: string) {
+  const id = account ?? (await borrow(f));
   const { rows } = await sql.query<{ payload_enc: Uint8Array<ArrayBuffer> }>(
     "select payload_enc from jobs where sandbox_id=$1 and kind='launch'",
-    [f.body.requestId],
+    [sandboxId],
   );
   const manifest = JSON.parse(await decryptSecret(rows[0]!.payload_enc, key));
   manifest.credentialId = manifest.request.credentialId = id;
   await sql.query("update jobs set payload_enc=$2,request_digest=$3 where sandbox_id=$1 and kind='launch'", [
-    f.body.requestId,
+    sandboxId,
     await encryptSecret(JSON.stringify(manifest), key),
     dockerLaunchRequestHash(manifest.request),
   ]);
-  await sql.query("update sandboxes set credential_id=$1 where id=$2", [id, f.body.requestId]);
+  await sql.query("update sandboxes set credential_id=$1 where id=$2", [id, sandboxId]);
   return id;
 }
 
@@ -5073,3 +5073,65 @@ test.each(["starting", "deleted", "failed then deleted"])(
     );
   },
 );
+
+test.each(["unattempted", "stopped"])("two unstarted borrowers owe nothing through deletion (%s)", async (scenario) => {
+  const f = await fixture({ harness: "claude" });
+  const service = f.service(sql, true, 10000, officialImage, true);
+  const sandboxId = f.body.requestId;
+  await service.launch(f.caller, f.body);
+  const id = await previousWriter(f);
+  const stop = async () => {
+    const controls = createDockerSandboxControls(sql, key, { clock: f.clock, sendEnabled: true });
+    await controls.invoke(f.caller, "stop", { id: sandboxId });
+    expect(
+      (
+        await sql.query("select from_status,to_status from sandbox_transitions where sandbox_id=$1 order by id", [
+          sandboxId,
+        ])
+      ).rows,
+    ).toEqual([
+      { from_status: "starting", to_status: "stopping" },
+      { from_status: "stopping", to_status: "stopped" },
+    ]);
+  };
+  if (scenario === "unattempted") {
+    const jobs = createJobsStore(sql, key);
+    const worker = randomUUID();
+    const job = (await jobs.claim("launch", worker, 30, 1))!;
+    expect(job.sandbox_id).toBe(sandboxId);
+    expect(
+      await jobs.complete(job, worker, { status: "retry", after: new Date(0), unattempted: true, outcome: "retry" }),
+    ).toBe(true);
+    expect(
+      (
+        await sql.query("select state,attempts,lease_epoch::int from jobs where sandbox_id=$1 and kind='launch'", [
+          sandboxId,
+        ])
+      ).rows,
+    ).toEqual([{ state: "queued", attempts: 0, lease_epoch: 1 }]);
+  } else await stop();
+
+  const second = randomUUID();
+  const own = await seedCreditAccount(sql, key, f.admin.userId, "claude_oauth");
+  await service.launch(
+    { ...f.caller, userId: f.admin.userId, orgs: [{ orgId: f.admin.orgId, role: "admin" }] },
+    { ...f.body, requestId: second, credentialId: own },
+  );
+  await approveLaunchCredit(sql, f.actor.orgId, f.otherId, f.admin.userId, id, 2);
+  await previousWriter(f, second, id);
+  const before = await snapshotUsage(sql, id, 2, 25);
+  if (scenario === "unattempted") await stop();
+  await hosts.enqueueCleanup(f.actor, sandboxId, { requestId: randomUUID(), operation: "delete" });
+  await f.step();
+  expect((await sql.query("select status from sandboxes where id=$1", [sandboxId])).rows).toEqual([
+    { status: "deleted" },
+  ]);
+  const after = await snapshotUsage(sql, id, 2, 30);
+  expect(f.jobs.map((job) => (job as { operation: string }).operation)).toEqual(["delete"]);
+  expect(f.native).toHaveLength(0);
+  expect(
+    (await sql.query("select 1 from runtime_commands where sandbox_id in ($1,$2)", [sandboxId, second])).rows,
+  ).toEqual([]);
+  const zero = [{ used: 0 }, { used: 0 }];
+  expect([before, after]).toEqual([zero, zero]);
+});

@@ -160,8 +160,10 @@ test.each(borrowedCases)("approved borrowed %s %s launch refuses before admissio
 });
 
 async function admit(provider: "modal" | "boat", scenario: string) {
-  const f = await setup(provider, scenario === "direct" ? "direct" : "org");
+  const f = await setup(provider, scenario === "direct" || sharing.includes(scenario) ? "direct" : "org");
   const { db, userId, account } = f;
+  if (sharing.includes(scenario))
+    await db.query("update members set role='admin' where org_id=$1 and user_id=$2", [f.org, userId]);
   const response = await f.launch();
   const id = modalLaunchReceipt.parse(response).sandbox.id;
   const { rows } = await db.query(
@@ -213,6 +215,7 @@ async function queueContender(
   caller: Awaited<ReturnType<typeof setup>>["caller"],
   id: string,
   account: string,
+  afterMembership?: (tx: Sql) => Promise<void>,
 ) {
   const other = crypto.randomUUID();
   await sql.query(
@@ -239,7 +242,10 @@ async function queueContender(
   let held = true;
   const observed = traceTransactions(sql, async (tx, q, params, rows) => {
     if (!rows.length) return;
-    if (q.includes("for share of m")) order.push("member");
+    if (q.includes("for share of m")) {
+      order.push("member");
+      await afterMembership?.(tx);
+    }
 
     if (q.includes("as ticket_expiry")) order.push("ticket");
     if (held && q.includes("for share of c")) {
@@ -257,10 +263,11 @@ async function queueContender(
   return { observed, order };
 }
 
+const sharing = ["share before exchange", "share after membership"];
 const successes = ["direct", "org"];
 const denied = ["legacy", "version", "membership"];
 const interrupted = ["after create"];
-test.each([...successes, ...denied, ...interrupted, "at exchange"])(
+test.each([...successes, ...sharing, ...denied, ...interrupted, "at exchange"])(
   "ordinary Modal launch credit %s",
   async (scenario) => {
     const {
@@ -309,7 +316,15 @@ test.each([...successes, ...denied, ...interrupted, "at exchange"])(
     if (scenario === "version") await invalidate();
     if (scenario === "membership") await db.query("delete from members where org_id=$1 and user_id=$2", [org, userId]);
     const effects: string[] = [];
-    const contention = successes.includes(scenario) ? await queueContender(sql, caller, id, account.id) : undefined;
+    const share = async (tx: Sql) => {
+      const result = await tx.query("select public.share_model_account($1,$2,$3) as id", [userId, account.id, org]);
+      expect(result.rows).toEqual([{ id: account.id }]);
+      effects.push("share");
+    };
+    const contention =
+      successes.includes(scenario) || sharing.includes(scenario)
+        ? await queueContender(sql, caller, id, account.id, scenario === "share after membership" ? share : undefined)
+        : undefined;
     const statuses: number[] = [];
     const enrolments = createRuntimeEnrolments(sql, key);
     let tags: Record<string, string> = {};
@@ -338,9 +353,13 @@ test.each([...successes, ...denied, ...interrupted, "at exchange"])(
             effects.push("bootstrap");
             if (scenario === "at exchange") await invalidate();
             if (contention) {
+              if (scenario === "share before exchange") await share(sql);
               const response = await exchange(contention.observed, ticket);
               statuses.push(response!.status);
-              if (response!.ok) effects.push("enrolled");
+              if (response!.ok) {
+                effects.push("enrolled");
+                if (sharing.includes(scenario)) statuses.push((await exchange(sql, ticket))!.status);
+              }
               return 0;
             }
             await enrolments.enrol(ticket).then(
@@ -415,7 +434,7 @@ test.each([...successes, ...denied, ...interrupted, "at exchange"])(
       expect(await snapshotUsage(sql, prior!.id, prior!.version, 30)).toEqual([{ used: 0 }]);
     }
     if (contention) {
-      expect(statuses).toEqual([200]);
+      expect(statuses).toEqual(sharing.includes(scenario) ? [200, 401] : [200]);
       expect(contention.order).toEqual(["member", "account restored 0", "sandbox", "ticket", "consume"]);
       expect(
         (
@@ -425,7 +444,7 @@ test.each([...successes, ...denied, ...interrupted, "at exchange"])(
           )
         ).rows,
       ).toEqual([{ epoch: "1", consumed: true }]);
-      expect(effects).toEqual(["create", "bootstrap", "enrolled"]);
+      expect(effects).toEqual(["create", "bootstrap", ...(sharing.includes(scenario) ? ["share"] : []), "enrolled"]);
       expect(rows).toEqual([{ kind: "launch", state: "done" }]);
     } else if (scenario === "at exchange") expect(effects).toEqual(["create", "bootstrap", "denied"]);
     else expect(effects).toEqual(interrupted.includes(scenario) ? ["create"] : []);
