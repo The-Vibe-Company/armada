@@ -973,8 +973,8 @@ test.each(["lost reply", "cancelled", "lease lost", "changed", "advanced"])(
   },
 );
 
-test.each(["live", "archived", "pending", "cancelled"])(
-  "same-name presence cannot settle a %s volume request",
+test.each(["live", "archived", "pending", "during recovery", "cancelled"])(
+  "same-name presence cannot settle a volume request (%s)",
   async (scenario) => {
     const { f, prepare, storage, removed, context, step } = await alarmWake();
     const started = Promise.withResolvers<void>();
@@ -990,11 +990,24 @@ test.each(["live", "archived", "pending", "cancelled"])(
     });
     const late = run(launch, { ...context(launch), signal: controller.signal }).catch((error) => error);
     await started.promise;
-    if (scenario !== "pending") storage.add("fixture-volume");
+    if (scenario === "live" || scenario === "archived") storage.add("fixture-volume");
     if (scenario !== "live") await f.archiveAsOwner();
     controller.abort(Error("cancelled"));
     await f.db.query("update jobs set lease_until='-infinity' where id=$1", [launch.id]);
     const successor = (await f.claim("launch"))!;
+    if (scenario === "during recovery") {
+      const transaction = f.sql.transaction!.bind(f.sql);
+      f.sql.transaction = async (work) => {
+        const result = await transaction(work);
+        release.resolve();
+        await late;
+        return result;
+      };
+    }
+    if (scenario === "cancelled") {
+      release.resolve();
+      expect(await late).toBe(controller.signal.reason);
+    }
     try {
       const pending = await run(successor);
       expect(pending).toMatchObject({ status: "retry", outcome: "modal_launch_reconciling" });
@@ -1005,13 +1018,27 @@ test.each(["live", "archived", "pending", "cancelled"])(
       release.resolve();
       expect(await late).toBe(controller.signal.reason);
     }
+    if (scenario === "cancelled") storage.add("fixture-volume");
     expect(storage.has("fixture-volume")).toBe(true);
     if (scenario === "live") await f.archiveAsOwner();
     await f.db.query("update jobs set deadline_at='-infinity',run_after='-infinity' where id=$1", [launch.id]);
     const expired = (await f.claim("launch"))!;
     const held = await run(expired);
     expect(held).toMatchObject({ status: "retry", outcome: "modal_volume_settlement_required" });
-    expect(await f.jobs.complete(expired, f.owner, held)).toBe(true);
+    if (scenario === "pending") {
+      const transaction = f.sql.transaction!.bind(f.sql);
+      f.sql.transaction = async (work) => {
+        await transaction(work);
+        throw Error("Lost operator handoff reply");
+      };
+      await expect(f.jobs.complete(expired, f.owner, held)).rejects.toThrow("Lost operator handoff reply");
+      f.sql.transaction = transaction;
+      expect(await f.jobs.complete(expired, f.owner, held)).toBe(false);
+      expect(await f.claim("launch")).toBeUndefined();
+      expect((await f.db.query("select last_error from durable_agents")).rows[0]).toMatchObject({
+        last_error: expect.stringContaining("Operator cleanup required"),
+      });
+    } else expect(await f.jobs.complete(expired, f.owner, held)).toBe(true);
     expect(await f.claim("delete")).toBeUndefined();
     expect((await f.read()).activeSandboxId).toBe(launch.sandbox_id);
     expect(calls).toEqual(["lookup", "volume"]);
@@ -1019,6 +1046,32 @@ test.each(["live", "archived", "pending", "cancelled"])(
     expect(removed).toEqual([]);
   },
 );
+
+test("generic absence after issuance keeps responsibility and a changed receipt blocks operator handoff", async () => {
+  const { f, prepare, diagnostic } = await alarmWake();
+  const { launch, run, effects } = await prepare(async (point) => {
+    if (point === "volume") throw new NotFoundError("Unconfirmed create");
+  });
+  await expect(run(launch)).rejects.toThrow("Unconfirmed create");
+  await f.db.query("update jobs set lease_until='-infinity',deadline_at='-infinity' where id=$1", [launch.id]);
+  const next = (await f.claim("launch"))!;
+  const held = await run(next);
+  expect(held).toMatchObject({ status: "retry", outcome: "modal_volume_settlement_required" });
+  await f.db.query("update jobs set outcome=jsonb_set(outcome,'{modal_machine,entry,revision}','2') where id=$1", [
+    launch.id,
+  ]);
+  await expect(f.jobs.complete(next, f.owner, held)).rejects.toThrow("attachment changed");
+  expect(await diagnostic()).toBeNull();
+  expect(
+    (
+      await f.db.query(`select state,outcome#>>'{modal_machine,entry,revision}' as revision from jobs where id=$1`, [
+        launch.id,
+      ])
+    ).rows,
+  ).toEqual([{ state: "leased", revision: "2" }]);
+  expect((await f.read()).activeSandboxId).toBe(launch.sandbox_id);
+  expect(effects).toEqual([]);
+});
 
 test.each(["unknown", "legacy"])("exhausted %s volume request parks launch and wake", async (scenario) => {
   const { f, prepare, storage, removed, diagnostic } = scenario === "legacy" ? await retainedWake() : await alarmWake();
@@ -1036,9 +1089,17 @@ test.each(["unknown", "legacy"])("exhausted %s volume request parks launch and w
       original.create({ ...allocation, sandboxId: launch.sandbox_id!, generation: Number(launch.generation) }),
     ).rejects.toThrow("Uncertain volume result");
     expect(storage.has("fixture-volume")).toBe(true);
+    await f.db.query("update jobs set lease_until='-infinity' where id=$1", [launch.id]);
+    const prior = (await f.claim("launch"))!;
+    const pending = await run(prior);
+    expect(pending).toMatchObject({ status: "retry", outcome: "modal_launch_reconciling" });
+    expect(await f.jobs.complete(prior, f.owner, pending)).toBe(true);
     await f.archiveAsOwner();
   } else await expect(run(launch)).rejects.toThrow("Uncertain volume result");
-  await f.db.query("update jobs set lease_until='-infinity',attempts=max_attempts where id=$1", [launch.id]);
+  await f.db.query(
+    "update jobs set lease_until=case when state='leased' then '-infinity'::timestamptz end,run_after='-infinity',attempts=max_attempts where id=$1",
+    [launch.id],
+  );
   if (scenario === "legacy") await f.db.query("update jobs set deadline_at='-infinity' where id=$1", [launch.id]);
   const runner = createJobsRunner(f.jobs, { launch: createLaunchJob(resolver) }, undefined, () => () => {});
   const signal = new AbortController().signal;
@@ -1057,7 +1118,12 @@ test.each(["unknown", "legacy"])("exhausted %s volume request parks launch and w
     { state: "queued", attempts: 4, parked: true, result: "modal_volume_settlement_required", volume: "provisioning" },
   ]);
   expect(await runner.reconcileOne(signal)).toBe(false);
-  if (scenario === "unknown") await f.archiveAsOwner();
+  if (scenario === "unknown") {
+    const liveWake = (await f.claim(DURABLE_WAKE))!;
+    expect(await f.jobs.complete(liveWake, f.owner, await f.run(liveWake))).toBe(true);
+    expect(await f.claim(DURABLE_WAKE)).toBeUndefined();
+    await f.archiveAsOwner();
+  }
   for (let i = 0; i < 2; i++) {
     const wake = await f.claim(DURABLE_WAKE);
     if (wake) expect(await f.jobs.complete(wake, f.owner, await f.run(wake))).toBe(true);
