@@ -99,10 +99,22 @@ export const TURN_RECOVERY_ELIGIBLE = `(not ${unresolvedResume("s")} and q.dispa
   and ((${RUNTIME_LANE} and ${RUNTIME_REQUEST_EVIDENCE})
     or (s.lifecycle_generation=q.dispatch_generation and s.activity_lease_id is null
       and not coalesce(${RUNTIME_REQUEST_EVIDENCE},false))))`;
-export const UNSETTLED_TASK = `s.task_prompt_id is not null
+export const UNSETTLED_TASK = `(s.task_prompt_id is not null
   and (s.status='running' or (s.status='ready' and ${RUNTIME_LANE} and (s.provider<>'docker' or ${deferredDockerLaunch("s")})))
   and not exists(select 1 from public.runtime_idle_turns t
-    where t.sandbox_id=s.id and t.prompt_id=s.task_prompt_id and t.settled)`;
+    where t.sandbox_id=s.id and t.prompt_id=s.task_prompt_id and t.settled))
+  or (s.status in ('ready','running') and ${RUNTIME_LANE} and exists(
+    select 1 from public.account_turn_queue prior
+    join public.runtime_enrolments e on e.sandbox_id=prior.sandbox_id and e.lifecycle_generation=prior.dispatch_generation
+    join public.runtime_commands c on c.sandbox_id=e.sandbox_id and c.epoch=e.epoch
+      and c.request_id in ('follow_'||prior.request_id::text,'docker_prompt_'||prior.request_id::text)
+    where prior.sandbox_id=s.id and prior.dispatch_generation=s.lifecycle_generation
+      and prior.account_id=s.credential_id and prior.credential_version=s.credential_version
+      and prior.org_id=s.org_id and prior.owner_id=s.owner_id
+      and (prior.state='failed' or (prior.state='admitted' and c.result_enc is not null
+        and c.accepted_prompt_id::text=prior.native_prompt_id and not exists(
+          select 1 from public.runtime_idle_turns idle
+          where idle.sandbox_id=s.id and idle.prompt_id=prior.native_prompt_id and idle.settled)))))`;
 
 export const NATIVE_DISPATCH_UNCERTAIN = `(not coalesce(${RUNTIME_LANE},false)
   and (s.lifecycle_generation is distinct from q.dispatch_generation

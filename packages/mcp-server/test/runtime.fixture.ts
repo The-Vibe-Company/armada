@@ -69,7 +69,12 @@ export async function runtimeFixture(
   harness: Harness = "codex",
   idle = false,
   commandGrantExpiresAt?: number,
-  placement?: { goldenId: string; providerSandboxId: string; lifecycleGeneration?: number },
+  placement?: {
+    goldenId: string;
+    providerSandboxId: string;
+    lifecycleGeneration?: number;
+    exclusiveNativeAuth?: boolean;
+  },
 ) {
   await using setup = new AsyncDisposableStack();
   const { db, people } = fixture ?? (await database());
@@ -143,6 +148,7 @@ export async function runtimeFixture(
   );
   const starts: (string | undefined)[] = [];
   const mcpSnapshots: (import("@armada/agent-runtime").McpConfiguration | undefined)[] = [];
+  let dropped: (() => Promise<unknown>) | undefined;
   let dropReplyFor: RunnerRequest["op"] | undefined;
   let eventsBeforePromptReply = false;
   let lost = false,
@@ -201,6 +207,7 @@ export async function runtimeFixture(
       journal.sanitize();
     },
     {
+      exclusiveNativeAuth: placement?.exclusiveNativeAuth ?? false,
       configureGitHub: (value) =>
         githubConfiguration
           ? githubConfiguration(value)
@@ -238,6 +245,13 @@ export async function runtimeFixture(
       }
       if (dropReplyFor === command.op) {
         dropReplyFor = undefined;
+        dropped = () =>
+          bridge.complete(active.runtimeToken, active.epoch, {
+            epoch: active.epoch,
+            requestId: command.requestId,
+            status: reply.status,
+            body: responseBody,
+          });
         throw Error("Guest reply lost before completion");
       }
       const replyAuthority: typeof authority = {
@@ -427,6 +441,10 @@ export async function runtimeFixture(
     },
     deliverPromptEventsBeforeReply() {
       eventsBeforePromptReply = true;
+    },
+    deliverDroppedReply() {
+      if (!dropped) throw Error("Missing dropped reply");
+      return dropped();
     },
     dropReplyOnce(op: RunnerRequest["op"]) {
       dropReplyFor = op;
