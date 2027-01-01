@@ -273,7 +273,7 @@ export function SandboxChat(props: Props) {
   const currentHistory = useRef<ChatHistory>(initialCache?.history ?? initialChatHistory);
   const { events, loaded, olderCursor } = history;
   const cachedStatus =
-    initialStatus === "stopped" && initialCache && isActiveStatus(initialCache.status) ? undefined : initialCache;
+    !isActiveStatus(initialStatus) && initialCache && isActiveStatus(initialCache.status) ? undefined : initialCache;
   const [status, setStatus] = useState<SandboxStatus>(() => cachedStatus?.status ?? initialStatus);
   const [statusMessage, setStatusMessage] = useState<string | null>(() => cachedStatus?.statusMessage ?? null);
   const [hasLiveStatus, setHasLiveStatus] = useState(() => cachedStatus?.hasLiveStatus ?? false);

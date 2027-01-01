@@ -1,6 +1,7 @@
 import { afterEach, expect, mock, setSystemTime, spyOn, test } from "bun:test";
 import { MODEL_CATALOG, modelRateLimit, promptFailureReason, turnModelEvidence } from "@armada/core";
 import { type SandboxStatus, sandboxOperations } from "@armada/core/contract";
+import { SANDBOX_STATUSES } from "@armada/core/sandbox-statuses";
 import { AppRouterContext, type AppRouterInstance } from "next/dist/shared/lib/app-router-context.shared-runtime";
 import { PathnameContext, SearchParamsContext } from "next/dist/shared/lib/hooks-client-context.shared-runtime";
 import { useContext, useEffect } from "react";
@@ -27,7 +28,7 @@ import * as sandboxesData from "@/lib/data/sandboxes";
 import * as selectedOrg from "@/lib/data/selected-org";
 import * as viewer from "@/lib/data/viewer";
 import * as env from "@/lib/env";
-import type { ChatEvent } from "@/lib/events";
+import { type ChatEvent, isSandboxStatus } from "@/lib/events";
 import { LIVE_FLEET_CHANGE_EVENT, LIVE_FLEET_REFRESH_EVENT, type LiveSandboxes } from "@/lib/live-sandbox-view";
 import type { SandboxListMetadata } from "@/lib/sandbox-access";
 import * as supabase from "@/lib/supabase/server";
@@ -657,7 +658,7 @@ function mountChat(
 
 function chatTree(
   sandboxId: string,
-  initialStatus: "ready" | "running" | "stopped",
+  initialStatus: SandboxStatus["status"],
   routerOverride: AppRouterInstance,
   currentConversation: string | null = "c1",
   harness: "claude" | "codex" = "claude",
@@ -1278,8 +1279,11 @@ test.each([
   ["rate limit", "explicit null"],
   ["rate limit", "SSE expiry"],
   ["rate limit", "SSE stop"],
+  ["rate limit", "SSE failed"],
+  ["rate limit", "SSE deleted"],
   ["rate limit", "buffered cache remount"],
-] as const)("Dialout keeps %s after an unrelated lost send until %s", async (diagnostic, change) => {
+  ...SANDBOX_STATUSES.map((status) => ["rate limit", status] as const),
+] as const)("Dialout %s after an unrelated lost send (%s)", async (diagnostic, change) => {
   const { read, receipt, live, targets, cursors } = dockerReads();
   const promptId = "44444444-4444-4444-8444-444444444444";
   const rate = diagnostic === "rate limit";
@@ -1368,22 +1372,26 @@ test.each([
     expect(targets.filter(Boolean)).toEqual([lost]);
     const before = JSON.stringify(renderer.toJSON());
     expect(before).toContain(notice);
-    if (change === "SSE stop") {
+    if (change === "SSE stop" || change === "SSE failed" || change === "SSE deleted") {
       setSystemTime(new Date(5000));
-      for (const [id, status] of [
-        ["1", "stopping"],
-        ["2", "stopped"],
-      ] as const) {
+      const terminal = change === "SSE stop" ? "stopped" : change === "SSE failed" ? "failed" : "deleted";
+      const statuses = terminal === "stopped" ? ["stopping", terminal] : [terminal];
+      for (const [index, status] of statuses.entries()) {
         await act(async () => {
           streams[0]!.onmessage!({
-            lastEventId: id,
-            data: JSON.stringify({ sandboxId: replaySandbox, kind: "transition", status, statusReason: "expired" }),
+            lastEventId: String(index + 1),
+            data: JSON.stringify({
+              sandboxId: replaySandbox,
+              kind: "transition",
+              status,
+              statusReason: terminal === "stopped" ? "expired" : null,
+            }),
           });
         });
       }
       expect(targets).toEqual([undefined, undefined, lost]);
       expect(cursors).toHaveLength(3);
-      expect(getChatCache("org-1", replaySandbox)?.status).toBe("stopped");
+      expect(getChatCache("org-1", replaySandbox)?.status).toBe(terminal);
       expect(renderer.root.findAllByProps({ title: "Interrupt · Esc" })).toHaveLength(0);
       expect(JSON.stringify(renderer.toJSON())).not.toContain(notice);
       expect(getChatCache("org-1", replaySandbox)?.turnModel?.rateLimit).toBeNull();
@@ -1414,15 +1422,29 @@ test.each([
       ).toBe(true);
       return;
     }
-    if (change === "buffered cache remount") {
-      expect(before).toContain("Buffered output");
+    if (change === "buffered cache remount" || isSandboxStatus(change)) {
+      if (change === "buffered cache remount") expect(before).toContain("Buffered output");
+      const status = change === "buffered cache remount" ? "ready" : change;
+      const inactive = status === "stopped" || status === "failed" || status === "deleted";
+      expect(getChatCache("org-1", replaySandbox)?.turnModel?.rateLimit?.waiting).toBe(true);
       await act(async () => renderer.unmount());
-      installDom(async () => new Promise<Response>(() => {}));
-      await act(async () => {
-        renderer = mountChat(replaySandbox, "ready");
+      let reads = 0;
+      installDom(async () => {
+        reads++;
+        return new Promise<Response>(() => {});
       });
-      expect(JSON.stringify(renderer.toJSON())).toContain("Buffered output");
-      expect(JSON.stringify(renderer.toJSON())).toContain(notice);
+      await act(async () => {
+        renderer = create(chatTree(replaySandbox, status, router));
+      });
+      expect(reads).toBe(1);
+      const page = JSON.stringify(renderer.toJSON());
+      if (change === "buffered cache remount") expect(page).toContain("Buffered output");
+      const cached = getChatCache("org-1", replaySandbox);
+      expect(cached?.status).toBe(inactive ? status : "running");
+      expect(page.includes(notice)).toBe(!inactive);
+      expect(renderer.root.findAllByProps({ title: "Interrupt · Esc" }).length > 0).toBe(!inactive);
+      if (inactive) expect(cached?.turnModel?.rateLimit).toBeNull();
+      else expect(cached?.turnModel?.rateLimit?.waiting).toBe(true);
       return;
     }
     if (change === "terminal") live.prompt = { ...current, state: "finished" };
@@ -1448,11 +1470,12 @@ test.each([
   }
 });
 
-test.each(["active", "expired", "progress", "cached stop", "initial stop", "prop stop"] as const)(
+test.each(["active", "expired", "progress", "cached stop", "queued wake", "stopped", "failed", "deleted"] as const)(
   "SandboxChat checks a warm chat wait (%s)",
   async (scenario) => {
     const promptId = "current";
-    const events: ChatEvent[] = [waitEvent(promptId)];
+    const queued = scenario === "queued wake";
+    const events: ChatEvent[] = queued ? [] : [waitEvent(promptId)];
     if (scenario === "progress") events.push(replyEvent(promptId, 1000));
     setChatCache("org-1", replaySandbox, {
       history: { events, cursor: `ar1_${replaySandbox}_1`, olderCursor: null, loaded: true },
@@ -1460,7 +1483,12 @@ test.each(["active", "expired", "progress", "cached stop", "initial stop", "prop
       statusMessage: null,
       hasLiveStatus: true,
       idlePaused: false,
-      turnModel: { promptId, state: "running", conversationId: "c1", rateLimit: activeWait(promptId) },
+      turnModel: {
+        promptId,
+        state: queued ? "queued" : "running",
+        conversationId: "c1",
+        rateLimit: queued ? null : activeWait(promptId),
+      },
       updatedAt: 2000,
     });
     installDom(async () => new Promise<Response>(() => {}));
@@ -1468,18 +1496,23 @@ test.each(["active", "expired", "progress", "cached stop", "initial stop", "prop
     try {
       setSystemTime(new Date(scenario === "expired" ? 21000 : 3000));
       await act(async () => {
-        renderer = create(chatTree(replaySandbox, scenario === "initial stop" ? "stopped" : "ready", router));
+        renderer = create(chatTree(replaySandbox, queued ? "stopped" : "ready", router));
       });
-      if (scenario === "prop stop") {
+      if (isSandboxStatus(scenario)) {
         expect(JSON.stringify(renderer.toJSON())).toContain("Rate limited by the model provider");
-        await act(async () => renderer.update(chatTree(replaySandbox, "stopped", router)));
+        await act(async () => renderer.update(chatTree(replaySandbox, scenario, router)));
       }
+      const inactive = queued || scenario === "cached stop" || isSandboxStatus(scenario);
       const page = JSON.stringify(renderer.toJSON());
       expect(page.includes("Rate limited by the model provider")).toBe(scenario === "active");
       expect(
         renderer.root.findAllByType("button").some(({ props }) => props.title === "Interrupt · Esc" && !props.disabled),
-      ).toBe(!scenario.endsWith("stop"));
-      if (scenario.endsWith("stop")) expect(getChatCache("org-1", replaySandbox)?.turnModel?.rateLimit).toBeNull();
+      ).toBe(!inactive);
+      if (inactive) expect(getChatCache("org-1", replaySandbox)?.turnModel?.rateLimit).toBeNull();
+      if (queued) {
+        expect(getChatCache("org-1", replaySandbox)?.turnModel?.state).toBe("queued");
+        expect(renderer.root.findByType("header").findAllByProps({ "data-pulse": true })).toHaveLength(1);
+      }
       if (scenario === "active") expect(page).toContain("retrying in 18 s");
     } finally {
       setSystemTime();
