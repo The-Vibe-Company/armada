@@ -8,7 +8,7 @@ import {
   encryptSecret,
   failureDiagnostic,
 } from "@armada/core/server";
-import { checkAccountLimits } from "../src/account-capacity.ts";
+import { AccountCapacityRefusal, admitAccountCapacity, checkAccountLimits } from "../src/account-capacity.ts";
 import { createTurnDispatchJob } from "../src/account-turn-dispatch.ts";
 import { createTurnExecutor } from "../src/account-turn-execute.ts";
 import { createAccountTurnQueue } from "../src/account-turn-queue.ts";
@@ -571,7 +571,13 @@ test("one durable conversation survives lost responses and admits only exact ret
   expect((await commands.next(session.runtimeToken, session.epoch)).command).toBeNull();
 });
 
-async function finishPrompt(f: Fixture, session: Awaited<ReturnType<typeof ready>>, promptId: string, text: string) {
+async function finishPrompt(
+  f: Fixture,
+  session: Awaited<ReturnType<typeof ready>>,
+  promptId: string,
+  text: string,
+  sequence = 1,
+) {
   const response = await createRuntimeEvents(authority, key).route(
     new Request("https://armada.example/api/runtime/events", {
       method: "POST",
@@ -581,9 +587,9 @@ async function finishPrompt(f: Fixture, session: Awaited<ReturnType<typeof ready
         generation: session.epoch,
         events: [
           {
-            sequence: 1,
+            sequence,
             event: {
-              id: "final",
+              id: `final-${sequence}`,
               at: 1,
               kind: "prompt",
               promptId,
@@ -687,6 +693,96 @@ test.each(takeoverModes)("Docker takeover charges through idle with %s", async (
   expect(await counts()).toMatchObject({ slots: 0, working: 0, model: 0, status: "ready" });
   await compete();
 });
+
+test.each(["account_full", "model_full"])(
+  "a pending Docker successor keeps its own reservation through predecessor idle with %s",
+  async (reason) => {
+    const f = await fixture();
+    const session = await ready(f);
+    const { id, model } = f.sandbox;
+    const { orgId, userId } = f.actor;
+    const caller = { userId, via: "service" as const, orgs: [{ orgId, role: "member" as const }] };
+    const queue = createAccountTurnQueue(sql, key);
+    const conversationId = randomUUID();
+    const initial = { requestId: randomUUID(), text: "start" };
+    const first = { promptId: randomUUID(), conversationId, status: "running" as const };
+    await service.prompt(f.actor, id, initial);
+    await complete(session, first);
+    expect(await service.prompt(f.actor, id, initial)).toMatchObject({ state: "admitted" });
+    await finishPrompt(f, session, first.promptId, initial.text);
+    const a = { id, request_id: randomUUID(), prompt: "predecessor" };
+    const b = { id, request_id: randomUUID(), prompt: "successor" };
+    const predecessor = { ...first, promptId: randomUUID() };
+    const successor = { ...first, promptId: randomUUID() };
+    const counts = async () =>
+      (
+        await sql.query(
+          `select
+    (select count(*)::int from account_agent_reservations where sandbox_id=$1) as slots,
+    ${accountWorkingCountSql("$2")}::int as working,
+    ${accountWorkingCountSql("$2", "null::uuid", "$3")}::int as model`,
+          [id, f.credentialId, model],
+        )
+      ).rows[0];
+    const evidence: unknown[] = [];
+    const dispatches: string[] = [];
+    const runner = createJobsRunner(createJobsStore(sql, key), {
+      turn_dispatch: createTurnDispatchJob(sql, key, async (_caller, turn) => {
+        const input = { requestId: turn.request_id!, text: turn.prompt, conversationId };
+        dispatches.push(input.requestId);
+        const pending = await service.prompt(f.actor, id, input);
+        if (input.requestId === a.request_id) {
+          await complete(session, predecessor);
+          await sql.query("update jobs set lease_until='-infinity' where sandbox_id=$1 and kind='turn_dispatch'", [id]);
+          throw Error("lost final attempt");
+        }
+        evidence.push(pending, await counts());
+        await finishPrompt(f, session, predecessor.promptId, a.prompt, 2);
+        evidence.push(await counts());
+        try {
+          await sql.transaction!((tx) => admitAccountCapacity(tx, f.credentialId, randomUUID(), model));
+          evidence.push("admitted");
+        } catch (error) {
+          if (!(error instanceof AccountCapacityRefusal)) throw error;
+          evidence.push(error.reason);
+        }
+        const command = await complete(session, successor);
+        evidence.push(command.requestId, await counts());
+        const published = await service.prompt(f.actor, id, input);
+        if (published.state !== "admitted") throw Error("Expected successor receipt");
+        return { id, requestId: input.requestId, ...published.receipt };
+      }),
+    });
+    const run = async () => {
+      expect(await runner.reconcileOne(new AbortController().signal)).toBe(true);
+      await runner.drain();
+    };
+    await queue.accept(caller, a);
+    await sql.query("update jobs set attempts=max_attempts-1 where sandbox_id=$1 and kind='turn_dispatch'", [id]);
+    await run();
+    await sql.query("update account_turn_queue set dispatch_until='-infinity' where sandbox_id=$1", [id]);
+    await run();
+    expect(await queue.status(caller, id, a.request_id)).toEqual({ nativePromptId: predecessor.promptId });
+    expect((await sql.query("select task_prompt_id from sandboxes where id=$1", [id])).rows).toEqual([
+      { task_prompt_id: null },
+    ]);
+    expect(await counts()).toEqual({ slots: 0, working: 1, model: 1 });
+    await sql.query("update credentials set max_agents=$2,model_limits=$3 where id=$1", [
+      f.credentialId,
+      reason === "account_full" ? 1 : null,
+      JSON.stringify(reason === "model_full" ? { [model]: 1 } : {}),
+    ]);
+    await queue.accept(caller, b);
+    await run();
+    const held = { slots: 1, working: 1, model: 1 };
+    expect(dispatches).toEqual([a.request_id, b.request_id]);
+    expect(evidence).toEqual([{ state: "pending" }, held, held, reason, `docker_prompt_${b.request_id}`, held]);
+    expect(await queue.status(caller, id, b.request_id)).toEqual({ nativePromptId: successor.promptId });
+    expect(await counts()).toEqual({ slots: 0, working: 1, model: 1 });
+    await finishPrompt(f, session, successor.promptId, b.prompt, 3);
+    expect(await counts()).toEqual({ slots: 0, working: 0, model: 0 });
+  },
+);
 
 test("a Docker receipt arriving after its terminal event does not reopen the turn", async () => {
   const f = await fixture();
