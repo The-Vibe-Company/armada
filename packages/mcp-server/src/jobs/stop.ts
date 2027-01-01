@@ -6,7 +6,13 @@ import { createDockerHostStore, DockerHostDenied } from "../docker-host-store.ts
 import { DockerMachinePending } from "../docker-machine-adapter.ts";
 import { createDockerOutputReader } from "../docker-outputs.ts";
 import { durableChildCompleted } from "../durable-agents-children.ts";
-import { assertStopSettlement, resolveStopBinding, type StopBinding, sameStopTarget } from "../machine-binding.ts";
+import {
+  assertStopSettlement,
+  resolveStopBinding,
+  resolveStopClaim,
+  type StopBinding,
+  sameStopTarget,
+} from "../machine-binding.ts";
 import { scopedRuntimeSql } from "../runtime-enrolment.ts";
 import { holdModalStop, recordDockerCleanupReceipt, settleModalStop, transitionSandbox } from "../sandbox-lifecycle.ts";
 import { enqueueStopOutput, type StagedOutput, stageStopOutputs } from "../sandbox-outputs.ts";
@@ -509,8 +515,9 @@ export function createStopJob(
     concurrency: 32,
     async run(job, context) {
       context.signal.throwIfAborted();
-      const binding = await resolveStopBinding(sql, job, key);
+      const binding = await resolveStopClaim(sql, job, key);
       context.signal.throwIfAborted();
+      if (binding === "disputed") return { status: "retry", after: new Date(now() + 30_000) };
       if (!binding) return { status: "fail", reason: "stop_target_changed" };
       if (!binding.host) {
         if ((!binding.actor || binding.ordinaryModal) && job.payload !== null)

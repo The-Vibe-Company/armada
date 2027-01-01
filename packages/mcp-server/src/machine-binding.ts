@@ -399,7 +399,12 @@ export interface StopBinding
 }
 
 // WARNING: A stop must still resolve after model account rotation, TTL or dispatch expiry.
-export function resolveStopBinding(sql: Sql, job: Job, key: string) {
+export async function resolveStopBinding(sql: Sql, job: Job, key: string) {
+  const binding = await resolveStopClaim(sql, job, key);
+  return binding === "disputed" ? undefined : binding;
+}
+
+export function resolveStopClaim(sql: Sql, job: Job, key: string) {
   return readStopBinding(sql, job, key, false);
 }
 
@@ -453,6 +458,7 @@ export async function assertStopSettlement(tx: Sql, job: Job, binding: StopBindi
   const current = await readStopBinding(tx, job, key, true);
   if (
     !current ||
+    current === "disputed" ||
     !sameStopTarget(binding, current) ||
     (!binding.ordinaryModal && binding.allocation && !current.allocation?.stopped)
   )
@@ -480,6 +486,11 @@ async function readStopBinding(sql: Sql, job: Job, key: string, settling: boolea
     expiry_reported: boolean;
     expiry_request: string | null;
     ordinary_modal: boolean;
+    staged: boolean;
+    contradictory: boolean;
+    request_key: string | null;
+    runtime_binding: string | null;
+    source_attached: boolean;
     dedicated_modal: boolean;
     actor_token_hash: string;
     plan: Uint8Array<ArrayBuffer> | null;
@@ -493,6 +504,18 @@ async function readStopBinding(sql: Sql, job: Job, key: string, settling: boolea
          j.idem_key::jsonb=jsonb_build_array('internal',s.org_id,'stop',s.id,j.generation,'actor:'||a.id) as dedicated_modal,
        j.request_owner_id is null and j.payload_enc is null and
          j.idem_key::jsonb=jsonb_build_array('internal',s.org_id,'stop',s.id,j.generation,'modal-stop') as ordinary_modal,
+       j.outcome ? 'output' or j.outcome->'modal_capture_complete'='true'::jsonb as staged,
+       (exists(select 1 from public.jobs other where other.sandbox_id=s.id and other.kind='launch'
+         and other.outcome#>'{modal_machine,entry,durableVolume}' is not null and other.id is distinct from l.id)
+       or exists(select 1 from (values (mm.record->'runtimeEvidence'),(mm.record->'processBaseline'),
+         (mm.record->'runtimeCheckpoint')) proof(entry)
+         where entry->'generation'=mm.record->'generation' and entry->>'physicalId'<>''
+           and entry->>'physicalId'<>mm.record->>'physicalId')) as contradictory,
+       mm.request_key,l.outcome#>>'{modal_machine,entry,runtimeBinding}' as runtime_binding,
+       a.golden_id=s.golden_id or (a.golden_id is null and exists(
+         select 1 from public.launch_template_revisions r join public.launch_templates t on t.id=r.template_id
+         where t.org_id=s.org_id and t.id=a.template_id and r.revision=a.template_revision
+           and r.definition->>'goldenId'=s.golden_id::text)) as source_attached,
        a.actor_token_hash,l.payload_enc as plan,snap.snapshot_id as snapshot,
        g.modal_app_id as app_id,g.modal_environment as environment,g.modal_workspace as workspace,
        case when a.id is not null then jsonb_build_object('id',a.id,'generation',d.generation,
@@ -534,7 +557,9 @@ async function readStopBinding(sql: Sql, job: Job, key: string, settling: boolea
        and l.outcome#>>'{modal_machine,entry,machineId}'=s.provider_sandbox_id
        and l.outcome#>>'{modal_machine,entry,durableVolume}'='ready'
        and l.outcome#>>'{modal_machine,entry,operation}'='create'
-       and l.outcome#>>'{modal_machine,entry,phase}' in ('allocated','stopping','stopped')
+       and ((l.outcome#>>'{modal_machine,entry,phase}'='allocated' and l.outcome#>'{modal_machine,entry,retain}' is null)
+         or (l.outcome#>>'{modal_machine,entry,phase}' in ('stopping','stopped')
+           and l.outcome#>'{modal_machine,entry,retain}'='false'::jsonb))
        and l.generation=1 and l.request_digest=s.id::text
        and not exists(select 1 from public.jobs duplicate
          where duplicate.kind='launch' and duplicate.sandbox_id=s.id and duplicate.id<>l.id)
@@ -542,37 +567,43 @@ async function readStopBinding(sql: Sql, job: Job, key: string, settling: boolea
          or l.outcome#>>'{modal_machine,entry,durableVolumeMountPath}'=a.state_dir)
      left join public.sandbox_source_snapshots snap on l.id is not null and snap.sandbox_id=s.id
      left join public.goldens g on l.id is not null and g.id=s.golden_id and g.org_id=s.org_id and g.provider=s.provider
-     left join lateral (select id,record from public.modal_machines where s.runtime_transport='dialout'
+     left join lateral (select id,request_key,record from public.modal_machines where s.runtime_transport='dialout'
        and id=s.provider_sandbox_id and org_id=s.org_id and owner_id=s.owner_id
        ${settling ? "for share nowait" : ""}) mm on true
      where j.id=$1 and j.kind='stop' and j.sandbox_id=$2 and j.generation=$3 and j.lease_epoch=$5
        and j.lease_owner is not distinct from $4 and ${settling ? "j.state<>'leased'" : "j.state='leased' and j.lease_until>clock_timestamp()"}
-       and s.provider_sandbox_id is not null and s.deleted_at is null and (d.actor_id is null or a.id is not null)
-       and not exists(select 1 from public.jobs other where other.sandbox_id=s.id and other.kind='launch'
-         and other.outcome#>'{modal_machine,entry,durableVolume}' is not null and other.id is distinct from l.id)
-       and not exists(select 1 from (values (mm.record->'runtimeEvidence'),(mm.record->'processBaseline'),
-         (mm.record->'runtimeCheckpoint')) proof(entry)
-         where entry->'generation'=mm.record->'generation' and entry->>'physicalId'<>''
-           and entry->>'physicalId'<>mm.record->>'physicalId')`,
+       and s.provider_sandbox_id is not null and s.deleted_at is null and (d.actor_id is null or a.id is not null)`,
     [job.id, sandboxId, generation, settling ? null : owner, job.lease_epoch],
   );
   const [row] = rows;
   if (rows.length !== 1 || !row || !isSandboxPlacementProvider(row.provider)) return;
+  if (row.actor && !row.docker_host_id && !row.actor.attached) return;
+  const disputed = row.ordinary_modal && row.physical && row.staged ? "disputed" : undefined;
+  if (
+    row.contradictory ||
+    (row.physical &&
+      row.journal &&
+      (row.physical.machineId !== row.journal.machineId || row.physical.generation !== row.journal.generation))
+  )
+    return disputed;
   if (row.actor && !row.docker_host_id) {
     const { actor, allocation, journal } = row;
     if (
       (!row.ordinary_modal && !row.dedicated_modal) ||
       !allocation?.key ||
       !row.plan ||
-      !actor.attached ||
+      !row.source_attached ||
+      (journal && row.request_key !== sandboxId) ||
+      ((row.ordinary_modal || row.runtime_binding !== null) &&
+        row.runtime_binding !== hash(JSON.stringify(allocation.id))) ||
       (row.ordinary_modal && !journal) ||
       (journal && (journal.machineId !== row.provider_sandbox_id || journal.generation !== allocation.generation))
     )
-      return;
+      return disputed;
     const parsed = modalLaunchPayload.safeParse(JSON.parse(await decryptSecret(row.plan, key)));
-    if (!parsed.success) return;
+    if (!parsed.success) return disputed;
     const { durableActor, allocation: plan, modal, snapshot } = parsed.data;
-    if (!durableActor || !plan.durableVolume) return;
+    if (!durableActor || !plan.durableVolume) return disputed;
     const deployment = modalDeploymentId(modal.environment, durableActor.controlUrl);
     if (
       durableActor.actorId !== actor.id ||
@@ -588,7 +619,7 @@ async function readStopBinding(sql: Sql, job: Job, key: string, settling: boolea
       modal.workspace !== row.workspace ||
       modal.environment !== row.environment
     )
-      return;
+      return disputed;
   }
   const expiryReported =
     !!row.expiry_request &&
