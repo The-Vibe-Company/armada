@@ -1,14 +1,25 @@
 import { expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import type { Sql } from "@armada/core";
-import { createSqlMcpRegistry, createSqlVaultStore, encryptSecret, failureDiagnostic } from "@armada/core/server";
+import {
+  accountWorkingCountSql,
+  createSqlMcpRegistry,
+  createSqlVaultStore,
+  encryptSecret,
+  failureDiagnostic,
+} from "@armada/core/server";
+import { checkAccountLimits } from "../src/account-capacity.ts";
+import { createTurnDispatchJob } from "../src/account-turn-dispatch.ts";
 import { createTurnExecutor } from "../src/account-turn-execute.ts";
+import { createAccountTurnQueue } from "../src/account-turn-queue.ts";
 import { createSqlData } from "../src/data.ts";
 import { createDockerBootstrapService } from "../src/docker-bootstrap-service.ts";
 import { createDockerHostStore } from "../src/docker-host-store.ts";
 import { createDockerRuntimeLifecycle } from "../src/docker-runtime-lifecycle.ts";
 import { createDockerSandboxControls } from "../src/docker-sandbox-controls.ts";
 import { createDockerSandboxService } from "../src/docker-sandbox-service.ts";
+import { createJobsRunner } from "../src/jobs/runner.ts";
+import { createJobsStore } from "../src/jobs/store.ts";
 import { launchCredentials } from "../src/launch-credentials.ts";
 import { createRuntimeCommands } from "../src/runtime-commands.ts";
 import { createRuntimeEnrolments, scopedRuntimeSql } from "../src/runtime-enrolment.ts";
@@ -555,12 +566,7 @@ test("one durable conversation survives lost responses and admits only exact ret
   expect((await commands.next(session.runtimeToken, session.epoch)).command).toBeNull();
 });
 
-test("a Docker receipt arriving after its terminal event does not reopen the turn", async () => {
-  const f = await fixture();
-  const session = await ready(f);
-  const input = { requestId: randomUUID(), text: "Finish before returning the receipt" };
-  expect(await service.prompt(f.actor, f.sandbox.id, input)).toEqual({ state: "pending" });
-  const receipt = { promptId: randomUUID(), conversationId: randomUUID(), status: "queued" };
+async function finishPrompt(f: Fixture, session: Awaited<ReturnType<typeof ready>>, promptId: string, text: string) {
   const response = await createRuntimeEvents(authority, key).route(
     new Request("https://armada.example/api/runtime/events", {
       method: "POST",
@@ -575,8 +581,8 @@ test("a Docker receipt arriving after its terminal event does not reopen the tur
               id: "final",
               at: 1,
               kind: "prompt",
-              promptId: receipt.promptId,
-              text: input.text,
+              promptId,
+              text,
               status: "finished",
             },
           },
@@ -585,6 +591,80 @@ test("a Docker receipt arriving after its terminal event does not reopen the tur
     }),
   );
   expect(response?.status).toBe(200);
+}
+
+test.each(["changed role", "last attempt", "pending"])("Docker takeover charges through idle with %s", async (mode) => {
+  const f = await fixture(),
+    session = await ready(f);
+  const { id, model } = f.sandbox,
+    { orgId, userId } = f.actor;
+  const request_id = randomUUID(),
+    promptId = randomUUID(),
+    prompt = "continue";
+  const limits = { max_agents: 1, name: "account", model_limits: {} };
+  await sql.query("update credentials set max_agents=1 where id=$1", [f.credentialId]);
+  await createAccountTurnQueue(sql, key).accept(
+    { userId, via: "service", orgs: [{ orgId, role: "member" }] },
+    { id, request_id, prompt },
+  );
+  if (mode !== "changed role")
+    await sql.query("update jobs set attempts=7 where sandbox_id=$1 and kind='turn_dispatch'", [id]);
+  let sends = 0;
+  const runner = createJobsRunner(createJobsStore(sql, key), {
+    turn_dispatch: createTurnDispatchJob(sql, key, async () => {
+      sends++;
+      await service.prompt(f.actor, id, { requestId: request_id, text: prompt });
+      if (mode !== "pending") await complete(session, { promptId, conversationId: randomUUID(), status: "running" });
+      await sql.query("update jobs set lease_until='-infinity' where sandbox_id=$1", [id]);
+      throw Error("lost worker");
+    }),
+  });
+  const run = async () => {
+    expect(await runner.reconcileOne(new AbortController().signal)).toBe(true);
+    await runner.drain();
+  };
+  const counts = async () =>
+    (
+      await sql.query(
+        `select q.state,s.status,s.task_prompt_id,s.activity_lease_id,j.state as job,j.attempts,q.failure_reason,
+   (select count(*)::int from account_agent_reservations where sandbox_id=s.id) as slots,
+   ${accountWorkingCountSql("$2")}::int as working,${accountWorkingCountSql("$2", "null::uuid", "$3")}::int as model
+   from account_turn_queue q join sandboxes s on s.id=q.sandbox_id join jobs j on j.sandbox_id=s.id and j.kind='turn_dispatch' where s.id=$1`,
+        [id, f.credentialId, model],
+      )
+    ).rows[0];
+  const compete = () => checkAccountLimits(sql, limits, f.credentialId, null, model);
+  await run();
+  const charge = { slots: 1, working: 1, model: 1, task_prompt_id: null, activity_lease_id: null };
+  expect(await counts()).toMatchObject({ ...charge, state: "dispatching" });
+  await sql.query("update members set role='admin' where org_id=$1 and user_id=$2", [orgId, userId]);
+  await sql.query("update account_turn_queue set dispatch_until='-infinity' where sandbox_id=$1", [id]);
+  await run();
+  expect(sends).toBe(1);
+  if (mode === "pending") {
+    expect(await counts()).toMatchObject({
+      ...charge,
+      state: "failed",
+      attempts: 9,
+      failure_reason: expect.stringContaining("uncertain"),
+    });
+    return;
+  }
+  const completed = { job: "done", attempts: mode === "last attempt" ? 9 : 2, failure_reason: null };
+  expect(await counts()).toEqual({ ...charge, ...completed, state: "admitted", status: "running" });
+  await expect(compete()).rejects.toMatchObject({ code: "conflict" });
+  await finishPrompt(f, session, promptId, prompt);
+  expect(await counts()).toMatchObject({ slots: 0, working: 0, model: 0, status: "ready" });
+  await compete();
+});
+
+test("a Docker receipt arriving after its terminal event does not reopen the turn", async () => {
+  const f = await fixture();
+  const session = await ready(f);
+  const input = { requestId: randomUUID(), text: "Finish before returning the receipt" };
+  expect(await service.prompt(f.actor, f.sandbox.id, input)).toEqual({ state: "pending" });
+  const receipt = { promptId: randomUUID(), conversationId: randomUUID(), status: "queued" };
+  await finishPrompt(f, session, receipt.promptId, input.text);
   await complete(session, receipt);
   expect(await service.prompt(f.actor, f.sandbox.id, input)).toMatchObject({ state: "admitted", receipt });
   expect((await reservations.get(f.actor, f.sandbox.id)).status).toBe("ready");
