@@ -4,6 +4,7 @@ import { request as httpsRequest } from "node:https";
 import { BodyTooLargeError, readBoundedText } from "@armada/auth";
 import type { SelfEmitRequest } from "@armada/core/contract";
 import { decryptSecret, encryptSecret, type Sql } from "@armada/core/server";
+import { FOLLOWUP_COMMAND, UNPUBLISHED_FOLLOWUP } from "./account-turn-recovery.ts";
 import type { CallerResult } from "./caller.ts";
 import type { Route } from "./http.ts";
 import type { Job, JobResult } from "./jobs/runner.ts";
@@ -133,53 +134,116 @@ export async function enqueueDurableActorWebhook(sql: Sql, orgId: string, actorI
   for (const row of rows) recordTriggerAdmission(sql, row.id);
 }
 
+const aliasTuple = `jsonb_build_array(d.id,q.org_id,q.owner_id,q.sandbox_id,q.request_id,q.native_prompt_id,q.queued_generation)`;
+export const TURN_VERSION = "row(q.xmin,q.ctid,s.xmin,s.ctid)::text";
+const proofVersion = `row(${TURN_VERSION},c.xmin,c.ctid,e.xmin,e.ctid,proof.unambiguous,d.endpoint_id)::text`;
+const proofJoins = `${DELIVERY_PROOF}
+  left join public.runtime_commands c on c.sandbox_id=q.sandbox_id and c.request_id=proof.command_id
+  left join public.runtime_enrolments e on e.sandbox_id=q.sandbox_id`;
+
+type Decision = Pick<PromptMapping, "sandbox_id" | "request_id"> & {
+  native_prompt_id: string;
+  version: string;
+  accepted: boolean;
+  delivery_id?: string;
+};
+
+export async function recordWebhookDecisions(tx: Sql, decisions: Decision[], job?: Job) {
+  if (!decisions.length) return;
+  const projecting = decisions[0]?.delivery_id !== undefined;
+  const valid = projecting
+    ? `proof.late_followup and a.version=${proofVersion}`
+    : `a.version=${TURN_VERSION} and (not a.accepted or not exists(select 1 from public.runtime_commands c where ${FOLLOWUP_COMMAND}))`;
+  const statement = `with targets as materialized (
+       select d.id,d.ctid as tid,d.endpoint_id,case when a.accepted then ${aliasTuple} end as alias,
+         q.result_enc is not null and a.accepted as published,(${UNPUBLISHED_FOLLOWUP} and ${valid}) as valid
+       from jsonb_to_recordset($1::jsonb) as a(sandbox_id uuid,request_id uuid,native_prompt_id text,
+         version text,accepted boolean,delivery_id uuid)
+       join public.account_turn_queue q using(sandbox_id,request_id,native_prompt_id)
+       join public.sandboxes s on s.id=q.sandbox_id and s.owner_id=q.owner_id and s.org_id=q.org_id
+       join public.outbound_webhook_endpoints endpoint on endpoint.org_id=q.org_id
+       join public.outbound_webhook_deliveries d on d.endpoint_id=endpoint.id and d.payload->>'sandboxId'=a.sandbox_id::text
+         and d.payload->>'promptId'=a.native_prompt_id and (a.delivery_id is null or d.id=a.delivery_id)
+       ${projecting ? proofJoins : ""}
+       where $2::bigint is null or exists(select 1 from public.jobs j where j.id=d.id and j.org_id=q.org_id
+         and j.kind='webhook' and j.state='leased' and j.lease_epoch=$2 and j.lease_owner=$3 and j.lease_until>clock_timestamp())
+     ), updated as (
+       update public.outbound_webhook_deliveries d set confirmed_prompt_alias=t.alias from targets t
+       where t.valid and d.id=t.id and d.endpoint_id=t.endpoint_id and d.ctid=t.tid
+       returning d.id
+     ) select t.published or u.id is not null as applied,t.valid and u.id is null as contested
+       from targets t left join updated u using(id)`;
+  const args = [JSON.stringify(decisions), job?.lease_epoch ?? null, job?.lease_owner ?? null];
+  const apply = () => tx.query<{ applied: boolean; contested: boolean }>(statement, args);
+  const initial = await apply();
+  const result = projecting && initial.rows.some((r) => r.contested) ? await apply() : initial;
+  if ((projecting && result.rows.length !== decisions.length) || result.rows.some((r) => !r.applied))
+    throw Error("Webhook evidence changed.");
+}
+
 export function createOutboundWebhooks(
   sql: Sql,
   key: string | undefined,
   dashboardUrl: string,
   { now = Date.now, send = deliver } = {},
 ) {
-  async function publicPayloads(payloads: readonly Record<string, unknown>[]) {
-    const sandboxIds = [
-      ...new Set(
-        payloads.flatMap((p) =>
-          typeof p.promptId === "string" && typeof p.sandboxId === "string" ? [p.sandboxId] : [],
-        ),
-      ),
-    ];
-    if (!sandboxIds.length) return [...payloads];
-    const receipts = await sql.query<PromptMapping>(
-      `select q.sandbox_id::text as sandbox_id,q.request_id,q.native_prompt_id,q.result_enc,proof.*
-       from public.account_turn_queue q join public.sandboxes s on s.id=q.sandbox_id
-       ${DELIVERY_PROOF}
-       where q.sandbox_id = any($1::uuid[]) and (q.native_prompt_id is not null or q.result_enc is not null) order by q.sequence`,
-      [sandboxIds],
+  async function project(org: string, endpoint: string | null, job?: Job) {
+    type Delivery = { id: string; payload: Record<string, unknown> };
+    type Times = { created_at: Date; delivered_at: Date | null; next_attempt_at: Date };
+    type Projection = { delivery: Delivery; version: string; confirmed: boolean; unproven: boolean };
+    const { rows } = await sql.query<PromptMapping & Times & Projection>(
+      `with page as (
+        select d.id,d.endpoint_id,d.payload,d.attempts,d.next_attempt_at,d.delivered_at,d.last_status,d.created_at
+        from public.outbound_webhook_deliveries d join public.outbound_webhook_endpoints ep on ep.id=d.endpoint_id
+        where ep.org_id=$1 and ($2::uuid is null or ep.id=$2) and ($3::uuid is null or d.id=$3)
+        order by d.created_at desc,d.id desc limit 100
+      )
+      select to_jsonb(page) as delivery,page.created_at,page.delivered_at,page.next_attempt_at,q.sandbox_id,q.request_id,q.native_prompt_id,q.result_enc,proof.*,
+        ${proofVersion} as version,coalesce(d.confirmed_prompt_alias=${aliasTuple},false) as confirmed,
+        (${UNPUBLISHED_FOLLOWUP} and proof.late_followup is null and not exists(
+          select 1 from public.runtime_resumes r where r.sandbox_id=q.sandbox_id and r.request_id=q.request_id
+            and r.receipt->>'promptId'=q.native_prompt_id)) as unproven
+      from page join public.outbound_webhook_deliveries d on d.id=page.id
+      left join public.sandboxes s on s.id=(page.payload->>'sandboxId')::uuid and s.org_id=$1
+      left join public.account_turn_queue q on q.sandbox_id=s.id and q.org_id=s.org_id and q.owner_id=s.owner_id
+        and page.payload->>'promptId' is not null
+        and (q.native_prompt_id=page.payload->>'promptId' or (q.native_prompt_id is null and q.result_enc is not null
+          and page.id=(select p.id from page p where p.payload->>'sandboxId'=s.id::text and p.payload->>'promptId' is not null limit 1)))
+      ${proofJoins}
+      order by page.created_at desc,page.id desc,q.sequence`,
+      [org, endpoint, job?.id ?? null],
     );
-    const bySandbox = new Map<string, typeof receipts.rows>();
-    for (const r of receipts.rows) {
-      const group = bySandbox.get(r.sandbox_id) ?? [];
-      group.push(r);
-      bySandbox.set(r.sandbox_id, group);
-    }
-    const aliasesBySandbox = new Map<string, Map<string, string>>();
-    for (const [sandboxId, group] of bySandbox) {
-      const aliases = await queuedPromptAliases(
-        group.filter((r) => !r.native_prompt_id && r.result_enc !== null),
-        key,
-      );
-      for (const r of group) {
-        const nativeId = await validatedNativeId(r, key);
-        if (nativeId) aliases.set(nativeId, r.request_id);
+    const deliveries = new Map<string, Delivery & Times>();
+    const decisions: Decision[] = [];
+    const published = new Map<string, string>();
+    const aliases = new Map<string, string>();
+    for (const r of rows) {
+      const { delivery, sandbox_id, request_id, native_prompt_id, version } = r;
+      const { id } = delivery;
+      const { created_at, delivered_at, next_attempt_at } = r;
+      deliveries.set(id, { ...delivery, created_at, delivered_at, next_attempt_at });
+      if (!request_id) continue;
+      if (r.result_enc) {
+        const native = native_prompt_id ?? (await queuedPromptAliases([r], key)).keys().next().value;
+        if (native) published.set(`${sandbox_id}:${native}`, request_id);
+      } else if (native_prompt_id) {
+        const accepted = r.unproven ? r.confirmed : !!(await validatedNativeId(r, key, key ? "prune" : "read"));
+        if (accepted) aliases.set(id, request_id);
+        if (r.late_followup && key && (!accepted || !r.confirmed))
+          decisions.push({ delivery_id: id, sandbox_id, request_id, native_prompt_id, version, accepted });
       }
-      aliasesBySandbox.set(sandboxId, aliases);
     }
-    return payloads.map((p) =>
-      typeof p.promptId === "string" && typeof p.sandboxId === "string"
-        ? { ...p, promptId: aliasesBySandbox.get(p.sandboxId)?.get(p.promptId) ?? p.promptId }
-        : p,
-    );
+    if (decisions.length) {
+      const confirm = (tx: Sql) => recordWebhookDecisions(tx, decisions, job);
+      await (sql.transaction ? sql.transaction(confirm) : confirm(sql));
+    }
+    for (const [id, d] of deliveries) {
+      const promptId = published.get(`${d.payload.sandboxId}:${d.payload.promptId}`) ?? aliases.get(id);
+      if (promptId) d.payload = { ...d.payload, promptId };
+    }
+    return [...deliveries.values()];
   }
-  const publicPayload = async (payload: Record<string, unknown>) => (await publicPayloads([payload]))[0]!;
+
   return {
     route(authenticate: (request: Request) => Promise<CallerResult>): Route {
       return async (request) => {
@@ -197,16 +261,7 @@ export function createOutboundWebhooks(
             const endpoint = url.searchParams.get("endpointId");
             if (endpoint && !UUID.test(endpoint))
               return Response.json({ error: "invalid endpointId" }, { status: 400 });
-            const rows = await sql.query<{ payload: Record<string, unknown> }>(
-              `select d.id,d.endpoint_id,d.payload,d.attempts,d.next_attempt_at,d.delivered_at,d.last_status,d.created_at
-              from public.outbound_webhook_deliveries d join public.outbound_webhook_endpoints e on e.id=d.endpoint_id
-              where e.org_id=$1 and ($2::uuid is null or e.id=$2::uuid) order by d.created_at desc,d.id desc limit 100`,
-              [org, endpoint],
-            );
-            const payloads = await publicPayloads(rows.rows.map((row) => row.payload));
-            return Response.json({
-              deliveries: rows.rows.map((row, index) => ({ ...row, payload: payloads[index]! })),
-            });
+            return Response.json({ deliveries: await project(org, endpoint) });
           }
           if (path === "/api/v1/webhooks" && request.method === "GET") {
             const rows = await sql.query(
@@ -331,10 +386,11 @@ export function createOutboundWebhooks(
         payload: Record<string, unknown>;
         attempts: number;
         next_attempt_at: Date;
+        org_id: string;
         alias_ready: boolean;
       }>(
         `
-        select d.id,d.payload,d.attempts,d.next_attempt_at,e.url,e.secret_enc,
+        select d.id,d.payload,d.attempts,d.next_attempt_at,e.url,e.secret_enc,e.org_id,
           -- Only a prompt identity can need a public alias, and only one not yet captured.
           -- A pending command blocks only while its epoch can still complete it (an
           -- active session in the sandbox's current lifecycle); a superseded command can
@@ -365,14 +421,16 @@ export function createOutboundWebhooks(
       if (due.getTime() > now()) return { status: "retry", after: due } satisfies JobResult;
       if (!row.alias_ready) return { status: "retry", after: new Date(now() + 1_000) } satisfies JobResult;
       if (!(await canDispatch())) return { status: "fail", reason: "dispatch_unavailable" } satisfies JobResult;
+      const payload = row.payload.promptId ? (await project(row.org_id, null, job))[0]?.payload : row.payload;
+      if (!payload) return { status: "done" } satisfies JobResult;
       const reservation = await sql.query<{ attempts: number }>(
         `with claim as (
            select id from public.jobs where id=$1 and kind='webhook' and state='leased'
-             and lease_epoch=$2 and lease_until>clock_timestamp()
+             and lease_epoch=$2 and lease_until>clock_timestamp() and lease_owner=$4 and org_id=$5
            for update
          ) update public.outbound_webhook_deliveries d set attempts=d.attempts+1
            from claim where d.id=claim.id and d.attempts=$3 returning d.attempts`,
-        [row.id, job.lease_epoch, row.attempts],
+        [row.id, job.lease_epoch, row.attempts, job.lease_owner, row.org_id],
       );
       const attempt = reservation.rows[0];
       if (!attempt) return { status: "fail", reason: "dispatch_unavailable" } satisfies JobResult;
@@ -380,7 +438,6 @@ export function createOutboundWebhooks(
       try {
         const secret = await decryptSecret(row.secret_enc, key);
         const timestamp = String(Math.floor(now() / 1000));
-        const payload = await publicPayload(row.payload);
         const body = JSON.stringify({
           ...payload,
           ...(typeof row.payload.sandboxId === "string" && {

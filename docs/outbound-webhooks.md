@@ -35,8 +35,15 @@ without an admitted prompt do not manufacture turn events.
 Queued sends use the same public prompt/request ID as the send/status API.
 The provider-to-public mapping is captured with prompt publication or runtime
 command acknowledgment, even when a stop has cancelled the queue entry. Delivery
-waits for unresolved dispatch receipts and projects that immutable mapping; the
-outbox retains native identity for deduplication.
+waits for unresolved dispatch receipts. The outbox retains native identity for deduplication.
+
+Listing, dispatch or pruning can confirm a validated unpublished ID privately on its delivery.
+Contradictions revoke it. The default windows remain 72 hours for commands and seven days for completed deliveries.
+Before confirmation, a 14.30.0 sweep kept even rejected mappings and 14.31.0 cleared rejected retired aliases.
+Neither recorded positive proof. Without surviving authority, the reader shows the native ID even if an old reader
+showed the public ID. Published receipts remain authoritative. The delivery UUID stays fixed even when queue
+status and logs independently lose unpublished aliases.
+
 Failure reasons use the public code `turn_failed` (or `interrupted` for an interrupted turn); a blocked report uses
 `agent_blocked`. Fetch authorized sandbox details for further diagnostics.
 The external reference follows the launch contract in
