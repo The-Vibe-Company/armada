@@ -44,6 +44,7 @@ import type { RuntimeMcp } from "../runtime-mcp.ts";
 import type { RuntimeResumeInput, RuntimeResumeReceipt, RuntimeTurnClaim } from "../runtime-resume.ts";
 import type { RestoreScopedRuntimeAccess } from "../sandbox-armada-access.ts";
 import {
+  adoptDockerRestoreForCleanup,
   failDockerStartup,
   pendingModalStopOutput,
   prepareResumeGeneration,
@@ -474,13 +475,27 @@ export function createResumeJob(options: {
       const caller: Caller = { userId: input.ownerId, orgs: [{ orgId: input.orgId, role: "member" }], via: "service" };
       const retry = () => ({ status: "retry", after: new Date(Date.now() + 1_000) }) satisfies JobResult;
       const target = (db: Sql, settled?: "done" | "failed") =>
-        readResumeBinding(db, job, input, resumeProof(input), settled);
+        readResumeBinding(db, job, input, resumeProof(input), key, settled);
       const current = await withJobLease(sql, job, target);
-      if (!current || (!current.valid && !current.restore_failure))
-        return { status: "retry", after: new Date(Date.now() + 30_000) };
+      const readTicket = async (saved: string, expected: string | null) => {
+        const descriptor = JSON.parse(await decryptSecret(Buffer.from(saved, "hex"), key)) as Descriptor & {
+          machineId: string;
+        };
+        if (!expected || descriptor.machineId !== expected) throw conflict("Runtime bootstrap machine changed.");
+        return descriptor;
+      };
+      const unresolved = () => ({ status: "retry", after: new Date(Date.now() + 30_000) }) satisfies JobResult;
+      if (!current || (!current.valid && !current.restore_failure && !current.startupFailure)) return unresolved();
       const sameSource = (next: typeof current | undefined) =>
         next?.source === current.source && (!current.machineId || current.machineId === next.machineId);
-      if (current.restore_failure || current.cancelled || !(await context.canDispatch())) {
+      if (current.startupFailure || current.restore_failure || current.cancelled || !(await context.canDispatch())) {
+        if (current.ticket) {
+          try {
+            if (!current.fused) await readTicket(current.ticket, current.machineId);
+          } catch {
+            return unresolved();
+          }
+        } else if (current.startupFailure || current.bootstrap_acknowledged || current.enrolled) return unresolved();
         return {
           status: "fail",
           reason: current.restore_failure ?? "resume_dispatch_ended",
@@ -494,18 +509,44 @@ export function createResumeJob(options: {
           },
           async commit(tx) {
             const final = await target(tx, "failed");
-            if (!sameSource(final) || current.record_id !== final?.record_id || current.machineId !== final.machineId)
+            if (
+              !final ||
+              !sameSource(final) ||
+              current.record_id !== final.record_id ||
+              current.machineId !== final.machineId ||
+              current.ticket !== final.ticket ||
+              current.fused?.replacement !== final.fused?.replacement ||
+              current.fused?.predecessor !== final.fused?.predecessor ||
+              current.fused?.machine !== final.fused?.machine ||
+              current.restore_failure !== final.restore_failure ||
+              current.startupFailure !== final.startupFailure ||
+              (current.valid && !final.valid)
+            )
               throw conflict();
-            if (current.docker) {
-              await failDockerStartup(
+            if (
+              final.fused &&
+              !final.attached &&
+              !(await adoptDockerRestoreForCleanup(
                 tx,
                 id,
                 generation,
-                "docker_startup_failed",
-                DOCKER_LAUNCH_FAILURE_MESSAGES.startup,
-                dockerStartupDiagnostic.safeParse(current.docker_startup_diagnostic).data,
-              );
-            } else await stopUnfinishedResume(tx, id, generation, current.disk);
+                final.fused.predecessor,
+                final.fused.replacement,
+              ))
+            )
+              throw conflict();
+            if (!current.startupFailure) {
+              if (current.docker) {
+                await failDockerStartup(
+                  tx,
+                  id,
+                  generation,
+                  "docker_startup_failed",
+                  DOCKER_LAUNCH_FAILURE_MESSAGES.startup,
+                  dockerStartupDiagnostic.safeParse(current.docker_startup_diagnostic).data,
+                );
+              } else await stopUnfinishedResume(tx, id, generation, current.disk);
+            }
             if (!input.withoutPrompt) await failTurnReceipt(tx, id, input.requestId);
           },
         };
@@ -611,13 +652,6 @@ export function createResumeJob(options: {
             (!current.attached && docker.predecessor.ref !== current.host_machine))
         )
           throw conflict();
-        const readTicket = async (saved: string, expected: string | null) => {
-          const descriptor = JSON.parse(await decryptSecret(Buffer.from(saved, "hex"), key)) as Descriptor & {
-            machineId: string;
-          };
-          if (!expected || descriptor.machineId !== expected) throw conflict("Runtime bootstrap machine changed.");
-          return descriptor;
-        };
         if (current.ticket && !docker) {
           await readTicket(current.ticket, machineId);
           if (boat && (!current.boat_restore_dispatched || !current.boat_restore_observed)) throw conflict();

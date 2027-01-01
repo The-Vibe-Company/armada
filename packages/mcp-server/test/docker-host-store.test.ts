@@ -51,6 +51,7 @@ import {
 } from "../src/jobs/store.ts";
 import { createRuntimeCommands } from "../src/runtime-commands.ts";
 import { createRuntimeEnrolments, liveRuntime } from "../src/runtime-enrolment.ts";
+import { createRuntimeProgress } from "../src/runtime-progress.ts";
 import { createSandboxAccessServices } from "../src/sandbox-access-services.ts";
 import { createSandboxDockerDetail } from "../src/sandbox-docker-detail.ts";
 import { createFinishedDockerCleanup, requestSandboxFinish, selfFinishToken } from "../src/sandbox-finish.ts";
@@ -1776,15 +1777,31 @@ test.each([
   "queued send",
   "ordinary retained stop",
   "ordinary queued send",
+  "startup failure queued send",
   "full host",
   "fused resume",
   "fused resume with late enrolment",
   "fused resume failed",
+  "fused resume expired queued send",
+  "fused resume expired with stop queued send",
+  "fused resume expired wrong receipt queued send",
+  "fused resume startup failure queued send",
+  "fused resume stop adopted queued send",
+  "fused resume replaced queued send",
+  "fused resume missing bootstrap queued send",
+  "fused resume wrong actor queued send",
+  "fused resume pending epoch queued send",
+  "fused resume replacement at commit queued send",
 ] as const)(
   "Docker %s admits one shared resume and pins the checkpoint, or refuses before any transition",
   async (mode) => {
     const scenario = mode === "ordinary queued send" ? "ordinary retained stop" : mode;
+    await using resources = new AsyncDisposableStack();
     const a = await prepareRestore(undefined, false, false);
+    if (mode.endsWith("queued send"))
+      resources.defer(async () => {
+        await sql.query("delete from jobs where sandbox_id=$1", [a.sandboxId]);
+      });
     const requestId = randomUUID();
     await sql.query("delete from public.jobs where sandbox_id=$1", [a.sandboxId]);
     await sql.query(
@@ -1881,6 +1898,14 @@ test.each([
         canDispatch: async (tx) => (await jobs.inspect(job, owner, tx)) === "dispatch",
         handoffGeneration: (handoff) => jobs.handoffGeneration(job, owner, handoff),
       });
+      if (result.status === "fail" && scenario.includes("replacement at commit")) {
+        await sql.query(
+          "update docker_host_jobs set result_machine_id=$2 where bound_sandbox_id=$1 and bound_operation='restore'",
+          [a.sandboxId, "d".repeat(64)],
+        );
+        await expect(jobs.complete(job, owner, result)).rejects.toThrow();
+        return "rollback";
+      }
       expect(await jobs.complete(job, owner, result)).toBe(true);
       await sql.query("update jobs set run_after='-infinity' where sandbox_id=$1 and kind=$2", [a.sandboxId, kind]);
       return result.status;
@@ -2013,7 +2038,8 @@ test.each([
       const { hostId, hostToken, installationId } = a;
       let state: State = { hostId, hostToken, installationId, server: "https://armada.example", receipts: [] };
       let token = "";
-      let loseFinalSave = true;
+      const interrupted = mode.endsWith("queued send");
+      let loseFinalSave = !interrupted;
       const ledger: Store = {
         async load() {
           return structuredClone(state);
@@ -2043,10 +2069,124 @@ test.each([
           calls.push("bootstrap");
           if (failed) throw Error("fixture bootstrap failure");
           if (token) expect(descriptor.enrolmentToken === token).toBe(true);
-          else if (!late) session = await enrolments.enrol(descriptor.enrolmentToken);
+          else if (interrupted) {
+            const response = await enrolments.route(
+              new Request("https://armada.example/api/runtime/enrol", {
+                method: "POST",
+                headers: {
+                  authorization: `Bearer ${descriptor.enrolmentToken}`,
+                  "x-armada-runtime-protocol": String(PROTOCOL_VERSION),
+                },
+              }),
+            );
+            expect(response?.status).toBe(200);
+            session = (await response!.json()) as typeof session;
+          } else if (!late) session = await enrolments.enrol(descriptor.enrolmentToken);
           token = descriptor.enrolmentToken;
         },
       };
+      if (interrupted) {
+        expect(await tick(ledger, api, executor)).toBe("worked");
+        expect(calls).toEqual(["poll", "restore", "bootstrap", "results"]);
+        const {
+          rows: [target],
+        } = await sql.query<{ generation: string }>(
+          `select b.daemon_generation as generation from docker_machine_bindings b
+           join sandboxes s on s.id=b.sandbox_id and s.lifecycle_generation=b.machine_generation
+           join docker_host_jobs h on h.request_id=b.daemon_generation and h.bound_operation='restore'
+           where s.id=$1 and s.docker_generation<>b.daemon_generation and s.status='starting'
+             and h.outcome='completed' and h.result_machine_id=$2`,
+          [a.sandboxId, "c".repeat(64)],
+        );
+        expect(target).toBeDefined();
+        const expired = scenario.includes("expired");
+        if (!expired) {
+          const progress = createRuntimeProgress(enrolments, key);
+          expect(
+            (
+              await progress(
+                new Request("https://armada.example/api/runtime/progress", {
+                  method: "POST",
+                  headers: { authorization: `Bearer ${session.runtimeToken}`, "x-armada-runtime-epoch": session.epoch },
+                  body: JSON.stringify({ stage: "runtime_failed", reason: "disk_full" }),
+                }),
+              )
+            )?.status,
+          ).toBe(200);
+          expect(
+            (
+              await sql.query(
+                `select t.actor,t.code,t.from_status,r.epoch::text,r.runtime_hash is null as revoked
+            from sandbox_transitions t join runtime_enrolments r on r.sandbox_id=t.sandbox_id and r.lifecycle_generation=t.generation
+            where t.sandbox_id=$1 and t.to_status='failed'`,
+                [a.sandboxId],
+              )
+            ).rows,
+          ).toEqual([
+            { actor: "lifecycle_runner", code: "disk_full", from_status: "starting", epoch: "2", revoked: true },
+          ]);
+        }
+        if (scenario.includes("wrong receipt"))
+          await sql.query("update account_turn_queue set actor_epoch=actor_epoch+1 where sandbox_id=$1", [a.sandboxId]);
+        if (scenario.includes("pending epoch"))
+          await sql.query("update runtime_enrolments set epoch=epoch-1 where sandbox_id=$1", [a.sandboxId]);
+        if (scenario.includes("replaced"))
+          await sql.query("update docker_host_jobs set result_machine_id=$2 where request_id=$1", [
+            target!.generation,
+            "d".repeat(64),
+          ]);
+        if (scenario.includes("wrong actor"))
+          await sql.query("update docker_host_jobs set bound_actor_epoch=bound_actor_epoch+1 where request_id=$1", [
+            target!.generation,
+          ]);
+        if (scenario.includes("missing bootstrap"))
+          await sql.query("delete from docker_host_jobs where request_id=$1", [
+            dockerMachineJobId(target!.generation, "bootstrap"),
+          ]);
+        const stop = () => store.enqueueStop(a.owner, a.sandboxId, randomUUID());
+        const adopted = scenario.includes("stop adopted");
+        const stopping = adopted || scenario.includes("with stop");
+        if (stopping) await stop();
+        if (adopted) expect(await runDockerStop(sql, key, a.sandboxId)).toMatchObject({ status: "retry" });
+        if (expired || adopted)
+          await sql.query("update jobs set deadline_at=now() where sandbox_id=$1 and kind='resume'", [a.sandboxId]);
+        const rollback = scenario.includes("replacement at commit");
+        const uncertain =
+          rollback || /replaced|wrong actor|missing bootstrap|pending epoch|wrong receipt/.test(scenario);
+        expect(await run("resume", resume.handler)).toBe(rollback ? "rollback" : uncertain ? "retry" : "fail");
+        expect(
+          (
+            await sql.query(
+              `select j.state,q.state as receipt,s.docker_generation=$3 as adopted,
+          (select count(*)::int from jobs where kind='stop' and sandbox_id=s.id) as stops
+          from jobs j join sandboxes s on s.id=j.sandbox_id join account_turn_queue q on q.sandbox_id=s.id
+          where s.id=$1 and q.request_id=$2 and j.kind='resume'`,
+              [a.sandboxId, requestId, target!.generation],
+            )
+          ).rows,
+        ).toEqual([
+          {
+            state: rollback ? "leased" : uncertain ? "queued" : "failed",
+            receipt: uncertain ? "dispatching" : "failed",
+            adopted: !uncertain,
+            stops: stopping ? 1 : 0,
+          },
+        ]);
+        if (uncertain) return;
+        expect(await jobs.claim("resume", randomUUID(), 30, 8)).toBeUndefined();
+        if (!stopping) await stop();
+        if (!adopted) expect(await runDockerStop(sql, key, a.sandboxId)).toMatchObject({ status: "retry" });
+        const cleanup = await a.poll();
+        expect(cleanup).toMatchObject({ operation: "stop", request: { generation: target!.generation } });
+        await store.complete(hostToken, installationId, {
+          requestId: cleanup!.requestId,
+          outcome: "completed",
+          machineId: "c".repeat(64),
+        });
+        expect(await runDockerStop(sql, key, a.sandboxId)).toMatchObject({ status: "done" });
+        expect(await a.poll()).toBeNull();
+        return;
+      }
       await expect(tick(ledger, api, executor)).rejects.toThrow("Interrupted receipt save");
       expect((await lifecycle(a.sandboxId))?.status).toBe("starting");
       loseFinalSave = false;
@@ -2081,6 +2221,31 @@ test.each([
       const boot = await a.poll([], true, store, true);
       if (boot?.operation !== "bootstrap") throw Error("Missing restored bootstrap job.");
       session = await enrolments.enrol(boot.bootstrap.enrolmentToken);
+    }
+    if (scenario === "startup failure queued send") {
+      const response = await createRuntimeProgress(
+        enrolments,
+        key,
+      )(
+        new Request("https://armada.example/api/runtime/progress", {
+          method: "POST",
+          headers: { authorization: `Bearer ${session.runtimeToken}`, "x-armada-runtime-epoch": session.epoch },
+          body: JSON.stringify({ stage: "runtime_failed", reason: "disk_full" }),
+        }),
+      );
+      expect(response?.status).toBe(200);
+      expect(await run("resume", resume.handler)).toBe("fail");
+      expect(
+        (
+          await sql.query(
+            `select j.state,q.state as receipt,s.status from jobs j join sandboxes s on s.id=j.sandbox_id
+         join account_turn_queue q on q.sandbox_id=s.id and q.request_id=$2
+         where s.id=$1 and s.lifecycle_generation=j.generation and j.kind='resume'`,
+            [a.sandboxId, requestId],
+          )
+        ).rows,
+      ).toEqual([{ state: "failed", receipt: "failed", status: "failed" }]);
+      return;
     }
     if (scenario === "ordinary retained stop") expect(session.configuration).not.toHaveProperty("restoreCheckpoint");
     else
